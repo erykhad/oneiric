@@ -12,5 +12,10 @@ rusqlite.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+[features]
+# Test-only helpers (writing a log a daemon cannot replay). Enabled by
+# other crates' dev-dependencies, never by a release build.
+test-support = []
+
 [lints]
 workspace = true

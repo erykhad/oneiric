@@ -197,7 +197,11 @@ impl Store {
 ///
 /// It is an OS file lock (`LockFileEx` on Windows, `flock` elsewhere) on
 /// `<db>.lock`, so it is released when its holder exits or is killed. The
-/// lock file is never deleted.
+/// lock file is never deleted. On Windows it is opened without delete
+/// sharing, so nobody can delete it while it is held (a deleted file would
+/// let a second holder lock a new one). Unix cannot prevent the unlink;
+/// there a lock is refused if its file lost its path before it was locked,
+/// and deleting a held lock file by hand remains a known gap.
 #[derive(Debug)]
 pub struct DbLock {
     db: PathBuf,
@@ -214,21 +218,41 @@ impl DbLock {
     /// another holder has it. The database's directory must exist.
     pub fn try_acquire(db: &Path) -> Result<Self, StoreError> {
         let path = Self::lock_path(db);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(io_err("opening", &path))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self {
-                db: db.to_owned(),
-                _file: file,
-            }),
-            Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::Locked(db.to_owned())),
-            Err(std::fs::TryLockError::Error(err)) => Err(io_err("locking", &path)(err)),
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        // The standard library lets others delete an open file on Windows;
+        // a deleted lock file would let a second daemon lock a new one.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 0x1;
+            const FILE_SHARE_WRITE: u32 = 0x2;
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
         }
+        let file = options.open(&path).map_err(io_err("opening", &path))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(StoreError::Locked(db.to_owned()));
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(io_err("locking", &path)(err)),
+        }
+        // Unix cannot stop the file from being unlinked: a lock on a file
+        // that no longer has this path guards nothing. Refuse it; whoever
+        // holds the old inode still runs.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let held = file.metadata().map_err(io_err("inspecting", &path))?;
+            match std::fs::metadata(&path) {
+                Ok(now) if now.dev() == held.dev() && now.ino() == held.ino() => {}
+                _ => return Err(StoreError::Locked(db.to_owned())),
+            }
+        }
+        Ok(Self {
+            db: db.to_owned(),
+            _file: file,
+        })
     }
 
     /// The database this lock guards.
@@ -354,7 +378,25 @@ pub fn lift_update_fence(db: &Path) -> Result<(), StoreError> {
     remove_file_if_present(&fence_path(db))
 }
 
-fn fence_path(db: &Path) -> PathBuf {
+/// Helpers for other crates' tests, behind the `test-support` feature.
+#[cfg(feature = "test-support")]
+pub mod testing {
+    use super::*;
+
+    /// Append an event whose payload no build can decode, standing in for a
+    /// log written by a version whose event format this build cannot read.
+    pub fn append_undecodable_event(db: &Path) -> Result<(), StoreError> {
+        let store = Store::open(db)?;
+        store.conn.execute(
+            "INSERT INTO events (recorded_at, payload) VALUES (1, '{\"not\":\"an event\"}')",
+            [],
+        )?;
+        Ok(())
+    }
+}
+
+/// `state.sqlite.updating`: present while an update has fenced `db`.
+pub fn fence_path(db: &Path) -> PathBuf {
     sidecar(db, ".updating")
 }
 
@@ -732,6 +774,28 @@ mod tests {
             Err(StoreError::Locked(_))
         ));
         drop(first);
+        DbLock::try_acquire(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Deleting the lock file (by hand, a cleaner, an uninstaller) must not
+    /// let a second holder in. Windows can refuse the delete; Unix cannot
+    /// (see [`DbLock`]).
+    #[cfg(windows)]
+    #[test]
+    fn a_held_lock_file_cannot_be_deleted() {
+        let dir = temp_dir("lock-delete");
+        let path = dir.join("state.sqlite");
+        let held = DbLock::try_acquire(&path).unwrap();
+        assert!(
+            std::fs::remove_file(DbLock::lock_path(&path)).is_err(),
+            "the held lock file was deleted"
+        );
+        assert!(
+            matches!(DbLock::try_acquire(&path), Err(StoreError::Locked(_))),
+            "a second holder got the lock after its file was deleted"
+        );
+        drop(held);
         DbLock::try_acquire(&path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
