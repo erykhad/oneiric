@@ -15,12 +15,14 @@
 //! With `--trial-dir` and `--update-id` the daemon starts as the trial of
 //! that update: it waits briefly for the lock (a daemon started in the
 //! moment before the fence turns it away may hold it), refuses unless the
-//! fence names its update, opens (and so migrates) the state, loads the
+//! fence names its update, opens (and so migrates) the state, proves it
+//! still takes an append (a probe write that is rolled back), loads the
 //! whole event log into the engine, binds, writes `ready.json` into the
 //! directory, and then holds at an activation gate, serving no client,
 //! until the updater writes `commit` there. A version that cannot read the
-//! log therefore never reports ready. Without a commit in time it exits with
-//! an error so the updater can roll back. See `oneiric_update::apply`.
+//! log, or write to it, therefore never reports ready. Without a commit in
+//! time it exits with an error so the updater can roll back. See
+//! `oneiric_update::apply`.
 //!
 //! With `--log-file` the daemon writes its log there (appending) instead of
 //! to stderr; the updater starts daemons that way, with no inherited
@@ -215,9 +217,14 @@ async fn run(args: Args) -> anyhow::Result<()> {
             lock
         }
     };
-    // Opening the store migrates it; starting the engine replays the whole
-    // log, so a version that cannot read it fails here, before it is ready.
-    let store = Store::open(&db).context("opening state")?;
+    // Opening the store migrates it; the write probe proves the migrated
+    // state still takes appends; starting the engine replays the whole log.
+    // A version that cannot read or write the state fails here, before it
+    // is ready.
+    let mut store = Store::open(&db).context("opening state")?;
+    store
+        .probe_write()
+        .context("the state does not accept writes")?;
     let engine = oneiric_engine::spawn(store, SystemClock).context("starting engine")?;
     let listener = TcpListener::bind(args.listen)
         .await

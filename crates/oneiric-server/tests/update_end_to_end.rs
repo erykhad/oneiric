@@ -402,6 +402,28 @@ fn a_version_that_cannot_replay_the_log_is_rolled_back() {
     );
 }
 
+/// Re-check finding 2: a migration can leave reads working and break every
+/// append. The trial must prove it can write before it reports ready, or
+/// such a version is committed and then fails every command.
+#[test]
+fn a_version_that_cannot_append_is_rolled_back() {
+    let mut setup = setup();
+    let old_pid = stop_old_daemon_now(&mut setup);
+    oneiric_store::testing::refuse_appends(&setup.state_dir.join("state.sqlite")).unwrap();
+    let mut host = KeepingHost { kept: Vec::new() };
+
+    let outcome = apply::apply(&setup.root, &mut host, &setup.request(old_pid)).unwrap();
+
+    let ApplyOutcome::RolledBack { reason, .. } = outcome else {
+        panic!("expected a rollback, got {outcome:?}");
+    };
+    assert!(reason.contains("exited before it was ready"), "{reason}");
+    assert_eq!(
+        setup.root.read_pointer().unwrap().unwrap().current,
+        v("0.1.0")
+    );
+}
+
 /// Start a normal daemon of `version` and say whether it serves.
 fn normal_daemon_serves(setup: &Setup, version: &str, log: &str) -> (Child, bool) {
     let child = Spawn::background(setup.root.program(&v(version), DAEMON))

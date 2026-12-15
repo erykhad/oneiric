@@ -69,6 +69,8 @@ CREATE TABLE IF NOT EXISTS events (
 );
 ";
 
+const INSERT_EVENT: &str = "INSERT INTO events (recorded_at, payload) VALUES (?1, ?2)";
+
 impl Store {
     /// Open or create the database at `path`.
     #[allow(clippy::disallowed_methods)] // this is the one sanctioned place
@@ -127,8 +129,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         let mut seqs = Vec::with_capacity(events.len());
         {
-            let mut insert =
-                tx.prepare_cached("INSERT INTO events (recorded_at, payload) VALUES (?1, ?2)")?;
+            let mut insert = tx.prepare_cached(INSERT_EVENT)?;
             for event in events {
                 let payload = serde_json::to_string(event).map_err(StoreError::Encode)?;
                 insert.execute(params![to_i64(recorded_at.as_millis()), payload])?;
@@ -137,6 +138,19 @@ impl Store {
         }
         tx.commit()?;
         Ok(seqs)
+    }
+
+    /// Prove the database takes an append, changing nothing: insert a row
+    /// into the event log with the statement [`Store::append`] uses, in a
+    /// transaction that is rolled back. A migration that leaves reads
+    /// working but breaks appends (a trigger, a constraint, a read-only
+    /// file) fails here rather than on the first command.
+    pub fn probe_write(&mut self) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.prepare_cached(INSERT_EVENT)?
+            .execute(params![0_i64, "{\"write_probe\":true}"])?;
+        tx.rollback()?;
+        Ok(())
     }
 
     /// Events with `seq > after`, oldest first, at most `limit` of them.
@@ -481,6 +495,17 @@ pub mod testing {
         store.conn.execute(
             "INSERT INTO events (recorded_at, payload) VALUES (1, '{\"not\":\"an event\"}')",
             [],
+        )?;
+        Ok(())
+    }
+
+    /// Make every append fail while reads keep working, standing in for a
+    /// migration that broke the event log's writes.
+    pub fn refuse_appends(db: &Path) -> Result<(), StoreError> {
+        let store = Store::open(db)?;
+        store.conn.execute_batch(
+            "CREATE TRIGGER no_append BEFORE INSERT ON events \
+             BEGIN SELECT RAISE(ABORT, 'broken by a migration'); END",
         )?;
         Ok(())
     }
@@ -984,5 +1009,35 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn refuse_appends(store: &Store) {
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER no_append BEFORE INSERT ON events \
+                 BEGIN SELECT RAISE(ABORT, 'broken by a migration'); END",
+            )
+            .unwrap();
+    }
+
+    /// Re-check finding 2: a migration can leave reads working and break
+    /// every append; the trial must find out before it reports ready.
+    #[test]
+    fn the_write_probe_fails_when_appends_are_refused() {
+        let mut store = Store::open_in_memory().unwrap();
+        refuse_appends(&store);
+        assert!(store.probe_write().is_err());
+    }
+
+    #[test]
+    fn the_write_probe_leaves_no_trace() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.probe_write().unwrap();
+        assert_eq!(store.latest_seq().unwrap(), 0);
+        let seqs = store
+            .append(Timestamp::from_millis(1), &[created(1)])
+            .unwrap();
+        assert_eq!(seqs, vec![1], "the probe used up a sequence number");
     }
 }

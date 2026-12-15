@@ -203,6 +203,24 @@ fn a_trial_that_cannot_replay_the_log_never_reports_ready() {
     );
 }
 
+/// Re-check finding 2: a trial whose state takes no appends (a migration
+/// broke them) must not report ready.
+#[test]
+fn a_trial_that_cannot_append_never_reports_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    oneiric_store::testing::refuse_appends(&state.join("state.sqlite")).unwrap();
+    let (child, trial) = start_trial(dir.path(), &["--trial-commit-timeout-secs", "1"]);
+    assert!(exits_on_its_own(child));
+    assert!(
+        !trial.join(READY_FILE).exists(),
+        "a trial that cannot append reported ready"
+    );
+    let log = std::fs::read_to_string(dir.path().join("daemon.log")).unwrap();
+    assert!(log.contains("broken by a migration"), "{log}");
+}
+
 /// Re-review finding 8: a trial runs only for the update that fenced the
 /// state.
 #[test]
