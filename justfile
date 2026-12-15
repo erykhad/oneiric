@@ -10,11 +10,11 @@ default:
 check *args:
     cargo fmt --all --check
     cargo clippy --all-targets {{ if args == "" { "--workspace" } else { args } }} -- -D warnings
-    cargo nextest run {{ if args == "" { "--workspace" } else { args } }}
+    cargo nextest run --no-tests=warn {{ if args == "" { "--workspace" } else { args } }}
 
 # Run tests through nextest, e.g. `just test -p oneiric-core decide`.
 test *args:
-    cargo nextest run {{ args }}
+    cargo nextest run --no-tests=warn {{ args }}
 
 # Format everything.
 fmt:

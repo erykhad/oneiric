@@ -80,9 +80,15 @@ enum Request {
 pub struct EngineHandle {
     requests: mpsc::Sender<Request>,
     events: broadcast::Sender<CommittedEvent>,
+    log_id: std::sync::Arc<str>,
 }
 
 impl EngineHandle {
+    /// Identity of the event log; sequence numbers only mean something with it.
+    pub fn log_id(&self) -> &str {
+        &self.log_id
+    }
+
     pub async fn execute(&self, command: Command) -> Result<Vec<CommittedEvent>, EngineError> {
         let (reply, rx) = oneshot::channel();
         self.call(Request::Execute { command, reply }, rx).await?
@@ -128,6 +134,7 @@ impl EngineHandle {
 /// Start the engine thread. It stops when every handle is dropped.
 pub fn spawn(store: Store, clock: impl Clock) -> Result<EngineHandle, EngineError> {
     let state = store.load_state()?;
+    let log_id: std::sync::Arc<str> = store.log_id().into();
     let (requests, mut rx) = mpsc::channel::<Request>(256);
     let (events, _) = broadcast::channel(1_024);
     let publisher = events.clone();
@@ -148,7 +155,11 @@ pub fn spawn(store: Store, clock: impl Clock) -> Result<EngineHandle, EngineErro
         })
         .map_err(|_| EngineError::Stopped)?;
 
-    Ok(EngineHandle { requests, events })
+    Ok(EngineHandle {
+        requests,
+        events,
+        log_id,
+    })
 }
 
 struct Actor<C> {

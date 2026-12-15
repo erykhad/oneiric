@@ -29,9 +29,14 @@ pub struct StoredEvent {
 
 pub struct Store {
     conn: Connection,
+    log_id: String,
 }
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS events (
     seq         INTEGER PRIMARY KEY AUTOINCREMENT,
     recorded_at INTEGER NOT NULL,
@@ -55,7 +60,20 @@ impl Store {
 
     fn init(conn: Connection) -> Result<Self, StoreError> {
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn })
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('log_id', ?1)",
+            params![new_log_id()],
+        )?;
+        let log_id = conn.query_row("SELECT value FROM meta WHERE key = 'log_id'", [], |row| {
+            row.get(0)
+        })?;
+        Ok(Self { conn, log_id })
+    }
+
+    /// Identifies this event log. Assigned when the database is created and
+    /// never changed, so a sequence number is meaningful only with its log id.
+    pub fn log_id(&self) -> &str {
+        &self.log_id
     }
 
     /// Append events atomically; returns their sequence numbers in order.
@@ -132,6 +150,22 @@ impl Store {
     }
 }
 
+/// A random 128-bit id in hex. `RandomState` is seeded from the OS, so no extra
+/// dependency is needed for an identifier that only has to be unique.
+fn new_log_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let half = || {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        );
+        hasher.finish()
+    };
+    format!("{:016x}{:016x}", half(), half())
+}
+
 // SQLite integers are i64; sequence numbers and timestamps are never negative.
 fn to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
@@ -170,6 +204,14 @@ mod tests {
     }
 
     #[test]
+    fn each_new_log_gets_its_own_id() {
+        let a = Store::open_in_memory().unwrap();
+        let b = Store::open_in_memory().unwrap();
+        assert_eq!(a.log_id().len(), 32);
+        assert_ne!(a.log_id(), b.log_id());
+    }
+
+    #[test]
     fn read_after_returns_only_later_events() {
         let mut store = Store::open_in_memory().unwrap();
         store
@@ -199,7 +241,13 @@ mod tests {
                 .append(Timestamp::from_millis(1), &[created(5)])
                 .unwrap();
         }
+        let original_log_id = Store::open(&path).unwrap().log_id().to_owned();
         let reopened = Store::open(&path).unwrap();
+        assert_eq!(
+            reopened.log_id(),
+            original_log_id,
+            "log id must survive reopening"
+        );
         let state = reopened.load_state().unwrap();
         assert!(state.threads.contains_key(&ThreadId::new(5)));
         drop(reopened);

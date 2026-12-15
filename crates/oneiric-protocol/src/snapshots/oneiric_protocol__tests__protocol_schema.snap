@@ -1,5 +1,6 @@
 ---
 source: crates/oneiric-protocol/src/lib.rs
+assertion_line: 164
 expression: json_schema()
 ---
 {
@@ -57,13 +58,20 @@ expression: json_schema()
           "client_name": {
             "type": "string"
           },
+          "log_id": {
+            "description": "The log `resume_after` refers to, from an earlier `welcome`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "protocol_version": {
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
           },
           "resume_after": {
-            "description": "Replay events with a sequence number greater than this.",
+            "description": "`None`: live events only. `Some(0)`: the whole log, then live.\n`Some(n)`: events after `n` in the log named by `log_id`.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -176,10 +184,18 @@ expression: json_schema()
             "minimum": 0,
             "type": "integer"
           },
+          "log_id": {
+            "description": "Identity of the daemon's event log.",
+            "type": "string"
+          },
           "protocol_version": {
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "reset": {
+            "description": "The client's resume point did not belong to this log. Discard all\nstate; the daemon replays the log from the start.",
+            "type": "boolean"
           },
           "type": {
             "const": "welcome",
@@ -189,7 +205,9 @@ expression: json_schema()
         "required": [
           "type",
           "protocol_version",
-          "latest_seq"
+          "log_id",
+          "latest_seq",
+          "reset"
         ],
         "type": "object"
       },

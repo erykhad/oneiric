@@ -53,13 +53,29 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
 
 ## Resume
 
-A client sends the last `seq` it saw in `hello.resume_after`. The server
+Every event log has a `log_id`, assigned when the database is created. A
+client sends the `log_id` and the last `seq` it saw in `hello`. The server
 subscribes to live events first, then replays the log after that `seq` in
 batches, then streams live events, skipping anything already sent. A lagging
 connection catches up from the store the same way.
 
+The server trusts a resume point only if it names its own log and does not run
+past the end of it. Otherwise (the state directory was wiped, the last commits
+were lost, or the client last talked to another daemon) `welcome.reset` is
+true and the whole log is replayed; the client discards what it had.
+`resume_after: 0` asks for the whole log; no `resume_after` means live only.
+
+## Local only, for now
+
+`oneiricd` binds to 127.0.0.1, and that alone does not keep web pages out:
+browsers let any site open a WebSocket to loopback, and DNS rebinding arrives
+with a foreign `Host`. So the server refuses (403) every upgrade that carries
+an `Origin` header or a non-loopback `Host`. Real clients (the desktop app,
+tests) send neither.
+
 ## Not built yet
 
-Pairing and scoped auth (the daemon must stay on 127.0.0.1 until they exist),
+Pairing, per-install tokens and scoped auth (the daemon must stay on 127.0.0.1
+until they exist),
 the outbox and effect worker, persisted projections, provider turns, git,
 terminals, and auto-starting the daemon from the desktop app.

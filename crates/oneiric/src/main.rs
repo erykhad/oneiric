@@ -10,7 +10,7 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{App, Bounds, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
-use oneiric_client::Client;
+use oneiric_client::{Client, Resume};
 use oneiric_protocol::ServerMessage;
 use oneiric_ui::view_model::{ConnectionStatus, ThreadListModel};
 use oneiric_ui::views::ThreadListView;
@@ -105,7 +105,8 @@ fn start_connection_thread(url: String, updates: mpsc::UnboundedSender<Update>) 
 }
 
 async fn connection_loop(url: String, updates: mpsc::UnboundedSender<Update>) {
-    let mut resume_after = None;
+    // First connection loads the whole log; later ones resume where we left off.
+    let mut resume = Resume::FromStart;
     loop {
         if updates
             .send(Update::Status(ConnectionStatus::Connecting))
@@ -113,22 +114,20 @@ async fn connection_loop(url: String, updates: mpsc::UnboundedSender<Update>) {
         {
             return;
         }
-        match Client::connect(&url, "oneiric-desktop", resume_after).await {
+        match Client::connect(&url, "oneiric-desktop", resume.clone()).await {
             Ok((mut client, welcome)) => {
+                // On reset the view-model drops its rows before the replay arrives.
+                resume = client.resume_point();
                 let _ = updates.send(Update::Message(ServerMessage::Welcome {
                     protocol_version: welcome.protocol_version,
+                    log_id: welcome.log_id,
                     latest_seq: welcome.latest_seq,
+                    reset: welcome.reset,
                 }));
-                // First connection: fetch the whole log so the list is complete.
-                if resume_after.is_none() {
-                    drop(client);
-                    resume_after = Some(0);
-                    continue;
-                }
                 loop {
                     match client.next_message().await {
                         Ok(message) => {
-                            resume_after = Some(client.last_seq);
+                            resume = client.resume_point();
                             if updates.send(Update::Message(message)).is_err() {
                                 return;
                             }

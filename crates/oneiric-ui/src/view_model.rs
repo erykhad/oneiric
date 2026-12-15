@@ -61,7 +61,14 @@ impl ThreadListModel {
 
     pub fn apply(&mut self, message: &ServerMessage) {
         match message {
-            ServerMessage::Welcome { .. } => self.status = ConnectionStatus::Connected,
+            ServerMessage::Welcome { reset, .. } => {
+                if *reset {
+                    // Our rows came from a log the daemon no longer has.
+                    self.rows.clear();
+                    self.last_rejection = None;
+                }
+                self.status = ConnectionStatus::Connected;
+            }
             ServerMessage::Accepted { .. } => self.last_rejection = None,
             ServerMessage::Rejected { reason, .. } => self.last_rejection = Some(reason.clone()),
             ServerMessage::Error { message } => {
@@ -98,7 +105,9 @@ impl ThreadListModel {
         let mut model = Self::default();
         model.apply(&ServerMessage::Welcome {
             protocol_version: oneiric_protocol::PROTOCOL_VERSION,
+            log_id: "fixture".into(),
             latest_seq: count,
+            reset: false,
         });
         for id in 1..=count {
             model.apply(&ServerMessage::Event {
@@ -144,6 +153,18 @@ mod tests {
         ));
         let titles: Vec<&str> = model.rows().iter().map(|r| r.title.as_str()).collect();
         assert_eq!(titles, ["t1", "renamed", "t3"]);
+    }
+
+    #[test]
+    fn a_reset_welcome_discards_all_rows() {
+        let mut model = ThreadListModel::fixture(3);
+        model.apply(&ServerMessage::Welcome {
+            protocol_version: oneiric_protocol::PROTOCOL_VERSION,
+            log_id: "new-log".into(),
+            latest_seq: 0,
+            reset: true,
+        });
+        assert!(model.rows().is_empty());
     }
 
     #[test]

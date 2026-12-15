@@ -1,10 +1,16 @@
 //! Wire protocol between `oneiricd` and its clients (desktop, iOS, tests).
 //!
 //! Messages are JSON text frames tagged by `type`. Every event carries a
-//! sequence number; a client that reconnects sends the last sequence it saw in
-//! [`ClientMessage::Hello`] and the daemon replays everything after it.
+//! sequence number within an event log, and every log has an id. A client
+//! that reconnects sends the log id and the last sequence it saw in
+//! [`ClientMessage::Hello`]; the daemon replays everything after it. If the
+//! resume point does not belong to the daemon's log (another log, or a
+//! sequence the log no longer reaches, e.g. after the state was wiped), the
+//! daemon answers [`ServerMessage::Welcome`] with `reset: true` and replays the
+//! whole log; the client must discard what it had.
 //!
 //! Changes are additive within a [`PROTOCOL_VERSION`]; anything else bumps it.
+//! Version 1 is unreleased and may still change incompatibly.
 //! The JSON Schema from [`json_schema`] is the contract for non-Rust clients
 //! and is snapshot-tested, so any change shows up in review.
 
@@ -22,8 +28,11 @@ pub enum ClientMessage {
     Hello {
         protocol_version: u32,
         client_name: String,
-        /// Replay events with a sequence number greater than this.
+        /// `None`: live events only. `Some(0)`: the whole log, then live.
+        /// `Some(n)`: events after `n` in the log named by `log_id`.
         resume_after: Option<u64>,
+        /// The log `resume_after` refers to, from an earlier `welcome`.
+        log_id: Option<String>,
     },
     Command {
         request_id: u64,
@@ -37,7 +46,12 @@ pub enum ClientMessage {
 pub enum ServerMessage {
     Welcome {
         protocol_version: u32,
+        /// Identity of the daemon's event log.
+        log_id: String,
         latest_seq: u64,
+        /// The client's resume point did not belong to this log. Discard all
+        /// state; the daemon replays the log from the start.
+        reset: bool,
     },
     Accepted {
         request_id: u64,
@@ -157,10 +171,11 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             client_name: "test".into(),
             resume_after: Some(4),
+            log_id: Some("abc".into()),
         };
         assert_eq!(
             serde_json::to_string(&hello).unwrap(),
-            r#"{"type":"hello","protocol_version":1,"client_name":"test","resume_after":4}"#
+            r#"{"type":"hello","protocol_version":1,"client_name":"test","resume_after":4,"log_id":"abc"}"#
         );
     }
 

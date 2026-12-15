@@ -2,16 +2,25 @@
 //!
 //! One connection = one client. The first frame must be
 //! [`ClientMessage::Hello`]; the server answers with
-//! [`ServerMessage::Welcome`], replays events after `resume_after`, then
+//! [`ServerMessage::Welcome`], replays events after the resume point (see
+//! [`start_point`]), then
 //! streams live events and handles commands until the socket closes.
 //!
 //! Binds to loopback by default. Pairing and scoped auth for remote clients
 //! are not implemented yet; do not expose this port beyond 127.0.0.1.
+//!
+//! Loopback binding does not keep web pages out: browsers let any site open
+//! a WebSocket to 127.0.0.1, and DNS rebinding arrives with a foreign `Host`.
+//! So every upgrade carrying an `Origin` header (all browsers send one) or a
+//! non-loopback `Host` is refused with 403.
+
+use std::net::IpAddr;
 
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::response::Response;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use oneiric_engine::{CommittedEvent, EngineHandle};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireEvent};
@@ -30,12 +39,70 @@ pub async fn serve(listener: TcpListener, engine: EngineHandle) -> std::io::Resu
     axum::serve(listener, router(engine)).await
 }
 
-async fn upgrade(ws: WebSocketUpgrade, State(engine): State<EngineHandle>) -> Response {
+async fn upgrade(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    State(engine): State<EngineHandle>,
+) -> Response {
+    if let Err(reason) = check_local_request(&headers) {
+        tracing::warn!(reason, "refused websocket upgrade");
+        return (StatusCode::FORBIDDEN, reason).into_response();
+    }
     ws.on_upgrade(move |socket| async move {
         if let Err(err) = Connection::new(socket, engine).run().await {
             tracing::debug!(%err, "connection closed with error");
         }
     })
+}
+
+/// Where to start streaming for a client, and whether it must reset.
+///
+/// Returns `(last_sent, reset)`: events after `last_sent` are replayed. A
+/// resume point is trusted only if it names this log and does not run past
+/// its end; anything else (wiped state, lost commits, another daemon) resets
+/// the client and replays from the start.
+pub fn start_point(
+    resume_after: Option<u64>,
+    client_log_id: Option<&str>,
+    log_id: &str,
+    latest_seq: u64,
+) -> (u64, bool) {
+    match resume_after {
+        None => (latest_seq, false),
+        Some(0) => (0, false),
+        Some(seq) if client_log_id == Some(log_id) && seq <= latest_seq => (seq, false),
+        Some(_) => (0, true),
+    }
+}
+
+/// Accept only requests a local, non-browser client would make.
+fn check_local_request(headers: &HeaderMap) -> Result<(), &'static str> {
+    if headers.contains_key(header::ORIGIN) {
+        return Err("browser origins may not connect to oneiricd");
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .ok_or("missing Host header")?;
+    if is_loopback_host(host) {
+        Ok(())
+    } else {
+        Err("Host must be a loopback address")
+    }
+}
+
+/// True for `localhost`, `127.x.x.x` and `[::1]`, with or without a port.
+fn is_loopback_host(host: &str) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split_once(']').map_or(rest, |(inside, _)| inside)
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) if port.chars().all(|c| c.is_ascii_digit()) => name,
+            _ => host,
+        }
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 #[derive(Debug)]
@@ -73,7 +140,7 @@ impl Connection {
     }
 
     async fn run(mut self) -> Result<(), ConnectionError> {
-        let resume_after = self.handshake().await?;
+        let (resume_after, client_log_id) = self.handshake().await?;
         // Subscribe before reading the backlog so no event falls in between.
         let mut live = self.engine.subscribe();
         let latest_seq = self
@@ -81,12 +148,17 @@ impl Connection {
             .latest_seq()
             .await
             .map_err(ConnectionError::Engine)?;
+        let log_id = self.engine.log_id().to_owned();
+        let (last_sent, reset) =
+            start_point(resume_after, client_log_id.as_deref(), &log_id, latest_seq);
         self.send(&ServerMessage::Welcome {
             protocol_version: PROTOCOL_VERSION,
+            log_id,
             latest_seq,
+            reset,
         })
         .await?;
-        self.last_sent = resume_after.unwrap_or(latest_seq);
+        self.last_sent = last_sent;
         self.catch_up().await?;
 
         loop {
@@ -110,7 +182,7 @@ impl Connection {
         }
     }
 
-    async fn handshake(&mut self) -> Result<Option<u64>, ConnectionError> {
+    async fn handshake(&mut self) -> Result<(Option<u64>, Option<String>), ConnectionError> {
         let text = loop {
             match self.socket.recv().await {
                 Some(Ok(Message::Text(text))) => break text,
@@ -123,8 +195,9 @@ impl Connection {
             Ok(ClientMessage::Hello {
                 protocol_version,
                 resume_after,
+                log_id,
                 ..
-            }) if protocol_version == PROTOCOL_VERSION => Ok(resume_after),
+            }) if protocol_version == PROTOCOL_VERSION => Ok((resume_after, log_id)),
             Ok(ClientMessage::Hello {
                 protocol_version, ..
             }) => {
@@ -215,5 +288,47 @@ impl Connection {
             .send(Message::Text(text.into()))
             .await
             .map_err(ConnectionError::Socket)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_loopback_host, start_point};
+
+    #[test]
+    fn resume_points_are_trusted_only_within_the_same_log() {
+        assert_eq!(start_point(None, None, "log", 7), (7, false));
+        assert_eq!(start_point(Some(0), None, "log", 7), (0, false));
+        assert_eq!(start_point(Some(3), Some("log"), "log", 7), (3, false));
+        assert_eq!(start_point(Some(7), Some("log"), "log", 7), (7, false));
+        // Past the end of the log: state was wiped or commits were lost.
+        assert_eq!(start_point(Some(8), Some("log"), "log", 7), (0, true));
+        // Another log, or no log id at all.
+        assert_eq!(start_point(Some(3), Some("other"), "log", 7), (0, true));
+        assert_eq!(start_point(Some(3), None, "log", 7), (0, true));
+    }
+
+    #[test]
+    fn loopback_hosts_are_recognised() {
+        for host in [
+            "localhost",
+            "LOCALHOST:7878",
+            "127.0.0.1",
+            "127.0.0.1:7878",
+            "[::1]:7878",
+            "[::1]",
+        ] {
+            assert!(is_loopback_host(host), "{host} should be loopback");
+        }
+        for host in [
+            "evil.example",
+            "evil.example:7878",
+            "192.168.1.5:7878",
+            "localhost.evil.example",
+            "[2001:db8::1]:80",
+            "",
+        ] {
+            assert!(!is_loopback_host(host), "{host} should not be loopback");
+        }
     }
 }

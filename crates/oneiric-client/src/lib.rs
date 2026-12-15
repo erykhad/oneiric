@@ -1,7 +1,9 @@
 //! Client side of the oneiric protocol.
 //!
-//! [`Client::connect`] performs the hello/welcome handshake and, given the last
-//! sequence number the caller saw, makes the daemon replay what it missed.
+//! [`Client::connect`] performs the hello/welcome handshake. Pass a
+//! [`Resume`] point from an earlier connection ([`Client::resume_point`]) to
+//! have the daemon replay what was missed. If the daemon cannot honour it, the
+//! returned [`Welcome`] has `reset` set and the caller must discard its state.
 
 use futures_util::{SinkExt, StreamExt};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireCommand};
@@ -23,19 +25,35 @@ pub enum ClientError {
     Closed,
 }
 
+/// Where a new connection should start in the daemon's event log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resume {
+    /// Only events committed after connecting.
+    LiveOnly,
+    /// The whole log, then live events.
+    FromStart,
+    /// Events after `seq` in the log `log_id`, then live events.
+    After { log_id: String, seq: u64 },
+}
+
 pub struct Client {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     next_request_id: u64,
-    /// Sequence number of the newest event received; pass it to the next
-    /// [`Client::connect`] to resume.
+    /// Identity of the daemon's event log, from the handshake.
+    pub log_id: String,
+    /// Sequence number of the newest event received.
     pub last_seq: u64,
 }
 
 /// What the daemon reported when the connection opened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Welcome {
     pub protocol_version: u32,
+    pub log_id: String,
     pub latest_seq: u64,
+    /// The resume point was not honoured: discard local state; the daemon
+    /// replays the log from the start.
+    pub reset: bool,
 }
 
 impl Client {
@@ -43,39 +61,62 @@ impl Client {
     pub async fn connect(
         url: &str,
         client_name: &str,
-        resume_after: Option<u64>,
+        resume: Resume,
     ) -> Result<(Self, Welcome), ClientError> {
         let (socket, _) = connect_async(url).await?;
+        let (resume_after, resume_log_id) = match &resume {
+            Resume::LiveOnly => (None, None),
+            Resume::FromStart => (Some(0), None),
+            Resume::After { log_id, seq } => (Some(*seq), Some(log_id.clone())),
+        };
         let mut client = Self {
             socket,
             next_request_id: 1,
-            last_seq: resume_after.unwrap_or(0),
+            log_id: String::new(),
+            last_seq: 0,
         };
         client
             .send(&ClientMessage::Hello {
                 protocol_version: PROTOCOL_VERSION,
                 client_name: client_name.to_owned(),
                 resume_after,
+                log_id: resume_log_id,
             })
             .await?;
         match client.next_message().await? {
             ServerMessage::Welcome {
                 protocol_version,
+                log_id,
                 latest_seq,
+                reset,
             } => {
-                if resume_after.is_none() {
-                    client.last_seq = latest_seq;
-                }
+                client.log_id.clone_from(&log_id);
+                client.last_seq = match resume {
+                    _ if reset => 0,
+                    Resume::LiveOnly => latest_seq,
+                    Resume::FromStart => 0,
+                    Resume::After { seq, .. } => seq,
+                };
                 Ok((
                     client,
                     Welcome {
                         protocol_version,
+                        log_id,
                         latest_seq,
+                        reset,
                     },
                 ))
             }
             ServerMessage::Error { message } => Err(ClientError::Refused(message)),
             other => Err(ClientError::Unexpected(Box::new(other))),
+        }
+    }
+
+    /// Where a reconnect should resume to miss nothing.
+    pub fn resume_point(&self) -> Resume {
+        Resume::After {
+            log_id: self.log_id.clone(),
+            seq: self.last_seq,
         }
     }
 

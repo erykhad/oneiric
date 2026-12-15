@@ -35,10 +35,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest
-      - name: clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: tests
-        run: cargo nextest run --workspace --locked --profile ci
+          tool: cargo-nextest,just
+      # The recipes don't pass --locked; fail here if Cargo.lock is stale.
+      - name: lockfile is current
+        run: cargo fetch --locked
+      # Run the same recipe agents run, so a broken recipe fails CI too.
+      - name: just check
+        run: just check
       - name: build gallery with capture
         run: cargo build --locked -p oneiric-ui --bin gallery --features capture
