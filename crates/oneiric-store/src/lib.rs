@@ -4,10 +4,15 @@
 //! it on open. Persisted projections, command receipts and the outbox join it
 //! in the same transaction as they are needed.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use oneiric_core::{Event, State, Timestamp};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
+
+/// The schema this build writes, kept in SQLite's `user_version`. Bump it with
+/// every migration. A database from a newer build is refused rather than
+/// misread; the updater restores a snapshot instead of migrating down.
+pub const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -17,6 +22,18 @@ pub enum StoreError {
     Payload { seq: u64, source: serde_json::Error },
     #[error("could not encode event: {0}")]
     Encode(serde_json::Error),
+    #[error("database schema {found} is newer than this build supports ({supported})")]
+    NewerSchema { found: u32, supported: u32 },
+    #[error("snapshot {} already exists; snapshots are never overwritten", .0.display())]
+    SnapshotExists(PathBuf),
+    #[error("database {} does not exist", .0.display())]
+    Missing(PathBuf),
+    #[error("{action} {}: {source}", path.display())]
+    Io {
+        action: &'static str,
+        path: PathBuf,
+        source: std::io::Error,
+    },
 }
 
 /// An event as committed, with its position in the log.
@@ -59,7 +76,17 @@ impl Store {
     }
 
     fn init(conn: Connection) -> Result<Self, StoreError> {
+        let found: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if found > SCHEMA_VERSION {
+            return Err(StoreError::NewerSchema {
+                found,
+                supported: SCHEMA_VERSION,
+            });
+        }
         conn.execute_batch(SCHEMA)?;
+        if found < SCHEMA_VERSION {
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
         conn.execute(
             "INSERT OR IGNORE INTO meta (key, value) VALUES ('log_id', ?1)",
             params![new_log_id()],
@@ -74,6 +101,13 @@ impl Store {
     /// never changed, so a sequence number is meaningful only with its log id.
     pub fn log_id(&self) -> &str {
         &self.log_id
+    }
+
+    /// The schema version recorded in the database.
+    pub fn schema_version(&self) -> Result<u32, StoreError> {
+        Ok(self
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))?)
     }
 
     /// Append events atomically; returns their sequence numbers in order.
@@ -148,6 +182,74 @@ impl Store {
             }
         }
     }
+}
+
+/// Copy the database at `db` into a new, self-contained file at `dest` with
+/// `VACUUM INTO`. Committed writes still in the WAL are included. Nothing is
+/// migrated, and `dest` must not exist: one snapshot per update, never
+/// overwritten, so a retried update cannot replace the good copy.
+pub fn snapshot(db: &Path, dest: &Path) -> Result<(), StoreError> {
+    if dest.exists() {
+        return Err(StoreError::SnapshotExists(dest.to_owned()));
+    }
+    if !db.is_file() {
+        return Err(StoreError::Missing(db.to_owned()));
+    }
+    #[allow(clippy::disallowed_methods)] // a raw open: no schema init on a snapshot source
+    let conn = Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let dest_text = dest.to_str().ok_or_else(|| StoreError::Io {
+        action: "snapshot to",
+        path: dest.to_owned(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "path is not UTF-8"),
+    })?;
+    conn.execute("VACUUM INTO ?1", params![dest_text])?;
+    Ok(())
+}
+
+/// Replace the database at `db` with the snapshot at `snapshot`. No process
+/// may have `db` open. The WAL and shared-memory files are removed first so
+/// none of their frames are replayed over the restored file. The snapshot is
+/// kept.
+pub fn restore(snapshot: &Path, db: &Path) -> Result<(), StoreError> {
+    let io = |action, path: &Path| {
+        let path = path.to_owned();
+        move |source| StoreError::Io {
+            action,
+            path,
+            source,
+        }
+    };
+    if !snapshot.is_file() {
+        return Err(StoreError::Missing(snapshot.to_owned()));
+    }
+    for suffix in ["-wal", "-shm"] {
+        let side = sidecar(db, suffix);
+        match std::fs::remove_file(&side) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(io("removing", &side)(err)),
+        }
+    }
+    let staging = sidecar(db, "-restore");
+    std::fs::copy(snapshot, &staging).map_err(io("copying snapshot to", &staging))?;
+    // Windows flushes only handles opened for writing.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&staging)
+        .and_then(|file| file.sync_all())
+        .map_err(io("syncing", &staging))?;
+    std::fs::rename(&staging, db).map_err(io("replacing", db))?;
+    Ok(())
+}
+
+/// `state.sqlite` plus a suffix, e.g. `state.sqlite-wal`.
+fn sidecar(db: &Path, suffix: &str) -> PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 /// A random 128-bit id in hex. `RandomState` is seeded from the OS, so no extra
@@ -251,6 +353,114 @@ mod tests {
         let state = reopened.load_state().unwrap();
         assert!(state.threads.contains_key(&ThreadId::new(5)));
         drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "oneiric-store-{name}-{}-{}",
+            std::process::id(),
+            new_log_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_new_database_records_the_schema_version() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn opening_a_database_from_a_newer_schema_fails() {
+        let dir = temp_dir("newer");
+        let path = dir.join("state.sqlite");
+        drop(Store::open(&path).unwrap());
+        {
+            #[allow(clippy::disallowed_methods)]
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        match Store::open(&path) {
+            Err(StoreError::NewerSchema { found, supported }) => {
+                assert_eq!(found, SCHEMA_VERSION + 1);
+                assert_eq!(supported, SCHEMA_VERSION);
+            }
+            other => panic!("expected NewerSchema, got {:?}", other.map(|_| ())),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restoring_a_snapshot_discards_later_writes() {
+        let dir = temp_dir("restore");
+        let path = dir.join("state.sqlite");
+        let snapshot_path = dir.join("snapshot.sqlite");
+        let log_id = {
+            let mut store = Store::open(&path).unwrap();
+            store
+                .append(Timestamp::from_millis(1), &[created(1)])
+                .unwrap();
+            store.log_id().to_owned()
+        };
+        snapshot(&path, &snapshot_path).unwrap();
+        {
+            let mut store = Store::open(&path).unwrap();
+            store
+                .append(Timestamp::from_millis(2), &[created(2)])
+                .unwrap();
+        }
+        restore(&snapshot_path, &path).unwrap();
+        assert!(!sidecar(&path, "-wal").exists());
+        assert!(!sidecar(&path, "-shm").exists());
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.latest_seq().unwrap(), 1);
+        assert_eq!(store.log_id(), log_id);
+        assert!(snapshot_path.exists(), "restore keeps the snapshot");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_snapshot_includes_writes_still_in_the_wal() {
+        let dir = temp_dir("wal");
+        let path = dir.join("state.sqlite");
+        let snapshot_path = dir.join("snapshot.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        store
+            .append(Timestamp::from_millis(1), &[created(1), created(2)])
+            .unwrap();
+        // The writer is still open, so the events have not been checkpointed.
+        snapshot(&path, &snapshot_path).unwrap();
+        drop(store);
+        restore(&snapshot_path, &path).unwrap();
+        assert_eq!(Store::open(&path).unwrap().latest_seq().unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_snapshot_never_overwrites_an_existing_file() {
+        let dir = temp_dir("overwrite");
+        let path = dir.join("state.sqlite");
+        let snapshot_path = dir.join("snapshot.sqlite");
+        drop(Store::open(&path).unwrap());
+        std::fs::write(&snapshot_path, b"earlier snapshot").unwrap();
+        assert!(matches!(
+            snapshot(&path, &snapshot_path),
+            Err(StoreError::SnapshotExists(_))
+        ));
+        assert_eq!(std::fs::read(&snapshot_path).unwrap(), b"earlier snapshot");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshotting_a_missing_database_fails_without_creating_it() {
+        let dir = temp_dir("missing");
+        let path = dir.join("state.sqlite");
+        assert!(snapshot(&path, &dir.join("snapshot.sqlite")).is_err());
+        assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
