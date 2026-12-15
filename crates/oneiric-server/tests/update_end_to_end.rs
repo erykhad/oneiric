@@ -377,3 +377,26 @@ fn an_update_without_a_pid_aborts_while_the_daemon_runs() {
         v("0.1.0")
     );
 }
+
+/// Re-review finding 4: the trial's gate holds until the engine has
+/// replayed the log. A version that cannot read the log is rolled back,
+/// not committed and then left dead.
+#[test]
+fn a_version_that_cannot_replay_the_log_is_rolled_back() {
+    let mut setup = setup();
+    let old_pid = stop_old_daemon_now(&mut setup);
+    oneiric_store::testing::append_undecodable_event(&setup.state_dir.join("state.sqlite"))
+        .unwrap();
+    let mut host = KeepingHost { kept: Vec::new() };
+
+    let outcome = apply::apply(&setup.root, &mut host, &setup.request(old_pid)).unwrap();
+
+    let ApplyOutcome::RolledBack { reason, .. } = outcome else {
+        panic!("expected a rollback, got {outcome:?}");
+    };
+    assert!(reason.contains("exited before it was ready"), "{reason}");
+    assert_eq!(
+        setup.root.read_pointer().unwrap().unwrap().current,
+        v("0.1.0")
+    );
+}

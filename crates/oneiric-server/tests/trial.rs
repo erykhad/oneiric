@@ -42,13 +42,33 @@ fn probe(addr: &str, wait: Duration) -> Option<String> {
     })
 }
 
+/// Fence the state for update `u1`, as the updater does before it starts
+/// the trial for that update.
+fn fence(dir: &Path, update_id: &str) {
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("state.sqlite.updating"), update_id).unwrap();
+}
+
+/// A trial for update `u1` on a state fenced for it.
 fn start_trial(dir: &Path, extra: &[&str]) -> (oneiric_process::Child, PathBuf) {
+    fence(dir, "u1");
+    start_trial_for(dir, "u1", extra)
+}
+
+/// A trial for `update_id`, whatever the fence says.
+fn start_trial_for(
+    dir: &Path,
+    update_id: &str,
+    extra: &[&str],
+) -> (oneiric_process::Child, PathBuf) {
     let trial = dir.join("trial");
     std::fs::create_dir_all(&trial).unwrap();
     let child = Spawn::background(DAEMON)
         .args(["--state-dir", dir.join("state").to_str().unwrap()])
         .args(["--listen", "127.0.0.1:0"])
         .args(["--trial-dir", trial.to_str().unwrap()])
+        .args(["--update-id", update_id])
         .args(extra.iter().copied())
         .output(Output::AppendTo(dir.join("daemon.log")))
         .start()
@@ -106,6 +126,15 @@ fn wait_until_exited(child: &mut oneiric_process::Child, within: Duration) -> bo
     true
 }
 
+/// Whether `child` exits within a minute; if not, it is killed (it is ours).
+fn exits_on_its_own(mut child: oneiric_process::Child) -> bool {
+    let exited = wait_until_exited(&mut child, Duration::from_secs(60));
+    if !exited {
+        child.kill().unwrap();
+    }
+    exited
+}
+
 fn start_daemon(dir: &Path, log: &str) -> oneiric_process::Child {
     Spawn::background(DAEMON)
         .args(["--state-dir", dir.join("state").to_str().unwrap()])
@@ -150,6 +179,80 @@ fn a_fenced_state_refuses_a_normal_daemon_but_not_the_trial() {
         Duration::from_secs(60)
     ));
     trial.kill().unwrap();
+}
+
+/// Re-review finding 4: the gate must hold until the engine has replayed
+/// the log, or a version that cannot read it is committed and then dies.
+#[test]
+fn a_trial_that_cannot_replay_the_log_never_reports_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    oneiric_store::testing::append_undecodable_event(&state.join("state.sqlite")).unwrap();
+    let (child, trial) = start_trial(dir.path(), &[]);
+    assert!(exits_on_its_own(child));
+    assert!(
+        !trial.join(READY_FILE).exists(),
+        "a trial that cannot load the log reported ready"
+    );
+}
+
+/// Re-review finding 8: a trial runs only for the update that fenced the
+/// state.
+#[test]
+fn a_trial_for_another_update_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    fence(dir.path(), "u1");
+    let (child, trial) = start_trial_for(dir.path(), "u2", &[]);
+    assert!(exits_on_its_own(child));
+    assert!(!trial.join(READY_FILE).exists());
+    let log = std::fs::read_to_string(dir.path().join("daemon.log")).unwrap();
+    assert!(log.contains("u2"), "{log}");
+}
+
+#[test]
+fn a_trial_on_an_unfenced_state_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (child, trial) = start_trial_for(dir.path(), "u1", &[]);
+    assert!(exits_on_its_own(child));
+    assert!(!trial.join(READY_FILE).exists());
+}
+
+/// Re-review finding 8: a daemon started in the gap between the updater
+/// releasing the lock and the trial taking it holds the lock for a moment
+/// before it sees the fence. The trial must wait it out, not fail the
+/// update.
+#[test]
+fn a_trial_waits_out_a_briefly_held_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    fence(dir.path(), "u1");
+    let db = dir.path().join("state").join("state.sqlite");
+    let held = oneiric_store::DbLock::try_acquire(&db).unwrap();
+    let (child, trial) = start_trial_for(dir.path(), "u1", &[]);
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(held);
+    let ready = wait_for(&trial.join(READY_FILE), Duration::from_secs(60));
+    child.kill().unwrap();
+    assert!(ready, "the trial gave up while the lock was briefly held");
+}
+
+/// Re-review finding 5: deleting the lock file under a running daemon
+/// must not let a second daemon onto the same state.
+#[test]
+fn a_running_daemons_lock_file_cannot_be_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = start_daemon(dir.path(), "first.log");
+    let db = dir.path().join("state").join("state.sqlite");
+    assert!(wait_for(&db, Duration::from_secs(60)));
+    let deleted = std::fs::remove_file(oneiric_store::DbLock::lock_path(&db)).is_ok();
+    let mut second = start_daemon(dir.path(), "second.log");
+    let exited = wait_until_exited(&mut second, Duration::from_secs(60));
+    first.kill().unwrap();
+    if !exited {
+        second.kill().unwrap();
+    }
+    assert!(!deleted, "the held lock file was deleted");
+    assert!(exited, "a second daemon ran on the same state");
 }
 
 #[test]

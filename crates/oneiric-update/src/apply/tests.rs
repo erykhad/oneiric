@@ -388,6 +388,8 @@ fn the_trial_gets_the_daemon_arguments_and_a_trial_dir() {
             "127.0.0.1:9999".into(),
             "--trial-dir".into(),
             f.paths().trial_dir("u1").display().to_string(),
+            "--update-id".into(),
+            "u1".into(),
         ]
     );
 }

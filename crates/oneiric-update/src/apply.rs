@@ -566,6 +566,8 @@ impl<H: Host> Run<'_, H> {
         let mut args = self.daemon_args();
         args.push("--trial-dir".into());
         args.push(trial_dir.clone().into());
+        args.push("--update-id".into());
+        args.push(self.record.id.clone().into());
         let program = self.root.program(&self.record.to, DAEMON);
         let log = self.paths.log(&self.record.to);
         let child = self
