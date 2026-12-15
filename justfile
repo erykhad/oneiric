@@ -12,6 +12,12 @@ check *args:
     cargo clippy --all-targets {{ if args == "" { "--workspace" } else { args } }} -- -D warnings
     cargo nextest run --no-tests=warn {{ if args == "" { "--workspace" } else { args } }}
 
+# Clippy and tests for the dev-only features (`automation`, `capture`), as CI runs them.
+check-features:
+    cargo clippy -p oneiric --all-targets --features automation -- -D warnings
+    cargo clippy -p oneiric-ui --all-targets --features capture -- -D warnings
+    cargo nextest run --no-tests=warn -p oneiric --features automation
+
 # Run tests through nextest, e.g. `just test -p oneiric-core decide`.
 test *args:
     cargo nextest run --no-tests=warn {{ args }}
@@ -42,14 +48,15 @@ app:
     cargo run -p oneiric
 
 # Daemon in the background plus the desktop app; the daemon stops when the app exits.
+# The app serves the dev-only automation MCP server on http://127.0.0.1:7879/mcp.
 [windows]
 dev:
-    cargo build -p oneiric-server -p oneiric
+    cargo build -p oneiric-server -p oneiric --features oneiric/automation
     $daemon = Start-Process -PassThru -NoNewWindow -FilePath target/debug/oneiricd.exe -ArgumentList '--state-dir','.dev/state'; try { ./target/debug/oneiric.exe } finally { Stop-Process -Id $daemon.Id }
 
 [unix]
 dev:
-    cargo build -p oneiric-server -p oneiric
+    cargo build -p oneiric-server -p oneiric --features oneiric/automation
     ./target/debug/oneiricd --state-dir .dev/state & daemon=$!; trap "kill $daemon" EXIT; ./target/debug/oneiric
 
 # Supply-chain checks: licenses, advisories, bans (crate boundaries), sources.

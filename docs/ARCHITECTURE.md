@@ -29,10 +29,11 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-provider-replay` | Replaying recorded transcripts as a fake provider | Be used in release paths |
 | `oneiric-engine` | The orchestrator thread; command ordering; publishing | Open sockets, depend on UI |
 | `oneiric-server` | WebSocket protocol, handshake, resume; the `oneiricd` binary | Decide anything itself |
+| `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
 | `oneiric-test-support` | In-process daemon, fixed clock, fixtures | Be a normal dependency |
 | `oneiric-ui` | GPUI views, view-models, the `gallery` binary | Talk to the daemon directly |
-| `oneiric` | The desktop binary and its library: window wiring, connection thread | Hold logic a view-model could |
+| `oneiric` | The desktop binary and its library: window wiring, connection thread, input driver, dev-only automation server | Hold logic a view-model could |
 
 Planned next, each arriving with the slice that needs it: `oneiric-provider-acp`
 (ACP client adapter), `oneiric-git` (git CLI, worktrees, hidden-ref
@@ -106,7 +107,49 @@ true and the whole log is replayed; the client discards what it had.
 browsers let any site open a WebSocket to loopback, and DNS rebinding arrives
 with a foreign `Host`. So the server refuses (403) every upgrade that carries
 an `Origin` header or a non-loopback `Host`. Real clients (the desktop app,
-tests) send neither.
+tests) send neither. The rule lives in `oneiric-loopback` so every HTTP
+surface (also the automation server below) applies the same one.
+
+## Automation surface (dev builds only)
+
+So a coding agent can see and drive the real app, the desktop binary has an
+off-by-default `automation` feature. `just dev` enables it; it then serves an
+MCP server (official Rust SDK `rmcp`, streamable HTTP, stateless, JSON
+responses) at `http://127.0.0.1:7879/mcp` (`--automation-port` overrides the
+port). `.mcp.json` registers it for Claude Code; it exists only while the app
+runs.
+
+| Tool | Does |
+|---|---|
+| `screenshot` | `Window::render_to_image` of the live window; saves `.dev/shots/<name>.png`, returns path and image |
+| `list_elements` | Tagged elements of the last frame: selector, role, label, bounds (logical px) |
+| `click` | Mouse move, down and up at an element's centre, by selector |
+| `type_text` | One keystroke per character into the focused element |
+| `press_keys` | Keystrokes in GPUI notation (`enter`, `ctrl-a backspace`) |
+| `state` | The thread list's view-model as JSON |
+
+Input is real: `oneiric::driver` calls `Window::dispatch_event` and
+`Window::dispatch_keystroke`, the entry points platform input uses, so hit
+testing, hover, focus and key bindings apply. GPUI exposes debug-selector
+bounds only to test contexts, so views tag actionable elements with
+`oneiric_ui::elements::tagged`, which sets the debug selector (for tests)
+and records selector, role, label and painted bounds in the
+`ElementRegistry` global each frame (for the driver). Tool calls cross to
+the GPUI main thread over a channel; the server runs on its own thread.
+
+Security rules:
+
+- Off by default, and `oneiric` refuses to compile with `automation` and
+  without debug assertions, so a release build cannot contain it.
+- Binds 127.0.0.1 only, and refuses (403) any request with an `Origin`
+  header or a non-loopback `Host` (`oneiric-loopback`, as `oneiricd`);
+  rmcp's own Origin validation is enabled as well.
+- No auth: anything local that can reach the port can drive the window and
+  read what it shows. It is for dev builds against `.dev` state only.
+- Screenshot names are restricted to `[A-Za-z0-9_-]{1,64}`, so files land
+  only in `.dev/shots/`.
+- It needs GPUI's `test-support` (for `render_to_image`), which the feature
+  enables through `oneiric-ui/capture`; normal builds stay without it.
 
 ## Not built yet
 

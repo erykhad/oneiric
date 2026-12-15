@@ -12,7 +12,11 @@ a later iOS app are thin clients of its WebSocket protocol.
 - `just test -p <crate> <filter>`: run specific tests. Never run bare `cargo test`.
 - `just gallery <component>`: render a UI component to `.dev/shots/<component>.png`.
   Read the image before claiming a UI change works.
+- `just check-features`: the same checks for the dev-only `automation` and
+  `capture` features (CI runs it). Run it when you touch either.
 - `just dev`: daemon and desktop app against `.dev/state` with no real data.
+  The app serves the dev-only automation MCP server on 127.0.0.1:7879 (see
+  the run-app skill).
 - `just deny`: licenses, advisories and crate-boundary bans.
 
 ## Invariants

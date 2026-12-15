@@ -21,10 +21,16 @@ Prerequisites: Rust via rustup (the pinned toolchain installs itself from
 
 ```
 just check            # fmt, clippy, tests
+just check-features   # clippy and tests for the dev-only features
 just dev              # daemon + desktop app against .dev/state
 just gallery          # render the thread list to .dev/shots/thread-list.png
 just deny             # licenses, advisories, crate-boundary bans
 ```
+
+While `just dev` runs (and only then), the desktop app serves a dev-only MCP
+server at `http://127.0.0.1:7879/mcp` that lets a coding agent screenshot,
+inspect, click and type into the window. `.mcp.json` registers it for Claude
+Code. It is never part of a release build; see `docs/ARCHITECTURE.md`.
 
 ## Where things are
 
