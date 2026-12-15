@@ -13,6 +13,7 @@ use anyhow::{Context, bail};
 use oneiric_update::apply::{self, ApplyOutcome, ApplyRequest, SystemHost};
 use oneiric_update::check::{self, Outcome, Policy};
 use oneiric_update::fetch::Fetcher;
+use oneiric_update::install::{self, InstallError};
 use oneiric_update::layout::InstallRoot;
 use oneiric_update::manifest::{current_target, manifest_url, signature_url};
 use oneiric_update::release::{ReleaseFile, ReleaseInfo, build_manifest};
@@ -26,7 +27,8 @@ const USAGE: &str = "\
 usage: oneiric-updater <command> [options]
 
 Commands (all take --root <install root>; default: the root this exe is in,
-else %LOCALAPPDATA%\\Programs\\oneiric):
+else %LOCALAPPDATA%\\Programs\\oneiric). Relative paths are resolved against
+the current directory.
   status                         show the pointer and update records
   check   [--channel stable] [--manifest-url URL]
                                  verify the release manifest, report what it offers
@@ -37,12 +39,19 @@ else %LOCALAPPDATA%\\Programs\\oneiric):
                                  switch to a staged version (trial, commit or roll back)
   recover [--trial-timeout-secs 120]
                                  finish an update an earlier run left in flight
-  activate --version VERSION     point at an installed version (used by the installer)
+  activate --version VERSION [--state-dir DIR]
+                                 point at an installed version (used by the installer);
+                                 refuses an older version, an update in flight, and a
+                                 running daemon (DIR defaults to the installed daemon's)
+  preinstall --version VERSION [--state-dir DIR]
+                                 check, changing nothing, that activate would be allowed
   manifest --channel C --version V --min-upgrade-from V --base-url URL
            --file TARGET=PATH... --out FILE [--rollout 1.0] [--valid-days 90]
            [--notes-url URL]     write an unsigned release manifest (release workflow)
 
-Exit codes: 0 ok, 1 error, 2 update rolled back, 3 update aborted.
+Exit codes: 0 ok, 1 error, 2 update rolled back, 3 update aborted,
+4 refused: older than the installed version, 5 refused: oneiric is running,
+6 refused: an update is in progress or another updater runs.
 ";
 
 struct Args {
@@ -95,8 +104,16 @@ impl Args {
         }
     }
 
+    /// The value of `--name` as an absolute path: relative paths mean the
+    /// caller's working directory, never a daemon's.
+    fn path(&self, name: &str) -> anyhow::Result<Option<PathBuf>> {
+        self.get(name)
+            .map(|text| std::path::absolute(text).with_context(|| format!("--{name} {text:?}")))
+            .transpose()
+    }
+
     fn root(&self) -> anyhow::Result<InstallRoot> {
-        if let Some(root) = self.get("root") {
+        if let Some(root) = self.path("root")? {
             return Ok(InstallRoot::new(root));
         }
         std::env::current_exe()
@@ -139,6 +156,7 @@ fn run() -> anyhow::Result<ExitCode> {
         "apply" => apply_cmd(&args),
         "recover" => recover(&args),
         "activate" => activate(&args),
+        "preinstall" => preinstall(&args),
         "manifest" => manifest(&args),
         "help" | "--help" | "-h" => {
             print!("{USAGE}");
@@ -254,7 +272,10 @@ fn apply_cmd(args: &Args) -> anyhow::Result<ExitCode> {
             .map_or_else(|| format!("{to}-{}", unix_secs()), str::to_owned),
         to,
         old_daemon_pid: args.get("wait-pid").map(str::parse).transpose()?,
-        state_dir: PathBuf::from(args.require("state-dir")?),
+        state_dir: {
+            args.require("state-dir")?;
+            args.path("state-dir")?.context("--state-dir")?
+        },
         listen: args.get("listen").map(str::to_owned),
         exit_timeout: args.secs("exit-timeout-secs", 60)?,
         ready_timeout: args.secs("ready-timeout-secs", 60)?,
@@ -277,11 +298,17 @@ fn apply_cmd(args: &Args) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::from(2))
         }
-        ApplyOutcome::Aborted { reason } => {
+        ApplyOutcome::Aborted {
+            reason,
+            restarted_pid,
+        } => {
             eprintln!(
                 "update to {} aborted, nothing changed: {reason}",
                 request.to
             );
+            if let Some(pid) = restarted_pid {
+                eprintln!("previous version restarted (pid {pid})");
+            }
             Ok(ExitCode::from(3))
         }
     }
@@ -297,16 +324,55 @@ fn recover(args: &Args) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// The database of the daemon the installer must not disturb: `--state-dir`,
+/// or the installed daemon's default.
+fn installed_state_db(args: &Args) -> anyhow::Result<Option<PathBuf>> {
+    let dir = match args.path("state-dir")? {
+        Some(dir) => Some(dir),
+        None => oneiric_install::per_user_state_dir(),
+    };
+    Ok(dir.map(|dir| dir.join("state.sqlite")))
+}
+
+/// Report an installer refusal with its own exit code.
+fn refused(err: InstallError) -> anyhow::Result<ExitCode> {
+    let code = match &err {
+        InstallError::Downgrade { .. } => 4,
+        InstallError::Running(_) => 5,
+        InstallError::UpdateInFlight(_) | InstallError::Busy => 6,
+        _ => return Err(err.into()),
+    };
+    eprintln!("oneiric-updater: {err}");
+    Ok(ExitCode::from(code))
+}
+
 fn activate(args: &Args) -> anyhow::Result<ExitCode> {
     let root = args.root()?;
     let version: Version = args.require("version")?.parse().context("--version")?;
-    let pointer = root.activate(&version)?;
-    let removed = root.prune(&[])?;
+    let state_db = installed_state_db(args)?;
+    let (pointer, removed) = match install::activate_installed(&root, &version, state_db.as_deref())
+    {
+        Ok(done) => done,
+        Err(err) => return refused(err),
+    };
     println!("current: {}", pointer.current);
     for version in removed {
         println!("removed: {version}");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn preinstall(args: &Args) -> anyhow::Result<ExitCode> {
+    let root = args.root()?;
+    let version: Version = args.require("version")?.parse().context("--version")?;
+    let state_db = installed_state_db(args)?;
+    match install::preinstall_check(&root, &version, state_db.as_deref()) {
+        Ok(()) => {
+            println!("ok to install {version}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => refused(err),
+    }
 }
 
 fn manifest(args: &Args) -> anyhow::Result<ExitCode> {
@@ -334,7 +400,8 @@ fn manifest(args: &Args) -> anyhow::Result<ExitCode> {
         base_url: args.require("base-url")?.to_owned(),
     };
     let manifest = build_manifest(&info, &files)?;
-    let out = PathBuf::from(args.require("out")?);
+    args.require("out")?;
+    let out = args.path("out")?.context("--out")?;
     std::fs::write(&out, manifest.to_json())
         .with_context(|| format!("writing {}", out.display()))?;
     println!("wrote {}", out.display());

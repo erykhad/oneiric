@@ -11,8 +11,12 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use oneiric_core::{Event, ThreadId, Timestamp};
 use oneiric_process::{Child, Output, Spawn};
-use oneiric_update::apply::{self, ApplyOutcome, ApplyRequest, Host, Phase, SystemHost};
+use oneiric_store::Store;
+use oneiric_update::apply::{
+    self, ApplyError, ApplyOutcome, ApplyRequest, Host, Phase, Snapshot, SystemHost,
+};
 use oneiric_update::layout::{APP, DAEMON, InstallRoot, UPDATER, exe};
 use semver::Version;
 
@@ -63,6 +67,10 @@ impl Host for KeepingHost {
     fn sleep(&mut self, duration: Duration) {
         std::thread::sleep(duration);
     }
+
+    fn available_space(&self, dir: &Path) -> std::io::Result<Option<u64>> {
+        SystemHost.available_space(dir)
+    }
 }
 
 impl Drop for KeepingHost {
@@ -93,9 +101,13 @@ fn free_port() -> String {
     listener.local_addr().unwrap().to_string()
 }
 
-/// Whether an HTTP server answers on `addr` within 30 seconds.
+/// Generous upper bounds: a loaded CI runner can take long to start a
+/// process; on a quiet machine each wait ends in well under a second.
+const PATIENCE: Duration = Duration::from_secs(120);
+
+/// Whether an HTTP server answers on `addr` within [`PATIENCE`].
 fn answers(addr: &str) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + PATIENCE;
     while Instant::now() < deadline {
         if let Ok(mut stream) = TcpStream::connect(addr) {
             stream
@@ -161,8 +173,8 @@ impl Setup {
             old_daemon_pid: Some(old_pid),
             state_dir: self.state_dir.clone(),
             listen: Some(self.listen.clone()),
-            exit_timeout: Duration::from_secs(30),
-            ready_timeout: Duration::from_secs(60),
+            exit_timeout: PATIENCE,
+            ready_timeout: PATIENCE,
         }
     }
 
@@ -209,7 +221,10 @@ fn an_update_switches_to_the_new_daemon_on_the_same_port() {
     assert!(answers(&setup.listen), "the new daemon does not answer");
     let record = apply::last_update(&setup.root).unwrap().unwrap();
     assert_eq!(record.phase, Phase::Committed);
-    assert!(record.snapshot.unwrap().exists());
+    let Snapshot::Taken { path } = record.snapshot else {
+        panic!("no snapshot recorded: {:?}", record.snapshot);
+    };
+    assert!(path.exists());
 }
 
 #[test]
@@ -240,4 +255,125 @@ fn a_failed_trial_restarts_the_old_version() {
     assert!(answers(&setup.listen), "the old version did not come back");
     let record = apply::last_update(&setup.root).unwrap().unwrap();
     assert!(matches!(record.phase, Phase::RolledBack { .. }));
+}
+
+fn created(id: u64) -> Event {
+    Event::ThreadCreated {
+        thread_id: ThreadId::new(id),
+        title: format!("thread {id}"),
+        created_at: Timestamp::from_millis(1),
+    }
+}
+
+fn events(state_dir: &Path) -> u64 {
+    Store::open(&state_dir.join("state.sqlite"))
+        .unwrap()
+        .latest_seq()
+        .unwrap()
+}
+
+/// Stop the old daemon now and return its (dead) PID.
+fn stop_old_daemon_now(setup: &mut Setup) -> u32 {
+    let old = setup.old.take().unwrap();
+    let pid = old.pid();
+    old.kill().unwrap();
+    pid
+}
+
+/// Review finding 1: a snapshot that fails must never cost the database.
+#[test]
+fn a_failed_snapshot_keeps_the_database_and_restarts_the_old_version() {
+    let mut setup = setup();
+    let old_pid = stop_old_daemon_now(&mut setup);
+    let db = setup.state_dir.join("state.sqlite");
+    for side in ["state.sqlite-wal", "state.sqlite-shm"] {
+        let _ = std::fs::remove_file(setup.state_dir.join(side));
+    }
+    // A file SQLite cannot copy, standing in for any snapshot failure.
+    std::fs::write(&db, b"the user's data, unreadable today").unwrap();
+    let mut host = KeepingHost { kept: Vec::new() };
+
+    let outcome = apply::apply(&setup.root, &mut host, &setup.request(old_pid)).unwrap();
+
+    let ApplyOutcome::Aborted { restarted_pid, .. } = outcome else {
+        panic!("expected an abort, got {outcome:?}");
+    };
+    assert!(restarted_pid.is_some(), "the old version was not restarted");
+    assert_eq!(
+        std::fs::read(&db).unwrap(),
+        b"the user's data, unreadable today"
+    );
+    assert_eq!(
+        setup.root.read_pointer().unwrap().unwrap().current,
+        v("0.1.0")
+    );
+}
+
+/// Review finding 2: retrying an update id after a finished rollback must
+/// not restore the first attempt's snapshot over later work.
+#[test]
+fn retrying_after_a_rollback_keeps_work_done_in_between() {
+    let mut setup = setup();
+    let old_pid = stop_old_daemon_now(&mut setup);
+    let mut host = KeepingHost { kept: Vec::new() };
+    let mut request = setup.request(old_pid);
+    request.ready_timeout = Duration::ZERO;
+    assert!(matches!(
+        apply::apply(&setup.root, &mut host, &request).unwrap(),
+        ApplyOutcome::RolledBack { .. }
+    ));
+    // The restarted old version runs; the user works; it stops again.
+    for child in host.kept.drain(..) {
+        child.kill().unwrap();
+    }
+    let before = events(&setup.state_dir);
+    Store::open(&setup.state_dir.join("state.sqlite"))
+        .unwrap()
+        .append(Timestamp::from_millis(5), &[created(5)])
+        .unwrap();
+
+    request.old_daemon_pid = None;
+    assert!(matches!(
+        apply::apply(&setup.root, &mut host, &request).unwrap(),
+        ApplyOutcome::RolledBack { .. }
+    ));
+    assert_eq!(events(&setup.state_dir), before + 1, "the work was lost");
+}
+
+/// Review finding 3: daemons run in their version directory, so a relative
+/// state directory would point the trial at another database.
+#[test]
+fn a_relative_state_dir_is_refused() {
+    let setup = setup();
+    let mut host = KeepingHost { kept: Vec::new() };
+    let mut request = setup.request(0);
+    request.old_daemon_pid = None;
+    request.state_dir = PathBuf::from("state");
+    assert!(matches!(
+        apply::apply(&setup.root, &mut host, &request),
+        Err(ApplyError::RelativePath(_))
+    ));
+    assert!(host.kept.is_empty());
+}
+
+/// Review finding 6: without a PID to wait for, a running daemon still
+/// keeps the trial off its database.
+#[test]
+fn an_update_without_a_pid_aborts_while_the_daemon_runs() {
+    let setup = setup();
+    let mut host = KeepingHost { kept: Vec::new() };
+    let mut request = setup.request(0);
+    request.old_daemon_pid = None;
+    request.exit_timeout = Duration::from_secs(1);
+    let outcome = apply::apply(&setup.root, &mut host, &request).unwrap();
+    assert!(
+        matches!(outcome, ApplyOutcome::Aborted { .. }),
+        "{outcome:?}"
+    );
+    assert!(host.kept.is_empty());
+    assert!(answers(&setup.listen), "the running daemon was disturbed");
+    assert_eq!(
+        setup.root.read_pointer().unwrap().unwrap().current,
+        v("0.1.0")
+    );
 }

@@ -1,12 +1,17 @@
 //! Unpacking a verified release archive into `versions\<version>\`.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use semver::Version;
 
+use crate::apply::{ApplyError, UpdaterLock};
 use crate::layout::{InstallRoot, LayoutError};
+
+/// No release comes near this; an archive that unpacks to more is refused
+/// while it is being extracted (a zip bomb, or a corrupt size field).
+pub const MAX_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StageError {
@@ -14,6 +19,12 @@ pub enum StageError {
         "version {0} is the current or previous version; staging would touch files that may be running"
     )]
     InUse(Version),
+    #[error("version {0} is the target of the update in progress; it is not replaced")]
+    PendingUpdate(Version),
+    #[error("the archive unpacks to more than {0} bytes")]
+    TooLarge(u64),
+    #[error(transparent)]
+    Update(#[from] ApplyError),
     #[error("archive entry {0:?} is not a plain relative path")]
     UnsafeEntry(String),
     #[error("archive entry {0:?} is a symlink, which releases never contain")]
@@ -41,24 +52,45 @@ fn io_err(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> StageE
 
 /// Unpack `archive` (already verified against the signed manifest) into
 /// `versions\<version>\`. The archive is extracted into a staging directory
-/// and renamed into place only once complete, so a crash never leaves a
-/// half-written version that looks installed. Returns the version directory.
+/// and checked to hold every program before it replaces anything, so a
+/// crash or a bad archive never leaves a half-written version that looks
+/// installed. Returns the version directory.
+///
+/// Refused for the current and previous versions (their programs may be
+/// running) and for the target of an update in progress; holds the updater
+/// lock, so it never runs alongside `apply` or `recover`.
 pub fn unpack(
     root: &InstallRoot,
     version: &Version,
     archive: &Path,
+) -> Result<PathBuf, StageError> {
+    unpack_limited(root, version, archive, MAX_EXTRACTED_BYTES)
+}
+
+fn unpack_limited(
+    root: &InstallRoot,
+    version: &Version,
+    archive: &Path,
+    limit: u64,
 ) -> Result<PathBuf, StageError> {
     if let Some(pointer) = root.read_pointer()?
         && (pointer.current == *version || pointer.previous.as_ref() == Some(version))
     {
         return Err(StageError::InUse(version.clone()));
     }
+    let _lock = UpdaterLock::acquire(root)?;
+    if let Some(record) = crate::apply::pending(root)?
+        && record.to == *version
+    {
+        return Err(StageError::PendingUpdate(version.clone()));
+    }
     let versions = root.versions_dir();
     std::fs::create_dir_all(&versions).map_err(io_err("creating", &versions))?;
     let staging = versions.join(format!(".staging-{version}"));
     remove_dir_if_present(&staging)?;
     std::fs::create_dir(&staging).map_err(io_err("creating", &staging))?;
-    let result = extract(archive, &staging);
+    let result = extract(archive, &staging, limit)
+        .and_then(|()| Ok(crate::layout::check_programs(&staging, version)?));
     if let Err(err) = result {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(err);
@@ -67,16 +99,13 @@ pub fn unpack(
     // A leftover copy from an earlier, failed attempt is replaced.
     remove_dir_if_present(&dest)?;
     std::fs::rename(&staging, &dest).map_err(io_err("renaming into", &dest))?;
-    if let Err(err) = root.check_complete(version) {
-        let _ = std::fs::remove_dir_all(&dest);
-        return Err(err.into());
-    }
     Ok(dest)
 }
 
-fn extract(archive: &Path, dest: &Path) -> Result<(), StageError> {
+fn extract(archive: &Path, dest: &Path, limit: u64) -> Result<(), StageError> {
     let file = File::open(archive).map_err(io_err("opening", archive))?;
     let mut zip = zip::ZipArchive::new(file)?;
+    let mut written = 0u64;
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index)?;
         let name = entry.name()?.into_owned();
@@ -95,7 +124,14 @@ fn extract(archive: &Path, dest: &Path) -> Result<(), StageError> {
             std::fs::create_dir_all(parent).map_err(io_err("creating", parent))?;
         }
         let mut out = File::create(&path).map_err(io_err("creating", &path))?;
-        io::copy(&mut entry, &mut out).map_err(io_err("writing", &path))?;
+        // Count what is really written, not what the archive claims.
+        let remaining = limit - written;
+        let copied = io::copy(&mut (&mut entry).take(remaining + 1), &mut out)
+            .map_err(io_err("writing", &path))?;
+        if copied > remaining {
+            return Err(StageError::TooLarge(limit));
+        }
+        written += copied;
         out.sync_all().map_err(io_err("syncing", &path))?;
     }
     Ok(())
@@ -146,7 +182,7 @@ mod tests {
     use super::testing::{release_zip, write_zip};
     use super::*;
     use crate::layout::testing::install_fake_version;
-    use crate::layout::{APP, DAEMON, exe};
+    use crate::layout::{APP, DAEMON, REQUIRED_PROGRAMS, exe};
 
     fn v(text: &str) -> Version {
         text.parse().unwrap()
@@ -228,5 +264,64 @@ mod tests {
         release_zip(&archive, "0.2.0");
         unpack(&root, &v("0.2.0"), &archive).unwrap();
         assert!(!root.version_dir(&v("0.2.0")).join("stale.txt").exists());
+    }
+
+    #[test]
+    fn a_version_a_pending_update_targets_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = InstallRoot::new(dir.path().join("root"));
+        install_fake_version(&root, "0.1.0");
+        root.activate(&v("0.1.0")).unwrap();
+        install_fake_version(&root, "0.2.0");
+        std::fs::create_dir_all(root.updates_dir()).unwrap();
+        std::fs::write(
+            root.updates_dir().join("pending.json"),
+            br#"{"id":"u1","from":"0.1.0","to":"0.2.0","state_db":"x","phase":{"phase":"trial","pid":7}}"#,
+        )
+        .unwrap();
+        let before = std::fs::read(root.program(&v("0.2.0"), DAEMON)).unwrap();
+        let archive = dir.path().join("r.zip");
+        release_zip(&archive, "0.2.0-other");
+
+        assert!(matches!(
+            unpack(&root, &v("0.2.0"), &archive),
+            Err(StageError::PendingUpdate(_))
+        ));
+        assert_eq!(
+            std::fs::read(root.program(&v("0.2.0"), DAEMON)).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn an_archive_that_unpacks_too_large_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = InstallRoot::new(dir.path().join("root"));
+        let archive = dir.path().join("big.zip");
+        release_zip(&archive, "0.2.0");
+        let total: u64 = REQUIRED_PROGRAMS
+            .iter()
+            .map(|n| format!("{} 0.2.0", exe(n)).len() as u64)
+            .sum();
+        assert!(matches!(
+            unpack_limited(&root, &v("0.2.0"), &archive, total - 1),
+            Err(StageError::TooLarge(_))
+        ));
+        assert!(!root.version_dir(&v("0.2.0")).exists());
+        unpack_limited(&root, &v("0.2.0"), &archive, total).unwrap();
+    }
+
+    #[test]
+    fn an_incomplete_archive_never_replaces_an_existing_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = InstallRoot::new(dir.path().join("root"));
+        install_fake_version(&root, "0.2.0");
+        let archive = dir.path().join("partial.zip");
+        write_zip(&archive, &[(&exe(APP), b"app only")]);
+        assert!(matches!(
+            unpack(&root, &v("0.2.0"), &archive),
+            Err(StageError::Layout(LayoutError::Incomplete { .. }))
+        ));
+        root.check_complete(&v("0.2.0")).unwrap();
     }
 }

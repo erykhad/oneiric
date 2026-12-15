@@ -21,6 +21,7 @@ oneiric-test-support = { path = "crates/oneiric-test-support" }
 oneiric-ui = { path = "crates/oneiric-ui" }
 oneiric-process = { path = "crates/oneiric-process" }
 oneiric-update = { path = "crates/oneiric-update" }
+oneiric-install = { path = "crates/oneiric-install" }
 
 # Third-party crates. Pin fast-moving UI crates exactly.
 anyhow = "1.0.105"

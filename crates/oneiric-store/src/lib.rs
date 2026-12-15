@@ -28,6 +28,10 @@ pub enum StoreError {
     SnapshotExists(PathBuf),
     #[error("database {} does not exist", .0.display())]
     Missing(PathBuf),
+    #[error("database {} is in use by another process (a running oneiricd or updater)", .0.display())]
+    Locked(PathBuf),
+    #[error("{} failed its integrity check: {detail}", path.display())]
+    Corrupt { path: PathBuf, detail: String },
     #[error("{action} {}: {source}", path.display())]
     Io {
         action: &'static str,
@@ -184,85 +188,232 @@ impl Store {
     }
 }
 
-/// Copy the database at `db` into a new, self-contained file at `dest` with
-/// `VACUUM INTO`. Committed writes still in the WAL are included. Nothing is
-/// migrated, and `dest` must not exist: one snapshot per update, never
-/// overwritten, so a retried update cannot replace the good copy.
-pub fn snapshot(db: &Path, dest: &Path) -> Result<(), StoreError> {
-    if dest.exists() {
-        return Err(StoreError::SnapshotExists(dest.to_owned()));
-    }
-    if !db.is_file() {
-        return Err(StoreError::Missing(db.to_owned()));
-    }
-    #[allow(clippy::disallowed_methods)] // a raw open: no schema init on a snapshot source
-    let conn = Connection::open_with_flags(
-        db,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    let dest_text = dest.to_str().ok_or_else(|| StoreError::Io {
-        action: "snapshot to",
-        path: dest.to_owned(),
-        source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "path is not UTF-8"),
-    })?;
-    conn.execute("VACUUM INTO ?1", params![dest_text])?;
-    Ok(())
+/// The exclusive claim on one database file. Only its holder may open the
+/// database for writing, snapshot it, restore it or remove it.
+///
+/// `oneiricd` takes it at startup and holds it for its whole life; the
+/// updater takes it before it snapshots or restores. Holding it therefore
+/// also proves that no daemon is using the database, whatever PIDs say.
+///
+/// It is an OS file lock (`LockFileEx` on Windows, `flock` elsewhere) on
+/// `<db>.lock`, so it is released when its holder exits or is killed. The
+/// lock file is never deleted.
+#[derive(Debug)]
+pub struct DbLock {
+    db: PathBuf,
+    _file: std::fs::File,
 }
 
-/// Replace the database at `db` with the snapshot at `snapshot`. No process
-/// may have `db` open. The WAL and shared-memory files are removed first so
-/// none of their frames are replayed over the restored file. The snapshot is
-/// kept.
-pub fn restore(snapshot: &Path, db: &Path) -> Result<(), StoreError> {
-    let io = |action, path: &Path| {
-        let path = path.to_owned();
-        move |source| StoreError::Io {
-            action,
-            path,
-            source,
-        }
-    };
-    if !snapshot.is_file() {
-        return Err(StoreError::Missing(snapshot.to_owned()));
+impl DbLock {
+    /// `state.sqlite.lock` next to `state.sqlite`.
+    pub fn lock_path(db: &Path) -> PathBuf {
+        sidecar(db, ".lock")
     }
-    for suffix in ["-wal", "-shm"] {
-        let side = sidecar(db, suffix);
-        match std::fs::remove_file(&side) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(io("removing", &side)(err)),
+
+    /// Take the lock, or fail with [`StoreError::Locked`] at once if
+    /// another holder has it. The database's directory must exist.
+    pub fn try_acquire(db: &Path) -> Result<Self, StoreError> {
+        let path = Self::lock_path(db);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io_err("opening", &path))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self {
+                db: db.to_owned(),
+                _file: file,
+            }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::Locked(db.to_owned())),
+            Err(std::fs::TryLockError::Error(err)) => Err(io_err("locking", &path)(err)),
         }
     }
-    let staging = sidecar(db, "-restore");
-    std::fs::copy(snapshot, &staging).map_err(io("copying snapshot to", &staging))?;
-    // Windows flushes only handles opened for writing.
+
+    /// The database this lock guards.
+    pub fn db(&self) -> &Path {
+        &self.db
+    }
+
+    /// Bytes the database occupies now: the main file plus its WAL.
+    pub fn footprint(&self) -> u64 {
+        [self.db.clone(), sidecar(&self.db, "-wal")]
+            .iter()
+            .filter_map(|path| std::fs::metadata(path).ok())
+            .map(|meta| meta.len())
+            .sum()
+    }
+
+    /// Copy the database into a new, self-contained file at `dest` with
+    /// `VACUUM INTO`. Committed writes still in the WAL are included.
+    /// Nothing is migrated, and `dest` must not exist.
+    ///
+    /// The copy is written to `<dest>.partial`, flushed to disk and checked
+    /// with `PRAGMA quick_check` before it is renamed to `dest`, so `dest`
+    /// either does not exist or is a complete, readable database. A failed
+    /// attempt leaves nothing behind.
+    pub fn snapshot(&self, dest: &Path) -> Result<(), StoreError> {
+        if dest.exists() {
+            return Err(StoreError::SnapshotExists(dest.to_owned()));
+        }
+        if !self.db.is_file() {
+            return Err(StoreError::Missing(self.db.clone()));
+        }
+        let partial = sidecar(dest, ".partial");
+        remove_file_if_present(&partial)?;
+        let result = self.write_snapshot(&partial, dest);
+        if result.is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+        result
+    }
+
+    fn write_snapshot(&self, partial: &Path, dest: &Path) -> Result<(), StoreError> {
+        let partial_text = partial.to_str().ok_or_else(|| StoreError::Io {
+            action: "snapshot to",
+            path: partial.to_owned(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "path is not UTF-8"),
+        })?;
+        {
+            #[allow(clippy::disallowed_methods)] // a raw open: no schema init on a snapshot source
+            let conn = Connection::open_with_flags(
+                &self.db,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            conn.execute("VACUUM INTO ?1", params![partial_text])?;
+        }
+        sync_file(partial)?;
+        quick_check(partial)?;
+        std::fs::rename(partial, dest).map_err(io_err("renaming into", dest))?;
+        sync_parent(dest);
+        Ok(())
+    }
+
+    /// Replace the database with the snapshot at `snapshot`, which is kept.
+    ///
+    /// The snapshot is first copied next to the database and flushed; only
+    /// then are the WAL and shared-memory files removed (so none of their
+    /// frames are replayed over the restored file) and the copy renamed
+    /// into place. If the copy fails, the database is untouched.
+    pub fn restore(&self, snapshot: &Path) -> Result<(), StoreError> {
+        if !snapshot.is_file() {
+            return Err(StoreError::Missing(snapshot.to_owned()));
+        }
+        let staging = sidecar(&self.db, "-restore");
+        remove_file_if_present(&staging)?;
+        if let Err(err) = std::fs::copy(snapshot, &staging) {
+            let _ = std::fs::remove_file(&staging);
+            return Err(io_err("copying snapshot to", &staging)(err));
+        }
+        sync_file(&staging)?;
+        for suffix in ["-wal", "-shm"] {
+            remove_file_if_present(&sidecar(&self.db, suffix))?;
+        }
+        std::fs::rename(&staging, &self.db).map_err(io_err("replacing", &self.db))?;
+        sync_parent(&self.db);
+        Ok(())
+    }
+
+    /// Delete the database with its WAL and shared-memory files, for
+    /// rolling back to "there was no database". Missing files are not an
+    /// error.
+    pub fn remove(&self) -> Result<(), StoreError> {
+        for path in [
+            self.db.clone(),
+            sidecar(&self.db, "-wal"),
+            sidecar(&self.db, "-shm"),
+        ] {
+            remove_file_if_present(&path)?;
+        }
+        Ok(())
+    }
+
+    /// Mark the database as mid-update: until [`lift_update_fence`], a
+    /// daemon that is not the update's trial refuses to start on it.
+    pub fn fence_for_update(&self, update_id: &str) -> Result<(), StoreError> {
+        let path = fence_path(&self.db);
+        std::fs::write(&path, update_id).map_err(io_err("writing", &path))?;
+        sync_file(&path)
+    }
+}
+
+/// The update that fenced this database, if any (see
+/// [`DbLock::fence_for_update`]).
+pub fn update_fence(db: &Path) -> Result<Option<String>, StoreError> {
+    let path = fence_path(db);
+    match std::fs::read_to_string(&path) {
+        Ok(id) => Ok(Some(id.trim().to_owned())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(io_err("reading", &path)(err)),
+    }
+}
+
+/// Remove the update fence, once the update is committed or rolled back.
+pub fn lift_update_fence(db: &Path) -> Result<(), StoreError> {
+    remove_file_if_present(&fence_path(db))
+}
+
+fn fence_path(db: &Path) -> PathBuf {
+    sidecar(db, ".updating")
+}
+
+fn io_err(action: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> StoreError + use<> {
+    let path = path.to_owned();
+    move |source| StoreError::Io {
+        action,
+        path,
+        source,
+    }
+}
+
+fn remove_file_if_present(path: &Path) -> Result<(), StoreError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(io_err("removing", path)(err)),
+    }
+}
+
+/// Flush a file to disk. Windows flushes only handles opened for writing.
+fn sync_file(path: &Path) -> Result<(), StoreError> {
     std::fs::OpenOptions::new()
         .write(true)
-        .open(&staging)
+        .open(path)
         .and_then(|file| file.sync_all())
-        .map_err(io("syncing", &staging))?;
-    std::fs::rename(&staging, db).map_err(io("replacing", db))?;
-    Ok(())
+        .map_err(io_err("syncing", path))
 }
 
-/// Delete the database at `db` with its WAL and shared-memory files, for
-/// rolling back to "no database yet". No process may have it open. Missing
-/// files are not an error.
-pub fn remove(db: &Path) -> Result<(), StoreError> {
-    for path in [db.to_owned(), sidecar(db, "-wal"), sidecar(db, "-shm")] {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(StoreError::Io {
-                    action: "removing",
-                    path,
-                    source,
-                });
-            }
-        }
+/// Make a rename durable. On Unix that needs an fsync of the directory; on
+/// Windows NTFS journals the rename itself and a directory cannot be opened
+/// for flushing without extra flags, so this is a no-op there.
+fn sync_parent(path: &Path) {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent()
+        && let Ok(dir) = std::fs::File::open(dir)
+    {
+        let _ = dir.sync_all();
     }
-    Ok(())
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Fail unless `path` is a database SQLite reads without complaint.
+fn quick_check(path: &Path) -> Result<(), StoreError> {
+    #[allow(clippy::disallowed_methods)] // a raw, read-only open of a snapshot
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let verdict: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+    if verdict == "ok" {
+        Ok(())
+    } else {
+        Err(StoreError::Corrupt {
+            path: path.to_owned(),
+            detail: verdict,
+        })
+    }
 }
 
 /// `state.sqlite` plus a suffix, e.g. `state.sqlite-wal`.
@@ -425,14 +576,20 @@ mod tests {
                 .unwrap();
             store.log_id().to_owned()
         };
-        snapshot(&path, &snapshot_path).unwrap();
+        DbLock::try_acquire(&path)
+            .unwrap()
+            .snapshot(&snapshot_path)
+            .unwrap();
         {
             let mut store = Store::open(&path).unwrap();
             store
                 .append(Timestamp::from_millis(2), &[created(2)])
                 .unwrap();
         }
-        restore(&snapshot_path, &path).unwrap();
+        DbLock::try_acquire(&path)
+            .unwrap()
+            .restore(&snapshot_path)
+            .unwrap();
         assert!(!sidecar(&path, "-wal").exists());
         assert!(!sidecar(&path, "-shm").exists());
         let store = Store::open(&path).unwrap();
@@ -453,9 +610,15 @@ mod tests {
             .append(Timestamp::from_millis(1), &[created(1), created(2)])
             .unwrap();
         // The writer is still open, so the events have not been checkpointed.
-        snapshot(&path, &snapshot_path).unwrap();
+        DbLock::try_acquire(&path)
+            .unwrap()
+            .snapshot(&snapshot_path)
+            .unwrap();
         drop(store);
-        restore(&snapshot_path, &path).unwrap();
+        DbLock::try_acquire(&path)
+            .unwrap()
+            .restore(&snapshot_path)
+            .unwrap();
         assert_eq!(Store::open(&path).unwrap().latest_seq().unwrap(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -468,7 +631,7 @@ mod tests {
         drop(Store::open(&path).unwrap());
         std::fs::write(&snapshot_path, b"earlier snapshot").unwrap();
         assert!(matches!(
-            snapshot(&path, &snapshot_path),
+            DbLock::try_acquire(&path).unwrap().snapshot(&snapshot_path),
             Err(StoreError::SnapshotExists(_))
         ));
         assert_eq!(std::fs::read(&snapshot_path).unwrap(), b"earlier snapshot");
@@ -482,10 +645,10 @@ mod tests {
         let store = Store::open(&path).unwrap();
         drop(store);
         std::fs::write(sidecar(&path, "-wal"), b"x").unwrap();
-        remove(&path).unwrap();
+        DbLock::try_acquire(&path).unwrap().remove().unwrap();
         assert!(!path.exists());
         assert!(!sidecar(&path, "-wal").exists());
-        remove(&path).unwrap();
+        DbLock::try_acquire(&path).unwrap().remove().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -493,8 +656,119 @@ mod tests {
     fn snapshotting_a_missing_database_fails_without_creating_it() {
         let dir = temp_dir("missing");
         let path = dir.join("state.sqlite");
-        assert!(snapshot(&path, &dir.join("snapshot.sqlite")).is_err());
+        assert!(
+            DbLock::try_acquire(&path)
+                .unwrap()
+                .snapshot(&dir.join("snapshot.sqlite"))
+                .is_err()
+        );
         assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_snapshot_that_fails_leaves_no_file_behind() {
+        let dir = temp_dir("partial");
+        let path = dir.join("state.sqlite");
+        let snapshot_path = dir.join("snapshot.sqlite");
+        {
+            let mut store = Store::open(&path).unwrap();
+            for batch in 0..50u64 {
+                let events: Vec<Event> = (0..20).map(|i| created(batch * 20 + i)).collect();
+                store.append(Timestamp::from_millis(1), &events).unwrap();
+            }
+        }
+        // Corrupt pages after the header: VACUUM INTO fails part way.
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() > 16 * 1024, "{}", bytes.len());
+        for byte in &mut bytes[8 * 1024..] {
+            *byte = 0xA5;
+        }
+        std::fs::write(&path, &bytes).unwrap();
+
+        assert!(
+            DbLock::try_acquire(&path)
+                .unwrap()
+                .snapshot(&snapshot_path)
+                .is_err()
+        );
+        assert!(!snapshot_path.exists(), "a failed snapshot left a file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_restore_keeps_the_write_ahead_log() {
+        let dir = temp_dir("restore-fails");
+        let path = dir.join("state.sqlite");
+        let snapshot_path = dir.join("snapshot.sqlite");
+        drop(Store::open(&path).unwrap());
+        DbLock::try_acquire(&path)
+            .unwrap()
+            .snapshot(&snapshot_path)
+            .unwrap();
+        // Committed frames a killed daemon left in the WAL.
+        std::fs::write(sidecar(&path, "-wal"), b"frames").unwrap();
+        // The copy cannot be written: something occupies its path.
+        std::fs::create_dir_all(sidecar(&path, "-restore")).unwrap();
+        std::fs::write(sidecar(&path, "-restore").join("x"), b"x").unwrap();
+
+        assert!(
+            DbLock::try_acquire(&path)
+                .unwrap()
+                .restore(&snapshot_path)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(sidecar(&path, "-wal")).unwrap(), b"frames");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_one_holder_gets_the_lock() {
+        let dir = temp_dir("lock");
+        let path = dir.join("state.sqlite");
+        let first = DbLock::try_acquire(&path).unwrap();
+        assert!(matches!(
+            DbLock::try_acquire(&path),
+            Err(StoreError::Locked(_))
+        ));
+        drop(first);
+        DbLock::try_acquire(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_leftover_partial_snapshot_is_replaced_not_trusted() {
+        let dir = temp_dir("leftover");
+        let path = dir.join("state.sqlite");
+        let snapshot_path = dir.join("snapshot.sqlite");
+        {
+            let mut store = Store::open(&path).unwrap();
+            store
+                .append(Timestamp::from_millis(1), &[created(1)])
+                .unwrap();
+        }
+        std::fs::write(sidecar(&snapshot_path, ".partial"), b"half a copy").unwrap();
+        let lock = DbLock::try_acquire(&path).unwrap();
+        lock.snapshot(&snapshot_path).unwrap();
+        assert!(!sidecar(&snapshot_path, ".partial").exists());
+        quick_check(&snapshot_path).unwrap();
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_update_fence_is_set_read_and_lifted() {
+        let dir = temp_dir("fence");
+        let path = dir.join("state.sqlite");
+        assert_eq!(update_fence(&path).unwrap(), None);
+        DbLock::try_acquire(&path)
+            .unwrap()
+            .fence_for_update("u1")
+            .unwrap();
+        assert_eq!(update_fence(&path).unwrap().as_deref(), Some("u1"));
+        lift_update_fence(&path).unwrap();
+        lift_update_fence(&path).unwrap();
+        assert_eq!(update_fence(&path).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

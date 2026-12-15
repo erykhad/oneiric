@@ -18,6 +18,7 @@ path = "src/bin/oneiric-launcher.rs"
 anyhow.workspace = true
 jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 minisign-verify = "=0.3.2"
+oneiric-install.workspace = true
 oneiric-process.workspace = true
 oneiric-protocol.workspace = true
 oneiric-store.workspace = true
@@ -29,10 +30,19 @@ thiserror.workspace = true
 ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+[features]
+# Test-only API (a fetcher that accepts plain http:// for a local test
+# server). Enabled by this crate's own dev-dependency, never by a release.
+test-support = []
+
 [lints]
 workspace = true
 
 [dev-dependencies]
+oneiric-update = { path = ".", features = ["test-support"] }
 minisign = "=0.11.0"
 oneiric-core.workspace = true
 tempfile = "3.27.0"
+
+[target."cfg(windows)".dependencies]
+winsafe = { version = "0.0.29", default-features = false, features = ["kernel"] }

@@ -1,0 +1,147 @@
+//! What `oneiricd` and the updater share about an installed oneiric.
+//!
+//! The daemon needs a few facts from the update design (where an installed
+//! build keeps its state, the files of the trial handshake, how to write a
+//! file atomically) but none of the updater's network, archive or signature
+//! code. They live here so `oneiric-server` does not depend on
+//! `oneiric-update`.
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+/// The file a trial daemon writes into its trial directory once it has
+/// migrated the state and bound its address.
+pub const READY_FILE: &str = "ready.json";
+/// The file the updater writes into the trial directory to release the
+/// trial daemon's activation gate.
+pub const COMMIT_FILE: &str = "commit";
+/// The pointer file in an install root, naming the current version.
+pub const POINTER_FILE: &str = "version.json";
+
+/// What the trial daemon writes to [`READY_FILE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ready {
+    pub pid: u32,
+    pub listen: String,
+}
+
+/// The install root an executable belongs to, if it is laid out as one:
+/// the launcher sits in the root next to [`POINTER_FILE`], every other
+/// program in `<root>\versions\<version>\`.
+pub fn install_root_of(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    if dir.join(POINTER_FILE).is_file() {
+        return Some(dir.to_owned());
+    }
+    let versions = dir.parent()?;
+    let root = versions.parent()?;
+    (versions.file_name()? == "versions" && root.join(POINTER_FILE).is_file())
+        .then(|| root.to_owned())
+}
+
+/// Where an installed build keeps the daemon's state: a per-user data
+/// directory outside the install root, so uninstalling keeps it.
+///
+/// - Windows: `%LOCALAPPDATA%\oneiric\state`
+/// - macOS: `~/Library/Application Support/oneiric/state`
+/// - elsewhere: `$XDG_DATA_HOME/oneiric/state` or
+///   `~/.local/share/oneiric/state`
+///
+/// `None` if the environment names no such directory.
+pub fn per_user_state_dir() -> Option<PathBuf> {
+    let env = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    let base = if cfg!(windows) {
+        PathBuf::from(env("LOCALAPPDATA")?)
+    } else if cfg!(target_os = "macos") {
+        PathBuf::from(env("HOME")?)
+            .join("Library")
+            .join("Application Support")
+    } else {
+        env("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env("HOME").map(|home| PathBuf::from(home).join(".local").join("share")))?
+    };
+    Some(base.join("oneiric").join("state"))
+}
+
+/// Write `bytes` to `path` so readers see the old or the new contents, never
+/// a mix: write a sibling temp file, flush it to disk, rename it over `path`.
+/// Retries briefly, because on Windows a reader holding the file open makes
+/// the rename fail with a sharing violation.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    let mut attempt = 0;
+    loop {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(_) if attempt < 20 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_in_a_version_directory_belongs_to_its_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("oneiric");
+        let version = root.join("versions").join("0.2.0");
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(root.join(POINTER_FILE), b"{}").unwrap();
+        assert_eq!(
+            install_root_of(&version.join("oneiricd.exe")),
+            Some(root.clone())
+        );
+        assert_eq!(
+            install_root_of(&root.join("oneiric-launcher.exe")),
+            Some(root)
+        );
+    }
+
+    #[test]
+    fn a_development_build_belongs_to_no_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let debug = dir.path().join("target").join("debug");
+        std::fs::create_dir_all(&debug).unwrap();
+        assert_eq!(install_root_of(&debug.join("oneiricd.exe")), None);
+        // A `versions` directory alone is not an install root.
+        let fake = dir.path().join("versions").join("x");
+        std::fs::create_dir_all(&fake).unwrap();
+        assert_eq!(install_root_of(&fake.join("oneiricd.exe")), None);
+    }
+
+    #[test]
+    fn atomic_writes_replace_the_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.json");
+        write_atomic(&path, b"first, and longer").unwrap();
+        write_atomic(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        assert!(!dir.path().join("f.json.tmp").exists());
+    }
+
+    #[test]
+    fn the_ready_file_is_plain_json() {
+        let ready = Ready {
+            pid: 7,
+            listen: "127.0.0.1:7878".into(),
+        };
+        let json = serde_json::to_string(&ready).unwrap();
+        assert_eq!(json, r#"{"pid":7,"listen":"127.0.0.1:7878"}"#);
+    }
+}

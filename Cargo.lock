@@ -4457,10 +4457,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "oneiric-install"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "oneiric-process"
 version = "0.0.0"
 dependencies = [
  "waitpid-any",
+ "winsafe",
 ]
 
 [[package]]
@@ -4499,7 +4509,9 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "oneiric-core",
  "oneiric-engine",
+ "oneiric-install",
  "oneiric-process",
  "oneiric-protocol",
  "oneiric-store",
@@ -4553,9 +4565,11 @@ dependencies = [
  "minisign",
  "minisign-verify",
  "oneiric-core",
+ "oneiric-install",
  "oneiric-process",
  "oneiric-protocol",
  "oneiric-store",
+ "oneiric-update",
  "semver",
  "serde",
  "serde_json",
@@ -4563,6 +4577,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "ureq",
+ "winsafe",
  "zip",
 ]
 
@@ -7818,6 +7833,12 @@ dependencies = [
  "cfg-if",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "winsafe"
+version = "0.0.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ef0ffc427f045c0cc9ebffd6f4f91153dcd2a1547b5c3c29ee3f541e16e95c6"
 
 [[package]]
 name = "wio"

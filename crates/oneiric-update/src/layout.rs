@@ -15,12 +15,11 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-pub const POINTER_FILE: &str = "version.json";
+pub use oneiric_install::POINTER_FILE;
 pub const DAEMON: &str = "oneiricd";
 pub const APP: &str = "oneiric";
 pub const UPDATER: &str = "oneiric-updater";
@@ -89,15 +88,7 @@ impl InstallRoot {
     /// one (the launcher sits in the root, other programs in
     /// `versions\<v>\`).
     pub fn of_exe(exe: &Path) -> Option<Self> {
-        let dir = exe.parent()?;
-        if dir.join(POINTER_FILE).is_file() {
-            return Some(Self::new(dir));
-        }
-        let versions = dir.parent()?;
-        if versions.file_name()? == "versions" {
-            return Some(Self::new(versions.parent()?));
-        }
-        None
+        oneiric_install::install_root_of(exe).map(Self::new)
     }
 
     pub fn path(&self) -> &Path {
@@ -144,16 +135,7 @@ impl InstallRoot {
 
     /// Fail unless every required program of `version` is present.
     pub fn check_complete(&self, version: &Version) -> Result<(), LayoutError> {
-        for name in REQUIRED_PROGRAMS {
-            let path = self.program(version, name);
-            if !path.is_file() {
-                return Err(LayoutError::Incomplete {
-                    version: version.clone(),
-                    missing: path,
-                });
-            }
-        }
-        Ok(())
+        check_programs(&self.version_dir(version), version)
     }
 
     /// Make `version` current and the old current the previous version.
@@ -276,29 +258,23 @@ impl InstallRoot {
     }
 }
 
-/// Write `bytes` to `path` so readers see the old or the new contents, never
-/// a mix: write a sibling temp file, flush it to disk, rename it over `path`.
-/// Retries briefly, because on Windows a reader holding the file open makes
-/// the rename fail with a sharing violation.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), LayoutError> {
-    use std::io::Write;
-    let tmp = crate::fetch::with_suffix(path, ".tmp");
-    let mut file = std::fs::File::create(&tmp).map_err(io_err("creating", &tmp))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(io_err("writing", &tmp))?;
-    drop(file);
-    let mut attempt = 0;
-    loop {
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(_) if attempt < 20 => {
-                attempt += 1;
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(err) => return Err(io_err("replacing", path)(err)),
+/// Fail unless `dir` holds every required program of `version`.
+pub fn check_programs(dir: &Path, version: &Version) -> Result<(), LayoutError> {
+    for name in REQUIRED_PROGRAMS {
+        let path = dir.join(exe(name));
+        if !path.is_file() {
+            return Err(LayoutError::Incomplete {
+                version: version.clone(),
+                missing: path,
+            });
         }
     }
+    Ok(())
+}
+
+/// [`oneiric_install::write_atomic`], reporting the path on failure.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), LayoutError> {
+    oneiric_install::write_atomic(path, bytes).map_err(io_err("writing", path))
 }
 
 /// 128 random bits in hex. `RandomState` is seeded from the OS RNG, so no

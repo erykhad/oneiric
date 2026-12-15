@@ -180,3 +180,94 @@ fn the_launcher_logs_why_it_could_not_start() {
     let log = std::fs::read_to_string(dir.path().join("launcher-error.log")).unwrap();
     assert!(log.contains("no installed version"), "{log}");
 }
+
+/// Review finding 3: a relative `--state-dir` means the caller's working
+/// directory, not the daemon's (its version directory).
+#[test]
+fn apply_resolves_a_relative_state_dir_against_the_callers_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = InstallRoot::new(dir.path().join("root"));
+    install(&root, "0.1.0");
+    install(&root, "0.2.0");
+    root.activate(&"0.1.0".parse().unwrap()).unwrap();
+    // The fake programs cannot start, so the update rolls back; what
+    // matters is which database it recorded and touched.
+    let run = Spawn::background(UPDATER_BIN)
+        .args([
+            "apply",
+            "--root",
+            root_arg(&root),
+            "--to",
+            "0.2.0",
+            "--id",
+            "rel",
+            "--state-dir",
+            "relative-state",
+            "--exit-timeout-secs",
+            "5",
+        ])
+        .current_dir(dir.path())
+        .run()
+        .unwrap();
+    assert_eq!(run.code, Some(2), "{}", text(&run.stderr));
+    let record = oneiric_update::apply::last_update(&root).unwrap().unwrap();
+    assert_eq!(
+        record.state_db,
+        dir.path().join("relative-state").join("state.sqlite")
+    );
+}
+
+/// Review finding 10: the installer's `activate` never goes back to an
+/// older version.
+#[test]
+fn activate_refuses_an_older_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = InstallRoot::new(dir.path());
+    install(&root, "0.1.0");
+    install(&root, "0.2.0");
+    root.activate(&"0.2.0".parse().unwrap()).unwrap();
+    let run = updater(&["activate", "--root", root_arg(&root), "--version", "0.1.0"]);
+    assert_eq!(run.code, Some(4), "{}", text(&run.stderr));
+    assert_eq!(
+        root.read_pointer().unwrap().unwrap().current,
+        Version::new(0, 2, 0)
+    );
+}
+
+/// Review finding 10: the installer's `activate` never switches the
+/// pointer under a running daemon.
+#[test]
+fn activate_refuses_while_a_daemon_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = InstallRoot::new(dir.path().join("root"));
+    install(&root, "0.1.0");
+    install(&root, "0.2.0");
+    root.activate(&"0.1.0".parse().unwrap()).unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let _daemon = oneiric_store::DbLock::try_acquire(&state.join("state.sqlite")).unwrap();
+    let run = updater(&[
+        "activate",
+        "--root",
+        root_arg(&root),
+        "--version",
+        "0.2.0",
+        "--state-dir",
+        state.to_str().unwrap(),
+    ]);
+    assert_eq!(run.code, Some(5), "{}", text(&run.stderr));
+    assert_eq!(
+        root.read_pointer().unwrap().unwrap().current,
+        Version::new(0, 1, 0)
+    );
+    let check = updater(&[
+        "preinstall",
+        "--root",
+        root_arg(&root),
+        "--version",
+        "0.2.0",
+        "--state-dir",
+        state.to_str().unwrap(),
+    ]);
+    assert_eq!(check.code, Some(5), "{}", text(&check.stderr));
+}

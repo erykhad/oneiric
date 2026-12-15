@@ -9,6 +9,8 @@
 //! - [`stage`]: unpacking a verified archive next to the running version.
 //! - [`apply`]: switching versions with a SQLite snapshot, a trial daemon
 //!   and rollback.
+//! - [`install`]: what the installer may do (no downgrades, never under a
+//!   running daemon).
 //! - [`release`]: writing a manifest in the release workflow.
 //!
 //! Binaries: `oneiric-updater` (CLI over all of the above) and
@@ -16,7 +18,9 @@
 
 pub mod apply;
 pub mod check;
+mod disk;
 pub mod fetch;
+pub mod install;
 pub mod layout;
 pub mod manifest;
 pub mod release;

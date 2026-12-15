@@ -48,6 +48,8 @@ pub enum Rejection {
     WrongChannel { expected: String, found: String },
     #[error("manifest expired at {}", crate::manifest::rfc3339::format(*expires_at))]
     Expired { expires_at: SystemTime },
+    #[error("the stable channel never offers a prerelease, but the manifest offers {0}")]
+    PrereleaseOnStable(Version),
     #[error("manifest offers {offered}, older than the running {current}")]
     Downgrade { current: Version, offered: Version },
     #[error(
@@ -102,6 +104,10 @@ pub fn check(
     }
     if manifest.version == *policy.current {
         return Ok(Outcome::UpToDate);
+    }
+    // A prerelease tag is never published as stable; refuse one that is.
+    if policy.channel == "stable" && !manifest.version.pre.is_empty() {
+        return Err(Rejection::PrereleaseOnStable(manifest.version));
     }
     if *policy.current < manifest.min_upgrade_from {
         return Err(Rejection::TooOldToUpgrade {
@@ -298,6 +304,14 @@ mod tests {
         assert!(matches!(
             run(&m, "0.1.0"),
             Err(Rejection::WrongChannel { found, .. }) if found == "nightly"
+        ));
+    }
+
+    #[test]
+    fn a_prerelease_is_never_offered_on_stable() {
+        assert!(matches!(
+            run(&manifest("0.3.0-rc.1"), "0.2.0"),
+            Err(Rejection::PrereleaseOnStable(_))
         ));
     }
 

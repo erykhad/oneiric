@@ -59,9 +59,11 @@ impl Fetcher {
         Self::build(true)
     }
 
-    /// Also accepts plain `http://`. Only for tests against a local server;
-    /// the updater binary never uses it. The manifest signature, not TLS, is
-    /// what makes a download trustworthy, but TLS still hides what is fetched.
+    /// Also accepts plain `http://`. Only for tests against a local server,
+    /// behind the `test-support` feature, which no release build enables.
+    /// The manifest signature, not TLS, is what makes a download
+    /// trustworthy, but TLS still hides what is fetched.
+    #[cfg(feature = "test-support")]
     pub fn allowing_plain_http_for_tests() -> Self {
         Self::build(false)
     }
