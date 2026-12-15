@@ -128,6 +128,46 @@ impl Spawn {
     }
 }
 
+/// A process that ran to completion, with its captured output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finished {
+    /// The exit code, or `None` if it was ended by a signal.
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl Finished {
+    pub fn success(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+impl Spawn {
+    /// Run the process to completion and capture stdout and stderr (the
+    /// configured [`Output`] is ignored). For short-lived tools.
+    #[allow(clippy::disallowed_methods)] // this crate is the sanctioned place
+    pub fn run(self) -> io::Result<Finished> {
+        let mut command = std::process::Command::new(&self.program);
+        command.args(&self.args).stdin(Stdio::null());
+        if let Some(dir) = &self.current_dir {
+            command.current_dir(dir);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = command.output()?;
+        Ok(Finished {
+            code: output.status.code(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        })
+    }
+}
+
 /// A process spawned by this crate. Dropping it leaves the process running;
 /// call [`Child::kill`] to stop it.
 #[derive(Debug)]
@@ -276,6 +316,21 @@ mod tests {
         assert!(log.starts_with("before\n"), "{log}");
         assert!(log.contains("hello"), "{log}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn run_captures_output_and_exit_code() {
+        let finished = if cfg!(windows) {
+            Spawn::background("cmd").args(["/C", "echo out & echo err 1>&2 & exit 3"])
+        } else {
+            Spawn::background("sh").args(["-c", "echo out; echo err >&2; exit 3"])
+        }
+        .run()
+        .unwrap();
+        assert_eq!(finished.code, Some(3));
+        assert!(!finished.success());
+        assert!(String::from_utf8_lossy(&finished.stdout).contains("out"));
+        assert!(String::from_utf8_lossy(&finished.stderr).contains("err"));
     }
 
     #[test]

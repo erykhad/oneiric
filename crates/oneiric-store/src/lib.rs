@@ -245,6 +245,26 @@ pub fn restore(snapshot: &Path, db: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Delete the database at `db` with its WAL and shared-memory files, for
+/// rolling back to "no database yet". No process may have it open. Missing
+/// files are not an error.
+pub fn remove(db: &Path) -> Result<(), StoreError> {
+    for path in [db.to_owned(), sidecar(db, "-wal"), sidecar(db, "-shm")] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(StoreError::Io {
+                    action: "removing",
+                    path,
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `state.sqlite` plus a suffix, e.g. `state.sqlite-wal`.
 fn sidecar(db: &Path, suffix: &str) -> PathBuf {
     let mut name = db.as_os_str().to_owned();
@@ -452,6 +472,20 @@ mod tests {
             Err(StoreError::SnapshotExists(_))
         ));
         assert_eq!(std::fs::read(&snapshot_path).unwrap(), b"earlier snapshot");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_a_database_deletes_its_sidecars() {
+        let dir = temp_dir("remove");
+        let path = dir.join("state.sqlite");
+        let store = Store::open(&path).unwrap();
+        drop(store);
+        std::fs::write(sidecar(&path, "-wal"), b"x").unwrap();
+        remove(&path).unwrap();
+        assert!(!path.exists());
+        assert!(!sidecar(&path, "-wal").exists());
+        remove(&path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
