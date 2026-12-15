@@ -16,6 +16,7 @@ axum.workspace = true
 oneiric-engine.workspace = true
 oneiric-protocol.workspace = true
 oneiric-store.workspace = true
+oneiric-update.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -23,3 +24,8 @@ tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+oneiric-process.workspace = true
+semver = "1.0.28"
+tempfile = "3.27.0"
