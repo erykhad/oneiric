@@ -7,6 +7,8 @@
 //! The daemon and the connection thread run on real threads, so the GPUI test
 //! scheduler is allowed to park and the tests poll with a real-time deadline.
 
+// Integration tests may start a real daemon (clippy.toml, disallowed-types).
+#![allow(clippy::disallowed_types)]
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

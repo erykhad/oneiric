@@ -3,6 +3,8 @@
 //! daemon: what an agent's `click` and `type_text` do through the dev-only
 //! MCP server, minus the HTTP. Same harness as `oneiric`'s click-through tests.
 
+// Integration tests may start a real daemon (clippy.toml, disallowed-types).
+#![allow(clippy::disallowed_types)]
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

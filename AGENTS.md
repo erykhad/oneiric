@@ -15,8 +15,6 @@ a later iOS app are thin clients of its WebSocket protocol.
 - `just dev`: daemon and `oneiric-dev` (the desktop app plus the dev-only
   automation MCP server on 127.0.0.1:7879; see the run-app skill) against
   `.dev/state` with no real data.
-- `just ship-check`: proves `oneiric` and `oneiricd` contain no dev-only
-  tooling (CI runs it).
 - `just deny`: licenses, advisories and crate-boundary bans.
 
 ## Invariants
@@ -29,18 +27,24 @@ a later iOS app are thin clients of its WebSocket protocol.
   Only `oneiric-ui`, `oneiric` and `oneiric-automation` depend on gpui
   (enforced by `just deny`).
 - Dev-only tooling lives in `oneiric-automation` (driver, MCP server,
-  `oneiric-dev`). Nothing that ships may depend on it (`just ship-check`), and
-  the shipped crates carry no dev-only features or `cfg` branches.
+  `oneiric-dev`). Nothing that ships depends on it (for `oneiric` Cargo
+  forbids it: a dependency cycle; `just deny` keeps `rmcp` inside it), and the
+  shipped crates carry no dev-only features or `cfg` branches.
 - Clients talk to the daemon only through the protocol. Nothing but
   `oneiric-server` and test support depends on `oneiric-engine`.
 - Behaviour belongs in the daemon. If a client would need logic the daemon
   could compute, compute it in the daemon and send the result as data.
 - Protocol changes are additive within a `PROTOCOL_VERSION`; anything else bumps
   it. The schema snapshot in `oneiric-protocol` shows every change; review it.
-- Tests: a module's own logic is tested next to it (`#[cfg(test)] mod tests`,
-  which can reach private items). Anything through a crate's public API, a
-  real daemon, real binaries (`CARGO_BIN_EXE_*` exists only there) or several
-  crates together goes in that crate's `tests/` directory.
+- Tests go where their subject is. One module (private items included) is
+  tested next to it in `#[cfg(test)] mod tests`, even with real local
+  resources that module touches (temp files, SQLite, a loopback socket, a GPUI
+  test window, child processes it starts). A crate as others see it (public
+  API only), a real daemon (`TestDaemon`, a clippy error outside `tests/`) or
+  a built binary (`CARGO_BIN_EXE_*`, which Cargo sets only there) goes in the
+  crate's `tests/`. A binary's tests live in the package that owns it; if
+  they assert another crate's behaviour, the file header says so. Never add
+  `#[doc(hidden)] pub` items just so `tests/` can reach internals.
 - UI logic lives in `oneiric_ui::view_model` with plain unit tests. Views stay
   thin. Long lists are always virtualized (`uniform_list` or gpui-component lists).
 - Provider adapters declare only capabilities the provider really has and never
