@@ -90,7 +90,7 @@ Design and trust model: `docs/adr/0004-self-built-updater.md`; releasing:
 
 %LOCALAPPDATA%\oneiric\state\   an installed daemon's state (kept on uninstall)
   state.sqlite           the event log; state.sqlite.lock is held by the running daemon
-  state.sqlite.updating  the update fence: present from before an update's snapshot until its outcome is recorded
+  state.sqlite.updating  the update fence (update id, run token, install root): present from before an update's snapshot until its outcome is recorded
 ```
 
 1. **Check**: fetch `manifest-<channel>.json` and its `.minisig` from the
@@ -105,17 +105,23 @@ Design and trust model: `docs/adr/0004-self-built-updater.md`; releasing:
 3. **Apply** (`oneiric-updater apply`, out of process, holding
    `updates\update.lock`): record the pending update with a fresh run
    token, wait for the old daemon's PID to exit, take the database lock (the
-   proof no daemon uses the state), fence the state, check free space,
-   snapshot SQLite, start `oneiricd --trial-dir --update-id` with no
-   inherited handles, which takes the lock, migrates, loads the whole log
-   into its engine, binds, writes `ready.json` and serves no one until the
-   updater writes `commit` (holding the run token) after switching
-   `version.json`. A failure before the snapshot exists aborts with nothing
-   changed; a later one kills the trial, restores the snapshot, records the
-   rollback as final, lifts the fence, and starts the old version. Anything
-   that cannot be finished stays pending, and `oneiric-updater recover`
-   finishes it (or, with `--abandon`, gives it up keeping the database); it
-   also lifts a fence no update owns.
+   proof no daemon uses the state), fence the state for this run (refusing
+   another update's pending fence, lifting one nobody owns), check free
+   space, snapshot SQLite, start `oneiricd --trial-dir --update-id` with no
+   inherited handles, which takes the lock, migrates, probes an append,
+   loads the whole log into its engine, binds, writes `ready.json` (within
+   60 s plus 1 s per MiB of database) and serves no one until the updater
+   writes `commit` (holding the run token) after switching `version.json`.
+   A failure before the snapshot exists aborts with nothing changed; a
+   later one kills the trial, takes the lock, and, if the fence is still
+   this run's, restores the snapshot, records the rollback as final, lifts
+   the fence, and starts the old version (if the fence went away while it
+   waited, it keeps the database and records the update as abandoned).
+   Anything that cannot be finished stays pending, and `oneiric-updater
+   recover` finishes it the same way (or, with `--abandon`, gives it up
+   keeping the database); it also lifts a fence no update owns. A fence is
+   owned while the install root that set it has its run pending, so two
+   install roots on one state never lift each other's live fence.
 
 Today each step is an `oneiric-updater` subcommand. The daemon deciding when
 to update (after quiescing turns) and spawning the updater, and the protocol

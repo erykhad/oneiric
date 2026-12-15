@@ -133,16 +133,19 @@ launcher and runs `oneiric-updater activate`. Before copying anything it
 runs the new version's `oneiric-updater preinstall`, and it refuses to
 install a version older than the installed one, while oneiric's daemon is
 running (it holds the lock on `%LOCALAPPDATA%\oneiric\state\state.sqlite`),
-or while an update is in progress. `activate` checks the same again while it
-switches `version.json`, and lifts an update fence no update owns. What the
+or while an update is in progress (in this install, or in another one on
+the same state). `activate` checks the same again while it switches
+`version.json`, and lifts an update fence no update owns any more. What the
 updater prints is written to the setup log (always on), and a refusal shows
 its reason. It takes no snapshot and runs no trial: the new
 daemon migrates the state on its first start, with no way back (see ADR
 0004). In-place updates (`oneiric-updater apply`) do both.
 
-Uninstalling removes the programs and update records (and an update fence
-left on the state, which nothing could lift without those records) but
-keeps user data (`%LOCALAPPDATA%\oneiric\state`), and refuses (rather than stopping
+Uninstalling removes the programs and update records but keeps user data
+(`%LOCALAPPDATA%\oneiric\state`), including an update fence on it, which may
+belong to another install; one this install set is owned by no update once
+the records are gone, and the next setup (`activate`) or `recover` lifts it.
+Uninstalling refuses (rather than stopping
 anything) while a program file is in use, naming the file: oneiric may still
 be running, or a scanner may have the file open for a moment.
 
@@ -165,10 +168,14 @@ oneiric-updater recover
 ```
 
 It finishes an update an earlier updater left in flight (keeping it if it
-was committed, rolling it back otherwise), or, if no update is pending,
-lifts a fence that no update owns any more. Quit oneiric first: `recover`
-works only while no daemon holds the state. `--state-dir DIR` names another
-state directory; the default is the installed daemon's.
+was committed, rolling it back otherwise, or keeping the database if the
+fence went away meanwhile, since another daemon may have used it), or, if
+no update is pending, lifts a fence that no update owns any more. A fence
+names the install that set it; if that install still has the update
+pending, `recover` refuses and names it: run `recover --root <that
+install>` instead. Quit oneiric first: `recover` works only while no daemon
+holds the state. `--state-dir DIR` names another state directory; the
+default is the installed daemon's.
 
 If `recover` keeps failing because the update's snapshot is gone,
 `oneiric-updater recover --abandon` gives the update up and keeps the
@@ -178,7 +185,35 @@ install the newer version again.
 
 Last resort, only while no oneiric program runs: delete
 `state.sqlite.updating` from the state directory by hand. This skips any
-rollback the pending update still needed.
+rollback the pending update still needed: its `recover` then keeps the
+database as it is and records the update as abandoned.
+
+## Updater exit codes
+
+`oneiric-updater help` lists them too.
+
+| Code | Meaning |
+| --- | --- |
+| 0 | ok |
+| 1 | error (a bad command line too) |
+| 2 | `apply`: the update was rolled back; the previous version is current again |
+| 3 | `apply`: the update was aborted; nothing was changed |
+| 4 | refused: older than the installed version |
+| 5 | refused: oneiric is running |
+| 6 | refused: an update is in progress (in this install, or in another one on the same state), or another updater runs |
+| 7 | `apply`, `recover`: the update is recorded as committed (the new version runs) or rolled back, but its fence could not be lifted; it stays pending: run `recover` |
+| 8 | `apply`: the update was abandoned: its fence was gone when the rollback had the database, so the database was kept as it was; the previous version is current again |
+
+Setup runs only `preinstall` and `activate`, which exit 0, 1, 4, 5 or 6.
+
+## How long a trial has
+
+`apply` gives the new daemon 60 s plus 1 s per MiB of the database (main
+file and WAL) to report ready, since it replays the whole event log first;
+`--ready-timeout-secs` overrides that. `recover` waits 15 minutes by default
+(`--trial-timeout-secs`) for a trial still running to give up; on a
+database over about 700 MiB a trial can live longer, and `recover` then
+refuses (the state is in use) until it is run again later.
 
 ## Known gaps
 

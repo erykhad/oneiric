@@ -8,33 +8,59 @@
 //!    `recover` at a time per install root. Everything the run decides
 //!    from (the pointer, the records) is read under it.
 //! 2. Clear what an earlier run of the same id left (its trial directory
-//!    and snapshot; an id a committed update used is refused), then record
-//!    the pending update durably (`updates\pending.json`) with a fresh run
-//!    token.
+//!    and snapshot), then record the pending update durably
+//!    (`updates\pending.json`) with a fresh run token. The id of the last
+//!    committed update is refused: its trial directory and snapshot are kept
+//!    as a manual backup until the next update. Only that one is checked; an
+//!    older committed id may be used again, because the next commit pruned
+//!    what it left, and the run token means nothing an earlier run of the
+//!    id left behind is trusted.
 //! 3. Wait for the old daemon (the PID it passed in) to exit, then take the
 //!    database lock ([`oneiric_store::DbLock`]). Every `oneiricd` holds that
 //!    lock for its whole life, so holding it proves no daemon uses the
 //!    state, whatever PIDs say. If it cannot be taken, nothing changes.
-//! 4. Fence the database for this update: from now on only this update's
-//!    trial may start on it. Only then check there is room and snapshot
-//!    SQLite, and record that. Any failure here aborts: nothing was
-//!    changed, the fence comes down, and the old daemon is started again.
+//! 4. Fence the database for this run: from now on only this update's
+//!    trial may start on it. A fence no update owns any more is lifted
+//!    first; the fence of an update still pending (in this install root or
+//!    another on the same state) is left alone and the update aborts. Only
+//!    then check there is room and snapshot SQLite, and record that. Any
+//!    failure here aborts: nothing was changed, the fence comes down, and
+//!    the old daemon is started again.
 //! 5. Release the lock and start the new `oneiricd` as this update's trial
-//!    (`--trial-dir`, `--update-id`): it takes the lock, migrates, loads
-//!    the event log, binds, writes `ready.json`, then holds at an
-//!    activation gate until `commit` appears, so no client can change
-//!    state before the update is committed.
+//!    (`--trial-dir`, `--update-id`): it takes the lock, migrates, proves
+//!    the state takes an append, loads the event log, binds, writes
+//!    `ready.json`, then holds at an activation gate until `commit`
+//!    appears, so no client can change state before the update is
+//!    committed. It has [`default_ready_timeout`] (which grows with the
+//!    database) to get ready unless the request names a limit.
 //! 6. On ready: switch the pointer, write `commit` (holding the run
 //!    token), record the commit, lift the fence, prune.
-//! 7. On any failure: kill the trial (a process this updater started), take
-//!    the lock again, put the pointer back, restore the snapshot, record the
-//!    rollback as final, lift the fence, start the previous version again.
-//!    If any of that fails, the update stays pending (and, until its final
-//!    phase is recorded, fenced) for `recover`, and nothing is started.
+//! 7. On any failure: kill the trial (a process this updater started) and
+//!    take the lock again. If the state is still fenced for this run, put
+//!    the pointer back, restore the snapshot, record the rollback as final,
+//!    lift the fence and start the previous version again. If the fence is
+//!    gone (deleted while this waited for the lock), another daemon may
+//!    have used the state: the database is kept, the pointer put back, the
+//!    update recorded as abandoned, nothing lifted, and the previous
+//!    version started again. If any of that fails, the update stays pending
+//!    (and, until its final phase is recorded, fenced) for `recover`, and
+//!    nothing is started.
+//!
+//! A fence (`state.sqlite.updating`) names the update, its run token and
+//! the install root that set it. It is this run's if the token matches; an
+//! update's still pending if the root that set it has that run pending;
+//! otherwise (it names no update, being empty or torn, or its root no
+//! longer has the run pending) nobody's. An update records itself as
+//! pending before it fences and lifts its fence before it clears the
+//! record, so the record decides exactly. An update lifts only its own
+//! run's fence; a fence nobody owns is lifted only under the database lock
+//! (by `apply` before it fences, by `recover`, by `activate`); a pending
+//! update's fence is never replaced or lifted by anyone else. A restore
+//! happens only while the lock is held and the fence is still this run's,
+//! checked after the lock was taken.
 //!
 //! A fence is lifted only after the update's final phase is recorded, so
-//! a fence is never left without a record that says what to do with it;
-//! `recover` lifts one that no record owns.
+//! a fence is never left without a record that says what to do with it.
 //!
 //! A snapshot belongs to one run of one update: it is taken fresh every
 //! time and is discarded once the update is rolled back or aborted, so a
@@ -1104,25 +1130,32 @@ fn remove_entries_except(dir: &Path, keep: &Path) {
 /// Finish an update that an earlier updater process left in flight (it
 /// crashed or was killed). Safe to run when nothing is pending.
 ///
-/// - Nothing pending: a fence left on `options.state_db` belongs to no
-///   update and only blocks the daemon; it is lifted once the database
-///   lock shows no daemon is using the state.
+/// - Nothing pending: a fence on `options.state_db` that no update owns
+///   any more only blocks the daemon; it is lifted once the database lock
+///   shows no daemon is using the state. The fence of an update still
+///   pending in another install root is refused
+///   ([`ApplyError::FencedByPending`]).
 /// - A final phase (the rollback or abort was already recorded) only lifts
-///   the fence and moves the record to `last-update.json`; nothing is
-///   restored again.
+///   this run's fence and moves the record to `last-update.json`; nothing
+///   is restored again.
 /// - If this run's trial was released (its commit file holds this run's
 ///   token), the update stands.
 /// - If the updater died before it fenced the state, nothing was changed.
-/// - If the state is not fenced for this update, a daemon other than the
+/// - If the state is not fenced for this run, a daemon other than the
 ///   trial may have used it since: restoring the snapshot would throw that
 ///   work away, so the update is abandoned and the database kept.
 /// - Otherwise the trial, if one was started, is not ours to kill: it gives
 ///   up on its own when no commit arrives. This waits up to
 ///   `options.trial_timeout` for the database lock, which proves no daemon
-///   is using the state (a PID could have been reused), then puts the
-///   pointer and the database back ([`ApplyError::StateBusy`] if the lock
-///   stays taken). With `options.abandon` it keeps the database instead,
-///   for when the snapshot is gone.
+///   is using the state (a PID could have been reused), and checks the
+///   fence again: if it is no longer this run's (deleted while this
+///   waited), the update is abandoned and the database kept. Else it puts
+///   the pointer and the database back ([`ApplyError::StateBusy`] if the
+///   lock stays taken). With `options.abandon` it keeps the database
+///   instead, for when the snapshot is gone.
+///
+/// Last, it lifts this run's fence, or a fence that names no update (torn
+/// by a crash) if it can hold the database lock; any other fence stays.
 ///
 /// Starting the daemon again is left to whoever normally starts it.
 pub fn recover<H: Host>(
@@ -1351,8 +1384,9 @@ pub(crate) fn orphaned_fence(lock: &DbLock) -> Result<Option<Fence>, ApplyError>
 /// update committed whose fence was left behind): the user quits it first.
 const STALE_FENCE_PATIENCE: Duration = Duration::from_secs(5);
 
-/// Nothing is pending, so a fence on `state_db` belongs to no update: lift
-/// it, holding the database lock so no daemon is using the state.
+/// Nothing is pending in this install root: lift a fence on `state_db`
+/// that no update owns any more, holding the database lock so no daemon
+/// is using the state. Another root's pending update keeps its fence.
 fn clear_stale_fence<H: Host>(
     host: &mut H,
     state_db: Option<&Path>,
