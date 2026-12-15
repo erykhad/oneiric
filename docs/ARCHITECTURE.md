@@ -287,7 +287,9 @@ Design and trust model: `docs/adr/0004-self-built-updater.md`; releasing:
    waited, it keeps the database and records the update as abandoned).
    Anything that cannot be finished stays pending, and `oneiric-updater
    recover` finishes it the same way (or, with `--abandon`, gives it up
-   keeping the database); it also lifts a fence no update owns. A fence is
+   keeping the database), first waiting for a trial still running for as
+   long as one can live on that database (at least 15 minutes); it also
+   lifts a fence no update owns. A fence is
    owned while the install root that set it has its run pending, so two
    install roots on one state never lift each other's live fence.
 

@@ -197,9 +197,12 @@ Build it ourselves, in `oneiric-update`:
   the job from the durable record: a final phase is only moved to
   `last-update.json` (nothing is restored twice); if this run's commit was
   written the update stands; if the state is not fenced for the run the
-  database is kept; otherwise it waits (15 minutes by default) for the
-  database lock (the trial exits on its own without a commit), checks the
-  fence again, then rolls back. If the lock stays taken it refuses rather
+  database is kept; otherwise it waits for the database lock (the trial
+  exits on its own without a commit), checks the fence again, then rolls
+  back. By default it waits as long as a trial can live on that database
+  (15 s for its lock, the ready allowance above, 120 s at the activation
+  gate) plus a minute, and at least 15 minutes, so a trial still within
+  its deadline is never reported as a busy state. If the lock stays taken it refuses rather
   than restore under a live daemon. A fence torn by a crash is lifted in
   the same run.
 - If the snapshot is gone (deleted by hand, say), a rollback can never

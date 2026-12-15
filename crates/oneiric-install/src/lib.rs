@@ -20,6 +20,14 @@ pub const READY_FILE: &str = "ready.json";
 pub const COMMIT_FILE: &str = "commit";
 /// The pointer file in an install root, naming the current version.
 pub const POINTER_FILE: &str = "version.json";
+/// How long a trial daemon waits for the database lock before it starts:
+/// a normal daemon started just before the fence turned it away may hold
+/// it for a moment.
+pub const TRIAL_LOCK_PATIENCE: Duration = Duration::from_secs(15);
+/// How long a trial daemon that reported ready holds at its activation
+/// gate for the updater's commit before it exits (`oneiricd
+/// --trial-commit-timeout-secs` defaults to it).
+pub const TRIAL_COMMIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// What the trial daemon writes to [`READY_FILE`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

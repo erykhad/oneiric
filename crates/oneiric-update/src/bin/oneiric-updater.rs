@@ -81,18 +81,12 @@ enum Command {
         /// The daemon's state directory [default: the installed daemon's].
         #[arg(long, value_name = "DIR", value_parser = absolute)]
         state_dir: Option<PathBuf>,
-        /// How long to wait for a trial still running to give up.
-        // Longer than a trial lives on a database up to about 700 MiB: it
-        // gets 60 s plus 1 s per MiB to get ready, then waits 120 s for a
-        // commit. On a larger one, recover may refuse (the state is busy)
-        // while the trial still runs; running it again later finishes.
-        #[arg(
-            long = "trial-timeout-secs",
-            value_name = "SECS",
-            default_value = "900",
-            value_parser = secs
-        )]
-        trial_timeout: Duration,
+        /// How long to wait for a trial still running to give up [default:
+        /// as long as a trial may live on the database (15 s for its lock,
+        /// 60 s plus 1 s per MiB to get ready, 120 s for its commit) plus
+        /// 60 s, and at least 900 s]
+        #[arg(long = "trial-timeout-secs", value_name = "SECS", value_parser = secs)]
+        trial_timeout: Option<Duration>,
         /// Give the pending update up without restoring its snapshot (for
         /// when the snapshot is gone): the database is kept as it is and the
         /// previous version made current again.

@@ -280,11 +280,7 @@ impl DbLock {
 
     /// Bytes the database occupies now: the main file plus its WAL.
     pub fn footprint(&self) -> u64 {
-        [self.db.clone(), sidecar(&self.db, "-wal")]
-            .iter()
-            .filter_map(|path| std::fs::metadata(path).ok())
-            .map(|meta| meta.len())
-            .sum()
+        footprint(&self.db)
     }
 
     /// Copy the database into a new, self-contained file at `dest` with
@@ -451,6 +447,17 @@ pub struct UpdateFence {
     /// The install root whose updater set the fence; its pending record
     /// says whether the update is still in flight.
     pub root: PathBuf,
+}
+
+/// Bytes the database at `db` occupies now: the main file plus its WAL
+/// (missing files count as empty). Without the database lock this is a
+/// moment's reading; [`DbLock::footprint`] measures the same under it.
+pub fn footprint(db: &Path) -> u64 {
+    [db.to_owned(), sidecar(db, "-wal")]
+        .iter()
+        .filter_map(|path| std::fs::metadata(path).ok())
+        .map(|meta| meta.len())
+        .sum()
 }
 
 /// The fence on this database, if any (see [`DbLock::fence_for_update`]).

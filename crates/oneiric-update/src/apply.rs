@@ -112,6 +112,9 @@ pub trait Host {
     /// Bytes free for this user on the volume holding `dir`, and which
     /// volume that is; `None` where the platform cannot tell.
     fn available_space(&self, dir: &Path) -> io::Result<Option<FreeSpace>>;
+    /// Bytes the database at `db` occupies (main file and WAL), as
+    /// [`oneiric_store::footprint`] measures them.
+    fn state_footprint(&self, db: &Path) -> u64;
 }
 
 /// Free space on one volume.
@@ -175,6 +178,10 @@ impl Host for SystemHost {
 
     fn available_space(&self, dir: &Path) -> io::Result<Option<FreeSpace>> {
         crate::disk::available_space(dir)
+    }
+
+    fn state_footprint(&self, db: &Path) -> u64 {
+        oneiric_store::footprint(db)
     }
 }
 
@@ -1013,6 +1020,33 @@ pub fn default_ready_timeout(footprint: u64) -> Duration {
     READY_TIMEOUT_BASE.saturating_add(Duration::from_secs(footprint / MIB))
 }
 
+/// The least [`default_trial_wait`] gives, however small the database.
+pub const RECOVER_MIN_TRIAL_WAIT: Duration = Duration::from_secs(900);
+
+/// What [`default_trial_wait`] adds to a trial's longest life, for its
+/// start-up and the gap between the updater's death and `recover`'s
+/// measurement.
+pub const RECOVER_WAIT_MARGIN: Duration = Duration::from_secs(60);
+
+/// How long `recover` waits by default for a trial still running on a
+/// database of `footprint` bytes (main file and WAL, as
+/// [`Host::state_footprint`] measures them) to give up: as long as a
+/// healthy trial can live, which is its wait for the database lock
+/// ([`oneiric_install::TRIAL_LOCK_PATIENCE`]), the time `apply` gives it
+/// to get ready ([`default_ready_timeout`], which grows with the
+/// database), and its wait for a commit
+/// ([`oneiric_install::TRIAL_COMMIT_TIMEOUT`]), plus
+/// [`RECOVER_WAIT_MARGIN`]; at least [`RECOVER_MIN_TRIAL_WAIT`]. A trial
+/// that hangs longer than that is not healthy: `recover` then refuses
+/// (the state is busy) rather than restore under it.
+pub fn default_trial_wait(footprint: u64) -> Duration {
+    oneiric_install::TRIAL_LOCK_PATIENCE
+        .saturating_add(default_ready_timeout(footprint))
+        .saturating_add(oneiric_install::TRIAL_COMMIT_TIMEOUT)
+        .saturating_add(RECOVER_WAIT_MARGIN)
+        .max(RECOVER_MIN_TRIAL_WAIT)
+}
+
 /// Free bytes an update needs for a database of `footprint` bytes: a
 /// snapshot in `snapshots\` and, if it rolls back, a staging copy next to
 /// the database, each as large as the database, plus [`SPACE_MARGIN`] for
@@ -1149,9 +1183,10 @@ fn remove_entries_except(dir: &Path, keep: &Path) {
 ///   work away, so the update is abandoned and the database kept.
 /// - Otherwise the trial, if one was started, is not ours to kill: it gives
 ///   up on its own when no commit arrives. This waits up to
-///   `options.trial_timeout` for the database lock, which proves no daemon
-///   is using the state (a PID could have been reused), and checks the
-///   fence again: if it is no longer this run's (deleted while this
+///   `options.trial_timeout` (by default [`default_trial_wait`] of the
+///   database's size, as long as a trial can live) for the database lock,
+///   which proves no daemon is using the state (a PID could have been
+///   reused), and checks the fence again: if it is no longer this run's (deleted while this
 ///   waited), the update is abandoned and the database kept. Else it puts
 ///   the pointer and the database back ([`ApplyError::StateBusy`] if the
 ///   lock stays taken). With `options.abandon` it keeps the database
@@ -1225,7 +1260,10 @@ pub fn recover<H: Host>(
         };
     } else {
         // Restoring, or abandoning, under a live daemon would corrupt state.
-        let lock = lock_state(host, &record.state_db, options.trial_timeout)
+        let wait = options
+            .trial_timeout
+            .unwrap_or_else(|| default_trial_wait(host.state_footprint(&record.state_db)));
+        let lock = lock_state(host, &record.state_db, wait)
             .map_err(|_| ApplyError::StateBusy(record.state_db.clone()))?;
         restore_pointer(&record)?;
         // Decided again under the lock: the fence may have gone while this
@@ -1415,8 +1453,9 @@ fn clear_stale_fence<H: Host>(
 /// What `recover` should do besides finishing a pending update.
 #[derive(Debug, Clone)]
 pub struct RecoverOptions {
-    /// How long to wait for a trial to let go of the database.
-    pub trial_timeout: Duration,
+    /// How long to wait for a trial to let go of the database; `None` for
+    /// [`default_trial_wait`] of the database's size.
+    pub trial_timeout: Option<Duration>,
     /// The database to check for a fence no update owns when nothing is
     /// pending (the pending record names its own).
     pub state_db: Option<PathBuf>,

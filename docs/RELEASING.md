@@ -210,10 +210,14 @@ Setup runs only `preinstall` and `activate`, which exit 0, 1, 4, 5 or 6.
 
 `apply` gives the new daemon 60 s plus 1 s per MiB of the database (main
 file and WAL) to report ready, since it replays the whole event log first;
-`--ready-timeout-secs` overrides that. `recover` waits 15 minutes by default
-(`--trial-timeout-secs`) for a trial still running to give up; on a
-database over about 700 MiB a trial can live longer, and `recover` then
-refuses (the state is in use) until it is run again later.
+`--ready-timeout-secs` overrides that. A trial that reported ready waits
+120 s for its commit, then exits. `recover` waits for a trial still running
+to give up for as long as one can live on that database (15 s for its
+lock, the same ready allowance, 120 s for its commit) plus 60 s, and at
+least 15 minutes; `--trial-timeout-secs` overrides that. If the state is
+still in use after that, `recover` refuses rather than restore under a
+live daemon. An `apply` given a `--ready-timeout-secs` longer than the
+default may need the same longer wait passed to `recover`.
 
 ## Known gaps
 

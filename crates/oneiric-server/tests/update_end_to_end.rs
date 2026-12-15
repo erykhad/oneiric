@@ -76,6 +76,10 @@ impl Host for KeepingHost {
     fn available_space(&self, dir: &Path) -> std::io::Result<Option<FreeSpace>> {
         SystemHost.available_space(dir)
     }
+
+    fn state_footprint(&self, db: &Path) -> u64 {
+        SystemHost.state_footprint(db)
+    }
 }
 
 impl Drop for KeepingHost {
@@ -483,7 +487,7 @@ fn work_done_after_a_crash_before_the_fence_survives_recovery() {
         .unwrap();
 
     let options = RecoverOptions {
-        trial_timeout: PATIENCE,
+        trial_timeout: Some(PATIENCE),
         state_db: Some(db),
         abandon: false,
     };

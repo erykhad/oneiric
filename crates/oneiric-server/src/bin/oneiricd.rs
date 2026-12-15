@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use clap::Parser;
 use oneiric_engine::SystemClock;
-use oneiric_install::{COMMIT_FILE, READY_FILE, Ready};
+use oneiric_install::{COMMIT_FILE, READY_FILE, Ready, TRIAL_LOCK_PATIENCE};
 use oneiric_store::{DbLock, Fence, Store};
 use tokio::net::TcpListener;
 
@@ -62,6 +62,7 @@ struct Args {
     #[arg(long, value_name = "ID", requires = "trial_dir")]
     update_id: Option<String>,
     /// How long a trial waits for the updater to commit it.
+    // `oneiric_install::TRIAL_COMMIT_TIMEOUT`: `recover` counts on it.
     #[arg(
         long = "trial-commit-timeout-secs",
         value_name = "SECS",
@@ -75,10 +76,6 @@ struct Args {
 fn secs(text: &str) -> Result<Duration, std::num::ParseIntError> {
     text.parse().map(Duration::from_secs)
 }
-
-/// How long a trial waits for the database lock. A normal daemon started
-/// just before the fence turned it away may hold it for a moment.
-const TRIAL_LOCK_PATIENCE: Duration = Duration::from_secs(15);
 
 /// The state directory when none is given: per-user for an installed
 /// build, `.dev` for a development build.
@@ -283,5 +280,16 @@ mod tests {
     #[test]
     fn the_command_line_definition_is_consistent() {
         Args::command().debug_assert();
+    }
+
+    /// `oneiric-updater recover` waits as long as a trial may live, which
+    /// counts this default.
+    #[test]
+    fn a_trial_waits_the_shared_commit_window_by_default() {
+        let args = Args::parse_from(["oneiricd", "--trial-dir", "t", "--update-id", "u"]);
+        assert_eq!(
+            args.trial_commit_timeout,
+            oneiric_install::TRIAL_COMMIT_TIMEOUT
+        );
     }
 }

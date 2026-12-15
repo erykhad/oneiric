@@ -68,6 +68,8 @@ struct FakeHost {
     /// Runs at every sleep: a way to change things while the updater
     /// waits (for the database lock, say).
     on_sleep: Option<Box<dyn FnMut()>>,
+    /// What `state_footprint` answers; `None` measures the real file.
+    footprint: Option<u64>,
 }
 
 impl FakeHost {
@@ -88,6 +90,7 @@ impl FakeHost {
             phases_at_spawn: Vec::new(),
             wait_fails: false,
             on_sleep: None,
+            footprint: None,
         }
     }
 
@@ -261,6 +264,11 @@ impl Host for FakeHost {
         }))
     }
 
+    fn state_footprint(&self, db: &Path) -> u64 {
+        self.footprint
+            .unwrap_or_else(|| oneiric_store::footprint(db))
+    }
+
     fn sleep(&mut self, duration: Duration) {
         if let Some(hook) = self.on_sleep.as_mut() {
             hook();
@@ -366,7 +374,16 @@ impl Fixture {
 
     fn recover(&mut self, trial_timeout: Duration) -> Result<Recovered, ApplyError> {
         let options = RecoverOptions {
-            trial_timeout,
+            trial_timeout: Some(trial_timeout),
+            state_db: Some(self.db()),
+            abandon: false,
+        };
+        recover(&self.root, &mut self.host, &options)
+    }
+
+    fn recover_with_default_wait(&mut self) -> Result<Recovered, ApplyError> {
+        let options = RecoverOptions {
+            trial_timeout: None,
             state_db: Some(self.db()),
             abandon: false,
         };
@@ -375,7 +392,7 @@ impl Fixture {
 
     fn abandon(&mut self) -> Result<Recovered, ApplyError> {
         let options = RecoverOptions {
-            trial_timeout: Duration::from_secs(1),
+            trial_timeout: Some(Duration::from_secs(1)),
             state_db: Some(self.db()),
             abandon: true,
         };
@@ -1616,7 +1633,7 @@ fn recovery_in_another_root_leaves_a_pending_updates_fence_alone() {
     interrupted_during_trial(&mut f, false, false);
     let other = other_root(&f);
     let options = RecoverOptions {
-        trial_timeout: Duration::from_secs(1),
+        trial_timeout: Some(Duration::from_secs(1)),
         state_db: Some(f.db()),
         abandon: false,
     };
@@ -1752,4 +1769,81 @@ fn the_default_ready_timeout_grows_by_a_second_per_mib() {
         default_ready_timeout(u64::MAX),
         Duration::from_secs(60 + (u64::MAX / MIB))
     );
+}
+
+/// Known gap 2: `recover` waited a fixed 900 s for a trial, but a trial
+/// on a large database may live longer (it has 60 s plus 1 s per MiB to
+/// get ready, then waits for its commit), so `recover` reported the state
+/// busy while a valid trial was still within its deadline.
+#[test]
+fn recovery_by_default_waits_as_long_as_a_large_trial_may_live() {
+    const MIB: u64 = 1024 * 1024;
+    let mut f = Fixture::new();
+    interrupted_during_trial(&mut f, false, false);
+    f.host.footprint = Some(2048 * MIB);
+    // The trial holds the database lock for 1500 s, then gives up.
+    let trial = std::rc::Rc::new(std::cell::RefCell::new(Some(hold_lock(
+        &f.state_dir.join("state.sqlite.lock"),
+    ))));
+    let held = trial.clone();
+    let mut sleeps = 0u32;
+    f.host.on_sleep = Some(Box::new(move || {
+        sleeps += 1;
+        if sleeps == 15_000 {
+            held.borrow_mut().take();
+        }
+    }));
+
+    let record = f.recover_with_default_wait().unwrap().finished();
+
+    assert!(
+        matches!(record.phase, Phase::RolledBack { .. }),
+        "{record:?}"
+    );
+    assert!(trial.borrow().is_none());
+    assert_eq!(f.events(), 1);
+}
+
+#[test]
+fn recovery_by_default_waits_at_least_the_minimum_on_a_small_database() {
+    let mut f = Fixture::new();
+    interrupted_during_trial(&mut f, false, false);
+    let _trial = hold_lock(&f.state_dir.join("state.sqlite.lock"));
+
+    assert!(matches!(
+        f.recover_with_default_wait(),
+        Err(ApplyError::StateBusy(_))
+    ));
+
+    assert!(
+        f.host.elapsed >= RECOVER_MIN_TRIAL_WAIT,
+        "{:?}",
+        f.host.elapsed
+    );
+    assert!(
+        f.host.elapsed < RECOVER_MIN_TRIAL_WAIT + Duration::from_secs(1),
+        "{:?}",
+        f.host.elapsed
+    );
+}
+
+#[test]
+fn the_default_trial_wait_covers_a_trials_whole_life() {
+    const MIB: u64 = 1024 * 1024;
+    assert_eq!(default_trial_wait(0), RECOVER_MIN_TRIAL_WAIT);
+    let large = 2048 * MIB;
+    let life = oneiric_install::TRIAL_LOCK_PATIENCE
+        + default_ready_timeout(large)
+        + oneiric_install::TRIAL_COMMIT_TIMEOUT;
+    assert!(
+        default_trial_wait(large) > life,
+        "{:?}",
+        default_trial_wait(large)
+    );
+    assert!(default_trial_wait(large) > RECOVER_MIN_TRIAL_WAIT);
+    assert_eq!(
+        default_trial_wait(large),
+        Duration::from_secs(15 + 60 + 2048 + 120 + 60)
+    );
+    assert!(default_trial_wait(u64::MAX) > Duration::from_secs(u64::MAX / MIB));
 }
