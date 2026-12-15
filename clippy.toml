@@ -5,10 +5,12 @@ disallowed-methods = [
   { path = "std::process::Command::new", reason = "Spawn processes only through the process-control crate, which kills whole trees." },
 ]
 # Test placement (AGENTS.md, Tests): a real daemon makes a test an
-# integration test. Files under a crate's tests/ start with
+# integration test. Files under a crate's tests/ (and the test-support
+# module that wraps the daemon) start with
 # #![allow(clippy::disallowed_types)]; nothing else is disallowed here, so
 # that allow lifts only this rule. (Built binaries need no lint: Cargo sets
 # CARGO_BIN_EXE_* only for tests/, so env! fails to compile anywhere else.)
 disallowed-types = [
   { path = "oneiric_test_support::TestDaemon", reason = "a test that starts a daemon belongs in the crate's tests/ directory (AGENTS.md, Tests)" },
+  { path = "oneiric::test_support::Daemon", reason = "a test that starts a daemon belongs in the crate's tests/ directory (AGENTS.md, Tests)" },
 ]

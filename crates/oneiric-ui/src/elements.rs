@@ -16,8 +16,8 @@
 //! mask, e.g. a list's viewport), in logical window pixels, the coordinate
 //! space of GPUI mouse events. An element with no visible part is left out.
 //!
-//! The root view calls [`ElementRegistry::begin_frame`] when it renders and
-//! [`frame_complete`] on its root element; callers that need layout from a
+//! The root view builds its root element with [`frame_root`], which starts a
+//! new registry frame and marks it complete; callers that need layout from a
 //! frame drawn after some point wait with [`ElementRegistry::on_frame_complete`].
 
 use gpui::{App, Bounds, Div, Global, IntoElement, ParentElement, Pixels, Window, div, prelude::*};
@@ -86,17 +86,9 @@ impl ElementRegistry {
         self.elements.iter().find(|e| e.selector == selector)
     }
 
-    /// How many frames have completed (see [`frame_complete`]).
+    /// How many frames have completed (see [`frame_root`]).
     pub fn frames(&self) -> u64 {
         self.frames
-    }
-
-    /// Forget the previous frame. The root view calls this when it renders,
-    /// which GPUI does for every frame it draws.
-    pub fn begin_frame(cx: &mut App) {
-        if cfg!(debug_assertions) {
-            cx.default_global::<Self>().elements.clear();
-        }
     }
 
     /// Call `callback` with the registry once the next frame's layout is
@@ -121,10 +113,15 @@ impl ElementRegistry {
     }
 }
 
-/// Mark the end of a frame's layout: put this on the root view's root
-/// element, whose children are prepainted after every tagged element.
-pub fn frame_complete(root: Div) -> Div {
-    root.on_children_prepainted(|_, window, cx| {
+/// The root element of the window's root view, built in its `render`, which
+/// GPUI calls for every frame it draws: forgets the previous frame's
+/// elements and marks the frame complete once everything inside has been
+/// prepainted (so every tagged element has been recorded).
+pub fn frame_root(cx: &mut App) -> Div {
+    if cfg!(debug_assertions) {
+        cx.default_global::<ElementRegistry>().elements.clear();
+    }
+    div().on_children_prepainted(|_, window, cx| {
         let registry = cx.default_global::<ElementRegistry>();
         registry.frames += 1;
         let waiters = std::mem::take(&mut registry.waiters);

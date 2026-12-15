@@ -27,10 +27,9 @@ tracing.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
-gpui-component.workspace = true
-oneiric-client.workspace = true
+oneiric = { workspace = true, features = ["test-support"] }
 oneiric-protocol.workspace = true
-oneiric-test-support.workspace = true
+oneiric-ui = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

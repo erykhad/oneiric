@@ -335,15 +335,10 @@ fn state_json(view: &ThreadListView, cx: &App) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    use gpui::{Entity, TestAppContext, VisualContext as _, VisualTestContext, px, size};
-    use gpui_component::Root;
-    use oneiric_protocol::WireCommand;
+    use gpui::{TestAppContext, VisualContext as _};
     use oneiric_ui::elements::selector;
+    use oneiric_ui::test_support::open;
     use oneiric_ui::view_model::ThreadListModel;
-    use oneiric_ui::views::ThreadListEvent;
 
     use super::*;
 
@@ -379,34 +374,6 @@ mod tests {
         assert_eq!(answer, Ok(5));
     }
 
-    #[derive(Clone, Default)]
-    struct Recorder(Rc<RefCell<Vec<WireCommand>>>);
-
-    impl Recorder {
-        fn record(&self, event: &ThreadListEvent) {
-            let ThreadListEvent::Submit { command, .. } = event;
-            self.0.borrow_mut().push(command.clone());
-        }
-    }
-
-    fn open(cx: &mut TestAppContext) -> (Entity<ThreadListView>, Recorder, &mut VisualTestContext) {
-        cx.update(oneiric_ui::init);
-        let recorder = Recorder::default();
-        let sink = recorder.clone();
-        let mut view = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let list = cx.new(|cx| ThreadListView::new(ThreadListModel::fixture(0), window, cx));
-            window
-                .subscribe(&list, cx, move |_, event, _, _| sink.record(event))
-                .detach();
-            view = Some(list.clone());
-            Root::new(list, window, cx)
-        });
-        cx.simulate_resize(size(px(960.0), px(640.0)));
-        cx.run_until_parked();
-        (view.unwrap(), recorder, cx)
-    }
-
     fn click(selector: &str) -> (Request, Waiter<Value>) {
         let (ticket, waiter) = ticket();
         let request = Request::Click {
@@ -418,7 +385,7 @@ mod tests {
 
     #[gpui::test]
     async fn the_window_skips_a_click_its_caller_gave_up_on(cx: &mut TestAppContext) {
-        let (view, recorder, cx) = open(cx);
+        let (view, recorder, cx) = open(cx, ThreadListModel::fixture(0));
         let (requests, receiver) = mpsc::unbounded_channel();
         let window = cx.window_handle();
         let weak = view.downgrade();
@@ -429,12 +396,12 @@ mod tests {
         drop(waiter);
         requests.send(abandoned).ok();
         cx.run_until_parked();
-        assert!(recorder.0.borrow().is_empty(), "an abandoned click ran");
+        assert!(recorder.sent().is_empty(), "an abandoned click ran");
 
         let (live, waiter) = click(selector::NEW_THREAD_BUTTON);
         requests.send(live).ok();
         cx.run_until_parked();
-        assert_eq!(recorder.0.borrow().len(), 1);
+        assert_eq!(recorder.sent().len(), 1);
         let answer = waiter.answer.await.unwrap();
         assert!(answer.is_ok(), "{answer:?}");
     }

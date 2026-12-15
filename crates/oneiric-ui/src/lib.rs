@@ -5,6 +5,8 @@
 //! Long lists are always virtualized.
 
 pub mod elements;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod view_model;
 pub mod views;
 

@@ -29,7 +29,9 @@ a later iOS app are thin clients of its WebSocket protocol.
 - Dev-only tooling lives in `oneiric-automation` (driver, MCP server,
   `oneiric-dev`). Nothing that ships depends on it (for `oneiric` Cargo
   forbids it: a dependency cycle; `just deny` keeps `rmcp` inside it), and the
-  shipped crates carry no dev-only features or `cfg` branches.
+  shipped crates carry no dev-only features or `cfg` branches, except test
+  helpers behind a feature named exactly `test-support`, enabled only from
+  `[dev-dependencies]`.
 - Clients talk to the daemon only through the protocol. Nothing but
   `oneiric-server` and test support depends on `oneiric-engine`.
 - Behaviour belongs in the daemon. If a client would need logic the daemon

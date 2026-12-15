@@ -7,10 +7,10 @@ use gpui::{
 use gpui_component::ActiveTheme;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
-use oneiric_protocol::WireCommand;
+use oneiric_protocol::{ServerMessage, WireCommand};
 
-use crate::elements::{ElementRegistry, Role, frame_complete, selector, tagged};
-use crate::view_model::{CommandOutcome, SubmissionId, ThreadListModel};
+use crate::elements::{Role, selector, tagged};
+use crate::view_model::{CommandOutcome, ConnectionStatus, SubmissionId, ThreadListModel};
 
 /// What the thread list asks of its owner. Views never talk to the daemon:
 /// they emit events (GPUI's [`EventEmitter`]) and whoever subscribes acts on
@@ -63,8 +63,15 @@ impl ThreadListView {
         &self.model
     }
 
-    pub fn model_mut(&mut self) -> &mut ThreadListModel {
-        &mut self.model
+    /// Fold a daemon message into the list.
+    pub fn apply(&mut self, message: &ServerMessage, cx: &mut Context<Self>) {
+        self.model.apply(message);
+        cx.notify();
+    }
+
+    pub fn set_status(&mut self, status: ConnectionStatus, cx: &mut Context<Self>) {
+        self.model.set_status(status);
+        cx.notify();
     }
 
     pub fn composer_text(&self, cx: &gpui::App) -> String {
@@ -108,7 +115,6 @@ impl ThreadListView {
 
 impl Render for ThreadListView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        ElementRegistry::begin_frame(cx);
         let theme = cx.theme();
         let status = self.model.status_label();
         let header = div()
@@ -186,7 +192,7 @@ impl Render for ThreadListView {
             .into_any_element()
         };
 
-        frame_complete(div())
+        div()
             .size_full()
             .flex()
             .flex_col()

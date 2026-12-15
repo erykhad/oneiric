@@ -8,77 +8,14 @@
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
 use gpui::{
-    AppContext as _, Bounds, Entity, Modifiers, Pixels, ScrollDelta, ScrollEvent, TestAppContext,
-    VisualTestContext, point, px, size,
+    Bounds, Entity, Pixels, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
 };
-use gpui_component::Root;
 use oneiric_protocol::{ServerMessage, WireCommand, WireEvent};
 use oneiric_ui::elements::{ElementRegistry, Role, selector};
+use oneiric_ui::test_support::{click, composer_text, open, status_label};
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, SubmissionId, ThreadListModel};
-use oneiric_ui::views::{ThreadListEvent, ThreadListView};
-
-#[derive(Clone, Default)]
-struct Recorder(Rc<RefCell<Vec<(SubmissionId, WireCommand)>>>);
-
-impl Recorder {
-    fn record(&self, event: &ThreadListEvent) {
-        let ThreadListEvent::Submit { id, command } = event;
-        self.0.borrow_mut().push((*id, command.clone()));
-    }
-
-    fn sent(&self) -> Vec<WireCommand> {
-        self.0
-            .borrow()
-            .iter()
-            .map(|(_, command)| command.clone())
-            .collect()
-    }
-
-    fn last_id(&self) -> SubmissionId {
-        self.0.borrow().last().expect("nothing was sent").0
-    }
-}
-
-fn open(
-    cx: &mut TestAppContext,
-    model: ThreadListModel,
-) -> (Entity<ThreadListView>, Recorder, &mut VisualTestContext) {
-    cx.update(oneiric_ui::init);
-    let recorder = Recorder::default();
-    let sink = recorder.clone();
-    let mut view = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let list = cx.new(|cx| ThreadListView::new(model, window, cx));
-        window
-            .subscribe(&list, cx, move |_, event, _, _| sink.record(event))
-            .detach();
-        view = Some(list.clone());
-        Root::new(list, window, cx)
-    });
-    cx.simulate_resize(size(px(960.0), px(640.0)));
-    cx.run_until_parked();
-    (view.unwrap(), recorder, cx)
-}
-
-fn click(cx: &mut VisualTestContext, selector: &'static str) {
-    let bounds = cx
-        .debug_bounds(selector)
-        .unwrap_or_else(|| panic!("{selector} was not painted"));
-    cx.simulate_click(bounds.center(), Modifiers::none());
-    cx.run_until_parked();
-}
-
-fn composer_text(view: &Entity<ThreadListView>, cx: &mut VisualTestContext) -> String {
-    cx.update(|_, cx| view.read(cx).composer_text(cx))
-}
-
-fn status_label(view: &Entity<ThreadListView>, cx: &mut VisualTestContext) -> String {
-    cx.update(|_, cx| view.read(cx).model().status_label())
-}
+use oneiric_ui::views::ThreadListView;
 
 #[gpui::test]
 fn clicking_new_thread_sends_the_typed_title_and_clears_the_input(cx: &mut TestAppContext) {
@@ -138,15 +75,15 @@ fn the_row_appears_when_the_daemon_event_arrives(cx: &mut TestAppContext) {
 
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
-            view.model_mut().apply(&ServerMessage::Event {
+            let message = ServerMessage::Event {
                 seq: 1,
                 event: WireEvent::ThreadCreated {
                     thread_id: 1,
                     title: "Fix login".into(),
                     created_at_ms: 0,
                 },
-            });
-            cx.notify();
+            };
+            view.apply(&message, cx);
         });
     });
     cx.run_until_parked();

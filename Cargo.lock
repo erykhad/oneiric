@@ -4363,6 +4363,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui_platform",
+ "oneiric",
  "oneiric-client",
  "oneiric-protocol",
  "oneiric-test-support",
@@ -4381,13 +4382,10 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "gpui",
- "gpui-component",
  "image",
  "oneiric",
- "oneiric-client",
  "oneiric-loopback",
  "oneiric-protocol",
- "oneiric-test-support",
  "oneiric-ui",
  "rmcp",
  "serde",
@@ -4513,6 +4511,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "oneiric-protocol",
+ "oneiric-ui",
 ]
 
 [[package]]
