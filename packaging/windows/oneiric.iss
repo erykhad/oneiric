@@ -21,7 +21,9 @@
 ; switches version.json, so the pointer never moves under a running daemon.
 ;
 ; activate also lifts an update fence (state.sqlite.updating) that no update
-; owns any more, which would otherwise keep the daemon from starting. What
+; owns any more (the install that set it no longer has that update pending),
+; which would otherwise keep the daemon from starting; an update still
+; pending, here or in another install on the same state, refuses setup. What
 ; the updater prints is in the setup log, and a refusal shows its reason.
 ;
 ; Remaining gap: this path takes no database snapshot and runs no trial.
@@ -89,10 +91,10 @@ Type: filesandordirs; Name: "{app}\versions"
 Type: filesandordirs; Name: "{app}\updates"
 Type: files; Name: "{app}\version.json"
 Type: files; Name: "{app}\launcher-error.log"
-; An update's fence on the state. With the update records above gone,
-; nothing could finish or lift it, and the next daemon would refuse to
-; start. The state itself is kept.
-Type: files; Name: "{localappdata}\oneiric\state\state.sqlite.updating"
+; An update fence on the state (state.sqlite.updating) is left alone: it may
+; belong to another install on the same state. One this install set names
+; it; with the records above gone, no update owns it any more, and the next
+; `oneiric-updater activate` (setup) or `recover` lifts it.
 
 [Code]
 // Run oneiric-updater, log every line it prints, and keep what it wrote to
@@ -123,7 +125,9 @@ begin
 end;
 
 // What an oneiric-updater exit code from `preinstall` or `activate` means.
-// Reason is what it printed; it is in the setup log too.
+// Reason is what it printed; it is in the setup log too. These two commands
+// exit only with 0 or 1 and the refusals 4 to 6; 2, 3, 7 and 8 report the
+// outcome of `apply` and `recover`, which setup does not run.
 function UpdaterMessage(Code: Integer; const Reason: String): String;
 begin
   case Code of
@@ -131,9 +135,10 @@ begin
          'an older version over it; uninstall oneiric first to go back.';
     5: Result := 'oneiric is running. Quit the oneiric app and its daemon (oneiricd), ' +
          'then run setup again.';
-    6: Result := 'An oneiric update is in progress or was left unfinished. Let it finish ' +
-         '(or run "oneiric-updater recover" from the installed version''s folder), then ' +
-         'run setup again.';
+    6: Result := 'An oneiric update is in progress or was left unfinished, in this ' +
+         'installation or in another one that uses the same data. Let it finish (or run ' +
+         '"oneiric-updater recover" from the folder of the installed version the message ' +
+         'below names), then run setup again.';
   else
     Result := Format('oneiric-updater could not check the existing installation ' +
       '(exit code %d).', [Code]);

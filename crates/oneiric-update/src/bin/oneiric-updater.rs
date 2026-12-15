@@ -27,10 +27,20 @@ use oneiric_update::{
 use semver::Version;
 
 const EXIT_CODES: &str = "\
-Exit codes: 0 ok, 1 error (a bad command line too), 2 update rolled back,
-3 update aborted, 4 refused: older than the installed version, 5 refused:
-oneiric is running, 6 refused: an update is in progress or another updater
-runs.";
+Exit codes:
+  0 ok
+  1 error (a bad command line too)
+  2 update rolled back; the previous version is current again
+  3 update aborted; nothing was changed
+  4 refused: older than the installed version
+  5 refused: oneiric is running
+  6 refused: an update is in progress (in this install, or in another one
+    on the same state) or another updater runs
+  7 update recorded as committed (the new version runs) or rolled back,
+    but its fence could not be lifted; it stays pending: run
+    `oneiric-updater recover`
+  8 update abandoned: its fence was gone before the rollback, so the
+    database was kept as it was; the previous version is current again";
 
 /// Apply, recover and check oneiric updates, and write release manifests.
 #[derive(Debug, Parser)]
@@ -250,8 +260,21 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(err) => {
             eprintln!("oneiric-updater: {err:#}");
-            ExitCode::FAILURE
+            ExitCode::from(error_code(&err))
         }
+    }
+}
+
+/// The exit code for a command that failed with `err` (see [`EXIT_CODES`]).
+fn error_code(err: &anyhow::Error) -> u8 {
+    match err.downcast_ref::<apply::ApplyError>() {
+        Some(apply::ApplyError::Unfinished { .. }) => 7,
+        Some(
+            apply::ApplyError::Busy
+            | apply::ApplyError::InFlight(_)
+            | apply::ApplyError::FencedByPending { .. },
+        ) => 6,
+        _ => 1,
     }
 }
 
@@ -468,7 +491,9 @@ fn refused(err: InstallError) -> anyhow::Result<ExitCode> {
     let code = match &err {
         InstallError::Downgrade { .. } => 4,
         InstallError::Running(_) => 5,
-        InstallError::UpdateInFlight(_) | InstallError::Busy => 6,
+        InstallError::UpdateInFlight(_)
+        | InstallError::Busy
+        | InstallError::Apply(apply::ApplyError::FencedByPending { .. }) => 6,
         _ => return Err(err.into()),
     };
     eprintln!("oneiric-updater: {err}");
@@ -543,5 +568,44 @@ mod tests {
     #[test]
     fn the_command_line_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    /// Re-check finding 4: an update that is committed (the new daemon
+    /// runs) but whose fence could not be lifted is not a generic failure.
+    #[test]
+    fn an_unfinished_update_has_its_own_exit_code() {
+        for committed in [true, false] {
+            let err = anyhow::Error::from(apply::ApplyError::Unfinished {
+                id: "u1".into(),
+                committed,
+                reason: "its update fence could not be lifted".into(),
+            });
+            assert_eq!(error_code(&err), 7);
+        }
+    }
+
+    #[test]
+    fn an_update_in_flight_is_a_refusal() {
+        for err in [
+            apply::ApplyError::Busy,
+            apply::ApplyError::InFlight("u1".into()),
+            apply::ApplyError::FencedByPending {
+                update: "u1".into(),
+                root: "C:\\other".into(),
+            },
+        ] {
+            assert_eq!(error_code(&anyhow::Error::from(err)), 6);
+        }
+        assert_eq!(error_code(&anyhow::anyhow!("anything else")), 1);
+    }
+
+    #[test]
+    fn the_help_documents_every_exit_code() {
+        for code in 0..=8 {
+            assert!(
+                EXIT_CODES.contains(&format!("{code} ")),
+                "{code}: {EXIT_CODES}"
+            );
+        }
     }
 }
