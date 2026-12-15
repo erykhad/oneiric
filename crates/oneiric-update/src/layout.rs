@@ -79,9 +79,12 @@ impl InstallRoot {
     }
 
     /// `%LOCALAPPDATA%\Programs\oneiric`, where the installer puts it.
+    /// Windows only, so far: other platforms have no per-user install root.
     pub fn per_user_default() -> Option<Self> {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|base| Self::new(PathBuf::from(base).join("Programs").join("oneiric")))
+        if !cfg!(windows) {
+            return None;
+        }
+        dirs::data_local_dir().map(|base| Self::new(base.join("Programs").join("oneiric")))
     }
 
     /// The root that contains the running executable, if it is laid out as

@@ -16,6 +16,7 @@ path = "src/bin/oneiric-launcher.rs"
 
 [dependencies]
 anyhow.workspace = true
+dirs.workspace = true
 jiff.workspace = true
 minisign-verify.workspace = true
 oneiric-install.workspace = true

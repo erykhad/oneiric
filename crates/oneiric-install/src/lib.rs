@@ -45,26 +45,16 @@ pub fn install_root_of(exe: &Path) -> Option<PathBuf> {
 /// Where an installed build keeps the daemon's state: a per-user data
 /// directory outside the install root, so uninstalling keeps it.
 ///
-/// - Windows: `%LOCALAPPDATA%\oneiric\state`
+/// - Windows: `%LOCALAPPDATA%\oneiric\state` (the Local AppData known
+///   folder, as the OS reports it)
 /// - macOS: `~/Library/Application Support/oneiric/state`
 /// - elsewhere: `$XDG_DATA_HOME/oneiric/state` or
 ///   `~/.local/share/oneiric/state`
 ///
-/// `None` if the environment names no such directory.
+/// `None` if the system names no such directory. Callers that need another
+/// one (tests, a second install) take it explicitly, as `--state-dir`.
 pub fn per_user_state_dir() -> Option<PathBuf> {
-    let env = |name| std::env::var_os(name).filter(|v| !v.is_empty());
-    let base = if cfg!(windows) {
-        PathBuf::from(env("LOCALAPPDATA")?)
-    } else if cfg!(target_os = "macos") {
-        PathBuf::from(env("HOME")?)
-            .join("Library")
-            .join("Application Support")
-    } else {
-        env("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env("HOME").map(|home| PathBuf::from(home).join(".local").join("share")))?
-    };
-    Some(base.join("oneiric").join("state"))
+    dirs::data_local_dir().map(|base| base.join("oneiric").join("state"))
 }
 
 /// Write `bytes` to `path` so readers see the old or the new contents, never
@@ -123,6 +113,17 @@ mod tests {
         let fake = dir.path().join("versions").join("x");
         std::fs::create_dir_all(&fake).unwrap();
         assert_eq!(install_root_of(&fake.join("oneiricd.exe")), None);
+    }
+
+    #[test]
+    fn the_per_user_state_dir_is_an_absolute_oneiric_state_dir() {
+        let dir = per_user_state_dir().unwrap();
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert!(
+            dir.ends_with(Path::new("oneiric").join("state")),
+            "{}",
+            dir.display()
+        );
     }
 
     #[test]

@@ -26,6 +26,7 @@ oneiric-install = { path = "crates/oneiric-install" }
 # Third-party crates. Pin fast-moving UI crates exactly.
 anyhow = "1.0.105"
 axum = { version = "0.8.9", features = ["ws"] }
+dirs = "6.0.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"

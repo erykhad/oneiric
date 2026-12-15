@@ -4460,6 +4460,7 @@ dependencies = [
 name = "oneiric-install"
 version = "0.0.0"
 dependencies = [
+ "dirs",
  "serde",
  "serde_json",
  "tempfile",
@@ -4562,6 +4563,7 @@ name = "oneiric-update"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "dirs",
  "jiff 1.1.1",
  "minisign",
  "minisign-verify",
