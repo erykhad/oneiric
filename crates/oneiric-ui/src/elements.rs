@@ -108,6 +108,7 @@ impl ElementRegistry {
         cx.default_global::<Self>().waiters.push(Box::new(callback));
     }
 
+    #[cfg(debug_assertions)]
     fn record(&mut self, element: TaggedElement) {
         match self
             .elements
