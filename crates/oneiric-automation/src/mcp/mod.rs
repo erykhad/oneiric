@@ -285,9 +285,9 @@ fn elements_json(frame: &Frame) -> Value {
         .map(|element| {
             let bounds = element.bounds;
             json!({
-                "selector": element.selector,
-                "role": element.role.as_str(),
-                "label": element.label,
+                "selector": element.tag.selector.as_ref(),
+                "role": role_name(element.tag.role),
+                "label": element.tag.label.as_ref(),
                 "bounds": {
                     "x": bounds.origin.x.as_f32(),
                     "y": bounds.origin.y.as_f32(),
@@ -302,6 +302,19 @@ fn elements_json(frame: &Frame) -> Value {
         "scale_factor": frame.scale_factor,
         "elements": elements,
     })
+}
+
+/// An AccessKit role in snake_case (`TextInput` is `text_input`), as the
+/// rest of the tool output is written.
+fn role_name(role: gpui::Role) -> String {
+    let mut name = String::new();
+    for ch in format!("{role:?}").chars() {
+        if ch.is_ascii_uppercase() && !name.is_empty() {
+            name.push('_');
+        }
+        name.push(ch.to_ascii_lowercase());
+    }
+    name
 }
 
 fn state_json(view: &ThreadListView, cx: &App) -> Value {
@@ -335,12 +348,19 @@ fn state_json(view: &ThreadListView, cx: &App) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{TestAppContext, VisualContext as _};
+    use gpui::{Role, TestAppContext, VisualContext as _};
     use oneiric_ui::elements::selector;
     use oneiric_ui::test_support::open;
     use oneiric_ui::view_model::ThreadListModel;
 
     use super::*;
+
+    #[test]
+    fn roles_are_named_in_snake_case() {
+        assert_eq!(role_name(Role::Button), "button");
+        assert_eq!(role_name(Role::TextInput), "text_input");
+        assert_eq!(role_name(Role::ListItem), "list_item");
+    }
 
     #[test]
     fn a_ticket_whose_caller_went_away_cannot_start() {

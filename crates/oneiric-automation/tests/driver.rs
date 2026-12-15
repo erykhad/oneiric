@@ -8,11 +8,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use gpui::{
-    Pixels, Point, TestAppContext, VisualContext as _, VisualTestContext, WindowVisibility,
+    Pixels, Point, Role, TestAppContext, VisualContext as _, VisualTestContext, WindowVisibility,
 };
 use oneiric_automation::driver;
 use oneiric_protocol::WireCommand;
-use oneiric_ui::elements::{Role, selector};
+use oneiric_ui::elements::selector;
 use oneiric_ui::test_support::{composer_text, open};
 use oneiric_ui::view_model::ThreadListModel;
 
@@ -97,12 +97,12 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
     let summary: Vec<(&str, Role)> = frame
         .elements
         .iter()
-        .map(|e| (e.selector.as_str(), e.role))
+        .map(|e| (e.selector(), e.tag.role))
         .collect();
     assert_eq!(
         summary,
         [
-            (selector::STATUS_LINE, Role::Text),
+            (selector::STATUS_LINE, Role::Status),
             (selector::COMPOSER_INPUT, Role::TextInput),
             (selector::NEW_THREAD_BUTTON, Role::Button),
             ("thread-row-1", Role::ListItem),

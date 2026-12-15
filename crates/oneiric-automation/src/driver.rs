@@ -48,7 +48,7 @@ pub struct Frame {
 
 impl Frame {
     pub fn find(&self, selector: &str) -> Option<&TaggedElement> {
-        self.elements.iter().find(|e| e.selector == selector)
+        self.elements.iter().find(|e| e.selector() == selector)
     }
 }
 
@@ -113,7 +113,7 @@ pub async fn fresh_frame(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<F
 /// logical window pixels.
 pub fn click(frame: &Frame, selector: &str) -> Result<(Point<Pixels>, Gesture), String> {
     let element = frame.find(selector).ok_or_else(|| {
-        let known: Vec<&str> = frame.elements.iter().map(|e| e.selector.as_str()).collect();
+        let known: Vec<&str> = frame.elements.iter().map(|e| e.selector()).collect();
         format!(
             "no visible element {selector:?} in the current frame; visible: {}",
             known.join(", ")

@@ -4512,6 +4512,7 @@ dependencies = [
  "image",
  "oneiric-protocol",
  "oneiric-ui",
+ "serde_json",
 ]
 
 [[package]]

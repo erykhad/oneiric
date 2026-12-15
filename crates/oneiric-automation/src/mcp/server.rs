@@ -192,7 +192,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Redraw the window and list the visible elements that can be acted on: selector, role, label and visible bounds in logical window pixels, plus scale_factor (device pixels per logical pixel). Fails at once while the window is minimised."
+        description = "Redraw the window and list the visible elements that can be acted on: selector, role (AccessKit's, in snake_case: button, text_input, list_item, status), label and visible bounds in logical window pixels, plus scale_factor (device pixels per logical pixel). Fails at once while the window is minimised."
     )]
     async fn list_elements(&self) -> Result<CallToolResult, ErrorData> {
         Ok(json_result(self.ask(Request::Elements).await))

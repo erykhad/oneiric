@@ -9,13 +9,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use gpui::{
-    Bounds, Entity, Pixels, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
+    Bounds, Entity, Pixels, Role, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
+    point, px,
 };
 use oneiric_protocol::{ServerMessage, WireCommand, WireEvent};
-use oneiric_ui::elements::{ElementRegistry, Role, selector};
+use oneiric_ui::elements::{ElementRegistry, selector};
 use oneiric_ui::test_support::{click, composer_text, open, status_label};
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, SubmissionId, ThreadListModel};
 use oneiric_ui::views::ThreadListView;
+use serde_json::Value;
 
 #[gpui::test]
 fn clicking_new_thread_sends_the_typed_title_and_clears_the_input(cx: &mut TestAppContext) {
@@ -111,32 +113,65 @@ fn submitting_while_disconnected_sends_nothing_and_keeps_the_text(cx: &mut TestA
     );
 }
 
-#[gpui::test]
-fn the_element_registry_matches_the_debug_selectors(cx: &mut TestAppContext) {
-    // The live automation surface resolves selectors through the registry,
-    // because GPUI only exposes debug bounds to test contexts.
-    let (_view, _recorder, cx) = open(cx, ThreadListModel::fixture(2));
+/// The accessibility tree of the last frame, as (role, label) per node. (The
+/// debug dump leaves out accessibility ids; `elements`' unit tests check
+/// those.)
+fn accessibility_nodes(cx: &mut VisualTestContext) -> Vec<(String, String)> {
+    let json = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("no accessibility tree was built");
+    let tree: Value = serde_json::from_str(&json).unwrap();
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|node| (text(&node["aria"]["role"]), text(&node["aria"]["label"])))
+        .collect()
+}
 
+#[gpui::test]
+fn tagged_elements_are_exposed_to_assistive_technology_and_the_registry(cx: &mut TestAppContext) {
+    // One tag per element feeds the accessibility tree (what screen readers
+    // and UI Automation see), the debug selectors (what tests click) and
+    // the element registry (what the automation surface clicks).
+    let (_view, _recorder, cx) = open(cx, ThreadListModel::fixture(2));
+    cx.simulate_accessibility_activation();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+
+    let nodes = accessibility_nodes(cx);
     let elements = cx.update(|_, cx| cx.global::<ElementRegistry>().elements().to_vec());
-    for (name, role) in [
-        (selector::COMPOSER_INPUT, Role::TextInput),
-        (selector::NEW_THREAD_BUTTON, Role::Button),
-        (selector::STATUS_LINE, Role::Text),
-        ("thread-row-1", Role::ListItem),
-        ("thread-row-2", Role::ListItem),
+    for (name, role, label) in [
+        (selector::STATUS_LINE, Role::Status, "2 threads"),
+        (
+            selector::COMPOSER_INPUT,
+            Role::TextInput,
+            "New thread title",
+        ),
+        (selector::NEW_THREAD_BUTTON, Role::Button, "New thread"),
+        (
+            "thread-row-1",
+            Role::ListItem,
+            "Thread 1: refactor the session state machine",
+        ),
+        (
+            "thread-row-2",
+            Role::ListItem,
+            "Thread 2: refactor the session state machine",
+        ),
     ] {
+        let node = (format!("{role:?}"), label.to_owned());
+        assert!(nodes.contains(&node), "{node:?} missing from {nodes:#?}");
+
         let element = elements
             .iter()
-            .find(|element| element.selector == name)
+            .find(|element| element.selector() == name)
             .unwrap_or_else(|| panic!("{name} missing from {elements:?}"));
-        assert_eq!(element.role, role, "{name}");
+        assert_eq!(element.tag.role, role, "{name}");
+        assert_eq!(element.tag.label, label, "{name}");
         assert_eq!(Some(element.bounds), cx.debug_bounds(name), "{name}");
     }
-    let button = elements
-        .iter()
-        .find(|element| element.selector == selector::NEW_THREAD_BUTTON)
-        .unwrap();
-    assert_eq!(button.label, "New thread");
 }
 
 fn recorded_bounds(cx: &mut VisualTestContext, name: &str) -> Option<Bounds<Pixels>> {

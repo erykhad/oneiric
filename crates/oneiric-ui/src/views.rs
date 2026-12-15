@@ -1,7 +1,7 @@
 //! GPUI views. Keep logic out of here; put it in the view-model.
 
 use gpui::{
-    Context, Entity, EventEmitter, IntoElement, ParentElement, Render, Styled, Subscription,
+    Context, Entity, EventEmitter, IntoElement, ParentElement, Render, Role, Styled, Subscription,
     Window, div, prelude::*, uniform_list,
 };
 use gpui_component::ActiveTheme;
@@ -9,7 +9,7 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
 use oneiric_protocol::{ServerMessage, WireCommand};
 
-use crate::elements::{Role, selector, tagged};
+use crate::elements::{Accessible as _, Tag, selector};
 use crate::view_model::{CommandOutcome, ConnectionStatus, SubmissionId, ThreadListModel};
 
 /// What the thread list asks of its owner. Views never talk to the daemon:
@@ -125,15 +125,13 @@ impl Render for ThreadListView {
             .border_b_1()
             .border_color(theme.border)
             .child(div().text_lg().child("Threads"))
-            .child(tagged(
-                selector::STATUS_LINE,
-                Role::Text,
-                status.clone(),
+            .child(
                 div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(status),
-            ));
+                    .child(status.clone())
+                    .tagged(Tag::new(selector::STATUS_LINE, Role::Status, status)),
+            );
 
         let composer = div()
             .flex()
@@ -145,23 +143,25 @@ impl Render for ThreadListView {
             .border_b_1()
             .border_color(theme.border)
             .child(
-                tagged(
-                    selector::COMPOSER_INPUT,
-                    Role::TextInput,
-                    COMPOSER_PLACEHOLDER,
-                    Input::new(&self.composer),
-                )
-                .flex_1(),
+                Input::new(&self.composer)
+                    .tagged(Tag::new(
+                        selector::COMPOSER_INPUT,
+                        Role::TextInput,
+                        COMPOSER_PLACEHOLDER,
+                    ))
+                    .flex_1(),
             )
-            .child(tagged(
-                selector::NEW_THREAD_BUTTON,
-                Role::Button,
-                NEW_THREAD_LABEL,
-                Button::new("new-thread")
+            .child(
+                Button::new(selector::NEW_THREAD_BUTTON)
                     .primary()
                     .label(NEW_THREAD_LABEL)
-                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-            ));
+                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+                    .tagged(Tag::new(
+                        selector::NEW_THREAD_BUTTON,
+                        Role::Button,
+                        NEW_THREAD_LABEL,
+                    )),
+            );
 
         let body = if self.model.rows().is_empty() {
             div()
@@ -178,12 +178,12 @@ impl Render for ThreadListView {
                     range
                         .filter_map(|index| {
                             let row = this.model.rows().get(index)?;
-                            Some(tagged(
+                            let tag = Tag::new(
                                 selector::thread_row(row.id),
                                 Role::ListItem,
                                 row.title.clone(),
-                                div().id(index).px_3().py_1().child(row.title.clone()),
-                            ))
+                            );
+                            Some(div().px_3().py_1().child(row.title.clone()).tagged(tag))
                         })
                         .collect::<Vec<_>>()
                 }),
