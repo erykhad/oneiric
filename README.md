@@ -4,11 +4,17 @@ A native, local-first GUI for coding agents. A Rust daemon (`oneiricd`) owns
 agents, git, terminals and state; a GPUI desktop app and, later, an iOS app
 connect to it as clients.
 
-Status: scaffold. The daemon, protocol (with resume), event store and a thread
-list in the desktop app work end to end; providers, git and terminals do not
+> [!WARNING]
+> **oneiric is not released yet.** There are no installers, downloads or
+> updates, and nothing here is ready for real use. The protocol and on-disk
+> state may change incompatibly at any time.
+
+Status: early scaffold. The daemon, the protocol (with resume) and the event
+store work, and the desktop app shows the threads the daemon streams, but
+nothing in the UI creates threads yet. Providers, git and terminals do not
 exist yet.
 
-## Quick start (Windows 11)
+## Building from source (Windows 11)
 
 Prerequisites: Rust via rustup (the pinned toolchain installs itself from
 `rust-toolchain.toml`), Visual Studio Build Tools, Git for Windows, and
