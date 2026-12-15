@@ -82,16 +82,21 @@ ADR 0004 for the options).
    `Cargo.toml` (it is the one version for every crate), run `cargo check` to
    refresh `Cargo.lock`, and commit (`Release 0.2.0`) through a pull
    request.
-3. Tag that commit and push the tag:
+3. Once the pull request is merged, tag **the merge commit on `main`** (not
+   the branch's last commit) and push the tag:
    ```
-   git tag -s v0.2.0 -m "oneiric 0.2.0"
+   git fetch origin main
+   git tag -s v0.2.0 -m "oneiric 0.2.0" origin/main
    git push origin v0.2.0
    ```
-   A tag with a hyphen (`v0.3.0-rc.1`) becomes a prerelease, which is never
-   "latest", so no client is offered it.
+   The workflow's first step fails unless the tagged commit is on `main`.
+   A tag with a hyphen (`v0.3.0-rc.1`) becomes a prerelease: its manifest
+   is `manifest-prerelease.json`, never `manifest-stable.json`, the release
+   is never "latest", and the client's stable channel refuses prerelease
+   versions anyway, so no client is offered it.
 4. The `release` workflow runs `just check`, builds, packages and attests,
    then waits for your approval on the `release` environment. Approve it.
-5. The publish job signs `manifest-stable.json`, verifies the signature
+5. The publish job signs the manifest (`manifest-stable.json`), verifies the signature
    against `ONEIRIC_UPDATE_PUBLIC_KEY`, writes `SHA256SUMS`, creates a draft
    release with every asset and publishes it. From then on, clients reading
    `https://github.com/erykhad/oneiric/releases/latest/download/manifest-stable.json`
@@ -124,6 +129,30 @@ and `oneiric-<version>-windows-x86_64-setup.exe`. If `ISCC.exe` is not on
 
 The installer is per-user: it installs to
 `%LOCALAPPDATA%\Programs\oneiric`, adds a Start-menu shortcut to the
-launcher and runs `oneiric-updater activate`. Uninstalling removes the
-programs and update records but keeps user data, and refuses (rather than
-stopping anything) while oneiric is still running.
+launcher and runs `oneiric-updater activate`. Before copying anything it
+runs the new version's `oneiric-updater preinstall`, and it refuses to
+install a version older than the installed one, while oneiric's daemon is
+running (it holds the lock on `%LOCALAPPDATA%\oneiric\state\state.sqlite`),
+or while an update is in progress. `activate` checks the same again while it
+switches `version.json`. It takes no snapshot and runs no trial: the new
+daemon migrates the state on its first start, with no way back (see ADR
+0004). In-place updates (`oneiric-updater apply`) do both.
+
+Uninstalling removes the programs and update records but keeps user data
+(`%LOCALAPPDATA%\oneiric\state`), and refuses (rather than stopping
+anything) while a program file is in use, naming the file: oneiric may still
+be running, or a scanner may have the file open for a moment.
+
+## Where state lives
+
+An installed `oneiricd` keeps its state in `%LOCALAPPDATA%\oneiric\state`
+(`~/Library/Application Support/oneiric/state` on macOS). A development
+build defaults to `.dev` relative to its working directory; `just dev` and
+`just daemon` pass `.dev/state`. Never point a development build at the
+installed state directory.
+
+## Known gaps
+
+- Free disk space is measured before a snapshot on Windows only; macOS and
+  Linux builds skip the check until they get an implementation.
+- The installer's path has no snapshot or trial (above).

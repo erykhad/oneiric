@@ -35,6 +35,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric` | The desktop binary: window plus connection thread | Hold logic a view-model could |
 | `oneiric-process` | Spawning, waiting for and killing processes | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, apply; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
+| `oneiric-install` | What the daemon shares with the updater: trial handshake files, atomic writes, the per-user state directory | Do network, archive or signature work |
 
 Planned next, each arriving with the slice that needs it: `oneiric-provider-acp`
 (ACP client adapter), `oneiric-git` (git CLI, worktrees, hidden-ref
@@ -85,7 +86,11 @@ Design and trust model: `docs/adr/0004-self-built-updater.md`; releasing:
   oneiric-launcher.exe   shortcuts start this; it runs the current version's app
   version.json           {"current": "0.2.0", "previous": "0.1.0"}
   versions\<version>\    oneiric.exe, oneiricd.exe, oneiric-updater.exe
-  updates\               install id, snapshots, pending/last update records
+  updates\               install id, update.lock, snapshots, pending/last update records
+
+%LOCALAPPDATA%\oneiric\state\   an installed daemon's state (kept on uninstall)
+  state.sqlite           the event log; state.sqlite.lock is held by the running daemon
+  state.sqlite.updating  present while an update is between snapshot and commit/rollback
 ```
 
 1. **Check**: fetch `manifest-<channel>.json` and its `.minisig` from the
@@ -93,14 +98,21 @@ Design and trust model: `docs/adr/0004-self-built-updater.md`; releasing:
    `ONEIRIC_UPDATE_PUBLIC_KEY`; refuse expired, downgrading, wrong-channel or
    too-old cases; apply the rollout fraction (`oneiric_update::check`).
 2. **Stage**: download the zip, check size and SHA-256 from the signed
-   manifest while streaming, unpack into `versions\<new>\`. The running
-   version is never touched.
-3. **Apply** (`oneiric-updater apply`, out of process): record the pending
-   update, wait for the old daemon's PID to exit, snapshot SQLite once,
-   start `oneiricd --trial-dir`, which migrates, binds, writes `ready.json`
-   and serves no one until the updater writes `commit` after switching
-   `version.json`. On failure: kill the trial, restore the snapshot, start
-   the old version, record why.
+   manifest while streaming, unpack into a staging directory (capped in
+   size), check it holds every program, then rename it to
+   `versions\<new>\`. The running version, the previous one and the target
+   of an update in flight are never touched.
+3. **Apply** (`oneiric-updater apply`, out of process, holding
+   `updates\update.lock`): record the pending update, wait for the old
+   daemon's PID to exit, take the database lock (the proof no daemon uses
+   the state), check free space, snapshot SQLite, fence the state, start
+   `oneiricd --trial-dir` with no inherited handles, which takes the lock,
+   migrates, binds, writes `ready.json` and serves no one (its engine does
+   not even start) until the updater writes `commit` after switching
+   `version.json`. A failure before the snapshot exists aborts with nothing
+   changed; a later one kills the trial, restores the snapshot, records the
+   rollback as final, and starts the old version. `oneiric-updater recover`
+   finishes an update whose updater died.
 
 Today each step is an `oneiric-updater` subcommand. The daemon deciding when
 to update (after quiescing turns) and spawning the updater, and the protocol

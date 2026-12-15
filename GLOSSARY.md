@@ -34,3 +34,13 @@
   serves no one until the update is committed.
 - **Rollback**: restoring the pre-update database snapshot and starting the
   previous version again after a failed trial.
+- **Snapshot**: the copy of the database an update takes before its trial,
+  valid only while that update is pending.
+- **Database lock**: the OS file lock on `state.sqlite.lock`, held by every
+  running daemon and by the updater while it snapshots or restores. Holding
+  it proves no daemon uses the state.
+- **Update fence**: `state.sqlite.updating`, naming an update between
+  snapshot and commit or rollback; only that update's trial may start on the
+  state while it exists.
+- **Updater lock**: `updates\update.lock`, held by `apply`, `recover`,
+  staging and `activate`, so one of them runs at a time per install root.
