@@ -144,12 +144,22 @@ impl Host for SystemHost {
         log: &Path,
     ) -> io::Result<Self::Child> {
         let dir = program.parent().unwrap_or(program);
-        oneiric_process::Spawn::daemon(program)
+        let child = oneiric_process::Spawn::daemon(program)
             .args(args)
             .arg("--log-file")
             .arg(log)
             .current_dir(dir)
-            .start()
+            .start()?;
+        if child.stayed_in_callers_job() {
+            eprintln!(
+                "oneiric-updater: warning: {} (pid {}) runs inside this updater's job object, \
+                 which does not allow breakaway; it stops if that job is closed with \
+                 kill-on-close",
+                program.display(),
+                child.pid()
+            );
+        }
+        Ok(child)
     }
 
     fn pid(&self, child: &Self::Child) -> u32 {

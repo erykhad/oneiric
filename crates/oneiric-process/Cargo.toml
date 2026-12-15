@@ -14,3 +14,6 @@ workspace = true
 
 [target."cfg(windows)".dependencies]
 winsafe.workspace = true
+
+[target."cfg(windows)".dev-dependencies]
+win32job = "2.1.0"

@@ -111,6 +111,13 @@ Build it ourselves, in `oneiric-update`:
   always inherits every inheritable handle on Windows), and `oneiricd
   --log-file` writes its own log. Otherwise a caller that captured the
   updater's output through a pipe would wait for the daemon to exit.
+- **Daemons leave the caller's job.** They are also started with
+  `CREATE_BREAKAWAY_FROM_JOB`, so a job object the updater runs in (a
+  terminal's, an IDE task runner's, CI's, later the daemon's or the app's)
+  that kills its processes on close does not take the committed daemon
+  with it. A job that does not allow breakaway makes `CreateProcessW` fail
+  with access denied; the daemon is then started inside the job rather
+  than not at all, and the updater warns on stderr that it stays there.
 - **Paths are absolute.** Daemons run with their version directory as the
   working directory, so the updater resolves `--state-dir`, `--root` and
   other paths against its caller's directory and the library refuses
@@ -233,16 +240,16 @@ is a later item.
   state machine is tested with an injected process, clock and disk-space
   boundary against real SQLite files and real locks, and integration tests
   run the real daemon and updater binaries in a temporary install root.
-- Two small dependencies carry the Windows-only parts that safe Rust cannot
+- Small dependencies carry the Windows-only parts that safe Rust cannot
   reach (unsafe code is forbidden in the workspace): `winsafe` (process
-  creation without handle inheritance, free disk space and volumes). File
+  creation without handle inheritance and out of the caller's job, free
+  disk space and volumes), and, in tests only, `win32job` (job objects, to
+  check that breakaway). File
   locks use the standard library's `File::try_lock`; on Windows the
   database's lock file is opened without delete sharing, so it cannot be
   deleted while held (Unix cannot prevent that unlink; a known gap until
   macOS ships).
-- Known gaps, for later: daemons are started without
-  `CREATE_BREAKAWAY_FROM_JOB`, so one the updater restarts can die with
-  its caller's job object; when `apply` fails before it has recorded the
+- Known gap, for later: when `apply` fails before it has recorded the
   update, no daemon is restarted, so the daemon-driven flow must exit only
   after the updater confirms `pending.json` is written.
 - `oneiric-install` holds what the daemon shares with the updater (trial

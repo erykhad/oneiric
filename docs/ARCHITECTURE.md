@@ -276,7 +276,8 @@ Design and trust model: `docs/adr/0004-self-built-updater.md`; releasing:
    proof no daemon uses the state), fence the state for this run (refusing
    another update's pending fence, lifting one nobody owns), check free
    space, snapshot SQLite, start `oneiricd --trial-dir --update-id` with no
-   inherited handles, which takes the lock, migrates, probes an append,
+   inherited handles and out of the caller's job object (inside it, with a
+   warning, if the job forbids breakaway), which takes the lock, migrates, probes an append,
    loads the whole log into its engine, binds, writes `ready.json` (within
    60 s plus 1 s per MiB of database) and serves no one until the updater
    writes `commit` (holding the run token) after switching `version.json`.

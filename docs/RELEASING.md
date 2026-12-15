@@ -226,8 +226,6 @@ default may need the same longer wait passed to `recover`.
 - The installer's path has no snapshot or trial (above).
 - On macOS and Linux a held `state.sqlite.lock` can still be deleted by
   hand, which would let a second daemon start; Windows refuses the delete.
-- Daemons are started without `CREATE_BREAKAWAY_FROM_JOB`, so one the
-  updater restarts can die with its caller's job object.
 - If `apply` fails before it has recorded the update, it restarts no
   daemon; the daemon-driven flow (a later slice) must exit only after the
   updater confirms `pending.json` is written.

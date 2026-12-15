@@ -12,9 +12,14 @@
 //!   script running `out=$(oneiric-updater apply ...)` would otherwise hang
 //!   until the daemon exits). It opens its own log file.
 //!
-//! Job Objects with kill-on-close are not used yet on purpose: the daemon the
-//! updater starts must outlive the updater. They arrive with `oneiric-pty`,
-//! whose agent processes must die with the daemon.
+//! - On Windows a daemon also breaks away from its starter's job object, so
+//!   a job that kills its processes on close (a terminal's, an IDE task
+//!   runner's, CI's) does not take it down. A job that does not allow
+//!   breakaway keeps it; [`Child::stayed_in_callers_job`] says so.
+//!
+//! This crate creates no job objects of its own yet, on purpose: the daemon
+//! the updater starts must outlive the updater. They arrive with
+//! `oneiric-pty`, whose agent processes must die with the daemon.
 
 use std::ffi::OsString;
 use std::fs::OpenOptions;
@@ -73,7 +78,11 @@ impl Spawn {
     /// On Windows `std::process::Command` always lets the child inherit
     /// every inheritable handle of the parent, including a pipe the parent
     /// itself inherited as its stdout. This uses `CreateProcessW` with
-    /// handle inheritance off instead. Elsewhere the standard library
+    /// handle inheritance off instead, and with `CREATE_BREAKAWAY_FROM_JOB`
+    /// so the daemon leaves the caller's job object. If that job does not
+    /// allow breakaway (`CreateProcessW` fails with access denied), the
+    /// daemon is started again without it and stays in the job
+    /// ([`Child::stayed_in_callers_job`]). Elsewhere the standard library
     /// already marks its own descriptors close-on-exec, and the three
     /// standard streams are pointed at the null device.
     pub fn daemon(program: impl Into<PathBuf>) -> Self {
@@ -276,6 +285,18 @@ impl Child {
         }
     }
 
+    /// Whether this daemon stayed in its starter's job object: `true` only
+    /// for a [`Spawn::daemon`] on Windows whose starter runs in a job that
+    /// does not allow breakaway. It then ends when that job does, if the
+    /// job kills its processes on close.
+    pub fn stayed_in_callers_job(&self) -> bool {
+        match &self.inner {
+            Inner::Std(_) => false,
+            #[cfg(windows)]
+            Inner::Win(process) => process.stayed_in_callers_job(),
+        }
+    }
+
     /// Stop tracking the process and leave it running.
     pub fn detach(self) -> u32 {
         self.pid()
@@ -324,6 +345,7 @@ mod windows {
 
     pub(crate) struct Process {
         info: w::guard::CloseHandlePiGuard,
+        stayed_in_callers_job: bool,
     }
 
     impl std::fmt::Debug for Process {
@@ -365,20 +387,37 @@ mod windows {
         let dir = current_dir
             .map(|dir| text(dir.as_os_str(), "directory"))
             .transpose()?;
-        let mut startup = w::STARTUPINFO::default();
-        let info = w::CreateProcess(
-            None,
-            Some(&command_line),
-            None,
-            None,
-            false, // inherit no handles
-            co::CREATE::NEW_PROCESS_GROUP | co::CREATE::NO_WINDOW,
-            &[],
-            dir,
-            &mut startup,
-        )
-        .map_err(os_error)?;
-        Ok(Process { info })
+        let create = |flags: co::CREATE| {
+            let mut startup = w::STARTUPINFO::default();
+            w::CreateProcess(
+                None,
+                Some(&command_line),
+                None,
+                None,
+                false, // inherit no handles
+                flags,
+                &[],
+                dir,
+                &mut startup,
+            )
+        };
+        let flags = co::CREATE::NEW_PROCESS_GROUP | co::CREATE::NO_WINDOW;
+        // Out of the caller's job object, so a job that kills its processes
+        // when it closes (a terminal's, an IDE task runner's, CI's) does not
+        // take the daemon with it. Outside a job the flag does nothing.
+        match create(flags | co::CREATE::BREAKAWAY_FROM_JOB) {
+            Ok(info) => Ok(Process {
+                info,
+                stayed_in_callers_job: false,
+            }),
+            // The caller's job does not allow breakaway: start the daemon
+            // inside it rather than not at all, and say so.
+            Err(co::ERROR::ACCESS_DENIED) => Ok(Process {
+                info: create(flags).map_err(os_error)?,
+                stayed_in_callers_job: true,
+            }),
+            Err(err) => Err(os_error(err)),
+        }
     }
 
     /// Quote one argument the way `CommandLineToArgvW` and the C runtime
@@ -409,6 +448,10 @@ mod windows {
     impl Process {
         pub(crate) fn pid(&self) -> u32 {
             self.info.dwProcessId
+        }
+
+        pub(crate) fn stayed_in_callers_job(&self) -> bool {
+            self.stayed_in_callers_job
         }
 
         pub(crate) fn has_exited(&self) -> io::Result<bool> {
@@ -600,6 +643,132 @@ mod tests {
         let pid = child.pid();
         child.kill().unwrap();
         assert!(wait_for_exit(pid, Duration::from_secs(5)).unwrap());
+    }
+
+    /// Helper process: sleeps a few seconds, a daemon that ends on its own.
+    #[test]
+    #[ignore = "helper process for the job object tests"]
+    fn helper_sleeps_briefly() {
+        std::thread::sleep(Duration::from_secs(5));
+    }
+
+    /// What a job helper found, from its `job-test:` line.
+    #[cfg(windows)]
+    #[derive(Debug)]
+    struct JobReport {
+        pid: u32,
+        in_job: bool,
+        stayed: bool,
+    }
+
+    /// Helper process: put this process in a new job that kills its
+    /// processes when it closes (allowing breakaway if `breakaway_ok`),
+    /// start `daemon` (a helper test of this binary) the way the updater
+    /// starts `oneiricd`, report on stdout, and exit, which closes the job.
+    #[cfg(windows)]
+    fn start_a_daemon_in_a_job(breakaway_ok: bool, daemon: &str) {
+        let mut limits = win32job::ExtendedLimitInfo::new();
+        limits.limit_kill_on_job_close();
+        if breakaway_ok {
+            limits.limit_breakaway_ok();
+        }
+        let job = win32job::Job::create_with_limit_info(&limits).unwrap();
+        job.assign_current_process().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let child = Spawn::daemon(&exe)
+            .args(["--ignored", "--exact", daemon])
+            .start()
+            .unwrap();
+        let in_job = job
+            .query_process_id_list()
+            .unwrap()
+            .contains(&(child.pid() as usize));
+        println!(
+            "job-test: pid={} in_job={in_job} stayed={}",
+            child.pid(),
+            child.stayed_in_callers_job()
+        );
+        child.detach();
+        // Closed when this process exits (after the report), not before:
+        // closing it kills this process too.
+        let _ = job.into_handle();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "helper process for a_daemon_breaks_away_from_the_callers_job"]
+    fn helper_in_a_job_that_allows_breakaway() {
+        start_a_daemon_in_a_job(true, "tests::helper_sleeps_briefly");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "helper process for a_daemon_stays_in_a_job_that_forbids_breakaway"]
+    fn helper_in_a_job_that_forbids_breakaway() {
+        start_a_daemon_in_a_job(false, "tests::helper_sleeps");
+    }
+
+    /// Run a job helper and read its report.
+    #[cfg(windows)]
+    fn job_helper(name: &str) -> JobReport {
+        let exe = std::env::current_exe().unwrap();
+        let run = Spawn::background(&exe)
+            .args(["--ignored", "--exact", name, "--nocapture"])
+            .run()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+        assert!(
+            run.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let line = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("job-test: "))
+            .unwrap_or_else(|| panic!("no report in {stdout}"));
+        let field = |name: &str| {
+            line.split(' ')
+                .find_map(|kv| kv.strip_prefix(&format!("{name}=")))
+                .unwrap_or_else(|| panic!("no {name} in {line}"))
+                .to_owned()
+        };
+        JobReport {
+            pid: field("pid").parse().unwrap(),
+            in_job: field("in_job").parse().unwrap(),
+            stayed: field("stayed").parse().unwrap(),
+        }
+    }
+
+    /// Known gap 3: a daemon the updater started stayed in the updater's
+    /// job object, so a caller's kill-on-close job (a terminal, an IDE task
+    /// runner, CI) took the committed daemon down with it.
+    #[cfg(windows)]
+    #[test]
+    fn a_daemon_breaks_away_from_the_callers_job() {
+        let report = job_helper("tests::helper_in_a_job_that_allows_breakaway");
+        assert!(!report.in_job, "{report:?}");
+        assert!(!report.stayed, "{report:?}");
+        // The helper has exited and its job has closed, killing what was in
+        // it; the daemon lives on, and ends on its own.
+        assert!(
+            !wait_for_exit(report.pid, Duration::from_secs(1)).unwrap(),
+            "the daemon died with the caller's job"
+        );
+        assert!(wait_for_exit(report.pid, Duration::from_secs(20)).unwrap());
+    }
+
+    /// A job that forbids breakaway makes `CreateProcessW` fail with access
+    /// denied; the daemon is still started, inside the caller's job, and
+    /// says so.
+    #[cfg(windows)]
+    #[test]
+    fn a_daemon_stays_in_a_job_that_forbids_breakaway() {
+        let report = job_helper("tests::helper_in_a_job_that_forbids_breakaway");
+        assert!(report.in_job, "{report:?}");
+        assert!(report.stayed, "{report:?}");
+        // It died with the helper's kill-on-close job, long before its own
+        // 30 s were up.
+        assert!(wait_for_exit(report.pid, Duration::from_secs(10)).unwrap());
     }
 
     #[test]
