@@ -168,7 +168,7 @@ fn the_daemon_rejecting_an_empty_title_shows_in_the_status_line(cx: &mut TestApp
     let status = cx.update(|_, cx| view.read(cx).model().status_label());
     assert_eq!(
         status,
-        "0 threads · last command rejected: command rejected: thread title must not be empty"
+        "0 threads · last command rejected: thread title must not be empty"
     );
     assert!(cx.update(|_, cx| view.read(cx).model().rows().is_empty()));
     assert!(daemon.events().is_empty());

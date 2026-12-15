@@ -27,6 +27,9 @@ pub enum CommandNotice {
 /// Why a submission made while not connected was refused.
 pub const NOT_CONNECTED: &str = "not connected to oneiricd";
 
+/// How `oneiricd` starts the reason of a rejection.
+const REJECTED_PREFIX: &str = "command rejected: ";
+
 /// State of the thread list, folded from daemon messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadListModel {
@@ -67,6 +70,10 @@ impl ThreadListModel {
         };
         match &self.notice {
             Some(CommandNotice::Rejected(reason)) => {
+                // The daemon's reason may already say it is a rejection.
+                let reason = reason
+                    .strip_prefix(REJECTED_PREFIX)
+                    .unwrap_or(reason.as_str());
                 format!("{base} · last command rejected: {reason}")
             }
             Some(CommandNotice::NotSent(reason)) => format!("{base} · command not sent: {reason}"),
@@ -278,6 +285,20 @@ mod tests {
         );
         model.apply(&ServerMessage::Accepted { request_id: 3 });
         assert_eq!(model.status_label(), "1 threads");
+    }
+
+    #[test]
+    fn a_rejection_reason_is_shown_once() {
+        // The daemon's reason already says it was a rejection.
+        let mut model = ThreadListModel::fixture(0);
+        model.apply(&ServerMessage::Rejected {
+            request_id: 1,
+            reason: "command rejected: thread title must not be empty".into(),
+        });
+        assert_eq!(
+            model.status_label(),
+            "0 threads · last command rejected: thread title must not be empty"
+        );
     }
 
     #[test]
