@@ -13,7 +13,6 @@ use oneiric::connection::{self, Update};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireCommand};
 use oneiric_test_support::TestDaemon;
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId};
-use oneiric_ui::views::CommandSink;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_tungstenite::tungstenite::Message;
 

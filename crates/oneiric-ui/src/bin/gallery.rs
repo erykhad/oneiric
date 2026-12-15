@@ -9,15 +9,13 @@
 //! With `--out` (requires `--features capture`) the window is captured after
 //! it has rendered, saved as PNG, and the process exits.
 
-use std::path::PathBuf;
-use std::rc::Rc;
-
 use gpui::prelude::*;
 use gpui::{App, Bounds, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
-use oneiric_protocol::{ServerMessage, WireCommand};
-use oneiric_ui::view_model::{ConnectionStatus, SubmissionId, ThreadListModel};
-use oneiric_ui::views::{CommandSink, ThreadListView};
+use oneiric_protocol::ServerMessage;
+use oneiric_ui::view_model::{ConnectionStatus, ThreadListModel};
+use oneiric_ui::views::ThreadListView;
+use std::path::PathBuf;
 
 const COMPONENTS: &str = "thread-list, thread-list-empty, thread-list-long, \
                           composer-typed, composer-rejected, composer-not-sent";
@@ -48,15 +46,6 @@ fn fixture(component: &str) -> Option<(ThreadListModel, &'static str)> {
             Some((model, "Fix the login redirect"))
         }
         _ => None,
-    }
-}
-
-/// The gallery renders fixtures only; it has no daemon to send to.
-struct NoDaemon;
-
-impl CommandSink for NoDaemon {
-    fn send(&self, _id: SubmissionId, _command: WireCommand) -> Result<(), String> {
-        Err("the gallery has no daemon".into())
     }
 }
 
@@ -92,7 +81,7 @@ fn main() {
                     schedule_capture(window, path);
                 }
                 let view = cx.new(|cx| {
-                    let mut view = ThreadListView::new(model, Rc::new(NoDaemon), window, cx);
+                    let mut view = ThreadListView::new(model, window, cx);
                     view.set_composer_text(composer_text, window, cx);
                     view
                 });

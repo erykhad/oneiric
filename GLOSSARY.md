@@ -22,8 +22,9 @@
   discards its state and receives the whole log again.
 - **Replay provider**: a fake provider that replays a recorded transcript.
 - **Golden transcript**: a recorded protocol exchange that every client's tests replay.
-- **Command sink**: what a view hands commands to; views never talk to the
-  daemon. The desktop app's sink feeds its connection thread.
+- **Thread list event**: what the thread list view emits (`ThreadListEvent`,
+  GPUI's `EventEmitter`) instead of talking to the daemon; the desktop app
+  subscribes and forwards `Submit` to its connection thread.
 - **Selector**: the stable name of an element a user can act on
   (`new-thread-button`); tests and the automation surface find elements by it.
 - **Gallery**: the binary that renders one UI component from fixtures, optionally to a PNG.

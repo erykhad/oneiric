@@ -20,7 +20,6 @@ use std::time::Duration;
 use oneiric_client::{Client, Resume};
 use oneiric_protocol::{ServerMessage, WireCommand};
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId};
-use oneiric_ui::views::CommandSink;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 const RETRY_AFTER: Duration = Duration::from_secs(1);
@@ -37,13 +36,14 @@ pub enum Update {
 
 type Submission = (SubmissionId, WireCommand);
 
-/// Hands commands to the connection thread. This is the desktop app's
-/// [`CommandSink`]; it fails only once the thread has stopped.
+/// Hands commands to the connection thread. Fails only once the thread has
+/// stopped; the outcome of a sent command arrives later as an
+/// [`Update::Outcome`].
 #[derive(Debug, Clone)]
 pub struct CommandSender(UnboundedSender<Submission>);
 
-impl CommandSink for CommandSender {
-    fn send(&self, id: SubmissionId, command: WireCommand) -> Result<(), String> {
+impl CommandSender {
+    pub fn send(&self, id: SubmissionId, command: WireCommand) -> Result<(), String> {
         self.0
             .send((id, command))
             .map_err(|_| "the connection thread has stopped".to_owned())

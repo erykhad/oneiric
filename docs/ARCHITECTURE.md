@@ -61,8 +61,10 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
    → ThreadListModel::submit_create_thread   (view-model: a SubmissionId and
                                        the WireCommand, or "not sent" if not
                                        connected)
-   → CommandSink::send(id, command)   (trait in oneiric-ui; the desktop app's
-                                       sink is a channel to the connection thread)
+   → cx.emit(ThreadListEvent::Submit)  (GPUI EventEmitter; the view clears the
+                                       composer)
+   → subscriber in oneiric::app       (CommandSender::send, a channel to the
+                                       connection thread; NotSent if it stopped)
    → connection thread                (oneiric::connection; selects over
                                        daemon messages and outgoing commands,
                                        maps request ids to submission ids)
@@ -72,11 +74,12 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
    ← Update::Message (thread_created events) → ThreadListModel::apply → re-render
 ```
 
-Views never talk to the daemon; they hold an injected `CommandSink`. The UI
+Views never talk to the daemon: they emit events (GPUI's `EventEmitter`), and
+`oneiric::app` subscribes and forwards them. The UI
 does not validate titles: it sends what was typed and shows the daemon's
 `rejected` reason in the status line. Rows appear only when the daemon's
 event arrives, never optimistically. The composer is cleared once the
-command is handed to the sink, and the user's text is never lost: every
+command is emitted, and the user's text is never lost: every
 submission gets exactly one outcome, and unless it is `accepted` the title
 goes back into the composer (if the user has not typed since).
 

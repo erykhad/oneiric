@@ -1,17 +1,15 @@
 //! Wiring the thread list view to a connection. `main` and the click-through
 //! tests build the window the same way.
 
-use std::rc::Rc;
-
 use gpui::{App, AppContext as _, Entity, Window};
-use oneiric_ui::view_model::ThreadListModel;
-use oneiric_ui::views::ThreadListView;
+use oneiric_ui::view_model::{CommandOutcome, ThreadListModel};
+use oneiric_ui::views::{ThreadListEvent, ThreadListView};
 
 use crate::connection::{Connection, Update};
 
-/// The thread list, sending its commands to `connection` and applying the
-/// connection's updates as they arrive. The update task holds the view
-/// weakly and ends when the view is dropped.
+/// The thread list, with its [`ThreadListEvent::Submit`]s forwarded to
+/// `connection` and the connection's updates applied as they arrive. Both the
+/// event subscription and the update task end when the view is dropped.
 pub fn thread_list(
     connection: Connection,
     window: &mut Window,
@@ -21,7 +19,7 @@ pub fn thread_list(
         commands,
         mut updates,
     } = connection;
-    cx.new(|cx| {
+    let view = cx.new(|cx| {
         cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = updates.recv().await {
                 let applied = this.update_in(cx, |view: &mut ThreadListView, window, cx| {
@@ -40,6 +38,21 @@ pub fn thread_list(
             }
         })
         .detach();
-        ThreadListView::new(ThreadListModel::default(), Rc::new(commands), window, cx)
-    })
+        ThreadListView::new(ThreadListModel::default(), window, cx)
+    });
+    window
+        .subscribe(
+            &view,
+            cx,
+            move |view, event: &ThreadListEvent, window, cx| {
+                let ThreadListEvent::Submit { id, command } = event;
+                if let Err(reason) = commands.send(*id, command.clone()) {
+                    view.update(cx, |view, cx| {
+                        view.command_outcome(*id, CommandOutcome::NotSent(reason), window, cx);
+                    });
+                }
+            },
+        )
+        .detach();
+    view
 }

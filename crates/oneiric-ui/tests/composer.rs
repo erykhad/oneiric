@@ -2,7 +2,7 @@
 //! test window: clicks land on the bounds recorded for debug selectors, and
 //! typing goes through key dispatch and the focused input handler.
 //!
-//! The command sink here only records commands; the same view against a real
+//! The test subscribes to the view's events and only records them; the same view against a real
 //! daemon is covered by `crates/oneiric/tests/click_through.rs`.
 
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
@@ -19,19 +19,17 @@ use gpui_component::Root;
 use oneiric_protocol::{ServerMessage, WireCommand, WireEvent};
 use oneiric_ui::elements::{ElementRegistry, Role, selector};
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, SubmissionId, ThreadListModel};
-use oneiric_ui::views::{CommandSink, ThreadListView};
+use oneiric_ui::views::{ThreadListEvent, ThreadListView};
 
 #[derive(Clone, Default)]
 struct Recorder(Rc<RefCell<Vec<(SubmissionId, WireCommand)>>>);
 
-impl CommandSink for Recorder {
-    fn send(&self, id: SubmissionId, command: WireCommand) -> Result<(), String> {
-        self.0.borrow_mut().push((id, command));
-        Ok(())
-    }
-}
-
 impl Recorder {
+    fn record(&self, event: &ThreadListEvent) {
+        let ThreadListEvent::Submit { id, command } = event;
+        self.0.borrow_mut().push((*id, command.clone()));
+    }
+
     fn sent(&self) -> Vec<WireCommand> {
         self.0
             .borrow()
@@ -54,7 +52,10 @@ fn open(
     let sink = recorder.clone();
     let mut view = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let list = cx.new(|cx| ThreadListView::new(model, Rc::new(sink), window, cx));
+        let list = cx.new(|cx| ThreadListView::new(model, window, cx));
+        window
+            .subscribe(&list, cx, move |_, event, _, _| sink.record(event))
+            .detach();
         view = Some(list.clone());
         Root::new(list, window, cx)
     });

@@ -1,10 +1,8 @@
 //! GPUI views. Keep logic out of here; put it in the view-model.
 
-use std::rc::Rc;
-
 use gpui::{
-    Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window, div,
-    prelude::*, uniform_list,
+    Context, Entity, EventEmitter, IntoElement, ParentElement, Render, Styled, Subscription,
+    Window, div, prelude::*, uniform_list,
 };
 use gpui_component::ActiveTheme;
 use gpui_component::button::{Button, ButtonVariants};
@@ -14,14 +12,19 @@ use oneiric_protocol::WireCommand;
 use crate::elements::{ElementRegistry, Role, frame_complete, selector, tagged};
 use crate::view_model::{CommandOutcome, SubmissionId, ThreadListModel};
 
-/// Where views hand commands for the daemon. Views never talk to the daemon
-/// themselves; the desktop binary passes a sink wired to its connection
-/// thread, tests pass one that records or forwards.
-pub trait CommandSink {
-    /// Hand `command` over for sending. `Err(reason)` if it cannot be
-    /// delivered at all; the outcome of a delivered command arrives later,
-    /// reported under `id` (see [`ThreadListView::command_outcome`]).
-    fn send(&self, id: SubmissionId, command: WireCommand) -> Result<(), String>;
+/// What the thread list asks of its owner. Views never talk to the daemon:
+/// they emit events (GPUI's [`EventEmitter`]) and whoever subscribes acts on
+/// them. The desktop app forwards [`ThreadListEvent::Submit`] to its
+/// connection thread; tests subscribe and record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadListEvent {
+    /// Send `command` to the daemon. The subscriber reports what became of
+    /// it under `id` through [`ThreadListView::command_outcome`], including
+    /// [`CommandOutcome::NotSent`] if it cannot be handed over at all.
+    Submit {
+        id: SubmissionId,
+        command: WireCommand,
+    },
 }
 
 const COMPOSER_PLACEHOLDER: &str = "New thread title";
@@ -32,17 +35,13 @@ const NEW_THREAD_LABEL: &str = "New thread";
 pub struct ThreadListView {
     model: ThreadListModel,
     composer: Entity<InputState>,
-    sink: Rc<dyn CommandSink>,
     _subscriptions: Vec<Subscription>,
 }
 
+impl EventEmitter<ThreadListEvent> for ThreadListView {}
+
 impl ThreadListView {
-    pub fn new(
-        model: ThreadListModel,
-        sink: Rc<dyn CommandSink>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(model: ThreadListModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder(COMPOSER_PLACEHOLDER));
         let subscriptions = vec![cx.subscribe_in(
             &composer,
@@ -56,7 +55,6 @@ impl ThreadListView {
         Self {
             model,
             composer,
-            sink,
             _subscriptions: subscriptions,
         }
     }
@@ -95,20 +93,14 @@ impl ThreadListView {
         cx.notify();
     }
 
-    /// Hand the composer's text to the sink. The composer is cleared once the
-    /// sink takes the command; [`Self::command_outcome`] restores the text if
-    /// the command then does not go through.
+    /// Emit the composer's text as a [`ThreadListEvent::Submit`] and clear the
+    /// composer; [`Self::command_outcome`] restores the text if the command
+    /// then does not go through.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = self.composer_text(cx);
         if let Some((id, command)) = self.model.submit_create_thread(&title) {
-            match self.sink.send(id, command) {
-                Ok(()) => self.set_composer_text("", window, cx),
-                // The composer still holds the text.
-                Err(reason) => {
-                    self.model
-                        .command_outcome(id, CommandOutcome::NotSent(reason), &title);
-                }
-            }
+            self.set_composer_text("", window, cx);
+            cx.emit(ThreadListEvent::Submit { id, command });
         }
         cx.notify();
     }

@@ -342,8 +342,8 @@ mod tests {
     use gpui_component::Root;
     use oneiric_protocol::WireCommand;
     use oneiric_ui::elements::selector;
-    use oneiric_ui::view_model::{SubmissionId, ThreadListModel};
-    use oneiric_ui::views::CommandSink;
+    use oneiric_ui::view_model::ThreadListModel;
+    use oneiric_ui::views::ThreadListEvent;
 
     use super::*;
 
@@ -382,10 +382,10 @@ mod tests {
     #[derive(Clone, Default)]
     struct Recorder(Rc<RefCell<Vec<WireCommand>>>);
 
-    impl CommandSink for Recorder {
-        fn send(&self, _id: SubmissionId, command: WireCommand) -> Result<(), String> {
-            self.0.borrow_mut().push(command);
-            Ok(())
+    impl Recorder {
+        fn record(&self, event: &ThreadListEvent) {
+            let ThreadListEvent::Submit { command, .. } = event;
+            self.0.borrow_mut().push(command.clone());
         }
     }
 
@@ -395,9 +395,10 @@ mod tests {
         let sink = recorder.clone();
         let mut view = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let list = cx.new(|cx| {
-                ThreadListView::new(ThreadListModel::fixture(0), Rc::new(sink), window, cx)
-            });
+            let list = cx.new(|cx| ThreadListView::new(ThreadListModel::fixture(0), window, cx));
+            window
+                .subscribe(&list, cx, move |_, event, _, _| sink.record(event))
+                .detach();
             view = Some(list.clone());
             Root::new(list, window, cx)
         });
