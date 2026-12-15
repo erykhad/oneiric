@@ -29,10 +29,12 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-provider-replay` | Replaying recorded transcripts as a fake provider | Be used in release paths |
 | `oneiric-engine` | The orchestrator thread; command ordering; publishing | Open sockets, depend on UI |
 | `oneiric-server` | WebSocket protocol, handshake, resume; the `oneiricd` binary | Decide anything itself |
+| `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
-| `oneiric-test-support` | In-process daemon, fixed clock, fixtures | Be a normal dependency |
+| `oneiric-test-support` | In-process daemon, fixed clock, fixtures | Be a dependency outside tests and `test-support` features |
 | `oneiric-ui` | GPUI views, view-models, the `gallery` binary | Talk to the daemon directly |
-| `oneiric` | The desktop binary: window plus connection thread | Hold logic a view-model could |
+| `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging | Hold logic a view-model could, or anything dev-only |
+| `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev` binary | Be depended on by anything that ships |
 | `oneiric-process` | Spawning, waiting for and killing processes | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, apply; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater: trial handshake files, atomic writes, the per-user state directory | Do network, archive or signature work |
@@ -54,6 +56,84 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
 6. Every connection forwards events with `seq` greater than the last one it
    sent; the requesting client also gets `accepted` or `rejected`.
 
+## The desktop app, end to end
+
+```
+ "New thread" click or Enter
+   → ThreadListView::submit           (oneiric-ui; reads the composer text)
+   → ThreadListModel::submit_create_thread   (view-model: a SubmissionId and
+                                       the WireCommand, or "not sent" if not
+                                       connected)
+   → cx.emit(ThreadListEvent::Submit)  (GPUI EventEmitter; the view clears the
+                                       composer)
+   → AppView::on_thread_list_event    (oneiric::app, the root view; subscribed
+                                       with cx.subscribe_in. CommandSender::send,
+                                       a channel to the connection thread;
+                                       NotSent if it stopped)
+   → connection thread                (oneiric::connection; selects over
+                                       daemon messages and outgoing commands,
+                                       maps request ids to submission ids)
+   → Client::send_command → oneiricd  (the path above)
+   ← Update::Outcome(id, accepted / rejected / not sent / unknown)
+       → ThreadListView::command_outcome → ThreadListModel::command_outcome
+   ← Update::Message (thread_created events)
+       → ThreadListView::apply → ThreadListModel::apply → cx.notify → re-render
+```
+
+Views never talk to the daemon: they emit events (GPUI's `EventEmitter`), and
+the root view `oneiric::AppView` subscribes and forwards them. It owns, as
+Zed's `Workspace` does, the thread list entity, the command sender, the
+subscription and the task that applies the connection's updates through
+`ThreadListView` methods (which notify); dropping it drops the subscription
+and cancels the task, which drops the connection's ends and stops the
+connection thread. `oneiric::run` builds the window as gpui-component's
+`Root` around an `AppView`; `oneiric-dev` and the tests use the same
+constructor. The UI
+does not validate titles: it sends what was typed and shows the daemon's
+`rejected` reason in the status line. Rows appear only when the daemon's
+event arrives, never optimistically. The composer is cleared once the
+command is emitted, and the user's text is never lost: every
+submission gets exactly one outcome, and unless it is `accepted` the title
+goes back into the composer (if the user has not typed since).
+
+Nothing is queued while disconnected. If the view-model knows it is not
+connected, it does not send and the composer keeps the text; the status line
+says "command not sent: not connected to oneiricd". If the connection drops
+between the hand-over and the socket (the connection thread is connecting,
+waiting to retry, or the send fails), the outcome is `not sent`. If the
+command was sent but the connection was lost before the reply (a half-dead
+socket), the outcome is `unknown` and the status line says "command may not
+have been sent". A daemon that accepts the connection but does not finish
+the handshake within 5 s (`CONNECT_TIMEOUT`) counts as a failed attempt:
+the status line says "Disconnected: oneiricd did not answer within 5 s"
+and the connection thread retries as usual. Such a command is not retried; the daemon's log is the
+source of truth: if it committed the command, its event arrives with the
+resume replay.
+
+`crates/oneiric/tests/click_through.rs` drives exactly this path: a GPUI
+test window with the real root view and connection thread against an
+in-process daemon, clicking elements found by their debug selectors.
+
+Logs: `oneiric::logging` installs a `tracing-subscriber` (env-filter,
+`RUST_LOG`, default `info`; `oneiric-dev` also quiets rmcp's per-request
+records) that also takes GPUI's `log` records, so errors
+from `detach_and_log_err` are not lost. Debug builds log to stderr. Release
+builds are Windows GUI-subsystem programs (no console window) and log to
+`%LOCALAPPDATA%\oneiric\logs\oneiric.log` (macOS
+`~/Library/Logs/oneiric/`, elsewhere `$XDG_STATE_HOME/oneiric/`), keeping
+the previous run's log as `oneiric.old.log`.
+
+## Test support
+
+Test helpers that tests in several crates share live behind a feature named
+`test-support`, enabled only from `[dev-dependencies]` (the Cargo and Zed
+idiom; release builds never include them):
+`oneiric_ui::test_support` puts a thread list in a GPUI test window and
+records its events; `oneiric::test_support` opens the whole app against an
+in-process daemon. A test that starts a daemon still belongs in a crate's
+`tests/` (clippy's `disallowed-types` lists `TestDaemon` and
+`oneiric::test_support::Daemon`).
+
 ## Resume
 
 Every event log has a `log_id`, assigned when the database is created. A
@@ -74,7 +154,92 @@ true and the whole log is replayed; the client discards what it had.
 browsers let any site open a WebSocket to loopback, and DNS rebinding arrives
 with a foreign `Host`. So the server refuses (403) every upgrade that carries
 an `Origin` header or a non-loopback `Host`. Real clients (the desktop app,
-tests) send neither.
+tests) send neither. The rule lives in `oneiric-loopback` so every HTTP
+surface (also the automation server below) applies the same one.
+
+## Automation surface (dev builds only)
+
+So a coding agent can see and drive the real app, the dev-only crate
+`oneiric-automation` builds `oneiric-dev`: the same app as `oneiric` (both
+call `oneiric::run`; the dev binary passes a hook that starts the server once
+the window exists). `just dev` runs it; it serves an MCP server (official Rust SDK `rmcp`, streamable HTTP, stateless, JSON
+responses) at `http://127.0.0.1:7879/mcp` (`--automation-port` overrides the
+port). `.mcp.json` registers it for Claude Code; it exists only while the app
+runs.
+
+| Tool | Does |
+|---|---|
+| `screenshot` | `Window::render_to_image` of the live window after two fresh frames; saves `.dev/shots/<name>.png`, returns path, size (device pixels), `scale_factor` and image |
+| `list_elements` | Redraws, then lists the tagged elements of that frame: selector, role (AccessKit's, in snake_case: `button`, `text_input`, `list_item`, `status`), label, visible bounds (logical px), `scale_factor` |
+| `click` | Redraws, then mouse move, down and up at the centre of an element's visible part, by selector |
+| `type_text` | One keystroke per character into the focused element (newline = Enter); at most 1000 characters per call |
+| `press_keys` | Keystrokes in GPUI notation (`enter`, `ctrl-a backspace`) |
+| `state` | The thread list's view-model as JSON |
+
+Input is real: `oneiric_automation::driver` calls `Window::dispatch_event` and
+`Window::dispatch_keystroke`, the entry points platform input uses, so hit
+testing, hover, focus and key bindings apply. Like platform input, each
+event (every keystroke, and the move, down and up of a click) is its own App
+update, so effects flush in between: typing `abc\ndef` submits `abc` and
+then types `def` into the cleared composer.
+
+Views give every actionable element a `Tag` (selector, AccessKit role,
+label) with `oneiric_ui::elements::Accessible::tagged`, the one place that
+applies it. The element itself gets GPUI's accessibility attributes: the
+selector as accessibility id (UIA `AutomationId` on Windows), the role and
+the label, so screen readers and UI Automation see what the driver sees. A
+wrapper sets the debug selector (for tests) and, in builds with debug
+assertions, records the tag and the visible bounds (layout bounds clipped
+to the content mask, so a row half scrolled out of a list is clicked in its
+visible half) in the `ElementRegistry` global each frame, for the driver:
+GPUI exposes debug bounds only to test contexts and builds the
+accessibility tree only while assistive technology is connected. The root
+view starts each registry frame (`elements::frame_root`).
+
+Coordinates: element bounds and click points are logical window pixels;
+screenshots are device pixels. Both tools report `scale_factor`; at 125 %
+a 960×640 window gives a 1200×800 screenshot, so a screenshot pixel is
+`bounds * scale_factor`.
+
+Layout is never stale: `click` and `list_elements` ask the window to redraw
+and use the elements of that new frame. A minimised window draws no
+frames, so they (and `screenshot`) fail at once with "the window is
+minimised or hidden" instead of acting on the last painted layout; restore
+the window and retry. `state`, `type_text` and `press_keys` do not depend on
+layout and still work while minimised (keys go to the focused element).
+
+Timeouts: tool calls cross to the GPUI main thread over a channel and are
+handled one at a time; the server runs on its own thread. A call the window
+does not take within 10 s fails with "the window is busy or not drawing, so
+the action was not performed", and it is not performed later: the main
+thread claims each request before acting and skips any its caller has given
+up on. Once claimed, an action may run up to 60 s more (typing 1000
+characters takes a few seconds in a debug build). Text over the limit is
+refused at once, before it is queued.
+
+Security rules:
+
+- It lives in `oneiric-automation`, which nothing that ships depends on:
+  `oneiric` cannot (Cargo rejects the dependency cycle, as
+  `oneiric-automation` depends on `oneiric`), and `cargo deny` keeps `rmcp`
+  inside it.
+  In builds without debug assertions the crate is empty and `oneiric-dev`
+  refuses to run.
+- Binds 127.0.0.1 only, and refuses (403) any request with an `Origin`
+  header or a non-loopback `Host` (`oneiric-loopback`, as `oneiricd`);
+  rmcp's own Origin validation is enabled as well.
+- No auth: anything local that can reach the port can drive the window and
+  read what it shows. It is for dev builds against `.dev` state only.
+- No auth the other way either: `.mcp.json` points agents at
+  `127.0.0.1:7879` and trusts whatever answers there. When the app is not
+  running, any local process can bind that port and feed made-up tool
+  output (text and images) into the agent's context. Per-install tokens,
+  planned with daemon pairing, will close this; until then treat the
+  surface's output like any other untrusted local input.
+- Screenshot names are restricted to `[A-Za-z0-9_-]{1,64}`, so files land
+  only in `.dev/shots/`.
+- It needs GPUI's `test-support` (for `render_to_image`), which the feature
+  enables through `oneiric-ui/capture`; normal builds stay without it.
 
 ## Updates
 

@@ -14,6 +14,9 @@ path = "src/bin/gallery.rs"
 # Enables Window::render_to_image so the gallery can save PNGs (GPUI gates it
 # behind test-support; Windows has no headless renderer, so a window opens).
 capture = ["gpui/test-support", "gpui_platform/test-support", "dep:image"]
+# Helpers for tests in this and other crates (a test window around the thread
+# list). Enable it only from [dev-dependencies], never in a shipped build.
+test-support = ["gpui/test-support"]
 
 [dependencies]
 gpui.workspace = true
@@ -24,3 +27,8 @@ oneiric-protocol.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+oneiric-ui = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true

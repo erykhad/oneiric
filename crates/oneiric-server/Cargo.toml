@@ -16,6 +16,7 @@ axum.workspace = true
 clap.workspace = true
 oneiric-engine.workspace = true
 oneiric-install.workspace = true
+oneiric-loopback.workspace = true
 oneiric-protocol.workspace = true
 oneiric-store.workspace = true
 serde_json.workspace = true

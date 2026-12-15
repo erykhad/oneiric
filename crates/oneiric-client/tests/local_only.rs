@@ -2,6 +2,8 @@
 //! `Origin` header to every WebSocket, and DNS rebinding arrives with a foreign
 //! `Host`. Loopback binding alone does not stop either.
 
+// Integration tests may start a real daemon (clippy.toml, disallowed-types).
+#![allow(clippy::disallowed_types)]
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used)]
 

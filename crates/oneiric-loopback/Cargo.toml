@@ -1,0 +1,13 @@
+[package]
+name = "oneiric-loopback"
+description = "The local-only request policy shared by every HTTP surface oneiric serves on loopback."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+http = "1.6.0"
+
+[lints]
+workspace = true

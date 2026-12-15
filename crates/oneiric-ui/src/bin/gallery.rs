@@ -2,30 +2,48 @@
 //!
 //! ```text
 //! gallery <component> [--out <file.png>]
-//! components: thread-list, thread-list-empty, thread-list-long
+//! components: thread-list, thread-list-empty, thread-list-long,
+//!             composer-typed, composer-rejected, composer-not-sent
 //! ```
 //!
 //! With `--out` (requires `--features capture`) the window is captured after
 //! it has rendered, saved as PNG, and the process exits.
 
-use std::path::PathBuf;
-
 use gpui::prelude::*;
 use gpui::{App, Bounds, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
+use oneiric_protocol::ServerMessage;
 use oneiric_ui::view_model::{ConnectionStatus, ThreadListModel};
 use oneiric_ui::views::ThreadListView;
+use std::path::PathBuf;
 
-const COMPONENTS: &str = "thread-list, thread-list-empty, thread-list-long";
+const COMPONENTS: &str = "thread-list, thread-list-empty, thread-list-long, \
+                          composer-typed, composer-rejected, composer-not-sent";
 
-fn fixture(component: &str) -> Option<ThreadListModel> {
+/// A model and the text already typed into the composer.
+fn fixture(component: &str) -> Option<(ThreadListModel, &'static str)> {
+    let disconnected = || {
+        let mut model = ThreadListModel::default();
+        model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
+        model
+    };
     match component {
-        "thread-list" => Some(ThreadListModel::fixture(5)),
-        "thread-list-long" => Some(ThreadListModel::fixture(10_000)),
-        "thread-list-empty" => {
-            let mut model = ThreadListModel::default();
-            model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
-            Some(model)
+        "thread-list" => Some((ThreadListModel::fixture(5), "")),
+        "thread-list-long" => Some((ThreadListModel::fixture(10_000), "")),
+        "thread-list-empty" => Some((disconnected(), "")),
+        "composer-typed" => Some((ThreadListModel::fixture(3), "Fix the login redirect")),
+        "composer-rejected" => {
+            let mut model = ThreadListModel::fixture(3);
+            model.apply(&ServerMessage::Rejected {
+                request_id: 1,
+                reason: "command rejected: thread title must not be empty".into(),
+            });
+            Some((model, ""))
+        }
+        "composer-not-sent" => {
+            let mut model = disconnected();
+            let _ = model.submit_create_thread("Fix the login redirect");
+            Some((model, "Fix the login redirect"))
         }
         _ => None,
     }
@@ -41,7 +59,7 @@ fn main() {
             _ => exit_with(&format!("unknown argument: {arg}")),
         }
     }
-    let Some(model) = fixture(&component) else {
+    let Some((model, composer_text)) = fixture(&component) else {
         exit_with(&format!(
             "usage: gallery <component> [--out file.png]; components: {COMPONENTS}"
         ));
@@ -62,7 +80,11 @@ fn main() {
                 if let Some(path) = out {
                     schedule_capture(window, path);
                 }
-                let view = cx.new(|_| ThreadListView::new(model));
+                let view = cx.new(|cx| {
+                    let mut view = ThreadListView::new(model, window, cx);
+                    view.set_composer_text(composer_text, window, cx);
+                    view
+                });
                 cx.new(|cx| Root::new(view, window, cx))
             },
         )

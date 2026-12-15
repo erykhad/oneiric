@@ -15,10 +15,12 @@ oneiric-protocol = { path = "crates/oneiric-protocol" }
 oneiric-store = { path = "crates/oneiric-store" }
 oneiric-provider = { path = "crates/oneiric-provider" }
 oneiric-engine = { path = "crates/oneiric-engine" }
+oneiric-loopback = { path = "crates/oneiric-loopback" }
 oneiric-server = { path = "crates/oneiric-server" }
 oneiric-client = { path = "crates/oneiric-client" }
 oneiric-test-support = { path = "crates/oneiric-test-support" }
 oneiric-ui = { path = "crates/oneiric-ui" }
+oneiric = { path = "crates/oneiric" }
 oneiric-process = { path = "crates/oneiric-process" }
 oneiric-update = { path = "crates/oneiric-update" }
 oneiric-install = { path = "crates/oneiric-install" }

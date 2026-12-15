@@ -42,15 +42,16 @@ app:
     cargo run -p oneiric
 
 # Daemon in the background plus the desktop app; the daemon stops when the app exits.
+# The app serves the dev-only automation MCP server on http://127.0.0.1:7879/mcp.
 [windows]
 dev:
-    cargo build -p oneiric-server -p oneiric
-    $daemon = Start-Process -PassThru -NoNewWindow -FilePath target/debug/oneiricd.exe -ArgumentList '--state-dir','.dev/state'; try { ./target/debug/oneiric.exe } finally { Stop-Process -Id $daemon.Id }
+    cargo build -p oneiric-server -p oneiric-automation
+    $daemon = Start-Process -PassThru -NoNewWindow -FilePath target/debug/oneiricd.exe -ArgumentList '--state-dir','.dev/state'; try { ./target/debug/oneiric-dev.exe } finally { Stop-Process -Id $daemon.Id }
 
 [unix]
 dev:
-    cargo build -p oneiric-server -p oneiric
-    ./target/debug/oneiricd --state-dir .dev/state & daemon=$!; trap "kill $daemon" EXIT; ./target/debug/oneiric
+    cargo build -p oneiric-server -p oneiric-automation
+    ./target/debug/oneiricd --state-dir .dev/state & daemon=$!; trap "kill $daemon" EXIT; ./target/debug/oneiric-dev
 
 # Supply-chain checks: licenses, advisories, bans (crate boundaries), sources.
 deny:

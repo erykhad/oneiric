@@ -1,6 +1,10 @@
 //! A whole update with real binaries in a temporary install root: the real
 //! `oneiricd` as both the old and the new version, and the real apply logic
 //! with real processes.
+//!
+//! These tests assert `oneiric-update`'s apply and recover behaviour. They
+//! live in `oneiric-server` because Cargo sets `CARGO_BIN_EXE_oneiricd` only
+//! for this package's tests (AGENTS.md, Tests).
 
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used)]
