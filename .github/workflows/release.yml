@@ -1,0 +1,188 @@
+# Cut a release from a v* tag. See docs/RELEASING.md for the one-time setup
+# (minisign key, the protected `release` environment, immutable releases)
+# and for how to tag.
+#
+#   check    just check on Windows; nothing ships unless it passes
+#   build    release binaries, update zip, installer, unsigned manifest,
+#            build provenance attestations
+#   publish  (environment: release, required reviewers) sign the manifest with
+#            minisign, verify it, upload everything to a draft release, then
+#            publish it. This job never checks out or runs repository code, so
+#            the signing key is only ever next to the minisign CLI.
+#
+# Clients read
+# https://github.com/erykhad/oneiric/releases/latest/download/manifest-stable.json
+# (and .minisig), so publishing a non-prerelease release is what ships it.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,just
+      - name: lockfile is current
+        run: cargo fetch --locked
+      - name: just check
+        run: just check
+
+  build:
+    needs: check
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write # attestations: Sigstore signing identity
+      attestations: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      # Baked into oneiric-updater/oneiricd; builds without it refuse to update.
+      ONEIRIC_UPDATE_PUBLIC_KEY: ${{ vars.ONEIRIC_UPDATE_PUBLIC_KEY }}
+      # Code signing is deferred. These are empty until the secrets exist.
+      CODE_SIGNING_CONFIGURED: ${{ secrets.CODE_SIGNING_CONFIGURED }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+
+      - name: tag matches the workspace version
+        id: version
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
+          $version = ($meta.packages | Where-Object name -eq 'oneiric-update').version
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            throw "tag ${{ github.ref_name }} does not match workspace version $version"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: update public key is configured
+        shell: pwsh
+        run: |
+          if (-not $env:ONEIRIC_UPDATE_PUBLIC_KEY) {
+            throw 'repository variable ONEIRIC_UPDATE_PUBLIC_KEY is not set (docs/RELEASING.md)'
+          }
+
+      - name: build release binaries
+        run: cargo build --release --locked -p oneiric-server -p oneiric -p oneiric-update
+
+      # Placeholder: Authenticode signing of the .exe files (and, through
+      # ISCC's SignTool, the installer) is not implemented yet. It runs only
+      # once a CODE_SIGNING_CONFIGURED secret exists, and fails on purpose
+      # until real signing steps replace it.
+      - name: sign executables (deferred)
+        if: env.CODE_SIGNING_CONFIGURED != ''
+        shell: pwsh
+        run: |
+          throw 'code signing is configured but not implemented; see docs/adr/0004-self-built-updater.md'
+
+      - name: package zip and installer
+        shell: pwsh
+        run: ./packaging/windows/build-installer.ps1 -NoBuild -OutDir dist
+
+      - name: write the stable manifest
+        shell: pwsh
+        env:
+          MIN_UPGRADE_FROM: ${{ vars.ONEIRIC_MIN_UPGRADE_FROM || '0.0.0' }}
+        run: |
+          $v = '${{ steps.version.outputs.version }}'
+          ./target/release/oneiric-updater.exe manifest `
+            --channel stable `
+            --version $v `
+            --min-upgrade-from $env:MIN_UPGRADE_FROM `
+            --base-url "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}" `
+            --notes-url "https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}" `
+            --file "windows-x86_64=dist/oneiric-$v-windows-x86_64.zip" `
+            --out dist/manifest-stable.json
+          if ($LASTEXITCODE -ne 0) { throw 'manifest failed' }
+          Get-Content dist/manifest-stable.json
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/oneiric-*-windows-x86_64.zip
+            dist/oneiric-*-windows-x86_64-setup.exe
+            dist/manifest-stable.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: |
+            dist/oneiric-*-windows-x86_64.zip
+            dist/oneiric-*-windows-x86_64-setup.exe
+            dist/manifest-stable.json
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: install minisign
+        run: sudo apt-get update && sudo apt-get install -y minisign
+
+      - name: sign the manifest
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$MINISIGN_SECRET_KEY" || { echo "MINISIGN_SECRET_KEY is not set"; exit 1; }
+          umask 077
+          key="$RUNNER_TEMP/minisign.key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+          printf '%s\n' "$MINISIGN_PASSWORD" | minisign -S -s "$key" \
+            -m dist/manifest-stable.json \
+            -t "oneiric $VERSION manifest-stable.json"
+
+      - name: verify the signature with the published key
+        env:
+          ONEIRIC_UPDATE_PUBLIC_KEY: ${{ vars.ONEIRIC_UPDATE_PUBLIC_KEY }}
+        run: minisign -V -P "$ONEIRIC_UPDATE_PUBLIC_KEY" -m dist/manifest-stable.json
+
+      - name: checksums
+        working-directory: dist
+        run: sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+
+      - name: draft release with every asset
+        run: |
+          prerelease=()
+          case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "$TAG" --draft --verify-tag "${prerelease[@]}" \
+            --title "oneiric $VERSION" --generate-notes dist/*
+
+      # With immutable releases on, assets are locked from here.
+      - name: publish
+        run: gh release edit "$TAG" --draft=false
