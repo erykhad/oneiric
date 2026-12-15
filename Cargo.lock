@@ -4532,6 +4532,7 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]
@@ -4577,6 +4578,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "ureq",
+ "uuid",
  "winsafe",
  "zip",
 ]

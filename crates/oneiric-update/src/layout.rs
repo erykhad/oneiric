@@ -277,20 +277,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), LayoutError> {
     oneiric_install::write_atomic(path, bytes).map_err(io_err("writing", path))
 }
 
-/// 128 random bits in hex. `RandomState` is seeded from the OS RNG, so no
-/// dependency is needed for an id that only has to be unique.
+/// A random (version 4) UUID as 32 lowercase hex digits, from the OS
+/// random number generator: the install id, run tokens, trash names.
 pub(crate) fn random_id() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    let half = || {
-        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-        hasher.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        );
-        hasher.finish()
-    };
-    format!("{:016x}{:016x}", half(), half())
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 #[cfg(test)]
@@ -516,6 +506,19 @@ mod tests {
         let id = root.install_id().unwrap();
         assert_eq!(id.len(), 32);
         assert_eq!(root.install_id().unwrap(), id);
+    }
+
+    #[test]
+    fn random_ids_are_32_hex_digits_and_never_repeat() {
+        let ids: std::collections::HashSet<String> = (0..1000).map(|_| random_id()).collect();
+        assert_eq!(ids.len(), 1000);
+        for id in &ids {
+            assert_eq!(id.len(), 32, "{id}");
+            assert!(
+                id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "{id}"
+            );
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ oneiric-core.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+uuid.workspace = true
 
 [features]
 # Test-only helpers (writing a log a daemon cannot replay). Enabled by

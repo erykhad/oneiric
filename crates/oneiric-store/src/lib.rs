@@ -465,20 +465,10 @@ fn sidecar(db: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// A random 128-bit id in hex. `RandomState` is seeded from the OS, so no extra
-/// dependency is needed for an identifier that only has to be unique.
+/// A random (version 4) UUID as 32 lowercase hex digits, from the OS
+/// random number generator.
 fn new_log_id() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    let half = || {
-        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-        hasher.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        );
-        hasher.finish()
-    };
-    format!("{:016x}{:016x}", half(), half())
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 // SQLite integers are i64; sequence numbers and timestamps are never negative.
