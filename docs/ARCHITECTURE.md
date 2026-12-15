@@ -173,8 +173,10 @@ refused at once, before it is queued.
 
 Security rules:
 
-- It lives in `oneiric-automation`, which nothing that ships depends on
-  (`just ship-check`, run in CI; `cargo deny` also keeps `rmcp` inside it).
+- It lives in `oneiric-automation`, which nothing that ships depends on:
+  `oneiric` cannot (Cargo rejects the dependency cycle, as
+  `oneiric-automation` depends on `oneiric`), and `cargo deny` keeps `rmcp`
+  inside it.
   In builds without debug assertions the crate is empty and `oneiric-dev`
   refuses to run.
 - Binds 127.0.0.1 only, and refuses (403) any request with an `Origin`

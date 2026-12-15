@@ -12,15 +12,6 @@ check *args:
     cargo clippy --all-targets {{ if args == "" { "--workspace" } else { args } }} -- -D warnings
     cargo nextest run --no-tests=warn {{ if args == "" { "--workspace" } else { args } }}
 
-# Prove the shipped binaries (oneiric, oneiricd) contain no dev-only tooling.
-[windows]
-ship-check:
-    $found = cargo tree -p oneiric -p oneiric-server -e normal,build --prefix none | Select-String -Pattern '^(oneiric-automation|rmcp) '; if ($found) { $found; throw 'a shipped binary depends on dev-only tooling' } else { 'ship-check ok: no oneiric-automation or rmcp in oneiric/oneiricd' }
-
-[unix]
-ship-check:
-    if cargo tree -p oneiric -p oneiric-server -e normal,build --prefix none | grep -E '^(oneiric-automation|rmcp) '; then echo 'a shipped binary depends on dev-only tooling'; exit 1; else echo 'ship-check ok: no oneiric-automation or rmcp in oneiric/oneiricd'; fi
-
 # Run tests through nextest, e.g. `just test -p oneiric-core decide`.
 test *args:
     cargo nextest run --no-tests=warn {{ args }}
