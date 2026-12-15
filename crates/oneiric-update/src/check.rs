@@ -46,7 +46,7 @@ pub enum Rejection {
     UnsupportedSchema(u32),
     #[error("manifest is for channel {found:?}, expected {expected:?}")]
     WrongChannel { expected: String, found: String },
-    #[error("manifest expired at {}", humantime::format_rfc3339_seconds(*expires_at))]
+    #[error("manifest expired at {}", crate::manifest::rfc3339::format(*expires_at))]
     Expired { expires_at: SystemTime },
     #[error("manifest offers {offered}, older than the running {current}")]
     Downgrade { current: Version, offered: Version },

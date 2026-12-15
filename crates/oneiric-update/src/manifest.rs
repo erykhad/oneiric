@@ -80,18 +80,30 @@ impl Manifest {
 }
 
 /// RFC 3339 timestamps in UTC with second precision, e.g. `2026-12-15T12:00:00Z`.
-mod rfc3339 {
+pub mod rfc3339 {
     use std::time::SystemTime;
 
     use serde::{Deserialize, Deserializer, Serializer};
 
+    /// Format `time` to the second, in UTC.
+    pub fn format(time: SystemTime) -> String {
+        jiff::Timestamp::try_from(time)
+            .and_then(|ts| jiff::Timestamp::from_second(ts.as_second()))
+            .map_or_else(|_| "(out of range)".to_owned(), |ts| ts.to_string())
+    }
+
+    pub fn parse(text: &str) -> Result<SystemTime, jiff::Error> {
+        text.parse::<jiff::Timestamp>()
+            .and_then(SystemTime::try_from)
+    }
+
     pub(super) fn serialize<S: Serializer>(time: &SystemTime, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(&humantime::format_rfc3339_seconds(*time))
+        s.serialize_str(&format(*time))
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<SystemTime, D::Error> {
         let text = String::deserialize(d)?;
-        humantime::parse_rfc3339(&text).map_err(serde::de::Error::custom)
+        parse(&text).map_err(serde::de::Error::custom)
     }
 }
 
@@ -129,6 +141,17 @@ mod tests {
         );
         let back: Manifest = serde_json::from_str(&json).unwrap();
         assert_eq!(back, manifest);
+    }
+
+    #[test]
+    fn timestamps_are_written_to_the_second_in_utc() {
+        let time = SystemTime::UNIX_EPOCH + Duration::from_millis(1_800_000_000_750);
+        assert_eq!(rfc3339::format(time), "2027-01-15T08:00:00Z");
+        assert_eq!(
+            rfc3339::parse("2027-01-15T09:00:00+01:00").unwrap(),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+        );
+        assert!(rfc3339::parse("2027-01-15 08:00").is_err());
     }
 
     #[test]

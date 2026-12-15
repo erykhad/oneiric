@@ -16,7 +16,7 @@ path = "src/bin/oneiric-launcher.rs"
 
 [dependencies]
 anyhow.workspace = true
-humantime = "2.4.0"
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 minisign-verify = "=0.3.2"
 oneiric-process.workspace = true
 oneiric-protocol.workspace = true
