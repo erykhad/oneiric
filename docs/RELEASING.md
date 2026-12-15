@@ -1,0 +1,129 @@
+# Releasing
+
+How oneiric releases are built, signed and published, and the setup that has
+to be done by hand once. Design and trust model:
+`docs/adr/0004-self-built-updater.md`.
+
+## One-time setup
+
+Do these yourself; nothing in the repository can do them for you.
+
+### 1. Generate the minisign keypair
+
+Install minisign 0.11 or 0.12 (a release from
+https://github.com/jedisct1/minisign/releases, or your package manager).
+Generate an **Ed25519** key with a strong password, on a machine you trust:
+
+```
+minisign -G -p oneiric-update.pub -s oneiric-update.key
+```
+
+If your minisign is 2.x, which defaults to post-quantum SLH-DSA keys, ask it
+for an Ed25519 key instead: the release job signs with Ubuntu's minisign
+0.11, which only knows Ed25519. (The client accepts both.)
+
+- `oneiric-update.pub` has two lines; the second (starting `RW`) is the
+  public key. It is not secret.
+- `oneiric-update.key` is the secret key, encrypted with your password.
+  Keep an offline backup of the file and the password (a password manager
+  plus an encrypted backup). Losing it means existing installs can no longer
+  be updated; they have to reinstall.
+
+Never use `crates/oneiric-update/test-fixtures/test-update-key.*`: that pair
+is public and exists only for tests.
+
+### 2. Create the `release` environment
+
+GitHub → Settings → Environments → New environment `release`:
+
+- **Required reviewers**: add yourself (and any co-maintainer). Every
+  release then waits for an approval before the signing job can read the
+  secrets.
+- **Deployment branches and tags**: "Selected branches and tags", add the
+  tag rule `v*`.
+- **Environment secrets**:
+  - `MINISIGN_SECRET_KEY`: the full contents of `oneiric-update.key`
+    (both lines).
+  - `MINISIGN_PASSWORD`: its password.
+
+### 3. Add the public key to the build
+
+Settings → Secrets and variables → Actions → **Variables** (repository
+level, not secret):
+
+- `ONEIRIC_UPDATE_PUBLIC_KEY`: the `RW...` line from `oneiric-update.pub`.
+  The release build compiles it in; a build without it refuses to update,
+  and the workflow fails early if it is missing. To try updates from a local
+  build, set the same variable in your shell before `cargo build`.
+- `ONEIRIC_MIN_UPGRADE_FROM` (optional, default `0.0.0`): the oldest version
+  allowed to update to the next release. Raise it when an upgrade path is
+  dropped; older installs are told to reinstall.
+
+### 4. Protect tags and releases
+
+- Settings → General → Releases: turn on **immutable releases**, so a
+  published release's tag and assets can never change. The workflow uploads
+  everything to a draft first and publishes last, as immutability requires.
+- Settings → Rules → Rulesets: add a tag ruleset for `v*` that restricts
+  creation, update and deletion to maintainers.
+
+### Later: code signing
+
+Executables and the installer are not Authenticode-signed yet, so
+SmartScreen warns on first install. The workflow's `sign executables
+(deferred)` step runs only once a `CODE_SIGNING_CONFIGURED` secret exists,
+and fails until real signing replaces it (see the research notes and
+ADR 0004 for the options).
+
+## Cutting a release
+
+1. Make sure `main` is green.
+2. Set the version: edit `version` under `[workspace.package]` in the root
+   `Cargo.toml` (it is the one version for every crate), run `cargo check` to
+   refresh `Cargo.lock`, and commit (`Release 0.2.0`) through a pull
+   request.
+3. Tag that commit and push the tag:
+   ```
+   git tag -s v0.2.0 -m "oneiric 0.2.0"
+   git push origin v0.2.0
+   ```
+   A tag with a hyphen (`v0.3.0-rc.1`) becomes a prerelease, which is never
+   "latest", so no client is offered it.
+4. The `release` workflow runs `just check`, builds, packages and attests,
+   then waits for your approval on the `release` environment. Approve it.
+5. The publish job signs `manifest-stable.json`, verifies the signature
+   against `ONEIRIC_UPDATE_PUBLIC_KEY`, writes `SHA256SUMS`, creates a draft
+   release with every asset and publishes it. From then on, clients reading
+   `https://github.com/erykhad/oneiric/releases/latest/download/manifest-stable.json`
+   see it.
+
+The manifest expires 90 days after the release. If no release ships in that
+time, clients stop updating and report an expired manifest; cut a release
+(a patch release is fine) before then.
+
+To check a release by hand:
+
+```
+gh release download v0.2.0 -p "manifest-stable.json*"
+minisign -V -P <RW... public key> -m manifest-stable.json
+gh attestation verify oneiric-0.2.0-windows-x86_64.zip -R erykhad/oneiric
+```
+
+## Building the installer locally
+
+Install Inno Setup 6 (https://jrsoftware.org/isdl.php; GitHub's
+`windows-latest` image already has it), then:
+
+```
+just installer
+```
+
+That builds release binaries and writes `target/dist/` with the update zip
+and `oneiric-<version>-windows-x86_64-setup.exe`. If `ISCC.exe` is not on
+`PATH` or in the default `Inno Setup 6` folder, set `$env:ISCC` to it.
+
+The installer is per-user: it installs to
+`%LOCALAPPDATA%\Programs\oneiric`, adds a Start-menu shortcut to the
+launcher and runs `oneiric-updater activate`. Uninstalling removes the
+programs and update records but keeps user data, and refuses (rather than
+stopping anything) while oneiric is still running.

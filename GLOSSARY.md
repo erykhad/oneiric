@@ -23,3 +23,14 @@
 - **Replay provider**: a fake provider that replays a recorded transcript.
 - **Golden transcript**: a recorded protocol exchange that every client's tests replay.
 - **Gallery**: the binary that renders one UI component from fixtures, optionally to a PNG.
+- **Manifest**: the signed JSON document a release publishes per channel;
+  it pins each download by size and SHA-256.
+- **Install root**: the per-user folder holding the launcher, `version.json`
+  and side-by-side `versions\<version>\` directories.
+- **Pointer**: `version.json`, naming the current and previous versions.
+- **Staged version**: a verified version unpacked next to the running one,
+  not yet current.
+- **Trial**: a new daemon started by the updater that reports ready and
+  serves no one until the update is committed.
+- **Rollback**: restoring the pre-update database snapshot and starting the
+  previous version again after a failed trial.

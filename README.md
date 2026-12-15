@@ -27,6 +27,14 @@ just gallery          # render the thread list to .dev/shots/thread-list.png
 just deny             # licenses, advisories, crate-boundary bans
 ```
 
+## Releases and updates
+
+Not released yet. The release pipeline (per-user Inno Setup installer,
+minisign-signed update manifest on GitHub Releases, side-by-side versions
+with rollback) is described in `docs/RELEASING.md` and
+`docs/adr/0004-self-built-updater.md`. `just installer` builds the installer
+locally.
+
 ## Where things are
 
 - `crates/`: the Cargo workspace; see `docs/ARCHITECTURE.md` for what each crate owns.

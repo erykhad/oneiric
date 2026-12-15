@@ -33,6 +33,8 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-test-support` | In-process daemon, fixed clock, fixtures | Be a normal dependency |
 | `oneiric-ui` | GPUI views, view-models, the `gallery` binary | Talk to the daemon directly |
 | `oneiric` | The desktop binary: window plus connection thread | Hold logic a view-model could |
+| `oneiric-process` | Spawning, waiting for and killing processes | Kill anything it did not spawn |
+| `oneiric-update` | Release manifests, install layout, staging, apply; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 
 Planned next, each arriving with the slice that needs it: `oneiric-provider-acp`
 (ACP client adapter), `oneiric-git` (git CLI, worktrees, hidden-ref
@@ -72,6 +74,37 @@ browsers let any site open a WebSocket to loopback, and DNS rebinding arrives
 with a foreign `Host`. So the server refuses (403) every upgrade that carries
 an `Origin` header or a non-loopback `Host`. Real clients (the desktop app,
 tests) send neither.
+
+## Updates
+
+Design and trust model: `docs/adr/0004-self-built-updater.md`; releasing:
+`docs/RELEASING.md`. A per-user install keeps each version side by side:
+
+```
+%LOCALAPPDATA%\Programs\oneiric\
+  oneiric-launcher.exe   shortcuts start this; it runs the current version's app
+  version.json           {"current": "0.2.0", "previous": "0.1.0"}
+  versions\<version>\    oneiric.exe, oneiricd.exe, oneiric-updater.exe
+  updates\               install id, snapshots, pending/last update records
+```
+
+1. **Check**: fetch `manifest-<channel>.json` and its `.minisig` from the
+   latest GitHub release; verify against the key compiled in from
+   `ONEIRIC_UPDATE_PUBLIC_KEY`; refuse expired, downgrading, wrong-channel or
+   too-old cases; apply the rollout fraction (`oneiric_update::check`).
+2. **Stage**: download the zip, check size and SHA-256 from the signed
+   manifest while streaming, unpack into `versions\<new>\`. The running
+   version is never touched.
+3. **Apply** (`oneiric-updater apply`, out of process): record the pending
+   update, wait for the old daemon's PID to exit, snapshot SQLite once,
+   start `oneiricd --trial-dir`, which migrates, binds, writes `ready.json`
+   and serves no one until the updater writes `commit` after switching
+   `version.json`. On failure: kill the trial, restore the snapshot, start
+   the old version, record why.
+
+Today each step is an `oneiric-updater` subcommand. The daemon deciding when
+to update (after quiescing turns) and spawning the updater, and the protocol
+events and UI that show it, come in a later slice.
 
 ## Not built yet
 
