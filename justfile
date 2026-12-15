@@ -12,11 +12,14 @@ check *args:
     cargo clippy --all-targets {{ if args == "" { "--workspace" } else { args } }} -- -D warnings
     cargo nextest run --no-tests=warn {{ if args == "" { "--workspace" } else { args } }}
 
-# Clippy and tests for the dev-only features (`automation`, `capture`), as CI runs them.
-check-features:
-    cargo clippy -p oneiric --all-targets --features automation -- -D warnings
-    cargo clippy -p oneiric-ui --all-targets --features capture -- -D warnings
-    cargo nextest run --no-tests=warn -p oneiric --features automation
+# Prove the shipped binaries (oneiric, oneiricd) contain no dev-only tooling.
+[windows]
+ship-check:
+    $found = cargo tree -p oneiric -p oneiric-server -e normal,build --prefix none | Select-String -Pattern '^(oneiric-automation|rmcp) '; if ($found) { $found; throw 'a shipped binary depends on dev-only tooling' } else { 'ship-check ok: no oneiric-automation or rmcp in oneiric/oneiricd' }
+
+[unix]
+ship-check:
+    if cargo tree -p oneiric -p oneiric-server -e normal,build --prefix none | grep -E '^(oneiric-automation|rmcp) '; then echo 'a shipped binary depends on dev-only tooling'; exit 1; else echo 'ship-check ok: no oneiric-automation or rmcp in oneiric/oneiricd'; fi
 
 # Run tests through nextest, e.g. `just test -p oneiric-core decide`.
 test *args:
@@ -51,13 +54,13 @@ app:
 # The app serves the dev-only automation MCP server on http://127.0.0.1:7879/mcp.
 [windows]
 dev:
-    cargo build -p oneiric-server -p oneiric --features oneiric/automation
-    $daemon = Start-Process -PassThru -NoNewWindow -FilePath target/debug/oneiricd.exe -ArgumentList '--state-dir','.dev/state'; try { ./target/debug/oneiric.exe } finally { Stop-Process -Id $daemon.Id }
+    cargo build -p oneiric-server -p oneiric-automation
+    $daemon = Start-Process -PassThru -NoNewWindow -FilePath target/debug/oneiricd.exe -ArgumentList '--state-dir','.dev/state'; try { ./target/debug/oneiric-dev.exe } finally { Stop-Process -Id $daemon.Id }
 
 [unix]
 dev:
-    cargo build -p oneiric-server -p oneiric --features oneiric/automation
-    ./target/debug/oneiricd --state-dir .dev/state & daemon=$!; trap "kill $daemon" EXIT; ./target/debug/oneiric
+    cargo build -p oneiric-server -p oneiric-automation
+    ./target/debug/oneiricd --state-dir .dev/state & daemon=$!; trap "kill $daemon" EXIT; ./target/debug/oneiric-dev
 
 # Supply-chain checks: licenses, advisories, bans (crate boundaries), sources.
 deny:

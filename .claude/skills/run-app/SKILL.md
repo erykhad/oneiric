@@ -21,11 +21,11 @@ have looked at it.
 
 ## The live app (automation MCP server)
 
-The MCP server exists only in a binary built with the `automation` feature.
-`just dev` builds it that way, runs `oneiricd` against `.dev/state` and opens
-the window. Binaries from `cargo build -p oneiric`, `just app` or `just check`
-have no MCP server; build with
-`cargo build -p oneiric-server -p oneiric --features oneiric/automation`.
+The MCP server exists only in `oneiric-dev` (crate `oneiric-automation`), the
+dev build of the desktop app. `just dev` builds it, runs `oneiricd` against
+`.dev/state` and opens the window. The shipped `oneiric` binary (`just app`)
+has no MCP server; to build the dev pair yourself run
+`cargo build -p oneiric-server -p oneiric-automation`.
 While the app runs (and only then) it serves MCP at
 `http://127.0.0.1:7879/mcp`; `.mcp.json` registers it as `oneiric-desktop`.
 
@@ -35,7 +35,7 @@ While the app runs (and only then) it serves MCP at
    PIDs:
    ```sh
    target/debug/oneiricd.exe --listen 127.0.0.1:17878 --state-dir .dev/<name> & echo $!
-   target/debug/oneiric.exe --daemon ws://127.0.0.1:17878/ws --automation-port 17879 & echo $!
+   target/debug/oneiric-dev.exe --daemon ws://127.0.0.1:17878/ws --automation-port 17879 & echo $!
    ```
    The app prints `automation: MCP server at ...` when ready. `$!` in Git
    Bash is an MSYS PID: stop it with Git Bash `kill <pid>`, not PowerShell's

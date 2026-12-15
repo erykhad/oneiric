@@ -11,9 +11,9 @@
 //! handler all behave as for real input. Nothing here reaches into a view;
 //! whatever a click or keystroke does, the view does.
 //!
-//! This module only acts when called. In the desktop binary, only the
-//! `automation` feature's MCP server calls it (dev builds only); its tests
-//! drive it in a GPUI test window.
+//! This module only acts when called: the dev-only MCP server ([`crate::mcp`])
+//! calls it, and its tests drive it in a GPUI test window. The shipped
+//! `oneiric` binary does not contain it.
 
 use std::future::Future;
 use std::pin::Pin;

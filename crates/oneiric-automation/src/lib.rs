@@ -1,0 +1,19 @@
+//! Dev-only tooling for the oneiric desktop app. Nothing here ships: the
+//! release `oneiric` binary does not depend on this crate, and `cargo deny`
+//! keeps it that way.
+//!
+//! - [`driver`]: clicks and keystrokes into a live window by selector, through
+//!   GPUI's real input dispatch.
+//! - [`mcp`]: the MCP control surface that exposes the driver and screenshots
+//!   to coding agents, on 127.0.0.1 only.
+//! - `oneiric-dev` (binary): the desktop app with the control surface
+//!   started. `just dev` runs it.
+//!
+//! In builds without debug assertions the crate is empty and `oneiric-dev`
+//! refuses to run, so a release build of the whole workspace still works but
+//! cannot contain the control surface.
+
+#[cfg(debug_assertions)]
+pub mod driver;
+#[cfg(debug_assertions)]
+pub mod mcp;

@@ -1,3 +1,4 @@
+#![cfg(debug_assertions)]
 //! The driver behind the automation surface: selectors resolved through the
 //! element registry of a freshly drawn frame (not GPUI's test-only debug
 //! bounds), input dispatched through the window as the platform would, one
@@ -14,7 +15,7 @@ use gpui::{
     WindowVisibility, px, size,
 };
 use gpui_component::Root;
-use oneiric::driver;
+use oneiric_automation::driver;
 use oneiric_protocol::WireCommand;
 use oneiric_ui::elements::{Role, selector};
 use oneiric_ui::view_model::{SubmissionId, ThreadListModel};

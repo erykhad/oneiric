@@ -20,6 +20,7 @@ oneiric-server = { path = "crates/oneiric-server" }
 oneiric-client = { path = "crates/oneiric-client" }
 oneiric-test-support = { path = "crates/oneiric-test-support" }
 oneiric-ui = { path = "crates/oneiric-ui" }
+oneiric = { path = "crates/oneiric" }
 
 # Third-party crates. Pin fast-moving UI crates exactly.
 anyhow = "1.0.105"

@@ -4359,13 +4359,29 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 name = "oneiric"
 version = "0.0.0"
 dependencies = [
- "axum",
- "base64 0.23.1",
  "futures-util",
  "gpui",
  "gpui-component",
  "gpui_platform",
+ "oneiric-client",
+ "oneiric-protocol",
+ "oneiric-test-support",
+ "oneiric-ui",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+]
+
+[[package]]
+name = "oneiric-automation"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "gpui",
+ "gpui-component",
  "image",
+ "oneiric",
  "oneiric-client",
  "oneiric-loopback",
  "oneiric-protocol",
@@ -4375,7 +4391,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tokio-tungstenite 0.30.0",
 ]
 
 [[package]]

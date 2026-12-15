@@ -12,11 +12,11 @@ a later iOS app are thin clients of its WebSocket protocol.
 - `just test -p <crate> <filter>`: run specific tests. Never run bare `cargo test`.
 - `just gallery <component>`: render a UI component to `.dev/shots/<component>.png`.
   Read the image before claiming a UI change works.
-- `just check-features`: the same checks for the dev-only `automation` and
-  `capture` features (CI runs it). Run it when you touch either.
-- `just dev`: daemon and desktop app against `.dev/state` with no real data.
-  The app serves the dev-only automation MCP server on 127.0.0.1:7879 (see
-  the run-app skill).
+- `just dev`: daemon and `oneiric-dev` (the desktop app plus the dev-only
+  automation MCP server on 127.0.0.1:7879; see the run-app skill) against
+  `.dev/state` with no real data.
+- `just ship-check`: proves `oneiric` and `oneiricd` contain no dev-only
+  tooling (CI runs it).
 - `just deny`: licenses, advisories and crate-boundary bans.
 
 ## Invariants
@@ -26,13 +26,21 @@ a later iOS app are thin clients of its WebSocket protocol.
 - Decisions never do IO. Side effects run after commit, never inside `decide`
   or a store transaction.
 - Only `oneiric-store` touches SQL. Only `oneiric-protocol` defines wire types.
-  Only `oneiric-ui` and `oneiric` depend on gpui (enforced by `just deny`).
+  Only `oneiric-ui`, `oneiric` and `oneiric-automation` depend on gpui
+  (enforced by `just deny`).
+- Dev-only tooling lives in `oneiric-automation` (driver, MCP server,
+  `oneiric-dev`). Nothing that ships may depend on it (`just ship-check`), and
+  the shipped crates carry no dev-only features or `cfg` branches.
 - Clients talk to the daemon only through the protocol. Nothing but
   `oneiric-server` and test support depends on `oneiric-engine`.
 - Behaviour belongs in the daemon. If a client would need logic the daemon
   could compute, compute it in the daemon and send the result as data.
 - Protocol changes are additive within a `PROTOCOL_VERSION`; anything else bumps
   it. The schema snapshot in `oneiric-protocol` shows every change; review it.
+- Tests: a module's own logic is tested next to it (`#[cfg(test)] mod tests`,
+  which can reach private items). Anything through a crate's public API, a
+  real daemon, real binaries (`CARGO_BIN_EXE_*` exists only there) or several
+  crates together goes in that crate's `tests/` directory.
 - UI logic lives in `oneiric_ui::view_model` with plain unit tests. Views stay
   thin. Long lists are always virtualized (`uniform_list` or gpui-component lists).
 - Provider adapters declare only capabilities the provider really has and never

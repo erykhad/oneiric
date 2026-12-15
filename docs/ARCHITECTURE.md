@@ -33,7 +33,8 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
 | `oneiric-test-support` | In-process daemon, fixed clock, fixtures | Be a normal dependency |
 | `oneiric-ui` | GPUI views, view-models, the `gallery` binary | Talk to the daemon directly |
-| `oneiric` | The desktop binary and its library: window wiring, connection thread, input driver, dev-only automation server | Hold logic a view-model could |
+| `oneiric` | The shipped desktop binary and its library: `run`, window wiring, connection thread | Hold logic a view-model could, or anything dev-only |
+| `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev` binary | Be depended on by anything that ships |
 
 Planned next, each arriving with the slice that needs it: `oneiric-provider-acp`
 (ACP client adapter), `oneiric-git` (git CLI, worktrees, hidden-ref
@@ -119,9 +120,10 @@ surface (also the automation server below) applies the same one.
 
 ## Automation surface (dev builds only)
 
-So a coding agent can see and drive the real app, the desktop binary has an
-off-by-default `automation` feature. `just dev` enables it; it then serves an
-MCP server (official Rust SDK `rmcp`, streamable HTTP, stateless, JSON
+So a coding agent can see and drive the real app, the dev-only crate
+`oneiric-automation` builds `oneiric-dev`: the same app as `oneiric` (both
+call `oneiric::run`; the dev binary passes a hook that starts the server once
+the window exists). `just dev` runs it; it serves an MCP server (official Rust SDK `rmcp`, streamable HTTP, stateless, JSON
 responses) at `http://127.0.0.1:7879/mcp` (`--automation-port` overrides the
 port). `.mcp.json` registers it for Claude Code; it exists only while the app
 runs.
@@ -135,7 +137,7 @@ runs.
 | `press_keys` | Keystrokes in GPUI notation (`enter`, `ctrl-a backspace`) |
 | `state` | The thread list's view-model as JSON |
 
-Input is real: `oneiric::driver` calls `Window::dispatch_event` and
+Input is real: `oneiric_automation::driver` calls `Window::dispatch_event` and
 `Window::dispatch_keystroke`, the entry points platform input uses, so hit
 testing, hover, focus and key bindings apply. Like platform input, each
 event (every keystroke, and the move, down and up of a click) is its own App
@@ -171,8 +173,10 @@ refused at once, before it is queued.
 
 Security rules:
 
-- Off by default, and `oneiric` refuses to compile with `automation` and
-  without debug assertions, so a release build cannot contain it.
+- It lives in `oneiric-automation`, which nothing that ships depends on
+  (`just ship-check`, run in CI; `cargo deny` also keeps `rmcp` inside it).
+  In builds without debug assertions the crate is empty and `oneiric-dev`
+  refuses to run.
 - Binds 127.0.0.1 only, and refuses (403) any request with an `Origin`
   header or a non-loopback `Host` (`oneiric-loopback`, as `oneiricd`);
   rmcp's own Origin validation is enabled as well.

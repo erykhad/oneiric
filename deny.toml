@@ -36,17 +36,21 @@ deny = [
   # GPUI stays inside the UI crates so the daemon never rebuilds for UI
   # changes. The other wrappers are GPUI's own platform and component crates.
   { crate = "gpui", wrappers = [
-    "oneiric-ui", "oneiric",
+    "oneiric-ui", "oneiric", "oneiric-automation",
     "gpui-component", "gpui-base", "gpui-kit-assets",
     "gpui_platform", "gpui_platform_apple", "gpui_platform_ios", "gpui_platform_linux",
     "gpui_platform_macos", "gpui_platform_web", "gpui_platform_windows",
     "gpui_renderer_d3d11", "gpui_renderer_wgpu",
   ] },
   # GPUI's entry points are fenced too, or any crate could reach gpui through them.
-  { crate = "gpui-component", wrappers = ["oneiric-ui", "oneiric"] },
+  { crate = "gpui-component", wrappers = ["oneiric-ui", "oneiric", "oneiric-automation"] },
   { crate = "gpui_platform", wrappers = ["oneiric-ui", "oneiric"] },
   # Only the server (and test support) may reach into the engine.
   { crate = "oneiric-engine", wrappers = ["oneiric-server", "oneiric-test-support"] },
+  # The dev-only control surface's MCP SDK stays in oneiric-automation.
+  # (`just ship-check` also proves oneiric and oneiricd don't depend on
+  # oneiric-automation; cargo-deny can't ban a crate's dependents only.)
+  { crate = "rmcp", wrappers = ["oneiric-automation"] },
 ]
 
 [sources]

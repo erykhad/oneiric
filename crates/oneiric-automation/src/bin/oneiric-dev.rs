@@ -1,0 +1,57 @@
+//! `oneiric-dev`: the desktop app plus the dev-only MCP control surface.
+//!
+//! The same app as the shipped `oneiric` binary (both call `oneiric::run`);
+//! the only difference is the hook that starts the MCP server once the window
+//! exists.
+//!
+//! Usage: `oneiric-dev [--daemon ws://127.0.0.1:7878/ws] [--automation-port 7879]`
+
+#[cfg(debug_assertions)]
+fn main() {
+    use oneiric_automation::mcp;
+
+    let mut daemon = oneiric::DEFAULT_DAEMON.to_owned();
+    let mut port = mcp::DEFAULT_PORT;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match (arg.as_str(), args.next()) {
+            ("--daemon", Some(value)) => daemon = value,
+            ("--automation-port", Some(value)) => match value.parse() {
+                Ok(value) => port = value,
+                Err(_) => usage(),
+            },
+            _ => usage(),
+        }
+    }
+    let shots_dir = std::env::current_dir()
+        .unwrap_or_default()
+        .join(".dev")
+        .join("shots");
+
+    let result = oneiric::run(daemon, move |window, view, cx| {
+        let options = mcp::Options { port, shots_dir };
+        match mcp::start(options, window.window_handle(), view.downgrade(), cx) {
+            Ok(addr) => eprintln!("automation: MCP server at http://{addr}/mcp (dev build only)"),
+            Err(err) => eprintln!("automation: could not listen on 127.0.0.1:{port}: {err}"),
+        }
+    });
+    if let Err(err) = result {
+        eprintln!("could not start the connection thread: {err}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(debug_assertions)]
+fn usage() -> ! {
+    eprintln!(
+        "usage: oneiric-dev [--daemon {}] [--automation-port <port>]",
+        oneiric::DEFAULT_DAEMON
+    );
+    std::process::exit(2);
+}
+
+#[cfg(not(debug_assertions))]
+fn main() {
+    eprintln!("oneiric-dev is a dev-only binary; build it without --release (or use `just dev`)");
+    std::process::exit(2);
+}

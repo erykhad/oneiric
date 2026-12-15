@@ -1,9 +1,6 @@
 //! Dev-only control surface: an MCP server that lets a coding agent see and
-//! drive the live desktop window.
-//!
-//! Compiled only with the `automation` feature (off by default; `just dev`
-//! turns it on) and never without debug assertions (`lib.rs` refuses to
-//! compile that combination), so it cannot reach a release build.
+//! drive the live desktop window. It lives in `oneiric-automation`, which the
+//! shipped `oneiric` binary never depends on; only `oneiric-dev` starts it.
 //!
 //! The server ([`server`]) runs on its own thread and tokio runtime, bound to
 //! 127.0.0.1 only, and refuses any request with an `Origin` header or a
@@ -12,7 +9,7 @@
 //! against the live window, one request at a time: clicks and keystrokes go
 //! through [`driver`], i.e. GPUI's real input dispatch, and screenshots come
 //! from `Window::render_to_image` (which GPUI gates behind `test-support`;
-//! the feature enables it through `oneiric-ui/capture`).
+//! this crate enables it through `oneiric-ui/capture`).
 //!
 //! A request carries a [`Ticket`]. The main thread starts an action only by
 //! claiming its ticket, and a caller that stops waiting (it timed out, or

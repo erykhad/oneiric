@@ -42,8 +42,8 @@ jobs:
       # Run the same recipe agents run, so a broken recipe fails CI too.
       - name: just check
         run: just check
-      # Dev-only features are off in `just check`; lint and test them here.
-      - name: just check-features
-        run: just check-features
+      # The shipped binaries must not contain the dev-only tooling.
+      - name: just ship-check
+        run: just ship-check
       - name: build gallery with capture
         run: cargo build --locked -p oneiric-ui --bin gallery --features capture
