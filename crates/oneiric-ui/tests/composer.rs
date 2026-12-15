@@ -11,26 +11,37 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{
+    AppContext as _, Bounds, Entity, Modifiers, Pixels, ScrollDelta, ScrollEvent, TestAppContext,
+    VisualTestContext, point, px, size,
+};
 use gpui_component::Root;
 use oneiric_protocol::{ServerMessage, WireCommand, WireEvent};
 use oneiric_ui::elements::{ElementRegistry, Role, selector};
-use oneiric_ui::view_model::{ConnectionStatus, ThreadListModel};
+use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, SubmissionId, ThreadListModel};
 use oneiric_ui::views::{CommandSink, ThreadListView};
 
 #[derive(Clone, Default)]
-struct Recorder(Rc<RefCell<Vec<WireCommand>>>);
+struct Recorder(Rc<RefCell<Vec<(SubmissionId, WireCommand)>>>);
 
 impl CommandSink for Recorder {
-    fn send(&self, command: WireCommand) -> Result<(), String> {
-        self.0.borrow_mut().push(command);
+    fn send(&self, id: SubmissionId, command: WireCommand) -> Result<(), String> {
+        self.0.borrow_mut().push((id, command));
         Ok(())
     }
 }
 
 impl Recorder {
     fn sent(&self) -> Vec<WireCommand> {
-        self.0.borrow().clone()
+        self.0
+            .borrow()
+            .iter()
+            .map(|(_, command)| command.clone())
+            .collect()
+    }
+
+    fn last_id(&self) -> SubmissionId {
+        self.0.borrow().last().expect("nothing was sent").0
     }
 }
 
@@ -188,4 +199,90 @@ fn the_element_registry_matches_the_debug_selectors(cx: &mut TestAppContext) {
         .find(|element| element.selector == selector::NEW_THREAD_BUTTON)
         .unwrap();
     assert_eq!(button.label, "New thread");
+}
+
+fn recorded_bounds(cx: &mut VisualTestContext, name: &str) -> Option<Bounds<Pixels>> {
+    cx.update(|_, cx| {
+        cx.global::<ElementRegistry>()
+            .find(name)
+            .map(|element| element.bounds)
+    })
+}
+
+#[gpui::test]
+fn a_row_scrolled_under_the_list_edge_is_recorded_by_its_visible_part(cx: &mut TestAppContext) {
+    // A click aims at the centre of the recorded bounds, so they must be the
+    // part of the row that is visible, not its full layout bounds.
+    let (_view, _recorder, cx) = open(cx, ThreadListModel::fixture(100));
+    let before = recorded_bounds(cx, "thread-row-1").unwrap();
+    let list_top = before.origin.y;
+
+    cx.simulate_event(ScrollEvent {
+        position: before.center(),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-10.0))),
+        ..Default::default()
+    });
+
+    let full = cx.debug_bounds("thread-row-1").unwrap();
+    assert!(full.origin.y < list_top, "row 1 is not clipped: {full:?}");
+    let visible = recorded_bounds(cx, "thread-row-1").unwrap();
+    assert_eq!(visible.origin.y, list_top);
+    assert_eq!(visible.bottom(), full.bottom());
+    assert_eq!(visible.size.width, full.size.width);
+}
+
+fn report(
+    view: &Entity<ThreadListView>,
+    cx: &mut VisualTestContext,
+    id: SubmissionId,
+    outcome: CommandOutcome,
+) {
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.command_outcome(id, outcome, window, cx));
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_command_that_was_not_sent_after_all_puts_the_text_back(cx: &mut TestAppContext) {
+    // The view-model thought it was connected, but the connection thread was
+    // reconnecting and refused the command after the composer was cleared.
+    let (view, recorder, cx) = open(cx, ThreadListModel::fixture(0));
+    click(cx, selector::COMPOSER_INPUT);
+    cx.simulate_input("Fix login");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(composer_text(&view, cx), "");
+
+    let id = recorder.last_id();
+    report(
+        &view,
+        cx,
+        id,
+        CommandOutcome::NotSent("not connected to oneiricd".into()),
+    );
+
+    assert_eq!(composer_text(&view, cx), "Fix login");
+    assert!(status_label(&view, cx).ends_with("command not sent: not connected to oneiricd"));
+}
+
+#[gpui::test]
+fn a_command_whose_reply_was_lost_puts_the_text_back_and_says_so(cx: &mut TestAppContext) {
+    let (view, recorder, cx) = open(cx, ThreadListModel::fixture(0));
+    click(cx, selector::COMPOSER_INPUT);
+    cx.simulate_input("Fix login");
+    cx.simulate_keystrokes("enter");
+
+    let id = recorder.last_id();
+    report(
+        &view,
+        cx,
+        id,
+        CommandOutcome::Unknown("connection reset".into()),
+    );
+
+    assert_eq!(composer_text(&view, cx), "Fix login");
+    assert_eq!(
+        status_label(&view, cx),
+        "0 threads · command may not have been sent: connection reset"
+    );
 }

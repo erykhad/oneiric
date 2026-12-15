@@ -6,12 +6,14 @@
 
 use std::time::Duration;
 
+use futures_util::{SinkExt as _, StreamExt as _};
 use oneiric::connection::{self, Update};
-use oneiric_protocol::{ServerMessage, WireCommand};
+use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireCommand};
 use oneiric_test_support::TestDaemon;
-use oneiric_ui::view_model::{ConnectionStatus, NOT_CONNECTED};
+use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId};
 use oneiric_ui::views::CommandSink;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio_tungstenite::tungstenite::Message;
 
 async fn next(updates: &mut UnboundedReceiver<Update>) -> Update {
     tokio::time::timeout(Duration::from_secs(10), updates.recv())
@@ -40,13 +42,17 @@ async fn a_command_sent_while_disconnected_is_reported_not_sent() {
         Update::Status(ConnectionStatus::Connecting)
     ));
 
-    connection.commands.send(create("lost")).unwrap();
+    connection
+        .commands
+        .send(SubmissionId(7), create("lost"))
+        .unwrap();
 
     // Never queued: refused while connecting or while waiting to retry.
     loop {
         match next(&mut connection.updates).await {
-            Update::NotSent(reason) => {
-                assert_eq!(reason, NOT_CONNECTED);
+            Update::Outcome(id, outcome) => {
+                assert_eq!(id, SubmissionId(7));
+                assert_eq!(outcome, CommandOutcome::NotSent(NOT_CONNECTED.into()));
                 break;
             }
             Update::Status(_) => {}
@@ -66,17 +72,96 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
         }
     }
 
-    connection.commands.send(create("Fix login")).unwrap();
+    connection
+        .commands
+        .send(SubmissionId(1), create("Fix login"))
+        .unwrap();
+    connection
+        .commands
+        .send(SubmissionId(2), create(""))
+        .unwrap();
 
-    let mut accepted = false;
+    // Replies come back under the submission's id, not the wire request id.
+    let mut outcomes = Vec::new();
     let mut created = false;
-    while !(accepted && created) {
+    while !(outcomes.len() == 2 && created) {
         match next(&mut connection.updates).await {
-            Update::Message(ServerMessage::Accepted { .. }) => accepted = true,
+            Update::Outcome(id, outcome) => outcomes.push((id, outcome)),
             Update::Message(ServerMessage::Event { .. }) => created = true,
             other => panic!("unexpected update {other:?}"),
         }
     }
+    assert_eq!(
+        outcomes,
+        [
+            (SubmissionId(1), CommandOutcome::Accepted),
+            (
+                SubmissionId(2),
+                CommandOutcome::Rejected("command rejected: thread title must not be empty".into())
+            ),
+        ]
+    );
+}
+
+/// A daemon that welcomes one client, reads one command and then drops the
+/// connection without replying, as a half-dead socket would look.
+async fn daemon_that_hangs_up_after_a_command() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let hello = socket.next().await.unwrap().unwrap();
+        let hello: ClientMessage = serde_json::from_str(hello.to_text().unwrap()).unwrap();
+        assert!(matches!(hello, ClientMessage::Hello { .. }), "{hello:?}");
+        let welcome = ServerMessage::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            log_id: "fake".into(),
+            latest_seq: 0,
+            reset: false,
+        };
+        socket
+            .send(Message::text(serde_json::to_string(&welcome).unwrap()))
+            .await
+            .unwrap();
+        let command = socket.next().await.unwrap().unwrap();
+        let command: ClientMessage = serde_json::from_str(command.to_text().unwrap()).unwrap();
+        assert!(
+            matches!(command, ClientMessage::Command { .. }),
+            "{command:?}"
+        );
+        drop(socket);
+        // Keep refusing reconnects quietly: the listener is dropped here.
+    });
+    format!("ws://{addr}/ws")
+}
+
+#[tokio::test]
+async fn a_command_whose_reply_is_lost_with_the_connection_is_reported_unknown() {
+    let url = daemon_that_hangs_up_after_a_command().await;
+    let mut connection = connection::start(url).unwrap();
+    loop {
+        if let Update::Message(ServerMessage::Welcome { .. }) = next(&mut connection.updates).await
+        {
+            break;
+        }
+    }
+
+    connection
+        .commands
+        .send(SubmissionId(3), create("Fix login"))
+        .unwrap();
+
+    // The outcome comes before the status change, so the UI can say the
+    // command may not have been sent while it still knows which one it was.
+    match next(&mut connection.updates).await {
+        Update::Outcome(id, CommandOutcome::Unknown(_)) => assert_eq!(id, SubmissionId(3)),
+        other => panic!("expected an unknown outcome, got {other:?}"),
+    }
+    assert!(matches!(
+        next(&mut connection.updates).await,
+        Update::Status(ConnectionStatus::Disconnected(_))
+    ));
 }
 
 #[tokio::test]
@@ -92,7 +177,7 @@ async fn dropping_the_receiver_side_reports_the_sink_as_closed() {
     // The thread notices the dropped update receiver and stops; after that
     // the sink refuses instead of queueing into a dead channel.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while commands.send(create("late")).is_ok() {
+    while commands.send(SubmissionId(1), create("late")).is_ok() {
         assert!(std::time::Instant::now() < deadline, "thread never stopped");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

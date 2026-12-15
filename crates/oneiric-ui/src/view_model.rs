@@ -22,6 +22,28 @@ pub enum CommandNotice {
     Rejected(String),
     /// The command never reached the daemon (and was not queued).
     NotSent(String),
+    /// The command was sent, but the connection was lost before the daemon
+    /// replied. If the daemon committed it, its event arrives with the resume
+    /// replay; the daemon's log, not this notice, says whether it happened.
+    MaybeNotSent(String),
+}
+
+/// One submission from this UI, so the connection can say what became of it.
+/// Unique for the life of a [`ThreadListModel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SubmissionId(pub u64);
+
+/// What became of a submitted command, as the connection reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandOutcome {
+    /// The daemon answered `accepted`.
+    Accepted,
+    /// The daemon answered `rejected`, with its reason.
+    Rejected(String),
+    /// The command never reached the daemon.
+    NotSent(String),
+    /// The command was sent, but the connection was lost before the reply.
+    Unknown(String),
 }
 
 /// Why a submission made while not connected was refused.
@@ -36,6 +58,9 @@ pub struct ThreadListModel {
     rows: Vec<ThreadRow>,
     status: ConnectionStatus,
     notice: Option<CommandNotice>,
+    next_submission: u64,
+    /// Titles of submissions whose outcome has not arrived yet.
+    in_flight: Vec<(SubmissionId, String)>,
 }
 
 impl Default for ThreadListModel {
@@ -44,6 +69,8 @@ impl Default for ThreadListModel {
             rows: Vec::new(),
             status: ConnectionStatus::Connecting,
             notice: None,
+            next_submission: 1,
+            in_flight: Vec::new(),
         }
     }
 }
@@ -77,6 +104,9 @@ impl ThreadListModel {
                 format!("{base} · last command rejected: {reason}")
             }
             Some(CommandNotice::NotSent(reason)) => format!("{base} · command not sent: {reason}"),
+            Some(CommandNotice::MaybeNotSent(reason)) => {
+                format!("{base} · command may not have been sent: {reason}")
+            }
             None => base,
         }
     }
@@ -85,29 +115,58 @@ impl ThreadListModel {
         self.notice.as_ref()
     }
 
-    /// The command to send for a "New thread" submission, or `None` if it
-    /// must not be sent because there is no connection.
+    /// The command to send for a "New thread" submission, with the id its
+    /// outcome will be reported under, or `None` if it must not be sent
+    /// because there is no connection.
     ///
     /// The title is sent exactly as typed: whether it is valid is the
     /// daemon's decision, and a rejection comes back as
-    /// [`ServerMessage::Rejected`]. Nothing is added to the rows here; the
+    /// [`CommandOutcome::Rejected`]. Nothing is added to the rows here; the
     /// row appears when the daemon's `thread_created` event arrives.
     /// While disconnected nothing is queued: the status line says the
     /// command was not sent.
-    pub fn submit_create_thread(&mut self, title: &str) -> Option<WireCommand> {
+    pub fn submit_create_thread(&mut self, title: &str) -> Option<(SubmissionId, WireCommand)> {
         if self.status != ConnectionStatus::Connected {
             self.notice = Some(CommandNotice::NotSent(NOT_CONNECTED.to_owned()));
             return None;
         }
         self.notice = None;
-        Some(WireCommand::CreateThread {
-            title: title.to_owned(),
-        })
+        let id = SubmissionId(self.next_submission);
+        self.next_submission += 1;
+        self.in_flight.push((id, title.to_owned()));
+        Some((
+            id,
+            WireCommand::CreateThread {
+                title: title.to_owned(),
+            },
+        ))
     }
 
-    /// The connection could not deliver a command (it dropped in between).
-    pub fn command_not_sent(&mut self, reason: String) {
-        self.notice = Some(CommandNotice::NotSent(reason));
+    /// Record what became of submission `id`, given what the composer holds
+    /// now. Returns the submitted title to put back in the composer when the
+    /// command did not go through (or may not have) and the composer is empty,
+    /// so the user's text is never lost; text typed since is left alone.
+    pub fn command_outcome(
+        &mut self,
+        id: SubmissionId,
+        outcome: CommandOutcome,
+        composer: &str,
+    ) -> Option<String> {
+        let title = self
+            .in_flight
+            .iter()
+            .position(|(pending, _)| *pending == id)
+            .map(|index| self.in_flight.remove(index).1);
+        self.notice = match outcome {
+            CommandOutcome::Accepted => {
+                self.notice = None;
+                return None;
+            }
+            CommandOutcome::Rejected(reason) => Some(CommandNotice::Rejected(reason)),
+            CommandOutcome::NotSent(reason) => Some(CommandNotice::NotSent(reason)),
+            CommandOutcome::Unknown(reason) => Some(CommandNotice::MaybeNotSent(reason)),
+        };
+        title.filter(|title| composer.is_empty() && !title.is_empty())
     }
 
     pub fn apply(&mut self, message: &ServerMessage) {
@@ -241,15 +300,30 @@ mod tests {
     }
 
     #[test]
+    fn a_rejection_reason_is_shown_once() {
+        // The daemon's reason already says it was a rejection.
+        let mut model = ThreadListModel::fixture(0);
+        model.apply(&ServerMessage::Rejected {
+            request_id: 1,
+            reason: "command rejected: thread title must not be empty".into(),
+        });
+        assert_eq!(
+            model.status_label(),
+            "0 threads · last command rejected: thread title must not be empty"
+        );
+    }
+
+    #[test]
     fn submitting_while_connected_yields_create_thread_without_judging_the_title() {
         let mut model = ThreadListModel::fixture(0);
         // The daemon decides what a valid title is; the UI sends what was typed.
         for title in ["Fix login", "", "   "] {
+            let (_, command) = model.submit_create_thread(title).unwrap();
             assert_eq!(
-                model.submit_create_thread(title),
-                Some(WireCommand::CreateThread {
+                command,
+                WireCommand::CreateThread {
                     title: title.into()
-                })
+                }
             );
         }
         // Nothing is shown optimistically: rows come only from daemon events.
@@ -278,27 +352,85 @@ mod tests {
     #[test]
     fn a_command_the_connection_could_not_send_is_shown_until_the_next_reply() {
         let mut model = ThreadListModel::fixture(1);
-        model.command_not_sent("connection lost".into());
+        let (first, _) = model.submit_create_thread("a").unwrap();
+        model.command_outcome(first, CommandOutcome::NotSent("connection lost".into()), "");
         assert_eq!(
             model.status_label(),
             "1 threads · command not sent: connection lost"
         );
-        model.apply(&ServerMessage::Accepted { request_id: 3 });
+        let (second, _) = model.submit_create_thread("b").unwrap();
+        model.command_outcome(second, CommandOutcome::Accepted, "");
         assert_eq!(model.status_label(), "1 threads");
     }
 
     #[test]
-    fn a_rejection_reason_is_shown_once() {
-        // The daemon's reason already says it was a rejection.
+    fn submissions_get_distinct_ids() {
         let mut model = ThreadListModel::fixture(0);
-        model.apply(&ServerMessage::Rejected {
-            request_id: 1,
-            reason: "command rejected: thread title must not be empty".into(),
-        });
+        let (a, _) = model.submit_create_thread("a").unwrap();
+        let (b, _) = model.submit_create_thread("b").unwrap();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn the_title_comes_back_when_the_command_did_not_go_through() {
+        for (outcome, label) in [
+            (
+                CommandOutcome::NotSent(NOT_CONNECTED.into()),
+                "0 threads · command not sent: not connected to oneiricd",
+            ),
+            (
+                CommandOutcome::Unknown("connection reset".into()),
+                "0 threads · command may not have been sent: connection reset",
+            ),
+            (
+                CommandOutcome::Rejected("title too long".into()),
+                "0 threads · last command rejected: title too long",
+            ),
+        ] {
+            let mut model = ThreadListModel::fixture(0);
+            let (id, _) = model.submit_create_thread("Fix login").unwrap();
+            // The view cleared the composer when it handed the command over.
+            assert_eq!(
+                model.command_outcome(id, outcome.clone(), ""),
+                Some("Fix login".to_owned()),
+                "{outcome:?}"
+            );
+            assert_eq!(model.status_label(), label);
+        }
+    }
+
+    #[test]
+    fn an_accepted_title_does_not_come_back() {
+        let mut model = ThreadListModel::fixture(0);
+        let (id, _) = model.submit_create_thread("Fix login").unwrap();
         assert_eq!(
-            model.status_label(),
-            "0 threads · last command rejected: thread title must not be empty"
+            model.command_outcome(id, CommandOutcome::Accepted, ""),
+            None
         );
+        assert_eq!(model.status_label(), "0 threads");
+    }
+
+    #[test]
+    fn text_typed_since_is_not_overwritten() {
+        let mut model = ThreadListModel::fixture(0);
+        let (id, _) = model.submit_create_thread("abc").unwrap();
+        let outcome = CommandOutcome::NotSent(NOT_CONNECTED.into());
+        assert_eq!(model.command_outcome(id, outcome, "def"), None);
+        // The notice still says what happened.
+        assert!(
+            model
+                .status_label()
+                .ends_with("command not sent: not connected to oneiricd")
+        );
+    }
+
+    #[test]
+    fn an_outcome_is_used_once() {
+        let mut model = ThreadListModel::fixture(0);
+        let (id, _) = model.submit_create_thread("abc").unwrap();
+        let outcome = CommandOutcome::Unknown("connection reset".into());
+        assert!(model.command_outcome(id, outcome.clone(), "").is_some());
+        assert_eq!(model.command_outcome(id, outcome, ""), None);
     }
 
     #[test]

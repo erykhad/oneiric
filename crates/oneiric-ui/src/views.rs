@@ -11,17 +11,17 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
 use oneiric_protocol::WireCommand;
 
-use crate::elements::{ElementRegistry, Role, selector, tagged};
-use crate::view_model::ThreadListModel;
+use crate::elements::{ElementRegistry, Role, frame_complete, selector, tagged};
+use crate::view_model::{CommandOutcome, SubmissionId, ThreadListModel};
 
 /// Where views hand commands for the daemon. Views never talk to the daemon
 /// themselves; the desktop binary passes a sink wired to its connection
 /// thread, tests pass one that records or forwards.
 pub trait CommandSink {
     /// Hand `command` over for sending. `Err(reason)` if it cannot be
-    /// delivered at all; the outcome of a delivered command arrives later as
-    /// a daemon message.
-    fn send(&self, command: WireCommand) -> Result<(), String>;
+    /// delivered at all; the outcome of a delivered command arrives later,
+    /// reported under `id` (see [`ThreadListView::command_outcome`]).
+    fn send(&self, id: SubmissionId, command: WireCommand) -> Result<(), String>;
 }
 
 const COMPOSER_PLACEHOLDER: &str = "New thread title";
@@ -79,12 +79,35 @@ impl ThreadListView {
             .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
+    /// Show what became of submission `id`. If it did not go through, its
+    /// title goes back into the composer (unless the user has typed since).
+    pub fn command_outcome(
+        &mut self,
+        id: SubmissionId,
+        outcome: CommandOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let composer = self.composer_text(cx);
+        if let Some(title) = self.model.command_outcome(id, outcome, &composer) {
+            self.set_composer_text(&title, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Hand the composer's text to the sink. The composer is cleared once the
+    /// sink takes the command; [`Self::command_outcome`] restores the text if
+    /// the command then does not go through.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = self.composer_text(cx);
-        if let Some(command) = self.model.submit_create_thread(&title) {
-            match self.sink.send(command) {
+        if let Some((id, command)) = self.model.submit_create_thread(&title) {
+            match self.sink.send(id, command) {
                 Ok(()) => self.set_composer_text("", window, cx),
-                Err(reason) => self.model.command_not_sent(reason),
+                // The composer still holds the text.
+                Err(reason) => {
+                    self.model
+                        .command_outcome(id, CommandOutcome::NotSent(reason), &title);
+                }
             }
         }
         cx.notify();
@@ -171,7 +194,7 @@ impl Render for ThreadListView {
             .into_any_element()
         };
 
-        div()
+        frame_complete(div())
             .size_full()
             .flex()
             .flex_col()

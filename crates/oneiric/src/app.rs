@@ -10,7 +10,8 @@ use oneiric_ui::views::ThreadListView;
 use crate::connection::{Connection, Update};
 
 /// The thread list, sending its commands to `connection` and applying the
-/// connection's updates as they arrive.
+/// connection's updates as they arrive. The update task holds the view
+/// weakly and ends when the view is dropped.
 pub fn thread_list(
     connection: Connection,
     window: &mut Window,
@@ -21,14 +22,15 @@ pub fn thread_list(
         mut updates,
     } = connection;
     cx.new(|cx| {
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = updates.recv().await {
-                let applied = this.update(cx, |view: &mut ThreadListView, cx| {
-                    let model = view.model_mut();
+                let applied = this.update_in(cx, |view: &mut ThreadListView, window, cx| {
                     match update {
-                        Update::Message(message) => model.apply(&message),
-                        Update::Status(status) => model.set_status(status),
-                        Update::NotSent(reason) => model.command_not_sent(reason),
+                        Update::Message(message) => view.model_mut().apply(&message),
+                        Update::Status(status) => view.model_mut().set_status(status),
+                        Update::Outcome(id, outcome) => {
+                            view.command_outcome(id, outcome, window, cx);
+                        }
                     }
                     cx.notify();
                 });

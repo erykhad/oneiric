@@ -4,17 +4,22 @@
 //! and sends the commands the UI hands to [`CommandSender`], selecting over
 //! both. It reconnects every second, resuming from the last event it saw.
 //!
-//! A command is sent only over a live connection; nothing is queued. A command
-//! that arrives while connecting or waiting to retry, or whose send fails, is
-//! answered with [`Update::NotSent`]. A command that was sent but whose reply
-//! was lost with the connection is not retried: if the daemon committed it,
-//! its event arrives with the resume replay.
+//! Every command the UI hands over gets exactly one [`Update::Outcome`] under
+//! its [`SubmissionId`]:
+//!
+//! - `Accepted` / `Rejected`: the daemon's reply, matched by request id.
+//! - `NotSent`: the command arrived while connecting or waiting to retry, or
+//!   its send failed. Nothing is queued.
+//! - `Unknown`: it was sent, but the connection was lost before the reply.
+//!   It is not retried: if the daemon committed it, its event arrives with
+//!   the resume replay.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use oneiric_client::{Client, Resume};
 use oneiric_protocol::{ServerMessage, WireCommand};
-use oneiric_ui::view_model::{ConnectionStatus, NOT_CONNECTED};
+use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId};
 use oneiric_ui::views::CommandSink;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -23,26 +28,34 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// What the connection thread tells the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
+    /// A daemon message other than the reply to one of our commands.
     Message(ServerMessage),
     Status(ConnectionStatus),
-    /// A command was not sent, with the reason.
-    NotSent(String),
+    /// What became of a command the UI handed over.
+    Outcome(SubmissionId, CommandOutcome),
 }
+
+type Submission = (SubmissionId, WireCommand);
 
 /// Hands commands to the connection thread. This is the desktop app's
 /// [`CommandSink`]; it fails only once the thread has stopped.
 #[derive(Debug, Clone)]
-pub struct CommandSender(UnboundedSender<WireCommand>);
+pub struct CommandSender(UnboundedSender<Submission>);
 
 impl CommandSink for CommandSender {
-    fn send(&self, command: WireCommand) -> Result<(), String> {
+    fn send(&self, id: SubmissionId, command: WireCommand) -> Result<(), String> {
         self.0
-            .send(command)
+            .send((id, command))
             .map_err(|_| "the connection thread has stopped".to_owned())
     }
 }
 
-/// Both ends of a running connection thread. Dropping `updates` stops it.
+/// Both ends of a running connection thread.
+///
+/// The thread stops once the UI drops either end: it notices a dropped
+/// `updates` the next time it has something to report (a message, a status
+/// change, an outcome), so possibly not at once while the connection is
+/// idle; it notices every [`CommandSender`] clone being dropped at once.
 pub struct Connection {
     pub commands: CommandSender,
     pub updates: UnboundedReceiver<Update>,
@@ -74,7 +87,7 @@ enum Stop {
 
 async fn run(
     url: String,
-    mut commands: UnboundedReceiver<WireCommand>,
+    mut commands: UnboundedReceiver<Submission>,
     updates: UnboundedSender<Update>,
 ) {
     // First connection loads the whole log; later ones resume where we left off.
@@ -130,41 +143,77 @@ async fn run(
 async fn serve(
     client: &mut Client,
     resume: &mut Resume,
-    commands: &mut UnboundedReceiver<WireCommand>,
+    commands: &mut UnboundedReceiver<Submission>,
     updates: &UnboundedSender<Update>,
 ) -> Stop {
-    loop {
+    // Commands sent on this connection and not answered yet, by request id
+    // (which the client numbers per connection).
+    let mut awaiting: HashMap<u64, SubmissionId> = HashMap::new();
+    let stop = loop {
         // Both branches are cancel-safe: `next_message` loses nothing when
         // dropped before a frame arrives, and `recv` never loses a command.
         tokio::select! {
             message = client.next_message() => match message {
                 Ok(message) => {
                     *resume = client.resume_point();
-                    if updates.send(Update::Message(message)).is_err() {
-                        return Stop::Shutdown;
+                    let update = match message {
+                        ServerMessage::Accepted { request_id } if awaiting.contains_key(&request_id) => {
+                            let id = awaiting.remove(&request_id);
+                            id.map(|id| Update::Outcome(id, CommandOutcome::Accepted))
+                        }
+                        ServerMessage::Rejected { request_id, reason } if awaiting.contains_key(&request_id) => {
+                            let id = awaiting.remove(&request_id);
+                            id.map(|id| Update::Outcome(id, CommandOutcome::Rejected(reason)))
+                        }
+                        other => Some(Update::Message(other)),
+                    };
+                    if let Some(update) = update
+                        && updates.send(update).is_err()
+                    {
+                        break Stop::Shutdown;
                     }
                 }
-                Err(err) => return Stop::Lost(err.to_string()),
+                Err(err) => break Stop::Lost(err.to_string()),
             },
             command = commands.recv() => {
-                let Some(command) = command else {
-                    return Stop::Shutdown;
+                let Some((id, command)) = command else {
+                    break Stop::Shutdown;
                 };
-                if let Err(err) = client.send_command(command).await {
-                    let reason = err.to_string();
-                    let _ = updates.send(Update::NotSent(reason.clone()));
-                    return Stop::Lost(reason);
+                match client.send_command(command).await {
+                    Ok(request_id) => {
+                        awaiting.insert(request_id, id);
+                    }
+                    Err(err) => {
+                        let reason = err.to_string();
+                        let outcome = CommandOutcome::NotSent(reason.clone());
+                        if updates.send(Update::Outcome(id, outcome)).is_err() {
+                            break Stop::Shutdown;
+                        }
+                        break Stop::Lost(reason);
+                    }
                 }
             }
         }
+    };
+    if let Stop::Lost(reason) = &stop {
+        // Sent, but the reply went down with the connection.
+        let mut lost: Vec<(u64, SubmissionId)> = awaiting.into_iter().collect();
+        lost.sort_unstable_by_key(|(request_id, _)| *request_id);
+        for (_, id) in lost {
+            let outcome = CommandOutcome::Unknown(reason.clone());
+            if updates.send(Update::Outcome(id, outcome)).is_err() {
+                return Stop::Shutdown;
+            }
+        }
     }
+    stop
 }
 
-/// Wait for `future` while answering every command with [`Update::NotSent`].
-/// `None` if the UI went away meanwhile.
+/// Wait for `future` while answering every command with
+/// [`CommandOutcome::NotSent`]. `None` if the UI went away meanwhile.
 async fn refusing_commands<T>(
     future: impl Future<Output = T>,
-    commands: &mut UnboundedReceiver<WireCommand>,
+    commands: &mut UnboundedReceiver<Submission>,
     updates: &UnboundedSender<Update>,
 ) -> Option<T> {
     tokio::pin!(future);
@@ -172,8 +221,9 @@ async fn refusing_commands<T>(
         tokio::select! {
             output = &mut future => return Some(output),
             command = commands.recv() => {
-                command.as_ref()?;
-                updates.send(Update::NotSent(NOT_CONNECTED.to_owned())).ok()?;
+                let (id, _) = command?;
+                let outcome = CommandOutcome::NotSent(NOT_CONNECTED.to_owned());
+                updates.send(Update::Outcome(id, outcome)).ok()?;
             }
         }
     }

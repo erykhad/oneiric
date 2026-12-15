@@ -26,8 +26,11 @@ tokio.workspace = true
 workspace = true
 
 [dev-dependencies]
+futures-util.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 oneiric-test-support.workspace = true
+serde_json.workspace = true
+tokio-tungstenite.workspace = true
 
 [features]
 # Dev-only control surface: an MCP server on 127.0.0.1 that lets an agent

@@ -5,15 +5,22 @@
 //!
 //! - sets GPUI's `debug_selector`, so tests find the element with
 //!   `VisualTestContext::debug_bounds(selector)`;
-//! - records the element's selector, role, label and bounds in the
-//!   [`ElementRegistry`] global on every frame.
+//! - in builds with debug assertions (dev builds and tests; release builds
+//!   skip it), records the element's selector, role, label and visible
+//!   bounds in the [`ElementRegistry`] global on every frame.
 //!
 //! The registry exists because GPUI keeps debug bounds private to its test
 //! contexts; the desktop app's automation surface (dev builds only) reads the
-//! registry to resolve a selector to a point it can click. Bounds are in
-//! logical window pixels, the coordinate space of GPUI mouse events.
+//! registry to resolve a selector to a point it can click. Bounds are the
+//! visible part of the element (its layout bounds clipped to the content
+//! mask, e.g. a list's viewport), in logical window pixels, the coordinate
+//! space of GPUI mouse events. An element with no visible part is left out.
+//!
+//! The root view calls [`ElementRegistry::begin_frame`] when it renders and
+//! [`frame_complete`] on its root element; callers that need layout from a
+//! frame drawn after some point wait with [`ElementRegistry::on_frame_complete`].
 
-use gpui::{App, Bounds, Div, Global, IntoElement, ParentElement, Pixels, div, prelude::*};
+use gpui::{App, Bounds, Div, Global, IntoElement, ParentElement, Pixels, Window, div, prelude::*};
 
 /// Selectors of the thread list's elements. Rows are `thread-row-<id>`.
 pub mod selector {
@@ -53,14 +60,20 @@ pub struct TaggedElement {
     pub role: Role,
     /// Visible text, or the placeholder for an input.
     pub label: String,
+    /// The visible part of the element, in logical window pixels.
     pub bounds: Bounds<Pixels>,
 }
 
 /// Tagged elements of the last frame, in paint order. One window per app.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ElementRegistry {
     elements: Vec<TaggedElement>,
+    /// Frames completed so far.
+    frames: u64,
+    waiters: Vec<FrameWaiter>,
 }
+
+type FrameWaiter = Box<dyn FnOnce(&ElementRegistry, &Window)>;
 
 impl Global for ElementRegistry {}
 
@@ -73,10 +86,26 @@ impl ElementRegistry {
         self.elements.iter().find(|e| e.selector == selector)
     }
 
+    /// How many frames have completed (see [`frame_complete`]).
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
     /// Forget the previous frame. The root view calls this when it renders,
     /// which GPUI does for every frame it draws.
     pub fn begin_frame(cx: &mut App) {
-        cx.default_global::<Self>().elements.clear();
+        if cfg!(debug_assertions) {
+            cx.default_global::<Self>().elements.clear();
+        }
+    }
+
+    /// Call `callback` with the registry once the next frame's layout is
+    /// complete. Nothing calls it if no frame is drawn (a minimised window).
+    pub fn on_frame_complete(
+        cx: &mut App,
+        callback: impl FnOnce(&ElementRegistry, &Window) + 'static,
+    ) {
+        cx.default_global::<Self>().waiters.push(Box::new(callback));
     }
 
     fn record(&mut self, element: TaggedElement) {
@@ -91,6 +120,20 @@ impl ElementRegistry {
     }
 }
 
+/// Mark the end of a frame's layout: put this on the root view's root
+/// element, whose children are prepainted after every tagged element.
+pub fn frame_complete(root: Div) -> Div {
+    root.on_children_prepainted(|_, window, cx| {
+        let registry = cx.default_global::<ElementRegistry>();
+        registry.frames += 1;
+        let waiters = std::mem::take(&mut registry.waiters);
+        let registry = cx.global::<ElementRegistry>();
+        for waiter in waiters {
+            waiter(registry, &*window);
+        }
+    })
+}
+
 /// Wrap `child` so it can be found by `selector` (see the module docs). The
 /// wrapper is a plain `div`; style it if the child must grow.
 pub fn tagged(
@@ -100,20 +143,33 @@ pub fn tagged(
     child: impl IntoElement,
 ) -> Div {
     let selector = selector.into();
-    let label = label.into();
-    let debug_selector = selector.clone();
-    div()
-        .debug_selector(move || debug_selector)
-        .on_children_prepainted(move |children, _window, cx| {
-            if let Some(bounds) = children.first() {
-                cx.default_global::<ElementRegistry>()
-                    .record(TaggedElement {
-                        selector: selector.clone(),
-                        role,
-                        label: label.clone(),
-                        bounds: *bounds,
-                    });
+    let label: String = label.into();
+    let wrapper = div().debug_selector({
+        let selector = selector.clone();
+        move || selector
+    });
+    // Only dev builds and tests read the registry; release builds skip the
+    // per-frame copies.
+    #[cfg(debug_assertions)]
+    let wrapper = {
+        wrapper.on_children_prepainted(move |children, window, cx| {
+            let Some(bounds) = children.first() else {
+                return;
+            };
+            let visible = bounds.intersect(&window.content_mask().bounds);
+            if visible.size.width <= Pixels::ZERO || visible.size.height <= Pixels::ZERO {
+                return;
             }
+            cx.default_global::<ElementRegistry>()
+                .record(TaggedElement {
+                    selector: selector.clone(),
+                    role,
+                    label: label.clone(),
+                    bounds: visible,
+                });
         })
-        .child(child)
+    };
+    #[cfg(not(debug_assertions))]
+    let _ = (selector, role, label);
+    wrapper.child(child)
 }

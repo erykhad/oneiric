@@ -16,7 +16,7 @@ use gpui::prelude::*;
 use gpui::{App, Bounds, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
 use oneiric_protocol::{ServerMessage, WireCommand};
-use oneiric_ui::view_model::{ConnectionStatus, ThreadListModel};
+use oneiric_ui::view_model::{ConnectionStatus, SubmissionId, ThreadListModel};
 use oneiric_ui::views::{CommandSink, ThreadListView};
 
 const COMPONENTS: &str = "thread-list, thread-list-empty, thread-list-long, \
@@ -55,7 +55,7 @@ fn fixture(component: &str) -> Option<(ThreadListModel, &'static str)> {
 struct NoDaemon;
 
 impl CommandSink for NoDaemon {
-    fn send(&self, _command: WireCommand) -> Result<(), String> {
+    fn send(&self, _id: SubmissionId, _command: WireCommand) -> Result<(), String> {
         Err("the gallery has no daemon".into())
     }
 }
