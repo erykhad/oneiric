@@ -7,6 +7,11 @@
 //! - A process this crate did not spawn can only be waited for
 //!   ([`wait_for_exit`]), never signalled.
 //!
+//! - A long-lived process started with [`Spawn::daemon`] inherits none of
+//!   its starter's handles, so it cannot keep a caller's pipe open (a
+//!   script running `out=$(oneiric-updater apply ...)` would otherwise hang
+//!   until the daemon exits). It opens its own log file.
+//!
 //! Job Objects with kill-on-close are not used yet on purpose: the daemon the
 //! updater starts must outlive the updater. They arrive with `oneiric-pty`,
 //! whose agent processes must die with the daemon.
@@ -31,6 +36,7 @@ pub enum Output {
 enum Kind {
     Background,
     Gui,
+    Daemon,
 }
 
 /// A process to start. Build it with [`Spawn::background`] or [`Spawn::gui`].
@@ -56,6 +62,22 @@ impl Spawn {
     /// to start the desktop app).
     pub fn gui(program: impl Into<PathBuf>) -> Self {
         Self::new(program, Kind::Gui)
+    }
+
+    /// A long-lived background process (`oneiricd`) that must not hold on to
+    /// anything of ours: like [`Spawn::background`], but it inherits no
+    /// handles at all, not even stdin, stdout and stderr. [`Output`] does
+    /// not apply (setting it makes `start` fail); the program writes its own
+    /// log file.
+    ///
+    /// On Windows `std::process::Command` always lets the child inherit
+    /// every inheritable handle of the parent, including a pipe the parent
+    /// itself inherited as its stdout. This uses `CreateProcessW` with
+    /// handle inheritance off instead. Elsewhere the standard library
+    /// already marks its own descriptors close-on-exec, and the three
+    /// standard streams are pointed at the null device.
+    pub fn daemon(program: impl Into<PathBuf>) -> Self {
+        Self::new(program, Kind::Daemon)
     }
 
     fn new(program: impl Into<PathBuf>, kind: Kind) -> Self {
@@ -95,6 +117,9 @@ impl Spawn {
     /// Start the process.
     #[allow(clippy::disallowed_methods)] // this crate is the sanctioned place
     pub fn start(self) -> io::Result<Child> {
+        if self.kind == Kind::Daemon {
+            return self.start_daemon();
+        }
         let mut command = std::process::Command::new(&self.program);
         command.args(&self.args).stdin(Stdio::null());
         if let Some(dir) = &self.current_dir {
@@ -115,7 +140,7 @@ impl Spawn {
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let flags = match self.kind {
-                Kind::Background => CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+                Kind::Background | Kind::Daemon => CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
                 Kind::Gui => CREATE_NEW_PROCESS_GROUP,
             };
             command.creation_flags(flags);
@@ -123,8 +148,43 @@ impl Spawn {
         #[cfg(not(windows))]
         let _ = self.kind;
         Ok(Child {
-            inner: command.spawn()?,
+            inner: Inner::Std(command.spawn()?),
         })
+    }
+
+    fn start_daemon(self) -> io::Result<Child> {
+        if self.output != Output::Null {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a daemon inherits no handles, so it cannot be given an output file; pass it a log path instead",
+            ));
+        }
+        #[cfg(windows)]
+        {
+            let process =
+                windows::spawn_isolated(&self.program, &self.args, self.current_dir.as_deref())?;
+            Ok(Child {
+                inner: Inner::Win(process),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::process::CommandExt;
+            #[allow(clippy::disallowed_methods)] // this crate is the sanctioned place
+            let mut command = std::process::Command::new(&self.program);
+            command
+                .args(&self.args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0);
+            if let Some(dir) = &self.current_dir {
+                command.current_dir(dir);
+            }
+            Ok(Child {
+                inner: Inner::Std(command.spawn()?),
+            })
+        }
     }
 }
 
@@ -172,27 +232,48 @@ impl Spawn {
 /// call [`Child::kill`] to stop it.
 #[derive(Debug)]
 pub struct Child {
-    inner: std::process::Child,
+    inner: Inner,
+}
+
+#[derive(Debug)]
+enum Inner {
+    Std(std::process::Child),
+    #[cfg(windows)]
+    Win(windows::Process),
 }
 
 impl Child {
     pub fn pid(&self) -> u32 {
-        self.inner.id()
+        match &self.inner {
+            Inner::Std(child) => child.id(),
+            #[cfg(windows)]
+            Inner::Win(process) => process.pid(),
+        }
     }
 
     /// Whether the process has exited. Never blocks.
     pub fn has_exited(&mut self) -> io::Result<bool> {
-        Ok(self.inner.try_wait()?.is_some())
+        match &mut self.inner {
+            Inner::Std(child) => Ok(child.try_wait()?.is_some()),
+            #[cfg(windows)]
+            Inner::Win(process) => process.has_exited(),
+        }
     }
 
     /// Kill the process (only this one, not its children) and reap it.
-    pub fn kill(mut self) -> io::Result<()> {
-        if self.inner.try_wait()?.is_some() {
-            return Ok(());
+    pub fn kill(self) -> io::Result<()> {
+        match self.inner {
+            Inner::Std(mut child) => {
+                if child.try_wait()?.is_some() {
+                    return Ok(());
+                }
+                child.kill()?;
+                child.wait()?;
+                Ok(())
+            }
+            #[cfg(windows)]
+            Inner::Win(process) => process.kill(),
         }
-        self.inner.kill()?;
-        self.inner.wait()?;
-        Ok(())
     }
 
     /// Stop tracking the process and leave it running.
@@ -230,6 +311,127 @@ fn is_no_such_process(err: &io::Error) -> bool {
     #[cfg(not(windows))]
     const NO_SUCH_PROCESS: i32 = 3;
     err.raw_os_error() == Some(NO_SUCH_PROCESS)
+}
+
+/// Starting a process on Windows with handle inheritance turned off.
+#[cfg(windows)]
+mod windows {
+    use std::ffi::OsString;
+    use std::io;
+    use std::path::Path;
+
+    use winsafe::{self as w, co};
+
+    pub(crate) struct Process {
+        info: w::guard::CloseHandlePiGuard,
+    }
+
+    impl std::fmt::Debug for Process {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Process").field("pid", &self.pid()).finish()
+        }
+    }
+
+    fn os_error(err: co::ERROR) -> io::Error {
+        io::Error::from_raw_os_error(err.raw() as i32)
+    }
+
+    fn text<'a>(value: &'a std::ffi::OsStr, what: &str) -> io::Result<&'a str> {
+        value.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{what} {value:?} is not valid Unicode"),
+            )
+        })
+    }
+
+    pub(crate) fn spawn_isolated(
+        program: &Path,
+        args: &[OsString],
+        current_dir: Option<&Path>,
+    ) -> io::Result<Process> {
+        let program = text(program.as_os_str(), "program")?;
+        if program.contains('"') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a program path cannot contain a double quote",
+            ));
+        }
+        let mut command_line = format!("\"{program}\"");
+        for arg in args {
+            command_line.push(' ');
+            append_arg(&mut command_line, text(arg, "argument")?);
+        }
+        let dir = current_dir
+            .map(|dir| text(dir.as_os_str(), "directory"))
+            .transpose()?;
+        let mut startup = w::STARTUPINFO::default();
+        let info = w::CreateProcess(
+            None,
+            Some(&command_line),
+            None,
+            None,
+            false, // inherit no handles
+            co::CREATE::NEW_PROCESS_GROUP | co::CREATE::NO_WINDOW,
+            &[],
+            dir,
+            &mut startup,
+        )
+        .map_err(os_error)?;
+        Ok(Process { info })
+    }
+
+    /// Quote one argument the way `CommandLineToArgvW` and the C runtime
+    /// read it back (the same rules as the standard library).
+    pub(crate) fn append_arg(line: &mut String, arg: &str) {
+        let quote = arg.is_empty() || arg.contains([' ', '\t']);
+        if quote {
+            line.push('"');
+        }
+        let mut backslashes = 0usize;
+        for c in arg.chars() {
+            if c == '\\' {
+                backslashes += 1;
+            } else {
+                if c == '"' {
+                    line.extend(std::iter::repeat_n('\\', backslashes + 1));
+                }
+                backslashes = 0;
+            }
+            line.push(c);
+        }
+        if quote {
+            line.extend(std::iter::repeat_n('\\', backslashes));
+            line.push('"');
+        }
+    }
+
+    impl Process {
+        pub(crate) fn pid(&self) -> u32 {
+            self.info.dwProcessId
+        }
+
+        pub(crate) fn has_exited(&self) -> io::Result<bool> {
+            let state = self
+                .info
+                .hProcess
+                .WaitForSingleObject(Some(0))
+                .map_err(os_error)?;
+            Ok(state == co::WAIT::OBJECT_0)
+        }
+
+        pub(crate) fn kill(self) -> io::Result<()> {
+            if self.has_exited()? {
+                return Ok(());
+            }
+            self.info.hProcess.TerminateProcess(1).map_err(os_error)?;
+            self.info
+                .hProcess
+                .WaitForSingleObject(None)
+                .map_err(os_error)?;
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -340,5 +542,88 @@ mod tests {
                 .start()
                 .is_err()
         );
+    }
+
+    /// Helper process: runs only when a test starts this binary with
+    /// `--ignored --exact tests::helper_sleeps`.
+    #[test]
+    #[ignore = "helper process for a_daemon_does_not_hold_the_callers_pipes"]
+    fn helper_sleeps() {
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    /// Helper process: starts a long-lived child the way the updater starts
+    /// a daemon, then exits at once.
+    #[test]
+    #[ignore = "helper process for a_daemon_does_not_hold_the_callers_pipes"]
+    fn helper_starts_a_daemon_and_exits() {
+        let exe = std::env::current_exe().unwrap();
+        let child = Spawn::daemon(&exe)
+            .args(["--ignored", "--exact", "tests::helper_sleeps"])
+            .start()
+            .unwrap();
+        child.detach();
+    }
+
+    /// A caller that captures our output through a pipe (`out=$(updater)`)
+    /// sees end of file when we exit, even though the daemon we started
+    /// keeps running: the daemon holds none of our handles.
+    #[test]
+    fn a_daemon_does_not_hold_the_callers_pipes() {
+        let exe = std::env::current_exe().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let run = Spawn::background(&exe)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "tests::helper_starts_a_daemon_and_exits",
+                ])
+                .run();
+            let _ = done.send(run);
+        });
+        let run = finished
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the daemon kept the caller's stdout pipe open");
+        let run = run.unwrap();
+        assert!(run.success(), "{}", String::from_utf8_lossy(&run.stdout));
+    }
+
+    #[test]
+    fn a_daemon_can_be_watched_and_killed() {
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Spawn::daemon(&exe)
+            .args(["--ignored", "--exact", "tests::helper_sleeps"])
+            .start()
+            .unwrap();
+        assert!(!child.has_exited().unwrap());
+        let pid = child.pid();
+        child.kill().unwrap();
+        assert!(wait_for_exit(pid, Duration::from_secs(5)).unwrap());
+    }
+
+    #[test]
+    fn a_daemon_cannot_be_given_an_output_file() {
+        let err = Spawn::daemon("anything")
+            .output(Output::AppendTo(std::env::temp_dir().join("x.log")))
+            .start()
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn daemon_arguments_are_quoted_for_windows() {
+        let quoted = |arg: &str| {
+            let mut line = String::new();
+            super::windows::append_arg(&mut line, arg);
+            line
+        };
+        assert_eq!(quoted("plain"), "plain");
+        assert_eq!(quoted(""), "\"\"");
+        assert_eq!(quoted("C:\\Program Files\\x"), "\"C:\\Program Files\\x\"");
+        assert_eq!(quoted("C:\\dir with space\\"), "\"C:\\dir with space\\\\\"");
+        assert_eq!(quoted("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(quoted("a\\\"b"), "a\\\\\\\"b");
     }
 }
