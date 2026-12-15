@@ -65,6 +65,7 @@ fn start_automation(
         .join(".dev")
         .join("shots");
     let options = oneiric::automation::Options { port, shots_dir };
+    let view = view.downgrade();
     match oneiric::automation::start(options, window.window_handle(), view, cx) {
         Ok(addr) => eprintln!("automation: MCP server at http://{addr}/mcp (dev build only)"),
         Err(err) => eprintln!("automation: could not listen on 127.0.0.1:{port}: {err}"),

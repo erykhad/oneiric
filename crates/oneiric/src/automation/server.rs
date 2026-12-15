@@ -23,12 +23,18 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
-use super::{Options, Reply, Request};
+use super::{Options, Request, Shot, Ticket, ticket};
+use crate::driver;
 
-/// How long a tool waits for the window (a minimised window draws no frames).
-const WINDOW_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a request may wait for the window to take it (requests are
+/// handled one at a time). Past that it is abandoned, never performed.
+const QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a request the window has taken may run (typing the longest
+/// allowed text in a debug build takes a few seconds).
+const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Bind `127.0.0.1:<port>` now (so a busy port is reported to the caller)
 /// and serve on a thread of its own.
@@ -42,7 +48,12 @@ pub(super) fn spawn(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let app = router(Tools::new(requests, options.shots_dir));
+    let app = router(Tools::new(
+        requests,
+        options.shots_dir,
+        QUEUE_TIMEOUT,
+        RUN_TIMEOUT,
+    ));
     std::thread::Builder::new()
         .name("oneiric-automation".into())
         .spawn(move || {
@@ -88,6 +99,8 @@ async fn local_only(request: HttpRequest, next: Next) -> Response {
 struct Tools {
     requests: mpsc::UnboundedSender<Request>,
     shots_dir: PathBuf,
+    queue_timeout: Duration,
+    run_timeout: Duration,
 }
 
 #[derive(Debug, Deserialize, rmcp::schemars::JsonSchema)]
@@ -108,7 +121,8 @@ struct ClickParams {
 #[derive(Debug, Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 struct TypeTextParams {
-    /// Text to type into the focused element, one keystroke per character.
+    /// Text to type into the focused element, one keystroke per character
+    /// (a newline presses Enter). At most 1000 characters per call.
     text: String,
 }
 
@@ -121,15 +135,22 @@ struct PressKeysParams {
 
 #[tool_router]
 impl Tools {
-    fn new(requests: mpsc::UnboundedSender<Request>, shots_dir: PathBuf) -> Self {
+    fn new(
+        requests: mpsc::UnboundedSender<Request>,
+        shots_dir: PathBuf,
+        queue_timeout: Duration,
+        run_timeout: Duration,
+    ) -> Self {
         Self {
             requests,
             shots_dir,
+            queue_timeout,
+            run_timeout,
         }
     }
 
     #[tool(
-        description = "Capture the oneiric desktop window as rendered (not the screen). Saves a PNG under .dev/shots/ and returns its path, size and the image."
+        description = "Capture the oneiric desktop window as rendered (not the screen). Saves a PNG under .dev/shots/ and returns its path, size in device pixels, scale_factor (device pixels per logical pixel) and the image. Fails at once while the window is minimised."
     )]
     async fn screenshot(
         &self,
@@ -139,8 +160,11 @@ impl Tools {
             Ok(name) => name,
             Err(message) => return Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
         };
-        let image = match self.ask(Request::Screenshot).await {
-            Ok(image) => image,
+        let Shot {
+            image,
+            scale_factor,
+        } = match self.ask(Request::Screenshot).await {
+            Ok(shot) => shot,
             Err(message) => return Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
         };
         let path = self.shots_dir.join(format!("{name}.png"));
@@ -150,6 +174,7 @@ impl Tools {
                     "path": path.display().to_string(),
                     "width": image.width(),
                     "height": image.height(),
+                    "scale_factor": scale_factor,
                 });
                 Ok(CallToolResult::success(vec![
                     ContentBlock::text(summary.to_string()),
@@ -167,33 +192,43 @@ impl Tools {
     }
 
     #[tool(
-        description = "List the elements of the last frame that can be acted on: selector, role, label and bounds in logical window pixels."
+        description = "Redraw the window and list the visible elements that can be acted on: selector, role, label and visible bounds in logical window pixels, plus scale_factor (device pixels per logical pixel). Fails at once while the window is minimised."
     )]
     async fn list_elements(&self) -> Result<CallToolResult, ErrorData> {
         Ok(json_result(self.ask(Request::Elements).await))
     }
 
     #[tool(
-        description = "Click the centre of an element by selector, through the window's real mouse input (move, down, up)."
+        description = "Redraw the window, then click the centre of the visible part of an element by selector, through the window's real mouse input (move, down, up). Fails at once while the window is minimised."
     )]
     async fn click(
         &self,
         Parameters(ClickParams { selector }): Parameters<ClickParams>,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(json_result(
-            self.ask(|reply| Request::Click { selector, reply }).await,
+            self.ask(|ticket| Request::Click { selector, ticket }).await,
         ))
     }
 
     #[tool(
-        description = "Type text into whatever has keyboard focus (click an input first), through the window's real key input."
+        description = "Type text into whatever has keyboard focus (click an input first), one key at a time through the window's real key input; a newline presses Enter. At most 1000 characters per call."
     )]
     async fn type_text(
         &self,
         Parameters(TypeTextParams { text }): Parameters<TypeTextParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        // Refuse text that is too long here, at once, before it is queued.
+        let gesture = match driver::type_text(&text) {
+            Ok(gesture) => gesture,
+            Err(message) => return Ok(json_result(Err(message))),
+        };
         Ok(json_result(
-            self.ask(|reply| Request::TypeText { text, reply }).await,
+            self.ask(|ticket| Request::TypeText {
+                text,
+                gesture,
+                ticket,
+            })
+            .await,
         ))
     }
 
@@ -205,12 +240,12 @@ impl Tools {
         Parameters(PressKeysParams { keys }): Parameters<PressKeysParams>,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(json_result(
-            self.ask(|reply| Request::PressKeys { keys, reply }).await,
+            self.ask(|ticket| Request::PressKeys { keys, ticket }).await,
         ))
     }
 
     #[tool(
-        description = "The thread list's view-model as JSON: connection, status line, last command notice, threads and composer text."
+        description = "The thread list's view-model as JSON: connection, status line, last command notice, threads and composer text. Current even while the window is minimised."
     )]
     async fn state(&self) -> Result<CallToolResult, ErrorData> {
         Ok(json_result(self.ask(Request::State).await))
@@ -224,17 +259,15 @@ impl Tools {
 impl ServerHandler for Tools {}
 
 impl Tools {
-    /// Send a request to the GPUI main thread and wait for its answer.
-    async fn ask<T>(&self, request: impl FnOnce(Reply<T>) -> Request) -> Result<T, String> {
-        let (reply, answer) = oneshot::channel();
+    /// Send a request to the GPUI main thread and wait for its answer. If the
+    /// window does not take the request in time, it is abandoned and will
+    /// not be performed later.
+    async fn ask<T>(&self, request: impl FnOnce(Ticket<T>) -> Request) -> Result<T, String> {
+        let (ticket, waiter) = ticket();
         self.requests
-            .send(request(reply))
+            .send(request(ticket))
             .map_err(|_| "the desktop window has closed".to_owned())?;
-        match tokio::time::timeout(WINDOW_TIMEOUT, answer).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("the desktop window has closed".into()),
-            Err(_) => Err("the window did not answer in time (is it minimised?)".into()),
-        }
+        waiter.wait(self.queue_timeout, self.run_timeout).await
     }
 }
 
@@ -287,18 +320,35 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// A server whose "window" answers state and elements requests with
-    /// fixed JSON, so the HTTP and MCP layers are tested without GPUI.
-    async fn serve_fake() -> SocketAddr {
+    /// What the fake window did with each request.
+    type Log = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A server whose "window" takes `busy` to get to each request, then
+    /// answers state with fixed JSON and claims actions as the real one does,
+    /// so the HTTP and MCP layers are tested without GPUI.
+    async fn serve_fake(busy: Duration, queue_timeout: Duration) -> (SocketAddr, Log) {
+        let log = Log::default();
         let (requests, mut receiver) = mpsc::unbounded_channel();
+        let window_log = log.clone();
         tokio::spawn(async move {
             while let Some(request) = receiver.recv().await {
+                tokio::time::sleep(busy).await;
+                let mut log = window_log.lock().unwrap();
                 match request {
-                    Request::State(reply) => {
-                        let _ = reply.send(Ok(json!({ "status_line": "0 threads" })));
+                    Request::State(ticket) if ticket.start() => {
+                        ticket.answer(Ok(json!({ "status_line": "0 threads" })));
                     }
-                    Request::Click { selector, reply } => {
-                        let _ = reply.send(Err(format!("no element {selector:?}")));
+                    Request::Click { selector, ticket } => {
+                        if ticket.start() {
+                            log.push(format!("clicked {selector}"));
+                            ticket.answer(Err(format!("no element {selector:?}")));
+                        } else {
+                            log.push(format!("skipped {selector}"));
+                        }
+                    }
+                    Request::TypeText { text, ticket, .. } if ticket.start() => {
+                        log.push(format!("typed {text}"));
+                        ticket.answer(Ok(json!({ "typed": text })));
                     }
                     _ => {}
                 }
@@ -306,9 +356,18 @@ mod tests {
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = router(Tools::new(requests, PathBuf::from(".")));
+        let app = router(Tools::new(
+            requests,
+            PathBuf::from("."),
+            queue_timeout,
+            Duration::from_secs(10),
+        ));
         tokio::spawn(async move { axum::serve(listener, app).await });
-        addr
+        (addr, log)
+    }
+
+    async fn serve_idle() -> SocketAddr {
+        serve_fake(Duration::ZERO, Duration::from_secs(10)).await.0
     }
 
     /// POST a JSON-RPC body with raw HTTP/1.1; returns (status, body).
@@ -350,7 +409,7 @@ mod tests {
 
     #[tokio::test]
     async fn browser_origins_and_foreign_hosts_are_refused() {
-        let addr = serve_fake().await;
+        let addr = serve_idle().await;
         let (status, _) = post(addr, "Origin: http://127.0.0.1\r\n", &initialize()).await;
         assert_eq!(status, 403);
         let request = format!(
@@ -366,7 +425,7 @@ mod tests {
 
     #[tokio::test]
     async fn lists_the_tools_and_answers_calls_statelessly() {
-        let addr = serve_fake().await;
+        let addr = serve_idle().await;
         let (status, body) = post(addr, "", &initialize()).await;
         assert_eq!(status, 200, "{body}");
         assert!(body.contains("oneiric-desktop"), "{body}");
@@ -419,6 +478,51 @@ mod tests {
         .await;
         let result: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(result["result"]["isError"], json!(true), "{body}");
+    }
+
+    fn tool_call(id: u64, name: &str, arguments: Value) -> Value {
+        call(
+            id,
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_request_the_window_did_not_take_in_time_is_never_performed() {
+        let (addr, log) = serve_fake(Duration::from_millis(300), Duration::from_millis(50)).await;
+
+        let (_, body) = post(addr, "", &tool_call(1, "click", json!({ "selector": "x" }))).await;
+
+        let result: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(result["result"]["isError"], json!(true), "{body}");
+        let message = result["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(message.contains("not performed"), "{message}");
+        // The window gets to it later and skips it.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(*log.lock().unwrap(), ["skipped x"]);
+    }
+
+    #[tokio::test]
+    async fn too_long_text_is_refused_at_once_and_not_queued() {
+        // A window that would take 5 s to get to the request.
+        let (addr, log) = serve_fake(Duration::from_secs(5), Duration::from_secs(10)).await;
+        let text = "x".repeat(driver::MAX_TYPED_CHARS + 1);
+
+        let started = std::time::Instant::now();
+        let (_, body) = post(
+            addr,
+            "",
+            &tool_call(1, "type_text", json!({ "text": text })),
+        )
+        .await;
+
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let result: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(result["result"]["isError"], json!(true), "{body}");
+        let message = result["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(message.contains("at most 1000"), "{message}");
+        assert!(log.lock().unwrap().is_empty());
     }
 
     #[test]

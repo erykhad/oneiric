@@ -12,8 +12,9 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{Entity, Modifiers, TestAppContext, VisualContext as _, VisualTestContext, px, size};
 use gpui_component::Root;
+use oneiric::driver;
 use oneiric_client::{Client, Resume};
 use oneiric_protocol::{ServerMessage, WireEvent};
 use oneiric_test_support::TestDaemon;
@@ -172,4 +173,36 @@ fn the_daemon_rejecting_an_empty_title_shows_in_the_status_line(cx: &mut TestApp
     );
     assert!(cx.update(|_, cx| view.read(cx).model().rows().is_empty()));
     assert!(daemon.events().is_empty());
+}
+
+#[gpui::test]
+async fn the_driver_types_like_a_keyboard_against_the_daemon(cx: &mut TestAppContext) {
+    // A newline is Enter: "abc" is submitted and the composer cleared before
+    // "def" is typed, as with real input.
+    let daemon = Daemon::start();
+    let (view, cx) = open_app(cx, &daemon);
+    let window = cx.window_handle();
+    let frame = driver::fresh_frame(window, &mut cx.to_async())
+        .await
+        .unwrap();
+    let (_, gesture) = driver::click(&frame, selector::COMPOSER_INPUT).unwrap();
+    driver::perform(gesture, window, &mut cx.to_async())
+        .await
+        .unwrap();
+
+    let gesture = driver::type_text("abc\ndef").unwrap();
+    driver::perform(gesture, window, &mut cx.to_async())
+        .await
+        .unwrap();
+
+    wait_until(cx, &view, "the new row", |view| has_row(view, "abc"));
+    assert_eq!(composer_text(&view, cx), "def");
+    assert_eq!(
+        daemon.events(),
+        [WireEvent::ThreadCreated {
+            thread_id: 1,
+            title: "abc".into(),
+            created_at_ms: 1_000,
+        }]
+    );
 }
