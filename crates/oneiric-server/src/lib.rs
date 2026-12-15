@@ -12,14 +12,12 @@
 //! Loopback binding does not keep web pages out: browsers let any site open
 //! a WebSocket to 127.0.0.1, and DNS rebinding arrives with a foreign `Host`.
 //! So every upgrade carrying an `Origin` header (all browsers send one) or a
-//! non-loopback `Host` is refused with 403.
-
-use std::net::IpAddr;
+//! non-loopback `Host` is refused with 403 ([`oneiric_loopback`]).
 
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use oneiric_engine::{CommittedEvent, EngineHandle};
@@ -44,7 +42,7 @@ async fn upgrade(
     headers: HeaderMap,
     State(engine): State<EngineHandle>,
 ) -> Response {
-    if let Err(reason) = check_local_request(&headers) {
+    if let Err(reason) = oneiric_loopback::check_local_request(&headers) {
         tracing::warn!(reason, "refused websocket upgrade");
         return (StatusCode::FORBIDDEN, reason).into_response();
     }
@@ -73,36 +71,6 @@ pub fn start_point(
         Some(seq) if client_log_id == Some(log_id) && seq <= latest_seq => (seq, false),
         Some(_) => (0, true),
     }
-}
-
-/// Accept only requests a local, non-browser client would make.
-fn check_local_request(headers: &HeaderMap) -> Result<(), &'static str> {
-    if headers.contains_key(header::ORIGIN) {
-        return Err("browser origins may not connect to oneiricd");
-    }
-    let host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .ok_or("missing Host header")?;
-    if is_loopback_host(host) {
-        Ok(())
-    } else {
-        Err("Host must be a loopback address")
-    }
-}
-
-/// True for `localhost`, `127.x.x.x` and `[::1]`, with or without a port.
-fn is_loopback_host(host: &str) -> bool {
-    let name = if let Some(rest) = host.strip_prefix('[') {
-        rest.split_once(']').map_or(rest, |(inside, _)| inside)
-    } else {
-        match host.rsplit_once(':') {
-            Some((name, port)) if port.chars().all(|c| c.is_ascii_digit()) => name,
-            _ => host,
-        }
-    };
-    name.eq_ignore_ascii_case("localhost")
-        || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 #[derive(Debug)]
@@ -293,7 +261,7 @@ impl Connection {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_loopback_host, start_point};
+    use super::start_point;
 
     #[test]
     fn resume_points_are_trusted_only_within_the_same_log() {
@@ -306,29 +274,5 @@ mod tests {
         // Another log, or no log id at all.
         assert_eq!(start_point(Some(3), Some("other"), "log", 7), (0, true));
         assert_eq!(start_point(Some(3), None, "log", 7), (0, true));
-    }
-
-    #[test]
-    fn loopback_hosts_are_recognised() {
-        for host in [
-            "localhost",
-            "LOCALHOST:7878",
-            "127.0.0.1",
-            "127.0.0.1:7878",
-            "[::1]:7878",
-            "[::1]",
-        ] {
-            assert!(is_loopback_host(host), "{host} should be loopback");
-        }
-        for host in [
-            "evil.example",
-            "evil.example:7878",
-            "192.168.1.5:7878",
-            "localhost.evil.example",
-            "[2001:db8::1]:80",
-            "",
-        ] {
-            assert!(!is_loopback_host(host), "{host} should not be loopback");
-        }
     }
 }

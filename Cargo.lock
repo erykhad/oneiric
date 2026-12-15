@@ -4362,6 +4362,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oneiric-loopback"
+version = "0.0.0"
+dependencies = [
+ "http",
+]
+
+[[package]]
 name = "oneiric-protocol"
 version = "0.0.0"
 dependencies = [
@@ -4398,6 +4405,7 @@ dependencies = [
  "anyhow",
  "axum",
  "oneiric-engine",
+ "oneiric-loopback",
  "oneiric-protocol",
  "oneiric-store",
  "serde_json",

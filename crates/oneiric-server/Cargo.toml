@@ -14,6 +14,7 @@ path = "src/bin/oneiricd.rs"
 anyhow.workspace = true
 axum.workspace = true
 oneiric-engine.workspace = true
+oneiric-loopback.workspace = true
 oneiric-protocol.workspace = true
 oneiric-store.workspace = true
 serde_json.workspace = true
