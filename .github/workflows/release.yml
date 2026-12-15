@@ -13,6 +13,12 @@
 # Clients read
 # https://github.com/erykhad/oneiric/releases/latest/download/manifest-stable.json
 # (and .minisig), so publishing a non-prerelease release is what ships it.
+# A tag with a hyphen (v0.3.0-rc.1) is a prerelease: its manifest is
+# manifest-prerelease.json, never manifest-stable.json, and the client's
+# stable channel refuses prerelease versions as well.
+#
+# Every third-party action is pinned to a full commit SHA (the comment
+# names the release). Tags are interpolated into scripts only through env.
 
 name: release
 
@@ -35,10 +41,20 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0 # the whole history of main, for the ancestry check
+      - name: the tagged commit is on main
+        shell: bash
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_SHA is not on main; tag the merge commit on main (docs/RELEASING.md)"
+            exit 1
+          fi
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-nextest,just
       - name: lockfile is current
@@ -55,25 +71,31 @@ jobs:
       attestations: write
     outputs:
       version: ${{ steps.version.outputs.version }}
+      channel: ${{ steps.version.outputs.channel }}
     env:
       # Baked into oneiric-updater/oneiricd; builds without it refuse to update.
       ONEIRIC_UPDATE_PUBLIC_KEY: ${{ vars.ONEIRIC_UPDATE_PUBLIC_KEY }}
       # Code signing is deferred. These are empty until the secrets exist.
       CODE_SIGNING_CONFIGURED: ${{ secrets.CODE_SIGNING_CONFIGURED }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup toolchain install
 
       - name: tag matches the workspace version
         id: version
         shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
           $meta = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
           $version = ($meta.packages | Where-Object name -eq 'oneiric-update').version
-          if ("v$version" -ne "${{ github.ref_name }}") {
-            throw "tag ${{ github.ref_name }} does not match workspace version $version"
+          if ("v$version" -ne $env:TAG) {
+            throw "tag $env:TAG does not match workspace version $version"
           }
+          # A prerelease version (with a hyphen) never goes to stable.
+          $channel = if ($version.Contains('-')) { 'prerelease' } else { 'stable' }
           "version=$version" >> $env:GITHUB_OUTPUT
+          "channel=$channel" >> $env:GITHUB_OUTPUT
 
       - name: update public key is configured
         shell: pwsh
@@ -99,37 +121,41 @@ jobs:
         shell: pwsh
         run: ./packaging/windows/build-installer.ps1 -NoBuild -OutDir dist
 
-      - name: write the stable manifest
+      - name: write the manifest
         shell: pwsh
         env:
           MIN_UPGRADE_FROM: ${{ vars.ONEIRIC_MIN_UPGRADE_FROM || '0.0.0' }}
+          VERSION: ${{ steps.version.outputs.version }}
+          CHANNEL: ${{ steps.version.outputs.channel }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
-          $v = '${{ steps.version.outputs.version }}'
+          $v = $env:VERSION
           ./target/release/oneiric-updater.exe manifest `
-            --channel stable `
+            --channel $env:CHANNEL `
             --version $v `
             --min-upgrade-from $env:MIN_UPGRADE_FROM `
-            --base-url "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}" `
-            --notes-url "https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}" `
+            --base-url "https://github.com/$env:REPO/releases/download/$env:TAG" `
+            --notes-url "https://github.com/$env:REPO/releases/tag/$env:TAG" `
             --file "windows-x86_64=dist/oneiric-$v-windows-x86_64.zip" `
-            --out dist/manifest-stable.json
+            --out "dist/manifest-$env:CHANNEL.json"
           if ($LASTEXITCODE -ne 0) { throw 'manifest failed' }
-          Get-Content dist/manifest-stable.json
+          Get-Content "dist/manifest-$env:CHANNEL.json"
 
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: |
             dist/oneiric-*-windows-x86_64.zip
             dist/oneiric-*-windows-x86_64-setup.exe
-            dist/manifest-stable.json
+            dist/manifest-*.json
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist
           path: |
             dist/oneiric-*-windows-x86_64.zip
             dist/oneiric-*-windows-x86_64-setup.exe
-            dist/manifest-stable.json
+            dist/manifest-*.json
           if-no-files-found: error
 
   publish:
@@ -143,8 +169,9 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ github.ref_name }}
       VERSION: ${{ needs.build.outputs.version }}
+      CHANNEL: ${{ needs.build.outputs.channel }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: dist
           path: dist
@@ -164,13 +191,13 @@ jobs:
           trap 'rm -f "$key"' EXIT
           printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
           printf '%s\n' "$MINISIGN_PASSWORD" | minisign -S -s "$key" \
-            -m dist/manifest-stable.json \
-            -t "oneiric $VERSION manifest-stable.json"
+            -m "dist/manifest-$CHANNEL.json" \
+            -t "oneiric $VERSION manifest-$CHANNEL.json"
 
       - name: verify the signature with the published key
         env:
           ONEIRIC_UPDATE_PUBLIC_KEY: ${{ vars.ONEIRIC_UPDATE_PUBLIC_KEY }}
-        run: minisign -V -P "$ONEIRIC_UPDATE_PUBLIC_KEY" -m dist/manifest-stable.json
+        run: minisign -V -P "$ONEIRIC_UPDATE_PUBLIC_KEY" -m "dist/manifest-$CHANNEL.json"
 
       - name: checksums
         working-directory: dist
@@ -179,7 +206,7 @@ jobs:
       - name: draft release with every asset
         run: |
           prerelease=()
-          case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
+          if [ "$CHANNEL" != stable ]; then prerelease=(--prerelease); fi
           gh release create "$TAG" --draft --verify-tag "${prerelease[@]}" \
             --title "oneiric $VERSION" --generate-notes dist/*
 
