@@ -14,6 +14,8 @@ a later iOS app are thin clients of its WebSocket protocol.
   Read the image before claiming a UI change works.
 - `just dev`: daemon and desktop app against `.dev/state` with no real data.
 - `just deny`: licenses, advisories and crate-boundary bans.
+- `just installer`: release zip and per-user installer into `target/dist`
+  (needs Inno Setup 6; see `docs/RELEASING.md`).
 
 ## Invariants
 

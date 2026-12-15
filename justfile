@@ -55,3 +55,9 @@ dev:
 # Supply-chain checks: licenses, advisories, bans (crate boundaries), sources.
 deny:
     cargo deny check
+
+# Release artifacts (update zip + per-user installer) into target/dist.
+# Needs Inno Setup 6; set $env:ISCC if ISCC.exe is not on PATH or in its default folder.
+[windows]
+installer:
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-installer.ps1
