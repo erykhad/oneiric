@@ -1,6 +1,6 @@
 //! Plain data the views render. No GPUI types, so tests need no window.
 
-use oneiric_protocol::{ServerMessage, WireEvent};
+use oneiric_protocol::{ServerMessage, WireCommand, WireEvent};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStatus {
@@ -15,12 +15,24 @@ pub struct ThreadRow {
     pub title: String,
 }
 
+/// What the status line says about the last command, until the next reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandNotice {
+    /// The daemon answered `rejected`.
+    Rejected(String),
+    /// The command never reached the daemon (and was not queued).
+    NotSent(String),
+}
+
+/// Why a submission made while not connected was refused.
+pub const NOT_CONNECTED: &str = "not connected to oneiricd";
+
 /// State of the thread list, folded from daemon messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadListModel {
     rows: Vec<ThreadRow>,
     status: ConnectionStatus,
-    last_rejection: Option<String>,
+    notice: Option<CommandNotice>,
 }
 
 impl Default for ThreadListModel {
@@ -28,7 +40,7 @@ impl Default for ThreadListModel {
         Self {
             rows: Vec::new(),
             status: ConnectionStatus::Connecting,
-            last_rejection: None,
+            notice: None,
         }
     }
 }
@@ -53,10 +65,42 @@ impl ThreadListModel {
             ConnectionStatus::Connected => format!("{} threads", self.rows.len()),
             ConnectionStatus::Disconnected(reason) => format!("Disconnected: {reason}"),
         };
-        match &self.last_rejection {
-            Some(reason) => format!("{base} · last command rejected: {reason}"),
+        match &self.notice {
+            Some(CommandNotice::Rejected(reason)) => {
+                format!("{base} · last command rejected: {reason}")
+            }
+            Some(CommandNotice::NotSent(reason)) => format!("{base} · command not sent: {reason}"),
             None => base,
         }
+    }
+
+    pub fn notice(&self) -> Option<&CommandNotice> {
+        self.notice.as_ref()
+    }
+
+    /// The command to send for a "New thread" submission, or `None` if it
+    /// must not be sent because there is no connection.
+    ///
+    /// The title is sent exactly as typed: whether it is valid is the
+    /// daemon's decision, and a rejection comes back as
+    /// [`ServerMessage::Rejected`]. Nothing is added to the rows here; the
+    /// row appears when the daemon's `thread_created` event arrives.
+    /// While disconnected nothing is queued: the status line says the
+    /// command was not sent.
+    pub fn submit_create_thread(&mut self, title: &str) -> Option<WireCommand> {
+        if self.status != ConnectionStatus::Connected {
+            self.notice = Some(CommandNotice::NotSent(NOT_CONNECTED.to_owned()));
+            return None;
+        }
+        self.notice = None;
+        Some(WireCommand::CreateThread {
+            title: title.to_owned(),
+        })
+    }
+
+    /// The connection could not deliver a command (it dropped in between).
+    pub fn command_not_sent(&mut self, reason: String) {
+        self.notice = Some(CommandNotice::NotSent(reason));
     }
 
     pub fn apply(&mut self, message: &ServerMessage) {
@@ -65,12 +109,14 @@ impl ThreadListModel {
                 if *reset {
                     // Our rows came from a log the daemon no longer has.
                     self.rows.clear();
-                    self.last_rejection = None;
+                    self.notice = None;
                 }
                 self.status = ConnectionStatus::Connected;
             }
-            ServerMessage::Accepted { .. } => self.last_rejection = None,
-            ServerMessage::Rejected { reason, .. } => self.last_rejection = Some(reason.clone()),
+            ServerMessage::Accepted { .. } => self.notice = None,
+            ServerMessage::Rejected { reason, .. } => {
+                self.notice = Some(CommandNotice::Rejected(reason.clone()));
+            }
             ServerMessage::Error { message } => {
                 self.status = ConnectionStatus::Disconnected(message.clone());
             }
@@ -185,5 +231,63 @@ mod tests {
                 .status_label()
                 .starts_with("Disconnected: connection refused")
         );
+    }
+
+    #[test]
+    fn submitting_while_connected_yields_create_thread_without_judging_the_title() {
+        let mut model = ThreadListModel::fixture(0);
+        // The daemon decides what a valid title is; the UI sends what was typed.
+        for title in ["Fix login", "", "   "] {
+            assert_eq!(
+                model.submit_create_thread(title),
+                Some(WireCommand::CreateThread {
+                    title: title.into()
+                })
+            );
+        }
+        // Nothing is shown optimistically: rows come only from daemon events.
+        assert!(model.rows().is_empty());
+    }
+
+    #[test]
+    fn submitting_while_disconnected_is_refused_and_shown() {
+        let mut model = ThreadListModel::default();
+        model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
+        assert_eq!(model.submit_create_thread("Fix login"), None);
+        assert_eq!(
+            model.status_label(),
+            "Disconnected: connection refused · command not sent: not connected to oneiricd"
+        );
+        // Still connecting counts as not connected.
+        let mut model = ThreadListModel::default();
+        assert_eq!(model.submit_create_thread("Fix login"), None);
+        assert!(
+            model
+                .status_label()
+                .ends_with("command not sent: not connected to oneiricd")
+        );
+    }
+
+    #[test]
+    fn a_command_the_connection_could_not_send_is_shown_until_the_next_reply() {
+        let mut model = ThreadListModel::fixture(1);
+        model.command_not_sent("connection lost".into());
+        assert_eq!(
+            model.status_label(),
+            "1 threads · command not sent: connection lost"
+        );
+        model.apply(&ServerMessage::Accepted { request_id: 3 });
+        assert_eq!(model.status_label(), "1 threads");
+    }
+
+    #[test]
+    fn a_new_submission_clears_the_previous_notice() {
+        let mut model = ThreadListModel::fixture(1);
+        model.apply(&ServerMessage::Rejected {
+            request_id: 1,
+            reason: "empty title".into(),
+        });
+        assert!(model.submit_create_thread("ok").is_some());
+        assert_eq!(model.status_label(), "1 threads");
     }
 }

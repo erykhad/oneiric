@@ -32,7 +32,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
 | `oneiric-test-support` | In-process daemon, fixed clock, fixtures | Be a normal dependency |
 | `oneiric-ui` | GPUI views, view-models, the `gallery` binary | Talk to the daemon directly |
-| `oneiric` | The desktop binary: window plus connection thread | Hold logic a view-model could |
+| `oneiric` | The desktop binary and its library: window wiring, connection thread | Hold logic a view-model could |
 
 Planned next, each arriving with the slice that needs it: `oneiric-provider-acp`
 (ACP client adapter), `oneiric-git` (git CLI, worktrees, hidden-ref
@@ -50,6 +50,41 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
 5. The engine applies them to its projection and broadcasts them.
 6. Every connection forwards events with `seq` greater than the last one it
    sent; the requesting client also gets `accepted` or `rejected`.
+
+## The desktop app, end to end
+
+```
+ "New thread" click or Enter
+   → ThreadListView::submit           (oneiric-ui; reads the composer text)
+   → ThreadListModel::submit_create_thread   (view-model: WireCommand, or
+                                       "not sent" if not connected)
+   → CommandSink::send                (trait in oneiric-ui; the desktop app's
+                                       sink is a channel to the connection thread)
+   → connection thread                (oneiric::connection; selects over
+                                       daemon messages and outgoing commands)
+   → Client::send_command → oneiricd  (the path above)
+   ← accepted/rejected and thread_created events
+   ← Update::Message → ThreadListModel::apply → re-render
+```
+
+Views never talk to the daemon; they hold an injected `CommandSink`. The UI
+does not validate titles: it sends what was typed and shows the daemon's
+`rejected` reason in the status line. Rows appear only when the daemon's
+event arrives, never optimistically; the composer is cleared once the
+command is handed to the sink.
+
+Nothing is queued while disconnected. If the view-model knows it is not
+connected, it does not send and the composer keeps the text; the status line
+says "command not sent: not connected to oneiricd". If the connection drops
+between the hand-over and the socket (the connection thread is connecting,
+waiting to retry, or the send fails), the thread answers `Update::NotSent` and
+the status line says so. A command that was sent but whose reply was lost is
+not retried; if the daemon committed it, its event arrives with the resume
+replay.
+
+`crates/oneiric/tests/click_through.rs` drives exactly this path: a GPUI
+test window with the real view and connection thread against an in-process
+daemon, clicking elements found by their debug selectors.
 
 ## Resume
 

@@ -4,6 +4,7 @@
 //! [`view_model`], which has no GPUI types and is tested without rendering.
 //! Long lists are always virtualized.
 
+pub mod elements;
 pub mod view_model;
 pub mod views;
 

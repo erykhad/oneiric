@@ -4322,6 +4322,7 @@ dependencies = [
  "gpui_platform",
  "oneiric-client",
  "oneiric-protocol",
+ "oneiric-test-support",
  "oneiric-ui",
  "tokio",
 ]

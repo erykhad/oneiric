@@ -1,30 +1,101 @@
 //! GPUI views. Keep logic out of here; put it in the view-model.
 
+use std::rc::Rc;
+
 use gpui::{
-    Context, IntoElement, ParentElement, Render, Styled, Window, div, prelude::*, uniform_list,
+    Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window, div,
+    prelude::*, uniform_list,
 };
 use gpui_component::ActiveTheme;
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::input::{Input, InputEvent, InputState};
+use oneiric_protocol::WireCommand;
 
+use crate::elements::{ElementRegistry, Role, selector, tagged};
 use crate::view_model::ThreadListModel;
 
-/// The list of threads with a status header. Virtualized with `uniform_list`.
+/// Where views hand commands for the daemon. Views never talk to the daemon
+/// themselves; the desktop binary passes a sink wired to its connection
+/// thread, tests pass one that records or forwards.
+pub trait CommandSink {
+    /// Hand `command` over for sending. `Err(reason)` if it cannot be
+    /// delivered at all; the outcome of a delivered command arrives later as
+    /// a daemon message.
+    fn send(&self, command: WireCommand) -> Result<(), String>;
+}
+
+const COMPOSER_PLACEHOLDER: &str = "New thread title";
+const NEW_THREAD_LABEL: &str = "New thread";
+
+/// The list of threads with a status header and a composer for new threads.
+/// Virtualized with `uniform_list`.
 pub struct ThreadListView {
     model: ThreadListModel,
+    composer: Entity<InputState>,
+    sink: Rc<dyn CommandSink>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ThreadListView {
-    pub fn new(model: ThreadListModel) -> Self {
-        Self { model }
+    pub fn new(
+        model: ThreadListModel,
+        sink: Rc<dyn CommandSink>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let composer = cx.new(|cx| InputState::new(window, cx).placeholder(COMPOSER_PLACEHOLDER));
+        let subscriptions = vec![cx.subscribe_in(
+            &composer,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.submit(window, cx);
+                }
+            },
+        )];
+        Self {
+            model,
+            composer,
+            sink,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn model(&self) -> &ThreadListModel {
+        &self.model
     }
 
     pub fn model_mut(&mut self) -> &mut ThreadListModel {
         &mut self.model
     }
+
+    pub fn composer_text(&self, cx: &gpui::App) -> String {
+        self.composer.read(cx).value().to_string()
+    }
+
+    /// Put text in the composer, as if typed (for gallery fixtures).
+    pub fn set_composer_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.composer_text(cx);
+        if let Some(command) = self.model.submit_create_thread(&title) {
+            match self.sink.send(command) {
+                Ok(()) => self.set_composer_text("", window, cx),
+                Err(reason) => self.model.command_not_sent(reason),
+            }
+        }
+        cx.notify();
+    }
 }
 
 impl Render for ThreadListView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        ElementRegistry::begin_frame(cx);
         let theme = cx.theme();
+        let status = self.model.status_label();
         let header = div()
             .flex()
             .flex_col()
@@ -33,12 +104,43 @@ impl Render for ThreadListView {
             .border_b_1()
             .border_color(theme.border)
             .child(div().text_lg().child("Threads"))
-            .child(
+            .child(tagged(
+                selector::STATUS_LINE,
+                Role::Text,
+                status.clone(),
                 div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(self.model.status_label()),
-            );
+                    .child(status),
+            ));
+
+        let composer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                tagged(
+                    selector::COMPOSER_INPUT,
+                    Role::TextInput,
+                    COMPOSER_PLACEHOLDER,
+                    Input::new(&self.composer),
+                )
+                .flex_1(),
+            )
+            .child(tagged(
+                selector::NEW_THREAD_BUTTON,
+                Role::Button,
+                NEW_THREAD_LABEL,
+                Button::new("new-thread")
+                    .primary()
+                    .label(NEW_THREAD_LABEL)
+                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+            ));
 
         let body = if self.model.rows().is_empty() {
             div()
@@ -55,7 +157,12 @@ impl Render for ThreadListView {
                     range
                         .filter_map(|index| {
                             let row = this.model.rows().get(index)?;
-                            Some(div().id(index).px_3().py_1().child(row.title.clone()))
+                            Some(tagged(
+                                selector::thread_row(row.id),
+                                Role::ListItem,
+                                row.title.clone(),
+                                div().id(index).px_3().py_1().child(row.title.clone()),
+                            ))
                         })
                         .collect::<Vec<_>>()
                 }),
@@ -71,6 +178,7 @@ impl Render for ThreadListView {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(header)
+            .child(composer)
             .child(body)
     }
 }

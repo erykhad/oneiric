@@ -10,9 +10,8 @@ connect to it as clients.
 > state may change incompatibly at any time.
 
 Status: early scaffold. The daemon, the protocol (with resume) and the event
-store work, and the desktop app shows the threads the daemon streams, but
-nothing in the UI creates threads yet. Providers, git and terminals do not
-exist yet.
+store work, and the desktop app shows the threads the daemon streams and
+creates new ones. Providers, git and terminals do not exist yet.
 
 ## Building from source (Windows 11)
 
