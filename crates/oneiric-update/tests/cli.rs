@@ -1,0 +1,182 @@
+//! The real `oneiric-updater` and `oneiric-launcher` binaries.
+
+// Test helpers outside #[test] fns may panic on setup failure.
+#![allow(clippy::unwrap_used)]
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use oneiric_process::{Finished, Spawn};
+use oneiric_update::layout::{APP, InstallRoot, LAUNCHER, REQUIRED_PROGRAMS, exe};
+use oneiric_update::manifest::Manifest;
+use semver::Version;
+
+const UPDATER_BIN: &str = env!("CARGO_BIN_EXE_oneiric-updater");
+const LAUNCHER_BIN: &str = env!("CARGO_BIN_EXE_oneiric-launcher");
+
+fn updater(args: &[&str]) -> Finished {
+    Spawn::background(UPDATER_BIN).args(args).run().unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn install(root: &InstallRoot, version: &str) {
+    let dir = root.version_dir(&version.parse().unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in REQUIRED_PROGRAMS {
+        std::fs::write(dir.join(exe(name)), name).unwrap();
+    }
+}
+
+#[test]
+fn manifest_writes_sizes_and_hashes_for_each_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = dir.path().join("oneiric-0.2.0-windows-x86_64.zip");
+    std::fs::write(&zip, b"hello").unwrap();
+    let out = dir.path().join("manifest-stable.json");
+    let run = updater(&[
+        "manifest",
+        "--channel",
+        "stable",
+        "--version",
+        "0.2.0",
+        "--min-upgrade-from",
+        "0.1.0",
+        "--base-url",
+        "https://github.com/erykhad/oneiric/releases/download/v0.2.0",
+        "--file",
+        &format!("windows-x86_64={}", zip.display()),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert!(run.success(), "{}", text(&run.stderr));
+    let manifest: Manifest = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(manifest.version, Version::new(0, 2, 0));
+    assert_eq!(manifest.files[0].size, 5);
+    assert_eq!(
+        manifest.files[0].sha256,
+        "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    );
+}
+
+#[test]
+fn activate_points_at_an_installed_version_and_status_shows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = InstallRoot::new(dir.path());
+    install(&root, "0.1.0");
+    let run = updater(&["activate", "--root", root_arg(&root), "--version", "0.1.0"]);
+    assert!(run.success(), "{}", text(&run.stderr));
+    assert_eq!(
+        root.read_pointer().unwrap().unwrap().current,
+        Version::new(0, 1, 0)
+    );
+    let status = updater(&["status", "--root", root_arg(&root)]);
+    assert!(text(&status.stdout).contains("current: 0.1.0"));
+}
+
+#[test]
+fn activating_a_missing_version_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = InstallRoot::new(dir.path());
+    let run = updater(&["activate", "--root", root_arg(&root), "--version", "9.9.9"]);
+    assert_eq!(run.code, Some(1));
+    assert!(
+        text(&run.stderr).contains("missing"),
+        "{}",
+        text(&run.stderr)
+    );
+}
+
+#[test]
+fn a_build_without_a_public_key_refuses_to_check() {
+    if option_env!("ONEIRIC_UPDATE_PUBLIC_KEY").is_some() {
+        // This build has a key, so the refusal cannot happen here.
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let run = updater(&["check", "--root", dir.path().to_str().unwrap()]);
+    assert_eq!(run.code, Some(1));
+    assert!(
+        text(&run.stderr).contains("ONEIRIC_UPDATE_PUBLIC_KEY"),
+        "{}",
+        text(&run.stderr)
+    );
+}
+
+#[test]
+fn unknown_commands_fail_with_usage() {
+    let run = updater(&["frobnicate"]);
+    assert_eq!(run.code, Some(1));
+    assert!(text(&run.stderr).contains("usage:"));
+}
+
+fn root_arg(root: &InstallRoot) -> &str {
+    root.path().to_str().unwrap()
+}
+
+fn wait_for_file(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The launcher starts the current version's `oneiric` with its own
+/// arguments. A copy of `oneiric-updater` stands in for the app, and the
+/// arguments make it write a file we can see.
+#[test]
+fn the_launcher_starts_the_current_version_with_its_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = InstallRoot::new(dir.path().join("root"));
+    install(&root, "0.1.0");
+    install(&root, "0.2.0");
+    let v2: Version = "0.2.0".parse().unwrap();
+    std::fs::copy(UPDATER_BIN, root.program(&v2, APP)).unwrap();
+    root.activate(&"0.1.0".parse().unwrap()).unwrap();
+    root.activate(&v2).unwrap();
+    let launcher = root.path().join(exe(LAUNCHER));
+    std::fs::copy(LAUNCHER_BIN, &launcher).unwrap();
+    let zip = dir.path().join("a.zip");
+    std::fs::write(&zip, b"x").unwrap();
+    let marker = dir.path().join("launched.json");
+
+    let run = Spawn::background(&launcher)
+        .args([
+            "manifest",
+            "--channel",
+            "stable",
+            "--version",
+            "1.0.0",
+            "--min-upgrade-from",
+            "1.0.0",
+            "--base-url",
+            "https://example.invalid",
+            "--file",
+            &format!("t={}", zip.display()),
+            "--out",
+            marker.to_str().unwrap(),
+        ])
+        .run()
+        .unwrap();
+    assert!(run.success());
+    wait_for_file(&marker);
+    assert!(!root.path().join("launcher-error.log").exists());
+}
+
+#[test]
+fn the_launcher_logs_why_it_could_not_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = dir.path().join(exe(LAUNCHER));
+    std::fs::copy(LAUNCHER_BIN, &launcher).unwrap();
+    let run = Spawn::background(&launcher).run().unwrap();
+    assert_eq!(run.code, Some(1));
+    let log = std::fs::read_to_string(dir.path().join("launcher-error.log")).unwrap();
+    assert!(log.contains("no installed version"), "{log}");
+}
