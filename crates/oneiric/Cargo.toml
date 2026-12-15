@@ -14,6 +14,8 @@ oneiric-client.workspace = true
 oneiric-protocol.workspace = true
 oneiric-ui.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

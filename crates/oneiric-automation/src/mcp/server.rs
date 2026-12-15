@@ -61,10 +61,10 @@ pub(super) fn spawn(
                 match tokio::net::TcpListener::from_std(listener) {
                     Ok(listener) => {
                         if let Err(err) = axum::serve(listener, app).await {
-                            eprintln!("automation server stopped: {err}");
+                            tracing::error!("automation server stopped: {err}");
                         }
                     }
-                    Err(err) => eprintln!("automation server could not listen: {err}"),
+                    Err(err) => tracing::error!("automation server could not listen: {err}"),
                 }
             });
         })?;

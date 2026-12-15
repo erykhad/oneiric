@@ -4,6 +4,7 @@
 //! - [`connection`]: the connection thread (protocol client, reconnect and
 //!   resume, outgoing commands).
 //! - [`app`]: the thread list view wired to a connection.
+//! - [`logging`]: where log records (ours and GPUI's) go.
 //! - [`run`]: open the app. The `oneiric` binary calls it with a no-op hook;
 //!   the dev-only `oneiric-dev` (crate `oneiric-automation`) passes a hook that
 //!   starts its MCP control surface. Nothing dev-only lives in this crate.
@@ -15,6 +16,7 @@ use oneiric_ui::views::ThreadListView;
 
 pub mod app;
 pub mod connection;
+pub mod logging;
 
 /// Where the app connects unless told otherwise.
 pub const DEFAULT_DAEMON: &str = "ws://127.0.0.1:7878/ws";

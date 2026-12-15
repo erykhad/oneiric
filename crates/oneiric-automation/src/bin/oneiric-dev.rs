@@ -1,8 +1,9 @@
 //! `oneiric-dev`: the desktop app plus the dev-only MCP control surface.
 //!
-//! The same app as the shipped `oneiric` binary (both call `oneiric::run`);
-//! the only difference is the hook that starts the MCP server once the window
-//! exists.
+//! The same app as the shipped `oneiric` binary (both call `oneiric::run`
+//! and log through `oneiric::logging`, to stderr in this debug-only build);
+//! the only difference is the hook that starts the MCP server once the
+//! window exists.
 //!
 //! Usage: `oneiric-dev [--daemon ws://127.0.0.1:7878/ws] [--automation-port 7879]`
 
@@ -10,6 +11,8 @@
 fn main() {
     use oneiric_automation::mcp;
 
+    // rmcp logs every MCP request at info.
+    oneiric::logging::init("info,rmcp=warn");
     let mut daemon = oneiric::DEFAULT_DAEMON.to_owned();
     let mut port = mcp::DEFAULT_PORT;
     let mut args = std::env::args().skip(1);
@@ -28,22 +31,25 @@ fn main() {
         .join(".dev")
         .join("shots");
 
+    tracing::info!(daemon, "starting");
     let result = oneiric::run(daemon, move |window, view, cx| {
         let options = mcp::Options { port, shots_dir };
         match mcp::start(options, window.window_handle(), view.downgrade(), cx) {
-            Ok(addr) => eprintln!("automation: MCP server at http://{addr}/mcp (dev build only)"),
-            Err(err) => eprintln!("automation: could not listen on 127.0.0.1:{port}: {err}"),
+            Ok(addr) => {
+                tracing::info!("automation: MCP server at http://{addr}/mcp (dev build only)")
+            }
+            Err(err) => tracing::error!("automation: could not listen on 127.0.0.1:{port}: {err}"),
         }
     });
     if let Err(err) = result {
-        eprintln!("could not start the connection thread: {err}");
+        tracing::error!("could not start the connection thread: {err}");
         std::process::exit(1);
     }
 }
 
 #[cfg(debug_assertions)]
 fn usage() -> ! {
-    eprintln!(
+    tracing::error!(
         "usage: oneiric-dev [--daemon {}] [--automation-port <port>]",
         oneiric::DEFAULT_DAEMON
     );
