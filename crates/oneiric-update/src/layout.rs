@@ -195,9 +195,16 @@ impl InstallRoot {
     }
 
     /// Delete every version except the current and previous ones and `keep`.
-    /// A version still in use (a running exe keeps its directory from being
-    /// renamed) is left for next time. Returns the versions removed.
+    /// Returns the versions removed.
+    ///
+    /// Each version is first renamed to `versions\.trash-<v>-<id>`, so it
+    /// leaves `versions\` in one step. Windows allows that even while one of
+    /// its programs runs; that program's file then stays in the trash
+    /// directory until a later prune finds it unlocked. A version whose
+    /// directory cannot be renamed at all (a handle that refuses delete
+    /// sharing) is left for next time.
     pub fn prune(&self, keep: &[Version]) -> Result<Vec<Version>, LayoutError> {
+        self.sweep_trash();
         let pointer = self.read_pointer()?;
         let protected = |v: &Version| {
             keep.contains(v)
@@ -211,9 +218,9 @@ impl InstallRoot {
                 continue;
             }
             let dir = self.version_dir(&version);
-            // Rename first: it fails as a whole while any file inside is in
-            // use, so a version is never left half deleted.
-            let trash = self.versions_dir().join(format!(".trash-{version}"));
+            let trash = self
+                .versions_dir()
+                .join(format!(".trash-{version}-{}", random_id()));
             if std::fs::rename(&dir, &trash).is_err() {
                 continue;
             }
@@ -221,6 +228,18 @@ impl InstallRoot {
             removed.push(version);
         }
         Ok(removed)
+    }
+
+    /// Finish deleting what earlier prunes could not.
+    fn sweep_trash(&self) {
+        let Ok(entries) = std::fs::read_dir(self.versions_dir()) else {
+            return;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            if entry.file_name().to_string_lossy().starts_with(".trash-") {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
     }
 
     /// The program to start for `name`: the current version's, or the
@@ -436,8 +455,8 @@ mod tests {
         install_fake_version(&root, "0.3.0");
         root.activate(&v("0.2.0")).unwrap();
         root.activate(&v("0.3.0")).unwrap();
-        // A handle that refuses delete sharing stands in for a running exe;
-        // both block renaming the directory.
+        // A handle that refuses delete sharing (a scanner, an editor) blocks
+        // renaming the directory, so the version is skipped this time.
         let held = open_without_delete_sharing(&root.program(&v("0.1.0"), APP));
         let removed = root.prune(&[]).unwrap();
         if cfg!(windows) {
@@ -450,6 +469,49 @@ mod tests {
             root.installed_versions().unwrap(),
             vec![v("0.2.0"), v("0.3.0")]
         );
+    }
+
+    /// A running program does not stop its directory from being renamed on
+    /// Windows; only its own file stays locked. Pruning moves the version
+    /// out of `versions\` at once and deletes the rest on a later prune.
+    #[cfg(windows)]
+    #[test]
+    fn a_version_with_a_running_program_is_removed_once_it_stops() {
+        let (_dir, root) = root();
+        install_fake_version(&root, "0.1.0");
+        install_fake_version(&root, "0.2.0");
+        install_fake_version(&root, "0.3.0");
+        let old_app = root.program(&v("0.1.0"), APP);
+        let system = std::env::var_os("SystemRoot").unwrap();
+        std::fs::copy(
+            PathBuf::from(system).join("System32").join("PING.EXE"),
+            &old_app,
+        )
+        .unwrap();
+        let running = oneiric_process::Spawn::background(&old_app)
+            .args(["-n", "30", "127.0.0.1"])
+            .start()
+            .unwrap();
+        root.activate(&v("0.2.0")).unwrap();
+        root.activate(&v("0.3.0")).unwrap();
+
+        assert_eq!(root.prune(&[]).unwrap(), vec![v("0.1.0")]);
+        assert_eq!(
+            root.installed_versions().unwrap(),
+            vec![v("0.2.0"), v("0.3.0")]
+        );
+        let leftovers = || {
+            std::fs::read_dir(root.versions_dir())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".trash-"))
+                .count()
+        };
+        assert_eq!(leftovers(), 1, "the running exe is still on disk");
+
+        running.kill().unwrap();
+        root.prune(&[]).unwrap();
+        assert_eq!(leftovers(), 0);
     }
 
     fn open_without_delete_sharing(path: &Path) -> std::fs::File {
