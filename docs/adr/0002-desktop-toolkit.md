@@ -1,6 +1,6 @@
 # 0002: GPUI for the desktop app on Windows and macOS
 
-Status: accepted, to be confirmed by measurement (2026-12-15)
+Status: accepted (2026-12-15)
 
 ## Context
 
@@ -15,6 +15,10 @@ roughly 19–25 MB private working set at idle, WinUI 3 at 24–74 MB and WPF ne
 Use GPUI 0.3 with gpui-component 1.0, pinned exactly, in `oneiric-ui` and the
 `oneiric` binary only. One Rust codebase serves Windows first, then macOS.
 
+No comparative prototype against WPF or WinUI 3 will be built. The choice rests
+on the idle-memory evidence above, keeping the whole desktop in Rust, and one
+UI codebase for both desktops.
+
 ## Known gaps and mitigations
 
 - Windows glyph uploads inflate memory with many distinct glyphs
@@ -27,10 +31,12 @@ Use GPUI 0.3 with gpui-component 1.0, pinned exactly, in `oneiric-ui` and the
 - Little public GPUI code for agents to learn from; pin versions and read the
   crate source in `~/.cargo/registry` instead of guessing APIs.
 
-## Confirmation
+## Consequences
 
-Build a spike with a 10,000-message streaming transcript, an embedded terminal
-under a flood of output, and a highlighted diff, in GPUI and in WPF. Record
-private bytes at idle and after an hour of streaming, frame time while
-streaming, and cold start. If GPUI loses clearly, revisit this decision; only
-the desktop client changes.
+- GPUI's weak spots are handled in GPUI rather than by switching: the gaps
+  above are worked around, patched, or reported upstream as they are hit.
+- Performance is watched in the app itself. Once the transcript and terminal
+  exist, record idle private bytes, memory after long streaming, frame time
+  while streaming and cold start, and treat regressions as bugs.
+- GPUI stays confined to `oneiric-ui` and `oneiric` (enforced by `cargo deny`),
+  so the daemon and protocol never depend on this decision.
