@@ -57,31 +57,38 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
 ```
  "New thread" click or Enter
    → ThreadListView::submit           (oneiric-ui; reads the composer text)
-   → ThreadListModel::submit_create_thread   (view-model: WireCommand, or
-                                       "not sent" if not connected)
-   → CommandSink::send                (trait in oneiric-ui; the desktop app's
+   → ThreadListModel::submit_create_thread   (view-model: a SubmissionId and
+                                       the WireCommand, or "not sent" if not
+                                       connected)
+   → CommandSink::send(id, command)   (trait in oneiric-ui; the desktop app's
                                        sink is a channel to the connection thread)
    → connection thread                (oneiric::connection; selects over
-                                       daemon messages and outgoing commands)
+                                       daemon messages and outgoing commands,
+                                       maps request ids to submission ids)
    → Client::send_command → oneiricd  (the path above)
-   ← accepted/rejected and thread_created events
-   ← Update::Message → ThreadListModel::apply → re-render
+   ← Update::Outcome(id, accepted / rejected / not sent / unknown)
+       → ThreadListView::command_outcome → ThreadListModel::command_outcome
+   ← Update::Message (thread_created events) → ThreadListModel::apply → re-render
 ```
 
 Views never talk to the daemon; they hold an injected `CommandSink`. The UI
 does not validate titles: it sends what was typed and shows the daemon's
 `rejected` reason in the status line. Rows appear only when the daemon's
-event arrives, never optimistically; the composer is cleared once the
-command is handed to the sink.
+event arrives, never optimistically. The composer is cleared once the
+command is handed to the sink, and the user's text is never lost: every
+submission gets exactly one outcome, and unless it is `accepted` the title
+goes back into the composer (if the user has not typed since).
 
 Nothing is queued while disconnected. If the view-model knows it is not
 connected, it does not send and the composer keeps the text; the status line
 says "command not sent: not connected to oneiricd". If the connection drops
 between the hand-over and the socket (the connection thread is connecting,
-waiting to retry, or the send fails), the thread answers `Update::NotSent` and
-the status line says so. A command that was sent but whose reply was lost is
-not retried; if the daemon committed it, its event arrives with the resume
-replay.
+waiting to retry, or the send fails), the outcome is `not sent`. If the
+command was sent but the connection was lost before the reply (a half-dead
+socket), the outcome is `unknown` and the status line says "command may not
+have been sent". Such a command is not retried; the daemon's log is the
+source of truth: if it committed the command, its event arrives with the
+resume replay.
 
 `crates/oneiric/tests/click_through.rs` drives exactly this path: a GPUI
 test window with the real view and connection thread against an in-process
@@ -121,21 +128,46 @@ runs.
 
 | Tool | Does |
 |---|---|
-| `screenshot` | `Window::render_to_image` of the live window; saves `.dev/shots/<name>.png`, returns path and image |
-| `list_elements` | Tagged elements of the last frame: selector, role, label, bounds (logical px) |
-| `click` | Mouse move, down and up at an element's centre, by selector |
-| `type_text` | One keystroke per character into the focused element |
+| `screenshot` | `Window::render_to_image` of the live window after two fresh frames; saves `.dev/shots/<name>.png`, returns path, size (device pixels), `scale_factor` and image |
+| `list_elements` | Redraws, then lists the tagged elements of that frame: selector, role, label, visible bounds (logical px), `scale_factor` |
+| `click` | Redraws, then mouse move, down and up at the centre of an element's visible part, by selector |
+| `type_text` | One keystroke per character into the focused element (newline = Enter); at most 1000 characters per call |
 | `press_keys` | Keystrokes in GPUI notation (`enter`, `ctrl-a backspace`) |
 | `state` | The thread list's view-model as JSON |
 
 Input is real: `oneiric::driver` calls `Window::dispatch_event` and
 `Window::dispatch_keystroke`, the entry points platform input uses, so hit
-testing, hover, focus and key bindings apply. GPUI exposes debug-selector
+testing, hover, focus and key bindings apply. Like platform input, each
+event (every keystroke, and the move, down and up of a click) is its own App
+update, so effects flush in between: typing `abc\ndef` submits `abc` and
+then types `def` into the cleared composer. GPUI exposes debug-selector
 bounds only to test contexts, so views tag actionable elements with
 `oneiric_ui::elements::tagged`, which sets the debug selector (for tests)
-and records selector, role, label and painted bounds in the
-`ElementRegistry` global each frame (for the driver). Tool calls cross to
-the GPUI main thread over a channel; the server runs on its own thread.
+and, in builds with debug assertions, records selector, role, label and
+visible bounds (layout bounds clipped to the content mask, so a row half
+scrolled out of a list is clicked in its visible half) in the
+`ElementRegistry` global each frame (for the driver).
+
+Coordinates: element bounds and click points are logical window pixels;
+screenshots are device pixels. Both tools report `scale_factor`; at 125 %
+a 960×640 window gives a 1200×800 screenshot, so a screenshot pixel is
+`bounds * scale_factor`.
+
+Layout is never stale: `click` and `list_elements` ask the window to redraw
+and use the elements of that new frame. A minimised window draws no
+frames, so they (and `screenshot`) fail at once with "the window is
+minimised or hidden" instead of acting on the last painted layout; restore
+the window and retry. `state`, `type_text` and `press_keys` do not depend on
+layout and still work while minimised (keys go to the focused element).
+
+Timeouts: tool calls cross to the GPUI main thread over a channel and are
+handled one at a time; the server runs on its own thread. A call the window
+does not take within 10 s fails with "the window is busy or not drawing, so
+the action was not performed", and it is not performed later: the main
+thread claims each request before acting and skips any its caller has given
+up on. Once claimed, an action may run up to 60 s more (typing 1000
+characters takes a few seconds in a debug build). Text over the limit is
+refused at once, before it is queued.
 
 Security rules:
 
@@ -146,6 +178,12 @@ Security rules:
   rmcp's own Origin validation is enabled as well.
 - No auth: anything local that can reach the port can drive the window and
   read what it shows. It is for dev builds against `.dev` state only.
+- No auth the other way either: `.mcp.json` points agents at
+  `127.0.0.1:7879` and trusts whatever answers there. When the app is not
+  running, any local process can bind that port and feed made-up tool
+  output (text and images) into the agent's context. Per-install tokens,
+  planned with daemon pairing, will close this; until then treat the
+  surface's output like any other untrusted local input.
 - Screenshot names are restricted to `[A-Za-z0-9_-]{1,64}`, so files land
   only in `.dev/shots/`.
 - It needs GPUI's `test-support` (for `render_to_image`), which the feature
