@@ -63,6 +63,38 @@ async fn a_command_sent_while_disconnected_is_reported_not_sent() {
 }
 
 #[tokio::test]
+async fn a_daemon_that_accepts_but_never_answers_is_a_failed_attempt() {
+    // Accepts TCP connections and never says anything (no WebSocket upgrade).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut accepted = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            accepted.push(stream);
+        }
+    });
+    let mut connection = connection::start(format!("ws://{addr}/ws")).unwrap();
+    assert_eq!(
+        next(&mut connection.updates).await,
+        Update::Status(ConnectionStatus::Connecting)
+    );
+
+    let started = std::time::Instant::now();
+    let reason = match next(&mut connection.updates).await {
+        Update::Status(ConnectionStatus::Disconnected(reason)) => reason,
+        other => panic!("expected a disconnect, got {other:?}"),
+    };
+    assert_eq!(reason, "oneiricd did not answer within 5 s");
+    assert!(started.elapsed() >= connection::CONNECT_TIMEOUT - Duration::from_millis(100));
+
+    // And it tries again, as after any other failed attempt.
+    assert_eq!(
+        next(&mut connection.updates).await,
+        Update::Status(ConnectionStatus::Connecting)
+    );
+}
+
+#[tokio::test]
 async fn commands_reach_the_daemon_and_its_replies_come_back() {
     let daemon = TestDaemon::start().await;
     let mut connection = connection::start(daemon.url()).unwrap();
@@ -166,7 +198,7 @@ async fn a_command_whose_reply_is_lost_with_the_connection_is_reported_unknown()
 }
 
 #[tokio::test]
-async fn dropping_the_receiver_side_reports_the_sink_as_closed() {
+async fn once_the_ui_drops_the_updates_sending_commands_fails() {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -176,7 +208,7 @@ async fn dropping_the_receiver_side_reports_the_sink_as_closed() {
     let commands = connection.commands.clone();
     drop(connection);
     // The thread notices the dropped update receiver and stops; after that
-    // the sink refuses instead of queueing into a dead channel.
+    // the command sender refuses instead of queueing into a dead channel.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while commands.send(SubmissionId(1), create("late")).is_ok() {
         assert!(std::time::Instant::now() < deadline, "thread never stopped");

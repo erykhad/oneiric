@@ -2,7 +2,9 @@
 //!
 //! It streams daemon messages and connection status to the UI as [`Update`]s
 //! and sends the commands the UI hands to [`CommandSender`], selecting over
-//! both. It reconnects every second, resuming from the last event it saw.
+//! both. It reconnects every second, resuming from the last event it saw. A
+//! daemon that does not complete the handshake within [`CONNECT_TIMEOUT`]
+//! counts as a failed connection attempt.
 //!
 //! Every command the UI hands over gets exactly one [`Update::Outcome`] under
 //! its [`SubmissionId`]:
@@ -23,6 +25,12 @@ use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, Su
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 const RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// How long connecting (TCP, WebSocket upgrade, hello and welcome) may take
+/// before the attempt is given up and retried. A local daemon answers in
+/// milliseconds; one that accepts the socket and never answers must not
+/// leave the app connecting forever.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What the connection thread tells the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,9 +107,19 @@ async fn run(
         {
             return;
         }
-        let connect = Client::connect(&url, "oneiric-desktop", resume.clone());
+        let connect = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            Client::connect(&url, "oneiric-desktop", resume.clone()),
+        );
         let Some(connected) = refusing_commands(connect, &mut commands, &updates).await else {
             return;
+        };
+        let connected = match connected {
+            Ok(connected) => connected.map_err(|err| err.to_string()),
+            Err(_elapsed) => Err(format!(
+                "oneiricd did not answer within {} s",
+                CONNECT_TIMEOUT.as_secs()
+            )),
         };
         let reason = match connected {
             Ok((mut client, welcome)) => {
@@ -121,7 +139,7 @@ async fn run(
                     Stop::Lost(reason) => reason,
                 }
             }
-            Err(err) => err.to_string(),
+            Err(reason) => reason,
         };
         if updates
             .send(Update::Status(ConnectionStatus::Disconnected(reason)))
