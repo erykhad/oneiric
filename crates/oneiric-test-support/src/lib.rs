@@ -2,6 +2,8 @@
 
 // Tests may panic on setup failure; that is the point of a test helper.
 #![allow(clippy::expect_used)]
+// This crate defines TestDaemon, which clippy.toml keeps out of src/ elsewhere.
+#![allow(clippy::disallowed_types)]
 
 use std::net::SocketAddr;
 

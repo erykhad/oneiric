@@ -10,9 +10,8 @@ connect to it as clients.
 > state may change incompatibly at any time.
 
 Status: early scaffold. The daemon, the protocol (with resume) and the event
-store work, and the desktop app shows the threads the daemon streams, but
-nothing in the UI creates threads yet. Providers, git and terminals do not
-exist yet.
+store work, and the desktop app shows the threads the daemon streams and
+creates new ones. Providers, git and terminals do not exist yet.
 
 ## Building from source (Windows 11)
 
@@ -22,10 +21,17 @@ Prerequisites: Rust via rustup (the pinned toolchain installs itself from
 
 ```
 just check            # fmt, clippy, tests
-just dev              # daemon + desktop app against .dev/state
+just dev              # daemon + oneiric-dev (desktop app + dev-only MCP server) against .dev/state
 just gallery          # render the thread list to .dev/shots/thread-list.png
 just deny             # licenses, advisories, crate-boundary bans
 ```
+
+While `just dev` runs (and only then), `oneiric-dev` (the desktop app built
+with the dev-only `oneiric-automation` crate) serves an MCP
+server at `http://127.0.0.1:7879/mcp` that lets a coding agent screenshot,
+inspect, click and type into the window. `.mcp.json` registers it for Claude
+Code. The shipped `oneiric` binary cannot contain it (a dependency cycle); see
+`docs/ARCHITECTURE.md`.
 
 ## Where things are
 

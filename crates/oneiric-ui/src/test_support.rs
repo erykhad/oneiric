@@ -1,0 +1,99 @@
+//! GPUI test helpers for the thread list, for tests in this and other crates.
+//! Behind the `test-support` feature, which only `[dev-dependencies]` enable.
+//!
+//! [`open`] puts a [`ThreadListView`] in a test window under a root view that
+//! does what the desktop app's root does for the element registry
+//! ([`frame_root`]) and records the view's events instead of sending them.
+
+// Test helpers may panic on setup failure; clippy only exempts #[test] fns.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gpui::{
+    AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement as _, Render,
+    Styled as _, Subscription, TestAppContext, VisualTestContext, Window, px, size,
+};
+use gpui_component::Root;
+use oneiric_protocol::WireCommand;
+
+use crate::elements::frame_root;
+use crate::view_model::{SubmissionId, ThreadListModel};
+use crate::views::{ThreadListEvent, ThreadListView};
+
+/// The commands a thread list submitted, in order.
+#[derive(Clone, Default)]
+pub struct Recorder(Rc<RefCell<Vec<(SubmissionId, WireCommand)>>>);
+
+impl Recorder {
+    fn record(&self, event: &ThreadListEvent) {
+        let ThreadListEvent::Submit { id, command } = event;
+        self.0.borrow_mut().push((*id, command.clone()));
+    }
+
+    pub fn sent(&self) -> Vec<WireCommand> {
+        self.0
+            .borrow()
+            .iter()
+            .map(|(_, command)| command.clone())
+            .collect()
+    }
+
+    pub fn last_id(&self) -> SubmissionId {
+        self.0.borrow().last().expect("nothing was sent").0
+    }
+}
+
+/// The window's root view in tests: the thread list, its events recorded.
+struct TestRoot {
+    list: Entity<ThreadListView>,
+    _subscription: Subscription,
+}
+
+impl Render for TestRoot {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        frame_root(cx).size_full().child(self.list.clone())
+    }
+}
+
+/// A 960×640 test window showing a thread list over `model`, and what it
+/// submits.
+pub fn open(
+    cx: &mut TestAppContext,
+    model: ThreadListModel,
+) -> (Entity<ThreadListView>, Recorder, &mut VisualTestContext) {
+    cx.update(crate::init);
+    let recorder = Recorder::default();
+    let sink = recorder.clone();
+    let mut view = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let list = cx.new(|cx| ThreadListView::new(model, window, cx));
+        view = Some(list.clone());
+        let root = cx.new(|cx| TestRoot {
+            _subscription: cx.subscribe(&list, move |_, _, event, _| sink.record(event)),
+            list,
+        });
+        Root::new(root, window, cx)
+    });
+    cx.simulate_resize(size(px(960.0), px(640.0)));
+    cx.run_until_parked();
+    (view.unwrap(), recorder, cx)
+}
+
+/// Click the centre of the element painted with debug selector `selector`.
+pub fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} was not painted"));
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+pub fn composer_text(view: &Entity<ThreadListView>, cx: &mut VisualTestContext) -> String {
+    cx.update(|_, cx| view.read(cx).composer_text(cx))
+}
+
+pub fn status_label(view: &Entity<ThreadListView>, cx: &mut VisualTestContext) -> String {
+    cx.update(|_, cx| view.read(cx).model().status_label())
+}

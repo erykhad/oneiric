@@ -1,6 +1,8 @@
 //! Protocol-boundary tests: a real daemon in-process, a real client, real
 //! frames. The snapshots record what the daemon sends for each scenario.
 
+// Integration tests may start a real daemon (clippy.toml, disallowed-types).
+#![allow(clippy::disallowed_types)]
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used)]
 
