@@ -125,7 +125,12 @@ fn a_build_without_a_public_key_refuses_to_check() {
 fn unknown_commands_fail_with_usage() {
     let run = updater(&["frobnicate"]);
     assert_eq!(run.code, Some(1));
-    assert!(text(&run.stderr).contains("usage:"));
+    // clap's usage line ("Usage: oneiric-updater [COMMAND]").
+    assert!(
+        text(&run.stderr).contains("Usage:"),
+        "{}",
+        text(&run.stderr)
+    );
 }
 
 /// A state directory that does not exist, so a test never reaches the
@@ -415,4 +420,89 @@ fn recover_abandon_gives_up_an_update_whose_snapshot_is_gone() {
     );
     assert_eq!(fence_of(&state), None);
     assert!(!root.updates_dir().join("pending.json").exists());
+}
+
+/// A misspelled option is an error, not silently ignored: `recover` with
+/// `--state-dri` must not fall back to the default state directory.
+#[test]
+fn an_unknown_option_is_an_error_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = InstallRoot::new(dir.path().join("root"));
+    install(&root, "0.1.0");
+    root.activate(&"0.1.0".parse().unwrap()).unwrap();
+    let state = dir.path().join("state");
+    let run = updater(&[
+        "recover",
+        "--root",
+        root_arg(&root),
+        "--state-dri",
+        state.to_str().unwrap(),
+    ]);
+    assert_eq!(run.code, Some(1), "{}", text(&run.stderr));
+    let stderr = text(&run.stderr);
+    assert!(stderr.contains("--state-dri"), "{stderr}");
+    assert!(
+        stderr.contains("--state-dir"),
+        "suggests the right one: {stderr}"
+    );
+    assert!(!root.updates_dir().exists(), "recover ran");
+}
+
+#[test]
+fn a_missing_or_malformed_required_option_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let state = dir.path().join("state");
+    let base = [
+        "apply",
+        "--root",
+        root.to_str().unwrap(),
+        "--state-dir",
+        state.to_str().unwrap(),
+    ];
+    let missing = updater(&base);
+    assert_eq!(missing.code, Some(1), "{}", text(&missing.stderr));
+    assert!(
+        text(&missing.stderr).contains("--to"),
+        "{}",
+        text(&missing.stderr)
+    );
+
+    let malformed = updater(&[&base[..], &["--to", "next"]].concat());
+    assert_eq!(malformed.code, Some(1), "{}", text(&malformed.stderr));
+    assert!(
+        text(&malformed.stderr).contains("next"),
+        "{}",
+        text(&malformed.stderr)
+    );
+
+    let bad_secs =
+        updater(&[&base[..], &["--to", "0.2.0", "--exit-timeout-secs", "soon"]].concat());
+    assert_eq!(bad_secs.code, Some(1), "{}", text(&bad_secs.stderr));
+    assert!(!root.exists(), "apply ran");
+}
+
+#[test]
+fn help_lists_the_commands_their_options_and_the_exit_codes() {
+    for args in [&["help"][..], &["--help"], &[]] {
+        let run = updater(args);
+        assert!(run.success(), "{args:?}: {}", text(&run.stderr));
+        let stdout = text(&run.stdout);
+        for word in [
+            "apply",
+            "recover",
+            "activate",
+            "preinstall",
+            "manifest",
+            "Exit codes",
+        ] {
+            assert!(stdout.contains(word), "{args:?} lacks {word}: {stdout}");
+        }
+    }
+    let run = updater(&["recover", "--help"]);
+    assert!(run.success(), "{}", text(&run.stderr));
+    let stdout = text(&run.stdout);
+    for option in ["--root", "--state-dir", "--trial-timeout-secs", "--abandon"] {
+        assert!(stdout.contains(option), "lacks {option}: {stdout}");
+    }
 }

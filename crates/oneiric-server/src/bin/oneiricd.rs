@@ -1,8 +1,4 @@
-//! `oneiricd`: the oneiric daemon.
-//!
-//! Usage: `oneiricd [--listen 127.0.0.1:7878] [--state-dir <dir>]
-//! [--log-file <file>] [--trial-dir <dir> --update-id <id>
-//! [--trial-commit-timeout-secs 120]]`
+//! `oneiricd`: the oneiric daemon. Run `oneiricd --help` for usage.
 //!
 //! The state directory defaults to the per-user data directory
 //! (`%LOCALAPPDATA%\oneiric\state` on Windows) when this binary runs from an
@@ -38,21 +34,45 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use clap::Parser;
 use oneiric_engine::SystemClock;
 use oneiric_install::{COMMIT_FILE, READY_FILE, Ready};
 use oneiric_store::{DbLock, Store};
 use tokio::net::TcpListener;
 
+/// The oneiric daemon.
+#[derive(Debug, Parser)]
+#[command(name = "oneiricd", version)]
 struct Args {
+    #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:7878")]
     listen: SocketAddr,
-    state_dir: PathBuf,
+    /// [default: the per-user state directory for an installed build, `.dev`
+    /// for a development build]
+    #[arg(long, value_name = "DIR")]
+    state_dir: Option<PathBuf>,
+    /// Append the log to this file instead of writing it to stderr.
+    #[arg(long, value_name = "FILE")]
     log_file: Option<PathBuf>,
+    /// Run as the trial of an update, reporting readiness in this directory.
+    #[arg(long, value_name = "DIR", requires = "update_id")]
     trial_dir: Option<PathBuf>,
+    /// The update this trial belongs to.
+    #[arg(long, value_name = "ID", requires = "trial_dir")]
     update_id: Option<String>,
+    /// How long a trial waits for the updater to commit it.
+    #[arg(
+        long = "trial-commit-timeout-secs",
+        value_name = "SECS",
+        default_value = "120",
+        value_parser = secs,
+        requires = "trial_dir"
+    )]
     trial_commit_timeout: Duration,
 }
 
-const USAGE: &str = "usage: oneiricd [--listen 127.0.0.1:7878] [--state-dir <dir>] [--log-file <file>] [--trial-dir <dir> --update-id <id> [--trial-commit-timeout-secs 120]]";
+fn secs(text: &str) -> Result<Duration, std::num::ParseIntError> {
+    text.parse().map(Duration::from_secs)
+}
 
 /// How long a trial waits for the database lock. A normal daemon started
 /// just before the fence turned it away may hold it for a moment.
@@ -69,62 +89,6 @@ fn default_state_dir() -> PathBuf {
         return dir;
     }
     PathBuf::from(".dev")
-}
-
-fn parse_args() -> anyhow::Result<Option<Args>> {
-    let mut listen = SocketAddr::from(([127, 0, 0, 1], 7878));
-    let mut state_dir = None;
-    let mut log_file = None;
-    let mut trial_dir = None;
-    let mut update_id = None;
-    let mut trial_commit_timeout = Duration::from_secs(120);
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--listen" => {
-                let value = args.next().context("--listen needs an address")?;
-                listen = value.parse().context("invalid --listen address")?;
-            }
-            "--state-dir" => {
-                state_dir = Some(args.next().context("--state-dir needs a path")?.into());
-            }
-            "--log-file" => {
-                log_file = Some(args.next().context("--log-file needs a path")?.into());
-            }
-            "--trial-dir" => {
-                trial_dir = Some(args.next().context("--trial-dir needs a path")?.into());
-            }
-            "--update-id" => {
-                update_id = Some(args.next().context("--update-id needs an id")?);
-            }
-            "--trial-commit-timeout-secs" => {
-                let value = args
-                    .next()
-                    .context("--trial-commit-timeout-secs needs a number")?;
-                trial_commit_timeout = Duration::from_secs(
-                    value
-                        .parse()
-                        .context("invalid --trial-commit-timeout-secs")?,
-                );
-            }
-            "--help" | "-h" => {
-                println!("{USAGE}");
-                return Ok(None);
-            }
-            other => bail!("unknown argument: {other}\n{USAGE}"),
-        }
-    }
-    if trial_dir.is_some() != update_id.is_some() {
-        bail!("--trial-dir and --update-id go together\n{USAGE}");
-    }
-    Ok(Some(Args {
-        listen,
-        state_dir: state_dir.unwrap_or_else(default_state_dir),
-        log_file,
-        trial_dir,
-        update_id,
-        trial_commit_timeout,
-    }))
 }
 
 /// Log to `log_file` if given, else to stderr. Panics are logged too, so a
@@ -180,12 +144,17 @@ async fn hold_trial_gate(dir: &Path, addr: SocketAddr, timeout: Duration) -> any
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args() {
-        Ok(Some(args)) => args,
-        Ok(None) => return ExitCode::SUCCESS,
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        // Help and version exit 0; a bad command line exits 1 like every
+        // other failure (clap's own code would be 2).
         Err(err) => {
-            eprintln!("oneiricd: {err:#}");
-            return ExitCode::FAILURE;
+            let _ = err.print();
+            return if err.use_stderr() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            };
         }
     };
     if let Err(err) = init_logging(args.log_file.as_deref()) {
@@ -219,16 +188,17 @@ async fn run(args: Args) -> anyhow::Result<()> {
             "listening beyond loopback without pairing or auth; anyone who can reach this port controls the daemon"
         );
     }
-    std::fs::create_dir_all(&args.state_dir)
-        .with_context(|| format!("creating {}", args.state_dir.display()))?;
-    let db = args.state_dir.join("state.sqlite");
+    let state_dir = args.state_dir.unwrap_or_else(default_state_dir);
+    std::fs::create_dir_all(&state_dir)
+        .with_context(|| format!("creating {}", state_dir.display()))?;
+    let db = state_dir.join("state.sqlite");
     // Held until the process exits.
     let _lock = match &args.update_id {
         None => {
-            refuse_if_fenced(&db, &args.state_dir)?;
+            refuse_if_fenced(&db, &state_dir)?;
             let lock = DbLock::try_acquire(&db).context("locking the state")?;
             // The fence may have gone up between the check and the lock.
-            refuse_if_fenced(&db, &args.state_dir)?;
+            refuse_if_fenced(&db, &state_dir)?;
             lock
         }
         Some(update) => {
@@ -256,7 +226,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     if let Some(dir) = &args.trial_dir {
         hold_trial_gate(dir, addr, args.trial_commit_timeout).await?;
     }
-    tracing::info!(%addr, state = %args.state_dir.display(), "oneiricd listening");
+    tracing::info!(%addr, state = %state_dir.display(), "oneiricd listening");
     oneiric_server::serve(listener, engine).await?;
     Ok(())
 }
@@ -285,5 +255,17 @@ async fn lock_for_trial(db: &Path) -> anyhow::Result<DbLock> {
             }
             Err(err) => return Err(err).context("locking the state"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn the_command_line_definition_is_consistent() {
+        Args::command().debug_assert();
     }
 }

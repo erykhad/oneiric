@@ -13,6 +13,7 @@ path = "src/bin/oneiricd.rs"
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+clap.workspace = true
 oneiric-engine.workspace = true
 oneiric-install.workspace = true
 oneiric-protocol.workspace = true

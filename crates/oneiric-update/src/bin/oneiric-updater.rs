@@ -4,12 +4,13 @@
 //! The daemon will drive this itself later; for now every step is a
 //! subcommand so it can be run and tested on its own.
 
-use std::collections::HashMap;
+use std::num::ParseIntError;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use oneiric_update::apply::{
     self, ApplyOutcome, ApplyRequest, RecoverOptions, Recovered, SystemHost,
 };
@@ -25,119 +26,196 @@ use oneiric_update::{
 };
 use semver::Version;
 
-const USAGE: &str = "\
-usage: oneiric-updater <command> [options]
+const EXIT_CODES: &str = "\
+Exit codes: 0 ok, 1 error (a bad command line too), 2 update rolled back,
+3 update aborted, 4 refused: older than the installed version, 5 refused:
+oneiric is running, 6 refused: an update is in progress or another updater
+runs.";
 
-Commands (all take --root <install root>; default: the root this exe is in,
-else %LOCALAPPDATA%\\Programs\\oneiric). Relative paths are resolved against
-the current directory.
-  status                         show the pointer and update records
-  check   [--channel stable] [--manifest-url URL]
-                                 verify the release manifest, report what it offers
-  stage   [--channel stable] [--manifest-url URL]
-                                 download, verify and unpack a newer version
-  apply   --to VERSION --state-dir DIR [--listen ADDR] [--wait-pid PID]
-          [--id ID] [--exit-timeout-secs 60] [--ready-timeout-secs 60]
-                                 switch to a staged version (trial, commit or roll back)
-  recover [--state-dir DIR] [--trial-timeout-secs 900] [--abandon]
-                                 finish an update an earlier run left in flight, or
-                                 clear an update fence no update owns any more (DIR
-                                 defaults to the installed daemon's). --abandon gives
-                                 the pending update up without restoring its snapshot
-                                 (for when the snapshot is gone): the database is kept
-                                 as it is and the previous version made current again
-  activate --version VERSION [--state-dir DIR]
-                                 point at an installed version (used by the installer);
-                                 refuses an older version, an update in flight, and a
-                                 running daemon (DIR defaults to the installed daemon's)
-  preinstall --version VERSION [--state-dir DIR]
-                                 check, changing nothing, that activate would be allowed
-  manifest --channel C --version V --min-upgrade-from V --base-url URL
-           --file TARGET=PATH... --out FILE [--rollout 1.0] [--valid-days 90]
-           [--notes-url URL]     write an unsigned release manifest (release workflow)
-
-Exit codes: 0 ok, 1 error, 2 update rolled back, 3 update aborted,
-4 refused: older than the installed version, 5 refused: oneiric is running,
-6 refused: an update is in progress or another updater runs.
-";
-
-struct Args {
-    command: String,
-    values: HashMap<String, Vec<String>>,
-    switches: Vec<String>,
+/// Apply, recover and check oneiric updates, and write release manifests.
+#[derive(Debug, Parser)]
+#[command(name = "oneiric-updater", version, after_help = EXIT_CODES)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
 }
 
-/// Flags that take no value.
-const SWITCHES: &[&str] = &["abandon"];
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Show the pointer and update records.
+    Status {
+        #[command(flatten)]
+        root: RootArg,
+    },
+    /// Verify the release manifest and report what it offers.
+    Check {
+        #[command(flatten)]
+        root: RootArg,
+        #[command(flatten)]
+        source: Source,
+    },
+    /// Download, verify and unpack a newer version.
+    Stage {
+        #[command(flatten)]
+        root: RootArg,
+        #[command(flatten)]
+        source: Source,
+    },
+    /// Switch to a staged version (trial, commit or roll back).
+    Apply(ApplyArgs),
+    /// Finish an update an earlier run left in flight, or clear an update
+    /// fence no update owns any more.
+    Recover {
+        #[command(flatten)]
+        root: RootArg,
+        /// The daemon's state directory [default: the installed daemon's].
+        #[arg(long, value_name = "DIR", value_parser = absolute)]
+        state_dir: Option<PathBuf>,
+        /// How long to wait for a trial still running to give up.
+        // Comfortably longer than a trial can live: its own commit timeout
+        // (120 s by default) only starts once it has migrated and is ready.
+        #[arg(
+            long = "trial-timeout-secs",
+            value_name = "SECS",
+            default_value = "900",
+            value_parser = secs
+        )]
+        trial_timeout: Duration,
+        /// Give the pending update up without restoring its snapshot (for
+        /// when the snapshot is gone): the database is kept as it is and the
+        /// previous version made current again.
+        #[arg(long)]
+        abandon: bool,
+    },
+    /// Point at an installed version (used by the installer). Refuses an
+    /// older version, an update in flight, and a running daemon.
+    Activate(InstalledVersion),
+    /// Check, changing nothing, that activate would be allowed.
+    Preinstall(InstalledVersion),
+    /// Write an unsigned release manifest (release workflow).
+    Manifest(ManifestArgs),
+}
 
-impl Args {
-    fn parse() -> anyhow::Result<Self> {
-        let mut raw = std::env::args().skip(1);
-        let command = raw.next().unwrap_or_else(|| "help".into());
-        let mut values: HashMap<String, Vec<String>> = HashMap::new();
-        let mut switches = Vec::new();
-        while let Some(flag) = raw.next() {
-            let Some(name) = flag.strip_prefix("--") else {
-                bail!("unexpected argument {flag:?}");
-            };
-            if SWITCHES.contains(&name) {
-                switches.push(name.to_owned());
-                continue;
-            }
-            let value = raw
-                .next()
-                .with_context(|| format!("--{name} needs a value"))?;
-            values.entry(name.to_owned()).or_default().push(value);
-        }
-        Ok(Self {
-            command,
-            values,
-            switches,
-        })
-    }
+/// `--root`, which every command but `manifest` takes.
+#[derive(Debug, Args)]
+struct RootArg {
+    /// The install root [default: the root this exe is in, else
+    /// %LOCALAPPDATA%\Programs\oneiric]. Relative paths, here and in every
+    /// other path option, are resolved against the current directory.
+    #[arg(long = "root", value_name = "DIR", value_parser = absolute)]
+    path: Option<PathBuf>,
+}
 
-    fn switch(&self, name: &str) -> bool {
-        self.switches.iter().any(|s| s == name)
-    }
+/// Where `check` and `stage` read the release manifest.
+#[derive(Debug, Args)]
+struct Source {
+    #[arg(long, default_value = "stable")]
+    channel: String,
+    /// [default: the channel's manifest on GitHub Releases]
+    #[arg(long, value_name = "URL")]
+    manifest_url: Option<String>,
+}
 
-    fn get(&self, name: &str) -> Option<&str> {
-        self.values
-            .get(name)
-            .and_then(|v| v.last())
-            .map(String::as_str)
-    }
+#[derive(Debug, Args)]
+struct ApplyArgs {
+    #[command(flatten)]
+    root: RootArg,
+    /// The staged version to switch to.
+    #[arg(long, value_name = "VERSION")]
+    to: Version,
+    /// The daemon's state directory.
+    #[arg(long, value_name = "DIR", value_parser = absolute)]
+    state_dir: PathBuf,
+    /// The address the new daemon listens on [default: the daemon's].
+    #[arg(long, value_name = "ADDR")]
+    listen: Option<String>,
+    /// The running daemon, which must exit before the update proceeds.
+    #[arg(long, value_name = "PID")]
+    wait_pid: Option<u32>,
+    /// The update id [default: VERSION-<unix seconds>].
+    #[arg(long, value_name = "ID")]
+    id: Option<String>,
+    /// How long to wait for a daemon to exit and let go of the state.
+    #[arg(
+        long = "exit-timeout-secs",
+        value_name = "SECS",
+        default_value = "60",
+        value_parser = secs
+    )]
+    exit_timeout: Duration,
+    /// How long the new daemon has to report ready.
+    #[arg(
+        long = "ready-timeout-secs",
+        value_name = "SECS",
+        default_value = "60",
+        value_parser = secs
+    )]
+    ready_timeout: Duration,
+}
 
-    fn require(&self, name: &str) -> anyhow::Result<&str> {
-        self.get(name)
-            .with_context(|| format!("{} needs --{name}", self.command))
-    }
+/// What `activate` and `preinstall` take.
+#[derive(Debug, Args)]
+struct InstalledVersion {
+    #[command(flatten)]
+    root: RootArg,
+    /// The version the installer copied.
+    #[arg(long, value_name = "VERSION")]
+    version: Version,
+    /// The daemon's state directory [default: the installed daemon's].
+    #[arg(long, value_name = "DIR", value_parser = absolute)]
+    state_dir: Option<PathBuf>,
+}
 
-    fn all(&self, name: &str) -> &[String] {
-        self.values.get(name).map_or(&[], Vec::as_slice)
-    }
+#[derive(Debug, Args)]
+struct ManifestArgs {
+    #[arg(long)]
+    channel: String,
+    #[arg(long, value_name = "VERSION")]
+    version: Version,
+    #[arg(long, value_name = "VERSION")]
+    min_upgrade_from: Version,
+    /// The URL the release's files are downloaded from.
+    #[arg(long, value_name = "URL")]
+    base_url: String,
+    /// A release file and the target it is for; repeat for each file.
+    #[arg(long = "file", value_name = "TARGET=PATH", value_parser = release_file)]
+    files: Vec<ReleaseFile>,
+    /// Where to write the manifest.
+    #[arg(long, value_name = "FILE", value_parser = absolute)]
+    out: PathBuf,
+    /// The fraction of installs offered the release.
+    #[arg(long, default_value_t = 1.0)]
+    rollout: f64,
+    /// How long the manifest stays valid.
+    #[arg(long, value_name = "DAYS", default_value_t = 90)]
+    valid_days: u64,
+    #[arg(long, value_name = "URL")]
+    notes_url: Option<String>,
+}
 
-    fn parsed<T: std::str::FromStr>(&self, name: &str, default: T) -> anyhow::Result<T>
-    where
-        T::Err: std::fmt::Display,
-    {
-        match self.get(name) {
-            None => Ok(default),
-            Some(text) => text
-                .parse()
-                .map_err(|err| anyhow::anyhow!("--{name} {text:?}: {err}")),
-        }
-    }
+/// A path option as an absolute path: relative paths mean the caller's
+/// working directory, never a daemon's.
+fn absolute(text: &str) -> std::io::Result<PathBuf> {
+    std::path::absolute(text)
+}
 
-    /// The value of `--name` as an absolute path: relative paths mean the
-    /// caller's working directory, never a daemon's.
-    fn path(&self, name: &str) -> anyhow::Result<Option<PathBuf>> {
-        self.get(name)
-            .map(|text| std::path::absolute(text).with_context(|| format!("--{name} {text:?}")))
-            .transpose()
-    }
+fn secs(text: &str) -> Result<Duration, ParseIntError> {
+    text.parse().map(Duration::from_secs)
+}
 
+fn release_file(spec: &str) -> Result<ReleaseFile, String> {
+    let (target, path) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("{spec:?} must be TARGET=PATH"))?;
+    Ok(ReleaseFile {
+        path: PathBuf::from(path),
+        target: target.to_owned(),
+    })
+}
+
+impl RootArg {
     fn root(&self) -> anyhow::Result<InstallRoot> {
-        if let Some(root) = self.path("root")? {
+        if let Some(root) = &self.path {
             return Ok(InstallRoot::new(root));
         }
         std::env::current_exe()
@@ -146,47 +224,65 @@ impl Args {
             .or_else(InstallRoot::per_user_default)
             .context("cannot find the install root; pass --root")
     }
+}
 
-    fn channel(&self) -> &str {
-        self.get("channel").unwrap_or("stable")
-    }
-
+impl Source {
     fn manifest_url(&self) -> String {
-        self.get("manifest-url")
-            .map_or_else(|| manifest_url(self.channel()), str::to_owned)
-    }
-
-    fn secs(&self, name: &str, default: u64) -> anyhow::Result<Duration> {
-        self.parsed(name, default).map(Duration::from_secs)
+        self.manifest_url
+            .clone()
+            .unwrap_or_else(|| manifest_url(&self.channel))
     }
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // Help and version go to stdout with 0. A bad command line exits 1,
+        // not clap's 2, which here means "update rolled back".
+        Err(err) => {
+            let _ = err.print();
+            return if err.use_stderr() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+    };
+    match run(cli) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("oneiric-updater: {err:#}");
-            ExitCode::from(1)
+            ExitCode::FAILURE
         }
     }
 }
 
-fn run() -> anyhow::Result<ExitCode> {
-    let args = Args::parse()?;
-    match args.command.as_str() {
-        "status" => status(&args),
-        "check" => check_cmd(&args),
-        "stage" => stage(&args),
-        "apply" => apply_cmd(&args),
-        "recover" => recover(&args),
-        "activate" => activate(&args),
-        "preinstall" => preinstall(&args),
-        "manifest" => manifest(&args),
-        "help" | "--help" | "-h" => {
-            print!("{USAGE}");
-            Ok(ExitCode::SUCCESS)
-        }
-        other => bail!("unknown command {other:?}\n\n{USAGE}"),
+fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    let Some(command) = cli.command else {
+        Cli::command().print_help()?;
+        return Ok(ExitCode::SUCCESS);
+    };
+    match command {
+        Command::Status { root } => status(&root.root()?),
+        Command::Check { root, source } => check_cmd(&root.root()?, &source),
+        Command::Stage { root, source } => stage(&root.root()?, &source),
+        Command::Apply(args) => apply_cmd(args),
+        Command::Recover {
+            root,
+            state_dir,
+            trial_timeout,
+            abandon,
+        } => recover(
+            &root.root()?,
+            RecoverOptions {
+                trial_timeout,
+                state_db: installed_state_db(state_dir),
+                abandon,
+            },
+        ),
+        Command::Activate(args) => activate(args),
+        Command::Preinstall(args) => preinstall(args),
+        Command::Manifest(args) => manifest(args),
     }
 }
 
@@ -198,8 +294,7 @@ fn current_version(root: &InstallRoot) -> anyhow::Result<Version> {
     }
 }
 
-fn status(args: &Args) -> anyhow::Result<ExitCode> {
-    let root = args.root()?;
+fn status(root: &InstallRoot) -> anyhow::Result<ExitCode> {
     println!("root: {}", root.path().display());
     match root.read_pointer()? {
         Some(pointer) => {
@@ -216,31 +311,30 @@ fn status(args: &Args) -> anyhow::Result<ExitCode> {
         .map(ToString::to_string)
         .collect();
     println!("installed: {}", installed.join(", "));
-    if let Some(record) = apply::pending(&root)? {
+    if let Some(record) = apply::pending(root)? {
         println!("pending update: {}", serde_json::to_string(&record)?);
     }
-    if let Some(record) = apply::last_update(&root)? {
+    if let Some(record) = apply::last_update(root)? {
         println!("last update: {}", serde_json::to_string(&record)?);
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn check_cmd(args: &Args) -> anyhow::Result<ExitCode> {
+fn check_cmd(root: &InstallRoot, source: &Source) -> anyhow::Result<ExitCode> {
     let key = TrustedKey::from_build()?;
-    let root = args.root()?;
-    let url = args.manifest_url();
+    let url = source.manifest_url();
     let fetcher = Fetcher::new();
     let manifest = fetcher.get_small(&url, MAX_MANIFEST_BYTES)?;
     let signature = fetcher.get_small(&signature_url(&url), MAX_SIGNATURE_BYTES)?;
     let signature = String::from_utf8(signature).context("signature is not UTF-8")?;
-    let current = current_version(&root)?;
+    let current = current_version(root)?;
     let install_id = root.install_id()?;
     let outcome = check::check(
         &manifest,
         &signature,
         &key,
         &Policy {
-            channel: args.channel(),
+            channel: &source.channel,
             current: &current,
             target: &current_target(),
             install_id: &install_id,
@@ -260,18 +354,17 @@ fn check_cmd(args: &Args) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn stage(args: &Args) -> anyhow::Result<ExitCode> {
+fn stage(root: &InstallRoot, source: &Source) -> anyhow::Result<ExitCode> {
     let key = TrustedKey::from_build()?;
-    let root = args.root()?;
-    let url = args.manifest_url();
-    let current = current_version(&root)?;
+    let url = source.manifest_url();
+    let current = current_version(root)?;
     let outcome = fetch_and_stage(
         &Fetcher::new(),
         &key,
-        &root,
+        root,
         &StageRequest {
             manifest_url: &url,
-            channel: args.channel(),
+            channel: &source.channel,
             current: &current,
             target: &current_target(),
             now: SystemTime::now(),
@@ -287,22 +380,17 @@ fn stage(args: &Args) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn apply_cmd(args: &Args) -> anyhow::Result<ExitCode> {
-    let root = args.root()?;
-    let to: Version = args.require("to")?.parse().context("--to")?;
+fn apply_cmd(args: ApplyArgs) -> anyhow::Result<ExitCode> {
+    let root = args.root.root()?;
+    let to = args.to;
     let request = ApplyRequest {
-        update_id: args
-            .get("id")
-            .map_or_else(|| format!("{to}-{}", unix_secs()), str::to_owned),
+        update_id: args.id.unwrap_or_else(|| format!("{to}-{}", unix_secs())),
         to,
-        old_daemon_pid: args.get("wait-pid").map(str::parse).transpose()?,
-        state_dir: {
-            args.require("state-dir")?;
-            args.path("state-dir")?.context("--state-dir")?
-        },
-        listen: args.get("listen").map(str::to_owned),
-        exit_timeout: args.secs("exit-timeout-secs", 60)?,
-        ready_timeout: args.secs("ready-timeout-secs", 60)?,
+        old_daemon_pid: args.wait_pid,
+        state_dir: args.state_dir,
+        listen: args.listen,
+        exit_timeout: args.exit_timeout,
+        ready_timeout: args.ready_timeout,
     };
     match apply::apply(&root, &mut SystemHost, &request)? {
         ApplyOutcome::Committed { daemon_pid } => {
@@ -338,16 +426,8 @@ fn apply_cmd(args: &Args) -> anyhow::Result<ExitCode> {
     }
 }
 
-fn recover(args: &Args) -> anyhow::Result<ExitCode> {
-    let root = args.root()?;
-    let options = RecoverOptions {
-        // Comfortably longer than a trial can live: its own commit timeout
-        // (120 s by default) only starts once it has migrated and is ready.
-        trial_timeout: args.secs("trial-timeout-secs", 900)?,
-        state_db: installed_state_db(args)?,
-        abandon: args.switch("abandon"),
-    };
-    match apply::recover(&root, &mut SystemHost, &options)? {
+fn recover(root: &InstallRoot, options: RecoverOptions) -> anyhow::Result<ExitCode> {
+    match apply::recover(root, &mut SystemHost, &options)? {
         Recovered::Nothing => println!("no update in progress"),
         Recovered::ClearedFence { update_id } => {
             println!("no update in progress; cleared the fence update {update_id} left behind")
@@ -361,12 +441,10 @@ fn recover(args: &Args) -> anyhow::Result<ExitCode> {
 
 /// The database of the daemon the installer must not disturb: `--state-dir`,
 /// or the installed daemon's default.
-fn installed_state_db(args: &Args) -> anyhow::Result<Option<PathBuf>> {
-    let dir = match args.path("state-dir")? {
-        Some(dir) => Some(dir),
-        None => oneiric_install::per_user_state_dir(),
-    };
-    Ok(dir.map(|dir| dir.join("state.sqlite")))
+fn installed_state_db(state_dir: Option<PathBuf>) -> Option<PathBuf> {
+    state_dir
+        .or_else(oneiric_install::per_user_state_dir)
+        .map(|dir| dir.join("state.sqlite"))
 }
 
 /// Report an installer refusal with its own exit code.
@@ -381,10 +459,10 @@ fn refused(err: InstallError) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::from(code))
 }
 
-fn activate(args: &Args) -> anyhow::Result<ExitCode> {
-    let root = args.root()?;
-    let version: Version = args.require("version")?.parse().context("--version")?;
-    let state_db = installed_state_db(args)?;
+fn activate(args: InstalledVersion) -> anyhow::Result<ExitCode> {
+    let root = args.root.root()?;
+    let version = args.version;
+    let state_db = installed_state_db(args.state_dir);
     let activated = match install::activate_installed(&root, &version, state_db.as_deref()) {
         Ok(done) => done,
         Err(err) => return refused(err),
@@ -399,10 +477,10 @@ fn activate(args: &Args) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn preinstall(args: &Args) -> anyhow::Result<ExitCode> {
-    let root = args.root()?;
-    let version: Version = args.require("version")?.parse().context("--version")?;
-    let state_db = installed_state_db(args)?;
+fn preinstall(args: InstalledVersion) -> anyhow::Result<ExitCode> {
+    let root = args.root.root()?;
+    let version = args.version;
+    let state_db = installed_state_db(args.state_dir);
     match install::preinstall_check(&root, &version, state_db.as_deref()) {
         Ok(stale) => {
             if let Some(update) = stale {
@@ -418,36 +496,21 @@ fn preinstall(args: &Args) -> anyhow::Result<ExitCode> {
     }
 }
 
-fn manifest(args: &Args) -> anyhow::Result<ExitCode> {
-    let mut files = Vec::new();
-    for spec in args.all("file") {
-        let (target, path) = spec
-            .split_once('=')
-            .with_context(|| format!("--file {spec:?} must be TARGET=PATH"))?;
-        files.push(ReleaseFile {
-            path: PathBuf::from(path),
-            target: target.to_owned(),
-        });
-    }
+fn manifest(args: ManifestArgs) -> anyhow::Result<ExitCode> {
     let info = ReleaseInfo {
-        channel: args.require("channel")?.to_owned(),
-        version: args.require("version")?.parse().context("--version")?,
+        channel: args.channel,
+        version: args.version,
         released_at: SystemTime::now(),
-        valid_for: Duration::from_secs(args.parsed("valid-days", 90u64)? * 86_400),
-        min_upgrade_from: args
-            .require("min-upgrade-from")?
-            .parse()
-            .context("--min-upgrade-from")?,
-        rollout: args.parsed("rollout", 1.0)?,
-        notes_url: args.get("notes-url").map(str::to_owned),
-        base_url: args.require("base-url")?.to_owned(),
+        valid_for: Duration::from_secs(args.valid_days * 86_400),
+        min_upgrade_from: args.min_upgrade_from,
+        rollout: args.rollout,
+        notes_url: args.notes_url,
+        base_url: args.base_url,
     };
-    let manifest = build_manifest(&info, &files)?;
-    args.require("out")?;
-    let out = args.path("out")?.context("--out")?;
-    std::fs::write(&out, manifest.to_json())
-        .with_context(|| format!("writing {}", out.display()))?;
-    println!("wrote {}", out.display());
+    let manifest = build_manifest(&info, &args.files)?;
+    std::fs::write(&args.out, manifest.to_json())
+        .with_context(|| format!("writing {}", args.out.display()))?;
+    println!("wrote {}", args.out.display());
     Ok(ExitCode::SUCCESS)
 }
 
@@ -455,4 +518,14 @@ fn unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_command_line_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
 }
