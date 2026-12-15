@@ -30,5 +30,5 @@ oneiric-store = { workspace = true, features = ["test-support"] }
 oneiric-core.workspace = true
 oneiric-process.workspace = true
 oneiric-update.workspace = true
-semver = "1.0.28"
-tempfile = "3.27.0"
+semver.workspace = true
+tempfile.workspace = true
