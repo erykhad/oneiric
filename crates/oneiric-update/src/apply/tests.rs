@@ -52,8 +52,14 @@ struct FakeHost {
     killed: Vec<u32>,
     detached: Vec<u32>,
     next_pid: u32,
-    /// What `available_space` answers; `None` means unknown.
+    /// What `available_space` answers; `None` means unknown. Every
+    /// directory is on one volume unless `snapshots_volume` is set.
     free_space: Option<u64>,
+    /// If set, `snapshots\` is on a volume of its own with this much free.
+    snapshots_volume: Option<u64>,
+    /// Runs right after a trial has started (and, if it does, reported
+    /// ready): a way to break something at that moment.
+    on_trial: Option<Box<dyn FnMut()>>,
     /// If set, the phase in this pending record whenever a daemon starts.
     watch_pending: Option<PathBuf>,
     phases_at_spawn: Vec<Option<Phase>>,
@@ -73,6 +79,8 @@ impl FakeHost {
             detached: Vec::new(),
             next_pid: 1000,
             free_space: None,
+            snapshots_volume: None,
+            on_trial: None,
             watch_pending: None,
             phases_at_spawn: Vec::new(),
             wait_fails: false,
@@ -87,6 +95,11 @@ impl FakeHost {
     fn trial_dir(args: &[OsString]) -> Option<PathBuf> {
         let at = args.iter().position(|a| a == "--trial-dir")?;
         args.get(at + 1).map(PathBuf::from)
+    }
+
+    fn update_id(args: &[OsString]) -> Option<String> {
+        let at = args.iter().position(|a| a == "--update-id")?;
+        args.get(at + 1).map(|a| a.to_string_lossy().into_owned())
     }
 
     fn state_db(args: &[OsString]) -> PathBuf {
@@ -158,9 +171,13 @@ impl Host for FakeHost {
             lock: None,
         };
         if trial.is_some() {
-            match DbLock::try_acquire(&Self::state_db(args)) {
-                Ok(lock) => spawned.lock = Some(lock),
-                Err(_) => {
+            let db = Self::state_db(args);
+            // Like the real daemon: only the trial of the update that fenced
+            // the state starts, and only with the lock.
+            let fenced = oneiric_store::update_fence(&db).unwrap() == Self::update_id(args);
+            match DbLock::try_acquire(&db) {
+                Ok(lock) if fenced => spawned.lock = Some(lock),
+                _ => {
                     // Like the real daemon: no lock, no start.
                     spawned.exited = true;
                     self.spawned.push(spawned);
@@ -188,6 +205,11 @@ impl Host for FakeHost {
             }
         }
         self.spawned.push(spawned);
+        if trial.is_some()
+            && let Some(hook) = self.on_trial.as_mut()
+        {
+            hook();
+        }
         Ok(FakeChild { pid })
     }
 
@@ -218,8 +240,19 @@ impl Host for FakeHost {
         self.start + self.elapsed
     }
 
-    fn available_space(&self, _dir: &Path) -> io::Result<Option<u64>> {
-        Ok(self.free_space)
+    fn available_space(&self, dir: &Path) -> io::Result<Option<FreeSpace>> {
+        if let Some(free) = self.snapshots_volume
+            && dir.ends_with("snapshots")
+        {
+            return Ok(Some(FreeSpace {
+                bytes: free,
+                volume: "D:\\".into(),
+            }));
+        }
+        Ok(self.free_space.map(|bytes| FreeSpace {
+            bytes,
+            volume: "C:\\".into(),
+        }))
     }
 
     fn sleep(&mut self, duration: Duration) {
@@ -233,6 +266,15 @@ impl Host for FakeHost {
                 s.ready_at = None;
                 Self::write_ready(&Self::trial_dir(&s.args).unwrap(), s.pid);
             }
+        }
+    }
+}
+
+impl Recovered {
+    fn finished(self) -> UpdateRecord {
+        match self {
+            Recovered::Finished(record) => *record,
+            other => panic!("expected a finished update, got {other:?}"),
         }
     }
 }
@@ -311,6 +353,40 @@ impl Fixture {
 
     fn paths(&self) -> UpdatePaths {
         UpdatePaths::new(&self.root)
+    }
+
+    fn recover(&mut self, trial_timeout: Duration) -> Result<Recovered, ApplyError> {
+        let options = RecoverOptions {
+            trial_timeout,
+            state_db: Some(self.db()),
+            abandon: false,
+        };
+        recover(&self.root, &mut self.host, &options)
+    }
+
+    fn abandon(&mut self) -> Result<Recovered, ApplyError> {
+        let options = RecoverOptions {
+            trial_timeout: Duration::from_secs(1),
+            state_db: Some(self.db()),
+            abandon: true,
+        };
+        recover(&self.root, &mut self.host, &options)
+    }
+
+    fn db(&self) -> PathBuf {
+        self.state_dir.join("state.sqlite")
+    }
+
+    fn fence(&self) -> Option<String> {
+        oneiric_store::update_fence(&self.db()).unwrap()
+    }
+
+    /// The user works on the state: one more event.
+    fn work(&self, id: u64) {
+        Store::open(&self.db())
+            .unwrap()
+            .append(Timestamp::from_millis(id), &[created(id)])
+            .unwrap();
     }
 
     fn rolled_back(&self) -> String {
@@ -571,6 +647,7 @@ fn another_update_in_flight_blocks_a_new_one() {
         state_db: f.state_dir.join("state.sqlite"),
         snapshot: Snapshot::NotTaken,
         phase: Phase::WaitingForOldDaemon,
+        run: "r0".into(),
     };
     std::fs::create_dir_all(f.root.updates_dir()).unwrap();
     save_record(&f.paths().pending(), &other).unwrap();
@@ -579,8 +656,8 @@ fn another_update_in_flight_blocks_a_new_one() {
 }
 
 /// Leave an update as an updater that died during the trial would: pending
-/// record in the trial phase, snapshot taken, state changed, pointer maybe
-/// switched.
+/// record in the trial phase, state fenced for it, snapshot taken, state
+/// changed, pointer maybe switched, commit maybe written.
 fn interrupted_during_trial(f: &mut Fixture, pointer_switched: bool, committed: bool) {
     std::fs::create_dir_all(f.paths().snapshots()).unwrap();
     std::fs::create_dir_all(f.paths().trial_dir("u1")).unwrap();
@@ -598,8 +675,12 @@ fn interrupted_during_trial(f: &mut Fixture, pointer_switched: bool, committed: 
         f.root.activate(&v("0.2.0")).unwrap();
     }
     if committed {
-        std::fs::write(f.paths().trial_dir("u1").join(COMMIT_FILE), b"u1").unwrap();
+        std::fs::write(f.paths().trial_dir("u1").join(COMMIT_FILE), b"run-1").unwrap();
     }
+    DbLock::try_acquire(&f.db())
+        .unwrap()
+        .fence_for_update("u1")
+        .unwrap();
     let record = UpdateRecord {
         id: "u1".into(),
         from: v("0.1.0"),
@@ -610,6 +691,7 @@ fn interrupted_during_trial(f: &mut Fixture, pointer_switched: bool, committed: 
             path: f.paths().snapshot("u1"),
         },
         phase: Phase::Trial { pid: 777 },
+        run: "run-1".into(),
     };
     save_record(&f.paths().pending(), &record).unwrap();
 }
@@ -618,9 +700,7 @@ fn interrupted_during_trial(f: &mut Fixture, pointer_switched: bool, committed: 
 fn recovery_rolls_back_an_uncommitted_trial() {
     let mut f = Fixture::new();
     interrupted_during_trial(&mut f, true, false);
-    let record = recover(&f.root, &mut f.host, Duration::from_secs(90))
-        .unwrap()
-        .unwrap();
+    let record = f.recover(Duration::from_secs(90)).unwrap().finished();
     assert!(matches!(record.phase, Phase::RolledBack { .. }));
     assert_eq!(f.current(), v("0.1.0"));
     assert_eq!(f.events(), 1);
@@ -632,9 +712,7 @@ fn recovery_rolls_back_an_uncommitted_trial() {
 fn recovery_keeps_a_committed_update() {
     let mut f = Fixture::new();
     interrupted_during_trial(&mut f, true, true);
-    let record = recover(&f.root, &mut f.host, Duration::from_secs(90))
-        .unwrap()
-        .unwrap();
+    let record = f.recover(Duration::from_secs(90)).unwrap().finished();
     assert_eq!(record.phase, Phase::Committed);
     assert_eq!(f.current(), v("0.2.0"));
     assert_eq!(f.events(), 2);
@@ -648,8 +726,8 @@ fn recovery_waits_for_a_live_trial_instead_of_restoring_under_it() {
     // The live trial holds the database lock.
     let _trial = hold_lock(&f.state_dir.join("state.sqlite.lock"));
     assert!(matches!(
-        recover(&f.root, &mut f.host, Duration::from_secs(90)),
-        Err(ApplyError::InFlight(_))
+        f.recover(Duration::from_secs(90)),
+        Err(ApplyError::StateBusy(_))
     ));
     assert!(pending(&f.root).unwrap().is_some());
     assert_eq!(f.events(), 2, "nothing restored under a live daemon");
@@ -659,8 +737,8 @@ fn recovery_waits_for_a_live_trial_instead_of_restoring_under_it() {
 fn recovery_with_nothing_pending_does_nothing() {
     let mut f = Fixture::new();
     assert_eq!(
-        recover(&f.root, &mut f.host, Duration::from_secs(1)).unwrap(),
-        None
+        f.recover(Duration::from_secs(1)).unwrap(),
+        Recovered::Nothing
     );
 }
 
@@ -777,9 +855,7 @@ fn recovery_never_repeats_a_finished_rollback() {
     save_record(&f.paths().pending(), &record).unwrap();
     assert_eq!(f.events(), 2);
 
-    let recovered = recover(&f.root, &mut f.host, Duration::from_secs(1))
-        .unwrap()
-        .unwrap();
+    let recovered = f.recover(Duration::from_secs(1)).unwrap().finished();
 
     assert!(matches!(recovered.phase, Phase::RolledBack { .. }));
     assert_eq!(f.events(), 2, "recover restored the snapshot again");
@@ -792,7 +868,7 @@ fn recovery_refuses_while_another_updater_runs() {
     interrupted_during_trial(&mut f, false, false);
     let _held = hold_lock(&f.root.updates_dir().join("update.lock"));
     assert!(matches!(
-        recover(&f.root, &mut f.host, Duration::from_secs(1)),
+        f.recover(Duration::from_secs(1)),
         Err(ApplyError::Busy)
     ));
     assert_eq!(f.events(), 2);
@@ -844,8 +920,8 @@ fn recovery_does_not_trust_an_exited_pid_while_the_state_is_held() {
     f.host.foreign_exits.insert(777, true);
     let _trial = hold_lock(&f.state_dir.join("state.sqlite.lock"));
     assert!(matches!(
-        recover(&f.root, &mut f.host, Duration::from_secs(2)),
-        Err(ApplyError::InFlight(_))
+        f.recover(Duration::from_secs(2)),
+        Err(ApplyError::StateBusy(_))
     ));
     assert_eq!(f.events(), 2, "restored under a live trial");
 }
@@ -910,9 +986,7 @@ fn a_restore_that_fails_keeps_the_update_pending_for_recovery() {
 
     // Once the obstacle is gone, recovery finishes the rollback.
     std::fs::remove_dir_all(&blocker).unwrap();
-    let record = recover(&f.root, &mut f.host, Duration::from_secs(1))
-        .unwrap()
-        .unwrap();
+    let record = f.recover(Duration::from_secs(1)).unwrap().finished();
     assert!(matches!(record.phase, Phase::RolledBack { .. }));
     assert_eq!(f.events(), 1);
     assert_eq!(
@@ -956,4 +1030,418 @@ fn a_failed_pid_wait_is_fine_once_the_state_is_free() {
     let mut f = Fixture::new();
     f.host.wait_fails = true;
     assert!(matches!(f.apply().unwrap(), ApplyOutcome::Committed { .. }));
+}
+
+// ---- Re-review findings: each test reproduces one bug first. ----
+
+/// Finding 1: the updater died after recording the snapshot but before
+/// fencing the state (the order a previous build used). Nothing kept a
+/// normal daemon off the state, and the user worked on it. Restoring the
+/// snapshot now would throw that work away.
+#[test]
+fn recovery_keeps_work_done_on_a_state_that_was_never_fenced() {
+    let mut f = Fixture::new();
+    std::fs::create_dir_all(f.paths().snapshots()).unwrap();
+    DbLock::try_acquire(&f.db())
+        .unwrap()
+        .snapshot(&f.paths().snapshot("u1"))
+        .unwrap();
+    let record = UpdateRecord {
+        id: "u1".into(),
+        from: v("0.1.0"),
+        from_previous: None,
+        to: v("0.2.0"),
+        state_db: f.db(),
+        snapshot: Snapshot::Taken {
+            path: f.paths().snapshot("u1"),
+        },
+        phase: Phase::Snapshotted,
+        run: "run-1".into(),
+    };
+    save_record(&f.paths().pending(), &record).unwrap();
+    f.work(2);
+
+    let record = f.recover(Duration::from_secs(1)).unwrap().finished();
+
+    assert_eq!(f.events(), 2, "recover restored over the user's work");
+    assert!(matches!(record.phase, Phase::Aborted { .. }), "{record:?}");
+    assert_eq!(f.current(), v("0.1.0"));
+    assert_eq!(pending(&f.root).unwrap(), None);
+}
+
+/// Finding 1, the same for a trial: without this update's fence, a daemon
+/// other than the trial may have run, so the database is kept.
+#[test]
+fn recovery_keeps_the_database_when_the_fence_names_no_update_of_ours() {
+    let mut f = Fixture::new();
+    interrupted_during_trial(&mut f, true, false);
+    oneiric_store::lift_update_fence(&f.db()).unwrap();
+    f.work(4);
+
+    let record = f.recover(Duration::from_secs(1)).unwrap().finished();
+
+    assert_eq!(f.events(), 3);
+    assert!(
+        matches!(record.phase, Phase::Abandoned { .. }),
+        "{record:?}"
+    );
+    assert_eq!(
+        f.current(),
+        v("0.1.0"),
+        "the uncommitted version stays current"
+    );
+}
+
+#[test]
+fn recovery_lifts_a_fence_raised_before_the_snapshot_was_recorded() {
+    let mut f = Fixture::new();
+    let record = UpdateRecord {
+        id: "u1".into(),
+        from: v("0.1.0"),
+        from_previous: None,
+        to: v("0.2.0"),
+        state_db: f.db(),
+        snapshot: Snapshot::NotTaken,
+        phase: Phase::WaitingForOldDaemon,
+        run: "run-1".into(),
+    };
+    std::fs::create_dir_all(f.root.updates_dir()).unwrap();
+    save_record(&f.paths().pending(), &record).unwrap();
+    DbLock::try_acquire(&f.db())
+        .unwrap()
+        .fence_for_update("u1")
+        .unwrap();
+
+    let record = f.recover(Duration::from_secs(1)).unwrap().finished();
+
+    assert!(matches!(record.phase, Phase::Aborted { .. }), "{record:?}");
+    assert_eq!(f.fence(), None);
+    assert_eq!(f.events(), 1);
+}
+
+/// Replace the fence with something that cannot be removed as a file.
+fn make_fence_stuck(db: &Path) {
+    let fence = oneiric_store::fence_path(db);
+    std::fs::remove_file(&fence).unwrap();
+    std::fs::create_dir_all(fence.join("stuck")).unwrap();
+}
+
+fn unstick_fence(db: &Path) {
+    std::fs::remove_dir_all(oneiric_store::fence_path(db)).unwrap();
+}
+
+/// Finding 2: a commit whose fence cannot be lifted is not finished: the
+/// next normal daemon would refuse to start, and nothing would say why.
+#[test]
+fn a_commit_whose_fence_cannot_be_lifted_stays_pending() {
+    let mut f = Fixture::new();
+    let db = f.db();
+    f.host.on_trial = Some(Box::new(move || make_fence_stuck(&db)));
+
+    let err = f.apply().unwrap_err();
+
+    assert!(matches!(err, ApplyError::Unfinished { .. }), "{err}");
+    let record = pending(&f.root).unwrap().expect("the update stays pending");
+    assert_eq!(record.phase, Phase::Committed);
+    assert_eq!(f.current(), v("0.2.0"));
+
+    unstick_fence(&f.db());
+    let record = f.recover(Duration::from_secs(1)).unwrap().finished();
+    assert_eq!(record.phase, Phase::Committed);
+    assert_eq!(f.fence(), None);
+    assert_eq!(pending(&f.root).unwrap(), None);
+}
+
+/// Finding 2: a rollback whose fence cannot be lifted must not start the
+/// old daemon (it would exit at once) or report success.
+#[test]
+fn a_rollback_whose_fence_cannot_be_lifted_starts_nothing() {
+    let mut f = Fixture::new();
+    f.host.daemon(&f.root, &v("0.2.0"), Behaviour::ExitsEarly);
+    let db = f.db();
+    f.host.on_trial = Some(Box::new(move || make_fence_stuck(&db)));
+
+    let err = f.apply().unwrap_err();
+
+    assert!(matches!(err, ApplyError::Unfinished { .. }), "{err}");
+    assert_eq!(f.host.spawned.len(), 1, "the old daemon was started");
+    let record = pending(&f.root).unwrap().expect("the update stays pending");
+    assert!(matches!(record.phase, Phase::RolledBack { .. }));
+    assert_eq!(f.events(), 1);
+
+    unstick_fence(&f.db());
+    let record = f.recover(Duration::from_secs(1)).unwrap().finished();
+    assert!(matches!(record.phase, Phase::RolledBack { .. }));
+    assert_eq!(f.events(), 1, "restored only once");
+    assert_eq!(f.fence(), None);
+}
+
+/// Finding 2: a fence that no pending update owns (its updater died after
+/// recording the commit, or uninstall removed the records) blocked the
+/// daemon for good, and `recover` said "no update in progress".
+#[test]
+fn recovery_clears_a_fence_no_update_owns() {
+    let mut f = Fixture::new();
+    DbLock::try_acquire(&f.db())
+        .unwrap()
+        .fence_for_update("u-crashed")
+        .unwrap();
+
+    assert_eq!(
+        f.recover(Duration::from_secs(1)).unwrap(),
+        Recovered::ClearedFence {
+            update_id: "u-crashed".into()
+        }
+    );
+    assert_eq!(f.fence(), None);
+    assert_eq!(f.events(), 1);
+}
+
+#[test]
+fn recovery_leaves_a_stale_fence_alone_while_a_daemon_holds_the_state() {
+    let mut f = Fixture::new();
+    DbLock::try_acquire(&f.db())
+        .unwrap()
+        .fence_for_update("u-crashed")
+        .unwrap();
+    let _daemon = DbLock::try_acquire(&f.db()).unwrap();
+    assert!(matches!(
+        f.recover(Duration::from_secs(1)),
+        Err(ApplyError::StateBusy(_))
+    ));
+    assert_eq!(f.fence().as_deref(), Some("u-crashed"));
+}
+
+/// Finding 3: an id that a committed update used is single-use; its trial
+/// directory (with its commit file) and snapshot belong to that update.
+#[test]
+fn the_id_of_the_last_committed_update_cannot_be_reused() {
+    let mut f = Fixture::new();
+    f.apply().unwrap();
+    install_fake_version(&f.root, "0.3.0");
+    let mut request = f.request();
+    request.to = v("0.3.0");
+    request.old_daemon_pid = None;
+
+    let err = apply(&f.root, &mut f.host, &request).unwrap_err();
+
+    assert!(
+        matches!(&err, ApplyError::IdUsed(id) if id == "u1"),
+        "{err}"
+    );
+    assert_eq!(f.current(), v("0.2.0"));
+    assert!(f.paths().snapshot("u1").exists(), "the backup was deleted");
+}
+
+/// Finding 3: a commit file an earlier run left must not make `recover`
+/// believe an update that never started its trial was committed.
+#[test]
+fn recovery_does_not_trust_a_commit_file_before_the_trial() {
+    let mut f = Fixture::new();
+    std::fs::create_dir_all(f.paths().trial_dir("u1")).unwrap();
+    std::fs::write(f.paths().trial_dir("u1").join(COMMIT_FILE), b"run-0").unwrap();
+    let record = UpdateRecord {
+        id: "u1".into(),
+        from: v("0.1.0"),
+        from_previous: None,
+        to: v("0.2.0"),
+        state_db: f.db(),
+        snapshot: Snapshot::NotTaken,
+        phase: Phase::WaitingForOldDaemon,
+        run: "run-1".into(),
+    };
+    save_record(&f.paths().pending(), &record).unwrap();
+
+    let record = f.recover(Duration::from_secs(1)).unwrap().finished();
+
+    assert!(matches!(record.phase, Phase::Aborted { .. }), "{record:?}");
+    assert_eq!(f.current(), v("0.1.0"));
+}
+
+#[test]
+fn recovery_trusts_only_a_commit_from_this_run() {
+    let mut f = Fixture::new();
+    interrupted_during_trial(&mut f, false, false);
+    std::fs::write(f.paths().trial_dir("u1").join(COMMIT_FILE), b"run-0").unwrap();
+
+    let record = f.recover(Duration::from_secs(1)).unwrap().finished();
+
+    assert!(
+        matches!(record.phase, Phase::RolledBack { .. }),
+        "{record:?}"
+    );
+    assert_eq!(f.current(), v("0.1.0"));
+    assert_eq!(f.events(), 1);
+}
+
+#[test]
+fn a_stale_trial_dir_is_cleared_before_the_update_is_recorded() {
+    let mut f = Fixture::new();
+    std::fs::create_dir_all(f.paths().trial_dir("u1")).unwrap();
+    std::fs::write(f.paths().trial_dir("u1").join(COMMIT_FILE), b"run-0").unwrap();
+    // The update aborts before its trial would have cleared the directory.
+    f.host.foreign_exits.insert(OLD_PID, false);
+    assert!(matches!(f.apply().unwrap(), ApplyOutcome::Aborted { .. }));
+    assert!(!f.paths().trial_dir("u1").join(COMMIT_FILE).exists());
+}
+
+/// Finding 6: a rollback that cannot put the old version back is not a
+/// rollback: it stays pending and fenced, and starts nothing.
+#[test]
+fn a_rollback_that_cannot_restore_the_pointer_stays_pending() {
+    let mut f = Fixture::new();
+    let root = f.root.clone();
+    f.host.on_trial = Some(Box::new(move || {
+        // Something else moved the pointer, and it can no longer be written.
+        root.write_pointer(&Pointer {
+            current: v("0.1.0"),
+            previous: Some(v("0.0.1")),
+        })
+        .unwrap();
+        let mut blocker = root.pointer_path().into_os_string();
+        blocker.push(".tmp");
+        std::fs::create_dir_all(PathBuf::from(blocker).join("x")).unwrap();
+    }));
+
+    let err = f.apply().unwrap_err();
+
+    assert!(
+        matches!(err, ApplyError::RollbackIncomplete { .. }),
+        "{err}"
+    );
+    let record = pending(&f.root).unwrap().expect("the update stays pending");
+    assert!(!record.phase.is_final(), "{record:?}");
+    assert_eq!(f.fence().as_deref(), Some("u1"));
+    assert_eq!(f.host.spawned.len(), 1, "the old daemon was started");
+}
+
+/// Finding 7: on one volume the snapshot and the restore's staging copy
+/// both need room; each check alone undercounted by a whole database.
+#[test]
+fn one_volume_needs_room_for_the_snapshot_and_the_restore_copy() {
+    let mut f = Fixture::new();
+    let footprint = DbLock::try_acquire(&f.db()).unwrap().footprint();
+    f.host.free_space = Some(2 * footprint + SPACE_MARGIN - 1);
+    let outcome = f.apply().unwrap();
+    let ApplyOutcome::Aborted { reason, .. } = outcome else {
+        panic!("expected an abort, got {outcome:?}");
+    };
+    assert!(reason.contains("space"), "{reason}");
+    assert_eq!(f.current(), v("0.1.0"));
+}
+
+#[test]
+fn one_volume_with_room_for_both_copies_is_enough() {
+    let mut f = Fixture::new();
+    let footprint = DbLock::try_acquire(&f.db()).unwrap().footprint();
+    f.host.free_space = Some(2 * footprint + SPACE_MARGIN);
+    assert!(matches!(f.apply().unwrap(), ApplyOutcome::Committed { .. }));
+}
+
+#[test]
+fn separate_volumes_each_need_room_for_one_copy() {
+    let mut f = Fixture::new();
+    let footprint = DbLock::try_acquire(&f.db()).unwrap().footprint();
+    f.host.free_space = Some(footprint + SPACE_MARGIN);
+    f.host.snapshots_volume = Some(footprint + SPACE_MARGIN);
+    assert!(matches!(f.apply().unwrap(), ApplyOutcome::Committed { .. }));
+
+    let mut f = Fixture::new();
+    f.host.free_space = Some(footprint + SPACE_MARGIN);
+    f.host.snapshots_volume = Some(footprint + SPACE_MARGIN - 1);
+    assert!(matches!(f.apply().unwrap(), ApplyOutcome::Aborted { .. }));
+}
+
+/// Finding 9: the pointer is read only under the updater lock, so a check
+/// against it cannot be stale. While another updater runs, nothing is
+/// decided from it.
+#[test]
+fn the_pointer_is_read_only_under_the_updater_lock() {
+    let mut f = Fixture::new();
+    let _held = hold_lock(&f.root.updates_dir().join("update.lock"));
+    let mut request = f.request();
+    request.to = v("0.1.0");
+    assert!(matches!(
+        apply(&f.root, &mut f.host, &request),
+        Err(ApplyError::Busy)
+    ));
+}
+
+/// Finding 11: when `recover` cannot take the state, it says why, rather
+/// than telling the user to run `recover`.
+#[test]
+fn recovery_that_cannot_take_the_state_says_why() {
+    let mut f = Fixture::new();
+    interrupted_during_trial(&mut f, false, false);
+    let _trial = hold_lock(&DbLock::lock_path(&f.db()));
+    let err = f.recover(Duration::from_secs(1)).unwrap_err();
+    let text = err.to_string();
+    assert!(!text.contains("recover` first"), "{text}");
+    assert!(text.contains("still holds"), "{text}");
+}
+
+/// Finding 11: with the snapshot gone, a rollback can never finish; the
+/// user can give the update up explicitly and keep the database.
+#[test]
+fn an_update_whose_snapshot_is_gone_can_be_abandoned() {
+    let mut f = Fixture::new();
+    interrupted_during_trial(&mut f, true, false);
+    std::fs::remove_file(f.paths().snapshot("u1")).unwrap();
+    assert!(matches!(
+        f.recover(Duration::from_secs(1)),
+        Err(ApplyError::RollbackIncomplete { .. })
+    ));
+
+    let record = f.abandon().unwrap().finished();
+
+    assert!(
+        matches!(record.phase, Phase::Abandoned { .. }),
+        "{record:?}"
+    );
+    assert_eq!(f.events(), 2, "the database is kept as it is");
+    assert_eq!(f.current(), v("0.1.0"));
+    assert_eq!(f.fence(), None);
+    assert_eq!(pending(&f.root).unwrap(), None);
+}
+
+#[test]
+fn abandoning_waits_for_no_daemon_but_needs_the_state() {
+    let mut f = Fixture::new();
+    interrupted_during_trial(&mut f, false, false);
+    let _trial = hold_lock(&DbLock::lock_path(&f.db()));
+    assert!(matches!(f.abandon(), Err(ApplyError::StateBusy(_))));
+    assert!(pending(&f.root).unwrap().is_some());
+}
+
+/// An earlier run of the same id fenced the state and died; this run
+/// cannot take the state and aborts. The fence must not outlive the
+/// update, or the daemon stays blocked with nothing pending.
+#[test]
+fn an_abort_lifts_a_fence_an_earlier_run_of_the_same_id_left() {
+    let mut f = Fixture::new();
+    DbLock::try_acquire(&f.db())
+        .unwrap()
+        .fence_for_update("u1")
+        .unwrap();
+    let _held = hold_lock(&DbLock::lock_path(&f.db()));
+    let mut request = f.request();
+    request.exit_timeout = Duration::from_secs(1);
+    let outcome = apply(&f.root, &mut f.host, &request).unwrap();
+    assert!(
+        matches!(outcome, ApplyOutcome::Aborted { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(f.fence(), None);
+}
+
+#[test]
+fn an_abort_leaves_another_updates_fence_alone() {
+    let mut f = Fixture::new();
+    DbLock::try_acquire(&f.db())
+        .unwrap()
+        .fence_for_update("other")
+        .unwrap();
+    f.host.foreign_exits.insert(OLD_PID, false);
+    assert!(matches!(f.apply().unwrap(), ApplyOutcome::Aborted { .. }));
+    assert_eq!(f.fence().as_deref(), Some("other"));
 }

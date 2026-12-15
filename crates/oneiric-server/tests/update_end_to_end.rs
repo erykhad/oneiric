@@ -15,7 +15,8 @@ use oneiric_core::{Event, ThreadId, Timestamp};
 use oneiric_process::{Child, Output, Spawn};
 use oneiric_store::Store;
 use oneiric_update::apply::{
-    self, ApplyError, ApplyOutcome, ApplyRequest, Host, Phase, Snapshot, SystemHost,
+    self, ApplyError, ApplyOutcome, ApplyRequest, FreeSpace, Host, Phase, RecoverOptions,
+    Recovered, Snapshot, SystemHost, UpdatePaths, UpdateRecord,
 };
 use oneiric_update::layout::{APP, DAEMON, InstallRoot, UPDATER, exe};
 use semver::Version;
@@ -68,7 +69,7 @@ impl Host for KeepingHost {
         std::thread::sleep(duration);
     }
 
-    fn available_space(&self, dir: &Path) -> std::io::Result<Option<u64>> {
+    fn available_space(&self, dir: &Path) -> std::io::Result<Option<FreeSpace>> {
         SystemHost.available_space(dir)
     }
 }
@@ -398,5 +399,104 @@ fn a_version_that_cannot_replay_the_log_is_rolled_back() {
     assert_eq!(
         setup.root.read_pointer().unwrap().unwrap().current,
         v("0.1.0")
+    );
+}
+
+/// Start a normal daemon of `version` and say whether it serves.
+fn normal_daemon_serves(setup: &Setup, version: &str, log: &str) -> (Child, bool) {
+    let child = Spawn::background(setup.root.program(&v(version), DAEMON))
+        .args([
+            "--state-dir",
+            setup.state_dir.to_str().unwrap(),
+            "--listen",
+            &setup.listen,
+        ])
+        .output(Output::AppendTo(setup.state_dir.join(log)))
+        .start()
+        .unwrap();
+    let serves = answers(&setup.listen);
+    (child, serves)
+}
+
+/// Re-review finding 1: an updater that died after recording the snapshot
+/// but before fencing the state (as an earlier build could) left nothing
+/// to stop a normal daemon. The user's work since must survive `recover`.
+#[test]
+fn work_done_after_a_crash_before_the_fence_survives_recovery() {
+    let mut setup = setup();
+    stop_old_daemon_now(&mut setup);
+    let db = setup.state_dir.join("state.sqlite");
+    let paths = UpdatePaths::new(&setup.root);
+    std::fs::create_dir_all(paths.snapshots()).unwrap();
+    oneiric_store::DbLock::try_acquire(&db)
+        .unwrap()
+        .snapshot(&paths.snapshot("u1"))
+        .unwrap();
+    let record = UpdateRecord {
+        id: "u1".into(),
+        from: v("0.1.0"),
+        from_previous: None,
+        to: v("0.2.0"),
+        state_db: db.clone(),
+        snapshot: Snapshot::Taken {
+            path: paths.snapshot("u1"),
+        },
+        phase: Phase::Snapshotted,
+        run: "run-1".into(),
+    };
+    std::fs::write(paths.pending(), serde_json::to_vec(&record).unwrap()).unwrap();
+
+    // The user starts oneiric again; nothing fences the state.
+    let (daemon, serves) = normal_daemon_serves(&setup, "0.1.0", "again.log");
+    daemon.kill().unwrap();
+    assert!(serves);
+    let before = events(&setup.state_dir);
+    Store::open(&db)
+        .unwrap()
+        .append(Timestamp::from_millis(7), &[created(7)])
+        .unwrap();
+
+    let options = RecoverOptions {
+        trial_timeout: PATIENCE,
+        state_db: Some(db),
+        abandon: false,
+    };
+    let recovered = apply::recover(&setup.root, &mut SystemHost, &options).unwrap();
+
+    assert!(
+        matches!(&recovered, Recovered::Finished(r) if matches!(r.phase, Phase::Aborted { .. })),
+        "{recovered:?}"
+    );
+    assert_eq!(events(&setup.state_dir), before + 1, "the work was lost");
+    let (daemon, serves) = normal_daemon_serves(&setup, "0.1.0", "after.log");
+    daemon.kill().unwrap();
+    assert!(serves, "the daemon does not start after recovery");
+}
+
+/// Re-review finding 3: reusing the id of a committed update would let
+/// `recover` trust that update's commit file for a later one.
+#[test]
+fn the_id_of_a_committed_update_cannot_be_used_again() {
+    let mut setup = setup();
+    let old_pid = stop_old_daemon_now(&mut setup);
+    let mut host = KeepingHost { kept: Vec::new() };
+    let outcome = apply::apply(&setup.root, &mut host, &setup.request(old_pid)).unwrap();
+    assert!(matches!(outcome, ApplyOutcome::Committed { .. }));
+    install(&setup.root, "0.3.0");
+    let new_pid = host.kept[0].pid();
+    let mut request = setup.request(new_pid);
+    request.to = v("0.3.0");
+    request.exit_timeout = Duration::from_secs(1);
+
+    let err = apply::apply(&setup.root, &mut host, &request).unwrap_err();
+
+    assert!(
+        matches!(&err, ApplyError::IdUsed(id) if id == "e2e"),
+        "{err}"
+    );
+    assert!(answers(&setup.listen), "the committed daemon was disturbed");
+    assert_eq!(
+        setup.root.read_pointer().unwrap().unwrap().current,
+        v("0.2.0")
     );
 }

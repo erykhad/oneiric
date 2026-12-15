@@ -1,6 +1,7 @@
 //! What the installer may do: switch the pointer to the version it just
 //! copied, but never to an older version, never while an update is in
-//! flight, and never under a running daemon.
+//! flight, and never under a running daemon. A fence that no update owns
+//! any more (see [`crate::apply::recover`]) is lifted on the way.
 //!
 //! The installer's path has no snapshot and no trial: the new version's
 //! daemon migrates the database the first time it starts. That is the
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 use oneiric_store::{DbLock, StoreError};
 use semver::Version;
 
-use crate::apply::{ApplyError, UpdatePaths, UpdaterLock, pending};
+use crate::apply::{ApplyError, UpdaterLock, pending};
 use crate::layout::{InstallRoot, LayoutError, Pointer};
 
 /// Why the installer must not switch versions now.
@@ -48,40 +49,67 @@ impl From<ApplyError> for InstallError {
 
 /// Check, changing nothing, that installing `version` is allowed. `state_db`
 /// is the installed daemon's database; a held lock on it means a daemon is
-/// running.
+/// running. Returns the update a fence on it names, if no update owns that
+/// fence any more: activating will lift it.
 pub fn preinstall_check(
     root: &InstallRoot,
     version: &Version,
     state_db: Option<&Path>,
-) -> Result<(), InstallError> {
+) -> Result<Option<String>, InstallError> {
     refuse_downgrade(root, version)?;
-    if UpdatePaths::new(root).pending().exists() {
-        let _lock = UpdaterLock::acquire(root)?;
-        if let Some(record) = pending(root)? {
-            return Err(InstallError::UpdateInFlight(record.id));
-        }
+    let _updater = UpdaterLock::acquire(root)?;
+    if let Some(record) = pending(root)? {
+        return Err(InstallError::UpdateInFlight(record.id));
     }
-    drop(lock_daemon_state(state_db)?);
-    Ok(())
+    let daemon = lock_daemon_state(state_db)?;
+    let stale = match &daemon {
+        Some(lock) => oneiric_store::update_fence(lock.db()).map_err(InstallError::Store)?,
+        None => None,
+    };
+    Ok(stale)
+}
+
+/// What [`activate_installed`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Activated {
+    pub pointer: Pointer,
+    /// Versions pruned.
+    pub removed: Vec<Version>,
+    /// The update whose leftover fence was lifted, if one was.
+    pub cleared_fence: Option<String>,
 }
 
 /// Make the installed `version` current (the old current becomes previous)
 /// and prune older versions, holding the updater lock and the daemon's
-/// database lock while the pointer changes.
+/// database lock while the pointer changes. A fence on the database is
+/// lifted: with no update pending (checked under the updater lock) and no
+/// daemon running (the database lock), no update owns it, and it would
+/// keep the daemon from starting.
 pub fn activate_installed(
     root: &InstallRoot,
     version: &Version,
     state_db: Option<&Path>,
-) -> Result<(Pointer, Vec<Version>), InstallError> {
+) -> Result<Activated, InstallError> {
     let _updater = UpdaterLock::acquire(root)?;
     if let Some(record) = pending(root)? {
         return Err(InstallError::UpdateInFlight(record.id));
     }
     refuse_downgrade(root, version)?;
-    let _daemon = lock_daemon_state(state_db)?;
+    let daemon = lock_daemon_state(state_db)?;
+    let mut cleared_fence = None;
+    if let Some(lock) = &daemon
+        && let Some(update) = oneiric_store::update_fence(lock.db()).map_err(InstallError::Store)?
+    {
+        oneiric_store::lift_update_fence(lock.db()).map_err(InstallError::Store)?;
+        cleared_fence = Some(update);
+    }
     let pointer = root.activate(version)?;
     let removed = root.prune(&[])?;
-    Ok((pointer, removed))
+    Ok(Activated {
+        pointer,
+        removed,
+        cleared_fence,
+    })
 }
 
 fn refuse_downgrade(root: &InstallRoot, version: &Version) -> Result<(), InstallError> {
@@ -176,7 +204,9 @@ mod tests {
         install_fake_version(&f.root, "0.3.0");
         preinstall_check(&f.root, &v("0.2.0"), Some(&f.db)).unwrap();
         preinstall_check(&f.root, &v("0.3.0"), Some(&f.db)).unwrap();
-        let (pointer, _) = activate_installed(&f.root, &v("0.3.0"), Some(&f.db)).unwrap();
+        let pointer = activate_installed(&f.root, &v("0.3.0"), Some(&f.db))
+            .unwrap()
+            .pointer;
         assert_eq!(pointer.current, v("0.3.0"));
         assert_eq!(pointer.previous, Some(v("0.2.0")));
     }
@@ -196,7 +226,7 @@ mod tests {
     fn an_update_in_flight_blocks_the_installer() {
         let f = fixture();
         install_fake_version(&f.root, "0.3.0");
-        let paths = UpdatePaths::new(&f.root);
+        let paths = crate::apply::UpdatePaths::new(&f.root);
         std::fs::create_dir_all(paths.pending().parent().unwrap()).unwrap();
         std::fs::write(
             paths.pending(),
@@ -211,5 +241,46 @@ mod tests {
             activate_installed(&f.root, &v("0.3.0"), Some(&f.db)),
             Err(InstallError::UpdateInFlight(_))
         ));
+    }
+
+    /// Re-review finding 2: a fence no update owns kept the daemon from
+    /// starting for good, and setup said nothing about it.
+    #[test]
+    fn activating_lifts_a_fence_no_update_owns() {
+        let f = fixture();
+        install_fake_version(&f.root, "0.3.0");
+        DbLock::try_acquire(&f.db)
+            .unwrap()
+            .fence_for_update("u-crashed")
+            .unwrap();
+        assert_eq!(
+            preinstall_check(&f.root, &v("0.3.0"), Some(&f.db)).unwrap(),
+            Some("u-crashed".to_owned())
+        );
+        let activated = activate_installed(&f.root, &v("0.3.0"), Some(&f.db)).unwrap();
+        assert_eq!(activated.cleared_fence.as_deref(), Some("u-crashed"));
+        assert_eq!(oneiric_store::update_fence(&f.db).unwrap(), None);
+    }
+
+    #[test]
+    fn a_fence_stays_while_its_update_is_pending() {
+        let f = fixture();
+        install_fake_version(&f.root, "0.3.0");
+        DbLock::try_acquire(&f.db)
+            .unwrap()
+            .fence_for_update("u9")
+            .unwrap();
+        let paths = crate::apply::UpdatePaths::new(&f.root);
+        std::fs::create_dir_all(paths.pending().parent().unwrap()).unwrap();
+        std::fs::write(
+            paths.pending(),
+            br#"{"id":"u9","from":"0.2.0","to":"0.3.0","state_db":"x","phase":{"phase":"snapshotted"}}"#,
+        )
+        .unwrap();
+        assert!(activate_installed(&f.root, &v("0.3.0"), Some(&f.db)).is_err());
+        assert_eq!(
+            oneiric_store::update_fence(&f.db).unwrap().as_deref(),
+            Some("u9")
+        );
     }
 }

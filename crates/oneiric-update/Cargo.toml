@@ -39,6 +39,7 @@ test-support = []
 workspace = true
 
 [dev-dependencies]
+oneiric-store = { workspace = true, features = ["test-support"] }
 oneiric-update = { path = ".", features = ["test-support"] }
 minisign = "=0.11.0"
 oneiric-core.workspace = true

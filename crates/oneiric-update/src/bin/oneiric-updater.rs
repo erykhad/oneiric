@@ -10,7 +10,9 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail};
-use oneiric_update::apply::{self, ApplyOutcome, ApplyRequest, SystemHost};
+use oneiric_update::apply::{
+    self, ApplyOutcome, ApplyRequest, RecoverOptions, Recovered, SystemHost,
+};
 use oneiric_update::check::{self, Outcome, Policy};
 use oneiric_update::fetch::Fetcher;
 use oneiric_update::install::{self, InstallError};
@@ -37,8 +39,13 @@ the current directory.
   apply   --to VERSION --state-dir DIR [--listen ADDR] [--wait-pid PID]
           [--id ID] [--exit-timeout-secs 60] [--ready-timeout-secs 60]
                                  switch to a staged version (trial, commit or roll back)
-  recover [--trial-timeout-secs 120]
-                                 finish an update an earlier run left in flight
+  recover [--state-dir DIR] [--trial-timeout-secs 900] [--abandon]
+                                 finish an update an earlier run left in flight, or
+                                 clear an update fence no update owns any more (DIR
+                                 defaults to the installed daemon's). --abandon gives
+                                 the pending update up without restoring its snapshot
+                                 (for when the snapshot is gone): the database is kept
+                                 as it is and the previous version made current again
   activate --version VERSION [--state-dir DIR]
                                  point at an installed version (used by the installer);
                                  refuses an older version, an update in flight, and a
@@ -57,23 +64,40 @@ Exit codes: 0 ok, 1 error, 2 update rolled back, 3 update aborted,
 struct Args {
     command: String,
     values: HashMap<String, Vec<String>>,
+    switches: Vec<String>,
 }
+
+/// Flags that take no value.
+const SWITCHES: &[&str] = &["abandon"];
 
 impl Args {
     fn parse() -> anyhow::Result<Self> {
         let mut raw = std::env::args().skip(1);
         let command = raw.next().unwrap_or_else(|| "help".into());
         let mut values: HashMap<String, Vec<String>> = HashMap::new();
+        let mut switches = Vec::new();
         while let Some(flag) = raw.next() {
             let Some(name) = flag.strip_prefix("--") else {
                 bail!("unexpected argument {flag:?}");
             };
+            if SWITCHES.contains(&name) {
+                switches.push(name.to_owned());
+                continue;
+            }
             let value = raw
                 .next()
                 .with_context(|| format!("--{name} needs a value"))?;
             values.entry(name.to_owned()).or_default().push(value);
         }
-        Ok(Self { command, values })
+        Ok(Self {
+            command,
+            values,
+            switches,
+        })
+    }
+
+    fn switch(&self, name: &str) -> bool {
+        self.switches.iter().any(|s| s == name)
     }
 
     fn get(&self, name: &str) -> Option<&str> {
@@ -316,10 +340,21 @@ fn apply_cmd(args: &Args) -> anyhow::Result<ExitCode> {
 
 fn recover(args: &Args) -> anyhow::Result<ExitCode> {
     let root = args.root()?;
-    let timeout = args.secs("trial-timeout-secs", 120)?;
-    match apply::recover(&root, &mut SystemHost, timeout)? {
-        None => println!("no update in progress"),
-        Some(record) => println!("recovered: {}", serde_json::to_string(&record)?),
+    let options = RecoverOptions {
+        // Comfortably longer than a trial can live: its own commit timeout
+        // (120 s by default) only starts once it has migrated and is ready.
+        trial_timeout: args.secs("trial-timeout-secs", 900)?,
+        state_db: installed_state_db(args)?,
+        abandon: args.switch("abandon"),
+    };
+    match apply::recover(&root, &mut SystemHost, &options)? {
+        Recovered::Nothing => println!("no update in progress"),
+        Recovered::ClearedFence { update_id } => {
+            println!("no update in progress; cleared the fence update {update_id} left behind")
+        }
+        Recovered::Finished(record) => {
+            println!("recovered: {}", serde_json::to_string(&record)?)
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -350,13 +385,15 @@ fn activate(args: &Args) -> anyhow::Result<ExitCode> {
     let root = args.root()?;
     let version: Version = args.require("version")?.parse().context("--version")?;
     let state_db = installed_state_db(args)?;
-    let (pointer, removed) = match install::activate_installed(&root, &version, state_db.as_deref())
-    {
+    let activated = match install::activate_installed(&root, &version, state_db.as_deref()) {
         Ok(done) => done,
         Err(err) => return refused(err),
     };
-    println!("current: {}", pointer.current);
-    for version in removed {
+    if let Some(update) = activated.cleared_fence {
+        println!("cleared the fence update {update} left on the state; no update owned it");
+    }
+    println!("current: {}", activated.pointer.current);
+    for version in activated.removed {
         println!("removed: {version}");
     }
     Ok(ExitCode::SUCCESS)
@@ -367,7 +404,13 @@ fn preinstall(args: &Args) -> anyhow::Result<ExitCode> {
     let version: Version = args.require("version")?.parse().context("--version")?;
     let state_db = installed_state_db(args)?;
     match install::preinstall_check(&root, &version, state_db.as_deref()) {
-        Ok(()) => {
+        Ok(stale) => {
+            if let Some(update) = stale {
+                println!(
+                    "the state is fenced for update {update}, which no update owns any more; \
+                     installing clears it"
+                );
+            }
             println!("ok to install {version}");
             Ok(ExitCode::SUCCESS)
         }

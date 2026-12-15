@@ -73,12 +73,14 @@ fn unpack_limited(
     archive: &Path,
     limit: u64,
 ) -> Result<PathBuf, StageError> {
+    // Read the pointer only under the lock: an `apply` or `activate`
+    // running now may be about to change it.
+    let _lock = UpdaterLock::acquire(root)?;
     if let Some(pointer) = root.read_pointer()?
         && (pointer.current == *version || pointer.previous.as_ref() == Some(version))
     {
         return Err(StageError::InUse(version.clone()));
     }
-    let _lock = UpdaterLock::acquire(root)?;
     if let Some(record) = crate::apply::pending(root)?
         && record.to == *version
     {
@@ -291,6 +293,24 @@ mod tests {
             std::fs::read(root.program(&v("0.2.0"), DAEMON)).unwrap(),
             before
         );
+    }
+
+    /// Re-review finding 9: the pointer is read only under the updater
+    /// lock; while another updater runs (and may switch it), staging
+    /// decides nothing from it.
+    #[test]
+    fn staging_reads_the_pointer_only_under_the_updater_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = InstallRoot::new(dir.path().join("root"));
+        install_fake_version(&root, "0.1.0");
+        root.activate(&v("0.1.0")).unwrap();
+        let _other = crate::apply::UpdaterLock::acquire(&root).unwrap();
+        let archive = dir.path().join("r.zip");
+        release_zip(&archive, "0.1.0");
+        assert!(matches!(
+            unpack(&root, &v("0.1.0"), &archive),
+            Err(StageError::Update(ApplyError::Busy))
+        ));
     }
 
     #[test]

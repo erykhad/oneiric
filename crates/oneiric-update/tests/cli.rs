@@ -66,7 +66,15 @@ fn activate_points_at_an_installed_version_and_status_shows_it() {
     let dir = tempfile::tempdir().unwrap();
     let root = InstallRoot::new(dir.path());
     install(&root, "0.1.0");
-    let run = updater(&["activate", "--root", root_arg(&root), "--version", "0.1.0"]);
+    let run = updater(&[
+        "activate",
+        "--root",
+        root_arg(&root),
+        "--version",
+        "0.1.0",
+        "--state-dir",
+        no_state(&dir),
+    ]);
     assert!(run.success(), "{}", text(&run.stderr));
     assert_eq!(
         root.read_pointer().unwrap().unwrap().current,
@@ -80,7 +88,15 @@ fn activate_points_at_an_installed_version_and_status_shows_it() {
 fn activating_a_missing_version_fails() {
     let dir = tempfile::tempdir().unwrap();
     let root = InstallRoot::new(dir.path());
-    let run = updater(&["activate", "--root", root_arg(&root), "--version", "9.9.9"]);
+    let run = updater(&[
+        "activate",
+        "--root",
+        root_arg(&root),
+        "--version",
+        "9.9.9",
+        "--state-dir",
+        no_state(&dir),
+    ]);
     assert_eq!(run.code, Some(1));
     assert!(
         text(&run.stderr).contains("missing"),
@@ -110,6 +126,13 @@ fn unknown_commands_fail_with_usage() {
     let run = updater(&["frobnicate"]);
     assert_eq!(run.code, Some(1));
     assert!(text(&run.stderr).contains("usage:"));
+}
+
+/// A state directory that does not exist, so a test never reaches the
+/// per-user one the updater would otherwise default to.
+fn no_state(dir: &tempfile::TempDir) -> &'static str {
+    let path = dir.path().join("no-state");
+    Box::leak(path.to_str().unwrap().to_owned().into_boxed_str())
 }
 
 fn root_arg(root: &InstallRoot) -> &str {
@@ -226,7 +249,15 @@ fn activate_refuses_an_older_version() {
     install(&root, "0.1.0");
     install(&root, "0.2.0");
     root.activate(&"0.2.0".parse().unwrap()).unwrap();
-    let run = updater(&["activate", "--root", root_arg(&root), "--version", "0.1.0"]);
+    let run = updater(&[
+        "activate",
+        "--root",
+        root_arg(&root),
+        "--version",
+        "0.1.0",
+        "--state-dir",
+        no_state(&dir),
+    ]);
     assert_eq!(run.code, Some(4), "{}", text(&run.stderr));
     assert_eq!(
         root.read_pointer().unwrap().unwrap().current,
@@ -270,4 +301,118 @@ fn activate_refuses_while_a_daemon_runs() {
         state.to_str().unwrap(),
     ]);
     assert_eq!(check.code, Some(5), "{}", text(&check.stderr));
+}
+
+fn fence(state: &Path, update: &str) {
+    std::fs::create_dir_all(state).unwrap();
+    oneiric_store::DbLock::try_acquire(&state.join("state.sqlite"))
+        .unwrap()
+        .fence_for_update(update)
+        .unwrap();
+}
+
+fn fence_of(state: &Path) -> Option<String> {
+    oneiric_store::update_fence(&state.join("state.sqlite")).unwrap()
+}
+
+/// Re-review finding 2: a fence no update owns kept the daemon out for
+/// good, and `recover` said only "no update in progress".
+#[test]
+fn recover_clears_a_fence_no_update_owns() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = InstallRoot::new(dir.path().join("root"));
+    install(&root, "0.1.0");
+    root.activate(&Version::new(0, 1, 0)).unwrap();
+    let state = dir.path().join("state");
+    fence(&state, "u-crashed");
+
+    let run = updater(&[
+        "recover",
+        "--root",
+        root_arg(&root),
+        "--state-dir",
+        state.to_str().unwrap(),
+    ]);
+
+    assert!(run.success(), "{}", text(&run.stderr));
+    assert!(
+        text(&run.stdout).contains("u-crashed"),
+        "{}",
+        text(&run.stdout)
+    );
+    assert_eq!(fence_of(&state), None);
+}
+
+#[test]
+fn activate_clears_a_fence_no_update_owns() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = InstallRoot::new(dir.path().join("root"));
+    install(&root, "0.1.0");
+    let state = dir.path().join("state");
+    fence(&state, "u-crashed");
+
+    let run = updater(&[
+        "activate",
+        "--root",
+        root_arg(&root),
+        "--version",
+        "0.1.0",
+        "--state-dir",
+        state.to_str().unwrap(),
+    ]);
+
+    assert!(run.success(), "{}", text(&run.stderr));
+    assert_eq!(fence_of(&state), None);
+}
+
+/// Re-review finding 11: an update whose snapshot is gone can be given up
+/// on purpose, keeping the database.
+#[test]
+fn recover_abandon_gives_up_an_update_whose_snapshot_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = InstallRoot::new(dir.path().join("root"));
+    install(&root, "0.1.0");
+    install(&root, "0.2.0");
+    root.activate(&Version::new(0, 1, 0)).unwrap();
+    let state = dir.path().join("state");
+    fence(&state, "u1");
+    let db = state.join("state.sqlite");
+    let record = format!(
+        r#"{{"id":"u1","from":"0.1.0","to":"0.2.0","state_db":{},"snapshot":{{"kind":"taken","path":{}}},"phase":{{"phase":"trial","pid":7}},"run":"r1"}}"#,
+        serde_json::to_string(&db).unwrap(),
+        serde_json::to_string(&root.updates_dir().join("snapshots").join("u1.sqlite")).unwrap(),
+    );
+    std::fs::create_dir_all(root.updates_dir()).unwrap();
+    std::fs::write(root.updates_dir().join("pending.json"), record).unwrap();
+    let recover = |extra: &[&str]| {
+        let mut args = vec![
+            "recover",
+            "--root",
+            root_arg(&root),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--trial-timeout-secs",
+            "1",
+        ];
+        args.extend_from_slice(extra);
+        updater(&args)
+    };
+
+    let stuck = recover(&[]);
+    assert!(!stuck.success());
+    assert!(
+        text(&stuck.stderr).contains("--abandon"),
+        "{}",
+        text(&stuck.stderr)
+    );
+
+    let run = recover(&["--abandon"]);
+    assert!(run.success(), "{}", text(&run.stderr));
+    assert!(
+        text(&run.stdout).contains("abandoned"),
+        "{}",
+        text(&run.stdout)
+    );
+    assert_eq!(fence_of(&state), None);
+    assert!(!root.updates_dir().join("pending.json").exists());
 }
