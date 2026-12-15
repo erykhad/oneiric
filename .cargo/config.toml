@@ -1,0 +1,6 @@
+# rust-lld is opt-in on MSVC targets; it relinks faster than link.exe.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+
+[target.aarch64-pc-windows-msvc]
+linker = "rust-lld"

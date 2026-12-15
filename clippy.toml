@@ -1,0 +1,6 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+disallowed-methods = [
+  { path = "rusqlite::Connection::open", reason = "Open SQLite only through oneiric-store (Store::open)." },
+  { path = "std::process::Command::new", reason = "Spawn processes only through the process-control crate, which kills whole trees." },
+]

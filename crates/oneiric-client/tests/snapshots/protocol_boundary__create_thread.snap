@@ -1,0 +1,20 @@
+---
+source: crates/oneiric-client/tests/protocol_boundary.rs
+expression: messages
+---
+[
+  {
+    "type": "accepted",
+    "request_id": 1
+  },
+  {
+    "type": "event",
+    "seq": 1,
+    "event": {
+      "type": "thread_created",
+      "thread_id": 1,
+      "title": "Fix login",
+      "created_at_ms": 1000
+    }
+  }
+]

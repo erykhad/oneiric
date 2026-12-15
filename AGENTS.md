@@ -1,0 +1,56 @@
+# oneiric
+
+Native, local-first app that drives coding agents. The `oneiricd` daemon owns
+all execution and state; the GPUI desktop app (Windows first, macOS later) and
+a later iOS app are thin clients of its WebSocket protocol.
+
+## Commands
+
+- `just check -p <crate>`: fmt check, clippy (warnings are errors) and tests for
+  one crate. Run it before saying you are done, and show the summary lines.
+- `just check`: the same for the whole workspace. Run once at the end.
+- `just test -p <crate> <filter>`: run specific tests. Never run bare `cargo test`.
+- `just gallery <component>`: render a UI component to `.dev/shots/<component>.png`.
+  Read the image before claiming a UI change works.
+- `just dev`: daemon and desktop app against `.dev/state` with no real data.
+- `just deny`: licenses, advisories and crate-boundary bans.
+
+## Invariants
+
+- `oneiric-core` does no IO, spawns nothing and never reads the clock; time and
+  IDs arrive in `DecideContext`.
+- Decisions never do IO. Side effects run after commit, never inside `decide`
+  or a store transaction.
+- Only `oneiric-store` touches SQL. Only `oneiric-protocol` defines wire types.
+  Only `oneiric-ui` and `oneiric` depend on gpui (enforced by `just deny`).
+- Clients talk to the daemon only through the protocol. Nothing but
+  `oneiric-server` and test support depends on `oneiric-engine`.
+- Behaviour belongs in the daemon. If a client would need logic the daemon
+  could compute, compute it in the daemon and send the result as data.
+- Protocol changes are additive within a `PROTOCOL_VERSION`; anything else bumps
+  it. The schema snapshot in `oneiric-protocol` shows every change; review it.
+- UI logic lives in `oneiric_ui::view_model` with plain unit tests. Views stay
+  thin. Long lists are always virtualized (`uniform_list` or gpui-component lists).
+- Provider adapters declare only capabilities the provider really has and never
+  emulate a missing one.
+
+## Never
+
+- Kill a process by name. Kill only a PID you captured when you spawned it.
+- Edit or delete a failing test to make it pass.
+- Hand-edit dependency versions. Use `cargo add -p <crate>` and say why.
+- Use `unwrap`/`expect` outside tests, or `std::process::Command` outside the
+  process-control crate (clippy enforces both).
+- Run a dev build against real user data or bind the daemon beyond 127.0.0.1;
+  pairing and auth do not exist yet.
+- Commit plans, research notes or scratch files. Use `.scratch/` (ignored).
+
+## Windows
+
+- Hooks run in Git Bash. `just` recipes run in PowerShell.
+- A running `oneiric.exe`/`oneiricd.exe` locks its file; stop it before rebuilding.
+- The first GPUI build takes about five minutes; later builds are incremental.
+
+## Read first
+
+`docs/ARCHITECTURE.md` (crate map and data flow), `docs/adr/`, `GLOSSARY.md`.

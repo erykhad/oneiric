@@ -1,0 +1,17 @@
+[package]
+name = "oneiric-engine"
+description = "Orchestrator actor: serializes commands, decides, commits, publishes. No UI, no sockets."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+oneiric-core.workspace = true
+oneiric-store.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

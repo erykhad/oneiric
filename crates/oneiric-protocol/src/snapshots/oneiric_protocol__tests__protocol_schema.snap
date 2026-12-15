@@ -1,0 +1,278 @@
+---
+source: crates/oneiric-protocol/src/lib.rs
+expression: json_schema()
+---
+{
+  "client_message": {
+    "$defs": {
+      "WireCommand": {
+        "oneOf": [
+          {
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "type": {
+                "const": "create_thread",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "title"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "thread_id": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              },
+              "type": {
+                "const": "rename_thread",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id",
+              "title"
+            ],
+            "type": "object"
+          }
+        ]
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Messages a client sends to the daemon.",
+    "oneOf": [
+      {
+        "description": "Must be the first message on a connection.",
+        "properties": {
+          "client_name": {
+            "type": "string"
+          },
+          "protocol_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resume_after": {
+            "description": "Replay events with a sequence number greater than this.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "type": {
+            "const": "hello",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "protocol_version",
+          "client_name"
+        ],
+        "type": "object"
+      },
+      {
+        "properties": {
+          "command": {
+            "$ref": "#/$defs/WireCommand"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "command",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "command"
+        ],
+        "type": "object"
+      }
+    ],
+    "title": "ClientMessage"
+  },
+  "protocol_version": 1,
+  "server_message": {
+    "$defs": {
+      "WireEvent": {
+        "oneOf": [
+          {
+            "properties": {
+              "created_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "thread_id": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              },
+              "type": {
+                "const": "thread_created",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id",
+              "title",
+              "created_at_ms"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "thread_id": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              },
+              "type": {
+                "const": "thread_renamed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id",
+              "title"
+            ],
+            "type": "object"
+          }
+        ]
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Messages the daemon sends to a client.",
+    "oneOf": [
+      {
+        "properties": {
+          "latest_seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "protocol_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "welcome",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "protocol_version",
+          "latest_seq"
+        ],
+        "type": "object"
+      },
+      {
+        "properties": {
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "accepted",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id"
+        ],
+        "type": "object"
+      },
+      {
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "rejected",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "reason"
+        ],
+        "type": "object"
+      },
+      {
+        "properties": {
+          "event": {
+            "$ref": "#/$defs/WireEvent"
+          },
+          "seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "event",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "seq",
+          "event"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The connection is about to close; the client should reconnect and resume.",
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "type": {
+            "const": "error",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "message"
+        ],
+        "type": "object"
+      }
+    ],
+    "title": "ServerMessage"
+  }
+}

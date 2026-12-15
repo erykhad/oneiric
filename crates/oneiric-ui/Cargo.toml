@@ -1,0 +1,26 @@
+[package]
+name = "oneiric-ui"
+description = "GPUI views over plain view-models. The only library crate that depends on gpui."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gallery"
+path = "src/bin/gallery.rs"
+
+[features]
+# Enables Window::render_to_image so the gallery can save PNGs (GPUI gates it
+# behind test-support; Windows has no headless renderer, so a window opens).
+capture = ["gpui/test-support", "gpui_platform/test-support", "dep:image"]
+
+[dependencies]
+gpui.workspace = true
+gpui-component.workspace = true
+gpui_platform.workspace = true
+image = { workspace = true, optional = true }
+oneiric-protocol.workspace = true
+
+[lints]
+workspace = true
