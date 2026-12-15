@@ -72,8 +72,10 @@ enum Command {
         #[arg(long, value_name = "DIR", value_parser = absolute)]
         state_dir: Option<PathBuf>,
         /// How long to wait for a trial still running to give up.
-        // Comfortably longer than a trial can live: its own commit timeout
-        // (120 s by default) only starts once it has migrated and is ready.
+        // Longer than a trial lives on a database up to about 700 MiB: it
+        // gets 60 s plus 1 s per MiB to get ready, then waits 120 s for a
+        // commit. On a larger one, recover may refuse (the state is busy)
+        // while the trial still runs; running it again later finishes.
         #[arg(
             long = "trial-timeout-secs",
             value_name = "SECS",
@@ -143,14 +145,10 @@ struct ApplyArgs {
         value_parser = secs
     )]
     exit_timeout: Duration,
-    /// How long the new daemon has to report ready.
-    #[arg(
-        long = "ready-timeout-secs",
-        value_name = "SECS",
-        default_value = "60",
-        value_parser = secs
-    )]
-    ready_timeout: Duration,
+    /// How long the new daemon has to report ready [default: grows with
+    /// the database: 60 s plus 1 s per MiB].
+    #[arg(long = "ready-timeout-secs", value_name = "SECS", value_parser = secs)]
+    ready_timeout: Option<Duration>,
 }
 
 /// What `activate` and `preinstall` take.

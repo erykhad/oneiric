@@ -175,7 +175,7 @@ impl Setup {
             state_dir: self.state_dir.clone(),
             listen: Some(self.listen.clone()),
             exit_timeout: PATIENCE,
-            ready_timeout: PATIENCE,
+            ready_timeout: Some(PATIENCE),
         }
     }
 
@@ -235,7 +235,7 @@ fn a_failed_trial_restarts_the_old_version() {
     let mut host = KeepingHost { kept: Vec::new() };
     // No real daemon is ready this fast, so the trial times out and is killed.
     let mut request = setup.request(old_pid);
-    request.ready_timeout = Duration::ZERO;
+    request.ready_timeout = Some(Duration::ZERO);
 
     let outcome = apply::apply(&setup.root, &mut host, &request).unwrap();
     stopper.join().unwrap();
@@ -318,7 +318,7 @@ fn retrying_after_a_rollback_keeps_work_done_in_between() {
     let old_pid = stop_old_daemon_now(&mut setup);
     let mut host = KeepingHost { kept: Vec::new() };
     let mut request = setup.request(old_pid);
-    request.ready_timeout = Duration::ZERO;
+    request.ready_timeout = Some(Duration::ZERO);
     assert!(matches!(
         apply::apply(&setup.root, &mut host, &request).unwrap(),
         ApplyOutcome::RolledBack { .. }

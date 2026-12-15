@@ -340,7 +340,7 @@ impl Fixture {
             state_dir: self.state_dir.clone(),
             listen: None,
             exit_timeout: Duration::from_secs(30),
-            ready_timeout: Duration::from_secs(20),
+            ready_timeout: Some(Duration::from_secs(20)),
         }
     }
 
@@ -1665,4 +1665,73 @@ fn one_recovery_clears_a_torn_fence() {
 
     assert!(matches!(record.phase, Phase::Aborted { .. }), "{record:?}");
     assert_eq!(f.fence(), None);
+}
+
+/// Append about `mib` MiB of events, as a long-used install would have.
+fn grow_log(f: &Fixture, mib: u64) {
+    let mut store = Store::open(&f.db()).unwrap();
+    for id in 0..mib {
+        let event = Event::ThreadCreated {
+            thread_id: ThreadId::new(1000 + id),
+            title: "x".repeat(1024 * 1024),
+            created_at: Timestamp::from_millis(1),
+        };
+        store.append(Timestamp::from_millis(2), &[event]).unwrap();
+    }
+}
+
+/// Re-check finding 3: replaying the log takes longer the larger it is,
+/// so a fixed ready timeout rolls back a healthy update of a large log.
+#[test]
+fn a_large_database_gives_the_trial_longer_to_get_ready() {
+    let mut f = Fixture::new();
+    grow_log(&f, 40);
+    f.host.daemon(
+        &f.root,
+        &v("0.2.0"),
+        Behaviour::ReadyAfter(Duration::from_secs(90)),
+    );
+    let mut request = f.request();
+    request.ready_timeout = None;
+
+    let outcome = apply(&f.root, &mut f.host, &request).unwrap();
+
+    assert!(
+        matches!(outcome, ApplyOutcome::Committed { .. }),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn a_small_database_keeps_the_base_ready_timeout() {
+    let mut f = Fixture::new();
+    f.host.daemon(
+        &f.root,
+        &v("0.2.0"),
+        Behaviour::ReadyAfter(Duration::from_secs(90)),
+    );
+    let mut request = f.request();
+    request.ready_timeout = None;
+
+    let outcome = apply(&f.root, &mut f.host, &request).unwrap();
+
+    assert!(
+        matches!(outcome, ApplyOutcome::RolledBack { .. }),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn the_default_ready_timeout_grows_by_a_second_per_mib() {
+    const MIB: u64 = 1024 * 1024;
+    assert_eq!(default_ready_timeout(0), Duration::from_secs(60));
+    assert_eq!(default_ready_timeout(MIB), Duration::from_secs(61));
+    assert_eq!(
+        default_ready_timeout(1024 * MIB),
+        Duration::from_secs(60 + 1024)
+    );
+    assert_eq!(
+        default_ready_timeout(u64::MAX),
+        Duration::from_secs(60 + (u64::MAX / MIB))
+    );
 }

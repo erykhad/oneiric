@@ -168,7 +168,9 @@ pub struct ApplyRequest {
     pub listen: Option<String>,
     /// How long to wait for the old daemon to exit and release the state.
     pub exit_timeout: Duration,
-    pub ready_timeout: Duration,
+    /// How long the trial has to report ready; `None` for
+    /// [`default_ready_timeout`] of the database's size.
+    pub ready_timeout: Option<Duration>,
 }
 
 /// The durable record of one update, in `updates\pending.json` while it runs
@@ -519,6 +521,7 @@ pub fn apply<H: Host>(
         },
         old_pointer: pointer,
         trial: None,
+        ready_timeout: Duration::ZERO,
         _lock: lock,
     };
     run.save()?;
@@ -533,6 +536,9 @@ struct Run<'a, H: Host> {
     record: UpdateRecord,
     old_pointer: Pointer,
     trial: Option<H::Child>,
+    /// How long the trial has to report ready, settled once the database
+    /// is locked and its size known.
+    ready_timeout: Duration,
     _lock: UpdaterLock,
 }
 
@@ -576,6 +582,10 @@ impl<H: Host> Run<'_, H> {
         if let Err(reason) = prepared {
             return self.abort(reason, Some(lock));
         }
+        self.ready_timeout = self
+            .request
+            .ready_timeout
+            .unwrap_or_else(|| default_ready_timeout(lock.footprint()));
         self.record.phase = Phase::Snapshotted;
         self.save()?;
         drop(lock);
@@ -713,7 +723,8 @@ impl<H: Host> Run<'_, H> {
         self.save().map_err(|err| err.to_string())?;
 
         let ready_path = trial_dir.join(READY_FILE);
-        let deadline = self.host.now() + self.request.ready_timeout;
+        let ready_timeout = self.ready_timeout;
+        let deadline = self.host.now() + ready_timeout;
         loop {
             if let Some(ready) = read_ready(&ready_path)
                 && ready.pid == pid
@@ -735,8 +746,7 @@ impl<H: Host> Run<'_, H> {
             }
             if self.host.now() >= deadline {
                 return Err(format!(
-                    "the new daemon (pid {pid}) was not ready within {:?}",
-                    self.request.ready_timeout
+                    "the new daemon (pid {pid}) was not ready within {ready_timeout:?}"
                 ));
             }
             self.host.sleep(Duration::from_millis(50));
@@ -956,6 +966,22 @@ impl<H: Host> Run<'_, H> {
         remove_entries_except(&self.paths.snapshots(), &keep_snapshot);
         remove_entries_except(&self.paths.trials(), &self.paths.trial_dir(&self.record.id));
     }
+}
+
+/// How long a trial always has to report ready, whatever the database's
+/// size.
+pub const READY_TIMEOUT_BASE: Duration = Duration::from_secs(60);
+
+/// How long a trial has to report ready when the request names no limit,
+/// for a database of `footprint` bytes (main file and WAL, measured under
+/// the database lock before the snapshot): [`READY_TIMEOUT_BASE`] plus one
+/// second per MiB. The trial reports ready only after it has replayed the
+/// whole event log, which takes longer the larger the log is. One second
+/// per MiB is a generous allowance, so a healthy trial is not cut short,
+/// while one that hangs is still rolled back in bounded time.
+pub fn default_ready_timeout(footprint: u64) -> Duration {
+    const MIB: u64 = 1024 * 1024;
+    READY_TIMEOUT_BASE.saturating_add(Duration::from_secs(footprint / MIB))
 }
 
 /// Free bytes an update needs for a database of `footprint` bytes: a
