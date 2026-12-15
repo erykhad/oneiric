@@ -65,6 +65,9 @@ struct FakeHost {
     phases_at_spawn: Vec<Option<Phase>>,
     /// `wait_for_exit` fails (cannot open the process, for example).
     wait_fails: bool,
+    /// Runs at every sleep: a way to change things while the updater
+    /// waits (for the database lock, say).
+    on_sleep: Option<Box<dyn FnMut()>>,
 }
 
 impl FakeHost {
@@ -84,6 +87,7 @@ impl FakeHost {
             watch_pending: None,
             phases_at_spawn: Vec::new(),
             wait_fails: false,
+            on_sleep: None,
         }
     }
 
@@ -174,7 +178,9 @@ impl Host for FakeHost {
             let db = Self::state_db(args);
             // Like the real daemon: only the trial of the update that fenced
             // the state starts, and only with the lock.
-            let fenced = oneiric_store::update_fence(&db).unwrap() == Self::update_id(args);
+            let fence = oneiric_store::update_fence(&db).unwrap();
+            let fenced =
+                fence.as_ref().and_then(Fence::update_id) == Self::update_id(args).as_deref();
             match DbLock::try_acquire(&db) {
                 Ok(lock) if fenced => spawned.lock = Some(lock),
                 _ => {
@@ -256,6 +262,9 @@ impl Host for FakeHost {
     }
 
     fn sleep(&mut self, duration: Duration) {
+        if let Some(hook) = self.on_sleep.as_mut() {
+            hook();
+        }
         self.elapsed += duration;
         let now = self.elapsed;
         for s in &mut self.spawned {
@@ -377,8 +386,14 @@ impl Fixture {
         self.state_dir.join("state.sqlite")
     }
 
+    /// The update the fence names (`<unowned>` for a fence naming none).
     fn fence(&self) -> Option<String> {
-        oneiric_store::update_fence(&self.db()).unwrap()
+        fence_id(&self.db())
+    }
+
+    /// Fence the state as run `run` of update `id` in this root does.
+    fn fence_by(&self, id: &str, run: &str) {
+        fence_as(&self.db(), id, run, self.root.path());
     }
 
     /// The user works on the state: one more event.
@@ -677,10 +692,7 @@ fn interrupted_during_trial(f: &mut Fixture, pointer_switched: bool, committed: 
     if committed {
         std::fs::write(f.paths().trial_dir("u1").join(COMMIT_FILE), b"run-1").unwrap();
     }
-    DbLock::try_acquire(&f.db())
-        .unwrap()
-        .fence_for_update("u1")
-        .unwrap();
+    f.fence_by("u1", "run-1");
     let record = UpdateRecord {
         id: "u1".into(),
         from: v("0.1.0"),
@@ -743,6 +755,29 @@ fn recovery_with_nothing_pending_does_nothing() {
 }
 
 // ---- Review findings: each test reproduces one bug first. ----
+
+fn fence_as(db: &Path, id: &str, run: &str, root: &Path) {
+    DbLock::try_acquire(db)
+        .unwrap()
+        .fence_for_update(&UpdateFence {
+            update_id: id.into(),
+            run: run.into(),
+            root: root.to_owned(),
+        })
+        .unwrap();
+}
+
+/// The update the fence on `db` names (`<unowned>` for a fence naming none).
+fn fence_id(db: &Path) -> Option<String> {
+    oneiric_store::update_fence(db)
+        .unwrap()
+        .map(|fence| fence.update_id().unwrap_or("<unowned>").to_owned())
+}
+
+/// Delete the fence file, as a user might.
+fn remove_fence_by_hand(db: &Path) {
+    std::fs::remove_file(oneiric_store::fence_path(db)).unwrap();
+}
 
 /// Hold an exclusive lock on `path` as another process would.
 fn hold_lock(path: &Path) -> std::fs::File {
@@ -977,9 +1012,7 @@ fn a_restore_that_fails_keeps_the_update_pending_for_recovery() {
     assert!(f.paths().snapshot("u1").exists(), "the snapshot is kept");
     assert_eq!(f.host.spawned.len(), 1, "the old daemon is not started");
     assert_eq!(
-        oneiric_store::update_fence(&f.state_dir.join("state.sqlite"))
-            .unwrap()
-            .as_deref(),
+        f.fence().as_deref(),
         Some("u1"),
         "the fence keeps other daemons off the half-restored state"
     );
@@ -1075,7 +1108,7 @@ fn recovery_keeps_work_done_on_a_state_that_was_never_fenced() {
 fn recovery_keeps_the_database_when_the_fence_names_no_update_of_ours() {
     let mut f = Fixture::new();
     interrupted_during_trial(&mut f, true, false);
-    oneiric_store::lift_update_fence(&f.db()).unwrap();
+    remove_fence_by_hand(&f.db());
     f.work(4);
 
     let record = f.recover(Duration::from_secs(1)).unwrap().finished();
@@ -1107,10 +1140,7 @@ fn recovery_lifts_a_fence_raised_before_the_snapshot_was_recorded() {
     };
     std::fs::create_dir_all(f.root.updates_dir()).unwrap();
     save_record(&f.paths().pending(), &record).unwrap();
-    DbLock::try_acquire(&f.db())
-        .unwrap()
-        .fence_for_update("u1")
-        .unwrap();
+    f.fence_by("u1", "run-1");
 
     let record = f.recover(Duration::from_secs(1)).unwrap().finished();
 
@@ -1182,15 +1212,12 @@ fn a_rollback_whose_fence_cannot_be_lifted_starts_nothing() {
 #[test]
 fn recovery_clears_a_fence_no_update_owns() {
     let mut f = Fixture::new();
-    DbLock::try_acquire(&f.db())
-        .unwrap()
-        .fence_for_update("u-crashed")
-        .unwrap();
+    f.fence_by("u-crashed", "run-crashed");
 
     assert_eq!(
         f.recover(Duration::from_secs(1)).unwrap(),
         Recovered::ClearedFence {
-            update_id: "u-crashed".into()
+            update_id: Some("u-crashed".into())
         }
     );
     assert_eq!(f.fence(), None);
@@ -1200,10 +1227,7 @@ fn recovery_clears_a_fence_no_update_owns() {
 #[test]
 fn recovery_leaves_a_stale_fence_alone_while_a_daemon_holds_the_state() {
     let mut f = Fixture::new();
-    DbLock::try_acquire(&f.db())
-        .unwrap()
-        .fence_for_update("u-crashed")
-        .unwrap();
+    f.fence_by("u-crashed", "run-crashed");
     let _daemon = DbLock::try_acquire(&f.db()).unwrap();
     assert!(matches!(
         f.recover(Duration::from_secs(1)),
@@ -1419,10 +1443,7 @@ fn abandoning_waits_for_no_daemon_but_needs_the_state() {
 #[test]
 fn an_abort_lifts_a_fence_an_earlier_run_of_the_same_id_left() {
     let mut f = Fixture::new();
-    DbLock::try_acquire(&f.db())
-        .unwrap()
-        .fence_for_update("u1")
-        .unwrap();
+    f.fence_by("u1", "run-earlier");
     let _held = hold_lock(&DbLock::lock_path(&f.db()));
     let mut request = f.request();
     request.exit_timeout = Duration::from_secs(1);
@@ -1437,10 +1458,7 @@ fn an_abort_lifts_a_fence_an_earlier_run_of_the_same_id_left() {
 #[test]
 fn an_abort_leaves_another_updates_fence_alone() {
     let mut f = Fixture::new();
-    DbLock::try_acquire(&f.db())
-        .unwrap()
-        .fence_for_update("other")
-        .unwrap();
+    f.fence_by("other", "run-other");
     f.host.foreign_exits.insert(OLD_PID, false);
     assert!(matches!(f.apply().unwrap(), ApplyOutcome::Aborted { .. }));
     assert_eq!(f.fence().as_deref(), Some("other"));
@@ -1450,10 +1468,9 @@ fn an_abort_leaves_another_updates_fence_alone() {
 fn recovery_lifts_only_its_own_updates_fence() {
     let mut f = Fixture::new();
     interrupted_during_trial(&mut f, false, false);
-    DbLock::try_acquire(&f.db())
-        .unwrap()
-        .fence_for_update("other")
-        .unwrap();
+    // u1's fence went away, and another update fenced the state.
+    remove_fence_by_hand(&f.db());
+    f.fence_by("other", "run-other");
     let record = f.recover(Duration::from_secs(1)).unwrap().finished();
     assert!(
         matches!(record.phase, Phase::Abandoned { .. }),
@@ -1461,4 +1478,191 @@ fn recovery_lifts_only_its_own_updates_fence() {
     );
     assert_eq!(f.fence().as_deref(), Some("other"));
     assert_eq!(f.events(), 2);
+}
+
+// ---- Re-check findings: each test reproduces one bug first. ----
+
+/// Another daemon (a trial, say) holds the database lock until the
+/// updater first waits for it; then the fence goes away by hand, the
+/// holder lets go and a normal daemon does the user's work `id`, as in
+/// the reviewer's experiment x5.
+fn fence_goes_while_waiting(f: &mut Fixture, refence: Option<(&str, &str)>) {
+    let db = f.db();
+    let root = f.root.path().to_owned();
+    let refence = refence.map(|(id, run)| (id.to_owned(), run.to_owned()));
+    let mut held = Some(DbLock::try_acquire(&db).unwrap());
+    f.host.on_sleep = Some(Box::new(move || {
+        if let Some(lock) = held.take() {
+            remove_fence_by_hand(&db);
+            drop(lock);
+            Store::open(&db)
+                .unwrap()
+                .append(Timestamp::from_millis(5), &[created(5)])
+                .unwrap();
+            if let Some((id, run)) = &refence {
+                fence_as(&db, id, run, &root);
+            }
+        }
+    }));
+}
+
+/// Re-check finding 1: `recover` decided from a fence it read before it
+/// waited for the database lock. Once it has the lock, the fence must
+/// still be this update's, or another daemon may have run: the database
+/// is kept, and nothing is restored or lifted.
+#[test]
+fn recovery_keeps_the_database_when_the_fence_goes_while_it_waits() {
+    let mut f = Fixture::new();
+    interrupted_during_trial(&mut f, true, false);
+    fence_goes_while_waiting(&mut f, None);
+
+    let record = f.recover(Duration::from_secs(90)).unwrap().finished();
+
+    assert_eq!(f.events(), 3, "recover restored over the user's work");
+    assert!(
+        matches!(record.phase, Phase::Abandoned { .. }),
+        "{record:?}"
+    );
+    assert_eq!(f.current(), v("0.1.0"));
+    assert_eq!(pending(&f.root).unwrap(), None);
+}
+
+/// Re-check finding 5: the fence `recover` finds once it has the lock may
+/// be another update's; it is not this update's to lift.
+#[test]
+fn recovery_leaves_a_fence_another_update_set_while_it_waited() {
+    let mut f = Fixture::new();
+    interrupted_during_trial(&mut f, false, false);
+    fence_goes_while_waiting(&mut f, Some(("other", "run-other")));
+
+    let record = f.recover(Duration::from_secs(90)).unwrap().finished();
+
+    assert_eq!(f.events(), 3);
+    assert!(
+        matches!(record.phase, Phase::Abandoned { .. }),
+        "{record:?}"
+    );
+    assert_eq!(f.fence().as_deref(), Some("other"));
+}
+
+/// Re-check finding 1, in `apply`: a rollback that waits for the lock must
+/// also find its own fence still up before it restores.
+#[test]
+fn a_rollback_keeps_the_database_when_the_fence_goes_while_it_waits() {
+    let mut f = Fixture::new();
+    f.host.daemon(&f.root, &v("0.2.0"), Behaviour::ExitsEarly);
+    let db = f.db();
+    let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = held.clone();
+    f.host.on_trial = Some(Box::new(move || {
+        *slot.borrow_mut() = Some(DbLock::try_acquire(&db).unwrap());
+    }));
+    let db = f.db();
+    f.host.on_sleep = Some(Box::new(move || {
+        if let Some(lock) = held.borrow_mut().take() {
+            remove_fence_by_hand(&db);
+            drop(lock);
+            Store::open(&db)
+                .unwrap()
+                .append(Timestamp::from_millis(5), &[created(5)])
+                .unwrap();
+        }
+    }));
+
+    let outcome = f.apply().unwrap();
+
+    assert!(
+        matches!(outcome, ApplyOutcome::Abandoned { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(f.events(), 3, "the rollback restored over the user's work");
+    assert_eq!(f.current(), v("0.1.0"));
+    let last = last_update(&f.root).unwrap().unwrap();
+    assert!(matches!(last.phase, Phase::Abandoned { .. }), "{last:?}");
+}
+
+/// A second install root on the same state, with nothing pending.
+fn other_root(f: &Fixture) -> InstallRoot {
+    let root = InstallRoot::new(f.root.path().with_file_name("other-root"));
+    install_fake_version(&root, "0.1.0");
+    root.activate(&v("0.1.0")).unwrap();
+    install_fake_version(&root, "0.2.0");
+    root
+}
+
+/// Re-check finding 1: a fence whose update is still pending in its own
+/// install root is not "a fence no update owns" to another root.
+#[test]
+fn recovery_in_another_root_leaves_a_pending_updates_fence_alone() {
+    let mut f = Fixture::new();
+    interrupted_during_trial(&mut f, false, false);
+    let other = other_root(&f);
+    let options = RecoverOptions {
+        trial_timeout: Duration::from_secs(1),
+        state_db: Some(f.db()),
+        abandon: false,
+    };
+
+    let result = recover(&other, &mut f.host, &options);
+
+    assert!(
+        matches!(result, Err(ApplyError::FencedByPending { .. })),
+        "{result:?}"
+    );
+    assert_eq!(f.fence().as_deref(), Some("u1"));
+}
+
+/// Re-check finding 1: `apply` never fences over (or lifts) the fence of
+/// an update still pending elsewhere.
+#[test]
+fn apply_leaves_a_pending_updates_fence_alone() {
+    let mut f = Fixture::new();
+    interrupted_during_trial(&mut f, false, false);
+    let other = other_root(&f);
+    let mut request = f.request();
+    request.update_id = "u2".into();
+
+    let outcome = apply(&other, &mut f.host, &request).unwrap();
+
+    assert!(
+        matches!(outcome, ApplyOutcome::Aborted { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(f.fence().as_deref(), Some("u1"));
+    assert_eq!(f.events(), 2);
+}
+
+/// A fence whose update is no longer pending anywhere blocks nobody's
+/// update: `apply` lifts it (holding the database lock) and goes on.
+#[test]
+fn apply_replaces_a_fence_no_update_owns() {
+    let mut f = Fixture::new();
+    f.fence_by("u-crashed", "run-crashed");
+    assert!(matches!(f.apply().unwrap(), ApplyOutcome::Committed { .. }));
+    assert_eq!(f.fence(), None);
+}
+
+/// Re-check finding 6: a fence torn by a crash mid-write names no update;
+/// one `recover` finishes the update and lifts it.
+#[test]
+fn one_recovery_clears_a_torn_fence() {
+    let mut f = Fixture::new();
+    let record = UpdateRecord {
+        id: "u1".into(),
+        from: v("0.1.0"),
+        from_previous: None,
+        to: v("0.2.0"),
+        state_db: f.db(),
+        snapshot: Snapshot::NotTaken,
+        phase: Phase::WaitingForOldDaemon,
+        run: "run-1".into(),
+    };
+    std::fs::create_dir_all(f.root.updates_dir()).unwrap();
+    save_record(&f.paths().pending(), &record).unwrap();
+    std::fs::write(oneiric_store::fence_path(&f.db()), b"").unwrap();
+
+    let record = f.recover(Duration::from_secs(1)).unwrap().finished();
+
+    assert!(matches!(record.phase, Phase::Aborted { .. }), "{record:?}");
+    assert_eq!(f.fence(), None);
 }

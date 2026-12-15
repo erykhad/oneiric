@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub use oneiric_install::{COMMIT_FILE, READY_FILE, Ready};
-use oneiric_store::{DbLock, StoreError};
+use oneiric_store::{DbLock, Fence, StoreError, UpdateFence};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
@@ -260,6 +260,14 @@ pub enum ApplyOutcome {
         reason: String,
         restarted_pid: Option<u32>,
     },
+    /// The update failed, but its fence was gone by the time the rollback
+    /// had the database, so another daemon may have used it since: the
+    /// database was kept as it was (not restored), the previous version
+    /// made current again and, if one was running, started again.
+    Abandoned {
+        reason: String,
+        restarted_pid: Option<u32>,
+    },
 }
 
 /// Refusals before anything was changed, and failures to keep records.
@@ -284,10 +292,18 @@ pub enum ApplyError {
         "update {id} could not be rolled back yet ({reason}); it stays pending: run `oneiric-updater recover`"
     )]
     RollbackIncomplete { id: String, reason: String },
+    /// The update's final phase is recorded (with `committed`, the new
+    /// version is current and its daemon runs), but its fence or records
+    /// could not be cleared.
     #[error(
-        "update {id} is recorded as finished, but {reason}; it stays pending: run `oneiric-updater recover`"
+        "update {id} is recorded as {}, but {reason}; it stays pending: run `oneiric-updater recover`",
+        if *committed { "committed (the new version runs)" } else { "finished" }
     )]
-    Unfinished { id: String, reason: String },
+    Unfinished {
+        id: String,
+        committed: bool,
+        reason: String,
+    },
     #[error(
         "update id {0} was already used by the last committed update; give this update a new id"
     )]
@@ -297,6 +313,12 @@ pub enum ApplyError {
         .0.display()
     )]
     StateBusy(PathBuf),
+    #[error(
+        "the state is fenced by update {update} of the install at {}, which is still in progress there; run `oneiric-updater recover --root {}`",
+        root.display(),
+        root.display()
+    )]
+    FencedByPending { update: String, root: PathBuf },
     #[error(transparent)]
     Layout(#[from] LayoutError),
     #[error(transparent)]
@@ -545,8 +567,8 @@ impl<H: Host> Run<'_, H> {
         // The fence goes up before anything is recorded about a snapshot:
         // `recover` restores a snapshot only over a state this update
         // fenced, because only then can no other daemon have used it since.
-        if let Err(err) = lock.fence_for_update(&self.record.id) {
-            return self.abort(format!("fencing the database: {err}"), Some(lock));
+        if let Err(reason) = self.claim_fence(&lock) {
+            return self.abort(reason, Some(lock));
         }
         let prepared = self
             .check_space(&lock)
@@ -578,6 +600,37 @@ impl<H: Host> Run<'_, H> {
         Ok(ApplyOutcome::Committed {
             daemon_pid: ready.pid,
         })
+    }
+
+    /// Fence the state for this run, holding the database lock. A fence
+    /// no update owns any more is lifted first; the fence of an update
+    /// still pending (in this install root or another) is left alone, and
+    /// this update does not go ahead.
+    fn claim_fence(&self, lock: &DbLock) -> Result<(), String> {
+        let db = lock.db();
+        let found = oneiric_store::update_fence(db)
+            .map_err(|err| format!("reading the update fence: {err}"))?;
+        if let Some(found) = found {
+            match fence_owner(&found, Some(&self.record)) {
+                FenceOwner::ThisRun => {}
+                FenceOwner::Nobody => {
+                    oneiric_store::lift_update_fence_if(db, |now| *now == found)
+                        .map_err(|err| format!("lifting a fence no update owns: {err}"))?;
+                }
+                FenceOwner::Pending => {
+                    return Err(format!(
+                        "the state is fenced by {found}, which is still in progress there"
+                    ));
+                }
+            }
+        }
+        let fence = UpdateFence {
+            update_id: self.record.id.clone(),
+            run: self.record.run.clone(),
+            root: self.root.path().to_owned(),
+        };
+        lock.fence_for_update(&fence)
+            .map_err(|err| format!("fencing the database: {err}"))
     }
 
     /// Refuse to start unless the snapshot and, later, the restore's
@@ -725,14 +778,14 @@ impl<H: Host> Run<'_, H> {
         };
         self.save()?;
         let restart = lock.is_some();
-        // A fence that names this update is this run's (it holds the lock)
-        // or an earlier, crashed run's of the same id; either way, nothing
-        // was changed under it. Another update's fence is not ours.
-        let ours = oneiric_store::update_fence(&self.record.state_db)
-            .is_ok_and(|fence| fence.as_deref() == Some(&*self.record.id));
-        if lock.is_some() || ours {
-            self.lift_fence()?;
-        }
+        // This run's fence, or one an earlier, crashed run of the same id
+        // left (no record names that run any more): either way, nothing was
+        // changed under it. Any other update's fence is not this one's.
+        let id = self.record.id.clone();
+        self.lift_fence_if(|fence, owner| {
+            owner == FenceOwner::ThisRun
+                || (owner == FenceOwner::Nobody && fence.update_id() == Some(&*id))
+        })?;
         drop(lock);
         let restarted_pid = if restart {
             self.restart_old(&mut reason)
@@ -767,6 +820,12 @@ impl<H: Host> Run<'_, H> {
             self.request.exit_timeout,
         )
         .map_err(|why| incomplete(&self.record.id, format!("{reason}; {why}")))?;
+        // The fence may have gone while this waited for the lock (deleted
+        // by hand); then another daemon may have used the state since, and
+        // restoring the snapshot would throw that work away.
+        if !still_fenced(&self.record) {
+            return self.abandon(reason, lock);
+        }
         if let Err(err) = self.restore_old_pointer() {
             return Err(incomplete(
                 &self.record.id,
@@ -798,14 +857,55 @@ impl<H: Host> Run<'_, H> {
         })
     }
 
-    /// Lift this update's fence once its final phase is recorded. If that
+    /// The rollback found the state no longer fenced for this run once it
+    /// had the database: keep the database, put the pointer back, record
+    /// the update as abandoned (its snapshot stays, as a manual backup),
+    /// and start the old daemon again. Nothing is restored or lifted.
+    fn abandon(&mut self, reason: String, lock: DbLock) -> Result<ApplyOutcome, ApplyError> {
+        let mut reason = format!(
+            "{reason}; the update's fence was gone once the rollback had the database, so \
+             another daemon may have used it since: the database was kept as it was"
+        );
+        if let Err(err) = self.restore_old_pointer() {
+            return Err(ApplyError::RollbackIncomplete {
+                id: self.record.id.clone(),
+                reason: format!("{reason}; restoring the version pointer failed: {err}"),
+            });
+        }
+        self.record.phase = Phase::Abandoned {
+            reason: reason.clone(),
+        };
+        self.save()?;
+        drop(lock);
+        let restarted_pid = self.restart_old(&mut reason);
+        self.finish(Phase::Abandoned {
+            reason: reason.clone(),
+        })?;
+        Ok(ApplyOutcome::Abandoned {
+            reason,
+            restarted_pid,
+        })
+    }
+
+    /// Lift this run's fence once its final phase is recorded. If that
     /// fails, the record stays in `pending.json` and `recover` lifts it.
     fn lift_fence(&self) -> Result<(), ApplyError> {
-        oneiric_store::lift_update_fence(&self.record.state_db).map_err(|err| {
-            ApplyError::Unfinished {
-                id: self.record.id.clone(),
-                reason: format!("its update fence could not be lifted: {err}"),
-            }
+        self.lift_fence_if(|_, owner| owner == FenceOwner::ThisRun)
+    }
+
+    fn lift_fence_if(
+        &self,
+        lift: impl FnOnce(&Fence, FenceOwner) -> bool,
+    ) -> Result<(), ApplyError> {
+        let record = &self.record;
+        oneiric_store::lift_update_fence_if(&record.state_db, |fence| {
+            lift(fence, fence_owner(fence, Some(record)))
+        })
+        .map(drop)
+        .map_err(|err| ApplyError::Unfinished {
+            id: record.id.clone(),
+            committed: record.phase == Phase::Committed,
+            reason: format!("its update fence could not be lifted: {err}"),
         })
     }
 
@@ -1009,7 +1109,10 @@ pub fn recover<H: Host>(
     let Some(mut record) = read_record(&paths.pending())? else {
         return clear_stale_fence(host, options.state_db.as_deref());
     };
-    let fenced = oneiric_store::update_fence(&record.state_db)?.as_deref() == Some(&*record.id);
+    let fenced = matches!(
+        fence_on(&record.state_db, Some(&record))?,
+        Some((_, FenceOwner::ThisRun))
+    );
     let restore_pointer = |record: &UpdateRecord| -> Result<(), ApplyError> {
         if let Some(pointer) = root.read_pointer()?
             && pointer.current == record.to
@@ -1063,7 +1166,17 @@ pub fn recover<H: Host>(
         let lock = lock_state(host, &record.state_db, options.trial_timeout)
             .map_err(|_| ApplyError::StateBusy(record.state_db.clone()))?;
         restore_pointer(&record)?;
-        if options.abandon {
+        // Decided again under the lock: the fence may have gone while this
+        // waited (deleted by hand), and a normal daemon may have used the
+        // state since. Restoring would throw that work away.
+        if !still_fenced(&record) {
+            record.phase = Phase::Abandoned {
+                reason: "the updater stopped mid-update, and the state's fence was gone once \
+                         recover had the database, so another daemon may have used it since; \
+                         the database was kept as it was"
+                    .into(),
+            };
+        } else if options.abandon {
             record.phase = Phase::Abandoned {
                 reason: "abandoned with `recover --abandon`; the database was kept as it was"
                     .into(),
@@ -1085,21 +1198,126 @@ pub fn recover<H: Host>(
         }
         state_lock = Some(lock);
     }
-    // Final before the fence comes down. Only this update's fence: one
-    // naming another update is not this record's to lift (with nothing
-    // pending, a later `recover` lifts it as stale).
+    // Final before the fence comes down. Only this run's fence is lifted
+    // (another update's is not this record's: with nothing pending, a
+    // later `recover` lifts it once no update owns it), and a fence that
+    // names no update (torn by a crash) while the database lock is held.
     save_record(&paths.pending(), &record)?;
-    if fenced {
-        oneiric_store::lift_update_fence(&record.state_db).map_err(|err| {
-            ApplyError::Unfinished {
-                id: record.id.clone(),
-                reason: format!("its update fence could not be lifted: {err}"),
-            }
-        })?;
-    }
+    lift_finished_fence(&record, state_lock.as_ref())?;
     drop(state_lock);
     finish_record(&paths, &record)?;
     Ok(Recovered::Finished(Box::new(record)))
+}
+
+/// After `recover` recorded `record`'s final phase: lift its run's fence,
+/// or a fence that names no update if the database lock is held (or free
+/// to take now). Anything else stays.
+fn lift_finished_fence(record: &UpdateRecord, held: Option<&DbLock>) -> Result<(), ApplyError> {
+    let unfinished = |err: StoreError| ApplyError::Unfinished {
+        id: record.id.clone(),
+        committed: record.phase == Phase::Committed,
+        reason: format!("its update fence could not be lifted: {err}"),
+    };
+    let db = &record.state_db;
+    match fence_on(db, Some(record)).map_err(unfinished)? {
+        Some((_, FenceOwner::ThisRun)) => {
+            oneiric_store::lift_update_fence_if(db, |fence| {
+                fence_owner(fence, Some(record)) == FenceOwner::ThisRun
+            })
+            .map_err(unfinished)?;
+        }
+        Some((Fence::Unowned, _)) => {
+            let taken = match held {
+                Some(_) => None,
+                None => DbLock::try_acquire(db).ok(),
+            };
+            if held.is_some() || taken.is_some() {
+                oneiric_store::lift_update_fence_if(db, |fence| *fence == Fence::Unowned)
+                    .map_err(unfinished)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Whether, with the database lock held, the state is still fenced for
+/// `record`'s run, so no daemon but its trial can have used it since the
+/// fence went up. A fence that cannot be read counts: a daemon that cannot
+/// read the fence refuses to start, and no update can fence over it.
+fn still_fenced(record: &UpdateRecord) -> bool {
+    matches!(
+        fence_on(&record.state_db, Some(record)),
+        Ok(Some((_, FenceOwner::ThisRun))) | Err(_)
+    )
+}
+
+/// Whose a fence on the state is, as far as an updater may act on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FenceOwner {
+    /// The run of the update in hand set it.
+    ThisRun,
+    /// No update needs it any more: it names no update, or the install
+    /// root that set it has that run of that update pending no longer (it
+    /// finished, a later run of the same id replaced it, or the records
+    /// are gone).
+    Nobody,
+    /// An update still pending in the install root that set it, this one
+    /// or another (two install roots can share the per-user state).
+    Pending,
+}
+
+/// Whose `fence` is, seen from `record` (the update in hand, if any). An
+/// update records itself as pending before it fences and lifts its fence
+/// before it clears the record, so a fence whose root has its run pending
+/// is still needed; one whose root does not is an orphan.
+fn fence_owner(fence: &Fence, record: Option<&UpdateRecord>) -> FenceOwner {
+    let Fence::Update(fence) = fence else {
+        return FenceOwner::Nobody;
+    };
+    if let Some(record) = record
+        && !record.run.is_empty()
+        && fence.update_id == record.id
+        && fence.run == record.run
+    {
+        return FenceOwner::ThisRun;
+    }
+    if !fence.root.is_absolute() {
+        return FenceOwner::Nobody;
+    }
+    match pending(&InstallRoot::new(&fence.root)) {
+        Ok(Some(pending)) if pending.id == fence.update_id && pending.run == fence.run => {
+            FenceOwner::Pending
+        }
+        Ok(_) => FenceOwner::Nobody,
+        // Cannot tell: assume it is still needed.
+        Err(_) => FenceOwner::Pending,
+    }
+}
+
+/// The fence on `db`, if any, and whose it is.
+fn fence_on(
+    db: &Path,
+    record: Option<&UpdateRecord>,
+) -> Result<Option<(Fence, FenceOwner)>, StoreError> {
+    Ok(oneiric_store::update_fence(db)?.map(|fence| {
+        let owner = fence_owner(&fence, record);
+        (fence, owner)
+    }))
+}
+
+/// With no update pending in this install root and the database lock
+/// held: the fence on `db` that no update owns any more, which may be
+/// lifted, or [`ApplyError::FencedByPending`] if its update is still
+/// pending in the install root that set it.
+pub(crate) fn orphaned_fence(lock: &DbLock) -> Result<Option<Fence>, ApplyError> {
+    match fence_on(lock.db(), None)? {
+        Some((Fence::Update(fence), FenceOwner::Pending)) => Err(ApplyError::FencedByPending {
+            update: fence.update_id,
+            root: fence.root,
+        }),
+        found => Ok(found.map(|(fence, _)| fence)),
+    }
 }
 
 /// How long `recover` waits for the database lock before it lifts a fence
@@ -1116,14 +1334,19 @@ fn clear_stale_fence<H: Host>(
     let Some(db) = state_db else {
         return Ok(Recovered::Nothing);
     };
-    let Some(update_id) = oneiric_store::update_fence(db)? else {
+    if oneiric_store::update_fence(db)?.is_none() {
         return Ok(Recovered::Nothing);
-    };
+    }
     let lock = lock_state(host, db, STALE_FENCE_PATIENCE)
         .map_err(|_| ApplyError::StateBusy(db.to_owned()))?;
-    oneiric_store::lift_update_fence(db)?;
+    let Some(fence) = orphaned_fence(&lock)? else {
+        return Ok(Recovered::Nothing);
+    };
+    oneiric_store::lift_update_fence_if(db, |now| *now == fence)?;
     drop(lock);
-    Ok(Recovered::ClearedFence { update_id })
+    Ok(Recovered::ClearedFence {
+        update_id: fence.update_id().map(str::to_owned),
+    })
 }
 
 /// What `recover` should do besides finishing a pending update.
@@ -1146,7 +1369,7 @@ pub enum Recovered {
     Nothing,
     /// No update was pending, but this update's fence was still up; it was
     /// lifted.
-    ClearedFence { update_id: String },
+    ClearedFence { update_id: Option<String> },
     /// A pending update was finished as recorded here.
     Finished(Box<UpdateRecord>),
 }

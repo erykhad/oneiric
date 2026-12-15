@@ -423,14 +423,32 @@ fn apply_cmd(args: ApplyArgs) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::from(3))
         }
+        ApplyOutcome::Abandoned {
+            reason,
+            restarted_pid,
+        } => {
+            eprintln!(
+                "update to {} abandoned, the database was kept as it was: {reason}",
+                request.to
+            );
+            if let Some(pid) = restarted_pid {
+                eprintln!("previous version restarted (pid {pid})");
+            }
+            Ok(ExitCode::from(8))
+        }
     }
 }
 
 fn recover(root: &InstallRoot, options: RecoverOptions) -> anyhow::Result<ExitCode> {
     match apply::recover(root, &mut SystemHost, &options)? {
         Recovered::Nothing => println!("no update in progress"),
-        Recovered::ClearedFence { update_id } => {
+        Recovered::ClearedFence {
+            update_id: Some(update_id),
+        } => {
             println!("no update in progress; cleared the fence update {update_id} left behind")
+        }
+        Recovered::ClearedFence { update_id: None } => {
+            println!("no update in progress; cleared a fence that named no update")
         }
         Recovered::Finished(record) => {
             println!("recovered: {}", serde_json::to_string(&record)?)
@@ -467,8 +485,8 @@ fn activate(args: InstalledVersion) -> anyhow::Result<ExitCode> {
         Ok(done) => done,
         Err(err) => return refused(err),
     };
-    if let Some(update) = activated.cleared_fence {
-        println!("cleared the fence update {update} left on the state; no update owned it");
+    if let Some(fence) = activated.cleared_fence {
+        println!("cleared {fence} from the state; no update owned it any more");
     }
     println!("current: {}", activated.pointer.current);
     for version in activated.removed {
@@ -483,9 +501,9 @@ fn preinstall(args: InstalledVersion) -> anyhow::Result<ExitCode> {
     let state_db = installed_state_db(args.state_dir);
     match install::preinstall_check(&root, &version, state_db.as_deref()) {
         Ok(stale) => {
-            if let Some(update) = stale {
+            if let Some(fence) = stale {
                 println!(
-                    "the state is fenced for update {update}, which no update owns any more; \
+                    "the state is fenced by {fence}, which no update owns any more; \
                      installing clears it"
                 );
             }

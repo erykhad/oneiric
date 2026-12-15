@@ -308,15 +308,20 @@ fn activate_refuses_while_a_daemon_runs() {
     assert_eq!(check.code, Some(5), "{}", text(&check.stderr));
 }
 
-fn fence(state: &Path, update: &str) {
+/// Fence the state as run `run` of update `update` in `root` does.
+fn fence(state: &Path, update: &str, run: &str, root: &InstallRoot) {
     std::fs::create_dir_all(state).unwrap();
     oneiric_store::DbLock::try_acquire(&state.join("state.sqlite"))
         .unwrap()
-        .fence_for_update(update)
+        .fence_for_update(&oneiric_store::UpdateFence {
+            update_id: update.into(),
+            run: run.into(),
+            root: root.path().to_owned(),
+        })
         .unwrap();
 }
 
-fn fence_of(state: &Path) -> Option<String> {
+fn fence_of(state: &Path) -> Option<oneiric_store::Fence> {
     oneiric_store::update_fence(&state.join("state.sqlite")).unwrap()
 }
 
@@ -329,7 +334,7 @@ fn recover_clears_a_fence_no_update_owns() {
     install(&root, "0.1.0");
     root.activate(&Version::new(0, 1, 0)).unwrap();
     let state = dir.path().join("state");
-    fence(&state, "u-crashed");
+    fence(&state, "u-crashed", "r-crashed", &root);
 
     let run = updater(&[
         "recover",
@@ -354,7 +359,7 @@ fn activate_clears_a_fence_no_update_owns() {
     let root = InstallRoot::new(dir.path().join("root"));
     install(&root, "0.1.0");
     let state = dir.path().join("state");
-    fence(&state, "u-crashed");
+    fence(&state, "u-crashed", "r-crashed", &root);
 
     let run = updater(&[
         "activate",
@@ -380,7 +385,7 @@ fn recover_abandon_gives_up_an_update_whose_snapshot_is_gone() {
     install(&root, "0.2.0");
     root.activate(&Version::new(0, 1, 0)).unwrap();
     let state = dir.path().join("state");
-    fence(&state, "u1");
+    fence(&state, "u1", "r1", &root);
     let db = state.join("state.sqlite");
     let record = format!(
         r#"{{"id":"u1","from":"0.1.0","to":"0.2.0","state_db":{},"snapshot":{{"kind":"taken","path":{}}},"phase":{{"phase":"trial","pid":7}},"run":"r1"}}"#,

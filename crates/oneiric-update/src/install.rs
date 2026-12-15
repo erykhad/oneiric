@@ -10,10 +10,10 @@
 
 use std::path::{Path, PathBuf};
 
-use oneiric_store::{DbLock, StoreError};
+use oneiric_store::{DbLock, Fence, StoreError};
 use semver::Version;
 
-use crate::apply::{ApplyError, UpdaterLock, pending};
+use crate::apply::{ApplyError, UpdaterLock, orphaned_fence, pending};
 use crate::layout::{InstallRoot, LayoutError, Pointer};
 
 /// Why the installer must not switch versions now.
@@ -49,24 +49,24 @@ impl From<ApplyError> for InstallError {
 
 /// Check, changing nothing, that installing `version` is allowed. `state_db`
 /// is the installed daemon's database; a held lock on it means a daemon is
-/// running. Returns the update a fence on it names, if no update owns that
-/// fence any more: activating will lift it.
+/// running. Returns the fence on it, if no update owns that fence any
+/// more: activating will lift it. An update still pending in another
+/// install root on the same state refuses the install.
 pub fn preinstall_check(
     root: &InstallRoot,
     version: &Version,
     state_db: Option<&Path>,
-) -> Result<Option<String>, InstallError> {
+) -> Result<Option<Fence>, InstallError> {
     refuse_downgrade(root, version)?;
     let _updater = UpdaterLock::acquire(root)?;
     if let Some(record) = pending(root)? {
         return Err(InstallError::UpdateInFlight(record.id));
     }
     let daemon = lock_daemon_state(state_db)?;
-    let stale = match &daemon {
-        Some(lock) => oneiric_store::update_fence(lock.db()).map_err(InstallError::Store)?,
-        None => None,
-    };
-    Ok(stale)
+    match &daemon {
+        Some(lock) => Ok(orphaned_fence(lock)?),
+        None => Ok(None),
+    }
 }
 
 /// What [`activate_installed`] did.
@@ -75,16 +75,17 @@ pub struct Activated {
     pub pointer: Pointer,
     /// Versions pruned.
     pub removed: Vec<Version>,
-    /// The update whose leftover fence was lifted, if one was.
-    pub cleared_fence: Option<String>,
+    /// The leftover fence that was lifted, if one was.
+    pub cleared_fence: Option<Fence>,
 }
 
 /// Make the installed `version` current (the old current becomes previous)
 /// and prune older versions, holding the updater lock and the daemon's
-/// database lock while the pointer changes. A fence on the database is
-/// lifted: with no update pending (checked under the updater lock) and no
-/// daemon running (the database lock), no update owns it, and it would
-/// keep the daemon from starting.
+/// database lock while the pointer changes. A fence on the database that
+/// no update owns any more (it names no update, or the install root that
+/// set it no longer has its update pending) is lifted: it would keep the
+/// daemon from starting. The fence of an update still pending in another
+/// install root on the same state refuses the install instead.
 pub fn activate_installed(
     root: &InstallRoot,
     version: &Version,
@@ -98,10 +99,11 @@ pub fn activate_installed(
     let daemon = lock_daemon_state(state_db)?;
     let mut cleared_fence = None;
     if let Some(lock) = &daemon
-        && let Some(update) = oneiric_store::update_fence(lock.db()).map_err(InstallError::Store)?
+        && let Some(fence) = orphaned_fence(lock)?
     {
-        oneiric_store::lift_update_fence(lock.db()).map_err(InstallError::Store)?;
-        cleared_fence = Some(update);
+        oneiric_store::lift_update_fence_if(lock.db(), |now| *now == fence)
+            .map_err(InstallError::Store)?;
+        cleared_fence = Some(fence);
     }
     let pointer = root.activate(version)?;
     let removed = root.prune(&[])?;
@@ -165,6 +167,18 @@ mod tests {
             _dir: dir,
             root,
         }
+    }
+
+    /// Fence the state as run `run` of update `id` in `f.root` does.
+    fn fence(f: &Fixture, id: &str, run: &str) {
+        DbLock::try_acquire(&f.db)
+            .unwrap()
+            .fence_for_update(&oneiric_store::UpdateFence {
+                update_id: id.into(),
+                run: run.into(),
+                root: f.root.path().to_owned(),
+            })
+            .unwrap();
     }
 
     #[test]
@@ -249,27 +263,57 @@ mod tests {
     fn activating_lifts_a_fence_no_update_owns() {
         let f = fixture();
         install_fake_version(&f.root, "0.3.0");
+        fence(&f, "u-crashed", "run-crashed");
+        let stale = preinstall_check(&f.root, &v("0.3.0"), Some(&f.db)).unwrap();
+        assert_eq!(stale.as_ref().and_then(Fence::update_id), Some("u-crashed"));
+        let activated = activate_installed(&f.root, &v("0.3.0"), Some(&f.db)).unwrap();
+        assert_eq!(
+            activated.cleared_fence.as_ref().and_then(Fence::update_id),
+            Some("u-crashed")
+        );
+        assert_eq!(oneiric_store::update_fence(&f.db).unwrap(), None);
+    }
+
+    /// Re-check finding 1: an install root with nothing pending must not
+    /// lift the fence of an update still pending in another root that
+    /// shares the per-user state.
+    #[test]
+    fn another_roots_pending_update_keeps_its_fence() {
+        let f = fixture();
+        install_fake_version(&f.root, "0.3.0");
+        let other = InstallRoot::new(f.root.path().with_file_name("other"));
+        let paths = crate::apply::UpdatePaths::new(&other);
+        std::fs::create_dir_all(paths.pending().parent().unwrap()).unwrap();
+        std::fs::write(
+            paths.pending(),
+            br#"{"id":"u9","from":"0.2.0","to":"0.3.0","state_db":"x","phase":{"phase":"snapshotted"},"run":"run-9"}"#,
+        )
+        .unwrap();
         DbLock::try_acquire(&f.db)
             .unwrap()
-            .fence_for_update("u-crashed")
+            .fence_for_update(&oneiric_store::UpdateFence {
+                update_id: "u9".into(),
+                run: "run-9".into(),
+                root: other.path().to_owned(),
+            })
             .unwrap();
-        assert_eq!(
-            preinstall_check(&f.root, &v("0.3.0"), Some(&f.db)).unwrap(),
-            Some("u-crashed".to_owned())
-        );
-        let activated = activate_installed(&f.root, &v("0.3.0"), Some(&f.db)).unwrap();
-        assert_eq!(activated.cleared_fence.as_deref(), Some("u-crashed"));
-        assert_eq!(oneiric_store::update_fence(&f.db).unwrap(), None);
+        assert!(matches!(
+            preinstall_check(&f.root, &v("0.3.0"), Some(&f.db)),
+            Err(InstallError::Apply(ApplyError::FencedByPending { .. }))
+        ));
+        assert!(matches!(
+            activate_installed(&f.root, &v("0.3.0"), Some(&f.db)),
+            Err(InstallError::Apply(ApplyError::FencedByPending { .. }))
+        ));
+        assert_eq!(f.root.read_pointer().unwrap().unwrap().current, v("0.2.0"));
+        assert!(oneiric_store::update_fence(&f.db).unwrap().is_some());
     }
 
     #[test]
     fn a_fence_stays_while_its_update_is_pending() {
         let f = fixture();
         install_fake_version(&f.root, "0.3.0");
-        DbLock::try_acquire(&f.db)
-            .unwrap()
-            .fence_for_update("u9")
-            .unwrap();
+        fence(&f, "u9", "run-9");
         let paths = crate::apply::UpdatePaths::new(&f.root);
         std::fs::create_dir_all(paths.pending().parent().unwrap()).unwrap();
         std::fs::write(
@@ -279,7 +323,10 @@ mod tests {
         .unwrap();
         assert!(activate_installed(&f.root, &v("0.3.0"), Some(&f.db)).is_err());
         assert_eq!(
-            oneiric_store::update_fence(&f.db).unwrap().as_deref(),
+            oneiric_store::update_fence(&f.db)
+                .unwrap()
+                .as_ref()
+                .and_then(Fence::update_id),
             Some("u9")
         );
     }

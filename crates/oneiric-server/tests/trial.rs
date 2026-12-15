@@ -42,12 +42,19 @@ fn probe(addr: &str, wait: Duration) -> Option<String> {
     })
 }
 
-/// Fence the state for update `u1`, as the updater does before it starts
+/// Fence the state for `update_id`, as the updater does before it starts
 /// the trial for that update.
 fn fence(dir: &Path, update_id: &str) {
     let state = dir.join("state");
     std::fs::create_dir_all(&state).unwrap();
-    std::fs::write(state.join("state.sqlite.updating"), update_id).unwrap();
+    oneiric_store::DbLock::try_acquire(&state.join("state.sqlite"))
+        .unwrap()
+        .fence_for_update(&oneiric_store::UpdateFence {
+            update_id: update_id.into(),
+            run: "run-1".into(),
+            root: dir.join("root"),
+        })
+        .unwrap();
 }
 
 /// A trial for update `u1` on a state fenced for it.
@@ -164,8 +171,7 @@ fn a_second_daemon_on_the_same_state_exits_at_once() {
 fn a_fenced_state_refuses_a_normal_daemon_but_not_the_trial() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
-    std::fs::create_dir_all(&state).unwrap();
-    std::fs::write(state.join("state.sqlite.updating"), b"u1").unwrap();
+    fence(dir.path(), "u1");
 
     let mut normal = start_daemon(dir.path(), "normal.log");
     assert!(wait_until_exited(&mut normal, Duration::from_secs(60)));

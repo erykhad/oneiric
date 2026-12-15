@@ -37,7 +37,7 @@ use anyhow::{Context, bail};
 use clap::Parser;
 use oneiric_engine::SystemClock;
 use oneiric_install::{COMMIT_FILE, READY_FILE, Ready};
-use oneiric_store::{DbLock, Store};
+use oneiric_store::{DbLock, Fence, Store};
 use tokio::net::TcpListener;
 
 /// The oneiric daemon.
@@ -204,9 +204,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
         Some(update) => {
             let lock = lock_for_trial(&db).await?;
             match oneiric_store::update_fence(&db)? {
-                Some(fence) if fence == *update => {}
+                Some(fence) if fence.update_id() == Some(update.as_str()) => {}
                 Some(fence) => bail!(
-                    "the state is fenced for update {fence}, not {update}; refusing to run as a trial"
+                    "the state is fenced by {fence}, not by update {update}; refusing to run as a trial"
                 ),
                 None => bail!(
                     "the state is not fenced for update {update}; a trial runs only on a state its updater fenced"
@@ -233,15 +233,24 @@ async fn run(args: Args) -> anyhow::Result<()> {
 
 /// A normal daemon never starts on a state an update has fenced.
 fn refuse_if_fenced(db: &Path, state_dir: &Path) -> anyhow::Result<()> {
-    if let Some(update) = oneiric_store::update_fence(db)? {
-        bail!(
-            "update {update} is in progress on {}, or was left unfinished (the state is fenced by {}); \
-             run `oneiric-updater recover` to finish it, which also clears a fence no update owns",
+    let fence_file = oneiric_store::fence_path(db);
+    match oneiric_store::update_fence(db)? {
+        None => Ok(()),
+        Some(Fence::Update(fence)) => bail!(
+            "update {} is in progress on {}, or was left unfinished (the state is fenced by {}); \
+             run `oneiric-updater recover --root {}` to finish it, or `oneiric-updater recover` \
+             from any install to lift the fence once no update is pending for it",
+            fence.update_id,
             state_dir.display(),
-            oneiric_store::fence_path(db).display()
-        );
+            fence_file.display(),
+            fence.root.display()
+        ),
+        Some(Fence::Unowned) => bail!(
+            "{} is fenced by {}, which names no update; run `oneiric-updater recover` to lift it",
+            state_dir.display(),
+            fence_file.display()
+        ),
     }
-    Ok(())
 }
 
 /// Take the lock for a trial, waiting up to [`TRIAL_LOCK_PATIENCE`].

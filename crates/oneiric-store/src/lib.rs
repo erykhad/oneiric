@@ -4,10 +4,12 @@
 //! it on open. Persisted projections, command receipts and the outbox join it
 //! in the same transaction as they are needed.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use oneiric_core::{Event, State, Timestamp};
 use rusqlite::{Connection, OpenFlags, params};
+use serde::{Deserialize, Serialize};
 
 /// The schema this build writes, kept in SQLite's `user_version`. Bump it with
 /// every migration. A database from a newer build is refused rather than
@@ -30,6 +32,8 @@ pub enum StoreError {
     Missing(PathBuf),
     #[error("database {} is in use by another process (a running oneiricd or updater)", .0.display())]
     Locked(PathBuf),
+    #[error("{} is already fenced by {found}", db.display())]
+    Fenced { db: PathBuf, found: Fence },
     #[error("{} failed its integrity check: {detail}", path.display())]
     Corrupt { path: PathBuf, detail: String },
     #[error("{action} {}: {source}", path.display())]
@@ -353,29 +357,116 @@ impl DbLock {
         Ok(())
     }
 
-    /// Mark the database as mid-update: until [`lift_update_fence`], a
-    /// daemon that is not the update's trial refuses to start on it.
-    pub fn fence_for_update(&self, update_id: &str) -> Result<(), StoreError> {
+    /// Fence the database for `fence`'s update: until the fence is lifted
+    /// ([`lift_update_fence_if`]), a daemon that is not that update's
+    /// trial refuses to start on it.
+    ///
+    /// A fence already there is never replaced unless it is this very one
+    /// ([`StoreError::Fenced`]): it may belong to an update that still
+    /// needs it. The fence is written to a temporary file, flushed and
+    /// renamed into place, so a crash never leaves a torn one.
+    pub fn fence_for_update(&self, fence: &UpdateFence) -> Result<(), StoreError> {
+        let wanted = Fence::Update(fence.clone());
+        match update_fence(&self.db)? {
+            Some(found) if found != wanted => {
+                return Err(StoreError::Fenced {
+                    db: self.db.clone(),
+                    found,
+                });
+            }
+            _ => {}
+        }
         let path = fence_path(&self.db);
-        std::fs::write(&path, update_id).map_err(io_err("writing", &path))?;
-        sync_file(&path)
+        let json = serde_json::to_vec(fence).map_err(StoreError::Encode)?;
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)
+            .map_err(io_err("creating a temporary file in", dir))?;
+        tmp.write_all(&json)
+            .and_then(|()| tmp.as_file().sync_all())
+            .map_err(io_err("writing", tmp.path()))?;
+        tmp.persist(&path)
+            .map_err(|err| io_err("writing", &path)(err.error))?;
+        sync_parent(&path);
+        Ok(())
     }
 }
 
-/// The update that fenced this database, if any (see
-/// [`DbLock::fence_for_update`]).
-pub fn update_fence(db: &Path) -> Result<Option<String>, StoreError> {
+/// What an update fence (`state.sqlite.updating`) says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fence {
+    /// Set by an update with [`DbLock::fence_for_update`].
+    Update(UpdateFence),
+    /// A fence file that names no update: empty or unreadable (torn by a
+    /// crash, or written by hand). It still keeps normal daemons out and
+    /// admits no trial.
+    Unowned,
+}
+
+impl Fence {
+    /// The update the fence names, if it names one.
+    pub fn update_id(&self) -> Option<&str> {
+        match self {
+            Self::Update(fence) => Some(&fence.update_id),
+            Self::Unowned => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Fence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Update(fence) => write!(
+                f,
+                "update {} of the install at {}",
+                fence.update_id,
+                fence.root.display()
+            ),
+            Self::Unowned => f.write_str("a fence that names no update"),
+        }
+    }
+}
+
+/// Which run of which update fenced the database, and where its records
+/// are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateFence {
+    pub update_id: String,
+    /// The run of the update (random per run), so a fence an earlier run
+    /// of a reused id left is told apart from this run's.
+    pub run: String,
+    /// The install root whose updater set the fence; its pending record
+    /// says whether the update is still in flight.
+    pub root: PathBuf,
+}
+
+/// The fence on this database, if any (see [`DbLock::fence_for_update`]).
+pub fn update_fence(db: &Path) -> Result<Option<Fence>, StoreError> {
     let path = fence_path(db);
-    match std::fs::read_to_string(&path) {
-        Ok(id) => Ok(Some(id.trim().to_owned())),
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(
+            serde_json::from_slice(&bytes).map_or(Fence::Unowned, Fence::Update),
+        )),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(io_err("reading", &path)(err)),
     }
 }
 
-/// Remove the update fence, once the update is committed or rolled back.
-pub fn lift_update_fence(db: &Path) -> Result<(), StoreError> {
-    remove_file_if_present(&fence_path(db))
+/// Lift the fence on `db` if `expected` accepts it, and return the fence
+/// lifted. The fence is read just before it is removed, so a fence that
+/// changed hands (lifted, then set by another update, which takes the
+/// database lock to do so) is left alone; callers that need the check and
+/// the removal to be one step hold the database lock.
+pub fn lift_update_fence_if(
+    db: &Path,
+    expected: impl FnOnce(&Fence) -> bool,
+) -> Result<Option<Fence>, StoreError> {
+    match update_fence(db)? {
+        Some(fence) if expected(&fence) => {
+            remove_file_if_present(&fence_path(db))?;
+            Ok(Some(fence))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Helpers for other crates' tests, behind the `test-support` feature.
@@ -810,19 +901,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn update(id: &str, run: &str) -> UpdateFence {
+        UpdateFence {
+            update_id: id.into(),
+            run: run.into(),
+            root: PathBuf::from(r"C:\oneiric"),
+        }
+    }
+
     #[test]
     fn an_update_fence_is_set_read_and_lifted() {
         let dir = temp_dir("fence");
         let path = dir.join("state.sqlite");
         assert_eq!(update_fence(&path).unwrap(), None);
+        let u1 = update("u1", "r1");
         DbLock::try_acquire(&path)
             .unwrap()
-            .fence_for_update("u1")
+            .fence_for_update(&u1)
             .unwrap();
-        assert_eq!(update_fence(&path).unwrap().as_deref(), Some("u1"));
-        lift_update_fence(&path).unwrap();
-        lift_update_fence(&path).unwrap();
+        let fence = update_fence(&path).unwrap().unwrap();
+        assert_eq!(fence, Fence::Update(u1));
+        assert_eq!(fence.update_id(), Some("u1"));
+        assert_eq!(
+            lift_update_fence_if(&path, |found| *found == fence).unwrap(),
+            Some(fence)
+        );
+        assert_eq!(lift_update_fence_if(&path, |_| true).unwrap(), None);
         assert_eq!(update_fence(&path).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Re-check finding 1: a fence is never written over another update's;
+    /// that update may still need it.
+    #[test]
+    fn a_fence_is_never_written_over_another_updates() {
+        let dir = temp_dir("fence-over");
+        let path = dir.join("state.sqlite");
+        let lock = DbLock::try_acquire(&path).unwrap();
+        lock.fence_for_update(&update("u1", "r1")).unwrap();
+        for other in [update("u2", "r2"), update("u1", "r-other")] {
+            assert!(matches!(
+                lock.fence_for_update(&other),
+                Err(StoreError::Fenced { .. })
+            ));
+        }
+        assert_eq!(
+            update_fence(&path).unwrap(),
+            Some(Fence::Update(update("u1", "r1")))
+        );
+        // The same run may set its own fence again.
+        lock.fence_for_update(&update("u1", "r1")).unwrap();
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fence_is_lifted_only_when_it_is_the_one_expected() {
+        let dir = temp_dir("fence-if");
+        let path = dir.join("state.sqlite");
+        DbLock::try_acquire(&path)
+            .unwrap()
+            .fence_for_update(&update("u1", "r1"))
+            .unwrap();
+        let lifted = lift_update_fence_if(&path, |found| found.update_id() == Some("u2")).unwrap();
+        assert_eq!(lifted, None);
+        assert!(update_fence(&path).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Re-check finding 6: a fence torn by a crash mid-write (or written by
+    /// hand) names no update, but it is still a fence.
+    #[test]
+    fn an_empty_or_unreadable_fence_is_unowned() {
+        let dir = temp_dir("fence-torn");
+        let path = dir.join("state.sqlite");
+        for text in ["", "u1", "{\"update_id\":\"u1\"}"] {
+            std::fs::write(fence_path(&path), text).unwrap();
+            assert_eq!(
+                update_fence(&path).unwrap(),
+                Some(Fence::Unowned),
+                "{text:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
