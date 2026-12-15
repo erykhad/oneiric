@@ -20,6 +20,10 @@
 ; After copying, `oneiric-updater activate` checks the same again while it
 ; switches version.json, so the pointer never moves under a running daemon.
 ;
+; activate also lifts an update fence (state.sqlite.updating) that no update
+; owns any more, which would otherwise keep the daemon from starting. What
+; the updater prints is in the setup log, and a refusal shows its reason.
+;
 ; Remaining gap: this path takes no database snapshot and runs no trial.
 ; The new daemon migrates the state the first time it starts, without a way
 ; back. In-place updates (oneiric-updater apply) have both.
@@ -58,6 +62,9 @@ OutputBaseFilename=oneiric-{#AppVersion}-windows-x86_64-setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+; Always write a setup log (%TEMP%\Setup Log <date> #<n>.txt): what
+; oneiric-updater printed when it refused goes there.
+SetupLogging=yes
 UninstallDisplayIcon={app}\oneiric-launcher.exe
 UninstallDisplayName=oneiric
 
@@ -82,21 +89,59 @@ Type: filesandordirs; Name: "{app}\versions"
 Type: filesandordirs; Name: "{app}\updates"
 Type: files; Name: "{app}\version.json"
 Type: files; Name: "{app}\launcher-error.log"
+; An update's fence on the state. With the update records above gone,
+; nothing could finish or lift it, and the next daemon would refuse to
+; start. The state itself is kept.
+Type: files; Name: "{localappdata}\oneiric\state\state.sqlite.updating"
 
 [Code]
+// Run oneiric-updater, log every line it prints, and keep what it wrote to
+// stderr (the reason for a refusal) in Reason.
+function RunUpdater(const Exe, Params: String; var Code: Integer; var Reason: String): Boolean;
+var
+  Output: TExecOutput;
+  I: Integer;
+begin
+  Reason := '';
+  Log('Running ' + Exe + ' ' + Params);
+  Result := ExecAndCaptureOutput(Exe, Params, '', SW_HIDE, ewWaitUntilTerminated, Code, Output);
+  if not Result then
+  begin
+    Log(Format('Could not run oneiric-updater: %s', [SysErrorMessage(Code)]));
+    Exit;
+  end;
+  for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+    Log('oneiric-updater: ' + Output.StdOut[I]);
+  for I := 0 to GetArrayLength(Output.StdErr) - 1 do
+  begin
+    Log('oneiric-updater: ' + Output.StdErr[I]);
+    if Reason <> '' then
+      Reason := Reason + #13#10;
+    Reason := Reason + Output.StdErr[I];
+  end;
+  Log(Format('oneiric-updater exit code: %d', [Code]));
+end;
+
 // What an oneiric-updater exit code from `preinstall` or `activate` means.
-function UpdaterMessage(Code: Integer): String;
+// Reason is what it printed; it is in the setup log too.
+function UpdaterMessage(Code: Integer; const Reason: String): String;
 begin
   case Code of
     4: Result := 'A newer version of oneiric is already installed. Setup does not install ' +
          'an older version over it; uninstall oneiric first to go back.';
     5: Result := 'oneiric is running. Quit the oneiric app and its daemon (oneiricd), ' +
          'then run setup again.';
-    6: Result := 'An oneiric update is in progress. Let it finish, then run setup again.';
+    6: Result := 'An oneiric update is in progress or was left unfinished. Let it finish ' +
+         '(or run "oneiric-updater recover" from the installed version''s folder), then ' +
+         'run setup again.';
   else
     Result := Format('oneiric-updater could not check the existing installation ' +
-      '(exit code %d); see the setup log.', [Code]);
+      '(exit code %d).', [Code]);
   end;
+  if Reason <> '' then
+    Result := Result + #13#10#13#10 + Reason;
+  if ExpandConstant('{log}') <> '' then
+    Result := Result + #13#10#13#10 + 'The setup log has the details: ' + ExpandConstant('{log}');
 end;
 
 // Refuse before copying anything: no downgrade, no running daemon, no
@@ -104,17 +149,18 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
+  Reason: String;
 begin
   Result := '';
   ExtractTemporaryFile('oneiric-updater.exe');
-  if not Exec(ExpandConstant('{tmp}\oneiric-updater.exe'),
+  if not RunUpdater(ExpandConstant('{tmp}\oneiric-updater.exe'),
       Format('preinstall --root "%s" --version {#AppVersion}', [ExpandConstant('{app}')]),
-      '', SW_HIDE, ewWaitUntilTerminated, Code) then
+      Code, Reason) then
     Result := 'Setup could not run oneiric-updater to check the existing installation.'
   else if Code <> 0 then
   begin
     Log(Format('oneiric-updater preinstall refused (exit code %d)', [Code]));
-    Result := UpdaterMessage(Code);
+    Result := UpdaterMessage(Code, Reason);
   end;
 end;
 
@@ -126,15 +172,17 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Code: Integer;
+  Reason: String;
   Msg: String;
 begin
   if CurStep <> ssPostInstall then
     Exit;
-  if Exec(ExpandConstant('{app}\versions\{#AppVersion}\oneiric-updater.exe'),
+  if RunUpdater(ExpandConstant('{app}\versions\{#AppVersion}\oneiric-updater.exe'),
       Format('activate --root "%s" --version {#AppVersion}', [ExpandConstant('{app}')]),
-      '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) then
+      Code, Reason) and (Code = 0) then
     Exit;
-  Msg := 'oneiric {#AppVersion} was copied but not made the current version. ' + UpdaterMessage(Code);
+  Msg := 'oneiric {#AppVersion} was copied but not made the current version. ' +
+    UpdaterMessage(Code, Reason);
   Log(Msg);
   if not WizardSilent() then
     MsgBox(Msg, mbError, MB_OK);
