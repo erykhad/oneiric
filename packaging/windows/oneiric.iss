@@ -12,6 +12,17 @@
 ;   {app}\updates\                   written by the updater
 ; No admin rights are needed or asked for, and the installer never closes or
 ; kills running programs: new files go into a new version directory.
+;
+; Before copying anything, setup runs this version's `oneiric-updater
+; preinstall` (from its temp folder) and stops if the installed version is
+; newer (no downgrades), if oneiric's daemon is running (it holds the lock on
+; %LOCALAPPDATA%\oneiric\state\state.sqlite), or if an update is in progress.
+; After copying, `oneiric-updater activate` checks the same again while it
+; switches version.json, so the pointer never moves under a running daemon.
+;
+; Remaining gap: this path takes no database snapshot and runs no trial.
+; The new daemon migrates the state the first time it starts, without a way
+; back. In-place updates (oneiric-updater apply) have both.
 
 #ifndef AppVersion
   #error Pass /DAppVersion=<version>
@@ -60,11 +71,7 @@ Source: "{#SourceDir}\oneiric-updater.exe"; DestDir: "{app}\versions\{#AppVersio
 Name: "{autoprograms}\oneiric"; Filename: "{app}\oneiric-launcher.exe"; WorkingDir: "{app}"
 
 [Run]
-; Point version.json at this version (the old current becomes previous) and
-; prune older versions, exactly as an update does.
-Filename: "{app}\versions\{#AppVersion}\oneiric-updater.exe"; \
-  Parameters: "activate --root ""{app}"" --version {#AppVersion}"; \
-  Flags: runhidden waituntilterminated; StatusMsg: "Activating oneiric {#AppVersion}..."
+; version.json is switched in CurStepChanged below, where its result is checked.
 Filename: "{app}\oneiric-launcher.exe"; Description: "Start oneiric"; \
   Flags: nowait postinstall skipifsilent
 
@@ -77,18 +84,75 @@ Type: files; Name: "{app}\version.json"
 Type: files; Name: "{app}\launcher-error.log"
 
 [Code]
+// What an oneiric-updater exit code from `preinstall` or `activate` means.
+function UpdaterMessage(Code: Integer): String;
+begin
+  case Code of
+    4: Result := 'A newer version of oneiric is already installed. Setup does not install ' +
+         'an older version over it; uninstall oneiric first to go back.';
+    5: Result := 'oneiric is running. Quit the oneiric app and its daemon (oneiricd), ' +
+         'then run setup again.';
+    6: Result := 'An oneiric update is in progress. Let it finish, then run setup again.';
+  else
+    Result := Format('oneiric-updater could not check the existing installation ' +
+      '(exit code %d); see the setup log.', [Code]);
+  end;
+end;
+
+// Refuse before copying anything: no downgrade, no running daemon, no
+// update in flight. The new version's updater runs from setup's temp folder.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  Result := '';
+  ExtractTemporaryFile('oneiric-updater.exe');
+  if not Exec(ExpandConstant('{tmp}\oneiric-updater.exe'),
+      Format('preinstall --root "%s" --version {#AppVersion}', [ExpandConstant('{app}')]),
+      '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Result := 'Setup could not run oneiric-updater to check the existing installation.'
+  else if Code <> 0 then
+  begin
+    Log(Format('oneiric-updater preinstall refused (exit code %d)', [Code]));
+    Result := UpdaterMessage(Code);
+  end;
+end;
+
+// Point version.json at this version (the old current becomes previous) and
+// prune older versions, exactly as an update does. `activate` checks again
+// (a daemon may have started since PrepareToInstall) and refuses rather
+// than switch under it; the copied version then stays installed but not
+// current, and the user is told.
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Code: Integer;
+  Msg: String;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+  if Exec(ExpandConstant('{app}\versions\{#AppVersion}\oneiric-updater.exe'),
+      Format('activate --root "%s" --version {#AppVersion}', [ExpandConstant('{app}')]),
+      '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) then
+    Exit;
+  Msg := 'oneiric {#AppVersion} was copied but not made the current version. ' + UpdaterMessage(Code);
+  Log(Msg);
+  if not WizardSilent() then
+    MsgBox(Msg, mbError, MB_OK);
+end;
+
 // The uninstaller never stops processes. Windows lets a directory be renamed
 // or partly deleted while a program in it runs, so instead check every
 // installed program: one that is running cannot be opened for writing.
 // Appending an empty string opens the file for writing without changing it.
-function ProgramsInUse(): Boolean;
+// Returns the first program found in use, or '' if none is.
+function ProgramInUse(): String;
 var
   Versions: String;
   Dir: TFindRec;
   Names: array of String;
   I: Integer;
 begin
-  Result := False;
+  Result := '';
   Versions := ExpandConstant('{app}\versions');
   Names := ['oneiric.exe', 'oneiricd.exe', 'oneiric-updater.exe'];
   if FindFirst(Versions + '\*', Dir) then
@@ -101,7 +165,8 @@ begin
              not SaveStringToFile(Versions + '\' + Dir.Name + '\' + Names[I], '', True) then
           begin
             Log('In use: ' + Versions + '\' + Dir.Name + '\' + Names[I]);
-            Result := True;
+            if Result = '' then
+              Result := Versions + '\' + Dir.Name + '\' + Names[I];
           end;
     until not FindNext(Dir);
   finally
@@ -110,13 +175,17 @@ begin
 end;
 
 function InitializeUninstall(): Boolean;
+var
+  InUse: String;
 begin
-  Result := not ProgramsInUse();
+  InUse := ProgramInUse();
+  Result := InUse = '';
   if Result then
     Exit;
+  Log('Uninstall cancelled: ' + InUse + ' is in use.');
   if not UninstallSilent() then
-    MsgBox('oneiric is still running. Quit the oneiric app and its daemon (oneiricd), then uninstall again.',
-      mbError, MB_OK)
-  else
-    Log('oneiric is still running; uninstall cancelled.');
+    MsgBox('A file of oneiric is in use, so nothing was removed:' + #13#10 + InUse + #13#10#13#10 +
+      'oneiric may still be running: quit the oneiric app and its daemon (oneiricd). ' +
+      'Or a virus scanner or backup tool may have the file open for a moment. ' +
+      'Wait a little and try again.', mbError, MB_OK);
 end;
