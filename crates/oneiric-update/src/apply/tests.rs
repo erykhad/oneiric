@@ -1445,3 +1445,20 @@ fn an_abort_leaves_another_updates_fence_alone() {
     assert!(matches!(f.apply().unwrap(), ApplyOutcome::Aborted { .. }));
     assert_eq!(f.fence().as_deref(), Some("other"));
 }
+
+#[test]
+fn recovery_lifts_only_its_own_updates_fence() {
+    let mut f = Fixture::new();
+    interrupted_during_trial(&mut f, false, false);
+    DbLock::try_acquire(&f.db())
+        .unwrap()
+        .fence_for_update("other")
+        .unwrap();
+    let record = f.recover(Duration::from_secs(1)).unwrap().finished();
+    assert!(
+        matches!(record.phase, Phase::Abandoned { .. }),
+        "{record:?}"
+    );
+    assert_eq!(f.fence().as_deref(), Some("other"));
+    assert_eq!(f.events(), 2);
+}

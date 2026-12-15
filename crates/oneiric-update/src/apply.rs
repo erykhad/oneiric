@@ -1085,12 +1085,18 @@ pub fn recover<H: Host>(
         }
         state_lock = Some(lock);
     }
-    // Final before the fence comes down.
+    // Final before the fence comes down. Only this update's fence: one
+    // naming another update is not this record's to lift (with nothing
+    // pending, a later `recover` lifts it as stale).
     save_record(&paths.pending(), &record)?;
-    oneiric_store::lift_update_fence(&record.state_db).map_err(|err| ApplyError::Unfinished {
-        id: record.id.clone(),
-        reason: format!("its update fence could not be lifted: {err}"),
-    })?;
+    if fenced {
+        oneiric_store::lift_update_fence(&record.state_db).map_err(|err| {
+            ApplyError::Unfinished {
+                id: record.id.clone(),
+                reason: format!("its update fence could not be lifted: {err}"),
+            }
+        })?;
+    }
     drop(state_lock);
     finish_record(&paths, &record)?;
     Ok(Recovered::Finished(Box::new(record)))
