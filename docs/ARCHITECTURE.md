@@ -31,9 +31,9 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-server` | WebSocket protocol, handshake, resume; the `oneiricd` binary | Decide anything itself |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
-| `oneiric-test-support` | In-process daemon, fixed clock, fixtures | Be a normal dependency |
+| `oneiric-test-support` | In-process daemon, fixed clock, fixtures | Be a dependency outside tests and `test-support` features |
 | `oneiric-ui` | GPUI views, view-models, the `gallery` binary | Talk to the daemon directly |
-| `oneiric` | The shipped desktop binary and its library: `run`, window wiring, connection thread | Hold logic a view-model could, or anything dev-only |
+| `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev` binary | Be depended on by anything that ships |
 
 Planned next, each arriving with the slice that needs it: `oneiric-provider-acp`
@@ -63,19 +63,29 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
                                        connected)
    → cx.emit(ThreadListEvent::Submit)  (GPUI EventEmitter; the view clears the
                                        composer)
-   → subscriber in oneiric::app       (CommandSender::send, a channel to the
-                                       connection thread; NotSent if it stopped)
+   → AppView::on_thread_list_event    (oneiric::app, the root view; subscribed
+                                       with cx.subscribe_in. CommandSender::send,
+                                       a channel to the connection thread;
+                                       NotSent if it stopped)
    → connection thread                (oneiric::connection; selects over
                                        daemon messages and outgoing commands,
                                        maps request ids to submission ids)
    → Client::send_command → oneiricd  (the path above)
    ← Update::Outcome(id, accepted / rejected / not sent / unknown)
        → ThreadListView::command_outcome → ThreadListModel::command_outcome
-   ← Update::Message (thread_created events) → ThreadListModel::apply → re-render
+   ← Update::Message (thread_created events)
+       → ThreadListView::apply → ThreadListModel::apply → cx.notify → re-render
 ```
 
 Views never talk to the daemon: they emit events (GPUI's `EventEmitter`), and
-`oneiric::app` subscribes and forwards them. The UI
+the root view `oneiric::AppView` subscribes and forwards them. It owns, as
+Zed's `Workspace` does, the thread list entity, the command sender, the
+subscription and the task that applies the connection's updates through
+`ThreadListView` methods (which notify); dropping it drops the subscription
+and cancels the task, which drops the connection's ends and stops the
+connection thread. `oneiric::run` builds the window as gpui-component's
+`Root` around an `AppView`; `oneiric-dev` and the tests use the same
+constructor. The UI
 does not validate titles: it sends what was typed and shows the daemon's
 `rejected` reason in the status line. Rows appear only when the daemon's
 event arrives, never optimistically. The composer is cleared once the
@@ -90,13 +100,36 @@ between the hand-over and the socket (the connection thread is connecting,
 waiting to retry, or the send fails), the outcome is `not sent`. If the
 command was sent but the connection was lost before the reply (a half-dead
 socket), the outcome is `unknown` and the status line says "command may not
-have been sent". Such a command is not retried; the daemon's log is the
+have been sent". A daemon that accepts the connection but does not finish
+the handshake within 5 s (`CONNECT_TIMEOUT`) counts as a failed attempt:
+the status line says "Disconnected: oneiricd did not answer within 5 s"
+and the connection thread retries as usual. Such a command is not retried; the daemon's log is the
 source of truth: if it committed the command, its event arrives with the
 resume replay.
 
 `crates/oneiric/tests/click_through.rs` drives exactly this path: a GPUI
-test window with the real view and connection thread against an in-process
-daemon, clicking elements found by their debug selectors.
+test window with the real root view and connection thread against an
+in-process daemon, clicking elements found by their debug selectors.
+
+Logs: `oneiric::logging` installs a `tracing-subscriber` (env-filter,
+`RUST_LOG`, default `info`; `oneiric-dev` also quiets rmcp's per-request
+records) that also takes GPUI's `log` records, so errors
+from `detach_and_log_err` are not lost. Debug builds log to stderr. Release
+builds are Windows GUI-subsystem programs (no console window) and log to
+`%LOCALAPPDATA%\oneiric\logs\oneiric.log` (macOS
+`~/Library/Logs/oneiric/`, elsewhere `$XDG_STATE_HOME/oneiric/`), keeping
+the previous run's log as `oneiric.old.log`.
+
+## Test support
+
+Test helpers that tests in several crates share live behind a feature named
+`test-support`, enabled only from `[dev-dependencies]` (the Cargo and Zed
+idiom; release builds never include them):
+`oneiric_ui::test_support` puts a thread list in a GPUI test window and
+records its events; `oneiric::test_support` opens the whole app against an
+in-process daemon. A test that starts a daemon still belongs in a crate's
+`tests/` (clippy's `disallowed-types` lists `TestDaemon` and
+`oneiric::test_support::Daemon`).
 
 ## Resume
 
@@ -134,7 +167,7 @@ runs.
 | Tool | Does |
 |---|---|
 | `screenshot` | `Window::render_to_image` of the live window after two fresh frames; saves `.dev/shots/<name>.png`, returns path, size (device pixels), `scale_factor` and image |
-| `list_elements` | Redraws, then lists the tagged elements of that frame: selector, role, label, visible bounds (logical px), `scale_factor` |
+| `list_elements` | Redraws, then lists the tagged elements of that frame: selector, role (AccessKit's, in snake_case: `button`, `text_input`, `list_item`, `status`), label, visible bounds (logical px), `scale_factor` |
 | `click` | Redraws, then mouse move, down and up at the centre of an element's visible part, by selector |
 | `type_text` | One keystroke per character into the focused element (newline = Enter); at most 1000 characters per call |
 | `press_keys` | Keystrokes in GPUI notation (`enter`, `ctrl-a backspace`) |
@@ -145,13 +178,20 @@ Input is real: `oneiric_automation::driver` calls `Window::dispatch_event` and
 testing, hover, focus and key bindings apply. Like platform input, each
 event (every keystroke, and the move, down and up of a click) is its own App
 update, so effects flush in between: typing `abc\ndef` submits `abc` and
-then types `def` into the cleared composer. GPUI exposes debug-selector
-bounds only to test contexts, so views tag actionable elements with
-`oneiric_ui::elements::tagged`, which sets the debug selector (for tests)
-and, in builds with debug assertions, records selector, role, label and
-visible bounds (layout bounds clipped to the content mask, so a row half
-scrolled out of a list is clicked in its visible half) in the
-`ElementRegistry` global each frame (for the driver).
+then types `def` into the cleared composer.
+
+Views give every actionable element a `Tag` (selector, AccessKit role,
+label) with `oneiric_ui::elements::Accessible::tagged`, the one place that
+applies it. The element itself gets GPUI's accessibility attributes: the
+selector as accessibility id (UIA `AutomationId` on Windows), the role and
+the label, so screen readers and UI Automation see what the driver sees. A
+wrapper sets the debug selector (for tests) and, in builds with debug
+assertions, records the tag and the visible bounds (layout bounds clipped
+to the content mask, so a row half scrolled out of a list is clicked in its
+visible half) in the `ElementRegistry` global each frame, for the driver:
+GPUI exposes debug bounds only to test contexts and builds the
+accessibility tree only while assistive technology is connected. The root
+view starts each registry frame (`elements::frame_root`).
 
 Coordinates: element bounds and click points are logical window pixels;
 screenshots are device pixels. Both tools report `scale_factor`; at 125 %

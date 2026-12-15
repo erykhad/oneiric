@@ -23,8 +23,14 @@
 - **Replay provider**: a fake provider that replays a recorded transcript.
 - **Golden transcript**: a recorded protocol exchange that every client's tests replay.
 - **Thread list event**: what the thread list view emits (`ThreadListEvent`,
-  GPUI's `EventEmitter`) instead of talking to the daemon; the desktop app
+  GPUI's `EventEmitter`) instead of talking to the daemon; the root view
   subscribes and forwards `Submit` to its connection thread.
+- **Root view (`AppView`)**: the desktop window's top view; owns the thread
+  list, the connection's command sender, the subscription and the update task.
 - **Selector**: the stable name of an element a user can act on
-  (`new-thread-button`); tests and the automation surface find elements by it.
+  (`new-thread-button`); tests and the automation surface find elements by
+  it, and it is the element's accessibility id (UIA `AutomationId`).
+- **Tag**: an element's selector, AccessKit role and label, applied in one
+  place (`Accessible::tagged`) to the accessibility tree, the debug selector
+  and the element registry.
 - **Gallery**: the binary that renders one UI component from fixtures, optionally to a PNG.

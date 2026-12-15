@@ -37,11 +37,13 @@ While the app runs (and only then) it serves MCP at
    target/debug/oneiricd.exe --listen 127.0.0.1:17878 --state-dir .dev/<name> & echo $!
    target/debug/oneiric-dev.exe --daemon ws://127.0.0.1:17878/ws --automation-port 17879 & echo $!
    ```
-   The app prints `automation: MCP server at ...` when ready. `$!` in Git
+   The app logs `automation: MCP server at ...` to stderr when ready
+   (`RUST_LOG` filters the log; the default is `info`). `$!` in Git
    Bash is an MSYS PID: stop it with Git Bash `kill <pid>`, not PowerShell's
    `Stop-Process` (which needs the Windows PID; `ps -W` shows both).
 2. Drive it with the tools: `state` and `list_elements` to see what is there
-   (selectors, roles, bounds), `click {selector}`, `type_text {text}` (click an
+   (selectors, AccessKit roles such as `button` or `text_input`, labels,
+   bounds), `click {selector}`, `type_text {text}` (click an
    input first; a newline presses Enter; at most 1000 characters per call),
    `press_keys {keys}` (`enter`, `ctrl-a backspace`), then `state` and
    `screenshot {name}` to check the result. Screenshots land in
