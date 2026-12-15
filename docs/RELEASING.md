@@ -134,12 +134,15 @@ runs the new version's `oneiric-updater preinstall`, and it refuses to
 install a version older than the installed one, while oneiric's daemon is
 running (it holds the lock on `%LOCALAPPDATA%\oneiric\state\state.sqlite`),
 or while an update is in progress. `activate` checks the same again while it
-switches `version.json`. It takes no snapshot and runs no trial: the new
+switches `version.json`, and lifts an update fence no update owns. What the
+updater prints is written to the setup log (always on), and a refusal shows
+its reason. It takes no snapshot and runs no trial: the new
 daemon migrates the state on its first start, with no way back (see ADR
 0004). In-place updates (`oneiric-updater apply`) do both.
 
-Uninstalling removes the programs and update records but keeps user data
-(`%LOCALAPPDATA%\oneiric\state`), and refuses (rather than stopping
+Uninstalling removes the programs and update records (and an update fence
+left on the state, which nothing could lift without those records) but
+keeps user data (`%LOCALAPPDATA%\oneiric\state`), and refuses (rather than stopping
 anything) while a program file is in use, naming the file: oneiric may still
 be running, or a scanner may have the file open for a moment.
 
@@ -151,8 +154,43 @@ build defaults to `.dev` relative to its working directory; `just dev` and
 `just daemon` pass `.dev/state`. Never point a development build at the
 installed state directory.
 
+## When the daemon will not start after an update
+
+`oneiricd` refuses to start while `state.sqlite.updating` exists next to its
+database (the update fence), saying which update set it. Run, from the
+installed version's folder (`%LOCALAPPDATA%\Programs\oneiric\versions\<v>\`):
+
+```
+oneiric-updater recover
+```
+
+It finishes an update an earlier updater left in flight (keeping it if it
+was committed, rolling it back otherwise), or, if no update is pending,
+lifts a fence that no update owns any more. Quit oneiric first: `recover`
+works only while no daemon holds the state. `--state-dir DIR` names another
+state directory; the default is the installed daemon's.
+
+If `recover` keeps failing because the update's snapshot is gone,
+`oneiric-updater recover --abandon` gives the update up and keeps the
+database as it is; the previous version is made current again. If the new
+version had already migrated the database, the previous version refuses it;
+install the newer version again.
+
+Last resort, only while no oneiric program runs: delete
+`state.sqlite.updating` from the state directory by hand. This skips any
+rollback the pending update still needed.
+
 ## Known gaps
 
 - Free disk space is measured before a snapshot on Windows only; macOS and
   Linux builds skip the check until they get an implementation.
 - The installer's path has no snapshot or trial (above).
+- On macOS and Linux a held `state.sqlite.lock` can still be deleted by
+  hand, which would let a second daemon start; Windows refuses the delete.
+- Daemons are started without `CREATE_BREAKAWAY_FROM_JOB`, so one the
+  updater restarts can die with its caller's job object.
+- If `apply` fails before it has recorded the update, it restarts no
+  daemon; the daemon-driven flow (a later slice) must exit only after the
+  updater confirms `pending.json` is written.
+- Pruning after `activate` or a commit can delete a version that was
+  staged but not yet applied.

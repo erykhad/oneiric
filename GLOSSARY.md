@@ -39,8 +39,15 @@
 - **Database lock**: the OS file lock on `state.sqlite.lock`, held by every
   running daemon and by the updater while it snapshots or restores. Holding
   it proves no daemon uses the state.
-- **Update fence**: `state.sqlite.updating`, naming an update between
-  snapshot and commit or rollback; only that update's trial may start on the
-  state while it exists.
+- **Update fence**: `state.sqlite.updating`, naming an update from just
+  before its snapshot until its final phase is recorded; only that update's
+  trial may start on the state while it exists. A fence no pending update
+  owns is stale; `recover` and `activate` lift it.
+- **Run token**: a random token each run of an update records; the commit
+  file holds it, so `recover` never trusts a commit an earlier run of the
+  same id left behind.
+- **Abandoned update**: one given up without restoring its snapshot
+  (`recover --abandon`, or a state that was no longer fenced for it); the
+  database is kept as it was.
 - **Updater lock**: `updates\update.lock`, held by `apply`, `recover`,
   staging and `activate`, so one of them runs at a time per install root.

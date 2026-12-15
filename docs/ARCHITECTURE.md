@@ -90,7 +90,7 @@ Design and trust model: `docs/adr/0004-self-built-updater.md`; releasing:
 
 %LOCALAPPDATA%\oneiric\state\   an installed daemon's state (kept on uninstall)
   state.sqlite           the event log; state.sqlite.lock is held by the running daemon
-  state.sqlite.updating  present while an update is between snapshot and commit/rollback
+  state.sqlite.updating  the update fence: present from before an update's snapshot until its outcome is recorded
 ```
 
 1. **Check**: fetch `manifest-<channel>.json` and its `.minisig` from the
@@ -103,16 +103,19 @@ Design and trust model: `docs/adr/0004-self-built-updater.md`; releasing:
    `versions\<new>\`. The running version, the previous one and the target
    of an update in flight are never touched.
 3. **Apply** (`oneiric-updater apply`, out of process, holding
-   `updates\update.lock`): record the pending update, wait for the old
-   daemon's PID to exit, take the database lock (the proof no daemon uses
-   the state), check free space, snapshot SQLite, fence the state, start
-   `oneiricd --trial-dir` with no inherited handles, which takes the lock,
-   migrates, binds, writes `ready.json` and serves no one (its engine does
-   not even start) until the updater writes `commit` after switching
+   `updates\update.lock`): record the pending update with a fresh run
+   token, wait for the old daemon's PID to exit, take the database lock (the
+   proof no daemon uses the state), fence the state, check free space,
+   snapshot SQLite, start `oneiricd --trial-dir --update-id` with no
+   inherited handles, which takes the lock, migrates, loads the whole log
+   into its engine, binds, writes `ready.json` and serves no one until the
+   updater writes `commit` (holding the run token) after switching
    `version.json`. A failure before the snapshot exists aborts with nothing
    changed; a later one kills the trial, restores the snapshot, records the
-   rollback as final, and starts the old version. `oneiric-updater recover`
-   finishes an update whose updater died.
+   rollback as final, lifts the fence, and starts the old version. Anything
+   that cannot be finished stays pending, and `oneiric-updater recover`
+   finishes it (or, with `--abandon`, gives it up keeping the database); it
+   also lifts a fence no update owns.
 
 Today each step is an `oneiric-updater` subcommand. The daemon deciding when
 to update (after quiescing turns) and spawning the updater, and the protocol

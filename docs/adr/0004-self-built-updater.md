@@ -46,26 +46,43 @@ Build it ourselves, in `oneiric-update`:
 - **Applying** runs out of process in `oneiric-updater` from the new version's
   directory: take the updater lock, record the pending update durably, wait
   for the old daemon's PID (passed in by the daemon) to exit, take the
-  database lock, check free space, snapshot SQLite (`VACUUM INTO`), fence the
-  database for this update, start the new `oneiricd --trial-dir`, which
-  takes the database lock, migrates, binds, reports ready and holds at an
-  activation gate (before its engine starts), then switch the pointer and
-  release the gate. A failure before the snapshot is complete aborts with
-  nothing changed and starts the old daemon again; any later failure kills
-  the trial, restores the snapshot and starts the old version again.
+  database lock, fence the database for this update, check free space,
+  snapshot SQLite (`VACUUM INTO`), start the new `oneiricd --trial-dir
+  --update-id`, which takes the database lock, migrates, loads the whole
+  event log into its engine, binds, reports ready and holds at an
+  activation gate (serving no one), then switch the pointer and release the
+  gate. A failure before the snapshot is complete aborts with nothing
+  changed and starts the old daemon again; any later failure kills the
+  trial, restores the snapshot and starts the old version again.
 - **Locks.** Every `oneiricd` holds an OS file lock on its database
   (`state.sqlite.lock`) for its whole life, and a second daemon on the same
   state exits at once. The updater snapshots and restores only while it
   holds that lock, so holding it is the proof that no daemon (old, trial or
   unrelated) uses the state; PIDs only say when to start trying, because
   they can be reused. `apply`, `recover`, staging and `activate` also take
-  `updates\update.lock`, so only one of them runs per install root, and an
-  update whose id is already in flight is refused until `recover` has run.
-- **Fence.** While an update is between snapshot and commit or rollback,
-  `state.sqlite.updating` names it, and only that update's trial may start
-  on the state; any other daemon refuses until `recover` has finished the
-  update. This closes the moment between the updater releasing the lock
-  and the trial taking it, and keeps a daemon off a half-restored database.
+  `updates\update.lock`, so only one of them runs per install root, and
+  read the version pointer only while they hold it. An update whose id is
+  already in flight is refused until `recover` has run.
+- **Runs are single-use.** Each run of an update records a random token;
+  the commit file the updater writes holds it, and `recover` trusts a
+  commit only from this run, in the trial phase. `apply` clears the
+  update's trial directory before it records anything, and refuses the id
+  of the last committed update (its trial directory and backup snapshot
+  belong to that update).
+- **Fence.** `state.sqlite.updating` names an update that is between taking
+  the database lock (before its snapshot) and its final phase. Only that
+  update's trial (`--update-id` must match) may start on the state; a
+  normal daemon checks the fence before it takes the lock and again after,
+  and refuses. The fence goes up before a snapshot is recorded, so
+  `recover` restores a snapshot only over a state fenced for its update:
+  without that fence another daemon may have run, and the database is kept
+  instead. The fence comes down only after the final phase is recorded; if
+  it cannot be lifted the update stays pending (nothing reports success or
+  starts a daemon that would exit at once). A fence that no pending update
+  owns is lifted by `recover` and by `activate`, holding the database lock,
+  and uninstalling removes it with the update records. A trial waits up to
+  15 s for the lock, because a normal daemon started in the gap may hold it
+  for a moment before it sees the fence.
 - **Daemons inherit nothing.** The updater starts daemons with handle
   inheritance off (`CreateProcessW` through `winsafe`; the standard library
   always inherits every inheritable handle on Windows), and `oneiricd
@@ -123,11 +140,13 @@ Build it ourselves, in `oneiric-update`:
 - The copy is written to a `.partial` file, flushed to disk, checked with
   `PRAGMA quick_check`, and only then renamed into place, so a crash or a
   failed `VACUUM INTO` never leaves a file that looks like a snapshot.
-- Before snapshotting, the updater checks that the volume holding the
-  snapshots and the one holding the database each have room for the
-  database (main file plus WAL) and a 64 MiB margin, and aborts otherwise.
-  Windows measures with `GetDiskFreeSpaceExW`; other platforms do not
-  measure yet.
+- Before snapshotting, the updater checks there is room for the snapshot
+  and, should it roll back, the restore's staging copy next to the
+  database, each as large as the database (main file plus WAL), plus a
+  64 MiB margin for the trial's growth. On one volume that is twice the
+  database plus the margin; on two, each volume needs one copy plus the
+  margin. Windows measures with `GetDiskFreeSpaceExW` and tells volumes
+  apart with `GetVolumePathNameW`; other platforms do not measure yet.
 - A snapshot that fails, for any reason, aborts the update before anything
   changed; it never deletes the database. "There was no database" is
   recorded explicitly, and only then does a rollback remove the trial's new
@@ -136,20 +155,31 @@ Build it ourselves, in `oneiric-update`:
   and only then removes the WAL and shared-memory files and renames the
   copy into place, so a failed copy leaves the database as it was.
 - The trial accepts no client until committed, so a rollback discards
-  nothing a user did.
+  nothing a user did. It reports ready only after its engine has replayed
+  the whole log, so a version that cannot read the log is rolled back
+  rather than committed.
 - The rollback is recorded as final in `pending.json` before the old
   daemon starts again. A rollback that cannot finish (the lock cannot be
-  taken, or the restore fails) leaves the update pending and fenced for
-  `recover`, and starts nothing.
+  taken, the version pointer or the database cannot be restored) leaves
+  the update pending and fenced for `recover`, and starts nothing.
 - The previous version stays installed until the next update; `version.json`
   keeps it as `previous`, and the launcher falls back to it if the current
   version's app is missing.
 - If the updater itself dies mid-update, `oneiric-updater recover` finishes
   the job from the durable record: a final phase is only moved to
-  `last-update.json` (nothing is restored twice); if the gate had been
-  released the update stands; otherwise it waits for the database lock
-  (the trial exits on its own without a commit), then rolls back. If the
-  lock stays taken it refuses rather than restore under a live daemon.
+  `last-update.json` (nothing is restored twice); if this run's commit was
+  written the update stands; if the state is not fenced for the update the
+  database is kept; otherwise it waits (15 minutes by default) for the
+  database lock (the trial exits on its own without a commit), then rolls
+  back. If the lock stays taken it refuses rather than restore under a live
+  daemon.
+- If the snapshot is gone (deleted by hand, say), a rollback can never
+  finish. `oneiric-updater recover --abandon` gives the update up on
+  purpose, under both locks: the database is kept as it is, the previous
+  version is made current again, the fence is lifted, and `last-update.json`
+  records it as abandoned. If the database was already migrated, the
+  previous version refuses it, and installing the newer version again is
+  the way forward.
 
 ## The installer
 
@@ -158,7 +188,8 @@ The installer copies the new version into its own directory and then runs
 (before copying, through `oneiric-updater preinstall`, and again while
 switching) to install a version older than the current one, while an update
 is in flight, and while the installed daemon holds its database lock, so the
-pointer never changes under a running daemon. The remaining gap: this path
+pointer never changes under a running daemon. `activate` also lifts a
+fence no update owns. The remaining gap: this path
 takes no snapshot and runs no trial, so the new daemon migrates the state on
 its first start without a way back. Routing the installer through `apply`
 is a later item.
@@ -171,8 +202,18 @@ is a later item.
   run the real daemon and updater binaries in a temporary install root.
 - Two small dependencies carry the Windows-only parts that safe Rust cannot
   reach (unsafe code is forbidden in the workspace): `winsafe` (process
-  creation without handle inheritance, free disk space). File locks use
-  the standard library's `File::try_lock`.
+  creation without handle inheritance, free disk space and volumes). File
+  locks use the standard library's `File::try_lock`; on Windows the
+  database's lock file is opened without delete sharing, so it cannot be
+  deleted while held (Unix cannot prevent that unlink; a known gap until
+  macOS ships).
+- Known gaps, for later: daemons are started without
+  `CREATE_BREAKAWAY_FROM_JOB`, so one the updater restarts can die with
+  its caller's job object; when `apply` fails before it has recorded the
+  update, no daemon is restarted, so the daemon-driven flow must exit only
+  after the updater confirms `pending.json` is written; and pruning after
+  `activate` or a commit can delete a version that was staged but not yet
+  applied.
 - `oneiric-install` holds what the daemon shares with the updater (trial
   handshake files, atomic writes, the per-user state directory), so the
   daemon does not link the updater's network and archive code.
