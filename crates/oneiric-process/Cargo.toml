@@ -1,0 +1,13 @@
+[package]
+name = "oneiric-process"
+description = "Process control: the one place that spawns, kills and waits for processes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+waitpid-any = "=0.3.1"
+
+[lints]
+workspace = true
