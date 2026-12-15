@@ -266,7 +266,10 @@ Design and trust model: `docs/adr/0004-self-built-updater.md`; releasing:
    manifest while streaming, unpack into a staging directory (capped in
    size), check it holds every program, then rename it to
    `versions\<new>\`. The running version, the previous one and the target
-   of an update in flight are never touched.
+   of an update in flight are never touched. Pruning, after `activate` or a
+   commit, removes only versions older than the current one, other than the
+   previous one and any the pending update names, so a staged version
+   survives until it is applied.
 3. **Apply** (`oneiric-updater apply`, out of process, holding
    `updates\update.lock`): record the pending update with a fresh run
    token, wait for the old daemon's PID to exit, take the database lock (the

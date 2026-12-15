@@ -459,6 +459,24 @@ fn a_ready_trial_is_committed() {
     );
 }
 
+/// Known gap 1: a commit pruned a version already staged for the next
+/// update.
+#[test]
+fn a_commit_keeps_a_version_staged_after_it() {
+    let mut f = Fixture::new();
+    install_fake_version(&f.root, "0.0.9");
+    install_fake_version(&f.root, "0.3.0");
+    let outcome = f.apply().unwrap();
+    assert!(
+        matches!(outcome, ApplyOutcome::Committed { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        f.root.installed_versions().unwrap(),
+        vec![v("0.1.0"), v("0.2.0"), v("0.3.0")]
+    );
+}
+
 #[test]
 fn the_trial_gets_the_daemon_arguments_and_a_trial_dir() {
     let mut f = Fixture::new();

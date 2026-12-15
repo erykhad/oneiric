@@ -377,12 +377,14 @@ fn io_err(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> ApplyE
 #[derive(Debug, Clone)]
 pub struct UpdatePaths {
     updates: PathBuf,
+    pending: PathBuf,
 }
 
 impl UpdatePaths {
     pub fn new(root: &InstallRoot) -> Self {
         Self {
             updates: root.updates_dir(),
+            pending: root.pending_record_path(),
         }
     }
 
@@ -392,7 +394,7 @@ impl UpdatePaths {
     }
 
     pub fn pending(&self) -> PathBuf {
-        self.updates.join("pending.json")
+        self.pending.clone()
     }
 
     pub fn last(&self) -> PathBuf {
@@ -984,8 +986,9 @@ impl<H: Host> Run<'_, H> {
     }
 
     /// Best effort: drop versions, snapshots and trial directories that no
-    /// longer matter. The new version, the previous one and this update's
-    /// snapshot (a manual backup until the next update) stay.
+    /// longer matter. The new version, the previous one, any newer staged
+    /// version and this update's snapshot (a manual backup until the next
+    /// update) stay.
     fn clean_up_after_commit(&self) {
         let _ = self.root.prune(&[]);
         let keep_snapshot = self.paths.snapshot(&self.record.id);

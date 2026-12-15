@@ -227,5 +227,3 @@ refuses (the state is in use) until it is run again later.
 - If `apply` fails before it has recorded the update, it restarts no
   daemon; the daemon-driven flow (a later slice) must exit only after the
   updater confirms `pending.json` is written.
-- Pruning after `activate` or a commit can delete a version that was
-  staged but not yet applied.

@@ -225,6 +225,21 @@ mod tests {
         assert_eq!(pointer.previous, Some(v("0.2.0")));
     }
 
+    /// Known gap 1: setup pruned a version already staged for an update.
+    #[test]
+    fn activating_keeps_a_newer_staged_version() {
+        let f = fixture();
+        install_fake_version(&f.root, "0.1.0");
+        install_fake_version(&f.root, "0.3.0");
+        install_fake_version(&f.root, "0.4.0");
+        let activated = activate_installed(&f.root, &v("0.3.0"), Some(&f.db)).unwrap();
+        assert_eq!(activated.removed, vec![v("0.1.0")]);
+        assert_eq!(
+            f.root.installed_versions().unwrap(),
+            vec![v("0.2.0"), v("0.3.0"), v("0.4.0")]
+        );
+    }
+
     #[test]
     fn a_first_install_needs_no_state() {
         let dir = tempfile::tempdir().unwrap();

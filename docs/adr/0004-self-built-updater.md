@@ -188,7 +188,11 @@ Build it ourselves, in `oneiric-update`:
   the update pending and fenced for `recover`, and starts nothing.
 - The previous version stays installed until the next update; `version.json`
   keeps it as `previous`, and the launcher falls back to it if the current
-  version's app is missing.
+  version's app is missing. Pruning (after `activate` or a commit) removes
+  only versions older than the current one, other than the previous one
+  and any the pending update names: a newer version was staged for an
+  update not applied yet and is kept. Without a pointer, or with a pending
+  record it cannot read, it removes nothing.
 - If the updater itself dies mid-update, `oneiric-updater recover` finishes
   the job from the durable record: a final phase is only moved to
   `last-update.json` (nothing is restored twice); if this run's commit was
@@ -237,9 +241,7 @@ is a later item.
   `CREATE_BREAKAWAY_FROM_JOB`, so one the updater restarts can die with
   its caller's job object; when `apply` fails before it has recorded the
   update, no daemon is restarted, so the daemon-driven flow must exit only
-  after the updater confirms `pending.json` is written; and pruning after
-  `activate` or a commit can delete a version that was staged but not yet
-  applied.
+  after the updater confirms `pending.json` is written.
 - `oneiric-install` holds what the daemon shares with the updater (trial
   handshake files, atomic writes, the per-user state directory), so the
   daemon does not link the updater's network and archive code.
