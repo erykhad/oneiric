@@ -1,0 +1,54 @@
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+# Permissive licenses only, plus MPL-2.0 (file-level copyleft, used by
+# a few GPUI dependencies). Add to this list deliberately, in review.
+allow = [
+  "0BSD",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CC0-1.0",
+  "ISC",
+  "MIT",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+# First-party path dependencies have no version; that is fine for private crates.
+allow-wildcard-paths = true
+deny = [
+  # GPUI stays inside the UI crates so the daemon never rebuilds for UI
+  # changes. The other wrappers are GPUI's own platform and component crates.
+  { crate = "gpui", wrappers = [
+    "oneiric-ui", "oneiric",
+    "gpui-component", "gpui-base", "gpui-kit-assets",
+    "gpui_platform", "gpui_platform_apple", "gpui_platform_ios", "gpui_platform_linux",
+    "gpui_platform_macos", "gpui_platform_web", "gpui_platform_windows",
+    "gpui_renderer_d3d11", "gpui_renderer_wgpu",
+  ] },
+  # GPUI's entry points are fenced too, or any crate could reach gpui through them.
+  { crate = "gpui-component", wrappers = ["oneiric-ui", "oneiric"] },
+  { crate = "gpui_platform", wrappers = ["oneiric-ui", "oneiric"] },
+  # Only the server (and test support) may reach into the engine.
+  { crate = "oneiric-engine", wrappers = ["oneiric-server", "oneiric-test-support"] },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

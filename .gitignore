@@ -1,0 +1,8 @@
+/target
+/.dev
+/.scratch
+/reports
+/research_notes
+*.pending-snap
+.claude/settings.local.json
+CLAUDE.local.md

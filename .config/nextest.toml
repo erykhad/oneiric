@@ -1,0 +1,14 @@
+[profile.default]
+# Backstop for deadlocks: flag at 30s, kill after 4 periods.
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[test-groups]
+# Tests that spawn subprocesses or bind sockets run at most two at a time.
+process-heavy = { max-threads = 2 }
+
+[[profile.default.overrides]]
+filter = "test(/process_heavy|daemon/)"
+test-group = "process-heavy"
+
+[profile.ci]
+fail-fast = false
