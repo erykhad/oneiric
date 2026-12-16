@@ -215,7 +215,7 @@ fn type_scale(cx: &App) -> Div {
         .flex_row()
         .items_center()
         .gap_4()
-        .child(label("Title heading 600", TextSize::CodeSmall, Color::Muted, cx).w(px(160.)))
+        .child(label("Title heading 500", TextSize::CodeSmall, Color::Muted, cx).w(px(160.)))
         .child(
             label(
                 "Panel title, set as a heading",

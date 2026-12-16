@@ -5,7 +5,7 @@
 //! - gpui-component's [`Theme`] (read with `cx.theme()`) holds the base
 //!   colours its primitives draw with, and the UI and code font families.
 //!   It loads from the `colors`, `highlight` and `font` keys of
-//!   `oneiric.json`, in gpui-component's own theme format.
+//!   `assets/themes/oneiric.json`, in gpui-component's own theme format.
 //! - [`OneiricColors`] (read with [`ActiveColors::colors`], `cx.colors()`)
 //!   holds the rest of the design system's tokens, by the design system's
 //!   names: surfaces, text tones, state and diff colours, agent colours. It
@@ -35,23 +35,25 @@ pub use size::{
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use gpui::{App, Global, Hsla, Rgba, SharedString};
+use gpui::{App, AssetSource as _, Global, Hsla, Rgba, SharedString};
 use gpui_component::{Theme, ThemeConfig};
 use serde::Deserialize;
 
 use crate::assets::Assets;
 use crate::view_model::{AgentKind, Tone};
 
-/// The bundled theme file: a gpui-component theme set whose theme also
-/// carries an `oneiric` section.
-const THEME_FILE: &str = include_str!("oneiric.json");
+/// The bundled theme file, in [`Assets`]: a gpui-component theme set whose
+/// theme also carries an `oneiric` section.
+const THEME_PATH: &str = "themes/oneiric.json";
 
-/// The name of the one theme in [`THEME_FILE`].
+/// The name of the one theme in [`THEME_PATH`].
 const THEME_NAME: &str = "Oneiric";
 
 /// Why the theme could not be loaded. Each is a bug in what is bundled.
 #[derive(Debug, thiserror::Error)]
 pub enum ThemeError {
+    #[error("the bundled theme file could not be read")]
+    Unreadable(#[source] anyhow::Error),
     #[error("the bundled theme file is invalid")]
     Invalid(#[from] serde_json::Error),
     #[error("the bundled theme file has no theme named {THEME_NAME:?}")]
@@ -269,12 +271,20 @@ struct ThemeEntry {
 
 /// The bundled theme, parsed once: gpui-component's part and ours.
 fn bundled() -> Result<(ThemeConfig, OneiricColors), ThemeError> {
-    let file: ThemeFile = serde_json::from_str(THEME_FILE)?;
+    let file: ThemeFile = serde_json::from_slice(&theme_file()?)?;
     file.themes
         .into_iter()
         .find(|theme| theme.config.name == THEME_NAME)
         .map(|theme| (theme.config, theme.oneiric))
         .ok_or(ThemeError::Missing)
+}
+
+/// The bundled theme file's bytes.
+fn theme_file() -> Result<std::borrow::Cow<'static, [u8]>, ThemeError> {
+    Assets
+        .load(THEME_PATH)
+        .and_then(|file| file.ok_or_else(|| anyhow::anyhow!("no asset at {THEME_PATH}")))
+        .map_err(ThemeError::Unreadable)
 }
 
 /// Register the bundled fonts and load the oneiric theme into both token
@@ -520,7 +530,7 @@ mod tests {
     /// that loads only the syntax colours and ignores these keys.
     #[test]
     fn the_highlight_section_agrees_with_the_oneiric_tokens() {
-        let file: serde_json::Value = serde_json::from_str(THEME_FILE).unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&theme_file().unwrap()).unwrap();
         let highlight = &file["themes"][0]["highlight"];
         let c = bundled_colors();
         let pairs = [

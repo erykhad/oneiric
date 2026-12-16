@@ -28,7 +28,7 @@ pub enum TextSize {
 }
 
 /// The weight of headings set in [`TextSize::Title`]; everything else is 400.
-pub const HEADING_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
+pub const HEADING_WEIGHT: FontWeight = FontWeight::MEDIUM;
 
 impl TextSize {
     pub const ALL: [TextSize; 5] = [
@@ -300,7 +300,7 @@ mod tests {
             assert_eq!(size.weight(), FontWeight::NORMAL, "{size:?}");
             assert_eq!(size.is_mono(), mono, "{size:?}");
         }
-        assert_eq!(HEADING_WEIGHT, FontWeight(600.));
+        assert_eq!(HEADING_WEIGHT, FontWeight(500.));
     }
 
     #[test]

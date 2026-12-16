@@ -14,6 +14,7 @@ use rust_embed::RustEmbed;
 #[derive(RustEmbed)]
 #[folder = "../../assets"]
 #[include = "fonts/**/*.ttf"]
+#[include = "themes/**/*.json"]
 pub struct Assets;
 
 impl AssetSource for Assets {
@@ -61,9 +62,9 @@ mod tests {
             fonts,
             [
                 "fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf",
+                "fonts/ibm-plex-sans/IBMPlexSans-Medium.ttf",
+                "fonts/ibm-plex-sans/IBMPlexSans-MediumItalic.ttf",
                 "fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf",
-                "fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf",
-                "fonts/ibm-plex-sans/IBMPlexSans-SemiBoldItalic.ttf",
                 "fonts/lilex/Lilex-Bold.ttf",
                 "fonts/lilex/Lilex-BoldItalic.ttf",
                 "fonts/lilex/Lilex-Italic.ttf",
@@ -134,7 +135,7 @@ mod tests {
             cx.update(|cx| {
                 Assets.load_fonts(cx).unwrap();
                 for (family, bold) in [
-                    (UI_FAMILY, FontWeight::SEMIBOLD),
+                    (UI_FAMILY, FontWeight::MEDIUM),
                     (CODE_FAMILY, FontWeight::BOLD),
                 ] {
                     let boxes = [
