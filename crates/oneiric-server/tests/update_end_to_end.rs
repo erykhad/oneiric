@@ -9,7 +9,6 @@
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used)]
 
-use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -17,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use oneiric_core::{Event, ThreadId, Timestamp};
 use oneiric_install::custody::{RealTime, Wait};
+use oneiric_install::trial::DaemonLaunch;
 use oneiric_process::{Child, Output, Spawn};
 use oneiric_store::Store;
 use oneiric_update::apply::{
@@ -44,10 +44,10 @@ impl Host for KeepingHost {
     fn spawn_daemon(
         &mut self,
         program: &Path,
-        args: &[OsString],
+        launch: &DaemonLaunch,
         log: &Path,
     ) -> std::io::Result<Child> {
-        SystemHost.spawn_daemon(program, args, log)
+        SystemHost.spawn_daemon(program, launch, log)
     }
 
     fn pid(&self, child: &Child) -> u32 {

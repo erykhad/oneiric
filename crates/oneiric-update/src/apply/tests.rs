@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use oneiric_core::{Event, ThreadId, Timestamp};
+use oneiric_install::trial::{COMMIT_FILE, READY_FILE};
 use oneiric_store::Store;
 
 use super::*;
@@ -35,7 +36,7 @@ struct FakeChild {
 struct Spawned {
     pid: u32,
     program: PathBuf,
-    args: Vec<OsString>,
+    launch: DaemonLaunch,
     exited: bool,
     ready_at: Option<Duration>,
     /// A live trial holds the database lock, as the real daemon does.
@@ -99,21 +100,6 @@ impl FakeHost {
             .insert(root.program(version, DAEMON), behaviour);
     }
 
-    fn trial_dir(args: &[OsString]) -> Option<PathBuf> {
-        let at = args.iter().position(|a| a == "--trial-dir")?;
-        args.get(at + 1).map(PathBuf::from)
-    }
-
-    fn update_id(args: &[OsString]) -> Option<String> {
-        let at = args.iter().position(|a| a == "--update-id")?;
-        args.get(at + 1).map(|a| a.to_string_lossy().into_owned())
-    }
-
-    fn state_db(args: &[OsString]) -> PathBuf {
-        let at = args.iter().position(|a| a == "--state-dir").unwrap();
-        PathBuf::from(&args[at + 1]).join("state.sqlite")
-    }
-
     fn write_ready(dir: &Path, pid: u32) {
         let ready = Ready {
             pid,
@@ -125,7 +111,7 @@ impl FakeHost {
     fn spawned_programs(&self) -> Vec<(PathBuf, bool)> {
         self.spawned
             .iter()
-            .map(|s| (s.program.clone(), Self::trial_dir(&s.args).is_some()))
+            .map(|s| (s.program.clone(), s.launch.trial.is_some()))
             .collect()
     }
 }
@@ -157,7 +143,7 @@ impl Host for FakeHost {
     fn spawn_daemon(
         &mut self,
         program: &Path,
-        args: &[OsString],
+        launch: &DaemonLaunch,
         _log: &Path,
     ) -> io::Result<FakeChild> {
         let behaviour = self
@@ -178,23 +164,25 @@ impl Host for FakeHost {
         }
         self.next_pid += 1;
         let pid = self.next_pid;
-        let trial = Self::trial_dir(args);
+        let trial = launch.trial.as_ref().map(|trial| trial.dir.clone());
         let mut spawned = Spawned {
             pid,
             program: program.to_owned(),
-            args: args.to_vec(),
+            launch: launch.clone(),
             exited: false,
             ready_at: None,
             lock: None,
         };
         // The real daemon's admission decides whether it starts at all, and
         // a daemon that starts holds the lock until it exits.
-        let update_id = Self::update_id(args);
-        let role = match (&trial, &update_id) {
-            (Some(_), Some(update_id)) => Role::Trial { update_id },
-            _ => Role::Daemon,
+        let role = match &launch.trial {
+            Some(trial) => Role::Trial {
+                update_id: &trial.update_id,
+                run: &trial.run,
+            },
+            None => Role::Daemon,
         };
-        match custody::admit(&Self::state_db(args), role, self) {
+        match custody::admit(&launch.state_db(), role, self) {
             Ok(lock) => spawned.lock = Some(lock),
             Err(_) => {
                 spawned.exited = true;
@@ -204,7 +192,7 @@ impl Host for FakeHost {
         }
         if trial.is_some() && matches!(behaviour, Behaviour::Ready | Behaviour::ExitsEarly) {
             // A trial migrates first: the database changes either way.
-            let mut store = Store::open(&Self::state_db(args)).unwrap();
+            let mut store = Store::open(&launch.state_db()).unwrap();
             store
                 .append(Timestamp::from_millis(9), &[created(99)])
                 .unwrap();
@@ -291,7 +279,8 @@ impl Wait for FakeHost {
                 && !s.exited
             {
                 s.ready_at = None;
-                Self::write_ready(&Self::trial_dir(&s.args).unwrap(), s.pid);
+                let dir = &s.launch.trial.as_ref().unwrap().dir;
+                Self::write_ready(dir, s.pid);
             }
         }
     }
@@ -505,28 +494,24 @@ fn a_commit_keeps_a_version_staged_after_it() {
 }
 
 #[test]
-fn the_trial_gets_the_daemon_arguments_and_a_trial_dir() {
+fn the_trial_gets_the_daemon_options_a_trial_dir_and_its_run() {
     let mut f = Fixture::new();
     let mut request = f.request();
     request.listen = Some("127.0.0.1:9999".into());
     apply(&f.root, &mut f.host, &request).unwrap();
-    let args: Vec<String> = f.host.spawned[0]
-        .args
-        .iter()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
+    let run = last_update(&f.root).unwrap().unwrap().run;
+    assert!(!run.is_empty());
     assert_eq!(
-        args,
-        vec![
-            "--state-dir".to_owned(),
-            f.state_dir.display().to_string(),
-            "--listen".into(),
-            "127.0.0.1:9999".into(),
-            "--trial-dir".into(),
-            f.paths().trial_dir("u1").display().to_string(),
-            "--update-id".into(),
-            "u1".into(),
-        ]
+        f.host.spawned[0].launch,
+        DaemonLaunch {
+            state_dir: f.state_dir.clone(),
+            listen: Some("127.0.0.1:9999".into()),
+            trial: Some(TrialLaunch {
+                dir: f.paths().trial_dir("u1"),
+                update_id: "u1".into(),
+                run,
+            }),
+        }
     );
 }
 
@@ -1859,7 +1844,7 @@ fn the_default_trial_wait_covers_a_trials_whole_life() {
     let large = 2048 * MIB;
     let life = oneiric_install::TRIAL_LOCK_PATIENCE
         + default_ready_timeout(large)
-        + oneiric_install::TRIAL_COMMIT_TIMEOUT;
+        + oneiric_install::trial::TRIAL_COMMIT_TIMEOUT;
     assert!(
         default_trial_wait(large) > life,
         "{:?}",

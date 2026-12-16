@@ -12,17 +12,18 @@
 //! normal daemon checks the fence before it takes the lock (so it never
 //! holds the lock in the trial's way) and again after.
 //!
-//! With `--trial-dir` and `--update-id` the daemon starts as the trial of
-//! that update: it waits briefly for the lock (a daemon started in the
-//! moment before the fence turns it away may hold it), refuses unless the
-//! fence names its update, opens (and so migrates) the state, proves it
-//! still takes an append (a probe write that is rolled back), loads the
-//! whole event log into the engine, binds, writes `ready.json` into the
+//! With `--trial-dir`, `--update-id` and `--run` the daemon starts as the
+//! trial of that run of that update (see `oneiric_install::trial`): it
+//! waits briefly for the lock (a daemon started in the moment before the
+//! fence turns it away may hold it), refuses unless the fence is the one
+//! that run raised, opens (and so migrates) the state, proves it still
+//! takes an append (a probe write that is rolled back), loads the whole
+//! event log into the engine, binds, writes `ready.json` into the
 //! directory, and then holds at an activation gate, serving no client,
-//! until the updater writes `commit` there. A version that cannot read the
-//! log, or write to it, therefore never reports ready. Without a commit in
-//! time it exits with an error so the updater can roll back. See
-//! `oneiric_update::apply`.
+//! until the updater writes a `commit` there holding the run's token. A
+//! version that cannot read the log, or write to it, therefore never
+//! reports ready. Without a commit in time it exits with an error so the
+//! updater can roll back. See `oneiric_update::apply`.
 //!
 //! With `--log-file` the daemon writes its log there (appending) instead of
 //! to stderr; the updater starts daemons that way, with no inherited
@@ -39,7 +40,7 @@ use anyhow::{Context, bail};
 use clap::Parser;
 use oneiric_engine::SystemClock;
 use oneiric_install::custody::{self, CustodyError, DbLock, Fence, RealTime, Role};
-use oneiric_install::{COMMIT_FILE, READY_FILE, Ready};
+use oneiric_install::trial::{self, Ready, TRIAL_COMMIT_TIMEOUT, TrialDir};
 use oneiric_store::Store;
 use tokio::net::TcpListener;
 
@@ -57,25 +58,41 @@ struct Args {
     #[arg(long, value_name = "FILE")]
     log_file: Option<PathBuf>,
     /// Run as the trial of an update, reporting readiness in this directory.
-    #[arg(long, value_name = "DIR", requires = "update_id")]
+    #[arg(long, value_name = "DIR", requires = "update_id", requires = "run")]
     trial_dir: Option<PathBuf>,
     /// The update this trial belongs to.
     #[arg(long, value_name = "ID", requires = "trial_dir")]
     update_id: Option<String>,
-    /// How long a trial waits for the updater to commit it.
-    // `oneiric_install::TRIAL_COMMIT_TIMEOUT`: `recover` counts on it.
+    /// The run of the update this trial belongs to: its fence and its
+    /// commit hold this token.
+    #[arg(long, value_name = "TOKEN", requires = "trial_dir")]
+    run: Option<String>,
+    /// How long a trial waits for the updater to commit it (`recover`
+    /// counts on the default).
     #[arg(
         long = "trial-commit-timeout-secs",
         value_name = "SECS",
-        default_value = "120",
-        value_parser = secs,
+        default_value_t = TRIAL_COMMIT_TIMEOUT.as_secs(),
         requires = "trial_dir"
     )]
-    trial_commit_timeout: Duration,
+    trial_commit_timeout_secs: u64,
 }
 
-fn secs(text: &str) -> Result<Duration, std::num::ParseIntError> {
-    text.parse().map(Duration::from_secs)
+/// What makes this daemon a trial: its directory, update and run.
+struct Trial {
+    dir: TrialDir,
+    update_id: String,
+    run: String,
+}
+
+impl Args {
+    fn trial(&self) -> Option<Trial> {
+        Some(Trial {
+            dir: TrialDir::new(self.trial_dir.clone()?),
+            update_id: self.update_id.clone()?,
+            run: self.run.clone()?,
+        })
+    }
 }
 
 /// The state directory when none is given: per-user for an installed
@@ -119,19 +136,20 @@ fn init_logging(log_file: Option<&Path>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Report readiness to the updater, then wait for it to commit the update.
-async fn hold_trial_gate(dir: &Path, addr: SocketAddr, timeout: Duration) -> anyhow::Result<()> {
+/// Report readiness to the updater, then wait for it to commit this run
+/// of the update.
+async fn hold_trial_gate(trial: &Trial, addr: SocketAddr, timeout: Duration) -> anyhow::Result<()> {
     let ready = Ready {
         pid: std::process::id(),
         listen: addr.to_string(),
     };
-    let ready_path = dir.join(READY_FILE);
-    oneiric_install::write_atomic(&ready_path, &serde_json::to_vec(&ready)?)
+    trial
+        .dir
+        .report_ready(&ready)
         .context("writing the trial ready file")?;
-    tracing::info!(dir = %dir.display(), "trial ready; waiting for the updater to commit");
-    let commit = dir.join(COMMIT_FILE);
+    tracing::info!(dir = %trial.dir.path().display(), "trial ready; waiting for the updater to commit");
     let deadline = Instant::now() + timeout;
-    while !commit.exists() {
+    while !trial.dir.is_committed(&trial.run) {
         if Instant::now() >= deadline {
             bail!(
                 "trial was not committed within {timeout:?}; exiting so the updater can roll back"
@@ -188,12 +206,18 @@ async fn run(args: Args) -> anyhow::Result<()> {
             "listening beyond loopback without pairing or auth; anyone who can reach this port controls the daemon"
         );
     }
+    let trial = args.trial();
     let state_dir = args.state_dir.unwrap_or_else(default_state_dir);
     std::fs::create_dir_all(&state_dir)
         .with_context(|| format!("creating {}", state_dir.display()))?;
-    let db = state_dir.join("state.sqlite");
+    let db = trial::state_db(&state_dir);
     // Held until the process exits.
-    let _lock = take_custody(&db, &state_dir, args.update_id.clone()).await?;
+    let _lock = take_custody(
+        &db,
+        &state_dir,
+        trial.as_ref().map(|t| (t.update_id.clone(), t.run.clone())),
+    )
+    .await?;
     // Opening the store migrates it; the write probe proves the migrated
     // state still takes appends; starting the engine replays the whole log.
     // A version that cannot read or write the state fails here, before it
@@ -207,8 +231,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding {}", args.listen))?;
     let addr = listener.local_addr()?;
-    if let Some(dir) = &args.trial_dir {
-        hold_trial_gate(dir, addr, args.trial_commit_timeout).await?;
+    if let Some(trial) = &trial {
+        let timeout = Duration::from_secs(args.trial_commit_timeout_secs);
+        hold_trial_gate(trial, addr, timeout).await?;
     }
     tracing::info!(%addr, state = %state_dir.display(), "oneiricd listening");
     oneiric_server::serve(listener, engine).await?;
@@ -216,17 +241,18 @@ async fn run(args: Args) -> anyhow::Result<()> {
 }
 
 /// Take custody of the state (see [`custody::admit`]): as a normal daemon,
-/// refused while an update has fenced the state; as the trial of `update`,
-/// which may wait a while for the lock, so off the async threads.
+/// refused while an update has fenced the state; as the trial of a run of
+/// an update (its id and run token), which may wait a while for the lock,
+/// so off the async threads.
 async fn take_custody(
     db: &Path,
     state_dir: &Path,
-    update: Option<String>,
+    trial: Option<(String, String)>,
 ) -> anyhow::Result<DbLock> {
     let owned = db.to_owned();
     let admitted = tokio::task::spawn_blocking(move || {
-        let role = match &update {
-            Some(update_id) => Role::Trial { update_id },
+        let role = match &trial {
+            Some((update_id, run)) => Role::Trial { update_id, run },
             None => Role::Daemon,
         };
         custody::admit(&owned, role, &mut RealTime)
@@ -265,6 +291,7 @@ fn fenced(db: &Path, state_dir: &Path, found: &Fence) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
+    use oneiric_install::trial::{DaemonLaunch, TrialLaunch};
 
     use super::*;
 
@@ -273,14 +300,31 @@ mod tests {
         Args::command().debug_assert();
     }
 
-    /// `oneiric-updater recover` waits as long as a trial may live, which
-    /// counts this default.
+    /// The updater starts daemons with `DaemonLaunch::to_args`; the command
+    /// line must take exactly that, for a normal daemon and a trial.
     #[test]
-    fn a_trial_waits_the_shared_commit_window_by_default() {
-        let args = Args::parse_from(["oneiricd", "--trial-dir", "t", "--update-id", "u"]);
-        assert_eq!(
-            args.trial_commit_timeout,
-            oneiric_install::TRIAL_COMMIT_TIMEOUT
-        );
+    fn the_command_line_takes_every_launch_the_updater_makes() {
+        let mut launch = DaemonLaunch {
+            state_dir: PathBuf::from("state"),
+            listen: Some("127.0.0.1:1".into()),
+            trial: None,
+        };
+        let parse = |launch: &DaemonLaunch| {
+            let args = std::iter::once("oneiricd".into()).chain(launch.to_args());
+            Args::try_parse_from(args).unwrap()
+        };
+        let normal = parse(&launch);
+        assert_eq!(normal.state_dir, Some(launch.state_dir.clone()));
+        assert_eq!(normal.listen.to_string(), "127.0.0.1:1");
+        assert!(normal.trial().is_none());
+
+        launch.trial = Some(TrialLaunch {
+            dir: PathBuf::from("t"),
+            update_id: "u1".into(),
+            run: "r1".into(),
+        });
+        let trial = parse(&launch).trial().unwrap();
+        assert_eq!(trial.dir.path(), Path::new("t"));
+        assert_eq!((&*trial.update_id, &*trial.run), ("u1", "r1"));
     }
 }

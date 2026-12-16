@@ -48,6 +48,8 @@ fn trial_options_need_each_other() {
     for extra in [
         &["--trial-dir", "trial"][..],
         &["--update-id", "u1"],
+        &["--run", "r1"],
+        &["--trial-dir", "trial", "--update-id", "u1"],
         &["--trial-commit-timeout-secs", "5"],
     ] {
         let args = [
@@ -87,6 +89,7 @@ fn help_lists_every_option() {
         "--log-file",
         "--trial-dir",
         "--update-id",
+        "--run",
         "--trial-commit-timeout-secs",
     ] {
         assert!(stdout.contains(option), "lacks {option}: {stdout}");

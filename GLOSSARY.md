@@ -57,9 +57,10 @@
   pending; a fence nobody owns (or one naming no update, e.g. torn) is
   stale, and `recover`, `activate` and `apply` lift it under the database
   lock.
-- **Run token**: a random token each run of an update records; the commit
-  file holds it, so `recover` never trusts a commit an earlier run of the
-  same id left behind.
+- **Run token**: a random token each run of an update records; its fence
+  and its commit file hold it, so neither the trial (`oneiricd --run`) nor
+  `recover` trusts a fence or a commit an earlier run of the same id left
+  behind.
 - **Abandoned update**: one given up without restoring its snapshot
   (`recover --abandon`, or a state that was no longer fenced for its run
   when the rollback had the database); the database is kept as it was.

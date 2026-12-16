@@ -312,11 +312,11 @@ pub enum Role<'a> {
     /// lock in a trial's way, and again after, because a fence may have
     /// gone up in between. It does not wait for the lock.
     Daemon,
-    /// The trial of update `update_id`: waits up to
+    /// The trial of run `run` of update `update_id`: waits up to
     /// [`TRIAL_LOCK_PATIENCE`] for the lock (a normal daemon started in the
-    /// moment before the fence turned it away may hold it), then requires a
-    /// fence naming its update.
-    Trial { update_id: &'a str },
+    /// moment before the fence turned it away may hold it), then requires
+    /// the fence that run raised.
+    Trial { update_id: &'a str, run: &'a str },
     /// The updater: waits up to `patience` for the lock and checks no
     /// fence; it reads and raises fences itself under the lock.
     Updater { patience: Duration },
@@ -338,10 +338,12 @@ pub fn admit(db: &Path, role: Role<'_>, wait: &mut impl Wait) -> Result<DbLock, 
             refuse_if_fenced(db)?;
             Ok(lock)
         }
-        Role::Trial { update_id } => {
+        Role::Trial { update_id, run } => {
             let lock = acquire_within(db, TRIAL_LOCK_PATIENCE, wait)?;
             match lock.fence()? {
-                Some(fence) if fence.update_id() == Some(update_id) => Ok(lock),
+                Some(Fence::Update(fence)) if fence.update_id == update_id && fence.run == run => {
+                    Ok(lock)
+                }
                 found => Err(CustodyError::NotFencedFor {
                     update_id: update_id.to_owned(),
                     found,
@@ -614,9 +616,12 @@ mod tests {
     }
 
     #[test]
-    fn a_trial_is_admitted_only_to_a_state_fenced_for_its_update() {
+    fn a_trial_is_admitted_only_to_a_state_its_run_fenced() {
         let (_dir, db) = db();
-        let trial = Role::Trial { update_id: "u1" };
+        let trial = Role::Trial {
+            update_id: "u1",
+            run: "r1",
+        };
         assert!(matches!(
             admit(&db, trial, &mut FakeTime::new()),
             Err(CustodyError::NotFencedFor { found: None, .. })
@@ -631,11 +636,19 @@ mod tests {
             refused.to_string().contains("not by update u1"),
             "{refused}"
         );
-        DbLock::try_acquire(&db)
-            .unwrap()
-            .lift(&Fence::Update(update("u2", "r2")))
-            .unwrap();
-        fence(&db, &update("u1", "r1"));
+        let lock = DbLock::try_acquire(&db).unwrap();
+        lock.lift(&Fence::Update(update("u2", "r2"))).unwrap();
+        // An earlier run of the same update raised this one.
+        lock.raise(&update("u1", "r0")).unwrap();
+        drop(lock);
+        assert!(matches!(
+            admit(&db, trial, &mut FakeTime::new()),
+            Err(CustodyError::NotFencedFor { found: Some(_), .. })
+        ));
+        let lock = DbLock::try_acquire(&db).unwrap();
+        lock.lift(&Fence::Update(update("u1", "r0"))).unwrap();
+        lock.raise(&update("u1", "r1")).unwrap();
+        drop(lock);
         admit(&db, trial, &mut FakeTime::new()).unwrap();
     }
 
@@ -650,7 +663,15 @@ mod tests {
         time.on_sleep = Some(Box::new(move || {
             held.take();
         }));
-        admit(&db, Role::Trial { update_id: "u1" }, &mut time).unwrap();
+        admit(
+            &db,
+            Role::Trial {
+                update_id: "u1",
+                run: "r1",
+            },
+            &mut time,
+        )
+        .unwrap();
         assert_eq!(time.sleeps, 1);
     }
 
@@ -661,7 +682,14 @@ mod tests {
         let _held = DbLock::try_acquire(&db).unwrap();
         let mut time = FakeTime::new();
         assert!(matches!(
-            admit(&db, Role::Trial { update_id: "u1" }, &mut time),
+            admit(
+                &db,
+                Role::Trial {
+                    update_id: "u1",
+                    run: "r1",
+                },
+                &mut time
+            ),
             Err(CustodyError::Locked(_))
         ));
         assert!(time.elapsed >= TRIAL_LOCK_PATIENCE, "{:?}", time.elapsed);

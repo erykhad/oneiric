@@ -8,7 +8,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use oneiric_install::{COMMIT_FILE, READY_FILE, Ready};
+use oneiric_install::trial::{COMMIT_FILE, READY_FILE, Ready};
 use oneiric_process::{Output, Spawn};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_oneiricd");
@@ -76,6 +76,7 @@ fn start_trial_for(
         .args(["--listen", "127.0.0.1:0"])
         .args(["--trial-dir", trial.to_str().unwrap()])
         .args(["--update-id", update_id])
+        .args(["--run", "run-1"])
         .args(extra.iter().copied())
         .output(Output::AppendTo(dir.join("daemon.log")))
         .start()
@@ -97,7 +98,11 @@ fn a_trial_reports_ready_and_serves_only_after_commit() {
     // Bound, but holding at the gate: nobody is served yet.
     assert_eq!(probe(&ready.listen, Duration::from_millis(500)), None);
 
-    std::fs::write(trial.join(COMMIT_FILE), b"u1").unwrap();
+    // A commit an earlier run of the update left does not release it.
+    std::fs::write(trial.join(COMMIT_FILE), b"run-0").unwrap();
+    assert_eq!(probe(&ready.listen, Duration::from_millis(500)), None);
+
+    std::fs::write(trial.join(COMMIT_FILE), b"run-1").unwrap();
     let answer = probe(&ready.listen, Duration::from_secs(10));
     assert!(
         answer

@@ -2,41 +2,23 @@
 //!
 //! The daemon needs a few facts from the update design (who may use the
 //! state and when, in [`custody`]; where an installed build keeps its
-//! state; the files of the trial handshake; how to write a file atomically)
+//! state; the trial handshake, in [`trial`]; how to write a file atomically)
 //! but none of the updater's network, archive or signature code. They live
 //! here so `oneiric-server` does not depend on `oneiric-update`.
 
 pub mod custody;
+pub mod trial;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-
-/// The file a trial daemon writes into its trial directory once it has
-/// migrated the state and bound its address.
-pub const READY_FILE: &str = "ready.json";
-/// The file the updater writes into the trial directory to release the
-/// trial daemon's activation gate.
-pub const COMMIT_FILE: &str = "commit";
 /// The pointer file in an install root, naming the current version.
 pub const POINTER_FILE: &str = "version.json";
 /// How long a trial daemon waits for the database lock before it starts:
 /// a normal daemon started just before the fence turned it away may hold
 /// it for a moment.
 pub const TRIAL_LOCK_PATIENCE: Duration = Duration::from_secs(15);
-/// How long a trial daemon that reported ready holds at its activation
-/// gate for the updater's commit before it exits (`oneiricd
-/// --trial-commit-timeout-secs` defaults to it).
-pub const TRIAL_COMMIT_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// What the trial daemon writes to [`READY_FILE`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Ready {
-    pub pid: u32,
-    pub listen: String,
-}
 
 /// The install root an executable belongs to, if it is laid out as one:
 /// the launcher sits in the root next to [`POINTER_FILE`], every other
@@ -144,15 +126,5 @@ mod tests {
         write_atomic(&path, b"second").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"second");
         assert!(!dir.path().join("f.json.tmp").exists());
-    }
-
-    #[test]
-    fn the_ready_file_is_plain_json() {
-        let ready = Ready {
-            pid: 7,
-            listen: "127.0.0.1:7878".into(),
-        };
-        let json = serde_json::to_string(&ready).unwrap();
-        assert_eq!(json, r#"{"pid":7,"listen":"127.0.0.1:7878"}"#);
     }
 }

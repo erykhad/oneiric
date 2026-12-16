@@ -477,7 +477,7 @@ fn recover(root: &InstallRoot, options: RecoverOptions) -> anyhow::Result<ExitCo
 fn installed_state_db(state_dir: Option<PathBuf>) -> Option<PathBuf> {
     state_dir
         .or_else(oneiric_install::per_user_state_dir)
-        .map(|dir| dir.join("state.sqlite"))
+        .map(|dir| oneiric_install::trial::state_db(&dir))
 }
 
 /// Report an installer refusal with its own exit code.

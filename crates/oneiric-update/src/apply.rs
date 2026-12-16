@@ -72,7 +72,6 @@
 //! Who may use the state (the database lock, the fence, admission) is
 //! [`oneiric_install::custody`]; this module decides whose a fence is.
 
-use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -80,7 +79,7 @@ use std::time::{Duration, Instant};
 use oneiric_install::custody::{
     self, CustodyError, DbLock, Fence, RealTime, Role, UpdateFence, Wait,
 };
-pub use oneiric_install::{COMMIT_FILE, READY_FILE, Ready};
+use oneiric_install::trial::{self, DaemonLaunch, Ready, TrialDir, TrialLaunch};
 use oneiric_store::StoreError;
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -100,12 +99,12 @@ pub trait Host: Wait {
     type Child;
     /// Wait for a process this updater did not start. `true` if it exited.
     fn wait_for_exit(&mut self, pid: u32, timeout: Duration) -> io::Result<bool>;
-    /// Start `oneiricd`. It must write its own log to `log` and inherit
-    /// nothing from the updater.
+    /// Start `oneiricd` as `launch` says. It must write its own log to
+    /// `log` and inherit nothing from the updater.
     fn spawn_daemon(
         &mut self,
         program: &Path,
-        args: &[OsString],
+        launch: &DaemonLaunch,
         log: &Path,
     ) -> io::Result<Self::Child>;
     fn pid(&self, child: &Self::Child) -> u32;
@@ -145,12 +144,12 @@ impl Host for SystemHost {
     fn spawn_daemon(
         &mut self,
         program: &Path,
-        args: &[OsString],
+        launch: &DaemonLaunch,
         log: &Path,
     ) -> io::Result<Self::Child> {
         let dir = program.parent().unwrap_or(program);
         let child = oneiric_process::Spawn::daemon(program)
-            .args(args)
+            .args(launch.to_args())
             .arg("--log-file")
             .arg(log)
             .current_dir(dir)
@@ -568,7 +567,7 @@ pub fn apply<H: Host>(
             from: pointer.current.clone(),
             from_previous: pointer.previous,
             to: request.to.clone(),
-            state_db: request.state_dir.join("state.sqlite"),
+            state_db: trial::state_db(&request.state_dir),
             snapshot: Snapshot::NotTaken,
             phase: Phase::WaitingForOldDaemon,
             run: crate::layout::random_id(),
@@ -748,36 +747,45 @@ impl<H: Host> Run<'_, H> {
         Ok(())
     }
 
-    fn daemon_args(&self) -> Vec<OsString> {
-        daemon_args(&self.request.state_dir, self.request.listen.as_deref())
+    /// How to start a daemon on the request's state: the trial of this run
+    /// with `trial`, a normal daemon without.
+    fn launch(&self, trial: Option<TrialLaunch>) -> DaemonLaunch {
+        DaemonLaunch {
+            state_dir: self.request.state_dir.clone(),
+            listen: self.request.listen.clone(),
+            trial,
+        }
+    }
+
+    fn trial_dir(&self) -> TrialDir {
+        TrialDir::new(self.paths.trial_dir(&self.record.id))
     }
 
     fn start_trial(&mut self) -> Result<Ready, String> {
-        let trial_dir = self.paths.trial_dir(&self.record.id);
-        let _ = std::fs::remove_dir_all(&trial_dir);
-        std::fs::create_dir_all(&trial_dir)
-            .map_err(|err| format!("creating {}: {err}", trial_dir.display()))?;
-        let mut args = self.daemon_args();
-        args.push("--trial-dir".into());
-        args.push(trial_dir.clone().into());
-        args.push("--update-id".into());
-        args.push(self.record.id.clone().into());
+        let trial_dir = self.trial_dir();
+        let dir = trial_dir.path();
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).map_err(|err| format!("creating {}: {err}", dir.display()))?;
+        let launch = self.launch(Some(TrialLaunch {
+            dir: dir.to_owned(),
+            update_id: self.record.id.clone(),
+            run: self.record.run.clone(),
+        }));
         let program = self.root.program(&self.record.to, DAEMON);
         let log = self.paths.log(&self.record.to);
         let child = self
             .host
-            .spawn_daemon(&program, &args, &log)
+            .spawn_daemon(&program, &launch, &log)
             .map_err(|err| format!("starting {}: {err}", program.display()))?;
         let pid = self.host.pid(&child);
         self.trial = Some(child);
         self.record.phase = Phase::Trial { pid };
         self.save().map_err(|err| err.to_string())?;
 
-        let ready_path = trial_dir.join(READY_FILE);
         let ready_timeout = self.ready_timeout;
         let deadline = self.host.now() + ready_timeout;
         loop {
-            if let Some(ready) = read_ready(&ready_path)
+            if let Some(ready) = trial_dir.ready()
                 && ready.pid == pid
             {
                 return Ok(ready);
@@ -814,8 +822,7 @@ impl<H: Host> Run<'_, H> {
         self.root
             .write_pointer(&pointer)
             .map_err(|err| format!("switching the version pointer: {err}"))?;
-        let commit = self.paths.trial_dir(&self.record.id).join(COMMIT_FILE);
-        if let Err(err) = write_atomic(&commit, self.record.run.as_bytes()) {
+        if let Err(err) = self.trial_dir().commit(&self.record.run) {
             let restore = put_pointer_back(self.root, &self.record);
             return Err(match restore {
                 Ok(()) => format!("releasing the new daemon: {err}"),
@@ -985,9 +992,9 @@ impl<H: Host> Run<'_, H> {
     fn restart_old(&mut self, reason: &mut String) -> Option<u32> {
         self.request.old_daemon_pid?;
         let program = self.root.program(&self.record.from, DAEMON);
-        let args = self.daemon_args();
+        let launch = self.launch(None);
         let log = self.paths.log(&self.record.from);
-        match self.host.spawn_daemon(&program, &args, &log) {
+        match self.host.spawn_daemon(&program, &launch, &log) {
             Ok(child) => {
                 let pid = self.host.pid(&child);
                 self.host.detach(child);
@@ -1053,14 +1060,14 @@ pub const RECOVER_WAIT_MARGIN: Duration = Duration::from_secs(60);
 /// ([`oneiric_install::TRIAL_LOCK_PATIENCE`]), the time `apply` gives it
 /// to get ready ([`default_ready_timeout`], which grows with the
 /// database), and its wait for a commit
-/// ([`oneiric_install::TRIAL_COMMIT_TIMEOUT`]), plus
+/// ([`trial::TRIAL_COMMIT_TIMEOUT`]), plus
 /// [`RECOVER_WAIT_MARGIN`]; at least [`RECOVER_MIN_TRIAL_WAIT`]. A trial
 /// that hangs longer than that is not healthy: `recover` then refuses
 /// (the state is busy) rather than restore under it.
 pub fn default_trial_wait(footprint: u64) -> Duration {
     oneiric_install::TRIAL_LOCK_PATIENCE
         .saturating_add(default_ready_timeout(footprint))
-        .saturating_add(oneiric_install::TRIAL_COMMIT_TIMEOUT)
+        .saturating_add(trial::TRIAL_COMMIT_TIMEOUT)
         .saturating_add(RECOVER_WAIT_MARGIN)
         .max(RECOVER_MIN_TRIAL_WAIT)
 }
@@ -1075,15 +1082,6 @@ pub fn space_needed(footprint: u64, same_volume: bool) -> u64 {
     footprint
         .saturating_mul(copies)
         .saturating_add(SPACE_MARGIN)
-}
-
-fn daemon_args(state_dir: &Path, listen: Option<&str>) -> Vec<OsString> {
-    let mut args: Vec<OsString> = vec!["--state-dir".into(), state_dir.into()];
-    if let Some(listen) = listen {
-        args.push("--listen".into());
-        args.push(listen.into());
-    }
-    args
 }
 
 /// Take the database lock as the updater, waiting up to `timeout` for its
@@ -1160,9 +1158,7 @@ fn remove_dir_if_present(path: &Path) -> Result<(), ApplyError> {
 /// exists and holds this run's token (a file a run of a reused id left
 /// behind holds another).
 fn committed_by_this_run(paths: &UpdatePaths, record: &UpdateRecord) -> bool {
-    !record.run.is_empty()
-        && std::fs::read(paths.trial_dir(&record.id).join(COMMIT_FILE))
-            .is_ok_and(|token| token == record.run.as_bytes())
+    TrialDir::new(paths.trial_dir(&record.id)).is_committed(&record.run)
 }
 
 fn save_record(path: &Path, record: &UpdateRecord) -> Result<(), ApplyError> {
@@ -1177,10 +1173,6 @@ fn finish_record(paths: &UpdatePaths, record: &UpdateRecord) -> Result<(), Apply
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(io_err("removing", &paths.pending())(err)),
     }
-}
-
-fn read_ready(path: &Path) -> Option<Ready> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
 fn remove_entries_except(dir: &Path, keep: &Path) {
