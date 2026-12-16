@@ -4476,7 +4476,7 @@ dependencies = [
  "oneiric",
  "oneiric-client",
  "oneiric-protocol",
- "oneiric-test-support",
+ "oneiric-server",
  "oneiric-ui",
  "serde_json",
  "tokio",
@@ -4511,8 +4511,8 @@ dependencies = [
  "futures-util",
  "insta",
  "oneiric-protocol",
+ "oneiric-server",
  "oneiric-store",
- "oneiric-test-support",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -4575,25 +4575,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oneiric-provider"
-version = "0.0.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "oneiric-provider-replay"
-version = "0.0.0"
-dependencies = [
- "oneiric-provider",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "oneiric-server"
 version = "0.0.0"
 dependencies = [
@@ -4627,18 +4608,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
-]
-
-[[package]]
-name = "oneiric-test-support"
-version = "0.0.0"
-dependencies = [
- "oneiric-core",
- "oneiric-engine",
- "oneiric-server",
- "oneiric-store",
- "tempfile",
- "tokio",
 ]
 
 [[package]]

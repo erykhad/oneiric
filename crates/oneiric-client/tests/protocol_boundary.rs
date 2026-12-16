@@ -8,7 +8,7 @@
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_protocol::{ServerMessage, WireCommand};
-use oneiric_test_support::TestDaemon;
+use oneiric_server::test_support::TestDaemon;
 
 /// What the daemon sent, when it is not a reply to a command.
 fn message(incoming: Incoming<()>) -> ServerMessage {

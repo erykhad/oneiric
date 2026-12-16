@@ -27,6 +27,8 @@ use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+#[cfg(feature = "test-support")]
+pub mod test_support;
 mod wire;
 
 /// What every connection shares: the engine, and the signal to close.

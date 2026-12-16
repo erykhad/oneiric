@@ -11,7 +11,7 @@ use std::time::Duration;
 use futures_util::{SinkExt as _, StreamExt as _};
 use oneiric::connection::{self, Update};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireCommand, WireThread};
-use oneiric_test_support::TestDaemon;
+use oneiric_server::test_support::TestDaemon;
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_tungstenite::tungstenite::Message;

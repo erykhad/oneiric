@@ -1,8 +1,11 @@
-//! Helpers shared by tests across the workspace. Never a normal dependency.
+//! An in-process daemon for tests in this and other crates, behind the
+//! `test-support` feature: enable it only from `[dev-dependencies]` (or
+//! another crate's `test-support` feature), never in a shipped build. It
+//! wires the engine and the server as `oneiricd` does.
 
 // Tests may panic on setup failure; that is the point of a test helper.
 #![allow(clippy::expect_used)]
-// This crate defines TestDaemon, which clippy.toml keeps out of src/ elsewhere.
+// This module defines TestDaemon, which clippy.toml keeps out of src/ elsewhere.
 #![allow(clippy::disallowed_types)]
 
 use std::net::SocketAddr;
@@ -107,7 +110,7 @@ impl Running {
             let shutdown = async move {
                 let _ = stopped.await;
             };
-            let _ = oneiric_server::serve_until(listener, engine, shutdown).await;
+            let _ = crate::serve_until(listener, engine, shutdown).await;
         });
         Self {
             task,

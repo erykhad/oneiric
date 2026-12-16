@@ -25,13 +25,10 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-core` | Domain types, `decide`, `State::apply` | Do IO, spawn, read the clock |
 | `oneiric-protocol` | Wire messages, `PROTOCOL_VERSION`, JSON Schema | Contain behaviour or depend on the domain (`oneiric-core`) |
 | `oneiric-store` | The SQLite event log, its on-disk event format (pinned by a test) and every SQL statement | Know about the network |
-| `oneiric-provider` | Provider trait, canonical provider events, capabilities | Name a specific provider |
-| `oneiric-provider-replay` | Replaying recorded transcripts as a fake provider | Be used in release paths |
 | `oneiric-engine` | The orchestrator thread; command ordering; publishing | Open sockets, depend on UI |
-| `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the `oneiricd` binary | Decide anything itself |
+| `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the `oneiricd` binary; `TestDaemon` behind `test-support` | Decide anything itself |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
-| `oneiric-test-support` | In-process daemon, fixed clock, fixtures | Be a dependency outside tests and `test-support` features |
 | `oneiric-ui` | GPUI views, view-models, the `gallery` binary | Talk to the daemon directly |
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev` binary | Be depended on by anything that ships |
@@ -39,7 +36,10 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-update` | Release manifests, install layout, staging, apply; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater: trial handshake files, atomic writes, the per-user state directory | Do network, archive or signature work |
 
-Planned next, each arriving with the slice that needs it: `oneiric-provider-acp`
+Planned next, each arriving with the slice that needs it: `oneiric-provider`
+(the provider trait, canonical provider events and capabilities, shaped by
+its first caller, the outbox's effect worker), `oneiric-provider-replay` (a
+fake provider replaying recorded transcripts, for tests), `oneiric-provider-acp`
 (ACP client adapter), `oneiric-git` (git CLI, worktrees, hidden-ref
 checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
 (`alacritty_terminal` grid and its GPUI element).
@@ -133,7 +133,9 @@ the previous run's log as `oneiric.old.log`.
 Test helpers that tests in several crates share live behind a feature named
 `test-support`, enabled only from `[dev-dependencies]` (the Cargo and Zed
 idiom; release builds never include them):
-`oneiric_ui::test_support` puts a thread list in a GPUI test window and
+`oneiric_server::test_support::TestDaemon` runs the engine and server
+in-process, wired as `oneiricd` wires them, and can restart or wipe its
+log; `oneiric_ui::test_support` puts a thread list in a GPUI test window and
 records its events; `oneiric::test_support` opens the whole app against an
 in-process daemon. A test that starts a daemon still belongs in a crate's
 `tests/` (clippy's `disallowed-types` lists `TestDaemon` and

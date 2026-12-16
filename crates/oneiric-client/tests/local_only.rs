@@ -7,7 +7,7 @@
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used)]
 
-use oneiric_test_support::TestDaemon;
+use oneiric_server::test_support::TestDaemon;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error, http::StatusCode};

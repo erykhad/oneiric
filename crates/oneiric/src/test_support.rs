@@ -19,7 +19,7 @@ use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size}
 use gpui_component::Root;
 use oneiric_client::{Client, Incoming, Resume};
 use oneiric_protocol::{ServerMessage, WireThread};
-use oneiric_test_support::TestDaemon;
+use oneiric_server::test_support::TestDaemon;
 use oneiric_ui::view_model::ConnectionStatus;
 use oneiric_ui::views::ThreadListView;
 
