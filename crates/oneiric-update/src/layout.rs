@@ -118,15 +118,13 @@ impl InstallRoot {
         self.root.join("updates")
     }
 
-    /// `updates\pending.json`: the record of the update in progress.
-    pub fn pending_record_path(&self) -> PathBuf {
-        self.updates_dir().join("pending.json")
-    }
-
     pub fn pointer_path(&self) -> PathBuf {
         self.root.join(POINTER_FILE)
     }
 
+    /// The version pointer, read without the updater lock: a moment's
+    /// reading, for reports and the launcher. A decision reads it through
+    /// [`crate::journal::Journal::pointer`].
     pub fn read_pointer(&self) -> Result<Option<Pointer>, LayoutError> {
         let path = self.pointer_path();
         match std::fs::read(&path) {
@@ -186,14 +184,14 @@ impl InstallRoot {
         Ok(versions)
     }
 
-    /// Delete versions older than the current one, except the previous one,
-    /// those `keep` names and those the pending update
-    /// (`updates\pending.json`) names. Returns the versions removed.
+    /// Delete versions older than the current one, except the previous one
+    /// and those `keep` names. Returns the versions removed. Callers hold
+    /// the updater lock and keep what the pending update names
+    /// ([`crate::journal::Journal::prune`] does both).
     ///
     /// A version newer than the current one is always kept: it was staged
-    /// for an update that has not been applied yet. Without a pointer, or
-    /// with a pending record that cannot be read, nothing is removed: what
-    /// is in use is not known.
+    /// for an update that has not been applied yet. Without a pointer
+    /// nothing is removed: what is in use is not known.
     ///
     /// Each version is first renamed to `versions\.trash-<v>-<id>`, so it
     /// leaves `versions\` in one step. Windows allows that even while one of
@@ -201,19 +199,13 @@ impl InstallRoot {
     /// directory until a later prune finds it unlocked. A version whose
     /// directory cannot be renamed at all (a handle that refuses delete
     /// sharing) is left for next time.
-    pub fn prune(&self, keep: &[Version]) -> Result<Vec<Version>, LayoutError> {
+    pub(crate) fn prune(&self, keep: &[Version]) -> Result<Vec<Version>, LayoutError> {
         self.sweep_trash();
         let Some(pointer) = self.read_pointer()? else {
             return Ok(Vec::new());
         };
-        let Some(pending) = self.versions_pending_update_names() else {
-            return Ok(Vec::new());
-        };
         let protected = |v: &Version| {
-            *v >= pointer.current
-                || pointer.previous.as_ref() == Some(v)
-                || keep.contains(v)
-                || pending.contains(v)
+            *v >= pointer.current || pointer.previous.as_ref() == Some(v) || keep.contains(v)
         };
         let mut removed = Vec::new();
         for version in self.installed_versions()? {
@@ -231,33 +223,6 @@ impl InstallRoot {
             removed.push(version);
         }
         Ok(removed)
-    }
-
-    /// The versions the pending update's record names (from, its previous
-    /// version, to): empty if no update is pending, `None` if the record
-    /// exists but cannot be read.
-    fn versions_pending_update_names(&self) -> Option<Vec<Version>> {
-        /// The fields of `apply::UpdateRecord` that name versions; the
-        /// rest of the record does not matter here.
-        #[derive(Deserialize)]
-        struct Versions {
-            from: Version,
-            #[serde(default)]
-            from_previous: Option<Version>,
-            to: Version,
-        }
-        let bytes = match std::fs::read(self.pending_record_path()) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
-            Err(_) => return None,
-        };
-        let record: Versions = serde_json::from_slice(&bytes).ok()?;
-        Some(
-            [Some(record.from), record.from_previous, Some(record.to)]
-                .into_iter()
-                .flatten()
-                .collect(),
-        )
     }
 
     /// Finish deleting what earlier prunes could not.
@@ -478,42 +443,6 @@ mod tests {
             root.installed_versions().unwrap(),
             vec![v("0.1.0"), v("0.2.0"), v("0.3.0")]
         );
-    }
-
-    #[test]
-    fn pruning_keeps_every_version_the_pending_update_names() {
-        let (_dir, root) = root();
-        for version in ["0.1.0", "0.2.0", "0.3.0", "0.4.0", "0.5.0"] {
-            install_fake_version(&root, version);
-        }
-        root.activate(&v("0.4.0")).unwrap();
-        root.activate(&v("0.5.0")).unwrap();
-        std::fs::create_dir_all(root.updates_dir()).unwrap();
-        std::fs::write(
-            root.pending_record_path(),
-            br#"{"id":"u1","from":"0.2.0","from_previous":"0.1.0","to":"0.5.0","state_db":"x","phase":{"phase":"snapshotted"},"run":"r"}"#,
-        )
-        .unwrap();
-        let removed = root.prune(&[]).unwrap();
-        assert_eq!(removed, vec![v("0.3.0")]);
-        assert_eq!(
-            root.installed_versions().unwrap(),
-            vec![v("0.1.0"), v("0.2.0"), v("0.4.0"), v("0.5.0")]
-        );
-    }
-
-    #[test]
-    fn an_unreadable_pending_record_prunes_nothing() {
-        let (_dir, root) = root();
-        for version in ["0.1.0", "0.2.0", "0.3.0"] {
-            install_fake_version(&root, version);
-        }
-        root.activate(&v("0.2.0")).unwrap();
-        root.activate(&v("0.3.0")).unwrap();
-        std::fs::create_dir_all(root.updates_dir()).unwrap();
-        std::fs::write(root.pending_record_path(), b"{torn").unwrap();
-        assert_eq!(root.prune(&[]).unwrap(), Vec::<Version>::new());
-        assert_eq!(root.installed_versions().unwrap().len(), 3);
     }
 
     #[test]

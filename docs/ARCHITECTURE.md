@@ -25,7 +25,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 |---|---|---|
 | `oneiric-core` | Domain types, `decide`, `State::apply` | Do IO, spawn, read the clock |
 | `oneiric-protocol` | Wire messages, `PROTOCOL_VERSION`, JSON Schema | Contain behaviour or depend on the domain (`oneiric-core`) |
-| `oneiric-store` | The SQLite event log, its on-disk event format (pinned by a test) and every SQL statement | Know about the network |
+| `oneiric-store` | The SQLite event log, its on-disk event format (pinned by a test) and every SQL statement, including snapshot and restore under the database lock | Know about the network or updates |
 | `oneiric-engine` | The orchestrator thread; command ordering; publishing; each client's resume stream (where it starts, what it missed, live changes) | Open sockets, depend on UI |
 | `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the `oneiricd` binary; `TestDaemon` behind `test-support` | Decide anything itself |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
@@ -34,8 +34,8 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev` and `gallery` binaries | Be depended on by anything that ships |
 | `oneiric-process` | Spawning, waiting for and killing processes | Kill anything it did not spawn |
-| `oneiric-update` | Release manifests, install layout, staging, apply; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
-| `oneiric-install` | What the daemon shares with the updater: trial handshake files, atomic writes, the per-user state directory | Do network, archive or signature work |
+| `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
+| `oneiric-install` | What the daemon shares with the updater: the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state directory | Do network, archive or signature work, or read update records |
 
 Planned next, each arriving with the slice that needs it: `oneiric-provider`
 (the provider trait, canonical provider events and capabilities, shaped by
@@ -302,7 +302,7 @@ Design and trust model: `docs/adr/0004-self-built-updater.md`; releasing:
    token, wait for the old daemon's PID to exit, take the database lock (the
    proof no daemon uses the state), fence the state for this run (refusing
    another update's pending fence, lifting one nobody owns), check free
-   space, snapshot SQLite, start `oneiricd --trial-dir --update-id` with no
+   space, snapshot SQLite, start `oneiricd --trial-dir --update-id --run` with no
    inherited handles and out of the caller's job object (inside it, with a
    warning, if the job forbids breakaway), which takes the lock, migrates, probes an append,
    loads the whole log into its engine, binds, writes `ready.json` (within

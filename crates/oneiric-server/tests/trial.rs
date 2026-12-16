@@ -3,12 +3,13 @@
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used)]
 
+use oneiric_install::custody::Fencing as _;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use oneiric_install::{COMMIT_FILE, READY_FILE, Ready};
+use oneiric_install::trial::{COMMIT_FILE, READY_FILE, Ready};
 use oneiric_process::{Output, Spawn};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_oneiricd");
@@ -47,9 +48,9 @@ fn probe(addr: &str, wait: Duration) -> Option<String> {
 fn fence(dir: &Path, update_id: &str) {
     let state = dir.join("state");
     std::fs::create_dir_all(&state).unwrap();
-    oneiric_store::DbLock::try_acquire(&state.join("state.sqlite"))
+    oneiric_install::custody::DbLock::try_acquire(&state.join("state.sqlite"))
         .unwrap()
-        .fence_for_update(&oneiric_store::UpdateFence {
+        .raise(&oneiric_install::custody::UpdateFence {
             update_id: update_id.into(),
             run: "run-1".into(),
             root: dir.join("root"),
@@ -76,6 +77,7 @@ fn start_trial_for(
         .args(["--listen", "127.0.0.1:0"])
         .args(["--trial-dir", trial.to_str().unwrap()])
         .args(["--update-id", update_id])
+        .args(["--run", "run-1"])
         .args(extra.iter().copied())
         .output(Output::AppendTo(dir.join("daemon.log")))
         .start()
@@ -97,7 +99,11 @@ fn a_trial_reports_ready_and_serves_only_after_commit() {
     // Bound, but holding at the gate: nobody is served yet.
     assert_eq!(probe(&ready.listen, Duration::from_millis(500)), None);
 
-    std::fs::write(trial.join(COMMIT_FILE), b"u1").unwrap();
+    // A commit an earlier run of the update left does not release it.
+    std::fs::write(trial.join(COMMIT_FILE), b"run-0").unwrap();
+    assert_eq!(probe(&ready.listen, Duration::from_millis(500)), None);
+
+    std::fs::write(trial.join(COMMIT_FILE), b"run-1").unwrap();
     let answer = probe(&ready.listen, Duration::from_secs(10));
     assert!(
         answer
@@ -251,7 +257,7 @@ fn a_trial_waits_out_a_briefly_held_lock() {
     let dir = tempfile::tempdir().unwrap();
     fence(dir.path(), "u1");
     let db = dir.path().join("state").join("state.sqlite");
-    let held = oneiric_store::DbLock::try_acquire(&db).unwrap();
+    let held = oneiric_install::custody::DbLock::try_acquire(&db).unwrap();
     let (child, trial) = start_trial_for(dir.path(), "u1", &[]);
     std::thread::sleep(Duration::from_millis(1500));
     drop(held);
@@ -268,7 +274,7 @@ fn a_running_daemons_lock_file_cannot_be_deleted() {
     let first = start_daemon(dir.path(), "first.log");
     let db = dir.path().join("state").join("state.sqlite");
     assert!(wait_for(&db, Duration::from_secs(60)));
-    let deleted = std::fs::remove_file(oneiric_store::DbLock::lock_path(&db)).is_ok();
+    let deleted = std::fs::remove_file(oneiric_install::custody::DbLock::lock_path(&db)).is_ok();
     let mut second = start_daemon(dir.path(), "second.log");
     let exited = wait_until_exited(&mut second, Duration::from_secs(60));
     first.kill().unwrap();

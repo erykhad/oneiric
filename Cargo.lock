@@ -4548,6 +4548,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]
@@ -4604,10 +4606,10 @@ name = "oneiric-store"
 version = "0.0.0"
 dependencies = [
  "oneiric-core",
+ "oneiric-install",
  "rusqlite",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror 2.0.21",
  "uuid",
 ]

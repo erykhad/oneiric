@@ -35,7 +35,8 @@ zip.workspace = true
 
 [features]
 # Test-only API (a fetcher that accepts plain http:// for a local test
-# server). Enabled by this crate's own dev-dependency, never by a release.
+# server; leaving an update pending as a stopped updater would). Enabled
+# only from dev-dependencies, never by a release.
 test-support = []
 
 [lints]

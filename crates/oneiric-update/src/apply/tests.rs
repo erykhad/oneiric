@@ -4,9 +4,11 @@
 use std::collections::HashMap;
 
 use oneiric_core::{Event, ThreadId, Timestamp};
-use oneiric_store::{DbLock, Store};
+use oneiric_install::trial::{COMMIT_FILE, READY_FILE};
+use oneiric_store::Store;
 
 use super::*;
+use crate::journal::{last_update, pending};
 use crate::layout::testing::install_fake_version;
 
 /// How a fake daemon started from a given version behaves.
@@ -35,7 +37,7 @@ struct FakeChild {
 struct Spawned {
     pid: u32,
     program: PathBuf,
-    args: Vec<OsString>,
+    launch: DaemonLaunch,
     exited: bool,
     ready_at: Option<Duration>,
     /// A live trial holds the database lock, as the real daemon does.
@@ -99,21 +101,6 @@ impl FakeHost {
             .insert(root.program(version, DAEMON), behaviour);
     }
 
-    fn trial_dir(args: &[OsString]) -> Option<PathBuf> {
-        let at = args.iter().position(|a| a == "--trial-dir")?;
-        args.get(at + 1).map(PathBuf::from)
-    }
-
-    fn update_id(args: &[OsString]) -> Option<String> {
-        let at = args.iter().position(|a| a == "--update-id")?;
-        args.get(at + 1).map(|a| a.to_string_lossy().into_owned())
-    }
-
-    fn state_db(args: &[OsString]) -> PathBuf {
-        let at = args.iter().position(|a| a == "--state-dir").unwrap();
-        PathBuf::from(&args[at + 1]).join("state.sqlite")
-    }
-
     fn write_ready(dir: &Path, pid: u32) {
         let ready = Ready {
             pid,
@@ -125,7 +112,7 @@ impl FakeHost {
     fn spawned_programs(&self) -> Vec<(PathBuf, bool)> {
         self.spawned
             .iter()
-            .map(|s| (s.program.clone(), Self::trial_dir(&s.args).is_some()))
+            .map(|s| (s.program.clone(), s.launch.trial.is_some()))
             .collect()
     }
 }
@@ -140,16 +127,21 @@ impl Host for FakeHost {
         let exits = self.foreign_exits.get(&pid).copied().unwrap_or(true);
         if !exits {
             self.elapsed += timeout;
+            return Ok(false);
         }
-        Ok(exits)
+        // A daemon this host started (the old version, started again after
+        // a rollback) exits when the update it asked for waits for it, and
+        // lets go of the state.
+        for s in &mut self.spawned {
+            if s.pid == pid {
+                s.exited = true;
+                s.lock = None;
+            }
+        }
+        Ok(true)
     }
 
-    fn spawn_daemon(
-        &mut self,
-        program: &Path,
-        args: &[OsString],
-        _log: &Path,
-    ) -> io::Result<FakeChild> {
+    fn spawn_daemon(&mut self, program: &Path, launch: &DaemonLaunch) -> io::Result<FakeChild> {
         let behaviour = self
             .behaviours
             .get(program)
@@ -168,35 +160,35 @@ impl Host for FakeHost {
         }
         self.next_pid += 1;
         let pid = self.next_pid;
-        let trial = Self::trial_dir(args);
+        let trial = launch.trial.as_ref().map(|trial| trial.dir.clone());
         let mut spawned = Spawned {
             pid,
             program: program.to_owned(),
-            args: args.to_vec(),
+            launch: launch.clone(),
             exited: false,
             ready_at: None,
             lock: None,
         };
-        if trial.is_some() {
-            let db = Self::state_db(args);
-            // Like the real daemon: only the trial of the update that fenced
-            // the state starts, and only with the lock.
-            let fence = oneiric_store::update_fence(&db).unwrap();
-            let fenced =
-                fence.as_ref().and_then(Fence::update_id) == Self::update_id(args).as_deref();
-            match DbLock::try_acquire(&db) {
-                Ok(lock) if fenced => spawned.lock = Some(lock),
-                _ => {
-                    // Like the real daemon: no lock, no start.
-                    spawned.exited = true;
-                    self.spawned.push(spawned);
-                    return Ok(FakeChild { pid });
-                }
+        // The real daemon's admission decides whether it starts at all, and
+        // a daemon that starts holds the lock until it exits.
+        let role = match &launch.trial {
+            Some(trial) => Role::Trial {
+                update_id: &trial.update_id,
+                run: &trial.run,
+            },
+            None => Role::Daemon,
+        };
+        match custody::admit(&launch.state_db(), role, self) {
+            Ok(lock) => spawned.lock = Some(lock),
+            Err(_) => {
+                spawned.exited = true;
+                self.spawned.push(spawned);
+                return Ok(FakeChild { pid });
             }
         }
         if trial.is_some() && matches!(behaviour, Behaviour::Ready | Behaviour::ExitsEarly) {
             // A trial migrates first: the database changes either way.
-            let mut store = Store::open(&Self::state_db(args)).unwrap();
+            let mut store = Store::open(&launch.state_db()).unwrap();
             store
                 .append(Timestamp::from_millis(9), &[created(99)])
                 .unwrap();
@@ -245,10 +237,6 @@ impl Host for FakeHost {
         self.detached.push(child.pid);
     }
 
-    fn now(&self) -> Instant {
-        self.start + self.elapsed
-    }
-
     fn available_space(&self, dir: &Path) -> io::Result<Option<FreeSpace>> {
         if let Some(free) = self.snapshots_volume
             && dir.ends_with("snapshots")
@@ -268,6 +256,12 @@ impl Host for FakeHost {
         self.footprint
             .unwrap_or_else(|| oneiric_store::footprint(db))
     }
+}
+
+impl Wait for FakeHost {
+    fn now(&self) -> Instant {
+        self.start + self.elapsed
+    }
 
     fn sleep(&mut self, duration: Duration) {
         if let Some(hook) = self.on_sleep.as_mut() {
@@ -281,7 +275,8 @@ impl Host for FakeHost {
                 && !s.exited
             {
                 s.ready_at = None;
-                Self::write_ready(&Self::trial_dir(&s.args).unwrap(), s.pid);
+                let dir = &s.launch.trial.as_ref().unwrap().dir;
+                Self::write_ready(dir, s.pid);
             }
         }
     }
@@ -403,6 +398,12 @@ impl Fixture {
         self.state_dir.join("state.sqlite")
     }
 
+    /// Record `record` as the update in progress, as an updater that
+    /// stopped at its phase leaves it.
+    fn leave_pending(&self, record: &UpdateRecord) {
+        Journal::open(&self.root).unwrap().save(record).unwrap();
+    }
+
     /// The update the fence names (`<unowned>` for a fence naming none).
     fn fence(&self) -> Option<String> {
         fence_id(&self.db())
@@ -495,28 +496,25 @@ fn a_commit_keeps_a_version_staged_after_it() {
 }
 
 #[test]
-fn the_trial_gets_the_daemon_arguments_and_a_trial_dir() {
+fn the_trial_gets_the_daemon_options_its_log_a_trial_dir_and_its_run() {
     let mut f = Fixture::new();
     let mut request = f.request();
     request.listen = Some("127.0.0.1:9999".into());
     apply(&f.root, &mut f.host, &request).unwrap();
-    let args: Vec<String> = f.host.spawned[0]
-        .args
-        .iter()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
+    let run = last_update(&f.root).unwrap().unwrap().run;
+    assert!(!run.is_empty());
     assert_eq!(
-        args,
-        vec![
-            "--state-dir".to_owned(),
-            f.state_dir.display().to_string(),
-            "--listen".into(),
-            "127.0.0.1:9999".into(),
-            "--trial-dir".into(),
-            f.paths().trial_dir("u1").display().to_string(),
-            "--update-id".into(),
-            "u1".into(),
-        ]
+        f.host.spawned[0].launch,
+        DaemonLaunch {
+            state_dir: f.state_dir.clone(),
+            listen: Some("127.0.0.1:9999".into()),
+            log_file: Some(f.paths().log(&v("0.2.0"))),
+            trial: Some(TrialLaunch {
+                dir: f.paths().trial_dir("u1"),
+                update_id: "u1".into(),
+                run,
+            }),
+        }
     );
 }
 
@@ -639,9 +637,7 @@ fn without_a_running_daemon_a_failed_trial_starts_nothing() {
 #[test]
 fn a_missing_database_is_removed_again_on_rollback() {
     let mut f = Fixture::new();
-    DbLock::try_acquire(&f.state_dir.join("state.sqlite"))
-        .unwrap()
-        .remove()
+    oneiric_store::remove(&DbLock::try_acquire(&f.state_dir.join("state.sqlite")).unwrap())
         .unwrap();
     f.host.daemon(&f.root, &v("0.2.0"), Behaviour::ExitsEarly);
     assert!(matches!(
@@ -700,7 +696,7 @@ fn another_update_in_flight_blocks_a_new_one() {
         run: "r0".into(),
     };
     std::fs::create_dir_all(f.root.updates_dir()).unwrap();
-    save_record(&f.paths().pending(), &other).unwrap();
+    f.leave_pending(&other);
     assert!(matches!(f.apply(), Err(ApplyError::InFlight(id)) if id == "other"));
     assert!(f.host.spawned.is_empty());
 }
@@ -711,10 +707,11 @@ fn another_update_in_flight_blocks_a_new_one() {
 fn interrupted_during_trial(f: &mut Fixture, pointer_switched: bool, committed: bool) {
     std::fs::create_dir_all(f.paths().snapshots()).unwrap();
     std::fs::create_dir_all(f.paths().trial_dir("u1")).unwrap();
-    DbLock::try_acquire(&f.state_dir.join("state.sqlite"))
-        .unwrap()
-        .snapshot(&f.paths().snapshot("u1"))
-        .unwrap();
+    oneiric_store::snapshot(
+        &DbLock::try_acquire(&f.state_dir.join("state.sqlite")).unwrap(),
+        &f.paths().snapshot("u1"),
+    )
+    .unwrap();
     {
         let mut store = Store::open(&f.state_dir.join("state.sqlite")).unwrap();
         store
@@ -740,7 +737,7 @@ fn interrupted_during_trial(f: &mut Fixture, pointer_switched: bool, committed: 
         phase: Phase::Trial { pid: 777 },
         run: "run-1".into(),
     };
-    save_record(&f.paths().pending(), &record).unwrap();
+    f.leave_pending(&record);
 }
 
 #[test]
@@ -794,7 +791,7 @@ fn recovery_with_nothing_pending_does_nothing() {
 fn fence_as(db: &Path, id: &str, run: &str, root: &Path) {
     DbLock::try_acquire(db)
         .unwrap()
-        .fence_for_update(&UpdateFence {
+        .raise(&UpdateFence {
             update_id: id.into(),
             run: run.into(),
             root: root.to_owned(),
@@ -804,14 +801,14 @@ fn fence_as(db: &Path, id: &str, run: &str, root: &Path) {
 
 /// The update the fence on `db` names (`<unowned>` for a fence naming none).
 fn fence_id(db: &Path) -> Option<String> {
-    oneiric_store::update_fence(db)
+    oneiric_install::custody::read_fence(db)
         .unwrap()
         .map(|fence| fence.update_id().unwrap_or("<unowned>").to_owned())
 }
 
 /// Delete the fence file, as a user might.
 fn remove_fence_by_hand(db: &Path) {
-    std::fs::remove_file(oneiric_store::fence_path(db)).unwrap();
+    std::fs::remove_file(oneiric_install::custody::fence_path(db)).unwrap();
 }
 
 /// Hold an exclusive lock on `path` as another process would.
@@ -868,10 +865,10 @@ fn oneiric_store_remove_all(db: &Path) {
 fn retrying_an_update_after_a_rollback_takes_a_fresh_snapshot() {
     let mut f = Fixture::new();
     f.host.daemon(&f.root, &v("0.2.0"), Behaviour::FailsToSpawn);
-    assert!(matches!(
-        f.apply().unwrap(),
-        ApplyOutcome::RolledBack { .. }
-    ));
+    let ApplyOutcome::RolledBack { restarted_pid, .. } = f.apply().unwrap() else {
+        panic!("the first attempt did not roll back");
+    };
+    assert!(restarted_pid.is_some());
     // The user keeps working on the old version.
     {
         let mut store = Store::open(&f.state_dir.join("state.sqlite")).unwrap();
@@ -880,9 +877,12 @@ fn retrying_an_update_after_a_rollback_takes_a_fresh_snapshot() {
             .unwrap();
     }
     assert_eq!(f.events(), 2);
-    // The same update is retried and fails again: the work stays.
+    // The same update is retried (by the old daemon started again, which
+    // passes its own PID) and fails again: the work stays.
+    let mut request = f.request();
+    request.old_daemon_pid = restarted_pid;
     assert!(matches!(
-        f.apply().unwrap(),
+        apply(&f.root, &mut f.host, &request).unwrap(),
         ApplyOutcome::RolledBack { .. }
     ));
     assert_eq!(f.events(), 2, "the rollback restored a stale snapshot");
@@ -922,7 +922,7 @@ fn recovery_never_repeats_a_finished_rollback() {
     record.phase = Phase::RolledBack {
         reason: "trial failed".into(),
     };
-    save_record(&f.paths().pending(), &record).unwrap();
+    f.leave_pending(&record);
     assert_eq!(f.events(), 2);
 
     let recovered = f.recover(Duration::from_secs(1)).unwrap().finished();
@@ -1058,7 +1058,7 @@ fn a_restore_that_fails_keeps_the_update_pending_for_recovery() {
     assert!(matches!(record.phase, Phase::RolledBack { .. }));
     assert_eq!(f.events(), 1);
     assert_eq!(
-        oneiric_store::update_fence(&f.state_dir.join("state.sqlite")).unwrap(),
+        oneiric_install::custody::read_fence(&f.state_dir.join("state.sqlite")).unwrap(),
         None
     );
 }
@@ -1068,7 +1068,7 @@ fn a_committed_update_lifts_the_fence() {
     let mut f = Fixture::new();
     f.apply().unwrap();
     assert_eq!(
-        oneiric_store::update_fence(&f.state_dir.join("state.sqlite")).unwrap(),
+        oneiric_install::custody::read_fence(&f.state_dir.join("state.sqlite")).unwrap(),
         None
     );
 }
@@ -1110,10 +1110,11 @@ fn a_failed_pid_wait_is_fine_once_the_state_is_free() {
 fn recovery_keeps_work_done_on_a_state_that_was_never_fenced() {
     let mut f = Fixture::new();
     std::fs::create_dir_all(f.paths().snapshots()).unwrap();
-    DbLock::try_acquire(&f.db())
-        .unwrap()
-        .snapshot(&f.paths().snapshot("u1"))
-        .unwrap();
+    oneiric_store::snapshot(
+        &DbLock::try_acquire(&f.db()).unwrap(),
+        &f.paths().snapshot("u1"),
+    )
+    .unwrap();
     let record = UpdateRecord {
         id: "u1".into(),
         from: v("0.1.0"),
@@ -1126,7 +1127,7 @@ fn recovery_keeps_work_done_on_a_state_that_was_never_fenced() {
         phase: Phase::Snapshotted,
         run: "run-1".into(),
     };
-    save_record(&f.paths().pending(), &record).unwrap();
+    f.leave_pending(&record);
     f.work(2);
 
     let record = f.recover(Duration::from_secs(1)).unwrap().finished();
@@ -1174,7 +1175,7 @@ fn recovery_lifts_a_fence_raised_before_the_snapshot_was_recorded() {
         run: "run-1".into(),
     };
     std::fs::create_dir_all(f.root.updates_dir()).unwrap();
-    save_record(&f.paths().pending(), &record).unwrap();
+    f.leave_pending(&record);
     f.fence_by("u1", "run-1");
 
     let record = f.recover(Duration::from_secs(1)).unwrap().finished();
@@ -1186,13 +1187,13 @@ fn recovery_lifts_a_fence_raised_before_the_snapshot_was_recorded() {
 
 /// Replace the fence with something that cannot be removed as a file.
 fn make_fence_stuck(db: &Path) {
-    let fence = oneiric_store::fence_path(db);
+    let fence = oneiric_install::custody::fence_path(db);
     std::fs::remove_file(&fence).unwrap();
     std::fs::create_dir_all(fence.join("stuck")).unwrap();
 }
 
 fn unstick_fence(db: &Path) {
-    std::fs::remove_dir_all(oneiric_store::fence_path(db)).unwrap();
+    std::fs::remove_dir_all(oneiric_install::custody::fence_path(db)).unwrap();
 }
 
 /// Finding 2: a commit whose fence cannot be lifted is not finished: the
@@ -1309,7 +1310,7 @@ fn recovery_does_not_trust_a_commit_file_before_the_trial() {
         phase: Phase::WaitingForOldDaemon,
         run: "run-1".into(),
     };
-    save_record(&f.paths().pending(), &record).unwrap();
+    f.leave_pending(&record);
 
     let record = f.recover(Duration::from_secs(1)).unwrap().finished();
 
@@ -1351,10 +1352,12 @@ fn a_rollback_that_cannot_restore_the_pointer_stays_pending() {
     let mut f = Fixture::new();
     let root = f.root.clone();
     f.host.on_trial = Some(Box::new(move || {
-        // Something else moved the pointer, and it can no longer be written.
+        // The pointer names the new version (something else switched it),
+        // and it can no longer be written: the commit's own switch fails,
+        // and so does putting the old version back.
         root.write_pointer(&Pointer {
-            current: v("0.1.0"),
-            previous: Some(v("0.0.1")),
+            current: v("0.2.0"),
+            previous: Some(v("0.1.0")),
         })
         .unwrap();
         let mut blocker = root.pointer_path().into_os_string();
@@ -1379,7 +1382,7 @@ fn a_rollback_that_cannot_restore_the_pointer_stays_pending() {
 #[test]
 fn one_volume_needs_room_for_the_snapshot_and_the_restore_copy() {
     let mut f = Fixture::new();
-    let footprint = DbLock::try_acquire(&f.db()).unwrap().footprint();
+    let footprint = oneiric_store::footprint(&f.db());
     f.host.free_space = Some(2 * footprint + SPACE_MARGIN - 1);
     let outcome = f.apply().unwrap();
     let ApplyOutcome::Aborted { reason, .. } = outcome else {
@@ -1392,7 +1395,7 @@ fn one_volume_needs_room_for_the_snapshot_and_the_restore_copy() {
 #[test]
 fn one_volume_with_room_for_both_copies_is_enough() {
     let mut f = Fixture::new();
-    let footprint = DbLock::try_acquire(&f.db()).unwrap().footprint();
+    let footprint = oneiric_store::footprint(&f.db());
     f.host.free_space = Some(2 * footprint + SPACE_MARGIN);
     assert!(matches!(f.apply().unwrap(), ApplyOutcome::Committed { .. }));
 }
@@ -1400,7 +1403,7 @@ fn one_volume_with_room_for_both_copies_is_enough() {
 #[test]
 fn separate_volumes_each_need_room_for_one_copy() {
     let mut f = Fixture::new();
-    let footprint = DbLock::try_acquire(&f.db()).unwrap().footprint();
+    let footprint = oneiric_store::footprint(&f.db());
     f.host.free_space = Some(footprint + SPACE_MARGIN);
     f.host.snapshots_volume = Some(footprint + SPACE_MARGIN);
     assert!(matches!(f.apply().unwrap(), ApplyOutcome::Committed { .. }));
@@ -1473,13 +1476,14 @@ fn abandoning_waits_for_no_daemon_but_needs_the_state() {
 }
 
 /// An earlier run of the same id fenced the state and died; this run
-/// cannot take the state and aborts. The fence must not outlive the
-/// update, or the daemon stays blocked with nothing pending.
+/// cannot take the state and aborts. Without the database lock it lifts
+/// only its own run's fence, so the orphan stays for the next holder of
+/// the lock: `recover` lifts it, and a daemon starts again.
 #[test]
-fn an_abort_lifts_a_fence_an_earlier_run_of_the_same_id_left() {
+fn an_abort_without_the_lock_leaves_an_orphan_for_the_next_holder() {
     let mut f = Fixture::new();
     f.fence_by("u1", "run-earlier");
-    let _held = hold_lock(&DbLock::lock_path(&f.db()));
+    let held = hold_lock(&DbLock::lock_path(&f.db()));
     let mut request = f.request();
     request.exit_timeout = Duration::from_secs(1);
     let outcome = apply(&f.root, &mut f.host, &request).unwrap();
@@ -1487,7 +1491,16 @@ fn an_abort_lifts_a_fence_an_earlier_run_of_the_same_id_left() {
         matches!(outcome, ApplyOutcome::Aborted { .. }),
         "{outcome:?}"
     );
+    assert_eq!(f.fence().as_deref(), Some("u1"));
+    drop(held);
+    assert_eq!(
+        f.recover(Duration::from_secs(1)).unwrap(),
+        Recovered::ClearedFence {
+            update_id: Some("u1".into())
+        }
+    );
     assert_eq!(f.fence(), None);
+    custody::admit(&f.db(), Role::Daemon, &mut RealTime).unwrap();
 }
 
 #[test]
@@ -1693,8 +1706,8 @@ fn one_recovery_clears_a_torn_fence() {
         run: "run-1".into(),
     };
     std::fs::create_dir_all(f.root.updates_dir()).unwrap();
-    save_record(&f.paths().pending(), &record).unwrap();
-    std::fs::write(oneiric_store::fence_path(&f.db()), b"").unwrap();
+    f.leave_pending(&record);
+    std::fs::write(oneiric_install::custody::fence_path(&f.db()), b"").unwrap();
 
     let record = f.recover(Duration::from_secs(1)).unwrap().finished();
 
@@ -1832,9 +1845,9 @@ fn the_default_trial_wait_covers_a_trials_whole_life() {
     const MIB: u64 = 1024 * 1024;
     assert_eq!(default_trial_wait(0), RECOVER_MIN_TRIAL_WAIT);
     let large = 2048 * MIB;
-    let life = oneiric_install::TRIAL_LOCK_PATIENCE
+    let life = oneiric_install::trial::TRIAL_LOCK_PATIENCE
         + default_ready_timeout(large)
-        + oneiric_install::TRIAL_COMMIT_TIMEOUT;
+        + oneiric_install::trial::TRIAL_COMMIT_TIMEOUT;
     assert!(
         default_trial_wait(large) > life,
         "{:?}",
