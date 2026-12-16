@@ -6,6 +6,8 @@
 //!   GPUI's real input dispatch.
 //! - [`mcp`]: the MCP control surface that exposes the driver and screenshots
 //!   to coding agents, on 127.0.0.1 only.
+//! - [`registry`]: where each tagged element was laid out, which the driver
+//!   reads; the driver installs it as `oneiric-ui`'s layout observer.
 //! - `oneiric-dev` (binary): the desktop app with the control surface
 //!   started. `just dev` runs it.
 //!
@@ -17,3 +19,5 @@
 pub mod driver;
 #[cfg(debug_assertions)]
 pub mod mcp;
+#[cfg(debug_assertions)]
+pub mod registry;

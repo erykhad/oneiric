@@ -1,5 +1,5 @@
-//! Named, actionable elements: what assistive technology, tests and the
-//! automation surface know them by, and where they were last painted.
+//! Named, actionable elements: what assistive technology, tests and dev
+//! tools know them by.
 //!
 //! Every element a user (or an agent) can act on gets a [`Tag`]: its
 //! selector, an AccessKit [`Role`] and a label. [`Accessible::tagged`] is the
@@ -10,27 +10,26 @@
 //!   `AXIdentifier` on macOS), plus the role and the label. Divs also get
 //!   the selector as their element id, which GPUI needs to expose them;
 //! - on a plain wrapper `div`, which sets GPUI's `debug_selector` (tests find
-//!   the element with `VisualTestContext::debug_bounds(selector)`) and, in
-//!   builds with debug assertions (dev builds and tests; release builds skip
-//!   it), records the tag and the element's visible bounds in the
-//!   [`ElementRegistry`] global on every frame.
+//!   the element with `VisualTestContext::debug_bounds(selector)`) and, only
+//!   if a [`LayoutObserver`] is installed, reports where the element was laid
+//!   out on every frame.
 //!
-//! The registry exists only for bounds: GPUI keeps debug bounds private to
+//! The observer exists only for bounds: GPUI keeps debug bounds private to
 //! its test contexts and builds the accessibility tree only while assistive
 //! technology is connected, so the desktop app's automation surface (dev
-//! builds only) reads the registry to resolve a selector to a point it can
-//! click. Bounds are the visible part of the element (its layout bounds
-//! clipped to the content mask, e.g. a list's viewport), in logical window
-//! pixels, the coordinate space of GPUI mouse events. An element with no
-//! visible part is left out.
+//! builds only, in `oneiric-automation`) installs one to resolve a selector to
+//! a point it can click. The shipped app installs none, and then tagging and
+//! [`frame_root`] attach nothing: no per-frame work, no recording.
 //!
-//! The root view builds its root element with [`frame_root`], which starts a
-//! new registry frame and marks it complete; callers that need layout from a
-//! frame drawn after some point wait with [`ElementRegistry::on_frame_complete`].
+//! The root view builds its root element with [`frame_root`], which tells
+//! the observer when a frame starts and when every element in it has been
+//! laid out.
+
+use std::sync::OnceLock;
 
 use gpui::{
-    App, Bounds, Div, Global, IntoElement, ParentElement, Pixels, Role, SharedString, Stateful,
-    Window, div, prelude::*,
+    App, Bounds, Div, IntoElement, ParentElement, Pixels, Role, SharedString, Stateful, Window,
+    div, prelude::*,
 };
 use gpui_component::button::Button;
 use gpui_component::input::Input;
@@ -118,116 +117,68 @@ impl Accessible for Input {
     }
 }
 
-/// One tagged element as painted in the last frame.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TaggedElement {
-    pub tag: Tag,
-    /// The visible part of the element, in logical window pixels.
-    pub bounds: Bounds<Pixels>,
+/// Something that wants to know where tagged elements were laid out, each
+/// frame: the automation surface's element registry. At most one per
+/// process ([`observe_layout`]).
+pub trait LayoutObserver: Send + Sync + 'static {
+    /// A frame starts: the root view is rendering it.
+    fn frame_started(&self, cx: &mut App);
+
+    /// `tag`'s element was laid out in this frame. `visible` is the part of
+    /// it that is visible (its layout bounds clipped to the content mask,
+    /// e.g. a list's viewport), in logical window pixels, the coordinate
+    /// space of GPUI mouse events. An element with no visible part is not
+    /// reported.
+    fn element_laid_out(&self, tag: &Tag, visible: Bounds<Pixels>, cx: &mut App);
+
+    /// Every element of the frame has been laid out.
+    fn frame_complete(&self, window: &Window, cx: &mut App);
 }
 
-impl TaggedElement {
-    pub fn selector(&self) -> &str {
-        &self.tag.selector
-    }
+static OBSERVER: OnceLock<Box<dyn LayoutObserver>> = OnceLock::new();
+
+/// Install the process's layout observer, before the first frame. Only the
+/// first call takes effect; `false` if one was installed already.
+pub fn observe_layout(observer: impl LayoutObserver) -> bool {
+    OBSERVER.set(Box::new(observer)).is_ok()
 }
 
-/// Tagged elements of the last frame, in paint order. One window per app.
-#[derive(Default)]
-pub struct ElementRegistry {
-    elements: Vec<TaggedElement>,
-    /// Frames completed so far.
-    frames: u64,
-    waiters: Vec<FrameWaiter>,
-}
-
-type FrameWaiter = Box<dyn FnOnce(&ElementRegistry, &Window)>;
-
-impl Global for ElementRegistry {}
-
-impl ElementRegistry {
-    pub fn elements(&self) -> &[TaggedElement] {
-        &self.elements
-    }
-
-    pub fn find(&self, selector: &str) -> Option<&TaggedElement> {
-        self.elements.iter().find(|e| e.selector() == selector)
-    }
-
-    /// How many frames have completed (see [`frame_root`]).
-    pub fn frames(&self) -> u64 {
-        self.frames
-    }
-
-    /// Call `callback` with the registry once the next frame's layout is
-    /// complete. Nothing calls it if no frame is drawn (a minimised window).
-    pub fn on_frame_complete(
-        cx: &mut App,
-        callback: impl FnOnce(&ElementRegistry, &Window) + 'static,
-    ) {
-        cx.default_global::<Self>().waiters.push(Box::new(callback));
-    }
-
-    #[cfg(debug_assertions)]
-    fn record(&mut self, element: TaggedElement) {
-        match self
-            .elements
-            .iter_mut()
-            .find(|e| e.tag.selector == element.tag.selector)
-        {
-            Some(existing) => *existing = element,
-            None => self.elements.push(element),
-        }
-    }
+fn observer() -> Option<&'static dyn LayoutObserver> {
+    OBSERVER.get().map(|observer| &**observer)
 }
 
 /// The root element of the window's root view, built in its `render`, which
-/// GPUI calls for every frame it draws: forgets the previous frame's
-/// elements and marks the frame complete once everything inside has been
-/// prepainted (so every tagged element has been recorded).
+/// GPUI calls for every frame it draws. With a [`LayoutObserver`] installed it
+/// starts the observer's frame and completes it once everything inside has
+/// been laid out; without one it is a plain `div`.
 pub fn frame_root(cx: &mut App) -> Div {
-    if cfg!(debug_assertions) {
-        cx.default_global::<ElementRegistry>().elements.clear();
-    }
-    div().on_children_prepainted(|_, window, cx| {
-        let registry = cx.default_global::<ElementRegistry>();
-        registry.frames += 1;
-        let waiters = std::mem::take(&mut registry.waiters);
-        let registry = cx.global::<ElementRegistry>();
-        for waiter in waiters {
-            waiter(registry, &*window);
-        }
-    })
+    let Some(observer) = observer() else {
+        return div();
+    };
+    observer.frame_started(cx);
+    div().on_children_prepainted(move |_, window, cx| observer.frame_complete(window, cx))
 }
 
 /// Wrap `child`, which already carries `tag`, in a `div` with its debug
-/// selector that records it in the registry (see the module docs).
+/// selector that reports it to the layout observer, if one is installed (see
+/// the module docs).
 fn track(tag: Tag, child: impl IntoElement) -> Div {
     let wrapper = div().debug_selector({
         let selector = tag.selector.to_string();
         move || selector
     });
-    // Only dev builds and tests read the registry; release builds skip the
-    // per-frame copies.
-    #[cfg(debug_assertions)]
-    let wrapper = {
-        wrapper.on_children_prepainted(move |children, window, cx| {
+    let wrapper = match observer() {
+        Some(observer) => wrapper.on_children_prepainted(move |children, window, cx| {
             let Some(bounds) = children.first() else {
                 return;
             };
             let visible = bounds.intersect(&window.content_mask().bounds);
-            if visible.size.width <= Pixels::ZERO || visible.size.height <= Pixels::ZERO {
-                return;
+            if visible.size.width > Pixels::ZERO && visible.size.height > Pixels::ZERO {
+                observer.element_laid_out(&tag, visible, cx);
             }
-            cx.default_global::<ElementRegistry>()
-                .record(TaggedElement {
-                    tag: tag.clone(),
-                    bounds: visible,
-                });
-        })
+        }),
+        None => wrapper,
     };
-    #[cfg(not(debug_assertions))]
-    let _ = tag;
     wrapper.child(child)
 }
 
