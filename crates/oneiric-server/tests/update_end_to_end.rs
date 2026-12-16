@@ -20,9 +20,10 @@ use oneiric_install::trial::DaemonLaunch;
 use oneiric_process::{Child, Output, Spawn};
 use oneiric_store::Store;
 use oneiric_update::apply::{
-    self, ApplyError, ApplyOutcome, ApplyRequest, FreeSpace, Host, Phase, RecoverOptions,
-    Recovered, Snapshot, SystemHost, UpdatePaths, UpdateRecord,
+    self, ApplyError, ApplyOutcome, ApplyRequest, FreeSpace, Host, RecoverOptions, Recovered,
+    SystemHost,
 };
+use oneiric_update::journal::{self, Phase, Snapshot, UpdatePaths, UpdateRecord};
 use oneiric_update::layout::{APP, DAEMON, InstallRoot, UPDATER, exe};
 use semver::Version;
 
@@ -231,7 +232,7 @@ fn an_update_switches_to_the_new_daemon_on_the_same_port() {
         v("0.2.0")
     );
     assert!(answers(&setup.listen), "the new daemon does not answer");
-    let record = apply::last_update(&setup.root).unwrap().unwrap();
+    let record = journal::last_update(&setup.root).unwrap().unwrap();
     assert_eq!(record.phase, Phase::Committed);
     let Snapshot::Taken { path } = record.snapshot else {
         panic!("no snapshot recorded: {:?}", record.snapshot);
@@ -265,7 +266,7 @@ fn a_failed_trial_restarts_the_old_version() {
         v("0.1.0")
     );
     assert!(answers(&setup.listen), "the old version did not come back");
-    let record = apply::last_update(&setup.root).unwrap().unwrap();
+    let record = journal::last_update(&setup.root).unwrap().unwrap();
     assert!(matches!(record.phase, Phase::RolledBack { .. }));
 }
 
@@ -478,7 +479,7 @@ fn work_done_after_a_crash_before_the_fence_survives_recovery() {
         phase: Phase::Snapshotted,
         run: "run-1".into(),
     };
-    std::fs::write(paths.pending(), serde_json::to_vec(&record).unwrap()).unwrap();
+    journal::testing::leave_pending(&setup.root, &record).unwrap();
 
     // The user starts oneiric again; nothing fences the state.
     let (daemon, serves) = normal_daemon_serves(&setup, "0.1.0", "again.log");

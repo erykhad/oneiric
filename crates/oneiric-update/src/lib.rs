@@ -21,6 +21,7 @@ pub mod check;
 mod disk;
 pub mod fetch;
 pub mod install;
+pub mod journal;
 pub mod layout;
 pub mod manifest;
 pub mod release;

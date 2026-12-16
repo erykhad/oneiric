@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use semver::Version;
 
-use crate::apply::{ApplyError, UpdaterLock};
+use crate::apply::ApplyError;
+use crate::journal::Journal;
 use crate::layout::{InstallRoot, LayoutError};
 
 /// No release comes near this; an archive that unpacks to more is refused
@@ -75,13 +76,13 @@ fn unpack_limited(
 ) -> Result<PathBuf, StageError> {
     // Read the pointer only under the lock: an `apply` or `activate`
     // running now may be about to change it.
-    let _lock = UpdaterLock::acquire(root)?;
-    if let Some(pointer) = root.read_pointer()?
+    let journal = Journal::open(root)?;
+    if let Some(pointer) = journal.pointer()?
         && (pointer.current == *version || pointer.previous.as_ref() == Some(version))
     {
         return Err(StageError::InUse(version.clone()));
     }
-    if let Some(record) = crate::apply::pending(root)?
+    if let Some(record) = journal.pending()?
         && record.to == *version
     {
         return Err(StageError::PendingUpdate(version.clone()));
@@ -304,7 +305,7 @@ mod tests {
         let root = InstallRoot::new(dir.path().join("root"));
         install_fake_version(&root, "0.1.0");
         root.activate(&v("0.1.0")).unwrap();
-        let _other = crate::apply::UpdaterLock::acquire(&root).unwrap();
+        let _other = crate::journal::Journal::open(&root).unwrap();
         let archive = dir.path().join("r.zip");
         release_zip(&archive, "0.1.0");
         assert!(matches!(

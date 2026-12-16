@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use oneiric_install::custody::{CustodyError, DbLock, Fence};
 use semver::Version;
 
-use crate::apply::{ApplyError, UpdaterLock, orphaned_fence, pending};
+use crate::apply::ApplyError;
+use crate::journal::{Journal, orphaned_fence};
 use crate::layout::{InstallRoot, LayoutError, Pointer};
 
 /// Why the installer must not switch versions now.
@@ -57,9 +58,9 @@ pub fn preinstall_check(
     version: &Version,
     state_db: Option<&Path>,
 ) -> Result<Option<Fence>, InstallError> {
-    refuse_downgrade(root, version)?;
-    let _updater = UpdaterLock::acquire(root)?;
-    if let Some(record) = pending(root)? {
+    let journal = Journal::open(root)?;
+    refuse_downgrade(&journal, version)?;
+    if let Some(record) = journal.pending()? {
         return Err(InstallError::UpdateInFlight(record.id));
     }
     let daemon = lock_daemon_state(state_db)?;
@@ -91,11 +92,11 @@ pub fn activate_installed(
     version: &Version,
     state_db: Option<&Path>,
 ) -> Result<Activated, InstallError> {
-    let _updater = UpdaterLock::acquire(root)?;
-    if let Some(record) = pending(root)? {
+    let journal = Journal::open(root)?;
+    if let Some(record) = journal.pending()? {
         return Err(InstallError::UpdateInFlight(record.id));
     }
-    refuse_downgrade(root, version)?;
+    refuse_downgrade(&journal, version)?;
     let daemon = lock_daemon_state(state_db)?;
     let mut cleared_fence = None;
     if let Some(lock) = &daemon
@@ -105,7 +106,7 @@ pub fn activate_installed(
         cleared_fence = Some(fence);
     }
     let pointer = root.activate(version)?;
-    let removed = root.prune(&[])?;
+    let removed = journal.prune(&[])?;
     Ok(Activated {
         pointer,
         removed,
@@ -113,8 +114,8 @@ pub fn activate_installed(
     })
 }
 
-fn refuse_downgrade(root: &InstallRoot, version: &Version) -> Result<(), InstallError> {
-    match root.read_pointer()? {
+fn refuse_downgrade(journal: &Journal<'_>, version: &Version) -> Result<(), InstallError> {
+    match journal.pointer()? {
         Some(pointer) if pointer.current > *version => Err(InstallError::Downgrade {
             current: pointer.current,
             offered: version.clone(),
@@ -166,6 +167,22 @@ mod tests {
             _dir: dir,
             root,
         }
+    }
+
+    /// Record update `id` (run `run`, 0.2.0 to 0.3.0) as in progress in
+    /// `root`, as an updater that stopped after its snapshot leaves it.
+    fn leave_pending(root: &InstallRoot, id: &str, run: &str) {
+        let record = crate::journal::UpdateRecord {
+            id: id.into(),
+            from: v("0.2.0"),
+            from_previous: None,
+            to: v("0.3.0"),
+            state_db: PathBuf::from("x"),
+            snapshot: crate::journal::Snapshot::NotTaken,
+            phase: crate::journal::Phase::Snapshotted,
+            run: run.into(),
+        };
+        Journal::open(root).unwrap().save(&record).unwrap();
     }
 
     /// Fence the state as run `run` of update `id` in `f.root` does.
@@ -254,13 +271,7 @@ mod tests {
     fn an_update_in_flight_blocks_the_installer() {
         let f = fixture();
         install_fake_version(&f.root, "0.3.0");
-        let paths = crate::apply::UpdatePaths::new(&f.root);
-        std::fs::create_dir_all(paths.pending().parent().unwrap()).unwrap();
-        std::fs::write(
-            paths.pending(),
-            br#"{"id":"u9","from":"0.2.0","to":"0.3.0","state_db":"x","phase":{"phase":"snapshotted"}}"#,
-        )
-        .unwrap();
+        leave_pending(&f.root, "u9", "run-9");
         assert!(matches!(
             preinstall_check(&f.root, &v("0.3.0"), Some(&f.db)),
             Err(InstallError::UpdateInFlight(id)) if id == "u9"
@@ -296,13 +307,7 @@ mod tests {
         let f = fixture();
         install_fake_version(&f.root, "0.3.0");
         let other = InstallRoot::new(f.root.path().with_file_name("other"));
-        let paths = crate::apply::UpdatePaths::new(&other);
-        std::fs::create_dir_all(paths.pending().parent().unwrap()).unwrap();
-        std::fs::write(
-            paths.pending(),
-            br#"{"id":"u9","from":"0.2.0","to":"0.3.0","state_db":"x","phase":{"phase":"snapshotted"},"run":"run-9"}"#,
-        )
-        .unwrap();
+        leave_pending(&other, "u9", "run-9");
         DbLock::try_acquire(&f.db)
             .unwrap()
             .raise(&oneiric_install::custody::UpdateFence {
@@ -332,13 +337,7 @@ mod tests {
         let f = fixture();
         install_fake_version(&f.root, "0.3.0");
         fence(&f, "u9", "run-9");
-        let paths = crate::apply::UpdatePaths::new(&f.root);
-        std::fs::create_dir_all(paths.pending().parent().unwrap()).unwrap();
-        std::fs::write(
-            paths.pending(),
-            br#"{"id":"u9","from":"0.2.0","to":"0.3.0","state_db":"x","phase":{"phase":"snapshotted"}}"#,
-        )
-        .unwrap();
+        leave_pending(&f.root, "u9", "run-9");
         assert!(activate_installed(&f.root, &v("0.3.0"), Some(&f.db)).is_err());
         assert_eq!(
             oneiric_install::custody::read_fence(&f.db)

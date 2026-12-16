@@ -31,6 +31,6 @@ workspace = true
 oneiric-store = { workspace = true, features = ["test-support"] }
 oneiric-core.workspace = true
 oneiric-process.workspace = true
-oneiric-update.workspace = true
+oneiric-update = { workspace = true, features = ["test-support"] }
 semver.workspace = true
 tempfile.workspace = true

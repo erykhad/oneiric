@@ -8,6 +8,7 @@ use oneiric_install::trial::{COMMIT_FILE, READY_FILE};
 use oneiric_store::Store;
 
 use super::*;
+use crate::journal::{last_update, pending};
 use crate::layout::testing::install_fake_version;
 
 /// How a fake daemon started from a given version behaves.
@@ -402,6 +403,12 @@ impl Fixture {
         self.state_dir.join("state.sqlite")
     }
 
+    /// Record `record` as the update in progress, as an updater that
+    /// stopped at its phase leaves it.
+    fn leave_pending(&self, record: &UpdateRecord) {
+        Journal::open(&self.root).unwrap().save(record).unwrap();
+    }
+
     /// The update the fence names (`<unowned>` for a fence naming none).
     fn fence(&self) -> Option<String> {
         fence_id(&self.db())
@@ -693,7 +700,7 @@ fn another_update_in_flight_blocks_a_new_one() {
         run: "r0".into(),
     };
     std::fs::create_dir_all(f.root.updates_dir()).unwrap();
-    save_record(&f.paths().pending(), &other).unwrap();
+    f.leave_pending(&other);
     assert!(matches!(f.apply(), Err(ApplyError::InFlight(id)) if id == "other"));
     assert!(f.host.spawned.is_empty());
 }
@@ -734,7 +741,7 @@ fn interrupted_during_trial(f: &mut Fixture, pointer_switched: bool, committed: 
         phase: Phase::Trial { pid: 777 },
         run: "run-1".into(),
     };
-    save_record(&f.paths().pending(), &record).unwrap();
+    f.leave_pending(&record);
 }
 
 #[test]
@@ -919,7 +926,7 @@ fn recovery_never_repeats_a_finished_rollback() {
     record.phase = Phase::RolledBack {
         reason: "trial failed".into(),
     };
-    save_record(&f.paths().pending(), &record).unwrap();
+    f.leave_pending(&record);
     assert_eq!(f.events(), 2);
 
     let recovered = f.recover(Duration::from_secs(1)).unwrap().finished();
@@ -1124,7 +1131,7 @@ fn recovery_keeps_work_done_on_a_state_that_was_never_fenced() {
         phase: Phase::Snapshotted,
         run: "run-1".into(),
     };
-    save_record(&f.paths().pending(), &record).unwrap();
+    f.leave_pending(&record);
     f.work(2);
 
     let record = f.recover(Duration::from_secs(1)).unwrap().finished();
@@ -1172,7 +1179,7 @@ fn recovery_lifts_a_fence_raised_before_the_snapshot_was_recorded() {
         run: "run-1".into(),
     };
     std::fs::create_dir_all(f.root.updates_dir()).unwrap();
-    save_record(&f.paths().pending(), &record).unwrap();
+    f.leave_pending(&record);
     f.fence_by("u1", "run-1");
 
     let record = f.recover(Duration::from_secs(1)).unwrap().finished();
@@ -1307,7 +1314,7 @@ fn recovery_does_not_trust_a_commit_file_before_the_trial() {
         phase: Phase::WaitingForOldDaemon,
         run: "run-1".into(),
     };
-    save_record(&f.paths().pending(), &record).unwrap();
+    f.leave_pending(&record);
 
     let record = f.recover(Duration::from_secs(1)).unwrap().finished();
 
@@ -1703,7 +1710,7 @@ fn one_recovery_clears_a_torn_fence() {
         run: "run-1".into(),
     };
     std::fs::create_dir_all(f.root.updates_dir()).unwrap();
-    save_record(&f.paths().pending(), &record).unwrap();
+    f.leave_pending(&record);
     std::fs::write(oneiric_install::custody::fence_path(&f.db()), b"").unwrap();
 
     let record = f.recover(Duration::from_secs(1)).unwrap().finished();

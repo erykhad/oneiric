@@ -82,11 +82,14 @@ use oneiric_install::custody::{
 use oneiric_install::trial::{self, DaemonLaunch, Ready, TrialDir, TrialLaunch};
 use oneiric_store::StoreError;
 use semver::Version;
-use serde::{Deserialize, Serialize};
 
 use self::plan::{Because, Ending, Found, Locked};
 use crate::check::is_plain_file_name;
-use crate::layout::{DAEMON, InstallRoot, LayoutError, Pointer, write_atomic};
+use crate::journal::{
+    FenceOwner, Journal, Phase, Snapshot, UpdatePaths, UpdateRecord, fence_on, fence_owner,
+    orphaned_fence, still_fenced,
+};
+use crate::layout::{DAEMON, InstallRoot, LayoutError, Pointer};
 
 /// Room a snapshot (and later the restore copy) needs beyond the database's
 /// own size, so an update never fills a disk to the last byte.
@@ -222,80 +225,6 @@ pub struct ApplyRequest {
     pub ready_timeout: Option<Duration>,
 }
 
-/// The durable record of one update, in `updates\pending.json` while it runs
-/// and `updates\last-update.json` once it has finished.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateRecord {
-    pub id: String,
-    pub from: Version,
-    /// The previous version before this update, to put back on rollback.
-    #[serde(default)]
-    pub from_previous: Option<Version>,
-    pub to: Version,
-    pub state_db: PathBuf,
-    #[serde(default)]
-    pub snapshot: Snapshot,
-    pub phase: Phase,
-    /// A random token for this run of the update. The `commit` file the
-    /// updater writes holds it, so `recover` never trusts a commit file
-    /// that an earlier run (of a reused id) left behind.
-    #[serde(default)]
-    pub run: String,
-}
-
-/// What this update's copy of the database is.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Snapshot {
-    /// None taken yet: a rollback must leave the database alone.
-    #[default]
-    NotTaken,
-    /// There was no database before the update: a rollback removes the one
-    /// the trial created.
-    NoDatabase,
-    /// A complete copy, checked before it was recorded.
-    Taken { path: PathBuf },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "phase", rename_all = "snake_case")]
-pub enum Phase {
-    WaitingForOldDaemon,
-    Snapshotted,
-    Trial {
-        pid: u32,
-    },
-    Committed,
-    /// Something failed after the old daemon stopped; state was restored.
-    /// Recorded before the old daemon is started again, so recovery never
-    /// restores twice.
-    RolledBack {
-        reason: String,
-    },
-    /// Nothing was changed.
-    Aborted {
-        reason: String,
-    },
-    /// Given up without restoring the snapshot: the database was kept as it
-    /// was, because a daemon other than the trial may have used it since,
-    /// or because the user asked (`recover --abandon`).
-    Abandoned {
-        reason: String,
-    },
-}
-
-impl Phase {
-    pub fn is_final(&self) -> bool {
-        matches!(
-            self,
-            Self::Committed
-                | Self::RolledBack { .. }
-                | Self::Aborted { .. }
-                | Self::Abandoned { .. }
-        )
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyOutcome {
     Committed {
@@ -398,112 +327,6 @@ fn io_err(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> ApplyE
     }
 }
 
-/// Paths the updater keeps under `updates\`.
-#[derive(Debug, Clone)]
-pub struct UpdatePaths {
-    updates: PathBuf,
-    pending: PathBuf,
-}
-
-impl UpdatePaths {
-    pub fn new(root: &InstallRoot) -> Self {
-        Self {
-            updates: root.updates_dir(),
-            pending: root.pending_record_path(),
-        }
-    }
-
-    /// Held by `apply` and `recover` for their whole run.
-    pub fn lock(&self) -> PathBuf {
-        self.updates.join("update.lock")
-    }
-
-    pub fn pending(&self) -> PathBuf {
-        self.pending.clone()
-    }
-
-    pub fn last(&self) -> PathBuf {
-        self.updates.join("last-update.json")
-    }
-
-    pub fn snapshots(&self) -> PathBuf {
-        self.updates.join("snapshots")
-    }
-
-    pub fn snapshot(&self, id: &str) -> PathBuf {
-        self.snapshots().join(format!("{id}.sqlite"))
-    }
-
-    pub fn trials(&self) -> PathBuf {
-        self.updates.join("trials")
-    }
-
-    pub fn trial_dir(&self, id: &str) -> PathBuf {
-        self.trials().join(id)
-    }
-
-    pub fn log(&self, version: &Version) -> PathBuf {
-        self.updates
-            .join("logs")
-            .join(format!("oneiricd-{version}.log"))
-    }
-}
-
-/// The exclusive right to change this install root's update state, held by
-/// `apply` and `recover` (and `activate`) while they run. An OS file lock:
-/// released if the holder dies.
-#[derive(Debug)]
-pub struct UpdaterLock {
-    _file: std::fs::File,
-}
-
-impl UpdaterLock {
-    /// Take the lock or fail with [`ApplyError::Busy`] at once.
-    pub fn acquire(root: &InstallRoot) -> Result<Self, ApplyError> {
-        let paths = UpdatePaths::new(root);
-        std::fs::create_dir_all(&paths.updates).map_err(io_err("creating", &paths.updates))?;
-        let path = paths.lock();
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(io_err("opening", &path))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
-            Err(std::fs::TryLockError::WouldBlock) => Err(ApplyError::Busy),
-            Err(std::fs::TryLockError::Error(err)) => Err(io_err("locking", &path)(err)),
-        }
-    }
-}
-
-/// The record of the update in progress, if any.
-pub fn pending(root: &InstallRoot) -> Result<Option<UpdateRecord>, ApplyError> {
-    read_record(&UpdatePaths::new(root).pending())
-}
-
-/// The record of the last finished update, if any. The daemon reads it to
-/// report the result and to avoid retrying a version that rolled back.
-pub fn last_update(root: &InstallRoot) -> Result<Option<UpdateRecord>, ApplyError> {
-    read_record(&UpdatePaths::new(root).last())
-}
-
-fn read_record(path: &Path) -> Result<Option<UpdateRecord>, ApplyError> {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|source| ApplyError::BadRecord {
-                    path: path.to_owned(),
-                    source,
-                })
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(io_err("reading", path)(err)),
-    }
-}
-
 /// Apply the staged version `request.to`. See the module docs for the steps.
 ///
 /// `Err` means nothing was changed, a record could not be written, or a
@@ -525,21 +348,21 @@ pub fn apply<H: Host>(
     }
     // Everything below is decided under the lock, so nothing it reads
     // (the pointer, the records) can change underneath.
-    let lock = UpdaterLock::acquire(root)?;
-    let pointer = root.read_pointer()?.ok_or(ApplyError::NotInstalled)?;
+    let journal = Journal::open(root)?;
+    let pointer = journal.pointer()?.ok_or(ApplyError::NotInstalled)?;
     if pointer.current == request.to {
         return Err(ApplyError::AlreadyCurrent(request.to.clone()));
     }
     root.check_complete(&request.to)?;
-    let paths = UpdatePaths::new(root);
+    let paths = journal.paths().clone();
     // Only an update that has not changed anything yet may start again.
-    if let Some(record) = read_record(&paths.pending())?
+    if let Some(record) = journal.pending()?
         && (record.id != request.update_id || record.phase != Phase::WaitingForOldDaemon)
     {
         return Err(ApplyError::InFlight(record.id));
     }
     // A committed update's trial directory and snapshot are its own.
-    if let Some(last) = read_record(&paths.last())?
+    if let Some(last) = journal.last()?
         && last.id == request.update_id
         && last.phase == Phase::Committed
     {
@@ -548,7 +371,7 @@ pub fn apply<H: Host>(
     for dir in [
         paths.snapshots(),
         paths.trials(),
-        paths.updates.join("logs"),
+        paths.logs(),
         request.state_dir.clone(),
     ] {
         std::fs::create_dir_all(&dir).map_err(io_err("creating", &dir))?;
@@ -574,7 +397,7 @@ pub fn apply<H: Host>(
         },
         trial: None,
         ready_timeout: Duration::ZERO,
-        _lock: lock,
+        journal,
     };
     run.save()?;
     run.execute()
@@ -590,7 +413,8 @@ struct Run<'a, H: Host> {
     /// How long the trial has to report ready, settled once the database
     /// is locked and its size known.
     ready_timeout: Duration,
-    _lock: UpdaterLock,
+    /// Held for the whole run.
+    journal: Journal<'a>,
 }
 
 impl<H: Host> Run<'_, H> {
@@ -1008,13 +832,13 @@ impl<H: Host> Run<'_, H> {
     }
 
     fn save(&self) -> Result<(), ApplyError> {
-        save_record(&self.paths.pending(), &self.record)
+        self.journal.save(&self.record)
     }
 
     /// Record the final phase and move the record out of `pending.json`.
     fn finish(&mut self, phase: Phase) -> Result<(), ApplyError> {
         self.record.phase = phase;
-        finish_record(&self.paths, &self.record)
+        self.journal.finish(&self.record)
     }
 
     /// Best effort: drop versions, snapshots and trial directories that no
@@ -1022,7 +846,7 @@ impl<H: Host> Run<'_, H> {
     /// version and this update's snapshot (a manual backup until the next
     /// update) stay.
     fn clean_up_after_commit(&self) {
-        let _ = self.root.prune(&[]);
+        let _ = self.journal.prune(&[]);
         let keep_snapshot = self.paths.snapshot(&self.record.id);
         remove_entries_except(&self.paths.snapshots(), &keep_snapshot);
         remove_entries_except(&self.paths.trials(), &self.paths.trial_dir(&self.record.id));
@@ -1161,20 +985,6 @@ fn committed_by_this_run(paths: &UpdatePaths, record: &UpdateRecord) -> bool {
     TrialDir::new(paths.trial_dir(&record.id)).is_committed(&record.run)
 }
 
-fn save_record(path: &Path, record: &UpdateRecord) -> Result<(), ApplyError> {
-    let json = serde_json::to_vec_pretty(record).unwrap_or_default();
-    write_atomic(path, &json).map_err(ApplyError::from)
-}
-
-fn finish_record(paths: &UpdatePaths, record: &UpdateRecord) -> Result<(), ApplyError> {
-    save_record(&paths.last(), record)?;
-    match std::fs::remove_file(paths.pending()) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(io_err("removing", &paths.pending())(err)),
-    }
-}
-
 fn remove_entries_except(dir: &Path, keep: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -1229,9 +1039,9 @@ pub fn recover<H: Host>(
     host: &mut H,
     options: &RecoverOptions,
 ) -> Result<Recovered, ApplyError> {
-    let paths = UpdatePaths::new(root);
-    let _lock = UpdaterLock::acquire(root)?;
-    let Some(mut record) = read_record(&paths.pending())? else {
+    let journal = Journal::open(root)?;
+    let paths = journal.paths().clone();
+    let Some(mut record) = journal.pending()? else {
         return clear_stale_fence(host, options.state_db.as_deref());
     };
     let fenced = matches!(
@@ -1329,10 +1139,10 @@ pub fn recover<H: Host>(
     // (another update's is not this record's: with nothing pending, a
     // later `recover` lifts it once no update owns it), and a fence that
     // names no update (torn by a crash) while the database lock is held.
-    save_record(&paths.pending(), &record)?;
+    journal.save(&record)?;
     lift_finished_fence(&record, state_lock.as_ref())?;
     drop(state_lock);
-    finish_record(&paths, &record)?;
+    journal.finish(&record)?;
     Ok(Recovered::Finished(Box::new(record)))
 }
 
@@ -1358,85 +1168,6 @@ fn lift_finished_fence(record: &UpdateRecord, held: Option<&DbLock>) -> Result<(
         _ => {}
     }
     Ok(())
-}
-
-/// Whether, with the database lock held, the state is still fenced for
-/// `record`'s run, so no daemon but its trial can have used it since the
-/// fence went up. A fence that cannot be read counts: a daemon that cannot
-/// read the fence refuses to start, and no update can fence over it.
-fn still_fenced(record: &UpdateRecord) -> bool {
-    matches!(
-        fence_on(&record.state_db, Some(record)),
-        Ok(Some((_, FenceOwner::ThisRun))) | Err(_)
-    )
-}
-
-/// Whose a fence on the state is, as far as an updater may act on it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FenceOwner {
-    /// The run of the update in hand set it.
-    ThisRun,
-    /// No update needs it any more: it names no update, or the install
-    /// root that set it has that run of that update pending no longer (it
-    /// finished, a later run of the same id replaced it, or the records
-    /// are gone).
-    Nobody,
-    /// An update still pending in the install root that set it, this one
-    /// or another (two install roots can share the per-user state).
-    Pending,
-}
-
-/// Whose `fence` is, seen from `record` (the update in hand, if any). An
-/// update records itself as pending before it fences and lifts its fence
-/// before it clears the record, so a fence whose root has its run pending
-/// is still needed; one whose root does not is an orphan.
-fn fence_owner(fence: &Fence, record: Option<&UpdateRecord>) -> FenceOwner {
-    let Fence::Update(fence) = fence else {
-        return FenceOwner::Nobody;
-    };
-    if let Some(record) = record
-        && !record.run.is_empty()
-        && fence.update_id == record.id
-        && fence.run == record.run
-    {
-        return FenceOwner::ThisRun;
-    }
-    if !fence.root.is_absolute() {
-        return FenceOwner::Nobody;
-    }
-    match pending(&InstallRoot::new(&fence.root)) {
-        Ok(Some(pending)) if pending.id == fence.update_id && pending.run == fence.run => {
-            FenceOwner::Pending
-        }
-        Ok(_) => FenceOwner::Nobody,
-        // Cannot tell: assume it is still needed.
-        Err(_) => FenceOwner::Pending,
-    }
-}
-
-/// The fence on `db`, if any, and whose it is.
-fn fence_on(
-    db: &Path,
-    record: Option<&UpdateRecord>,
-) -> Result<Option<(Fence, FenceOwner)>, CustodyError> {
-    Ok(custody::read_fence(db)?.map(|fence| {
-        let owner = fence_owner(&fence, record);
-        (fence, owner)
-    }))
-}
-
-/// With no update pending in this install root and the database lock
-/// held: the fence on `db` that no update owns any more, which may be
-/// lifted, or [`ApplyError::FencedByPending`] if its update is still
-/// pending in the install root that set it.
-pub(crate) fn orphaned_fence(lock: &DbLock) -> Result<Option<Fence>, ApplyError> {
-    match fence_on(lock.db(), None)? {
-        Some((Fence::Update(fence), FenceOwner::Pending)) => Err(ApplyError::FencedByPending {
-            update: fence.update_id,
-            root: fence.root,
-        }),
-        found => Ok(found.map(|(fence, _)| fence)),
-    }
 }
 
 /// How long `recover` waits for the database lock before it lifts a fence

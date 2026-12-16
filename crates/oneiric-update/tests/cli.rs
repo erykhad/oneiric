@@ -238,7 +238,9 @@ fn apply_resolves_a_relative_state_dir_against_the_callers_directory() {
         .run()
         .unwrap();
     assert_eq!(run.code, Some(2), "{}", text(&run.stderr));
-    let record = oneiric_update::apply::last_update(&root).unwrap().unwrap();
+    let record = oneiric_update::journal::last_update(&root)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         record.state_db,
         dir.path().join("relative-state").join("state.sqlite")

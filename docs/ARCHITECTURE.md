@@ -36,7 +36,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev` binary | Be depended on by anything that ships |
 | `oneiric-process` | Spawning, waiting for and killing processes | Kill anything it did not spawn |
-| `oneiric-update` | Release manifests, install layout, staging, apply; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
+| `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater: custody of the state (database lock, update fence, admission), trial handshake files, atomic writes, the per-user state directory | Do network, archive or signature work, or read update records |
 
 Planned next, each arriving with the slice that needs it: `oneiric-provider-acp`

@@ -326,10 +326,10 @@ fn status(root: &InstallRoot) -> anyhow::Result<ExitCode> {
         .map(ToString::to_string)
         .collect();
     println!("installed: {}", installed.join(", "));
-    if let Some(record) = apply::pending(root)? {
+    if let Some(record) = oneiric_update::journal::pending(root)? {
         println!("pending update: {}", serde_json::to_string(&record)?);
     }
-    if let Some(record) = apply::last_update(root)? {
+    if let Some(record) = oneiric_update::journal::last_update(root)? {
         println!("last update: {}", serde_json::to_string(&record)?);
     }
     Ok(ExitCode::SUCCESS)

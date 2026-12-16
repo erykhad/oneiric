@@ -73,3 +73,7 @@
   lock and checks the fence itself.
 - **Updater lock**: `updates\update.lock`, held by `apply`, `recover`,
   staging and `activate`, so one of them runs at a time per install root.
+- **Journal**: an install root's update records (`pending.json`,
+  `last-update.json`) and its version pointer, reached for a decision only
+  through the updater lock (`oneiric_update::journal::Journal`). It also
+  answers whose an update fence is.
