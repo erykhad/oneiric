@@ -4628,9 +4628,11 @@ version = "0.0.0"
 dependencies = [
  "jsonc-parser",
  "notify",
+ "oneiric-install",
  "oneiric-protocol",
  "serde_json",
  "serde_path_to_error",
+ "sha2",
  "tempfile",
  "tokio",
 ]

@@ -26,7 +26,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use oneiric_engine::{EngineError, EngineHandle};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
-use oneiric_settings::Loaded;
+use oneiric_settings::{Loaded, SettingsWriter, WriteError};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -39,17 +39,33 @@ mod wire;
 #[derive(Clone)]
 struct Shared {
     engine: EngineHandle,
-    settings: watch::Receiver<Loaded>,
+    settings: DaemonSettings,
     /// Becomes `true` when the server shuts down.
     shutdown: watch::Receiver<bool>,
 }
 
-/// Serve until the listener fails. `settings` are the daemon's settings as
-/// they change ([`oneiric_settings::Watched::subscribe`]).
+/// The daemon's settings, for its connections: as they change, and how to
+/// change them ([`oneiric_settings::Watched`]).
+#[derive(Clone)]
+pub struct DaemonSettings {
+    pub changes: watch::Receiver<Loaded>,
+    pub writer: SettingsWriter,
+}
+
+impl DaemonSettings {
+    pub fn of(watched: &oneiric_settings::Watched) -> Self {
+        Self {
+            changes: watched.subscribe(),
+            writer: watched.writer(),
+        }
+    }
+}
+
+/// Serve until the listener fails.
 pub async fn serve(
     listener: TcpListener,
     engine: EngineHandle,
-    settings: watch::Receiver<Loaded>,
+    settings: DaemonSettings,
 ) -> std::io::Result<()> {
     serve_until(listener, engine, settings, std::future::pending()).await
 }
@@ -60,7 +76,7 @@ pub async fn serve(
 pub(crate) async fn serve_until(
     listener: TcpListener,
     engine: EngineHandle,
-    settings: watch::Receiver<Loaded>,
+    settings: DaemonSettings,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let (closing, closed) = watch::channel(false);
@@ -123,6 +139,7 @@ struct Connection {
     socket: WebSocket,
     engine: EngineHandle,
     settings: watch::Receiver<Loaded>,
+    settings_writer: SettingsWriter,
     /// The client asked for the settings and their changes.
     watching_settings: bool,
     shutdown: watch::Receiver<bool>,
@@ -133,7 +150,8 @@ impl Connection {
         Self {
             socket,
             engine: shared.engine,
-            settings: shared.settings,
+            settings: shared.settings.changes,
+            settings_writer: shared.settings.writer,
             watching_settings: false,
             shutdown: shared.shutdown,
         }
@@ -242,6 +260,34 @@ impl Connection {
                     // Whether it committed cannot be known: close without a
                     // reply, and the client finds out when it resumes.
                     Err(err @ EngineError::Stopped) => return Err(ConnectionError::Engine(err)),
+                };
+                self.send(&reply).await
+            }
+            Ok(ClientMessage::WriteSetting {
+                request_id,
+                key,
+                value,
+                expected_version,
+            }) => {
+                let writer = self.settings_writer.clone();
+                let written = tokio::task::spawn_blocking(move || {
+                    writer.set(&key, &value, expected_version.as_deref())
+                })
+                .await;
+                let reply = match written {
+                    Ok(Ok(())) => ServerMessage::Accepted { request_id },
+                    Ok(Err(err @ WriteError::Io(_))) => ServerMessage::Failed {
+                        request_id,
+                        reason: err.to_string(),
+                    },
+                    Ok(Err(err)) => ServerMessage::Rejected {
+                        request_id,
+                        reason: err.to_string(),
+                    },
+                    Err(err) => ServerMessage::Failed {
+                        request_id,
+                        reason: format!("the write did not finish: {err}"),
+                    },
                 };
                 self.send(&reply).await
             }

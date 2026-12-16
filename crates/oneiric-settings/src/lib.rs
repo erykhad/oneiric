@@ -11,6 +11,11 @@
 //! While the daemon runs, [`Watched`] reads the file again whenever it
 //! changes; a file that then cannot be used at all keeps the last good
 //! settings ([`reload`]).
+//!
+//! The daemon changes the file for clients with [`SettingsWriter::set`]: one
+//! setting at a time, keeping the rest of the file (comments included) as
+//! it was, and only if the file is still the one the client saw
+//! ([`Loaded::version`]).
 
 use std::fmt;
 use std::io;
@@ -20,10 +25,13 @@ use jsonc_parser::ParseOptions;
 use oneiric_protocol::settings::Settings;
 use serde_json::Value;
 use serde_path_to_error::Segment;
+use sha2::{Digest, Sha256};
 
 mod watch;
+mod write;
 
 pub use watch::{Watched, reload};
+pub use write::{SettingsWriter, WriteError};
 
 /// The settings file's name in the daemon's config directory.
 pub const FILE_NAME: &str = "settings.json";
@@ -34,6 +42,9 @@ pub struct Loaded {
     pub settings: Settings,
     /// What could not be used, in the order it was found.
     pub problems: Vec<Problem>,
+    /// Which contents of the file these are: a hash of its bytes, or empty
+    /// when there is no file. A write names the version it changes.
+    pub version: String,
 }
 
 /// Why some or all of a settings file was not used.
@@ -71,14 +82,30 @@ pub fn load(path: &Path) -> Loaded {
         Ok(text) => parse(&text),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Loaded::default(),
         Err(err) => Loaded {
-            settings: Settings::default(),
             problems: vec![Problem::Unreadable(err.to_string())],
+            ..Loaded::default()
         },
     }
 }
 
 /// Turn the text of a settings file into settings and problems.
 pub fn parse(text: &str) -> Loaded {
+    Loaded {
+        version: version(text),
+        ..interpret(text)
+    }
+}
+
+/// The version of a settings file with this text.
+fn version(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// [`parse`], without the version.
+fn interpret(text: &str) -> Loaded {
     let mut value = match jsonc_parser::parse_to_serde_value::<Option<Value>>(text, &jsonc()) {
         Ok(Some(value @ Value::Object(_))) => value,
         // Empty, or only comments; the serde parser reads that as `null`
@@ -94,7 +121,13 @@ pub fn parse(text: &str) -> Loaded {
     // when nothing is left but defaults.
     loop {
         match serde_path_to_error::deserialize::<_, Settings>(&value) {
-            Ok(settings) => return Loaded { settings, problems },
+            Ok(settings) => {
+                return Loaded {
+                    settings,
+                    problems,
+                    version: String::new(),
+                };
+            }
             Err(err) => {
                 let dropped = remove(&mut value, err.path());
                 problems.push(Problem::Invalid {
@@ -103,8 +136,8 @@ pub fn parse(text: &str) -> Loaded {
                 });
                 if !dropped {
                     return Loaded {
-                        settings: Settings::default(),
                         problems,
+                        ..Loaded::default()
                     };
                 }
             }
@@ -114,7 +147,7 @@ pub fn parse(text: &str) -> Loaded {
 
 /// JSONC as VS Code and Zed read it: JSON plus comments and trailing
 /// commas, and none of the parser's other JSON5 extras.
-fn jsonc() -> ParseOptions {
+pub(crate) fn jsonc() -> ParseOptions {
     ParseOptions {
         allow_comments: true,
         allow_trailing_commas: true,
@@ -131,8 +164,8 @@ fn jsonc() -> ParseOptions {
 
 fn syntax(message: String) -> Loaded {
     Loaded {
-        settings: Settings::default(),
         problems: vec![Problem::Syntax(message)],
+        ..Loaded::default()
     }
 }
 
@@ -189,8 +222,20 @@ mod tests {
     #[test]
     fn an_empty_file_means_every_default() {
         for text in ["", "  \n", "{}", "// nothing yet\n"] {
-            assert_eq!(parse(text), Loaded::default(), "{text:?}");
+            let loaded = parse(text);
+            assert_eq!(loaded.settings, Settings::default(), "{text:?}");
+            assert_eq!(loaded.problems, [], "{text:?}");
         }
+    }
+
+    #[test]
+    fn the_version_follows_the_bytes_of_the_file() {
+        let a = parse("{}");
+        assert_eq!(a.version, parse("{}").version);
+        assert_ne!(a.version, parse("{ }").version);
+        assert_ne!(a.version, parse("{} // same settings").version);
+        assert_ne!(a.version, "");
+        assert_eq!(a.version.len(), 64);
     }
 
     #[test]

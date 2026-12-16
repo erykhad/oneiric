@@ -6,13 +6,13 @@
 //! several events; they are taken as one change.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::watch;
 
-use crate::{Loaded, Problem, load};
+use crate::{Loaded, Problem, SettingsWriter, load};
 
 /// How long the file must be quiet before a change is read.
 const SETTLE: Duration = Duration::from_millis(100);
@@ -20,6 +20,7 @@ const SETTLE: Duration = Duration::from_millis(100);
 /// The settings file, read now and again whenever it changes.
 pub struct Watched {
     current: watch::Receiver<Loaded>,
+    writer: SettingsWriter,
     /// Watching stops when this is dropped.
     _watcher: Option<RecommendedWatcher>,
 }
@@ -30,7 +31,9 @@ impl Watched {
     /// [`Problem::NotWatched`].
     pub fn start(path: PathBuf) -> Self {
         let (tx, current) = watch::channel(load(&path));
-        let watcher = match watch_file(path, tx.clone()) {
+        let tx = Arc::new(tx);
+        let writer = SettingsWriter::new(path.clone(), Arc::clone(&tx));
+        let watcher = match watch_file(path, Arc::clone(&tx)) {
             Ok(watcher) => Some(watcher),
             Err(err) => {
                 tx.send_modify(|loaded| loaded.problems.push(Problem::NotWatched(err)));
@@ -39,6 +42,7 @@ impl Watched {
         };
         Self {
             current,
+            writer,
             _watcher: watcher,
         }
     }
@@ -52,27 +56,41 @@ impl Watched {
     pub fn subscribe(&self) -> watch::Receiver<Loaded> {
         self.current.clone()
     }
+
+    /// What changes settings in the file for clients.
+    pub fn writer(&self) -> SettingsWriter {
+        self.writer.clone()
+    }
 }
 
 /// What the settings are once the file has changed and reads as `fresh`. A
 /// file that cannot be used at all keeps the settings it had (at start,
-/// the defaults); otherwise the file is taken as it now is.
+/// the defaults); otherwise the file is taken as it now is. Either way the
+/// version is the file's, and a file that is not watched stays reported.
 pub fn reload(previous: &Loaded, fresh: Loaded) -> Loaded {
     let unusable = fresh
         .problems
         .iter()
         .any(|problem| matches!(problem, Problem::Unreadable(_) | Problem::Syntax(_)));
-    if unusable {
+    let mut next = if unusable {
         Loaded {
             settings: previous.settings.clone(),
-            problems: fresh.problems,
+            ..fresh
         }
     } else {
         fresh
-    }
+    };
+    next.problems.extend(
+        previous
+            .problems
+            .iter()
+            .filter(|problem| matches!(problem, Problem::NotWatched(_)))
+            .cloned(),
+    );
+    next
 }
 
-fn watch_file(path: PathBuf, tx: watch::Sender<Loaded>) -> Result<RecommendedWatcher, String> {
+fn watch_file(path: PathBuf, tx: Arc<watch::Sender<Loaded>>) -> Result<RecommendedWatcher, String> {
     let dir = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
         _ => PathBuf::from("."),
@@ -143,8 +161,8 @@ mod tests {
         assert!(matches!(&broken.problems[..], [Problem::Syntax(_)]));
 
         let unreadable = Loaded {
-            settings: Settings::default(),
             problems: vec![Problem::Unreadable("denied".into())],
+            ..Loaded::default()
         };
         assert_eq!(reload(&good, unreadable).settings, debug());
     }
@@ -160,7 +178,10 @@ mod tests {
     #[test]
     fn a_fixed_or_removed_file_is_taken_as_it_is() {
         let good = parse(r#"{ "log": { "level": "debug" } }"#);
-        assert_eq!(reload(&good, parse("{}")), Loaded::default());
+        let emptied = reload(&good, parse("{}"));
+        assert_eq!(emptied.settings, Settings::default());
+        assert_eq!(emptied.problems, []);
+        assert_eq!(emptied.version, parse("{}").version);
         assert_eq!(reload(&good, Loaded::default()), Loaded::default());
     }
 

@@ -55,7 +55,6 @@ use oneiric_protocol::settings::LogLevel;
 use oneiric_settings::{Loaded, Watched};
 use oneiric_store::Store;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Registry, reload};
@@ -287,7 +286,7 @@ fn main() -> ExitCode {
     };
     let daemon = async {
         follow_settings(&settings, settings_file, log);
-        run(args, settings.subscribe()).await
+        run(args, oneiric_server::DaemonSettings::of(&settings)).await
     };
     match runtime.block_on(daemon) {
         Ok(()) => ExitCode::SUCCESS,
@@ -299,7 +298,7 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(args: Args, settings: watch::Receiver<Loaded>) -> anyhow::Result<()> {
+async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Result<()> {
     if !args.listen.ip().is_loopback() {
         tracing::warn!(
             listen = %args.listen,

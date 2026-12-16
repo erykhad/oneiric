@@ -28,7 +28,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-store` | The SQLite event log, its on-disk event format (pinned by a test) and every SQL statement, including snapshot and restore under the database lock | Know about the network or updates |
 | `oneiric-engine` | The orchestrator thread; command ordering; publishing; each client's resume stream (where it starts, what it missed, live changes) | Open sockets, depend on UI |
 | `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the `oneiricd` binary; `TestDaemon` behind `test-support` | Decide anything itself |
-| `oneiric-settings` | The daemon's `settings.json`: reading it as JSONC into `oneiric_protocol::settings::Settings`, a default for whatever it cannot use, and a problem for each; watching it and keeping the last good settings when a change leaves it unusable (ADR 0005) | Know about the protocol's messages or the engine |
+| `oneiric-settings` | The daemon's `settings.json`: reading it as JSONC into `oneiric_protocol::settings::Settings`, a default for whatever it cannot use, and a problem for each; watching it and keeping the last good settings when a change leaves it unusable; writing one setting while keeping the rest of the file (ADR 0005) | Know about the protocol's messages or the engine |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
@@ -186,8 +186,14 @@ value falls back to its default alone. Each problem is logged, and the log
 level (`log.level`, unless `RUST_LOG` is set) follows the file live.
 
 A client that sends `watch_settings` gets a `settings` message (the
-settings and their problems) at once and after every change; clients that
-do not ask get none. The types live in `oneiric_protocol::settings`, and
+settings, their problems and the file's `version`) at once and after every
+change; clients that do not ask get none. `write_setting` sets one setting
+by its dotted key, if the file is still at the `version` the client names:
+the daemon edits the file through a concrete syntax tree, so comments,
+order and formatting stay as they were, writes it atomically, and replies
+`accepted`, `rejected` (unknown key, a value the setting cannot take, a
+stale version, a file that must be fixed by hand) or `failed` (IO). Writes
+run one at a time (`oneiric_settings::SettingsWriter`). The types live in `oneiric_protocol::settings`, and
 their JSON Schema, with each setting's `x-oneiric-scope` (`machine` or
 `user`), is snapshot-tested like the protocol's.
 

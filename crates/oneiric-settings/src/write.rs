@@ -1,0 +1,328 @@
+//! Changing one setting in the file for a client.
+//!
+//! The file stays the source of truth and people edit it too, so a write
+//! changes only the one value, through a concrete syntax tree that keeps
+//! comments, order and formatting, and only if the file is still the one
+//! the client saw. One write runs at a time.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use jsonc_parser::cst::{CstInputValue, CstRootNode};
+use oneiric_protocol::settings::Settings;
+use serde_json::Value;
+use tokio::sync::watch;
+
+use crate::{Loaded, Problem, jsonc, parse, reload};
+
+/// Why a setting was not written. The file is unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteError {
+    /// The file changed since the version the write named.
+    Conflict,
+    /// No setting has this key (or it names a group, not a setting).
+    UnknownKey(String),
+    /// The setting cannot take this value.
+    Invalid { key: String, message: String },
+    /// The file does not parse; it must be fixed by hand first.
+    Unusable(String),
+    /// The file could not be read or written.
+    Io(String),
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Conflict => write!(
+                f,
+                "the settings file changed since it was read; read it again and retry"
+            ),
+            Self::UnknownKey(key) => write!(f, "there is no setting `{key}`"),
+            Self::Invalid { key, message } => write!(f, "`{key}`: {message}"),
+            Self::Unusable(message) => {
+                write!(
+                    f,
+                    "the settings file must be fixed by hand first: {message}"
+                )
+            }
+            Self::Io(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+/// Writes settings into the watched file. Clones share one lock, so writes
+/// happen one at a time.
+#[derive(Clone)]
+pub struct SettingsWriter {
+    path: PathBuf,
+    lock: Arc<Mutex<()>>,
+    current: Arc<watch::Sender<Loaded>>,
+}
+
+impl SettingsWriter {
+    pub(crate) fn new(path: PathBuf, current: Arc<watch::Sender<Loaded>>) -> Self {
+        Self {
+            path,
+            lock: Arc::new(Mutex::new(())),
+            current,
+        }
+    }
+
+    /// Set the setting at the dotted `key` (`log.level`) to `value`, if the
+    /// file is still at `expected_version` (any version, when `None`).
+    /// Blocks on file IO. Watchers see the new settings when it returns.
+    pub fn set(
+        &self,
+        key: &str,
+        value: &Value,
+        expected_version: Option<&str>,
+    ) -> Result<(), WriteError> {
+        let _one_at_a_time = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let (text, version) = match std::fs::read_to_string(&self.path) {
+            Ok(text) => {
+                let version = parse(&text).version;
+                (text, version)
+            }
+            // No file: its version is empty (see `Loaded::version`).
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                (String::new(), String::new())
+            }
+            Err(err) => return Err(WriteError::Io(format!("reading the settings file: {err}"))),
+        };
+        if expected_version.is_some_and(|expected| expected != version) {
+            return Err(WriteError::Conflict);
+        }
+        let edited = edit(&text, key, value)?;
+        if let Some(dir) = self.path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(dir)
+                .map_err(|err| WriteError::Io(format!("creating {}: {err}", dir.display())))?;
+        }
+        oneiric_install::write_atomic(&self.path, edited.as_bytes())
+            .map_err(|err| WriteError::Io(format!("writing the settings file: {err}")))?;
+        // Tell watchers now rather than when the file watcher notices; it
+        // will then find nothing new.
+        let fresh = parse(&edited);
+        self.current.send_if_modified(|current| {
+            let next = reload(current, fresh);
+            let changed = *current != next;
+            *current = next;
+            changed
+        });
+        Ok(())
+    }
+}
+
+/// The file's text with the setting at `key` set to `value`, everything
+/// else kept as it was.
+fn edit(text: &str, key: &str, value: &Value) -> Result<String, WriteError> {
+    let path: Vec<&str> = key.split('.').collect();
+    if !is_setting(&path) {
+        return Err(WriteError::UnknownKey(key.to_owned()));
+    }
+    let root =
+        CstRootNode::parse(text, &jsonc()).map_err(|err| WriteError::Unusable(err.to_string()))?;
+    let Some((name, groups)) = path.split_last() else {
+        return Err(WriteError::UnknownKey(key.to_owned()));
+    };
+    let mut object = root.object_value_or_set();
+    for group in groups {
+        object = object.object_value_or_set(group);
+    }
+    match object.get(name) {
+        Some(prop) => prop.set_value(input(value)),
+        None => {
+            object.append(name, input(value));
+        }
+    }
+    let edited = root.to_string();
+    // The value must be one the setting takes; other problems the file
+    // already had are not this write's to fix.
+    let refused = parse(&edited)
+        .problems
+        .into_iter()
+        .find_map(|problem| match problem {
+            Problem::Invalid {
+                key: found,
+                message,
+            } if found == key => Some(message),
+            _ => None,
+        });
+    match refused {
+        Some(message) => Err(WriteError::Invalid {
+            key: key.to_owned(),
+            message,
+        }),
+        None => Ok(edited),
+    }
+}
+
+/// Whether `path` names a setting: a value in the settings, not a group
+/// of them.
+fn is_setting(path: &[&str]) -> bool {
+    let Ok(mut node) = serde_json::to_value(Settings::default()) else {
+        return false;
+    };
+    for name in path {
+        match node {
+            Value::Object(mut map) => match map.remove(*name) {
+                Some(next) => node = next,
+                None => return false,
+            },
+            _ => return false,
+        }
+    }
+    !node.is_object()
+}
+
+fn input(value: &Value) -> CstInputValue {
+    match value {
+        Value::Null => CstInputValue::Null,
+        Value::Bool(value) => CstInputValue::Bool(*value),
+        Value::Number(number) => CstInputValue::Number(number.to_string()),
+        Value::String(text) => CstInputValue::String(text.clone()),
+        Value::Array(items) => CstInputValue::Array(items.iter().map(input).collect()),
+        Value::Object(map) => CstInputValue::Object(
+            map.iter()
+                .map(|(name, value)| (name.clone(), input(value)))
+                .collect(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oneiric_protocol::settings::LogLevel;
+    use serde_json::json;
+
+    use super::*;
+    use crate::{FILE_NAME, load};
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+        writer: SettingsWriter,
+        current: watch::Receiver<Loaded>,
+    }
+
+    fn fixture(file: Option<&str>) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        if let Some(text) = file {
+            std::fs::write(&path, text).unwrap();
+        }
+        let (tx, current) = watch::channel(load(&path));
+        let writer = SettingsWriter::new(path.clone(), Arc::new(tx));
+        Fixture {
+            _dir: dir,
+            path,
+            writer,
+            current,
+        }
+    }
+
+    impl Fixture {
+        fn text(&self) -> String {
+            std::fs::read_to_string(&self.path).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_missing_file_is_created_with_the_setting() {
+        let f = fixture(None);
+        f.writer
+            .set("log.level", &json!("debug"), Some(""))
+            .unwrap();
+        assert_eq!(load(&f.path).settings.log.level, LogLevel::Debug);
+        assert_eq!(f.current.borrow().settings.log.level, LogLevel::Debug);
+    }
+
+    #[test]
+    fn the_rest_of_the_file_is_kept_as_it_was() {
+        let before = r#"{
+  // why: chasing a bug in the engine
+  "log": {
+    "level": "debug", // for now
+  },
+  "unknown": [1, 2],
+}
+"#;
+        let f = fixture(Some(before));
+        f.writer.set("log.level", &json!("trace"), None).unwrap();
+        assert_eq!(f.text(), before.replace("\"debug\"", "\"trace\""));
+    }
+
+    #[test]
+    fn a_setting_in_a_group_the_file_lacks_is_added() {
+        let f = fixture(Some("{\n  // mine\n  \"other\": true\n}\n"));
+        f.writer.set("log.level", &json!("warn"), None).unwrap();
+        let text = f.text();
+        assert!(text.contains("// mine"), "{text}");
+        assert!(text.contains("\"other\": true"), "{text}");
+        assert_eq!(parse(&text).settings.log.level, LogLevel::Warn);
+    }
+
+    #[test]
+    fn a_stale_version_is_a_conflict() {
+        let f = fixture(Some(r#"{ "log": { "level": "debug" } }"#));
+        let seen = f.current.borrow().version.clone();
+        std::fs::write(&f.path, r#"{ "log": { "level": "error" } }"#).unwrap();
+        assert_eq!(
+            f.writer.set("log.level", &json!("trace"), Some(&seen)),
+            Err(WriteError::Conflict)
+        );
+        assert!(f.text().contains("error"));
+
+        let now = load(&f.path).version;
+        f.writer
+            .set("log.level", &json!("trace"), Some(&now))
+            .unwrap();
+        assert!(f.text().contains("trace"));
+    }
+
+    #[test]
+    fn only_settings_can_be_written() {
+        let f = fixture(Some("{}"));
+        for key in ["log.levle", "log", "", "log.level.more", "nope"] {
+            assert_eq!(
+                f.writer.set(key, &json!("debug"), None),
+                Err(WriteError::UnknownKey(key.into())),
+                "{key}"
+            );
+        }
+        assert_eq!(f.text(), "{}");
+    }
+
+    #[test]
+    fn a_value_the_setting_cannot_take_is_refused() {
+        let f = fixture(Some("{}"));
+        for value in [json!("loud"), json!(3), json!(null), json!({ "a": 1 })] {
+            let refused = f.writer.set("log.level", &value, None);
+            assert!(
+                matches!(&refused, Err(WriteError::Invalid { key, .. }) if key == "log.level"),
+                "{value}: {refused:?}"
+            );
+        }
+        assert_eq!(f.text(), "{}");
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_left_alone() {
+        let f = fixture(Some(r#"{ "log": "#));
+        assert!(matches!(
+            f.writer.set("log.level", &json!("debug"), None),
+            Err(WriteError::Unusable(_))
+        ));
+        assert_eq!(f.text(), r#"{ "log": "#);
+    }
+
+    #[test]
+    fn strings_are_escaped() {
+        let text = edit("{}", "log.level", &json!("a\"b\\c")).unwrap_err();
+        // The value is refused (not a level), but only after it was
+        // written as valid JSON and read back.
+        assert!(matches!(text, WriteError::Invalid { message, .. } if message.contains("a\"b\\c")));
+    }
+}

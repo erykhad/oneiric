@@ -1,6 +1,6 @@
 ---
 source: crates/oneiric-protocol/src/lib.rs
-assertion_line: 139
+assertion_line: 160
 expression: json_schema()
 ---
 {
@@ -123,6 +123,39 @@ expression: json_schema()
         },
         "required": [
           "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Set one setting in the daemon's settings file. The reply is\n`accepted`, `rejected` (no such setting, a value it cannot take, a\nfile that changed since `expected_version` or that must be fixed by\nhand) or `failed` (the file could not be written).",
+        "properties": {
+          "expected_version": {
+            "description": "The `version` of the settings the client saw; `None` writes\nwhatever the file now holds.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "description": "The setting, as a dotted path (`log.level`).",
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "write_setting",
+            "type": "string"
+          },
+          "value": true
+        },
+        "required": [
+          "type",
+          "request_id",
+          "key",
+          "value"
         ],
         "type": "object"
       }
@@ -250,7 +283,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "The command was committed.",
+        "description": "The command was committed (or the setting written).",
         "properties": {
           "request_id": {
             "format": "uint64",
@@ -269,7 +302,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "The command broke a rule (an empty title, an unknown thread) and\nnothing was committed. `reason` is the rule's own message.",
+        "description": "The command broke a rule (an empty title, an unknown thread) and\nnothing was committed, or the setting was refused and the file left\nas it was. `reason` is the rule's own message.",
         "properties": {
           "reason": {
             "type": "string"
@@ -292,7 +325,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "The daemon could not commit the command (its state refused the\nwrite); nothing was committed, and sending it again may work.",
+        "description": "The daemon could not commit the command (its state refused the\nwrite) or write the settings file; nothing changed, and sending it\nagain may work.",
         "properties": {
           "reason": {
             "type": "string"
@@ -378,12 +411,17 @@ expression: json_schema()
           "type": {
             "const": "settings",
             "type": "string"
+          },
+          "version": {
+            "description": "Which contents of the settings file these are; a write names it\nas its `expected_version`. Empty when there is no file.",
+            "type": "string"
           }
         },
         "required": [
           "type",
           "settings",
-          "problems"
+          "problems",
+          "version"
         ],
         "type": "object"
       },

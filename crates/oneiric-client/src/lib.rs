@@ -156,13 +156,43 @@ impl<K> Client<K> {
     /// kept and no reply will come; the frame may still have reached the
     /// daemon, so whether the command was committed is not known.
     pub async fn send_command(&mut self, command: WireCommand, key: K) -> Result<(), ClientError> {
-        let request_id = self.next_request_id;
-        self.next_request_id += 1;
-        self.send(&ClientMessage::Command {
+        self.request(key, |request_id| ClientMessage::Command {
             request_id,
             command,
         })
-        .await?;
+        .await
+    }
+
+    /// Set one of the daemon's settings, if its settings are still at
+    /// `expected_version` (the `version` of the last
+    /// [`ServerMessage::Settings`]). Its reply arrives as
+    /// [`Incoming::Reply`] with `key`, as a command's does.
+    pub async fn send_setting(
+        &mut self,
+        setting: &str,
+        value: serde_json::Value,
+        expected_version: Option<String>,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::WriteSetting {
+            request_id,
+            key: setting.to_owned(),
+            value,
+            expected_version,
+        })
+        .await
+    }
+
+    /// Send the message `make` builds with a new request id, and keep `key`
+    /// for its reply.
+    async fn request(
+        &mut self,
+        key: K,
+        make: impl FnOnce(u64) -> ClientMessage,
+    ) -> Result<(), ClientError> {
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+        self.send(&make(request_id)).await?;
         self.awaiting.push((request_id, key));
         Ok(())
     }

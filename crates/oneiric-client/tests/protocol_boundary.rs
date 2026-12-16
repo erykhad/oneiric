@@ -256,9 +256,33 @@ async fn next_within(client: &mut Client<()>) -> ServerMessage {
 }
 
 fn settings_of(message: ServerMessage) -> (Settings, Vec<SettingsProblem>) {
+    let (settings, problems, _) = versioned_settings_of(message);
+    (settings, problems)
+}
+
+fn versioned_settings_of(message: ServerMessage) -> (Settings, Vec<SettingsProblem>, String) {
     match message {
-        ServerMessage::Settings { settings, problems } => (settings, problems),
+        ServerMessage::Settings {
+            settings,
+            problems,
+            version,
+        } => (settings, problems, version),
         other => panic!("expected settings, got {other:?}"),
+    }
+}
+
+/// The reply to the one request `client` has in flight, skipping messages.
+async fn reply_within(client: &mut Client<()>) -> Reply {
+    loop {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(10), client.next_message());
+        match next
+            .await
+            .unwrap_or_else(|_| panic!("no reply within 10 s"))
+            .unwrap()
+        {
+            Incoming::Reply((), reply) => return reply,
+            Incoming::Message(_) => {}
+        }
     }
 }
 
@@ -302,4 +326,64 @@ async fn a_client_that_does_not_watch_settings_gets_none() {
         next_within(&mut client).await,
         ServerMessage::ThreadUpserted { .. }
     ));
+}
+
+#[tokio::test]
+async fn a_written_setting_reaches_the_file_and_every_watcher() {
+    let daemon = TestDaemon::start().await;
+    std::fs::write(
+        daemon.settings_file(),
+        "{\n  // kept\n  \"log\": { \"level\": \"warn\" }\n}\n",
+    )
+    .unwrap();
+    let (mut watcher, _) = Client::connect(&daemon.url(), "watcher", Resume::LiveOnly)
+        .await
+        .unwrap();
+    watcher.watch_settings().await.unwrap();
+    // The daemon may not have read the file yet; it sends it once it has.
+    let version = loop {
+        let (settings, _, version) = versioned_settings_of(next_within(&mut watcher).await);
+        if settings.log.level == LogLevel::Warn {
+            break version;
+        }
+    };
+
+    let (mut writer, _) = Client::connect(&daemon.url(), "writer", Resume::LiveOnly)
+        .await
+        .unwrap();
+    writer
+        .send_setting("log.level", "debug".into(), Some(version.clone()), ())
+        .await
+        .unwrap();
+    assert_eq!(reply_within(&mut writer).await, Reply::Accepted);
+
+    let (settings, problems, new_version) = versioned_settings_of(next_within(&mut watcher).await);
+    assert_eq!(settings.log.level, LogLevel::Debug);
+    assert_eq!(problems, []);
+    assert_ne!(new_version, version);
+    let file = std::fs::read_to_string(daemon.settings_file()).unwrap();
+    assert!(file.contains("// kept"), "{file}");
+}
+
+#[tokio::test]
+async fn a_write_the_daemon_cannot_make_is_rejected() {
+    let daemon = TestDaemon::start().await;
+    let (mut client, _) = Client::connect(&daemon.url(), "test", Resume::LiveOnly)
+        .await
+        .unwrap();
+    for (setting, value, version, says) in [
+        ("log.level", "debug", Some("stale"), "changed since"),
+        ("log.levle", "debug", None, "no setting `log.levle`"),
+        ("log.level", "loud", None, "loud"),
+    ] {
+        client
+            .send_setting(setting, value.into(), version.map(Into::into), ())
+            .await
+            .unwrap();
+        match reply_within(&mut client).await {
+            Reply::Rejected(reason) => assert!(reason.contains(says), "{reason}"),
+            other => panic!("{setting}={value}: {other:?}"),
+        }
+    }
+    assert!(!daemon.settings_file().exists());
 }

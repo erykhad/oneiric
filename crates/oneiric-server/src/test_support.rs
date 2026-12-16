@@ -13,10 +13,10 @@ use std::net::SocketAddr;
 
 use oneiric_core::Timestamp;
 use oneiric_engine::Clock;
-use oneiric_settings::{Loaded, Watched};
+use oneiric_settings::Watched;
 use oneiric_store::Store;
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 /// A clock that always returns the same instant, for stable snapshots.
@@ -62,7 +62,7 @@ impl TestDaemon {
         let settings = Watched::start(config.path().join(oneiric_settings::FILE_NAME));
         Self {
             addr,
-            running: Running::serve(listener, store, settings.subscribe()),
+            running: Running::serve(listener, store, crate::DaemonSettings::of(&settings)),
             dir: None,
             generation: 0,
             config,
@@ -112,12 +112,12 @@ impl TestDaemon {
     async fn run_again(&mut self, store: Store) {
         self.running.stop().await;
         let listener = TcpListener::bind(self.addr).await.expect("bind again");
-        self.running = Running::serve(listener, store, self.settings.subscribe());
+        self.running = Running::serve(listener, store, crate::DaemonSettings::of(&self.settings));
     }
 }
 
 impl Running {
-    fn serve(listener: TcpListener, store: Store, settings: watch::Receiver<Loaded>) -> Self {
+    fn serve(listener: TcpListener, store: Store, settings: crate::DaemonSettings) -> Self {
         let engine = oneiric_engine::spawn(store, FixedClock(Timestamp::from_millis(1_000)))
             .expect("engine");
         let (stop, stopped) = oneshot::channel::<()>();
