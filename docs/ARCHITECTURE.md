@@ -74,7 +74,7 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
                                        daemon messages and outgoing commands,
                                        maps request ids to submission ids)
    → Client::send_command → oneiricd  (the path above)
-   ← Update::Outcome(id, accepted / rejected / not sent / unknown)
+   ← Update::Outcome(id, accepted / rejected / failed / not sent / unknown)
        → ThreadListView::command_outcome → ThreadListModel::command_outcome
    ← Update::Message (thread_created events)
        → ThreadListView::apply → ThreadListModel::apply → cx.notify → re-render

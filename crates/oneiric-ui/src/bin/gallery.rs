@@ -36,7 +36,7 @@ fn fixture(component: &str) -> Option<(ThreadListModel, &'static str)> {
             let mut model = ThreadListModel::fixture(3);
             model.apply(&ServerMessage::Rejected {
                 request_id: 1,
-                reason: "command rejected: thread title must not be empty".into(),
+                reason: "thread title must not be empty".into(),
             });
             Some((model, ""))
         }

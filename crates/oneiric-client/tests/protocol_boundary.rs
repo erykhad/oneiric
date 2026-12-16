@@ -167,3 +167,29 @@ async fn daemon_resets_a_client_from_another_log() {
         other => panic!("expected the full log from event 1, got {other:?}"),
     }
 }
+
+/// A command the state cannot commit is `failed`, not `rejected`: no rule
+/// refused it, nothing was committed, and sending it again may work.
+#[tokio::test]
+async fn daemon_reports_a_write_it_could_not_commit_as_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.sqlite");
+    drop(oneiric_store::Store::open(&db).unwrap());
+    oneiric_store::testing::refuse_appends(&db).unwrap();
+    let daemon = TestDaemon::start_with(oneiric_store::Store::open(&db).unwrap()).await;
+    let (mut client, _) = Client::connect(&daemon.url(), "test", Resume::LiveOnly)
+        .await
+        .unwrap();
+    client
+        .send_command(WireCommand::CreateThread {
+            title: "Fix login".into(),
+        })
+        .await
+        .unwrap();
+    match client.next_message().await.unwrap() {
+        ServerMessage::Failed { reason, .. } => {
+            assert!(reason.contains("broken by a migration"), "{reason}");
+        }
+        other => panic!("expected failed, got {other:?}"),
+    }
+}

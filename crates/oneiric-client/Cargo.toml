@@ -16,7 +16,9 @@ tokio-tungstenite.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+oneiric-store = { workspace = true, features = ["test-support"] }
 oneiric-test-support.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

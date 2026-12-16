@@ -39,7 +39,8 @@ a later iOS app are thin clients of its WebSocket protocol.
 - Behaviour belongs in the daemon. If a client would need logic the daemon
   could compute, compute it in the daemon and send the result as data.
 - Protocol changes are additive within a `PROTOCOL_VERSION`; anything else bumps
-  it. The schema snapshot in `oneiric-protocol` shows every change; review it.
+  it. Until the first release, `PROTOCOL_VERSION` stays 1 and changes in place.
+  The schema snapshot in `oneiric-protocol` shows every change; review it.
 - Tests go where their subject is. One module (private items included) is
   tested next to it in `#[cfg(test)] mod tests`, even with real local
   resources that module touches (temp files, SQLite, a loopback socket, a GPUI

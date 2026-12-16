@@ -22,7 +22,8 @@ impl Clock for FixedClock {
     }
 }
 
-/// A daemon on an ephemeral loopback port with an in-memory store.
+/// A daemon on an ephemeral loopback port, by default with an in-memory
+/// store.
 pub struct TestDaemon {
     addr: SocketAddr,
     task: JoinHandle<()>,
@@ -30,7 +31,11 @@ pub struct TestDaemon {
 
 impl TestDaemon {
     pub async fn start() -> Self {
-        let store = Store::open_in_memory().expect("in-memory store");
+        Self::start_with(Store::open_in_memory().expect("in-memory store")).await
+    }
+
+    /// A daemon on `store` (a file a test has prepared, say).
+    pub async fn start_with(store: Store) -> Self {
         let engine = oneiric_engine::spawn(store, FixedClock(Timestamp::from_millis(1_000)))
             .expect("engine");
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");

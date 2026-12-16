@@ -20,7 +20,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use oneiric_engine::{CommittedEvent, EngineHandle};
+use oneiric_engine::{CommittedEvent, EngineError, EngineHandle};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireEvent};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
@@ -215,10 +215,18 @@ impl Connection {
             }) => {
                 let reply = match self.engine.execute(command.into()).await {
                     Ok(_) => ServerMessage::Accepted { request_id },
-                    Err(err) => ServerMessage::Rejected {
+                    Err(EngineError::Rejected(rule)) => ServerMessage::Rejected {
+                        request_id,
+                        reason: rule.to_string(),
+                    },
+                    // The store's transaction failed: nothing was committed.
+                    Err(EngineError::Store(err)) => ServerMessage::Failed {
                         request_id,
                         reason: err.to_string(),
                     },
+                    // Whether it committed cannot be known: close without a
+                    // reply, and the client finds out when it resumes.
+                    Err(err @ EngineError::Stopped) => return Err(ConnectionError::Engine(err)),
                 };
                 self.send(&reply).await
             }

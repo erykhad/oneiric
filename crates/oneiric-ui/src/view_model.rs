@@ -20,6 +20,8 @@ pub struct ThreadRow {
 pub enum CommandNotice {
     /// The daemon answered `rejected`.
     Rejected(String),
+    /// The daemon answered `failed`: it could not commit the command.
+    Failed(String),
     /// The command never reached the daemon (and was not queued).
     NotSent(String),
     /// The command was sent, but the connection was lost before the daemon
@@ -40,6 +42,8 @@ pub enum CommandOutcome {
     Accepted,
     /// The daemon answered `rejected`, with its reason.
     Rejected(String),
+    /// The daemon answered `failed`: nothing was committed.
+    Failed(String),
     /// The command never reached the daemon.
     NotSent(String),
     /// The command was sent, but the connection was lost before the reply.
@@ -48,9 +52,6 @@ pub enum CommandOutcome {
 
 /// Why a submission made while not connected was refused.
 pub const NOT_CONNECTED: &str = "not connected to oneiricd";
-
-/// How `oneiricd` starts the reason of a rejection.
-const REJECTED_PREFIX: &str = "command rejected: ";
 
 /// State of the thread list, folded from daemon messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,11 +98,10 @@ impl ThreadListModel {
         };
         match &self.notice {
             Some(CommandNotice::Rejected(reason)) => {
-                // The daemon's reason may already say it is a rejection.
-                let reason = reason
-                    .strip_prefix(REJECTED_PREFIX)
-                    .unwrap_or(reason.as_str());
                 format!("{base} · last command rejected: {reason}")
+            }
+            Some(CommandNotice::Failed(reason)) => {
+                format!("{base} · last command failed: {reason}")
             }
             Some(CommandNotice::NotSent(reason)) => format!("{base} · command not sent: {reason}"),
             Some(CommandNotice::MaybeNotSent(reason)) => {
@@ -163,6 +163,7 @@ impl ThreadListModel {
                 return None;
             }
             CommandOutcome::Rejected(reason) => Some(CommandNotice::Rejected(reason)),
+            CommandOutcome::Failed(reason) => Some(CommandNotice::Failed(reason)),
             CommandOutcome::NotSent(reason) => Some(CommandNotice::NotSent(reason)),
             CommandOutcome::Unknown(reason) => Some(CommandNotice::MaybeNotSent(reason)),
         };
@@ -182,6 +183,9 @@ impl ThreadListModel {
             ServerMessage::Accepted { .. } => self.notice = None,
             ServerMessage::Rejected { reason, .. } => {
                 self.notice = Some(CommandNotice::Rejected(reason.clone()));
+            }
+            ServerMessage::Failed { reason, .. } => {
+                self.notice = Some(CommandNotice::Failed(reason.clone()));
             }
             ServerMessage::Error { message } => {
                 self.status = ConnectionStatus::Disconnected(message.clone());
@@ -299,17 +303,17 @@ mod tests {
         );
     }
 
+    /// A failed command was not committed: the title goes back, and the
+    /// status line says it failed rather than that it was refused.
     #[test]
-    fn a_rejection_reason_is_shown_once() {
-        // The daemon's reason already says it was a rejection.
+    fn a_failed_command_says_so_and_keeps_the_title() {
         let mut model = ThreadListModel::fixture(0);
-        model.apply(&ServerMessage::Rejected {
-            request_id: 1,
-            reason: "command rejected: thread title must not be empty".into(),
-        });
+        let (id, _) = model.submit_create_thread("Fix login").unwrap();
+        let restored = model.command_outcome(id, CommandOutcome::Failed("disk full".into()), "");
+        assert_eq!(restored.as_deref(), Some("Fix login"));
         assert_eq!(
             model.status_label(),
-            "0 threads · last command rejected: thread title must not be empty"
+            "0 threads · last command failed: disk full"
         );
     }
 

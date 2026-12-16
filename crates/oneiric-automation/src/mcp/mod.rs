@@ -329,6 +329,7 @@ fn state_json(view: &ThreadListView, cx: &App) -> Value {
     let notice = match model.notice() {
         None => Value::Null,
         Some(CommandNotice::Rejected(reason)) => json!({ "rejected": reason }),
+        Some(CommandNotice::Failed(reason)) => json!({ "failed": reason }),
         Some(CommandNotice::NotSent(reason)) => json!({ "not_sent": reason }),
         Some(CommandNotice::MaybeNotSent(reason)) => json!({ "may_not_have_been_sent": reason }),
     };

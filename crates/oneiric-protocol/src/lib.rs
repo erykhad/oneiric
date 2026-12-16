@@ -9,6 +9,12 @@
 //! daemon answers [`ServerMessage::Welcome`] with `reset: true` and replays the
 //! whole log; the client must discard what it had.
 //!
+//! Every command gets exactly one reply on the connection that sent it:
+//! [`ServerMessage::Accepted`], [`ServerMessage::Rejected`] or
+//! [`ServerMessage::Failed`]. If the daemon cannot tell whether a command
+//! was committed (its engine stopped), it closes the connection instead of
+//! replying; the client learns the truth from the log when it resumes.
+//!
 //! Changes are additive within a [`PROTOCOL_VERSION`]; anything else bumps it.
 //! Version 1 is unreleased and may still change incompatibly.
 //! The JSON Schema from [`json_schema`] is the contract for non-Rust clients
@@ -53,10 +59,19 @@ pub enum ServerMessage {
         /// state; the daemon replays the log from the start.
         reset: bool,
     },
+    /// The command was committed.
     Accepted {
         request_id: u64,
     },
+    /// The command broke a rule (an empty title, an unknown thread) and
+    /// nothing was committed. `reason` is the rule's own message.
     Rejected {
+        request_id: u64,
+        reason: String,
+    },
+    /// The daemon could not commit the command (its state refused the
+    /// write); nothing was committed, and sending it again may work.
+    Failed {
         request_id: u64,
         reason: String,
     },

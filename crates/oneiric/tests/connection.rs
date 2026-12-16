@@ -130,7 +130,7 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
             (SubmissionId(1), CommandOutcome::Accepted),
             (
                 SubmissionId(2),
-                CommandOutcome::Rejected("command rejected: thread title must not be empty".into())
+                CommandOutcome::Rejected("thread title must not be empty".into())
             ),
         ]
     );

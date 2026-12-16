@@ -9,7 +9,8 @@
 //! Every command the UI hands over gets exactly one [`Update::Outcome`] under
 //! its [`SubmissionId`]:
 //!
-//! - `Accepted` / `Rejected`: the daemon's reply, matched by request id.
+//! - `Accepted` / `Rejected` / `Failed`: the daemon's reply, matched by
+//!   request id.
 //! - `NotSent`: the command arrived while connecting or waiting to retry, or
 //!   its send failed. Nothing is queued.
 //! - `Unknown`: it was sent, but the connection was lost before the reply.
@@ -182,6 +183,10 @@ async fn serve(
                         ServerMessage::Rejected { request_id, reason } if awaiting.contains_key(&request_id) => {
                             let id = awaiting.remove(&request_id);
                             id.map(|id| Update::Outcome(id, CommandOutcome::Rejected(reason)))
+                        }
+                        ServerMessage::Failed { request_id, reason } if awaiting.contains_key(&request_id) => {
+                            let id = awaiting.remove(&request_id);
+                            id.map(|id| Update::Outcome(id, CommandOutcome::Failed(reason)))
                         }
                         other => Some(Update::Message(other)),
                     };
