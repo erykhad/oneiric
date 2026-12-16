@@ -1,6 +1,6 @@
 //! Plain data the views render. No GPUI types, so tests need no window.
 
-use oneiric_protocol::{ServerMessage, WireCommand, WireEvent};
+use oneiric_protocol::{WireCommand, WireEvent};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStatus {
@@ -53,7 +53,8 @@ pub enum CommandOutcome {
 /// Why a submission made while not connected was refused.
 pub const NOT_CONNECTED: &str = "not connected to oneiricd";
 
-/// State of the thread list, folded from daemon messages.
+/// State of the thread list: the connection's status, the threads folded
+/// from the daemon's events, and what became of this UI's commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadListModel {
     rows: Vec<ThreadRow>,
@@ -170,31 +171,19 @@ impl ThreadListModel {
         title.filter(|title| composer.is_empty() && !title.is_empty())
     }
 
-    pub fn apply(&mut self, message: &ServerMessage) {
-        match message {
-            ServerMessage::Welcome { reset, .. } => {
-                if *reset {
-                    // Our rows came from a log the daemon no longer has.
-                    self.rows.clear();
-                    self.notice = None;
-                }
-                self.status = ConnectionStatus::Connected;
-            }
-            ServerMessage::Accepted { .. } => self.notice = None,
-            ServerMessage::Rejected { reason, .. } => {
-                self.notice = Some(CommandNotice::Rejected(reason.clone()));
-            }
-            ServerMessage::Failed { reason, .. } => {
-                self.notice = Some(CommandNotice::Failed(reason.clone()));
-            }
-            ServerMessage::Error { message } => {
-                self.status = ConnectionStatus::Disconnected(message.clone());
-            }
-            ServerMessage::Event { event, .. } => self.apply_event(event),
+    /// The connection is up. With `reset` the daemon could not resume from
+    /// where these rows came from (a log it no longer has): they are
+    /// dropped, and the log follows from its start.
+    pub fn connected(&mut self, reset: bool) {
+        if reset {
+            self.rows.clear();
+            self.notice = None;
         }
+        self.status = ConnectionStatus::Connected;
     }
 
-    fn apply_event(&mut self, event: &WireEvent) {
+    /// Fold one committed event into the rows.
+    pub fn apply(&mut self, event: &WireEvent) {
         match event {
             WireEvent::ThreadCreated {
                 thread_id, title, ..
@@ -219,20 +208,12 @@ impl ThreadListModel {
     /// A model with `count` threads, for the gallery and tests.
     pub fn fixture(count: u64) -> Self {
         let mut model = Self::default();
-        model.apply(&ServerMessage::Welcome {
-            protocol_version: oneiric_protocol::PROTOCOL_VERSION,
-            log_id: "fixture".into(),
-            latest_seq: count,
-            reset: false,
-        });
+        model.connected(false);
         for id in 1..=count {
-            model.apply(&ServerMessage::Event {
-                seq: id,
-                event: WireEvent::ThreadCreated {
-                    thread_id: id,
-                    title: format!("Thread {id}: refactor the session state machine"),
-                    created_at_ms: 0,
-                },
+            model.apply(&WireEvent::ThreadCreated {
+                thread_id: id,
+                title: format!("Thread {id}: refactor the session state machine"),
+                created_at_ms: 0,
             });
         }
         model
@@ -243,54 +224,40 @@ impl ThreadListModel {
 mod tests {
     use super::*;
 
-    fn event(seq: u64, event: WireEvent) -> ServerMessage {
-        ServerMessage::Event { seq, event }
-    }
-
     #[test]
     fn rows_stay_sorted_and_renames_apply() {
         let mut model = ThreadListModel::default();
-        for (seq, id) in [(1, 3), (2, 1), (3, 2)] {
-            model.apply(&event(
-                seq,
-                WireEvent::ThreadCreated {
-                    thread_id: id,
-                    title: format!("t{id}"),
-                    created_at_ms: 0,
-                },
-            ));
+        for id in [3, 1, 2] {
+            model.apply(&WireEvent::ThreadCreated {
+                thread_id: id,
+                title: format!("t{id}"),
+                created_at_ms: 0,
+            });
         }
-        model.apply(&event(
-            4,
-            WireEvent::ThreadRenamed {
-                thread_id: 2,
-                title: "renamed".into(),
-            },
-        ));
+        model.apply(&WireEvent::ThreadRenamed {
+            thread_id: 2,
+            title: "renamed".into(),
+        });
         let titles: Vec<&str> = model.rows().iter().map(|r| r.title.as_str()).collect();
         assert_eq!(titles, ["t1", "renamed", "t3"]);
     }
 
     #[test]
-    fn a_reset_welcome_discards_all_rows() {
+    fn a_reset_discards_all_rows() {
         let mut model = ThreadListModel::fixture(3);
-        model.apply(&ServerMessage::Welcome {
-            protocol_version: oneiric_protocol::PROTOCOL_VERSION,
-            log_id: "new-log".into(),
-            latest_seq: 0,
-            reset: true,
-        });
+        model.connected(false);
+        assert_eq!(model.rows().len(), 3, "a resume keeps the rows");
+        model.connected(true);
         assert!(model.rows().is_empty());
+        assert_eq!(model.status(), &ConnectionStatus::Connected);
     }
 
     #[test]
     fn status_label_tracks_connection_and_rejections() {
         let mut model = ThreadListModel::fixture(2);
         assert_eq!(model.status_label(), "2 threads");
-        model.apply(&ServerMessage::Rejected {
-            request_id: 1,
-            reason: "empty title".into(),
-        });
+        let (id, _) = model.submit_create_thread(" ").unwrap();
+        model.command_outcome(id, CommandOutcome::Rejected("empty title".into()), "");
         assert_eq!(
             model.status_label(),
             "2 threads · last command rejected: empty title"
@@ -440,10 +407,8 @@ mod tests {
     #[test]
     fn a_new_submission_clears_the_previous_notice() {
         let mut model = ThreadListModel::fixture(1);
-        model.apply(&ServerMessage::Rejected {
-            request_id: 1,
-            reason: "empty title".into(),
-        });
+        let (id, _) = model.submit_create_thread(" ").unwrap();
+        model.command_outcome(id, CommandOutcome::Rejected("empty title".into()), "");
         assert!(model.submit_create_thread("ok").is_some());
         assert_eq!(model.status_label(), "1 threads");
     }

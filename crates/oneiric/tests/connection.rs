@@ -12,7 +12,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use oneiric::connection::{self, Update};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireCommand};
 use oneiric_test_support::TestDaemon;
-use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId};
+use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -40,7 +40,7 @@ async fn a_command_sent_while_disconnected_is_reported_not_sent() {
     let mut connection = connection::start(format!("ws://127.0.0.1:{port}/ws")).unwrap();
     assert!(matches!(
         next(&mut connection.updates).await,
-        Update::Status(ConnectionStatus::Connecting)
+        Update::Connecting
     ));
 
     connection
@@ -56,8 +56,8 @@ async fn a_command_sent_while_disconnected_is_reported_not_sent() {
                 assert_eq!(outcome, CommandOutcome::NotSent(NOT_CONNECTED.into()));
                 break;
             }
-            Update::Status(_) => {}
-            Update::Message(message) => panic!("unexpected message {message:?}"),
+            Update::Connecting | Update::Disconnected(_) => {}
+            other => panic!("unexpected update {other:?}"),
         }
     }
 }
@@ -74,24 +74,18 @@ async fn a_daemon_that_accepts_but_never_answers_is_a_failed_attempt() {
         }
     });
     let mut connection = connection::start(format!("ws://{addr}/ws")).unwrap();
-    assert_eq!(
-        next(&mut connection.updates).await,
-        Update::Status(ConnectionStatus::Connecting)
-    );
+    assert_eq!(next(&mut connection.updates).await, Update::Connecting);
 
     let started = std::time::Instant::now();
     let reason = match next(&mut connection.updates).await {
-        Update::Status(ConnectionStatus::Disconnected(reason)) => reason,
+        Update::Disconnected(reason) => reason,
         other => panic!("expected a disconnect, got {other:?}"),
     };
     assert_eq!(reason, "oneiricd did not answer within 5 s");
     assert!(started.elapsed() >= connection::CONNECT_TIMEOUT - Duration::from_millis(100));
 
     // And it tries again, as after any other failed attempt.
-    assert_eq!(
-        next(&mut connection.updates).await,
-        Update::Status(ConnectionStatus::Connecting)
-    );
+    assert_eq!(next(&mut connection.updates).await, Update::Connecting);
 }
 
 #[tokio::test]
@@ -99,8 +93,7 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
     let daemon = TestDaemon::start().await;
     let mut connection = connection::start(daemon.url()).unwrap();
     loop {
-        if let Update::Message(ServerMessage::Welcome { .. }) = next(&mut connection.updates).await
-        {
+        if let Update::Connected { .. } = next(&mut connection.updates).await {
             break;
         }
     }
@@ -120,7 +113,7 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
     while !(outcomes.len() == 2 && created) {
         match next(&mut connection.updates).await {
             Update::Outcome(id, outcome) => outcomes.push((id, outcome)),
-            Update::Message(ServerMessage::Event { .. }) => created = true,
+            Update::Event { .. } => created = true,
             other => panic!("unexpected update {other:?}"),
         }
     }
@@ -174,8 +167,7 @@ async fn a_command_whose_reply_is_lost_with_the_connection_is_reported_unknown()
     let url = daemon_that_hangs_up_after_a_command().await;
     let mut connection = connection::start(url).unwrap();
     loop {
-        if let Update::Message(ServerMessage::Welcome { .. }) = next(&mut connection.updates).await
-        {
+        if let Update::Connected { .. } = next(&mut connection.updates).await {
             break;
         }
     }
@@ -193,7 +185,7 @@ async fn a_command_whose_reply_is_lost_with_the_connection_is_reported_unknown()
     }
     assert!(matches!(
         next(&mut connection.updates).await,
-        Update::Status(ConnectionStatus::Disconnected(_))
+        Update::Disconnected(_)
     ));
 }
 
@@ -220,8 +212,8 @@ async fn once_the_ui_drops_the_updates_sending_commands_fails() {
 async fn welcomed(updates: &mut UnboundedReceiver<Update>) -> bool {
     loop {
         match next(updates).await {
-            Update::Message(ServerMessage::Welcome { reset, .. }) => return reset,
-            Update::Status(_) => {}
+            Update::Connected { reset } => return reset,
+            Update::Connecting | Update::Disconnected(_) => {}
             other => panic!("unexpected update before the welcome: {other:?}"),
         }
     }
@@ -240,7 +232,7 @@ async fn create_and_collect(connection: &mut connection::Connection, id: u64) ->
             Update::Outcome(SubmissionId(got), CommandOutcome::Accepted) if got == id => {
                 accepted = true;
             }
-            Update::Message(ServerMessage::Event { seq, .. }) => seqs.push(seq),
+            Update::Event { seq, .. } => seqs.push(seq),
             other => panic!("unexpected update {other:?}"),
         }
     }

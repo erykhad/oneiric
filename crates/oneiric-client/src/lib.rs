@@ -4,6 +4,12 @@
 //! [`Resume`] point from an earlier connection ([`Client::resume_point`]) to
 //! have the daemon replay what was missed. If the daemon cannot honour it, the
 //! returned [`Welcome`] has `reset` set and the caller must discard its state.
+//!
+//! The client matches replies to commands: the caller sends each command
+//! with a key of its own ([`Client::send_command`]) and gets the reply back
+//! under that key ([`Incoming::Reply`]). If the connection is lost first,
+//! [`Client::into_unanswered`] lists the keys that got no reply; whether
+//! those commands were committed shows in the log on resume.
 
 use futures_util::{SinkExt, StreamExt};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireCommand};
@@ -36,9 +42,12 @@ pub enum Resume {
     After { log_id: String, seq: u64 },
 }
 
-pub struct Client {
+/// A connection to the daemon. `K` is the caller's key for its commands.
+pub struct Client<K = ()> {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     next_request_id: u64,
+    /// Commands sent and not answered yet, in the order they were sent.
+    awaiting: Vec<(u64, K)>,
     /// Identity of the daemon's event log, from the handshake.
     log_id: String,
     /// Sequence number of the newest event received.
@@ -56,7 +65,27 @@ pub struct Welcome {
     pub reset: bool,
 }
 
-impl Client {
+/// The daemon's reply to one command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reply {
+    /// Committed.
+    Accepted,
+    /// A rule refused it, with the rule's message; nothing was committed.
+    Rejected(String),
+    /// The daemon could not commit it; nothing was committed.
+    Failed(String),
+}
+
+/// What arrives on a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Incoming<K> {
+    /// The reply to a command this client sent, under the caller's key.
+    Reply(K, Reply),
+    /// Anything else the daemon sends: events, errors.
+    Message(ServerMessage),
+}
+
+impl<K> Client<K> {
     /// Connect to `url` (for example `ws://127.0.0.1:7878/ws`).
     pub async fn connect(
         url: &str,
@@ -72,6 +101,7 @@ impl Client {
         let mut client = Self {
             socket,
             next_request_id: 1,
+            awaiting: Vec::new(),
             log_id: String::new(),
             last_seq: 0,
         };
@@ -83,7 +113,7 @@ impl Client {
                 log_id: resume_log_id,
             })
             .await?;
-        match client.next_message().await? {
+        match client.receive().await? {
             ServerMessage::Welcome {
                 protocol_version,
                 log_id,
@@ -120,9 +150,10 @@ impl Client {
         }
     }
 
-    /// Send a command; returns its request id. The outcome arrives later as
-    /// [`ServerMessage::Accepted`] or [`ServerMessage::Rejected`].
-    pub async fn send_command(&mut self, command: WireCommand) -> Result<u64, ClientError> {
+    /// Send a command under the caller's `key`; its reply arrives later as
+    /// [`Incoming::Reply`] with that key. If sending fails, the key is not
+    /// kept: the command never reached the daemon.
+    pub async fn send_command(&mut self, command: WireCommand, key: K) -> Result<(), ClientError> {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
         self.send(&ClientMessage::Command {
@@ -130,24 +161,61 @@ impl Client {
             command,
         })
         .await?;
-        Ok(request_id)
+        self.awaiting.push((request_id, key));
+        Ok(())
     }
 
-    /// Next message from the daemon, tracking the latest event sequence.
-    pub async fn next_message(&mut self) -> Result<ServerMessage, ClientError> {
+    /// The keys of commands sent on this connection that got no reply, in
+    /// the order they were sent: once the connection is lost, whether they
+    /// were committed is not known here.
+    pub fn into_unanswered(self) -> Vec<K> {
+        self.awaiting.into_iter().map(|(_, key)| key).collect()
+    }
+
+    /// Next message from the daemon, tracking the latest event sequence and
+    /// matching replies to the commands they answer.
+    ///
+    /// Cancel-safe: dropping the future before a frame arrives loses nothing.
+    pub async fn next_message(&mut self) -> Result<Incoming<K>, ClientError> {
+        let message = self.receive().await?;
+        Ok(self.incoming(message))
+    }
+
+    /// The next frame from the daemon, decoded. Cancel-safe.
+    async fn receive(&mut self) -> Result<ServerMessage, ClientError> {
         loop {
             match self.socket.next().await {
                 Some(Ok(Message::Text(text))) => {
-                    let message: ServerMessage = serde_json::from_str(text.as_str())?;
-                    if let ServerMessage::Event { seq, .. } = &message {
-                        self.last_seq = self.last_seq.max(*seq);
-                    }
-                    return Ok(message);
+                    return Ok(serde_json::from_str(text.as_str())?);
                 }
                 Some(Ok(Message::Close(_))) | None => return Err(ClientError::Closed),
                 Some(Ok(_)) => {}
                 Some(Err(err)) => return Err(err.into()),
             }
+        }
+    }
+
+    fn incoming(&mut self, message: ServerMessage) -> Incoming<K> {
+        let (request_id, reply) = match message {
+            ServerMessage::Event { seq, .. } => {
+                self.last_seq = self.last_seq.max(seq);
+                return Incoming::Message(message);
+            }
+            ServerMessage::Accepted { request_id } => (request_id, Reply::Accepted),
+            ServerMessage::Rejected {
+                request_id,
+                ref reason,
+            } => (request_id, Reply::Rejected(reason.clone())),
+            ServerMessage::Failed {
+                request_id,
+                ref reason,
+            } => (request_id, Reply::Failed(reason.clone())),
+            other => return Incoming::Message(other),
+        };
+        match self.awaiting.iter().position(|(id, _)| *id == request_id) {
+            Some(index) => Incoming::Reply(self.awaiting.remove(index).1, reply),
+            // A reply to nothing this client sent: pass it on as it is.
+            None => Incoming::Message(message),
         }
     }
 

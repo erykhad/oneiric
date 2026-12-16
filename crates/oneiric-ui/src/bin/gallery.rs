@@ -12,8 +12,7 @@
 use gpui::prelude::*;
 use gpui::{App, Bounds, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
-use oneiric_protocol::ServerMessage;
-use oneiric_ui::view_model::{ConnectionStatus, ThreadListModel};
+use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, ThreadListModel};
 use oneiric_ui::views::ThreadListView;
 use std::path::PathBuf;
 
@@ -34,10 +33,10 @@ fn fixture(component: &str) -> Option<(ThreadListModel, &'static str)> {
         "composer-typed" => Some((ThreadListModel::fixture(3), "Fix the login redirect")),
         "composer-rejected" => {
             let mut model = ThreadListModel::fixture(3);
-            model.apply(&ServerMessage::Rejected {
-                request_id: 1,
-                reason: "thread title must not be empty".into(),
-            });
+            if let Some((id, _)) = model.submit_create_thread("") {
+                let rejected = CommandOutcome::Rejected("thread title must not be empty".into());
+                model.command_outcome(id, rejected, "");
+            }
             Some((model, ""))
         }
         "composer-not-sent" => {

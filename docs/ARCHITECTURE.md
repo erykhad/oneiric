@@ -54,7 +54,7 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
 4. The store appends the events in one transaction and returns their `seq`s.
 5. The engine applies them to its projection and broadcasts them.
 6. Every connection forwards events with `seq` greater than the last one it
-   sent; the requesting client also gets `accepted` or `rejected`.
+   sent; the requesting client also gets `accepted`, `rejected` or `failed`.
 
 ## The desktop app, end to end
 
@@ -71,12 +71,15 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
                                        a channel to the connection thread;
                                        NotSent if it stopped)
    → connection thread                (oneiric::connection; selects over
-                                       daemon messages and outgoing commands,
-                                       maps request ids to submission ids)
-   → Client::send_command → oneiricd  (the path above)
+                                       daemon messages and outgoing commands)
+   → Client::send_command(cmd, id)    (oneiric-client keeps the submission id
+     → oneiricd                        as the key its reply comes back under;
+                                       then the path above)
    ← Update::Outcome(id, accepted / rejected / failed / not sent / unknown)
        → ThreadListView::command_outcome → ThreadListModel::command_outcome
-   ← Update::Message (thread_created events)
+   ← Update::Connecting / Connected { reset } / Disconnected(reason)
+       → ThreadListView::set_status / connected
+   ← Update::Event (thread_created events)
        → ThreadListView::apply → ThreadListModel::apply → cx.notify → re-render
 ```
 

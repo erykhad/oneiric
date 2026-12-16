@@ -6,23 +6,34 @@
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used)]
 
-use oneiric_client::{Client, Resume};
+use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_protocol::{ServerMessage, WireCommand};
 use oneiric_test_support::TestDaemon;
+
+/// What the daemon sent, when it is not a reply to a command.
+fn message(incoming: Incoming<()>) -> ServerMessage {
+    match incoming {
+        Incoming::Message(message) => message,
+        Incoming::Reply((), reply) => panic!("expected a message, got the reply {reply:?}"),
+    }
+}
 
 async fn create_thread(daemon: &TestDaemon, title: &str) {
     let (mut client, _) = Client::connect(&daemon.url(), "writer", Resume::LiveOnly)
         .await
         .unwrap();
     client
-        .send_command(WireCommand::CreateThread {
-            title: title.into(),
-        })
+        .send_command(
+            WireCommand::CreateThread {
+                title: title.into(),
+            },
+            (),
+        )
         .await
         .unwrap();
     while !matches!(
         client.next_message().await.unwrap(),
-        ServerMessage::Accepted { .. }
+        Incoming::Reply((), Reply::Accepted)
     ) {}
 }
 
@@ -36,19 +47,28 @@ async fn daemon_creates_a_thread_and_streams_the_event() {
     assert!(!welcome.reset);
 
     client
-        .send_command(WireCommand::CreateThread {
-            title: "Fix login".into(),
-        })
+        .send_command(
+            WireCommand::CreateThread {
+                title: "Fix login".into(),
+            },
+            (),
+        )
         .await
         .unwrap();
 
-    let mut messages = vec![
-        client.next_message().await.unwrap(),
-        client.next_message().await.unwrap(),
-    ];
-    // Live event and command reply race; order them for a stable snapshot.
-    messages.sort_by_key(|m| matches!(m, ServerMessage::Event { .. }));
-    insta::assert_json_snapshot!("create_thread", messages);
+    // The live event and the reply race.
+    let mut event = None;
+    let mut accepted = false;
+    while event.is_none() || !accepted {
+        match client.next_message().await.unwrap() {
+            Incoming::Reply((), reply) => {
+                assert_eq!(reply, Reply::Accepted);
+                accepted = true;
+            }
+            Incoming::Message(message) => event = Some(message),
+        }
+    }
+    insta::assert_json_snapshot!("create_thread", event.unwrap());
 }
 
 #[tokio::test]
@@ -58,10 +78,13 @@ async fn daemon_rejects_invalid_commands() {
         .await
         .unwrap();
     client
-        .send_command(WireCommand::CreateThread { title: " ".into() })
+        .send_command(WireCommand::CreateThread { title: " ".into() }, ())
         .await
         .unwrap();
-    insta::assert_json_snapshot!("reject_empty_title", client.next_message().await.unwrap());
+    assert_eq!(
+        client.next_message().await.unwrap(),
+        Incoming::Reply((), Reply::Rejected("thread title must not be empty".into()))
+    );
 }
 
 #[tokio::test]
@@ -73,14 +96,17 @@ async fn daemon_replays_missed_events_on_resume() {
         .await
         .unwrap();
     first
-        .send_command(WireCommand::CreateThread {
-            title: "one".into(),
-        })
+        .send_command(
+            WireCommand::CreateThread {
+                title: "one".into(),
+            },
+            (),
+        )
         .await
         .unwrap();
     while !matches!(
         first.next_message().await.unwrap(),
-        ServerMessage::Event { .. }
+        Incoming::Message(ServerMessage::Event { .. })
     ) {}
     let resume = first.resume_point();
     first.close().await.unwrap();
@@ -96,7 +122,7 @@ async fn daemon_replays_missed_events_on_resume() {
     assert!(!welcome.reset);
     insta::assert_json_snapshot!(
         "resume_replays_missed",
-        resumed.next_message().await.unwrap()
+        message(resumed.next_message().await.unwrap())
     );
     assert_eq!(
         resumed.resume_point(),
@@ -118,8 +144,8 @@ async fn daemon_replays_the_whole_log_from_start() {
         .unwrap();
     assert!(!welcome.reset);
     let seqs = [
-        client.next_message().await.unwrap(),
-        client.next_message().await.unwrap(),
+        message(client.next_message().await.unwrap()),
+        message(client.next_message().await.unwrap()),
     ]
     .map(|m| match m {
         ServerMessage::Event { seq, .. } => seq,
@@ -132,7 +158,7 @@ async fn daemon_replays_the_whole_log_from_start() {
 async fn daemon_resets_a_client_that_resumes_beyond_the_log() {
     // E.g. the state directory was wiped, or the last commits were lost.
     let daemon = TestDaemon::start().await;
-    let log_id = Client::connect(&daemon.url(), "probe", Resume::LiveOnly)
+    let log_id = Client::<()>::connect(&daemon.url(), "probe", Resume::LiveOnly)
         .await
         .unwrap()
         .1
@@ -152,7 +178,7 @@ async fn daemon_resets_a_client_that_resumes_beyond_the_log() {
     assert_eq!(stale.resume_point(), Resume::After { log_id, seq: 0 });
 
     create_thread(&daemon, "after reset").await;
-    match stale.next_message().await.unwrap() {
+    match message(stale.next_message().await.unwrap()) {
         ServerMessage::Event { seq, .. } => assert_eq!(seq, 1),
         other => panic!("expected event 1, got {other:?}"),
     }
@@ -174,7 +200,7 @@ async fn daemon_resets_a_client_from_another_log() {
     .await
     .unwrap();
     assert!(welcome.reset, "a resume point from another log must reset");
-    match foreign.next_message().await.unwrap() {
+    match message(foreign.next_message().await.unwrap()) {
         ServerMessage::Event { seq, .. } => assert_eq!(seq, 1),
         other => panic!("expected the full log from event 1, got {other:?}"),
     }
@@ -193,13 +219,16 @@ async fn daemon_reports_a_write_it_could_not_commit_as_failed() {
         .await
         .unwrap();
     client
-        .send_command(WireCommand::CreateThread {
-            title: "Fix login".into(),
-        })
+        .send_command(
+            WireCommand::CreateThread {
+                title: "Fix login".into(),
+            },
+            (),
+        )
         .await
         .unwrap();
     match client.next_message().await.unwrap() {
-        ServerMessage::Failed { reason, .. } => {
+        Incoming::Reply((), Reply::Failed(reason)) => {
             assert!(reason.contains("broken by a migration"), "{reason}");
         }
         other => panic!("expected failed, got {other:?}"),

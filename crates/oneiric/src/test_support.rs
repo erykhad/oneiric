@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
 use gpui_component::Root;
-use oneiric_client::{Client, Resume};
+use oneiric_client::{Client, Incoming, Resume};
 use oneiric_protocol::{ServerMessage, WireEvent};
 use oneiric_test_support::TestDaemon;
 use oneiric_ui::view_model::ConnectionStatus;
@@ -51,12 +51,15 @@ impl Daemon {
     /// Every event in the daemon's log, read by a separate client.
     pub fn events(&self) -> Vec<WireEvent> {
         self.runtime.block_on(async {
-            let (mut client, welcome) = Client::connect(&self.url(), "check", Resume::FromStart)
-                .await
-                .unwrap();
+            let (mut client, welcome) =
+                Client::<()>::connect(&self.url(), "check", Resume::FromStart)
+                    .await
+                    .unwrap();
             let mut events = Vec::new();
             while (events.len() as u64) < welcome.latest_seq {
-                if let ServerMessage::Event { event, .. } = client.next_message().await.unwrap() {
+                if let Incoming::Message(ServerMessage::Event { event, .. }) =
+                    client.next_message().await.unwrap()
+                {
                     events.push(event);
                 }
             }

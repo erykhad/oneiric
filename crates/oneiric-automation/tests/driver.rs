@@ -120,15 +120,12 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
     // A row arrives and nothing has painted it yet.
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
-            let message = oneiric_protocol::ServerMessage::Event {
-                seq: 2,
-                event: oneiric_protocol::WireEvent::ThreadCreated {
-                    thread_id: 2,
-                    title: "Second".into(),
-                    created_at_ms: 0,
-                },
+            let event = oneiric_protocol::WireEvent::ThreadCreated {
+                thread_id: 2,
+                title: "Second".into(),
+                created_at_ms: 0,
             };
-            view.apply(&message, cx);
+            view.apply(&event, cx);
         });
     });
 

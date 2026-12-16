@@ -7,7 +7,7 @@ use gpui::{
 use gpui_component::ActiveTheme;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
-use oneiric_protocol::{ServerMessage, WireCommand};
+use oneiric_protocol::{WireCommand, WireEvent};
 
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::view_model::{CommandOutcome, ConnectionStatus, SubmissionId, ThreadListModel};
@@ -63,9 +63,16 @@ impl ThreadListView {
         &self.model
     }
 
-    /// Fold a daemon message into the list.
-    pub fn apply(&mut self, message: &ServerMessage, cx: &mut Context<Self>) {
-        self.model.apply(message);
+    /// Fold a committed event into the list.
+    pub fn apply(&mut self, event: &WireEvent, cx: &mut Context<Self>) {
+        self.model.apply(event);
+        cx.notify();
+    }
+
+    /// The connection is up; with `reset`, drop the rows (see
+    /// [`ThreadListModel::connected`]).
+    pub fn connected(&mut self, reset: bool, cx: &mut Context<Self>) {
+        self.model.connected(reset);
         cx.notify();
     }
 

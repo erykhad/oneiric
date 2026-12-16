@@ -1,28 +1,27 @@
 //! The connection thread: one protocol client on its own tokio runtime.
 //!
-//! It streams daemon messages and connection status to the UI as [`Update`]s
-//! and sends the commands the UI hands to [`CommandSender`], selecting over
-//! both. It reconnects every second, resuming from the last event it saw. A
+//! It tells the UI what happens as [`Update`]s (connection status, events,
+//! and what became of each command) and sends the commands the UI hands to
+//! [`CommandSender`], selecting over both. It reconnects every second, resuming from the last event it saw. A
 //! daemon that does not complete the handshake within [`CONNECT_TIMEOUT`]
 //! counts as a failed connection attempt.
 //!
 //! Every command the UI hands over gets exactly one [`Update::Outcome`] under
 //! its [`SubmissionId`]:
 //!
-//! - `Accepted` / `Rejected` / `Failed`: the daemon's reply, matched by
-//!   request id.
+//! - `Accepted` / `Rejected` / `Failed`: the daemon's reply, which the
+//!   client matches to the submission.
 //! - `NotSent`: the command arrived while connecting or waiting to retry, or
 //!   its send failed. Nothing is queued.
 //! - `Unknown`: it was sent, but the connection was lost before the reply.
 //!   It is not retried: if the daemon committed it, its event arrives with
 //!   the resume replay.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
-use oneiric_client::{Client, Resume};
-use oneiric_protocol::{ServerMessage, WireCommand};
-use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId};
+use oneiric_client::{Client, Incoming, Reply, Resume};
+use oneiric_protocol::{ServerMessage, WireCommand, WireEvent};
+use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 const RETRY_AFTER: Duration = Duration::from_secs(1);
@@ -33,12 +32,18 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// leave the app connecting forever.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// What the connection thread tells the UI.
+/// What the connection thread tells the UI: one variant per fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
-    /// A daemon message other than the reply to one of our commands.
-    Message(ServerMessage),
-    Status(ConnectionStatus),
+    /// Connecting (again).
+    Connecting,
+    /// Connected. With `reset`, the daemon could not resume from where the
+    /// UI was: discard what it shows; the log follows from its start.
+    Connected { reset: bool },
+    /// The connection failed or could not be made, and why.
+    Disconnected(String),
+    /// A committed event, in log order.
+    Event { seq: u64, event: WireEvent },
     /// What became of a command the UI handed over.
     Outcome(SubmissionId, CommandOutcome),
 }
@@ -102,10 +107,7 @@ async fn run(
     // First connection loads the whole log; later ones resume where we left off.
     let mut resume = Resume::FromStart;
     loop {
-        if updates
-            .send(Update::Status(ConnectionStatus::Connecting))
-            .is_err()
-        {
+        if updates.send(Update::Connecting).is_err() {
             return;
         }
         let connect = tokio::time::timeout(
@@ -123,29 +125,23 @@ async fn run(
             )),
         };
         let reason = match connected {
-            Ok((mut client, welcome)) => {
+            Ok((client, welcome)) => {
                 // On reset the view-model drops its rows before the replay arrives.
                 resume = client.resume_point();
-                let welcome = ServerMessage::Welcome {
-                    protocol_version: welcome.protocol_version,
-                    log_id: welcome.log_id,
-                    latest_seq: welcome.latest_seq,
+                let connected = Update::Connected {
                     reset: welcome.reset,
                 };
-                if updates.send(Update::Message(welcome)).is_err() {
+                if updates.send(connected).is_err() {
                     return;
                 }
-                match serve(&mut client, &mut resume, &mut commands, &updates).await {
+                match serve(client, &mut resume, &mut commands, &updates).await {
                     Stop::Shutdown => return,
                     Stop::Lost(reason) => reason,
                 }
             }
             Err(reason) => reason,
         };
-        if updates
-            .send(Update::Status(ConnectionStatus::Disconnected(reason)))
-            .is_err()
-        {
+        if updates.send(Update::Disconnected(reason)).is_err() {
             return;
         }
         let retry = tokio::time::sleep(RETRY_AFTER);
@@ -160,69 +156,53 @@ async fn run(
 
 /// Stream messages and send commands until the connection fails.
 async fn serve(
-    client: &mut Client,
+    mut client: Client<SubmissionId>,
     resume: &mut Resume,
     commands: &mut UnboundedReceiver<Submission>,
     updates: &UnboundedSender<Update>,
 ) -> Stop {
-    // Commands sent on this connection and not answered yet, by request id
-    // (which the client numbers per connection).
-    let mut awaiting: HashMap<u64, SubmissionId> = HashMap::new();
     let stop = loop {
         // Both branches are cancel-safe: `next_message` loses nothing when
         // dropped before a frame arrives, and `recv` never loses a command.
         tokio::select! {
-            message = client.next_message() => match message {
-                Ok(message) => {
-                    *resume = client.resume_point();
-                    let update = match message {
-                        ServerMessage::Accepted { request_id } if awaiting.contains_key(&request_id) => {
-                            let id = awaiting.remove(&request_id);
-                            id.map(|id| Update::Outcome(id, CommandOutcome::Accepted))
-                        }
-                        ServerMessage::Rejected { request_id, reason } if awaiting.contains_key(&request_id) => {
-                            let id = awaiting.remove(&request_id);
-                            id.map(|id| Update::Outcome(id, CommandOutcome::Rejected(reason)))
-                        }
-                        ServerMessage::Failed { request_id, reason } if awaiting.contains_key(&request_id) => {
-                            let id = awaiting.remove(&request_id);
-                            id.map(|id| Update::Outcome(id, CommandOutcome::Failed(reason)))
-                        }
-                        other => Some(Update::Message(other)),
-                    };
-                    if let Some(update) = update
-                        && updates.send(update).is_err()
-                    {
-                        break Stop::Shutdown;
+            incoming = client.next_message() => {
+                let update = match incoming {
+                    Ok(Incoming::Reply(id, reply)) => Update::Outcome(id, outcome(reply)),
+                    Ok(Incoming::Message(ServerMessage::Event { seq, event })) => {
+                        *resume = client.resume_point();
+                        Update::Event { seq, event }
                     }
+                    // The daemon is about to close the connection.
+                    Ok(Incoming::Message(ServerMessage::Error { message })) => break Stop::Lost(message),
+                    // Nothing else is sent once connected.
+                    Ok(Incoming::Message(other)) => {
+                        tracing::debug!(?other, "ignored an unexpected message");
+                        continue;
+                    }
+                    Err(err) => break Stop::Lost(err.to_string()),
+                };
+                if updates.send(update).is_err() {
+                    break Stop::Shutdown;
                 }
-                Err(err) => break Stop::Lost(err.to_string()),
-            },
+            }
             command = commands.recv() => {
                 let Some((id, command)) = command else {
                     break Stop::Shutdown;
                 };
-                match client.send_command(command).await {
-                    Ok(request_id) => {
-                        awaiting.insert(request_id, id);
+                if let Err(err) = client.send_command(command, id).await {
+                    let reason = err.to_string();
+                    let outcome = CommandOutcome::NotSent(reason.clone());
+                    if updates.send(Update::Outcome(id, outcome)).is_err() {
+                        break Stop::Shutdown;
                     }
-                    Err(err) => {
-                        let reason = err.to_string();
-                        let outcome = CommandOutcome::NotSent(reason.clone());
-                        if updates.send(Update::Outcome(id, outcome)).is_err() {
-                            break Stop::Shutdown;
-                        }
-                        break Stop::Lost(reason);
-                    }
+                    break Stop::Lost(reason);
                 }
             }
         }
     };
     if let Stop::Lost(reason) = &stop {
         // Sent, but the reply went down with the connection.
-        let mut lost: Vec<(u64, SubmissionId)> = awaiting.into_iter().collect();
-        lost.sort_unstable_by_key(|(request_id, _)| *request_id);
-        for (_, id) in lost {
+        for id in client.into_unanswered() {
             let outcome = CommandOutcome::Unknown(reason.clone());
             if updates.send(Update::Outcome(id, outcome)).is_err() {
                 return Stop::Shutdown;
@@ -230,6 +210,14 @@ async fn serve(
         }
     }
     stop
+}
+
+fn outcome(reply: Reply) -> CommandOutcome {
+    match reply {
+        Reply::Accepted => CommandOutcome::Accepted,
+        Reply::Rejected(reason) => CommandOutcome::Rejected(reason),
+        Reply::Failed(reason) => CommandOutcome::Failed(reason),
+    }
 }
 
 /// Wait for `future` while answering every command with
