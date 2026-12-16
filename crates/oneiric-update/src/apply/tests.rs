@@ -1364,10 +1364,12 @@ fn a_rollback_that_cannot_restore_the_pointer_stays_pending() {
     let mut f = Fixture::new();
     let root = f.root.clone();
     f.host.on_trial = Some(Box::new(move || {
-        // Something else moved the pointer, and it can no longer be written.
+        // The pointer names the new version (something else switched it),
+        // and it can no longer be written: the commit's own switch fails,
+        // and so does putting the old version back.
         root.write_pointer(&Pointer {
-            current: v("0.1.0"),
-            previous: Some(v("0.0.1")),
+            current: v("0.2.0"),
+            previous: Some(v("0.1.0")),
         })
         .unwrap();
         let mut blocker = root.pointer_path().into_os_string();

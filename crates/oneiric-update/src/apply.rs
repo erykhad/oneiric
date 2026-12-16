@@ -85,6 +85,7 @@ use oneiric_store::StoreError;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
+use self::plan::{Because, Ending, Found, Locked};
 use crate::check::is_plain_file_name;
 use crate::layout::{DAEMON, InstallRoot, LayoutError, Pointer, write_atomic};
 
@@ -565,14 +566,13 @@ pub fn apply<H: Host>(
         record: UpdateRecord {
             id: request.update_id.clone(),
             from: pointer.current.clone(),
-            from_previous: pointer.previous.clone(),
+            from_previous: pointer.previous,
             to: request.to.clone(),
             state_db: request.state_dir.join("state.sqlite"),
             snapshot: Snapshot::NotTaken,
             phase: Phase::WaitingForOldDaemon,
             run: crate::layout::random_id(),
         },
-        old_pointer: pointer,
         trial: None,
         ready_timeout: Duration::ZERO,
         _lock: lock,
@@ -587,7 +587,6 @@ struct Run<'a, H: Host> {
     host: &'a mut H,
     request: &'a ApplyRequest,
     record: UpdateRecord,
-    old_pointer: Pointer,
     trial: Option<H::Child>,
     /// How long the trial has to report ready, settled once the database
     /// is locked and its size known.
@@ -817,7 +816,7 @@ impl<H: Host> Run<'_, H> {
             .map_err(|err| format!("switching the version pointer: {err}"))?;
         let commit = self.paths.trial_dir(&self.record.id).join(COMMIT_FILE);
         if let Err(err) = write_atomic(&commit, self.record.run.as_bytes()) {
-            let restore = self.root.write_pointer(&self.old_pointer);
+            let restore = put_pointer_back(self.root, &self.record);
             return Err(match restore {
                 Ok(()) => format!("releasing the new daemon: {err}"),
                 Err(again) => format!(
@@ -891,10 +890,11 @@ impl<H: Host> Run<'_, H> {
         // The fence may have gone while this waited for the lock (deleted
         // by hand); then another daemon may have used the state since, and
         // restoring the snapshot would throw that work away.
-        if !still_fenced(&self.record) {
-            return self.abandon(reason, lock);
+        match plan::under_lock(still_fenced(&self.record), false) {
+            Locked::Abandon(_) => return self.abandon(reason, lock),
+            Locked::Restore => {}
         }
-        if let Err(err) = self.restore_old_pointer() {
+        if let Err(err) = put_pointer_back(self.root, &self.record) {
             return Err(incomplete(
                 &self.record.id,
                 format!("{reason}; restoring the version pointer failed: {err}"),
@@ -934,7 +934,7 @@ impl<H: Host> Run<'_, H> {
             "{reason}; the update's fence was gone once the rollback had the database, so \
              another daemon may have used it since: the database was kept as it was"
         );
-        if let Err(err) = self.restore_old_pointer() {
+        if let Err(err) = put_pointer_back(self.root, &self.record) {
             return Err(ApplyError::RollbackIncomplete {
                 id: self.record.id.clone(),
                 reason: format!("{reason}; restoring the version pointer failed: {err}"),
@@ -979,15 +979,6 @@ impl<H: Host> Run<'_, H> {
             Err(err) => Err(err),
         };
         lifted.map_err(|err| unfinished(record, &err))
-    }
-
-    fn restore_old_pointer(&self) -> Result<(), LayoutError> {
-        if let Some(pointer) = self.root.read_pointer()?
-            && pointer != self.old_pointer
-        {
-            self.root.write_pointer(&self.old_pointer)?;
-        }
-        Ok(())
     }
 
     /// Start the old version's daemon again, if one was running.
@@ -1117,6 +1108,22 @@ fn restore_state(lock: &DbLock, snapshot: &Snapshot) -> Result<(), StoreError> {
     }
 }
 
+/// Point back at the versions `record`'s update started from, if the
+/// pointer still names the update's target; a pointer someone else changed
+/// since is left alone. (While an update holds the updater lock, nobody
+/// else changes it.)
+fn put_pointer_back(root: &InstallRoot, record: &UpdateRecord) -> Result<(), LayoutError> {
+    if let Some(pointer) = root.read_pointer()?
+        && pointer.current == record.to
+    {
+        root.write_pointer(&Pointer {
+            current: record.from.clone(),
+            previous: record.from_previous.clone(),
+        })?;
+    }
+    Ok(())
+}
+
 /// The record's final phase is recorded, but its fence could not be lifted.
 fn unfinished(record: &UpdateRecord, err: &CustodyError) -> ApplyError {
     ApplyError::Unfinished {
@@ -1239,93 +1246,92 @@ pub fn recover<H: Host>(
         fence_on(&record.state_db, Some(&record))?,
         Some((_, FenceOwner::ThisRun))
     );
-    let restore_pointer = |record: &UpdateRecord| -> Result<(), ApplyError> {
-        if let Some(pointer) = root.read_pointer()?
-            && pointer.current == record.to
-        {
-            root.write_pointer(&Pointer {
-                current: record.from.clone(),
-                previous: record.from_previous.clone(),
-            })?;
-        }
-        Ok(())
+    let found = Found {
+        phase: &record.phase,
+        committed_by_this_run: committed_by_this_run(&paths, &record),
+        fenced_for_this_run: fenced,
     };
     // Held, when taken, until the fence is down.
     let mut state_lock = None;
-    if record.phase.is_final() {
-        if !matches!(record.phase, Phase::Committed | Phase::Abandoned { .. }) {
-            discard_snapshot(&paths, &record.id)?;
+    match plan::recover(found) {
+        Ending::AlreadyFinal {
+            discard_snapshot: true,
+        } => discard_snapshot(&paths, &record.id)?,
+        Ending::AlreadyFinal {
+            discard_snapshot: false,
+        } => {}
+        Ending::Commit => {
+            root.write_pointer(&Pointer {
+                current: record.to.clone(),
+                previous: Some(record.from.clone()),
+            })?;
+            record.phase = Phase::Committed;
         }
-    } else if matches!(record.phase, Phase::Trial { .. }) && committed_by_this_run(&paths, &record)
-    {
-        root.write_pointer(&Pointer {
-            current: record.to.clone(),
-            previous: Some(record.from.clone()),
-        })?;
-        record.phase = Phase::Committed;
-    } else if record.phase == Phase::WaitingForOldDaemon {
-        discard_snapshot(&paths, &record.id)?;
-        record.snapshot = Snapshot::NotTaken;
-        record.phase = Phase::Aborted {
-            reason: "the updater stopped before changing anything".into(),
-        };
-    } else if !fenced {
-        restore_pointer(&record)?;
-        record.phase = if record.phase == Phase::Snapshotted {
+        Ending::Abort {
+            put_pointer_back: put_back,
+            reason,
+        } => {
+            if put_back {
+                put_pointer_back(root, &record)?;
+            }
             discard_snapshot(&paths, &record.id)?;
             record.snapshot = Snapshot::NotTaken;
-            Phase::Aborted {
-                reason: "the updater stopped before starting the trial, and the state was not \
-                         fenced for it; the database was kept"
-                    .into(),
-            }
-        } else {
-            Phase::Abandoned {
-                reason: "the updater stopped mid-update, and the state was no longer fenced \
-                         for it, so another daemon may have used it since; the database was \
-                         kept as it was"
-                    .into(),
-            }
-        };
-    } else {
-        // Restoring, or abandoning, under a live daemon would corrupt state.
-        let wait = options
-            .trial_timeout
-            .unwrap_or_else(|| default_trial_wait(host.state_footprint(&record.state_db)));
-        let lock = lock_state(host, &record.state_db, wait)
-            .map_err(|_| ApplyError::StateBusy(record.state_db.clone()))?;
-        restore_pointer(&record)?;
-        // Decided again under the lock: the fence may have gone while this
-        // waited (deleted by hand), and a normal daemon may have used the
-        // state since. Restoring would throw that work away.
-        if !still_fenced(&record) {
-            record.phase = Phase::Abandoned {
-                reason: "the updater stopped mid-update, and the state's fence was gone once \
-                         recover had the database, so another daemon may have used it since; \
-                         the database was kept as it was"
-                    .into(),
+            record.phase = Phase::Aborted {
+                reason: reason.into(),
             };
-        } else if options.abandon {
-            record.phase = Phase::Abandoned {
-                reason: "abandoned with `recover --abandon`; the database was kept as it was"
-                    .into(),
-            };
-        } else {
-            if let Err(err) = restore_state(&lock, &record.snapshot) {
-                return Err(ApplyError::RollbackIncomplete {
-                    id: record.id,
-                    reason: format!(
-                        "restoring state failed: {err} (if the snapshot is gone, \
-                         `oneiric-updater recover --abandon` keeps the database as it is)"
-                    ),
-                });
-            }
-            record.phase = Phase::RolledBack {
-                reason: "the updater stopped mid-update".into(),
-            };
-            discard_snapshot(&paths, &record.id)?;
         }
-        state_lock = Some(lock);
+        Ending::Abandon { reason } => {
+            put_pointer_back(root, &record)?;
+            record.phase = Phase::Abandoned {
+                reason: reason.into(),
+            };
+        }
+        Ending::TakeLock => {
+            // Restoring, or abandoning, under a live daemon would corrupt
+            // state.
+            let wait = options
+                .trial_timeout
+                .unwrap_or_else(|| default_trial_wait(host.state_footprint(&record.state_db)));
+            let lock = lock_state(host, &record.state_db, wait)
+                .map_err(|_| ApplyError::StateBusy(record.state_db.clone()))?;
+            put_pointer_back(root, &record)?;
+            // Decided again under the lock: the fence may have gone while
+            // this waited (deleted by hand), and a normal daemon may have
+            // used the state since. Restoring would throw that work away.
+            match plan::under_lock(still_fenced(&record), options.abandon) {
+                Locked::Abandon(Because::FenceGone) => {
+                    record.phase = Phase::Abandoned {
+                        reason: "the updater stopped mid-update, and the state's fence was gone \
+                                 once recover had the database, so another daemon may have used \
+                                 it since; the database was kept as it was"
+                            .into(),
+                    };
+                }
+                Locked::Abandon(Because::Asked) => {
+                    record.phase = Phase::Abandoned {
+                        reason: "abandoned with `recover --abandon`; the database was kept as it \
+                                 was"
+                        .into(),
+                    };
+                }
+                Locked::Restore => {
+                    if let Err(err) = restore_state(&lock, &record.snapshot) {
+                        return Err(ApplyError::RollbackIncomplete {
+                            id: record.id,
+                            reason: format!(
+                                "restoring state failed: {err} (if the snapshot is gone, \
+                                 `oneiric-updater recover --abandon` keeps the database as it is)"
+                            ),
+                        });
+                    }
+                    record.phase = Phase::RolledBack {
+                        reason: "the updater stopped mid-update".into(),
+                    };
+                    discard_snapshot(&paths, &record.id)?;
+                }
+            }
+            state_lock = Some(lock);
+        }
     }
     // Final before the fence comes down. Only this run's fence is lifted
     // (another update's is not this record's: with nothing pending, a
@@ -1496,6 +1502,8 @@ pub enum Recovered {
     /// A pending update was finished as recorded here.
     Finished(Box<UpdateRecord>),
 }
+
+mod plan;
 
 #[cfg(test)]
 mod tests;
