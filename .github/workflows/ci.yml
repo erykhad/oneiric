@@ -42,5 +42,5 @@ jobs:
       # Run the same recipe agents run, so a broken recipe fails CI too.
       - name: just check
         run: just check
-      - name: build gallery with capture
-        run: cargo build --locked -p oneiric-ui --bin gallery --features capture
+      - name: build gallery
+        run: cargo build --locked -p oneiric-automation --bin gallery
