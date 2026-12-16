@@ -2,6 +2,45 @@
 
 use oneiric_protocol::{ServerMessage, WireCommand, WireEvent};
 
+/// What a state means, as a colour role: the hue a view gives it. A
+/// view-model maps a daemon status to a `Tone` (it never works out the status
+/// itself) and the view turns it into a colour with
+/// `oneiric_ui::theme::Color::from(tone)`, so the status-to-colour mapping is
+/// made once, here, without GPUI types.
+///
+/// The same roles as `Color` without its text tones: hue appears only for
+/// state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Tone {
+    /// Links, running, focus.
+    Accent,
+    /// Passed, open PR.
+    Success,
+    /// Needs you, in progress.
+    Warning,
+    /// Failed, CI failing.
+    Error,
+    Info,
+    /// Added lines and files, `+N`.
+    Added,
+    /// Deleted lines and files, `−N`.
+    Deleted,
+    /// Modified files, local commits.
+    Modified,
+    /// A merged PR.
+    Merged,
+    /// An agent's own mark.
+    Agent(AgentKind),
+}
+
+/// A coding agent the UI draws a glyph for, each in its own colour. Only
+/// providers with a colour in the theme are listed; others arrive with the
+/// protocol data that names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AgentKind {
+    ClaudeCode,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStatus {
     Connecting,

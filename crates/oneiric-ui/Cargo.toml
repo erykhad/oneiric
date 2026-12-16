@@ -24,6 +24,9 @@ gpui-component.workspace = true
 gpui_platform.workspace = true
 image = { workspace = true, optional = true }
 oneiric-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true
@@ -31,4 +34,3 @@ workspace = true
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 oneiric-ui = { workspace = true, features = ["test-support"] }
-serde_json.workspace = true

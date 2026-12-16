@@ -3,14 +3,17 @@
 //! ```text
 //! gallery <component> [--out <file.png>]
 //! components: thread-list, thread-list-empty, thread-list-long,
-//!             composer-typed, composer-rejected, composer-not-sent
+//!             composer-typed, composer-rejected, composer-not-sent,
+//!             tokens
 //! ```
+//!
+//! `tokens` is the theme's token sheet (`oneiric_ui::theme::preview`).
 //!
 //! With `--out` (requires `--features capture`) the window is captured after
 //! it has rendered, saved as PNG, and the process exits.
 
 use gpui::prelude::*;
-use gpui::{App, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui::{AnyElement, App, Bounds, Context, Window, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
 use oneiric_protocol::ServerMessage;
 use oneiric_ui::view_model::{ConnectionStatus, ThreadListModel};
@@ -18,7 +21,34 @@ use oneiric_ui::views::ThreadListView;
 use std::path::PathBuf;
 
 const COMPONENTS: &str = "thread-list, thread-list-empty, thread-list-long, \
-                          composer-typed, composer-rejected, composer-not-sent";
+                          composer-typed, composer-rejected, composer-not-sent, tokens";
+
+/// A stateless preview function (`preview` in a component's module).
+type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
+
+/// What the gallery renders.
+enum Component {
+    /// The thread list over a model, with text already in its composer.
+    ThreadList(ThreadListModel, &'static str),
+    /// A preview function's sheet.
+    Preview(PreviewFn),
+}
+
+fn component(name: &str) -> Option<Component> {
+    match name {
+        "tokens" => Some(Component::Preview(oneiric_ui::theme::preview::tokens)),
+        _ => fixture(name).map(|(model, text)| Component::ThreadList(model, text)),
+    }
+}
+
+/// The window root around a preview function.
+struct Preview(PreviewFn);
+
+impl Render for Preview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        (self.0)(window, cx)
+    }
+}
 
 /// A model and the text already typed into the composer.
 fn fixture(component: &str) -> Option<(ThreadListModel, &'static str)> {
@@ -51,7 +81,7 @@ fn fixture(component: &str) -> Option<(ThreadListModel, &'static str)> {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let component = args.next().unwrap_or_default();
+    let name = args.next().unwrap_or_default();
     let mut out: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match (arg.as_str(), args.next()) {
@@ -59,7 +89,7 @@ fn main() {
             _ => exit_with(&format!("unknown argument: {arg}")),
         }
     }
-    let Some((model, composer_text)) = fixture(&component) else {
+    let Some(component) = self::component(&name) else {
         exit_with(&format!(
             "usage: gallery <component> [--out file.png]; components: {COMPONENTS}"
         ));
@@ -69,8 +99,14 @@ fn main() {
     }
 
     gpui_platform::application().run(move |cx: &mut App| {
-        oneiric_ui::init(cx);
-        let bounds = Bounds::centered(None, size(px(480.0), px(360.0)), cx);
+        if let Err(err) = oneiric_ui::init(cx) {
+            exit_with(&format!("cannot start the UI: {err}"));
+        }
+        let window_size = match component {
+            Component::ThreadList(..) => size(px(480.0), px(360.0)),
+            Component::Preview(_) => size(px(1280.0), px(980.0)),
+        };
+        let bounds = Bounds::centered(None, window_size, cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -80,12 +116,20 @@ fn main() {
                 if let Some(path) = out {
                     schedule_capture(window, path);
                 }
-                let view = cx.new(|cx| {
-                    let mut view = ThreadListView::new(model, window, cx);
-                    view.set_composer_text(composer_text, window, cx);
-                    view
-                });
-                cx.new(|cx| Root::new(view, window, cx))
+                match component {
+                    Component::ThreadList(model, composer_text) => {
+                        let view = cx.new(|cx| {
+                            let mut view = ThreadListView::new(model, window, cx);
+                            view.set_composer_text(composer_text, window, cx);
+                            view
+                        });
+                        cx.new(|cx| Root::new(view, window, cx))
+                    }
+                    Component::Preview(preview) => {
+                        let view = cx.new(|_| Preview(preview));
+                        cx.new(|cx| Root::new(view, window, cx))
+                    }
+                }
             },
         )
         .detach_and_log_err(cx);

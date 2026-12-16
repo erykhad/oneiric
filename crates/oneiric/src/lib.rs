@@ -38,7 +38,11 @@ pub fn run(
 ) -> std::io::Result<()> {
     let connection = connection::start(daemon)?;
     gpui_platform::application().run(move |cx: &mut App| {
-        oneiric_ui::init(cx);
+        if let Err(err) = oneiric_ui::init(cx) {
+            tracing::error!("cannot start the UI: {err}");
+            cx.quit();
+            return;
+        }
         let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
         cx.open_window(
             WindowOptions {

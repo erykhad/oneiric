@@ -7,10 +7,13 @@
 pub mod elements;
 #[cfg(feature = "test-support")]
 pub mod test_support;
+pub mod theme;
 pub mod view_model;
 pub mod views;
 
-/// Initialise GPUI components. Call once at application start.
-pub fn init(cx: &mut gpui::App) {
+/// Initialise GPUI components and the oneiric theme. Call once at
+/// application start. Fails only if the bundled theme file is invalid.
+pub fn init(cx: &mut gpui::App) -> Result<(), theme::ThemeError> {
     gpui_component::init(cx);
+    theme::init(cx)
 }
