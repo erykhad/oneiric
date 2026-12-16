@@ -1,6 +1,6 @@
 [package]
 name = "oneiric-install"
-description = "What oneiricd and the updater share about an installed oneiric, with no network code: per-user paths, the trial handshake files, atomic writes."
+description = "What oneiricd and the updater share about an installed oneiric, with no network code: custody of the state (database lock, update fence, admission), per-user paths, the trial handshake files, atomic writes."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,10 +9,11 @@ publish.workspace = true
 [dependencies]
 dirs.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true

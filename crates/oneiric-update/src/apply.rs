@@ -16,7 +16,7 @@
 //!    what it left, and the run token means nothing an earlier run of the
 //!    id left behind is trusted.
 //! 3. Wait for the old daemon (the PID it passed in) to exit, then take the
-//!    database lock ([`oneiric_store::DbLock`]). Every `oneiricd` holds that
+//!    database lock ([`DbLock`]). Every `oneiricd` holds that
 //!    lock for its whole life, so holding it proves no daemon uses the
 //!    state, whatever PIDs say. If it cannot be taken, nothing changes.
 //! 4. Fence the database for this run: from now on only this update's
@@ -69,14 +69,19 @@
 //!
 //! The process, clock and disk-space boundaries are behind [`Host`] so every
 //! path is tested without real processes; [`SystemHost`] is the real one.
+//! Who may use the state (the database lock, the fence, admission) is
+//! [`oneiric_install::custody`]; this module decides whose a fence is.
 
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use oneiric_install::custody::{
+    self, CustodyError, DbLock, Fence, RealTime, Role, UpdateFence, Wait,
+};
 pub use oneiric_install::{COMMIT_FILE, READY_FILE, Ready};
-use oneiric_store::{DbLock, Fence, StoreError, UpdateFence};
+use oneiric_store::StoreError;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
@@ -87,9 +92,10 @@ use crate::layout::{DAEMON, InstallRoot, LayoutError, Pointer, write_atomic};
 /// own size, so an update never fills a disk to the last byte.
 pub const SPACE_MARGIN: u64 = 64 * 1024 * 1024;
 
-/// How the updater starts, watches and stops processes, tells time and
-/// measures free space.
-pub trait Host {
+/// How the updater starts, watches and stops processes, tells time (its
+/// [`Wait`] clock, which waits for the database lock too) and measures
+/// free space.
+pub trait Host: Wait {
     type Child;
     /// Wait for a process this updater did not start. `true` if it exited.
     fn wait_for_exit(&mut self, pid: u32, timeout: Duration) -> io::Result<bool>;
@@ -107,8 +113,6 @@ pub trait Host {
     fn kill(&mut self, child: Self::Child) -> io::Result<()>;
     /// Leave a child running after the updater exits.
     fn detach(&mut self, child: Self::Child);
-    fn now(&self) -> Instant;
-    fn sleep(&mut self, duration: Duration);
     /// Bytes free for this user on the volume holding `dir`, and which
     /// volume that is; `None` where the platform cannot tell.
     fn available_space(&self, dir: &Path) -> io::Result<Option<FreeSpace>>;
@@ -178,20 +182,22 @@ impl Host for SystemHost {
         child.detach();
     }
 
-    fn now(&self) -> Instant {
-        Instant::now()
-    }
-
-    fn sleep(&mut self, duration: Duration) {
-        std::thread::sleep(duration);
-    }
-
     fn available_space(&self, dir: &Path) -> io::Result<Option<FreeSpace>> {
         crate::disk::available_space(dir)
     }
 
     fn state_footprint(&self, db: &Path) -> u64 {
         oneiric_store::footprint(db)
+    }
+}
+
+impl Wait for SystemHost {
+    fn now(&self) -> Instant {
+        RealTime.now()
+    }
+
+    fn sleep(&mut self, duration: Duration) {
+        RealTime.sleep(duration);
     }
 }
 
@@ -368,6 +374,8 @@ pub enum ApplyError {
     Layout(#[from] LayoutError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Custody(#[from] CustodyError),
     #[error("{} is not a valid update record: {source}", path.display())]
     BadRecord {
         path: PathBuf,
@@ -630,7 +638,7 @@ impl<H: Host> Run<'_, H> {
         self.ready_timeout = self
             .request
             .ready_timeout
-            .unwrap_or_else(|| default_ready_timeout(lock.footprint()));
+            .unwrap_or_else(|| default_ready_timeout(oneiric_store::footprint(lock.db())));
         self.record.phase = Phase::Snapshotted;
         self.save()?;
         drop(lock);
@@ -662,14 +670,14 @@ impl<H: Host> Run<'_, H> {
     /// still pending (in this install root or another) is left alone, and
     /// this update does not go ahead.
     fn claim_fence(&self, lock: &DbLock) -> Result<(), String> {
-        let db = lock.db();
-        let found = oneiric_store::update_fence(db)
+        let found = lock
+            .fence()
             .map_err(|err| format!("reading the update fence: {err}"))?;
         if let Some(found) = found {
             match fence_owner(&found, Some(&self.record)) {
                 FenceOwner::ThisRun => {}
                 FenceOwner::Nobody => {
-                    oneiric_store::lift_update_fence_if(db, |now| *now == found)
+                    lock.lift(&found)
                         .map_err(|err| format!("lifting a fence no update owns: {err}"))?;
                 }
                 FenceOwner::Pending => {
@@ -684,7 +692,7 @@ impl<H: Host> Run<'_, H> {
             run: self.record.run.clone(),
             root: self.root.path().to_owned(),
         };
-        lock.fence_for_update(&fence)
+        lock.raise(&fence)
             .map_err(|err| format!("fencing the database: {err}"))
     }
 
@@ -708,7 +716,7 @@ impl<H: Host> Run<'_, H> {
             }
         }
         let [snapshot_space, state_space] = [&free[0], &free[1]];
-        let footprint = lock.footprint();
+        let footprint = oneiric_store::footprint(lock.db());
         let checks = if snapshot_space.volume == state_space.volume {
             vec![(&state_dir, state_space, space_needed(footprint, true))]
         } else {
@@ -736,8 +744,7 @@ impl<H: Host> Run<'_, H> {
             return Ok(());
         }
         let path = self.paths.snapshot(&self.record.id);
-        lock.snapshot(&path)
-            .map_err(|err| format!("snapshot failed: {err}"))?;
+        oneiric_store::snapshot(lock, &path).map_err(|err| format!("snapshot failed: {err}"))?;
         self.record.snapshot = Snapshot::Taken { path };
         Ok(())
     }
@@ -833,14 +840,20 @@ impl<H: Host> Run<'_, H> {
         };
         self.save()?;
         let restart = lock.is_some();
-        // This run's fence, or one an earlier, crashed run of the same id
-        // left (no record names that run any more): either way, nothing was
-        // changed under it. Any other update's fence is not this one's.
-        let id = self.record.id.clone();
-        self.lift_fence_if(|fence, owner| {
-            owner == FenceOwner::ThisRun
-                || (owner == FenceOwner::Nobody && fence.update_id() == Some(&*id))
-        })?;
+        match &lock {
+            // This run's fence, or, with the database lock held, one an
+            // earlier, crashed run of the same id left (no record names that
+            // run any more): either way, nothing was changed under it. Any
+            // other update's fence is not this one's.
+            Some(lock) => self.lift_fence_under(lock, |fence, owner| {
+                owner == FenceOwner::ThisRun
+                    || (owner == FenceOwner::Nobody && fence.update_id() == Some(&*self.record.id))
+            })?,
+            // Without the lock no fence of this run was raised; only this
+            // run's own could be lifted. An orphan waits for the next
+            // holder of the lock.
+            None => self.lift_fence()?,
+        }
         drop(lock);
         let restarted_pid = if restart {
             self.restart_old(&mut reason)
@@ -945,23 +958,27 @@ impl<H: Host> Run<'_, H> {
     /// Lift this run's fence once its final phase is recorded. If that
     /// fails, the record stays in `pending.json` and `recover` lifts it.
     fn lift_fence(&self) -> Result<(), ApplyError> {
-        self.lift_fence_if(|_, owner| owner == FenceOwner::ThisRun)
+        let record = &self.record;
+        custody::lift_own(&record.state_db, &record.id, &record.run)
+            .map(drop)
+            .map_err(|err| unfinished(record, &err))
     }
 
-    fn lift_fence_if(
+    /// With the database lock held, lift the fence if `lift` says so.
+    fn lift_fence_under(
         &self,
+        lock: &DbLock,
         lift: impl FnOnce(&Fence, FenceOwner) -> bool,
     ) -> Result<(), ApplyError> {
         let record = &self.record;
-        oneiric_store::lift_update_fence_if(&record.state_db, |fence| {
-            lift(fence, fence_owner(fence, Some(record)))
-        })
-        .map(drop)
-        .map_err(|err| ApplyError::Unfinished {
-            id: record.id.clone(),
-            committed: record.phase == Phase::Committed,
-            reason: format!("its update fence could not be lifted: {err}"),
-        })
+        let lifted = match lock.fence() {
+            Ok(Some(fence)) if lift(&fence, fence_owner(&fence, Some(record))) => {
+                lock.lift(&fence).map(drop)
+            }
+            Ok(_) => Ok(()),
+            Err(err) => Err(err),
+        };
+        lifted.map_err(|err| unfinished(record, &err))
     }
 
     fn restore_old_pointer(&self) -> Result<(), LayoutError> {
@@ -1078,32 +1095,34 @@ fn daemon_args(state_dir: &Path, listen: Option<&str>) -> Vec<OsString> {
     args
 }
 
-/// Take the database lock, waiting up to `timeout` for its holder (a
-/// daemon that is shutting down, a trial that is giving up) to let go.
+/// Take the database lock as the updater, waiting up to `timeout` for its
+/// holder (a daemon that is shutting down, a trial that is giving up) to
+/// let go.
 fn lock_state<H: Host>(host: &mut H, db: &Path, timeout: Duration) -> Result<DbLock, String> {
-    let deadline = host.now() + timeout;
-    loop {
-        match DbLock::try_acquire(db) {
-            Ok(lock) => return Ok(lock),
-            Err(StoreError::Locked(_)) if host.now() < deadline => {
-                host.sleep(Duration::from_millis(100));
-            }
-            Err(StoreError::Locked(_)) => {
-                return Err(format!(
-                    "{} is still in use by a daemon after {timeout:?}",
-                    db.display()
-                ));
-            }
-            Err(err) => return Err(format!("locking the state: {err}")),
-        }
+    match custody::admit(db, Role::Updater { patience: timeout }, host) {
+        Ok(lock) => Ok(lock),
+        Err(CustodyError::Locked(_)) => Err(format!(
+            "{} is still in use by a daemon after {timeout:?}",
+            db.display()
+        )),
+        Err(err) => Err(format!("locking the state: {err}")),
     }
 }
 
 fn restore_state(lock: &DbLock, snapshot: &Snapshot) -> Result<(), StoreError> {
     match snapshot {
         Snapshot::NotTaken => Ok(()),
-        Snapshot::NoDatabase => lock.remove(),
-        Snapshot::Taken { path } => lock.restore(path),
+        Snapshot::NoDatabase => oneiric_store::remove(lock),
+        Snapshot::Taken { path } => oneiric_store::restore(lock, path),
+    }
+}
+
+/// The record's final phase is recorded, but its fence could not be lifted.
+fn unfinished(record: &UpdateRecord, err: &CustodyError) -> ApplyError {
+    ApplyError::Unfinished {
+        id: record.id.clone(),
+        committed: record.phase == Phase::Committed,
+        reason: format!("its update fence could not be lifted: {err}"),
     }
 }
 
@@ -1323,27 +1342,19 @@ pub fn recover<H: Host>(
 /// or a fence that names no update if the database lock is held (or free
 /// to take now). Anything else stays.
 fn lift_finished_fence(record: &UpdateRecord, held: Option<&DbLock>) -> Result<(), ApplyError> {
-    let unfinished = |err: StoreError| ApplyError::Unfinished {
-        id: record.id.clone(),
-        committed: record.phase == Phase::Committed,
-        reason: format!("its update fence could not be lifted: {err}"),
-    };
+    let unfinished = |err: CustodyError| unfinished(record, &err);
     let db = &record.state_db;
     match fence_on(db, Some(record)).map_err(unfinished)? {
         Some((_, FenceOwner::ThisRun)) => {
-            oneiric_store::lift_update_fence_if(db, |fence| {
-                fence_owner(fence, Some(record)) == FenceOwner::ThisRun
-            })
-            .map_err(unfinished)?;
+            custody::lift_own(db, &record.id, &record.run).map_err(unfinished)?;
         }
         Some((Fence::Unowned, _)) => {
             let taken = match held {
                 Some(_) => None,
                 None => DbLock::try_acquire(db).ok(),
             };
-            if held.is_some() || taken.is_some() {
-                oneiric_store::lift_update_fence_if(db, |fence| *fence == Fence::Unowned)
-                    .map_err(unfinished)?;
+            if let Some(lock) = held.or(taken.as_ref()) {
+                lock.lift(&Fence::Unowned).map_err(unfinished)?;
             }
         }
         _ => {}
@@ -1409,8 +1420,8 @@ fn fence_owner(fence: &Fence, record: Option<&UpdateRecord>) -> FenceOwner {
 fn fence_on(
     db: &Path,
     record: Option<&UpdateRecord>,
-) -> Result<Option<(Fence, FenceOwner)>, StoreError> {
-    Ok(oneiric_store::update_fence(db)?.map(|fence| {
+) -> Result<Option<(Fence, FenceOwner)>, CustodyError> {
+    Ok(custody::read_fence(db)?.map(|fence| {
         let owner = fence_owner(&fence, record);
         (fence, owner)
     }))
@@ -1445,7 +1456,7 @@ fn clear_stale_fence<H: Host>(
     let Some(db) = state_db else {
         return Ok(Recovered::Nothing);
     };
-    if oneiric_store::update_fence(db)?.is_none() {
+    if custody::read_fence(db)?.is_none() {
         return Ok(Recovered::Nothing);
     }
     let lock = lock_state(host, db, STALE_FENCE_PATIENCE)
@@ -1453,7 +1464,7 @@ fn clear_stale_fence<H: Host>(
     let Some(fence) = orphaned_fence(&lock)? else {
         return Ok(Recovered::Nothing);
     };
-    oneiric_store::lift_update_fence_if(db, |now| *now == fence)?;
+    lock.lift(&fence)?;
     drop(lock);
     Ok(Recovered::ClearedFence {
         update_id: fence.update_id().map(str::to_owned),

@@ -47,9 +47,9 @@ fn probe(addr: &str, wait: Duration) -> Option<String> {
 fn fence(dir: &Path, update_id: &str) {
     let state = dir.join("state");
     std::fs::create_dir_all(&state).unwrap();
-    oneiric_store::DbLock::try_acquire(&state.join("state.sqlite"))
+    oneiric_install::custody::DbLock::try_acquire(&state.join("state.sqlite"))
         .unwrap()
-        .fence_for_update(&oneiric_store::UpdateFence {
+        .raise(&oneiric_install::custody::UpdateFence {
             update_id: update_id.into(),
             run: "run-1".into(),
             root: dir.join("root"),
@@ -251,7 +251,7 @@ fn a_trial_waits_out_a_briefly_held_lock() {
     let dir = tempfile::tempdir().unwrap();
     fence(dir.path(), "u1");
     let db = dir.path().join("state").join("state.sqlite");
-    let held = oneiric_store::DbLock::try_acquire(&db).unwrap();
+    let held = oneiric_install::custody::DbLock::try_acquire(&db).unwrap();
     let (child, trial) = start_trial_for(dir.path(), "u1", &[]);
     std::thread::sleep(Duration::from_millis(1500));
     drop(held);
@@ -268,7 +268,7 @@ fn a_running_daemons_lock_file_cannot_be_deleted() {
     let first = start_daemon(dir.path(), "first.log");
     let db = dir.path().join("state").join("state.sqlite");
     assert!(wait_for(&db, Duration::from_secs(60)));
-    let deleted = std::fs::remove_file(oneiric_store::DbLock::lock_path(&db)).is_ok();
+    let deleted = std::fs::remove_file(oneiric_install::custody::DbLock::lock_path(&db)).is_ok();
     let mut second = start_daemon(dir.path(), "second.log");
     let exited = wait_until_exited(&mut second, Duration::from_secs(60));
     first.kill().unwrap();

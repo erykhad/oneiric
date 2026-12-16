@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use oneiric_store::{DbLock, Fence, StoreError};
+use oneiric_install::custody::{CustodyError, DbLock, Fence};
 use semver::Version;
 
 use crate::apply::{ApplyError, UpdaterLock, orphaned_fence, pending};
@@ -33,7 +33,7 @@ pub enum InstallError {
     #[error(transparent)]
     Layout(#[from] LayoutError),
     #[error(transparent)]
-    Store(StoreError),
+    Custody(CustodyError),
     #[error(transparent)]
     Apply(ApplyError),
 }
@@ -101,8 +101,7 @@ pub fn activate_installed(
     if let Some(lock) = &daemon
         && let Some(fence) = orphaned_fence(lock)?
     {
-        oneiric_store::lift_update_fence_if(lock.db(), |now| *now == fence)
-            .map_err(InstallError::Store)?;
+        lock.lift(&fence).map_err(InstallError::Custody)?;
         cleared_fence = Some(fence);
     }
     let pointer = root.activate(version)?;
@@ -135,8 +134,8 @@ fn lock_daemon_state(state_db: Option<&Path>) -> Result<Option<DbLock>, InstallE
     }
     match DbLock::try_acquire(db) {
         Ok(lock) => Ok(Some(lock)),
-        Err(StoreError::Locked(_)) => Err(InstallError::Running(db.to_owned())),
-        Err(err) => Err(InstallError::Store(err)),
+        Err(CustodyError::Locked(_)) => Err(InstallError::Running(db.to_owned())),
+        Err(err) => Err(InstallError::Custody(err)),
     }
 }
 
@@ -173,7 +172,7 @@ mod tests {
     fn fence(f: &Fixture, id: &str, run: &str) {
         DbLock::try_acquire(&f.db)
             .unwrap()
-            .fence_for_update(&oneiric_store::UpdateFence {
+            .raise(&oneiric_install::custody::UpdateFence {
                 update_id: id.into(),
                 run: run.into(),
                 root: f.root.path().to_owned(),
@@ -286,7 +285,7 @@ mod tests {
             activated.cleared_fence.as_ref().and_then(Fence::update_id),
             Some("u-crashed")
         );
-        assert_eq!(oneiric_store::update_fence(&f.db).unwrap(), None);
+        assert_eq!(oneiric_install::custody::read_fence(&f.db).unwrap(), None);
     }
 
     /// Re-check finding 1: an install root with nothing pending must not
@@ -306,7 +305,7 @@ mod tests {
         .unwrap();
         DbLock::try_acquire(&f.db)
             .unwrap()
-            .fence_for_update(&oneiric_store::UpdateFence {
+            .raise(&oneiric_install::custody::UpdateFence {
                 update_id: "u9".into(),
                 run: "run-9".into(),
                 root: other.path().to_owned(),
@@ -321,7 +320,11 @@ mod tests {
             Err(InstallError::Apply(ApplyError::FencedByPending { .. }))
         ));
         assert_eq!(f.root.read_pointer().unwrap().unwrap().current, v("0.2.0"));
-        assert!(oneiric_store::update_fence(&f.db).unwrap().is_some());
+        assert!(
+            oneiric_install::custody::read_fence(&f.db)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -338,7 +341,7 @@ mod tests {
         .unwrap();
         assert!(activate_installed(&f.root, &v("0.3.0"), Some(&f.db)).is_err());
         assert_eq!(
-            oneiric_store::update_fence(&f.db)
+            oneiric_install::custody::read_fence(&f.db)
                 .unwrap()
                 .as_ref()
                 .and_then(Fence::update_id),

@@ -38,8 +38,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use clap::Parser;
 use oneiric_engine::SystemClock;
-use oneiric_install::{COMMIT_FILE, READY_FILE, Ready, TRIAL_LOCK_PATIENCE};
-use oneiric_store::{DbLock, Fence, Store};
+use oneiric_install::custody::{self, CustodyError, DbLock, Fence, RealTime, Role};
+use oneiric_install::{COMMIT_FILE, READY_FILE, Ready};
+use oneiric_store::Store;
 use tokio::net::TcpListener;
 
 /// The oneiric daemon.
@@ -192,28 +193,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         .with_context(|| format!("creating {}", state_dir.display()))?;
     let db = state_dir.join("state.sqlite");
     // Held until the process exits.
-    let _lock = match &args.update_id {
-        None => {
-            refuse_if_fenced(&db, &state_dir)?;
-            let lock = DbLock::try_acquire(&db).context("locking the state")?;
-            // The fence may have gone up between the check and the lock.
-            refuse_if_fenced(&db, &state_dir)?;
-            lock
-        }
-        Some(update) => {
-            let lock = lock_for_trial(&db).await?;
-            match oneiric_store::update_fence(&db)? {
-                Some(fence) if fence.update_id() == Some(update.as_str()) => {}
-                Some(fence) => bail!(
-                    "the state is fenced by {fence}, not by update {update}; refusing to run as a trial"
-                ),
-                None => bail!(
-                    "the state is not fenced for update {update}; a trial runs only on a state its updater fenced"
-                ),
-            }
-            lock
-        }
-    };
+    let _lock = take_custody(&db, &state_dir, args.update_id.clone()).await?;
     // Opening the store migrates it; the write probe proves the migrated
     // state still takes appends; starting the engine replays the whole log.
     // A version that cannot read or write the state fails here, before it
@@ -235,12 +215,37 @@ async fn run(args: Args) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A normal daemon never starts on a state an update has fenced.
-fn refuse_if_fenced(db: &Path, state_dir: &Path) -> anyhow::Result<()> {
-    let fence_file = oneiric_store::fence_path(db);
-    match oneiric_store::update_fence(db)? {
-        None => Ok(()),
-        Some(Fence::Update(fence)) => bail!(
+/// Take custody of the state (see [`custody::admit`]): as a normal daemon,
+/// refused while an update has fenced the state; as the trial of `update`,
+/// which may wait a while for the lock, so off the async threads.
+async fn take_custody(
+    db: &Path,
+    state_dir: &Path,
+    update: Option<String>,
+) -> anyhow::Result<DbLock> {
+    let owned = db.to_owned();
+    let admitted = tokio::task::spawn_blocking(move || {
+        let role = match &update {
+            Some(update_id) => Role::Trial { update_id },
+            None => Role::Daemon,
+        };
+        custody::admit(&owned, role, &mut RealTime)
+    })
+    .await
+    .context("taking custody of the state")?;
+    match admitted {
+        Ok(lock) => Ok(lock),
+        Err(CustodyError::Fenced { found, .. }) => Err(fenced(db, state_dir, &found)),
+        Err(err @ CustodyError::NotFencedFor { .. }) => Err(err.into()),
+        Err(err) => Err(err).context("locking the state"),
+    }
+}
+
+/// Why a normal daemon does not start on a fenced state, and what to do.
+fn fenced(db: &Path, state_dir: &Path, found: &Fence) -> anyhow::Error {
+    let fence_file = custody::fence_path(db);
+    match found {
+        Fence::Update(fence) => anyhow::anyhow!(
             "update {} is in progress on {}, or was left unfinished (the state is fenced by {}); \
              run `oneiric-updater recover --root {}` to finish it, or `oneiric-updater recover` \
              from any install to lift the fence once no update is pending for it",
@@ -249,25 +254,11 @@ fn refuse_if_fenced(db: &Path, state_dir: &Path) -> anyhow::Result<()> {
             fence_file.display(),
             fence.root.display()
         ),
-        Some(Fence::Unowned) => bail!(
+        Fence::Unowned => anyhow::anyhow!(
             "{} is fenced by {}, which names no update; run `oneiric-updater recover` to lift it",
             state_dir.display(),
             fence_file.display()
         ),
-    }
-}
-
-/// Take the lock for a trial, waiting up to [`TRIAL_LOCK_PATIENCE`].
-async fn lock_for_trial(db: &Path) -> anyhow::Result<DbLock> {
-    let deadline = Instant::now() + TRIAL_LOCK_PATIENCE;
-    loop {
-        match DbLock::try_acquire(db) {
-            Ok(lock) => return Ok(lock),
-            Err(oneiric_store::StoreError::Locked(_)) if Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            Err(err) => return Err(err).context("locking the state"),
-        }
     }
 }
 

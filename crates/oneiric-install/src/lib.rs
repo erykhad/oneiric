@@ -1,10 +1,12 @@
 //! What `oneiricd` and the updater share about an installed oneiric.
 //!
-//! The daemon needs a few facts from the update design (where an installed
-//! build keeps its state, the files of the trial handshake, how to write a
-//! file atomically) but none of the updater's network, archive or signature
-//! code. They live here so `oneiric-server` does not depend on
-//! `oneiric-update`.
+//! The daemon needs a few facts from the update design (who may use the
+//! state and when, in [`custody`]; where an installed build keeps its
+//! state; the files of the trial handshake; how to write a file atomically)
+//! but none of the updater's network, archive or signature code. They live
+//! here so `oneiric-server` does not depend on `oneiric-update`.
+
+pub mod custody;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};

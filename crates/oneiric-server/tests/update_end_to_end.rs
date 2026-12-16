@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use oneiric_core::{Event, ThreadId, Timestamp};
+use oneiric_install::custody::{RealTime, Wait};
 use oneiric_process::{Child, Output, Spawn};
 use oneiric_store::Store;
 use oneiric_update::apply::{
@@ -65,20 +66,22 @@ impl Host for KeepingHost {
         self.kept.push(child);
     }
 
-    fn now(&self) -> Instant {
-        Instant::now()
-    }
-
-    fn sleep(&mut self, duration: Duration) {
-        std::thread::sleep(duration);
-    }
-
     fn available_space(&self, dir: &Path) -> std::io::Result<Option<FreeSpace>> {
         SystemHost.available_space(dir)
     }
 
     fn state_footprint(&self, db: &Path) -> u64 {
         SystemHost.state_footprint(db)
+    }
+}
+
+impl Wait for KeepingHost {
+    fn now(&self) -> Instant {
+        RealTime.now()
+    }
+
+    fn sleep(&mut self, duration: Duration) {
+        RealTime.sleep(duration);
     }
 }
 
@@ -458,10 +461,11 @@ fn work_done_after_a_crash_before_the_fence_survives_recovery() {
     let db = setup.state_dir.join("state.sqlite");
     let paths = UpdatePaths::new(&setup.root);
     std::fs::create_dir_all(paths.snapshots()).unwrap();
-    oneiric_store::DbLock::try_acquire(&db)
-        .unwrap()
-        .snapshot(&paths.snapshot("u1"))
-        .unwrap();
+    oneiric_store::snapshot(
+        &oneiric_install::custody::DbLock::try_acquire(&db).unwrap(),
+        &paths.snapshot("u1"),
+    )
+    .unwrap();
     let record = UpdateRecord {
         id: "u1".into(),
         from: v("0.1.0"),

@@ -281,7 +281,8 @@ fn activate_refuses_while_a_daemon_runs() {
     root.activate(&"0.1.0".parse().unwrap()).unwrap();
     let state = dir.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
-    let _daemon = oneiric_store::DbLock::try_acquire(&state.join("state.sqlite")).unwrap();
+    let _daemon =
+        oneiric_install::custody::DbLock::try_acquire(&state.join("state.sqlite")).unwrap();
     let run = updater(&[
         "activate",
         "--root",
@@ -311,9 +312,9 @@ fn activate_refuses_while_a_daemon_runs() {
 /// Fence the state as run `run` of update `update` in `root` does.
 fn fence(state: &Path, update: &str, run: &str, root: &InstallRoot) {
     std::fs::create_dir_all(state).unwrap();
-    oneiric_store::DbLock::try_acquire(&state.join("state.sqlite"))
+    oneiric_install::custody::DbLock::try_acquire(&state.join("state.sqlite"))
         .unwrap()
-        .fence_for_update(&oneiric_store::UpdateFence {
+        .raise(&oneiric_install::custody::UpdateFence {
             update_id: update.into(),
             run: run.into(),
             root: root.path().to_owned(),
@@ -321,8 +322,8 @@ fn fence(state: &Path, update: &str, run: &str, root: &InstallRoot) {
         .unwrap();
 }
 
-fn fence_of(state: &Path) -> Option<oneiric_store::Fence> {
-    oneiric_store::update_fence(&state.join("state.sqlite")).unwrap()
+fn fence_of(state: &Path) -> Option<oneiric_install::custody::Fence> {
+    oneiric_install::custody::read_fence(&state.join("state.sqlite")).unwrap()
 }
 
 /// Re-review finding 2: a fence no update owns kept the daemon out for
