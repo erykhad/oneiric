@@ -78,7 +78,7 @@ fn the_row_appears_when_the_daemon_event_arrives(cx: &mut TestAppContext) {
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
             let thread = WireThread {
-                id: 1,
+                thread_id: 1,
                 title: "Fix login".into(),
                 created_at_ms: 0,
             };
@@ -184,7 +184,7 @@ fn a_row_scrolled_under_the_list_edge_is_recorded_by_its_visible_part(cx: &mut T
     // A click aims at the centre of the recorded bounds, so they must be the
     // part of the row that is visible, not its full layout bounds.
     let (_view, _recorder, cx) = open(cx, ThreadListModel::fixture(100));
-    let before = recorded_bounds(cx, "thread-row-1").unwrap();
+    let before = recorded_bounds(cx, &selector::thread_row(1)).unwrap();
     let list_top = before.origin.y;
 
     cx.simulate_event(ScrollEvent {
@@ -195,7 +195,7 @@ fn a_row_scrolled_under_the_list_edge_is_recorded_by_its_visible_part(cx: &mut T
 
     let full = cx.debug_bounds("thread-row-1").unwrap();
     assert!(full.origin.y < list_top, "row 1 is not clipped: {full:?}");
-    let visible = recorded_bounds(cx, "thread-row-1").unwrap();
+    let visible = recorded_bounds(cx, &selector::thread_row(1)).unwrap();
     assert_eq!(visible.origin.y, list_top);
     assert_eq!(visible.bottom(), full.bottom());
     assert_eq!(visible.size.width, full.size.width);

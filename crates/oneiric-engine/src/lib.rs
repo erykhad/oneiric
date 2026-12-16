@@ -21,7 +21,7 @@ pub use resume::{Change, Opened, ResumeStream};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use oneiric_core::{
     Command, DecideContext, DecideError, Event, State, Thread, ThreadId, Timestamp,
@@ -70,36 +70,29 @@ enum Request {
     },
     CatchUp {
         after: u64,
-        reply: oneshot::Sender<Result<CatchUp, EngineError>>,
+        reply: oneshot::Sender<Result<CaughtUp, EngineError>>,
     },
     LatestSeq {
         reply: oneshot::Sender<Result<u64, EngineError>>,
     },
 }
 
-/// A thread as it is after the event at `seq`.
+/// What a client that last saw some point in the log needs, computed on
+/// the engine thread so it matches the projection exactly.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Changed {
-    pub seq: u64,
-    pub thread: Thread,
-}
-
-/// What a client that last saw `after` needs, read on the engine thread so
-/// it matches the projection exactly.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CatchUp {
-    /// Every thread, as of the event at `seq`.
-    List { seq: u64, threads: Vec<Thread> },
-    /// Each thread changed after `after`, once, as it is now, ordered by
-    /// the event that last changed it; `latest` is the log's last event.
-    Changed { latest: u64, changed: Vec<Changed> },
+pub(crate) struct CaughtUp {
+    /// The log's last event: everything up to it is covered.
+    pub latest: u64,
+    /// The whole list, or each thread changed since, in ascending order of
+    /// the event that last changed it.
+    pub changes: Vec<Change>,
 }
 
 /// Cheap, cloneable handle to the engine thread.
 #[derive(Clone)]
 pub struct EngineHandle {
     requests: mpsc::Sender<Request>,
-    changes: broadcast::Sender<Changed>,
+    changes: broadcast::Sender<Change>,
     log_id: std::sync::Arc<str>,
 }
 
@@ -114,7 +107,7 @@ impl EngineHandle {
         self.call(Request::Execute { command, reply }, rx).await?
     }
 
-    pub(crate) async fn catch_up(&self, after: u64) -> Result<CatchUp, EngineError> {
+    pub(crate) async fn catch_up(&self, after: u64) -> Result<CaughtUp, EngineError> {
         let (reply, rx) = oneshot::channel();
         self.call(Request::CatchUp { after, reply }, rx).await?
     }
@@ -125,7 +118,7 @@ impl EngineHandle {
     }
 
     /// Each thread as it changes, from this call on.
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Changed> {
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Change> {
         self.changes.subscribe()
     }
 
@@ -138,8 +131,8 @@ impl EngineHandle {
     }
 }
 
-/// Events read from the store at once while catching a client up.
-const CATCH_UP_READ: usize = 1_000;
+/// Events read from the store at once while loading the projection.
+const LOAD_BATCH: usize = 1_000;
 
 /// How many live changes a stream may fall behind before it catches up
 /// from the store instead.
@@ -155,7 +148,7 @@ fn spawn_with_capacity(
     clock: impl Clock,
     live_capacity: usize,
 ) -> Result<EngineHandle, EngineError> {
-    let state = store.load_state()?;
+    let (state, last_change) = load(&store)?;
     let log_id: std::sync::Arc<str> = store.log_id().into();
     let (requests, mut rx) = mpsc::channel::<Request>(256);
     let (changes, _) = broadcast::channel(live_capacity);
@@ -167,6 +160,7 @@ fn spawn_with_capacity(
             let mut actor = Actor {
                 store,
                 state,
+                last_change,
                 clock,
                 changes: publisher,
             };
@@ -184,11 +178,33 @@ fn spawn_with_capacity(
     })
 }
 
+/// Fold the whole log into the projection, noting the event that last
+/// changed each thread.
+fn load(store: &Store) -> Result<(State, HashMap<ThreadId, u64>), EngineError> {
+    let mut state = State::default();
+    let mut last_change = HashMap::new();
+    let mut after = 0;
+    loop {
+        let batch = store.read_after(after, LOAD_BATCH)?;
+        let Some(last) = batch.last() else {
+            return Ok((state, last_change));
+        };
+        after = last.seq;
+        for stored in &batch {
+            state.apply(&stored.event);
+            last_change.insert(stored.event.thread_id(), stored.seq);
+        }
+    }
+}
+
 struct Actor<C> {
     store: Store,
     state: State,
+    /// The event that last changed each thread: the list's order (most
+    /// recent first) and what a resuming client missed.
+    last_change: HashMap<ThreadId, u64>,
     clock: C,
-    changes: broadcast::Sender<Changed>,
+    changes: broadcast::Sender<Change>,
 }
 
 impl<C: Clock> Actor<C> {
@@ -222,9 +238,11 @@ impl<C: Clock> Actor<C> {
             .collect();
         for item in &committed {
             self.state.apply(&item.event);
-            if let Some(thread) = self.state.threads.get(&item.event.thread_id()) {
+            let id = item.event.thread_id();
+            self.last_change.insert(id, item.seq);
+            if let Some(thread) = self.state.threads.get(&id) {
                 // No subscribers is fine; they catch up when they connect.
-                let _ = self.changes.send(Changed {
+                let _ = self.changes.send(Change::Upserted {
                     seq: item.seq,
                     thread: thread.clone(),
                 });
@@ -234,40 +252,45 @@ impl<C: Clock> Actor<C> {
     }
 
     /// What a client that last saw `after` needs: from the start (`0`),
-    /// the whole list; otherwise each thread changed since, unless that
-    /// would be as many as the whole list.
-    fn catch_up(&self, after: u64) -> Result<CatchUp, EngineError> {
+    /// the whole list; otherwise each thread changed since, once, as it is
+    /// now, oldest change first, unless that would be as many as the whole
+    /// list.
+    fn catch_up(&self, after: u64) -> Result<CaughtUp, EngineError> {
         let latest = self.store.latest_seq()?;
-        let list = || CatchUp::List {
-            seq: latest,
-            threads: self.state.threads.values().cloned().collect(),
-        };
-        if after == 0 {
-            return Ok(list());
-        }
-        // The last event that changed each thread.
-        let mut last_change: BTreeMap<ThreadId, u64> = BTreeMap::new();
-        let mut read = after;
-        loop {
-            let batch = self.store.read_after(read, CATCH_UP_READ)?;
-            let Some(last) = batch.last() else { break };
-            read = last.seq;
-            for stored in &batch {
-                last_change.insert(stored.event.thread_id(), stored.seq);
-            }
-            if last_change.len() >= self.state.threads.len() {
-                return Ok(list());
-            }
-        }
-        let mut changed: Vec<Changed> = last_change
-            .into_iter()
-            .filter_map(|(id, seq)| {
-                let thread = self.state.threads.get(&id)?.clone();
-                Some(Changed { seq, thread })
+        let mut changed: Vec<(u64, &Thread)> = self
+            .state
+            .threads
+            .values()
+            .filter_map(|thread| {
+                let seq = *self.last_change.get(&thread.id)?;
+                (seq > after).then_some((seq, thread))
             })
             .collect();
-        changed.sort_by_key(|change| change.seq);
-        Ok(CatchUp::Changed { latest, changed })
+        let changes = if after == 0 || changed.len() >= self.state.threads.len() {
+            vec![Change::List {
+                seq: latest,
+                threads: self.list(),
+            }]
+        } else {
+            changed.sort_by_key(|(seq, _)| *seq);
+            changed
+                .into_iter()
+                .map(|(seq, thread)| Change::Upserted {
+                    seq,
+                    thread: thread.clone(),
+                })
+                .collect()
+        };
+        Ok(CaughtUp { latest, changes })
+    }
+
+    /// Every thread, most recently changed first.
+    fn list(&self) -> Vec<Thread> {
+        let mut threads: Vec<&Thread> = self.state.threads.values().collect();
+        threads.sort_by_key(|thread| {
+            std::cmp::Reverse(self.last_change.get(&thread.id).copied().unwrap_or(0))
+        });
+        threads.into_iter().cloned().collect()
     }
 
     fn next_thread_id(&self) -> ThreadId {

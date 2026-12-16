@@ -47,7 +47,7 @@ pub async fn serve(listener: TcpListener, engine: EngineHandle) -> std::io::Resu
 /// Serve until `shutdown` completes: then stop accepting and close every
 /// open connection (clients reconnect and resume, as from any lost
 /// connection).
-pub async fn serve_until(
+pub(crate) async fn serve_until(
     listener: TcpListener,
     engine: EngineHandle,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -66,7 +66,7 @@ pub async fn serve_until(
 }
 
 /// Completes once the server shuts down (never, if it cannot any more).
-async fn shut_down(shutdown: &mut watch::Receiver<bool>) {
+async fn until_closing(shutdown: &mut watch::Receiver<bool>) {
     if shutdown.wait_for(|closing| *closing).await.is_err() {
         std::future::pending::<()>().await;
     }
@@ -140,7 +140,7 @@ impl Connection {
         let mut shutdown = self.shutdown.clone();
         loop {
             tokio::select! {
-                () = shut_down(&mut shutdown) => return Ok(()),
+                () = until_closing(&mut shutdown) => return Ok(()),
                 incoming = self.socket.recv() => {
                     match incoming {
                         Some(Ok(Message::Text(text))) => self.handle_text(text.as_str()).await?,

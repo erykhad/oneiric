@@ -1,6 +1,6 @@
 ---
 source: crates/oneiric-protocol/src/lib.rs
-assertion_line: 121
+assertion_line: 123
 expression: json_schema()
 ---
 {
@@ -127,7 +127,7 @@ expression: json_schema()
             "minimum": 0,
             "type": "integer"
           },
-          "id": {
+          "thread_id": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -137,7 +137,7 @@ expression: json_schema()
           }
         },
         "required": [
-          "id",
+          "thread_id",
           "title",
           "created_at_ms"
         ],
@@ -247,7 +247,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Every thread, as of the event at `seq`, in the order they were\ncreated: it replaces whatever the client shows.",
+        "description": "Every thread, as of the event at `seq`, most recently changed\nfirst: it replaces whatever the client shows.",
         "properties": {
           "seq": {
             "format": "uint64",
@@ -273,7 +273,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "One thread as it is after the event at `seq`: it replaces the row\nwith its id, or, for an id the client has not seen, is added at the\nend.",
+        "description": "One thread as it is after the event at `seq`, its latest change: its\nrow, new or not, moves to the top of the list.",
         "properties": {
           "seq": {
             "format": "uint64",

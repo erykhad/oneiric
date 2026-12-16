@@ -5,7 +5,8 @@
 //! the beginning, with a reset), and the [`ResumeStream`] it returns yields
 //! what the client needs from there, each change once:
 //!
-//! - from the beginning, the whole thread list ([`Change::List`]);
+//! - from the beginning, the whole thread list, most recently changed
+//!   first ([`Change::List`]);
 //! - from a resume point, each thread changed since, once, as it is now, in
 //!   the order of the event that last changed it ([`Change::Upserted`]), or
 //!   the whole list when that would be as large;
@@ -22,7 +23,7 @@ use std::collections::VecDeque;
 use oneiric_core::Thread;
 use tokio::sync::broadcast;
 
-use crate::{CatchUp, Changed, EngineError, EngineHandle};
+use crate::{CaughtUp, EngineError, EngineHandle};
 
 /// What a client is told when its stream opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,10 +40,11 @@ pub struct Opened {
 /// One thing a client must show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
-    /// Every thread as of the event at `seq`, in creation order: it
-    /// replaces what the client shows.
+    /// Every thread as of the event at `seq`, most recently changed first:
+    /// it replaces what the client shows.
     List { seq: u64, threads: Vec<Thread> },
-    /// One thread as it is after the event at `seq`.
+    /// One thread as it is after the event at `seq`, its latest change: it
+    /// moves to the top of the list.
     Upserted { seq: u64, thread: Thread },
 }
 
@@ -101,7 +103,7 @@ impl EngineHandle {
 /// What a client needs, from its start point on, each change once.
 pub struct ResumeStream {
     engine: EngineHandle,
-    live: broadcast::Receiver<Changed>,
+    live: broadcast::Receiver<Change>,
     /// The last event covered: live changes up to it are skipped.
     last_sent: u64,
     /// Caught up, not yet yielded.
@@ -121,28 +123,16 @@ impl ResumeStream {
                 return Ok(Some(change));
             }
             if let Some(after) = self.catch_up_after {
-                let caught_up = self.engine.catch_up(after).await?;
+                let CaughtUp { latest, changes } = self.engine.catch_up(after).await?;
                 self.catch_up_after = None;
-                match caught_up {
-                    CatchUp::List { seq, threads } => {
-                        self.last_sent = seq;
-                        self.pending.push_back(Change::List { seq, threads });
-                    }
-                    CatchUp::Changed { latest, changed } => {
-                        self.last_sent = latest;
-                        self.pending.extend(
-                            changed
-                                .into_iter()
-                                .map(|Changed { seq, thread }| Change::Upserted { seq, thread }),
-                        );
-                    }
-                }
+                self.last_sent = latest;
+                self.pending.extend(changes);
                 continue;
             }
             match self.live.recv().await {
-                Ok(Changed { seq, thread }) if seq > self.last_sent => {
+                Ok(change @ Change::Upserted { seq, .. }) if seq > self.last_sent => {
                     self.last_sent = seq;
-                    return Ok(Some(Change::Upserted { seq, thread }));
+                    return Ok(Some(change));
                 }
                 Ok(_) => {}
                 // Fell behind the live changes: catch up on what was
@@ -246,7 +236,7 @@ mod tests {
         assert_eq!((opened.latest_seq, opened.reset), (2, false));
         assert_eq!(
             seen(&mut stream, 1).await,
-            [Seen::List(2, vec![(1, "t0".into()), (2, "t1".into())])]
+            [Seen::List(2, vec![(2, "t1".into()), (1, "t0".into())])]
         );
         rename(&engine, 1, "renamed").await;
         assert_eq!(seen(&mut stream, 1).await, [up(3, 1, "renamed")]);
@@ -269,6 +259,37 @@ mod tests {
         assert_eq!(seen(&mut stream, 1).await, [up(8, 5, "t0")]);
     }
 
+    /// The review's case: threads created and changed while a client was
+    /// away arrive oldest change first, and a client that moves each one
+    /// to the top ends with the list a fresh client gets.
+    #[tokio::test]
+    async fn a_resumed_client_ends_with_the_fresh_clients_order() {
+        let engine = engine_with_capacity(16);
+        create(&engine, 4).await; // seq 1-4: threads 1-4
+        create(&engine, 2).await; // seq 5-6: threads 5, 6
+        rename(&engine, 5, "renamed").await; // seq 7
+        let log_id = engine.log_id().to_owned();
+        let (_, mut resumed) = engine.open_stream(Some(4), Some(&log_id)).await.unwrap();
+        let caught_up = seen(&mut resumed, 2).await;
+        assert_eq!(caught_up, [up(6, 6, "t1"), up(7, 5, "renamed")]);
+        // A client that had 4 3 2 1 and moves each upsert to the top.
+        let mut order = vec![4, 3, 2, 1];
+        for change in &caught_up {
+            let Seen::Upserted(_, id, _) = change else {
+                unreachable!()
+            };
+            order.retain(|existing| existing != id);
+            order.insert(0, *id);
+        }
+        let (_, mut fresh) = engine.open_stream(Some(0), None).await.unwrap();
+        let Seen::List(7, list) = &seen(&mut fresh, 1).await[0] else {
+            panic!("expected the list at seq 7");
+        };
+        let fresh_order: Vec<u64> = list.iter().map(|(id, _)| *id).collect();
+        assert_eq!(order, fresh_order);
+        assert_eq!(fresh_order, [5, 6, 4, 3, 2, 1]);
+    }
+
     /// Resuming costs no more than starting fresh: when as many threads
     /// changed as there are, the whole list comes instead.
     #[tokio::test]
@@ -281,7 +302,7 @@ mod tests {
         let (_, mut stream) = engine.open_stream(Some(2), Some(&log_id)).await.unwrap();
         assert_eq!(
             seen(&mut stream, 1).await,
-            [Seen::List(4, vec![(1, "x".into()), (2, "y".into())])]
+            [Seen::List(4, vec![(2, "y".into()), (1, "x".into())])]
         );
     }
 

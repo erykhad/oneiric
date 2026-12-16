@@ -8,8 +8,11 @@
 //! Every change carries the sequence number of the event that made it,
 //! within an event log, and every log has an id. A client that reconnects
 //! sends the log id and the last sequence it saw in [`ClientMessage::Hello`];
-//! the daemon sends each thread that changed since, once, as it is now, in
-//! the order they last changed (or the whole list, when that is smaller).
+//! the daemon sends each thread that changed since, once, as it is now,
+//! oldest change first (or the whole list, when that is no larger). The
+//! list is most recently changed first, and a client moves each upserted
+//! row to the top, so a resumed client ends with the order a fresh one
+//! gets.
 //! A client that starts fresh gets the whole list. If the resume point does
 //! not belong to the daemon's log (another log, or a sequence the log no
 //! longer reaches, e.g. after the state was wiped), the daemon answers
@@ -74,12 +77,11 @@ pub enum ServerMessage {
     /// The daemon could not commit the command (its state refused the
     /// write); nothing was committed, and sending it again may work.
     Failed { request_id: u64, reason: String },
-    /// Every thread, as of the event at `seq`, in the order they were
-    /// created: it replaces whatever the client shows.
+    /// Every thread, as of the event at `seq`, most recently changed
+    /// first: it replaces whatever the client shows.
     ThreadList { seq: u64, threads: Vec<WireThread> },
-    /// One thread as it is after the event at `seq`: it replaces the row
-    /// with its id, or, for an id the client has not seen, is added at the
-    /// end.
+    /// One thread as it is after the event at `seq`, its latest change: its
+    /// row, new or not, moves to the top of the list.
     ThreadUpserted { seq: u64, thread: WireThread },
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },
@@ -95,7 +97,7 @@ pub enum WireCommand {
 /// A thread as clients show it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireThread {
-    pub id: u64,
+    pub thread_id: u64,
     pub title: String,
     pub created_at_ms: u64,
 }

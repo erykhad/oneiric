@@ -40,7 +40,7 @@ async fn the_driver_types_like_a_keyboard_against_the_daemon(cx: &mut TestAppCon
     assert_eq!(
         daemon.threads(),
         [WireThread {
-            id: 1,
+            thread_id: 1,
             title: "abc".into(),
             created_at_ms: 1_000,
         }]

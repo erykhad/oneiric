@@ -243,7 +243,7 @@ async fn create_and_collect(connection: &mut connection::Connection, id: u64) ->
             Update::Outcome(SubmissionId(got), CommandOutcome::Accepted) if got == id => {
                 accepted = true;
             }
-            Update::ThreadUpserted(thread) => ids.push(thread.id),
+            Update::ThreadUpserted(thread) => ids.push(thread.thread_id),
             other => panic!("unexpected update {other:?}"),
         }
     }

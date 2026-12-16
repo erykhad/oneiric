@@ -2,14 +2,15 @@
 //!
 //! [`Client::connect`] performs the hello/welcome handshake. Pass a
 //! [`Resume`] point from an earlier connection ([`Client::resume_point`]) to
-//! have the daemon replay what was missed. If the daemon cannot honour it, the
-//! returned [`Welcome`] has `reset` set and the caller must discard its state.
+//! have the daemon send what changed since. If the daemon cannot honour it,
+//! the returned [`Welcome`] has `reset` set and the caller must discard its
+//! state.
 //!
 //! The client matches replies to commands: the caller sends each command
 //! with a key of its own ([`Client::send_command`]) and gets the reply back
 //! under that key ([`Incoming::Reply`]). If the connection is lost first,
 //! [`Client::into_unanswered`] lists the keys that got no reply; whether
-//! those commands were committed shows in the log on resume.
+//! those commands were committed shows in what the daemon sends on resume.
 
 use futures_util::{SinkExt, StreamExt};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireCommand};
@@ -34,11 +35,11 @@ pub enum ClientError {
 /// Where a new connection should start in the daemon's event log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resume {
-    /// Only events committed after connecting.
+    /// Only changes committed after connecting.
     LiveOnly,
-    /// The whole log, then live events.
+    /// The whole thread list, then live changes.
     FromStart,
-    /// Events after `seq` in the log `log_id`, then live events.
+    /// What changed after `seq` in the log `log_id`, then live changes.
     After { log_id: String, seq: u64 },
 }
 
@@ -60,8 +61,8 @@ pub struct Welcome {
     pub protocol_version: u32,
     pub log_id: String,
     pub latest_seq: u64,
-    /// The resume point was not honoured: discard local state; the daemon
-    /// replays the log from the start.
+    /// The resume point was not honoured: discard local state; the whole
+    /// thread list follows.
     pub reset: bool,
 }
 
@@ -81,7 +82,7 @@ pub enum Reply {
 pub enum Incoming<K> {
     /// The reply to a command this client sent, under the caller's key.
     Reply(K, Reply),
-    /// Anything else the daemon sends: events, errors.
+    /// Anything else the daemon sends: thread rows, errors.
     Message(ServerMessage),
 }
 
@@ -152,7 +153,8 @@ impl<K> Client<K> {
 
     /// Send a command under the caller's `key`; its reply arrives later as
     /// [`Incoming::Reply`] with that key. If sending fails, the key is not
-    /// kept: the command never reached the daemon.
+    /// kept and no reply will come; the frame may still have reached the
+    /// daemon, so whether the command was committed is not known.
     pub async fn send_command(&mut self, command: WireCommand, key: K) -> Result<(), ClientError> {
         let request_id = self.next_request_id;
         self.next_request_id += 1;

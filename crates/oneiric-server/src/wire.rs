@@ -19,7 +19,7 @@ pub(crate) fn command(command: WireCommand) -> Command {
 
 pub(crate) fn thread(thread: &Thread) -> WireThread {
     WireThread {
-        id: thread.id.get(),
+        thread_id: thread.id.get(),
         title: thread.title.clone(),
         created_at_ms: thread.created_at.as_millis(),
     }
@@ -59,7 +59,7 @@ mod tests {
             ServerMessage::ThreadUpserted {
                 seq: 9,
                 thread: WireThread {
-                    id: 2,
+                    thread_id: 2,
                     title: "t".into(),
                     created_at_ms: 5,
                 },

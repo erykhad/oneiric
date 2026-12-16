@@ -10,9 +10,10 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
  desktop (GPUI)  ──┐
  iOS (later)     ──┼── WebSocket, JSON frames ──► oneiricd
  tests / CLI     ──┘                               │
-                                   oneiric-server  (connections, handshake, resume)
+                                   oneiric-server  (connections, handshake, frames)
                                          │
-                                   oneiric-engine  (one thread: decide → commit → publish)
+                                   oneiric-engine  (one thread: decide → commit → publish;
+                                                    each client's resume stream)
                                     │          │
                              oneiric-core   oneiric-store
                              (pure rules)   (SQLite, WAL)
@@ -25,7 +26,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-core` | Domain types, `decide`, `State::apply` | Do IO, spawn, read the clock |
 | `oneiric-protocol` | Wire messages, `PROTOCOL_VERSION`, JSON Schema | Contain behaviour or depend on the domain (`oneiric-core`) |
 | `oneiric-store` | The SQLite event log, its on-disk event format (pinned by a test) and every SQL statement | Know about the network |
-| `oneiric-engine` | The orchestrator thread; command ordering; publishing | Open sockets, depend on UI |
+| `oneiric-engine` | The orchestrator thread; command ordering; publishing; each client's resume stream (where it starts, what it missed, live changes) | Open sockets, depend on UI |
 | `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the `oneiricd` binary; `TestDaemon` behind `test-support` | Decide anything itself |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
@@ -111,9 +112,9 @@ socket), the outcome is `unknown` and the status line says "command may not
 have been sent". A daemon that accepts the connection but does not finish
 the handshake within 5 s (`CONNECT_TIMEOUT`) counts as a failed attempt:
 the status line says "Disconnected: oneiricd did not answer within 5 s"
-and the connection thread retries as usual. Such a command is not retried; the daemon's log is the
-source of truth: if it committed the command, its event arrives with the
-resume replay.
+and the connection thread retries as usual. Such a command is not retried;
+the daemon's log is the source of truth: if it committed the command, its
+row arrives when the connection resumes.
 
 `crates/oneiric/tests/click_through.rs` drives exactly this path: a GPUI
 test window with the real root view and connection thread against an
@@ -156,8 +157,13 @@ subscribes to live changes before it catches a client up, on its own
 thread so the catch-up matches the projection, and skips live changes the
 catch-up covered; a lagging connection catches up the same way. All of
 this is the engine's resume stream (`EngineHandle::open_stream`); the
-server only turns what it yields into frames. On shutdown (`serve_until`) the server closes
-every connection, and clients reconnect and resume.
+server only turns what it yields into frames. A server shut down with
+`serve_until` (the test daemon's restart and wipe) closes every
+connection, and clients reconnect and resume.
+
+The list is most recently changed first, and a client moves each
+upserted row to the top. Catch-up sends rows oldest change first, so a
+resumed client ends with exactly the order a fresh client gets.
 
 The server trusts a resume point only if it names its own log and does not run
 past the end of it. Otherwise (the state directory was wiped, the last commits

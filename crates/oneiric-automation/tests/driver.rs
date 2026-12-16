@@ -121,7 +121,7 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
             let thread = oneiric_protocol::WireThread {
-                id: 2,
+                thread_id: 2,
                 title: "Second".into(),
                 created_at_ms: 0,
             };

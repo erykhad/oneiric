@@ -6,7 +6,7 @@ expression: event.unwrap()
   "type": "thread_upserted",
   "seq": 1,
   "thread": {
-    "id": 1,
+    "thread_id": 1,
     "title": "Fix login",
     "created_at_ms": 1000
   }

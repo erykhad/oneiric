@@ -1,21 +1,23 @@
 //! The connection thread: one protocol client on its own tokio runtime.
 //!
-//! It tells the UI what happens as [`Update`]s (connection status, events,
-//! and what became of each command) and sends the commands the UI hands to
-//! [`CommandSender`], selecting over both. It reconnects every second, resuming from the last event it saw. A
-//! daemon that does not complete the handshake within [`CONNECT_TIMEOUT`]
-//! counts as a failed connection attempt.
+//! It tells the UI what happens as [`Update`]s (connection status, the
+//! thread rows the daemon sends, and what became of each command) and sends
+//! the commands the UI hands to [`CommandSender`], selecting over both. It
+//! reconnects every second, resuming from the last change it saw. A daemon
+//! that does not complete the handshake within [`CONNECT_TIMEOUT`] counts
+//! as a failed connection attempt.
 //!
 //! Every command the UI hands over gets exactly one [`Update::Outcome`] under
 //! its [`SubmissionId`]:
 //!
 //! - `Accepted` / `Rejected` / `Failed`: the daemon's reply, which the
 //!   client matches to the submission.
-//! - `NotSent`: the command arrived while connecting or waiting to retry, or
-//!   its send failed. Nothing is queued.
-//! - `Unknown`: it was sent, but the connection was lost before the reply.
-//!   It is not retried: if the daemon committed it, its event arrives with
-//!   the resume replay.
+//! - `NotSent`: the command arrived while connecting or waiting to retry.
+//!   Nothing is queued.
+//! - `Unknown`: it may have reached the daemon (sent, or its send failed
+//!   part way), but no reply came before the connection was lost. It is not
+//!   retried: if the daemon committed it, its row arrives when the
+//!   connection resumes.
 
 use std::time::Duration;
 
@@ -38,13 +40,14 @@ pub enum Update {
     /// Connecting (again).
     Connecting,
     /// Connected. With `reset`, the daemon could not resume from where the
-    /// UI was: discard what it shows; the log follows from its start.
+    /// UI was: discard what it shows; the whole list follows.
     Connected { reset: bool },
     /// The connection failed or could not be made, and why.
     Disconnected(String),
     /// Every thread: replaces what the UI shows.
     ThreadList(Vec<WireThread>),
-    /// One thread as it is now: replaces its row, or is added at the end.
+    /// One thread as it is after its latest change: its row moves to the
+    /// top.
     ThreadUpserted(WireThread),
     /// What became of a command the UI handed over.
     Outcome(SubmissionId, CommandOutcome),
@@ -128,7 +131,7 @@ async fn run(
         };
         let reason = match connected {
             Ok((client, welcome)) => {
-                // On reset the view-model drops its rows before the replay arrives.
+                // On reset the view-model drops its rows before the list arrives.
                 resume = client.resume_point();
                 let connected = Update::Connected {
                     reset: welcome.reset,
@@ -168,14 +171,14 @@ async fn serve(
         // dropped before a frame arrives, and `recv` never loses a command.
         tokio::select! {
             incoming = client.next_message() => {
+                // The client tracks the highest seq it received.
+                *resume = client.resume_point();
                 let update = match incoming {
                     Ok(Incoming::Reply(id, reply)) => Update::Outcome(id, outcome(reply)),
                     Ok(Incoming::Message(ServerMessage::ThreadList { threads, .. })) => {
-                        *resume = client.resume_point();
                         Update::ThreadList(threads)
                     }
                     Ok(Incoming::Message(ServerMessage::ThreadUpserted { thread, .. })) => {
-                        *resume = client.resume_point();
                         Update::ThreadUpserted(thread)
                     }
                     // The daemon is about to close the connection.
@@ -196,8 +199,10 @@ async fn serve(
                     break Stop::Shutdown;
                 };
                 if let Err(err) = client.send_command(command, id).await {
+                    // The frame may have gone out before the send failed:
+                    // whether the daemon has it is not known.
                     let reason = err.to_string();
-                    let outcome = CommandOutcome::NotSent(reason.clone());
+                    let outcome = CommandOutcome::Unknown(reason.clone());
                     if updates.send(Update::Outcome(id, outcome)).is_err() {
                         break Stop::Shutdown;
                     }

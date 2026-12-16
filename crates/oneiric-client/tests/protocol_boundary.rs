@@ -151,7 +151,8 @@ async fn daemon_sends_the_whole_list_from_start() {
         ServerMessage::ThreadList { seq, threads } => {
             assert_eq!(seq, 2);
             let titles: Vec<&str> = threads.iter().map(|t| t.title.as_str()).collect();
-            assert_eq!(titles, ["one", "two"]);
+            // Most recently changed first.
+            assert_eq!(titles, ["two", "one"]);
         }
         other => panic!("expected the thread list, got {other:?}"),
     }
@@ -186,7 +187,9 @@ async fn daemon_resets_a_client_that_resumes_beyond_the_log() {
     }
     create_thread(&daemon, "after reset").await;
     match message(stale.next_message().await.unwrap()) {
-        ServerMessage::ThreadUpserted { seq, thread } => assert_eq!((seq, thread.id), (1, 1)),
+        ServerMessage::ThreadUpserted { seq, thread } => {
+            assert_eq!((seq, thread.thread_id), (1, 1))
+        }
         other => panic!("expected thread 1, got {other:?}"),
     }
 }

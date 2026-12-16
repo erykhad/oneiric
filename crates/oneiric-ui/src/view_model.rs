@@ -15,21 +15,6 @@ pub struct ThreadRow {
     pub title: String,
 }
 
-/// What the status line says about the last command, until the next reply.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CommandNotice {
-    /// The daemon answered `rejected`.
-    Rejected(String),
-    /// The daemon answered `failed`: it could not commit the command.
-    Failed(String),
-    /// The command never reached the daemon (and was not queued).
-    NotSent(String),
-    /// The command was sent, but the connection was lost before the daemon
-    /// replied. If the daemon committed it, its event arrives with the resume
-    /// replay; the daemon's log, not this notice, says whether it happened.
-    MaybeNotSent(String),
-}
-
 /// One submission from this UI, so the connection can say what became of it.
 /// Unique for the life of a [`ThreadListModel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,9 +29,12 @@ pub enum CommandOutcome {
     Rejected(String),
     /// The daemon answered `failed`: nothing was committed.
     Failed(String),
-    /// The command never reached the daemon.
+    /// The command never reached the daemon (and was not queued).
     NotSent(String),
-    /// The command was sent, but the connection was lost before the reply.
+    /// The command may have reached the daemon, but no reply came (the
+    /// connection was lost). If the daemon committed it, its row arrives
+    /// when the connection resumes; the daemon's log, not this outcome,
+    /// says whether it happened.
     Unknown(String),
 }
 
@@ -59,7 +47,7 @@ pub const NOT_CONNECTED: &str = "not connected to oneiricd";
 pub struct ThreadListModel {
     rows: Vec<ThreadRow>,
     status: ConnectionStatus,
-    notice: Option<CommandNotice>,
+    notice: Option<CommandOutcome>,
     next_submission: u64,
     /// Titles of submissions whose outcome has not arrived yet.
     in_flight: Vec<(SubmissionId, String)>,
@@ -98,21 +86,23 @@ impl ThreadListModel {
             ConnectionStatus::Disconnected(reason) => format!("Disconnected: {reason}"),
         };
         match &self.notice {
-            Some(CommandNotice::Rejected(reason)) => {
+            Some(CommandOutcome::Rejected(reason)) => {
                 format!("{base} · last command rejected: {reason}")
             }
-            Some(CommandNotice::Failed(reason)) => {
+            Some(CommandOutcome::Failed(reason)) => {
                 format!("{base} · last command failed: {reason}")
             }
-            Some(CommandNotice::NotSent(reason)) => format!("{base} · command not sent: {reason}"),
-            Some(CommandNotice::MaybeNotSent(reason)) => {
+            Some(CommandOutcome::NotSent(reason)) => format!("{base} · command not sent: {reason}"),
+            Some(CommandOutcome::Unknown(reason)) => {
                 format!("{base} · command may not have been sent: {reason}")
             }
-            None => base,
+            Some(CommandOutcome::Accepted) | None => base,
         }
     }
 
-    pub fn notice(&self) -> Option<&CommandNotice> {
+    /// What the status line says about the last command, until the next
+    /// submission: never [`CommandOutcome::Accepted`].
+    pub fn notice(&self) -> Option<&CommandOutcome> {
         self.notice.as_ref()
     }
 
@@ -123,12 +113,12 @@ impl ThreadListModel {
     /// The title is sent exactly as typed: whether it is valid is the
     /// daemon's decision, and a rejection comes back as
     /// [`CommandOutcome::Rejected`]. Nothing is added to the rows here; the
-    /// row appears when the daemon's `thread_created` event arrives.
+    /// row appears when the daemon sends it.
     /// While disconnected nothing is queued: the status line says the
     /// command was not sent.
     pub fn submit_create_thread(&mut self, title: &str) -> Option<(SubmissionId, WireCommand)> {
         if self.status != ConnectionStatus::Connected {
-            self.notice = Some(CommandNotice::NotSent(NOT_CONNECTED.to_owned()));
+            self.notice = Some(CommandOutcome::NotSent(NOT_CONNECTED.to_owned()));
             return None;
         }
         self.notice = None;
@@ -163,17 +153,14 @@ impl ThreadListModel {
                 self.notice = None;
                 return None;
             }
-            CommandOutcome::Rejected(reason) => Some(CommandNotice::Rejected(reason)),
-            CommandOutcome::Failed(reason) => Some(CommandNotice::Failed(reason)),
-            CommandOutcome::NotSent(reason) => Some(CommandNotice::NotSent(reason)),
-            CommandOutcome::Unknown(reason) => Some(CommandNotice::MaybeNotSent(reason)),
+            other => Some(other),
         };
         title.filter(|title| composer.is_empty() && !title.is_empty())
     }
 
     /// The connection is up. With `reset` the daemon could not resume from
     /// where these rows came from (a log it no longer has): they are
-    /// dropped, and the log follows from its start.
+    /// dropped, and the whole list follows.
     pub fn connected(&mut self, reset: bool) {
         if reset {
             self.rows.clear();
@@ -182,27 +169,28 @@ impl ThreadListModel {
         self.status = ConnectionStatus::Connected;
     }
 
-    /// Show `threads`, in the daemon's order, replacing every row.
+    /// Show `threads`, in the daemon's order (most recently changed first),
+    /// replacing every row.
     pub fn show_threads(&mut self, threads: &[WireThread]) {
         self.rows = threads.iter().map(row).collect();
     }
 
-    /// Replace the row with `thread`'s id, or add it at the end: the daemon
-    /// decides what a thread looks like and in which order new ones come.
+    /// `thread` just changed: its row, new or not, moves to the top. The
+    /// daemon decides what a thread looks like; the list is most recently
+    /// changed first.
     pub fn upsert(&mut self, thread: &WireThread) {
-        match self.rows.iter_mut().find(|r| r.id == thread.id) {
-            Some(existing) => *existing = row(thread),
-            None => self.rows.push(row(thread)),
-        }
+        self.rows.retain(|r| r.id != thread.thread_id);
+        self.rows.insert(0, row(thread));
     }
 
     /// A model with `count` threads, for the gallery and tests.
     pub fn fixture(count: u64) -> Self {
         let mut model = Self::default();
         model.connected(false);
+        // Thread 1 changed most recently, so it is first.
         let threads: Vec<WireThread> = (1..=count)
             .map(|id| WireThread {
-                id,
+                thread_id: id,
                 title: format!("Thread {id}: refactor the session state machine"),
                 created_at_ms: 0,
             })
@@ -214,7 +202,7 @@ impl ThreadListModel {
 
 fn row(thread: &WireThread) -> ThreadRow {
     ThreadRow {
-        id: thread.id,
+        id: thread.thread_id,
         title: thread.title.clone(),
     }
 }
@@ -225,7 +213,7 @@ mod tests {
 
     fn thread(id: u64, title: &str) -> WireThread {
         WireThread {
-            id,
+            thread_id: id,
             title: title.into(),
             created_at_ms: 0,
         }
@@ -235,15 +223,16 @@ mod tests {
         model.rows().iter().map(|r| r.title.as_str()).collect()
     }
 
-    /// Rows keep the daemon's order: a known id is replaced in place, a new
-    /// one goes at the end.
+    /// The list is most recently changed first: an upserted row, known or
+    /// new, moves to the top, and appears once.
     #[test]
-    fn upserts_replace_known_rows_and_add_new_ones_at_the_end() {
+    fn an_upserted_row_moves_to_the_top() {
         let mut model = ThreadListModel::default();
-        model.show_threads(&[thread(1, "t1"), thread(2, "t2")]);
-        model.upsert(&thread(2, "renamed"));
+        model.show_threads(&[thread(2, "t2"), thread(1, "t1")]);
+        model.upsert(&thread(1, "renamed"));
+        assert_eq!(titles(&model), ["renamed", "t2"]);
         model.upsert(&thread(3, "t3"));
-        assert_eq!(titles(&model), ["t1", "renamed", "t3"]);
+        assert_eq!(titles(&model), ["t3", "renamed", "t2"]);
     }
 
     #[test]
@@ -308,7 +297,7 @@ mod tests {
                 }
             );
         }
-        // Nothing is shown optimistically: rows come only from daemon events.
+        // Nothing is shown optimistically: rows come only from the daemon.
         assert!(model.rows().is_empty());
     }
 
