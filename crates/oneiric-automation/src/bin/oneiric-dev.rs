@@ -43,7 +43,7 @@ fn main() {
         }
     });
     if let Err(err) = result {
-        tracing::error!("could not start the connection thread: {err}");
+        tracing::error!(error = &err as &dyn std::error::Error, "{err}");
         std::process::exit(1);
     }
 }

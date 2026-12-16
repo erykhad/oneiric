@@ -44,7 +44,8 @@ deny = [
   ] },
   # GPUI's entry points are fenced too, or any crate could reach gpui through them.
   { crate = "gpui-component", wrappers = ["oneiric-ui", "oneiric", "oneiric-automation"] },
-  { crate = "gpui_platform", wrappers = ["oneiric", "oneiric-automation"] },
+  # oneiric-ui only in its tests (fonts through the real platform).
+  { crate = "gpui_platform", wrappers = ["oneiric-ui", "oneiric", "oneiric-automation"] },
   # Only the server may reach into the engine.
   { crate = "oneiric-engine", wrappers = ["oneiric-server"] },
   # The dev-only control surface's MCP SDK stays in oneiric-automation.

@@ -25,6 +25,7 @@ oneiric-client.workspace = true
 oneiric-protocol.workspace = true
 oneiric-server = { workspace = true, optional = true }
 oneiric-ui.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

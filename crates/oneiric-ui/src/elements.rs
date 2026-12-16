@@ -287,7 +287,7 @@ mod tests {
 
     #[gpui::test]
     fn the_tag_becomes_the_accessibility_id_role_and_label(cx: &mut TestAppContext) {
-        cx.update(crate::init);
+        cx.update(crate::init).unwrap();
         let nodes = Rc::new(RefCell::new(Vec::new()));
         let probe_nodes = nodes.clone();
         let (_, cx) = cx.add_window_view(|window, cx| Probe {

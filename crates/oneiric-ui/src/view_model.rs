@@ -2,6 +2,65 @@
 
 use oneiric_protocol::{WireCommand, WireThread};
 
+/// What a state means, as a colour role: the hue a view gives it. A
+/// view-model maps a daemon status to a `Tone` (it never works out the status
+/// itself) and the view turns it into a colour with
+/// `oneiric_ui::theme::Color::from(tone)`, so the status-to-colour mapping is
+/// made once, here, without GPUI types.
+///
+/// These are `Color`'s state roles; `Color` adds the text tones. Hue appears
+/// only for state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Tone {
+    /// Links, running, focus.
+    Accent,
+    /// Passed, open PR.
+    Success,
+    /// Needs you, in progress.
+    Warning,
+    /// Failed, CI failing.
+    Error,
+    Info,
+    /// Added lines and files, `+N`.
+    Added,
+    /// Deleted lines and files, `−N`.
+    Deleted,
+    /// Modified files, local commits.
+    Modified,
+    /// A merged PR.
+    Merged,
+    /// An agent's own mark.
+    Agent(AgentKind),
+}
+
+impl Tone {
+    /// Every tone, each agent's included.
+    pub fn all() -> impl Iterator<Item = Tone> {
+        use Tone::*;
+        [
+            Accent, Success, Warning, Error, Info, Added, Deleted, Modified, Merged,
+        ]
+        .into_iter()
+        .chain(AgentKind::ALL.map(Agent))
+    }
+}
+
+/// A coding agent the UI draws a glyph for, each in its own colour. Only
+/// providers with a colour in the theme are listed; others arrive with the
+/// protocol data that names them. Adding one: a variant here, its entry in
+/// [`AgentKind::ALL`] and its colour in the theme file, under its snake_case
+/// name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKind {
+    ClaudeCode,
+}
+
+impl AgentKind {
+    /// Every agent, in declaration order (so `agent as usize` indexes it).
+    pub const ALL: [AgentKind; 1] = [AgentKind::ClaudeCode];
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStatus {
     Connecting,
@@ -210,6 +269,22 @@ fn row(thread: &WireThread) -> ThreadRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_kinds_are_listed_in_declaration_order() {
+        for (index, agent) in AgentKind::ALL.into_iter().enumerate() {
+            assert_eq!(agent as usize, index, "{agent:?}");
+        }
+    }
+
+    #[test]
+    fn every_tone_is_listed_once() {
+        let tones: Vec<_> = Tone::all().collect();
+        for (index, tone) in tones.iter().enumerate() {
+            assert!(!tones[..index].contains(tone), "{tone:?}");
+        }
+        assert_eq!(tones.len(), 9 + AgentKind::ALL.len());
+    }
 
     fn thread(id: u64, title: &str) -> WireThread {
         WireThread {

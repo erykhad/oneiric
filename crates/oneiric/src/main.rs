@@ -28,7 +28,7 @@ fn main() {
     }
     tracing::info!(daemon, "starting");
     if let Err(err) = oneiric::run(daemon, |_, _, _| {}) {
-        tracing::error!("could not start the connection thread: {err}");
+        tracing::error!(error = &err as &dyn std::error::Error, "{err}");
         std::process::exit(1);
     }
 }

@@ -73,7 +73,7 @@ pub fn open_app<'a>(
 ) -> (Entity<ThreadListView>, &'a mut VisualTestContext) {
     // The connection thread wakes GPUI tasks from outside the test scheduler.
     cx.executor().allow_parking();
-    cx.update(oneiric_ui::init);
+    cx.update(oneiric_ui::init).unwrap();
     let connection = crate::connection::start(daemon.url()).unwrap();
     let mut view = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
