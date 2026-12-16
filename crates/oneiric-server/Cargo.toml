@@ -14,6 +14,7 @@ path = "src/bin/oneiricd.rs"
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
+oneiric-core.workspace = true
 oneiric-engine.workspace = true
 oneiric-install.workspace = true
 oneiric-loopback.workspace = true
@@ -23,6 +24,13 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tempfile = { workspace = true, optional = true }
+
+[features]
+# An in-process daemon (test_support::TestDaemon) for tests in this and
+# other crates. Enable it only from [dev-dependencies] or another crate's
+# test-support feature, never in a shipped build.
+test-support = ["dep:tempfile"]
 
 [lints]
 workspace = true

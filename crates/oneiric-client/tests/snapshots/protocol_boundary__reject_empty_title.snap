@@ -1,9 +1,0 @@
----
-source: crates/oneiric-client/tests/protocol_boundary.rs
-expression: client.next_message().await.unwrap()
----
-{
-  "type": "rejected",
-  "request_id": 1,
-  "reason": "command rejected: thread title must not be empty"
-}

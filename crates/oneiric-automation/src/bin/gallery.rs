@@ -9,14 +9,15 @@
 //!
 //! `tokens` is the theme's token sheet (`oneiric_ui::theme::preview`).
 //!
-//! With `--out` (requires `--features capture`) the window is captured after
-//! it has rendered, saved as PNG, and the process exits.
+//! With `--out` the window is captured after it has rendered, saved as
+//! PNG, and the process exits. Capturing needs GPUI's `test-support`
+//! (`Window::render_to_image`), which this dev-only crate enables, so the
+//! shipped `oneiric-ui` carries no capture feature.
 
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Bounds, Context, Window, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
-use oneiric_protocol::ServerMessage;
-use oneiric_ui::view_model::{ConnectionStatus, ThreadListModel};
+use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, ThreadListModel};
 use oneiric_ui::views::ThreadListView;
 use std::path::PathBuf;
 
@@ -64,10 +65,10 @@ fn fixture(component: &str) -> Option<(ThreadListModel, &'static str)> {
         "composer-typed" => Some((ThreadListModel::fixture(3), "Fix the login redirect")),
         "composer-rejected" => {
             let mut model = ThreadListModel::fixture(3);
-            model.apply(&ServerMessage::Rejected {
-                request_id: 1,
-                reason: "command rejected: thread title must not be empty".into(),
-            });
+            if let Some((id, _)) = model.submit_create_thread("") {
+                let rejected = CommandOutcome::Rejected("thread title must not be empty".into());
+                model.command_outcome(id, rejected, "");
+            }
             Some((model, ""))
         }
         "composer-not-sent" => {
@@ -94,10 +95,6 @@ fn main() {
             "usage: gallery <component> [--out file.png]; components: {COMPONENTS}"
         ));
     };
-    if out.is_some() && !cfg!(feature = "capture") {
-        exit_with("--out needs `--features capture` (just gallery does this)");
-    }
-
     gpui_platform::application()
         .with_assets(oneiric_ui::assets::Assets)
         .run(move |cx: &mut App| {
@@ -140,7 +137,6 @@ fn main() {
 }
 
 /// Capture two frames from now, so layout and text have settled.
-#[cfg(feature = "capture")]
 fn schedule_capture(window: &mut gpui::Window, path: PathBuf) {
     window.on_next_frame(move |window, _cx| {
         window.on_next_frame(move |window, cx| {
@@ -160,9 +156,6 @@ fn schedule_capture(window: &mut gpui::Window, path: PathBuf) {
         });
     });
 }
-
-#[cfg(not(feature = "capture"))]
-fn schedule_capture(_window: &mut gpui::Window, _path: PathBuf) {}
 
 fn exit_with(message: &str) -> ! {
     eprintln!("{message}");

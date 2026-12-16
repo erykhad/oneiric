@@ -1,12 +1,11 @@
 ---
 source: crates/oneiric-client/tests/protocol_boundary.rs
-expression: resumed.next_message().await.unwrap()
+expression: message(resumed.next_message().await.unwrap())
 ---
 {
-  "type": "event",
+  "type": "thread_upserted",
   "seq": 2,
-  "event": {
-    "type": "thread_created",
+  "thread": {
     "thread_id": 2,
     "title": "two",
     "created_at_ms": 1000

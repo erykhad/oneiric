@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use oneiric::connection::{self, Update};
-use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireCommand};
-use oneiric_test_support::TestDaemon;
-use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId};
+use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireCommand, WireThread};
+use oneiric_server::test_support::TestDaemon;
+use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -40,7 +40,7 @@ async fn a_command_sent_while_disconnected_is_reported_not_sent() {
     let mut connection = connection::start(format!("ws://127.0.0.1:{port}/ws")).unwrap();
     assert!(matches!(
         next(&mut connection.updates).await,
-        Update::Status(ConnectionStatus::Connecting)
+        Update::Connecting
     ));
 
     connection
@@ -56,8 +56,8 @@ async fn a_command_sent_while_disconnected_is_reported_not_sent() {
                 assert_eq!(outcome, CommandOutcome::NotSent(NOT_CONNECTED.into()));
                 break;
             }
-            Update::Status(_) => {}
-            Update::Message(message) => panic!("unexpected message {message:?}"),
+            Update::Connecting | Update::Disconnected(_) => {}
+            other => panic!("unexpected update {other:?}"),
         }
     }
 }
@@ -74,24 +74,18 @@ async fn a_daemon_that_accepts_but_never_answers_is_a_failed_attempt() {
         }
     });
     let mut connection = connection::start(format!("ws://{addr}/ws")).unwrap();
-    assert_eq!(
-        next(&mut connection.updates).await,
-        Update::Status(ConnectionStatus::Connecting)
-    );
+    assert_eq!(next(&mut connection.updates).await, Update::Connecting);
 
     let started = std::time::Instant::now();
     let reason = match next(&mut connection.updates).await {
-        Update::Status(ConnectionStatus::Disconnected(reason)) => reason,
+        Update::Disconnected(reason) => reason,
         other => panic!("expected a disconnect, got {other:?}"),
     };
     assert_eq!(reason, "oneiricd did not answer within 5 s");
     assert!(started.elapsed() >= connection::CONNECT_TIMEOUT - Duration::from_millis(100));
 
     // And it tries again, as after any other failed attempt.
-    assert_eq!(
-        next(&mut connection.updates).await,
-        Update::Status(ConnectionStatus::Connecting)
-    );
+    assert_eq!(next(&mut connection.updates).await, Update::Connecting);
 }
 
 #[tokio::test]
@@ -99,8 +93,7 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
     let daemon = TestDaemon::start().await;
     let mut connection = connection::start(daemon.url()).unwrap();
     loop {
-        if let Update::Message(ServerMessage::Welcome { .. }) = next(&mut connection.updates).await
-        {
+        if let Update::Connected { .. } = next(&mut connection.updates).await {
             break;
         }
     }
@@ -120,7 +113,10 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
     while !(outcomes.len() == 2 && created) {
         match next(&mut connection.updates).await {
             Update::Outcome(id, outcome) => outcomes.push((id, outcome)),
-            Update::Message(ServerMessage::Event { .. }) => created = true,
+            Update::ThreadUpserted(_) => created = true,
+            // A fresh connection starts with the list; a command committed
+            // before it was read is in it.
+            Update::ThreadList(threads) => created |= !threads.is_empty(),
             other => panic!("unexpected update {other:?}"),
         }
     }
@@ -130,7 +126,7 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
             (SubmissionId(1), CommandOutcome::Accepted),
             (
                 SubmissionId(2),
-                CommandOutcome::Rejected("command rejected: thread title must not be empty".into())
+                CommandOutcome::Rejected("thread title must not be empty".into())
             ),
         ]
     );
@@ -174,8 +170,7 @@ async fn a_command_whose_reply_is_lost_with_the_connection_is_reported_unknown()
     let url = daemon_that_hangs_up_after_a_command().await;
     let mut connection = connection::start(url).unwrap();
     loop {
-        if let Update::Message(ServerMessage::Welcome { .. }) = next(&mut connection.updates).await
-        {
+        if let Update::Connected { .. } = next(&mut connection.updates).await {
             break;
         }
     }
@@ -193,7 +188,7 @@ async fn a_command_whose_reply_is_lost_with_the_connection_is_reported_unknown()
     }
     assert!(matches!(
         next(&mut connection.updates).await,
-        Update::Status(ConnectionStatus::Disconnected(_))
+        Update::Disconnected(_)
     ));
 }
 
@@ -214,4 +209,70 @@ async fn once_the_ui_drops_the_updates_sending_commands_fails() {
         assert!(std::time::Instant::now() < deadline, "thread never stopped");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Wait for the next welcome; whether it resets.
+async fn welcomed(updates: &mut UnboundedReceiver<Update>) -> bool {
+    loop {
+        match next(updates).await {
+            Update::Connected { reset } => return reset,
+            Update::Connecting | Update::Disconnected(_) => {}
+            other => panic!("unexpected update before the welcome: {other:?}"),
+        }
+    }
+}
+
+/// The thread list that must come next.
+async fn thread_list(updates: &mut UnboundedReceiver<Update>) -> Vec<WireThread> {
+    match next(updates).await {
+        Update::ThreadList(threads) => threads,
+        other => panic!("expected the thread list, got {other:?}"),
+    }
+}
+
+/// Create a thread and return the ids of every thread that arrives until
+/// the command is accepted and a thread has come.
+async fn create_and_collect(connection: &mut connection::Connection, id: u64) -> Vec<u64> {
+    connection
+        .commands
+        .send(SubmissionId(id), create(&format!("thread {id}")))
+        .unwrap();
+    let (mut accepted, mut ids) = (false, Vec::new());
+    while !(accepted && !ids.is_empty()) {
+        match next(&mut connection.updates).await {
+            Update::Outcome(SubmissionId(got), CommandOutcome::Accepted) if got == id => {
+                accepted = true;
+            }
+            Update::ThreadUpserted(thread) => ids.push(thread.thread_id),
+            other => panic!("unexpected update {other:?}"),
+        }
+    }
+    ids
+}
+
+/// The daemon restarts: the app reconnects and resumes, missing nothing and
+/// repeating nothing (no list again, only the new thread). Its state is
+/// wiped: the app is told to reset and gets the new, empty list.
+#[tokio::test]
+async fn the_app_resumes_after_a_restart_and_resets_after_a_wipe() {
+    let mut daemon = TestDaemon::start_on_disk().await;
+    let mut connection = connection::start(daemon.url()).unwrap();
+    assert!(!welcomed(&mut connection.updates).await);
+    assert!(thread_list(&mut connection.updates).await.is_empty());
+    assert_eq!(create_and_collect(&mut connection, 1).await, [1]);
+
+    daemon.restart().await;
+    assert!(
+        !welcomed(&mut connection.updates).await,
+        "a restart must not reset"
+    );
+    assert_eq!(create_and_collect(&mut connection, 2).await, [2]);
+
+    daemon.wipe().await;
+    assert!(
+        welcomed(&mut connection.updates).await,
+        "a wiped log must reset"
+    );
+    assert!(thread_list(&mut connection.updates).await.is_empty());
+    assert_eq!(create_and_collect(&mut connection, 3).await, [1]);
 }

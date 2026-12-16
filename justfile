@@ -31,7 +31,7 @@ snapshots:
 
 # Render one UI component to .dev/shots/<component>.png. Read the image afterwards.
 gallery component="thread-list":
-    cargo run -p oneiric-ui --bin gallery --features capture -- {{ component }} --out .dev/shots/{{ component }}.png
+    cargo run -p oneiric-automation --bin gallery -- {{ component }} --out .dev/shots/{{ component }}.png
 
 # Run the daemon in the foreground against .dev/state.
 daemon:

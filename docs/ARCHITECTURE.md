@@ -10,9 +10,10 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
  desktop (GPUI)  ──┐
  iOS (later)     ──┼── WebSocket, JSON frames ──► oneiricd
  tests / CLI     ──┘                               │
-                                   oneiric-server  (connections, handshake, resume)
+                                   oneiric-server  (connections, handshake, frames)
                                          │
-                                   oneiric-engine  (one thread: decide → commit → publish)
+                                   oneiric-engine  (one thread: decide → commit → publish;
+                                                    each client's resume stream)
                                     │          │
                              oneiric-core   oneiric-store
                              (pure rules)   (SQLite, WAL)
@@ -23,23 +24,23 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | Crate | Owns | Must not |
 |---|---|---|
 | `oneiric-core` | Domain types, `decide`, `State::apply` | Do IO, spawn, read the clock |
-| `oneiric-protocol` | Wire messages, `PROTOCOL_VERSION`, JSON Schema | Contain behaviour |
-| `oneiric-store` | The SQLite event log and every SQL statement, including snapshot and restore under the database lock | Know about the network or updates |
-| `oneiric-provider` | Provider trait, canonical provider events, capabilities | Name a specific provider |
-| `oneiric-provider-replay` | Replaying recorded transcripts as a fake provider | Be used in release paths |
-| `oneiric-engine` | The orchestrator thread; command ordering; publishing | Open sockets, depend on UI |
-| `oneiric-server` | WebSocket protocol, handshake, resume; the `oneiricd` binary | Decide anything itself |
+| `oneiric-protocol` | Wire messages, `PROTOCOL_VERSION`, JSON Schema | Contain behaviour or depend on the domain (`oneiric-core`) |
+| `oneiric-store` | The SQLite event log, its on-disk event format (pinned by a test) and every SQL statement, including snapshot and restore under the database lock | Know about the network or updates |
+| `oneiric-engine` | The orchestrator thread; command ordering; publishing; each client's resume stream (where it starts, what it missed, live changes) | Open sockets, depend on UI |
+| `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the `oneiricd` binary; `TestDaemon` behind `test-support` | Decide anything itself |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
-| `oneiric-test-support` | In-process daemon, fixed clock, fixtures | Be a dependency outside tests and `test-support` features |
-| `oneiric-ui` | GPUI views, view-models, the `gallery` binary | Talk to the daemon directly |
+| `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging | Hold logic a view-model could, or anything dev-only |
-| `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev` binary | Be depended on by anything that ships |
+| `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev` and `gallery` binaries | Be depended on by anything that ships |
 | `oneiric-process` | Spawning, waiting for and killing processes | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater: the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state directory | Do network, archive or signature work, or read update records |
 
-Planned next, each arriving with the slice that needs it: `oneiric-provider-acp`
+Planned next, each arriving with the slice that needs it: `oneiric-provider`
+(the provider trait, canonical provider events and capabilities, shaped by
+its first caller, the outbox's effect worker), `oneiric-provider-replay` (a
+fake provider replaying recorded transcripts, for tests), `oneiric-provider-acp`
 (ACP client adapter), `oneiric-git` (git CLI, worktrees, hidden-ref
 checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
 (`alacritty_terminal` grid and its GPUI element).
@@ -53,8 +54,9 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
    time and the next thread id in `ctx`. A rejection commits nothing.
 4. The store appends the events in one transaction and returns their `seq`s.
 5. The engine applies them to its projection and broadcasts them.
-6. Every connection forwards events with `seq` greater than the last one it
-   sent; the requesting client also gets `accepted` or `rejected`.
+6. Every connection sends each changed thread as a row (`thread_upserted`,
+   with the event's `seq`); the requesting client also gets `accepted`,
+   `rejected` or `failed`. Clients render rows; they never interpret events.
 
 ## The desktop app, end to end
 
@@ -71,13 +73,17 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
                                        a channel to the connection thread;
                                        NotSent if it stopped)
    → connection thread                (oneiric::connection; selects over
-                                       daemon messages and outgoing commands,
-                                       maps request ids to submission ids)
-   → Client::send_command → oneiricd  (the path above)
-   ← Update::Outcome(id, accepted / rejected / not sent / unknown)
+                                       daemon messages and outgoing commands)
+   → Client::send_command(cmd, id)    (oneiric-client keeps the submission id
+     → oneiricd                        as the key its reply comes back under;
+                                       then the path above)
+   ← Update::Outcome(id, accepted / rejected / failed / not sent / unknown)
        → ThreadListView::command_outcome → ThreadListModel::command_outcome
-   ← Update::Message (thread_created events)
-       → ThreadListView::apply → ThreadListModel::apply → cx.notify → re-render
+   ← Update::Connecting / Connected { reset } / Disconnected(reason)
+       → ThreadListView::set_status / connected
+   ← Update::ThreadList / ThreadUpserted (rows, as the daemon sends them)
+       → ThreadListView::show_threads / upsert → ThreadListModel
+       → cx.notify → re-render
 ```
 
 Views never talk to the daemon: they emit events (GPUI's `EventEmitter`), and
@@ -106,9 +112,9 @@ socket), the outcome is `unknown` and the status line says "command may not
 have been sent". A daemon that accepts the connection but does not finish
 the handshake within 5 s (`CONNECT_TIMEOUT`) counts as a failed attempt:
 the status line says "Disconnected: oneiricd did not answer within 5 s"
-and the connection thread retries as usual. Such a command is not retried; the daemon's log is the
-source of truth: if it committed the command, its event arrives with the
-resume replay.
+and the connection thread retries as usual. Such a command is not retried;
+the daemon's log is the source of truth: if it committed the command, its
+row arrives when the connection resumes.
 
 `crates/oneiric/tests/click_through.rs` drives exactly this path: a GPUI
 test window with the real root view and connection thread against an
@@ -128,7 +134,9 @@ the previous run's log as `oneiric.old.log`.
 Test helpers that tests in several crates share live behind a feature named
 `test-support`, enabled only from `[dev-dependencies]` (the Cargo and Zed
 idiom; release builds never include them):
-`oneiric_ui::test_support` puts a thread list in a GPUI test window and
+`oneiric_server::test_support::TestDaemon` runs the engine and server
+in-process, wired as `oneiricd` wires them, and can restart or wipe its
+log; `oneiric_ui::test_support` puts a thread list in a GPUI test window and
 records its events; `oneiric::test_support` opens the whole app against an
 in-process daemon. A test that starts a daemon still belongs in a crate's
 `tests/` (clippy's `disallowed-types` lists `TestDaemon` and
@@ -137,16 +145,34 @@ in-process daemon. A test that starts a daemon still belongs in a crate's
 ## Resume
 
 Every event log has a `log_id`, assigned when the database is created. A
-client sends the `log_id` and the last `seq` it saw in `hello`. The server
-subscribes to live events first, then replays the log after that `seq` in
-batches, then streams live events, skipping anything already sent. A lagging
-connection catches up from the store the same way.
+client sends the `log_id` and the last `seq` it saw in `hello`. A client
+that starts fresh (`resume_after: 0`) gets the whole thread list
+(`thread_list`, stamped with the latest `seq`). A client that resumes gets
+each thread that changed after its `seq`, once, as it is now, in the order
+of the event that last changed it (`thread_upserted`), or the whole list
+when as many threads changed as there are, so a resume never costs more
+than a fresh start. Then each thread comes as it changes. A client that
+keeps the highest `seq` it received can always resume from it. The engine
+subscribes to live changes before it catches a client up, on its own
+thread so the catch-up matches the projection, and skips live changes the
+catch-up covered; a lagging connection catches up the same way. All of
+this is the engine's resume stream (`EngineHandle::open_stream`); the
+server only turns what it yields into frames. A server shut down with
+`serve_until` (the test daemon's restart and wipe) closes every
+connection, and clients reconnect and resume.
+
+The list is most recently changed first, and a client moves each
+upserted row to the top. Catch-up sends rows oldest change first, so a
+resumed client ends with exactly the order a fresh client gets.
 
 The server trusts a resume point only if it names its own log and does not run
 past the end of it. Otherwise (the state directory was wiped, the last commits
 were lost, or the client last talked to another daemon) `welcome.reset` is
-true and the whole log is replayed; the client discards what it had.
-`resume_after: 0` asks for the whole log; no `resume_after` means live only.
+true and the whole thread list follows; the client discards what it had.
+No `resume_after` means live changes only.
+
+The thread list has no cursor: a row is about 100 bytes, so even 10,000
+threads are a 1 MB list. Transcripts will be paged instead (see below).
 
 ## Local only, for now
 
@@ -238,8 +264,9 @@ Security rules:
   surface's output like any other untrusted local input.
 - Screenshot names are restricted to `[A-Za-z0-9_-]{1,64}`, so files land
   only in `.dev/shots/`.
-- It needs GPUI's `test-support` (for `render_to_image`), which the feature
-  enables through `oneiric-ui/capture`; normal builds stay without it.
+- It needs GPUI's `test-support` (for `render_to_image`), which this
+  dev-only crate enables on its own `gpui` dependency; `oneiric-ui` has no
+  capture feature, and a build of `oneiric` alone stays without it.
 
 ## Updates
 
@@ -303,4 +330,6 @@ events and UI that show it, come in a later slice.
 Pairing, per-install tokens and scoped auth (the daemon must stay on 127.0.0.1
 until they exist),
 the outbox and effect worker, persisted projections, provider turns, git,
-terminals, and auto-starting the daemon from the desktop app.
+terminals, and auto-starting the daemon from the desktop app. Transcripts,
+when they come, are fetched per thread and paged backwards with a cursor
+(the latest page first), not sent whole like the thread list.

@@ -1,6 +1,6 @@
 ---
 source: crates/oneiric-protocol/src/lib.rs
-assertion_line: 164
+assertion_line: 123
 expression: json_schema()
 ---
 {
@@ -71,7 +71,7 @@ expression: json_schema()
             "type": "integer"
           },
           "resume_after": {
-            "description": "`None`: live events only. `Some(0)`: the whole log, then live.\n`Some(n)`: events after `n` in the log named by `log_id`.",
+            "description": "`None`: live changes only. `Some(0)`: the whole thread list,\nthen live changes. `Some(n)`: what changed after `n` in the log\nnamed by `log_id`, then live changes.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -119,59 +119,29 @@ expression: json_schema()
   "protocol_version": 1,
   "server_message": {
     "$defs": {
-      "WireEvent": {
-        "oneOf": [
-          {
-            "properties": {
-              "created_at_ms": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "thread_id": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "title": {
-                "type": "string"
-              },
-              "type": {
-                "const": "thread_created",
-                "type": "string"
-              }
-            },
-            "required": [
-              "type",
-              "thread_id",
-              "title",
-              "created_at_ms"
-            ],
-            "type": "object"
+      "WireThread": {
+        "description": "A thread as clients show it.",
+        "properties": {
+          "created_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
-          {
-            "properties": {
-              "thread_id": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "title": {
-                "type": "string"
-              },
-              "type": {
-                "const": "thread_renamed",
-                "type": "string"
-              }
-            },
-            "required": [
-              "type",
-              "thread_id",
-              "title"
-            ],
-            "type": "object"
+          "thread_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
           }
-        ]
+        },
+        "required": [
+          "thread_id",
+          "title",
+          "created_at_ms"
+        ],
+        "type": "object"
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -194,7 +164,7 @@ expression: json_schema()
             "type": "integer"
           },
           "reset": {
-            "description": "The client's resume point did not belong to this log. Discard all\nstate; the daemon replays the log from the start.",
+            "description": "The client's resume point did not belong to this log. Discard all\nstate; the whole thread list follows.",
             "type": "boolean"
           },
           "type": {
@@ -212,6 +182,7 @@ expression: json_schema()
         "type": "object"
       },
       {
+        "description": "The command was committed.",
         "properties": {
           "request_id": {
             "format": "uint64",
@@ -230,6 +201,7 @@ expression: json_schema()
         "type": "object"
       },
       {
+        "description": "The command broke a rule (an empty title, an unknown thread) and\nnothing was committed. `reason` is the rule's own message.",
         "properties": {
           "reason": {
             "type": "string"
@@ -252,24 +224,74 @@ expression: json_schema()
         "type": "object"
       },
       {
+        "description": "The daemon could not commit the command (its state refused the\nwrite); nothing was committed, and sending it again may work.",
         "properties": {
-          "event": {
-            "$ref": "#/$defs/WireEvent"
+          "reason": {
+            "type": "string"
           },
-          "seq": {
+          "request_id": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "type": {
-            "const": "event",
+            "const": "failed",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "reason"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Every thread, as of the event at `seq`, most recently changed\nfirst: it replaces whatever the client shows.",
+        "properties": {
+          "seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "threads": {
+            "items": {
+              "$ref": "#/$defs/WireThread"
+            },
+            "type": "array"
+          },
+          "type": {
+            "const": "thread_list",
             "type": "string"
           }
         },
         "required": [
           "type",
           "seq",
-          "event"
+          "threads"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "One thread as it is after the event at `seq`, its latest change: its\nrow, new or not, moves to the top of the list.",
+        "properties": {
+          "seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread": {
+            "$ref": "#/$defs/WireThread"
+          },
+          "type": {
+            "const": "thread_upserted",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "seq",
+          "thread"
         ],
         "type": "object"
       },

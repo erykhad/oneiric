@@ -10,11 +10,23 @@
 //! decision or a transaction.
 //!
 //! The actor runs on a dedicated OS thread because SQLite calls block.
+//!
+//! Clients see the projection through a resume stream
+//! ([`EngineHandle::open_stream`]): the thread list, then each thread as it
+//! changes. It decides where each client starts and sends each change once.
+
+mod resume;
+
+pub use resume::{Change, Opened, ResumeStream};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use oneiric_core::{Command, DecideContext, DecideError, Event, State, ThreadId, Timestamp};
-use oneiric_store::{Store, StoreError, StoredEvent};
+use std::collections::HashMap;
+
+use oneiric_core::{
+    Command, DecideContext, DecideError, Event, State, Thread, ThreadId, Timestamp,
+};
+use oneiric_store::{Store, StoreError};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Source of time for the engine; tests use a fixed clock.
@@ -51,35 +63,36 @@ pub struct CommittedEvent {
     pub event: Event,
 }
 
-impl From<StoredEvent> for CommittedEvent {
-    fn from(stored: StoredEvent) -> Self {
-        Self {
-            seq: stored.seq,
-            event: stored.event,
-        }
-    }
-}
-
 enum Request {
     Execute {
         command: Command,
         reply: oneshot::Sender<Result<Vec<CommittedEvent>, EngineError>>,
     },
-    ReadAfter {
+    CatchUp {
         after: u64,
-        limit: usize,
-        reply: oneshot::Sender<Result<Vec<CommittedEvent>, EngineError>>,
+        reply: oneshot::Sender<Result<CaughtUp, EngineError>>,
     },
     LatestSeq {
         reply: oneshot::Sender<Result<u64, EngineError>>,
     },
 }
 
+/// What a client that last saw some point in the log needs, computed on
+/// the engine thread so it matches the projection exactly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CaughtUp {
+    /// The log's last event: everything up to it is covered.
+    pub latest: u64,
+    /// The whole list, or each thread changed since, in ascending order of
+    /// the event that last changed it.
+    pub changes: Vec<Change>,
+}
+
 /// Cheap, cloneable handle to the engine thread.
 #[derive(Clone)]
 pub struct EngineHandle {
     requests: mpsc::Sender<Request>,
-    events: broadcast::Sender<CommittedEvent>,
+    changes: broadcast::Sender<Change>,
     log_id: std::sync::Arc<str>,
 }
 
@@ -94,32 +107,19 @@ impl EngineHandle {
         self.call(Request::Execute { command, reply }, rx).await?
     }
 
-    pub async fn read_after(
-        &self,
-        after: u64,
-        limit: usize,
-    ) -> Result<Vec<CommittedEvent>, EngineError> {
+    pub(crate) async fn catch_up(&self, after: u64) -> Result<CaughtUp, EngineError> {
         let (reply, rx) = oneshot::channel();
-        self.call(
-            Request::ReadAfter {
-                after,
-                limit,
-                reply,
-            },
-            rx,
-        )
-        .await?
+        self.call(Request::CatchUp { after, reply }, rx).await?
     }
 
-    pub async fn latest_seq(&self) -> Result<u64, EngineError> {
+    pub(crate) async fn latest_seq(&self) -> Result<u64, EngineError> {
         let (reply, rx) = oneshot::channel();
         self.call(Request::LatestSeq { reply }, rx).await?
     }
 
-    /// Live events committed after this call. Subscribe before reading the
-    /// backlog so nothing falls in the gap; deduplicate by `seq`.
-    pub fn subscribe(&self) -> broadcast::Receiver<CommittedEvent> {
-        self.events.subscribe()
+    /// Each thread as it changes, from this call on.
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Change> {
+        self.changes.subscribe()
     }
 
     async fn call<T>(&self, request: Request, rx: oneshot::Receiver<T>) -> Result<T, EngineError> {
@@ -131,13 +131,28 @@ impl EngineHandle {
     }
 }
 
+/// Events read from the store at once while loading the projection.
+const LOAD_BATCH: usize = 1_000;
+
+/// How many live changes a stream may fall behind before it catches up
+/// from the store instead.
+const LIVE_CAPACITY: usize = 1_024;
+
 /// Start the engine thread. It stops when every handle is dropped.
 pub fn spawn(store: Store, clock: impl Clock) -> Result<EngineHandle, EngineError> {
-    let state = store.load_state()?;
+    spawn_with_capacity(store, clock, LIVE_CAPACITY)
+}
+
+fn spawn_with_capacity(
+    store: Store,
+    clock: impl Clock,
+    live_capacity: usize,
+) -> Result<EngineHandle, EngineError> {
+    let (state, last_change) = load(&store)?;
     let log_id: std::sync::Arc<str> = store.log_id().into();
     let (requests, mut rx) = mpsc::channel::<Request>(256);
-    let (events, _) = broadcast::channel(1_024);
-    let publisher = events.clone();
+    let (changes, _) = broadcast::channel(live_capacity);
+    let publisher = changes.clone();
 
     std::thread::Builder::new()
         .name("oneiric-engine".into())
@@ -145,8 +160,9 @@ pub fn spawn(store: Store, clock: impl Clock) -> Result<EngineHandle, EngineErro
             let mut actor = Actor {
                 store,
                 state,
+                last_change,
                 clock,
-                events: publisher,
+                changes: publisher,
             };
             while let Some(request) = rx.blocking_recv() {
                 actor.handle(request);
@@ -157,16 +173,38 @@ pub fn spawn(store: Store, clock: impl Clock) -> Result<EngineHandle, EngineErro
 
     Ok(EngineHandle {
         requests,
-        events,
+        changes,
         log_id,
     })
+}
+
+/// Fold the whole log into the projection, noting the event that last
+/// changed each thread.
+fn load(store: &Store) -> Result<(State, HashMap<ThreadId, u64>), EngineError> {
+    let mut state = State::default();
+    let mut last_change = HashMap::new();
+    let mut after = 0;
+    loop {
+        let batch = store.read_after(after, LOAD_BATCH)?;
+        let Some(last) = batch.last() else {
+            return Ok((state, last_change));
+        };
+        after = last.seq;
+        for stored in &batch {
+            state.apply(&stored.event);
+            last_change.insert(stored.event.thread_id(), stored.seq);
+        }
+    }
 }
 
 struct Actor<C> {
     store: Store,
     state: State,
+    /// The event that last changed each thread: the list's order (most
+    /// recent first) and what a resuming client missed.
+    last_change: HashMap<ThreadId, u64>,
     clock: C,
-    events: broadcast::Sender<CommittedEvent>,
+    changes: broadcast::Sender<Change>,
 }
 
 impl<C: Clock> Actor<C> {
@@ -176,17 +214,8 @@ impl<C: Clock> Actor<C> {
             Request::Execute { command, reply } => {
                 let _ = reply.send(self.execute(&command));
             }
-            Request::ReadAfter {
-                after,
-                limit,
-                reply,
-            } => {
-                let result = self
-                    .store
-                    .read_after(after, limit)
-                    .map(|events| events.into_iter().map(CommittedEvent::from).collect())
-                    .map_err(EngineError::from);
-                let _ = reply.send(result);
+            Request::CatchUp { after, reply } => {
+                let _ = reply.send(self.catch_up(after));
             }
             Request::LatestSeq { reply } => {
                 let _ = reply.send(self.store.latest_seq().map_err(EngineError::from));
@@ -209,10 +238,59 @@ impl<C: Clock> Actor<C> {
             .collect();
         for item in &committed {
             self.state.apply(&item.event);
-            // No subscribers is fine; they read the backlog when they connect.
-            let _ = self.events.send(item.clone());
+            let id = item.event.thread_id();
+            self.last_change.insert(id, item.seq);
+            if let Some(thread) = self.state.threads.get(&id) {
+                // No subscribers is fine; they catch up when they connect.
+                let _ = self.changes.send(Change::Upserted {
+                    seq: item.seq,
+                    thread: thread.clone(),
+                });
+            }
         }
         Ok(committed)
+    }
+
+    /// What a client that last saw `after` needs: from the start (`0`),
+    /// the whole list; otherwise each thread changed since, once, as it is
+    /// now, oldest change first, unless that would be as many as the whole
+    /// list.
+    fn catch_up(&self, after: u64) -> Result<CaughtUp, EngineError> {
+        let latest = self.store.latest_seq()?;
+        let mut changed: Vec<(u64, &Thread)> = self
+            .state
+            .threads
+            .values()
+            .filter_map(|thread| {
+                let seq = *self.last_change.get(&thread.id)?;
+                (seq > after).then_some((seq, thread))
+            })
+            .collect();
+        let changes = if after == 0 || changed.len() >= self.state.threads.len() {
+            vec![Change::List {
+                seq: latest,
+                threads: self.list(),
+            }]
+        } else {
+            changed.sort_by_key(|(seq, _)| *seq);
+            changed
+                .into_iter()
+                .map(|(seq, thread)| Change::Upserted {
+                    seq,
+                    thread: thread.clone(),
+                })
+                .collect()
+        };
+        Ok(CaughtUp { latest, changes })
+    }
+
+    /// Every thread, most recently changed first.
+    fn list(&self) -> Vec<Thread> {
+        let mut threads: Vec<&Thread> = self.state.threads.values().collect();
+        threads.sort_by_key(|thread| {
+            std::cmp::Reverse(self.last_change.get(&thread.id).copied().unwrap_or(0))
+        });
+        threads.into_iter().cloned().collect()
     }
 
     fn next_thread_id(&self) -> ThreadId {
@@ -230,7 +308,7 @@ impl<C: Clock> Actor<C> {
 mod tests {
     use super::*;
 
-    struct FixedClock;
+    pub(crate) struct FixedClock;
 
     impl Clock for FixedClock {
         fn now(&self) -> Timestamp {
@@ -279,13 +357,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subscribers_receive_committed_events() {
+    async fn a_stream_receives_committed_changes() {
         let engine = engine();
-        let mut live = engine.subscribe();
+        let (_, mut stream) = engine.open_stream(None, None).await.unwrap();
         engine
             .execute(Command::CreateThread { title: "x".into() })
             .await
             .unwrap();
-        assert_eq!(live.recv().await.unwrap().seq, 1);
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            Change::Upserted { seq: 1, .. }
+        ));
     }
 }

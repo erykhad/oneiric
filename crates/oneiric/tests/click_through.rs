@@ -12,9 +12,9 @@
 
 use gpui::TestAppContext;
 use oneiric::test_support::{Daemon, click, composer_text, has_row, open_app, wait_until};
-use oneiric_protocol::WireEvent;
+use oneiric_protocol::WireThread;
 use oneiric_ui::elements::selector;
-use oneiric_ui::view_model::CommandNotice;
+use oneiric_ui::view_model::CommandOutcome;
 
 #[gpui::test]
 fn clicking_new_thread_creates_the_thread_in_the_daemon(cx: &mut TestAppContext) {
@@ -34,8 +34,8 @@ fn clicking_new_thread_creates_the_thread_in_the_daemon(cx: &mut TestAppContext)
         "1 threads"
     );
     assert_eq!(
-        daemon.events(),
-        [WireEvent::ThreadCreated {
+        daemon.threads(),
+        [WireThread {
             thread_id: 1,
             title: "Fix login".into(),
             created_at_ms: 1_000,
@@ -54,7 +54,7 @@ fn enter_in_the_composer_creates_the_thread(cx: &mut TestAppContext) {
     assert_eq!(composer_text(&view, cx), "");
 
     wait_until(cx, &view, "the new row", |view| has_row(view, "Ship it"));
-    assert_eq!(daemon.events().len(), 1);
+    assert_eq!(daemon.threads().len(), 1);
 }
 
 #[gpui::test]
@@ -65,7 +65,7 @@ fn the_daemon_rejecting_an_empty_title_shows_in_the_status_line(cx: &mut TestApp
     click(cx, selector::NEW_THREAD_BUTTON);
 
     wait_until(cx, &view, "the rejection", |view| {
-        matches!(view.model().notice(), Some(CommandNotice::Rejected(_)))
+        matches!(view.model().notice(), Some(CommandOutcome::Rejected(_)))
     });
     let status = cx.update(|_, cx| view.read(cx).model().status_label());
     assert_eq!(
@@ -73,5 +73,5 @@ fn the_daemon_rejecting_an_empty_title_shows_in_the_status_line(cx: &mut TestApp
         "0 threads · last command rejected: thread title must not be empty"
     );
     assert!(cx.update(|_, cx| view.read(cx).model().rows().is_empty()));
-    assert!(daemon.events().is_empty());
+    assert!(daemon.threads().is_empty());
 }

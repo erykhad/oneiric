@@ -1,0 +1,133 @@
+//! An in-process daemon for tests in this and other crates, behind the
+//! `test-support` feature: enable it only from `[dev-dependencies]` (or
+//! another crate's `test-support` feature), never in a shipped build. It
+//! wires the engine and the server as `oneiricd` does.
+
+// Tests may panic on setup failure; that is the point of a test helper.
+#![allow(clippy::expect_used)]
+// This module defines TestDaemon, which clippy.toml keeps out of src/ elsewhere.
+#![allow(clippy::disallowed_types)]
+
+use std::net::SocketAddr;
+
+use oneiric_core::Timestamp;
+use oneiric_engine::Clock;
+use oneiric_store::Store;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+/// A clock that always returns the same instant, for stable snapshots.
+pub struct FixedClock(pub Timestamp);
+
+impl Clock for FixedClock {
+    fn now(&self) -> Timestamp {
+        self.0
+    }
+}
+
+/// A daemon on an ephemeral loopback port, by default with an in-memory
+/// store. One started on disk ([`TestDaemon::start_on_disk`]) can be
+/// restarted on the same port, keeping its log or with a fresh one, so a
+/// client's reconnect and resume can be tested.
+pub struct TestDaemon {
+    addr: SocketAddr,
+    running: Running,
+    /// The directory of an on-disk daemon's databases.
+    dir: Option<tempfile::TempDir>,
+    /// Which database file in `dir` is current; a wipe moves to the next.
+    generation: u32,
+}
+
+struct Running {
+    task: JoinHandle<()>,
+    stop: Option<oneshot::Sender<()>>,
+}
+
+impl TestDaemon {
+    pub async fn start() -> Self {
+        Self::start_with(Store::open_in_memory().expect("in-memory store")).await
+    }
+
+    /// A daemon on `store` (a file a test has prepared, say).
+    pub async fn start_with(store: Store) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        Self {
+            addr,
+            running: Running::serve(listener, store),
+            dir: None,
+            generation: 0,
+        }
+    }
+
+    /// A daemon whose log is a file in a temporary directory.
+    pub async fn start_on_disk() -> Self {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(&dir.path().join("state-0.sqlite")).expect("store");
+        let mut daemon = Self::start_with(store).await;
+        daemon.dir = Some(dir);
+        daemon
+    }
+
+    pub fn url(&self) -> String {
+        format!("ws://{}/ws", self.addr)
+    }
+
+    /// Stop the daemon (closing every connection) and start it again on the
+    /// same port and the same log.
+    pub async fn restart(&mut self) {
+        let store = self.reopen(self.generation);
+        self.run_again(store).await;
+    }
+
+    /// Stop the daemon and start it again on the same port with a new,
+    /// empty log, as if its state had been wiped.
+    pub async fn wipe(&mut self) {
+        let store = self.reopen(self.generation + 1);
+        self.generation += 1;
+        self.run_again(store).await;
+    }
+
+    fn reopen(&self, generation: u32) -> Store {
+        let dir = self.dir.as_ref().expect("restart needs a daemon on disk");
+        Store::open(&dir.path().join(format!("state-{generation}.sqlite"))).expect("store")
+    }
+
+    async fn run_again(&mut self, store: Store) {
+        self.running.stop().await;
+        let listener = TcpListener::bind(self.addr).await.expect("bind again");
+        self.running = Running::serve(listener, store);
+    }
+}
+
+impl Running {
+    fn serve(listener: TcpListener, store: Store) -> Self {
+        let engine = oneiric_engine::spawn(store, FixedClock(Timestamp::from_millis(1_000)))
+            .expect("engine");
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let shutdown = async move {
+                let _ = stopped.await;
+            };
+            let _ = crate::serve_until(listener, engine, shutdown).await;
+        });
+        Self {
+            task,
+            stop: Some(stop),
+        }
+    }
+
+    async fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for TestDaemon {
+    fn drop(&mut self) {
+        self.running.task.abort();
+    }
+}

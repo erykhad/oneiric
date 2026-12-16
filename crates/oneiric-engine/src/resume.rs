@@ -1,0 +1,353 @@
+//! What a client sees of the projection: a resume stream.
+//!
+//! [`EngineHandle::open_stream`] decides where a client starts (its resume
+//! point, if it names this log and does not run past its end; otherwise
+//! the beginning, with a reset), and the [`ResumeStream`] it returns yields
+//! what the client needs from there, each change once:
+//!
+//! - from the beginning, the whole thread list, most recently changed
+//!   first ([`Change::List`]);
+//! - from a resume point, each thread changed since, once, as it is now, in
+//!   the order of the event that last changed it ([`Change::Upserted`]), or
+//!   the whole list when that would be as large;
+//! - then each thread as it changes, live.
+//!
+//! It subscribes to live changes before catching up, so nothing falls in
+//! between, and skips live changes the catch-up already covered. A stream
+//! that falls too far behind the live changes catches up again. A client
+//! that tracks the highest `seq` it received can always resume from it:
+//! everything up to that point reached it.
+
+use std::collections::VecDeque;
+
+use oneiric_core::Thread;
+use tokio::sync::broadcast;
+
+use crate::{CaughtUp, EngineError, EngineHandle};
+
+/// What a client is told when its stream opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opened {
+    /// Identity of the log; sequence numbers only mean something with it.
+    pub log_id: String,
+    /// The last event committed when the stream opened.
+    pub latest_seq: u64,
+    /// The client's resume point did not belong to this log: it must
+    /// discard what it had; the whole list follows.
+    pub reset: bool,
+}
+
+/// One thing a client must show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// Every thread as of the event at `seq`, most recently changed first:
+    /// it replaces what the client shows.
+    List { seq: u64, threads: Vec<Thread> },
+    /// One thread as it is after the event at `seq`, its latest change: it
+    /// moves to the top of the list.
+    Upserted { seq: u64, thread: Thread },
+}
+
+/// Where to start for a client, and whether it must reset.
+///
+/// Returns `(after, reset)`: `None` streams live changes only; `Some(0)`
+/// the whole list first; `Some(n)` what changed after `n`. A resume point
+/// is trusted only if it names this log and does not run past its end;
+/// anything else (wiped state, lost commits, another daemon) resets the
+/// client and starts from the beginning.
+fn start_point(
+    resume_after: Option<u64>,
+    client_log_id: Option<&str>,
+    log_id: &str,
+    latest_seq: u64,
+) -> (Option<u64>, bool) {
+    match resume_after {
+        None => (None, false),
+        Some(0) => (Some(0), false),
+        Some(seq) if client_log_id == Some(log_id) && seq <= latest_seq => (Some(seq), false),
+        Some(_) => (Some(0), true),
+    }
+}
+
+impl EngineHandle {
+    /// Open a stream for a client that last saw `resume_after` in the log
+    /// `client_log_id` (see [`start_point`] for what is trusted).
+    pub async fn open_stream(
+        &self,
+        resume_after: Option<u64>,
+        client_log_id: Option<&str>,
+    ) -> Result<(Opened, ResumeStream), EngineError> {
+        // Subscribe before catching up, so no change falls in between.
+        let live = self.subscribe();
+        let latest_seq = self.latest_seq().await?;
+        let log_id = self.log_id().to_owned();
+        let (catch_up_after, reset) = start_point(resume_after, client_log_id, &log_id, latest_seq);
+        let stream = ResumeStream {
+            engine: self.clone(),
+            live,
+            last_sent: latest_seq,
+            pending: VecDeque::new(),
+            catch_up_after,
+        };
+        Ok((
+            Opened {
+                log_id,
+                latest_seq,
+                reset,
+            },
+            stream,
+        ))
+    }
+}
+
+/// What a client needs, from its start point on, each change once.
+pub struct ResumeStream {
+    engine: EngineHandle,
+    live: broadcast::Receiver<Change>,
+    /// The last event covered: live changes up to it are skipped.
+    last_sent: u64,
+    /// Caught up, not yet yielded.
+    pending: VecDeque<Change>,
+    /// Catch up from here before yielding live changes.
+    catch_up_after: Option<u64>,
+}
+
+impl ResumeStream {
+    /// The next change, or `None` once the engine has stopped.
+    ///
+    /// Cancel-safe: dropping the future before it completes loses nothing,
+    /// so it can be raced against a socket in `select!`.
+    pub async fn next(&mut self) -> Result<Option<Change>, EngineError> {
+        loop {
+            if let Some(change) = self.pending.pop_front() {
+                return Ok(Some(change));
+            }
+            if let Some(after) = self.catch_up_after {
+                let CaughtUp { latest, changes } = self.engine.catch_up(after).await?;
+                self.catch_up_after = None;
+                self.last_sent = latest;
+                self.pending.extend(changes);
+                continue;
+            }
+            match self.live.recv().await {
+                Ok(change @ Change::Upserted { seq, .. }) if seq > self.last_sent => {
+                    self.last_sent = seq;
+                    return Ok(Some(change));
+                }
+                Ok(_) => {}
+                // Fell behind the live changes: catch up on what was
+                // missed, then carry on live.
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    self.catch_up_after = Some(self.last_sent);
+                }
+                Err(broadcast::error::RecvError::Closed) => return Ok(None),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oneiric_core::{Command, ThreadId};
+    use oneiric_store::Store;
+
+    use super::*;
+    use crate::tests::FixedClock;
+
+    fn engine_with_capacity(capacity: usize) -> EngineHandle {
+        crate::spawn_with_capacity(Store::open_in_memory().unwrap(), FixedClock, capacity).unwrap()
+    }
+
+    async fn create(engine: &EngineHandle, n: u64) {
+        for i in 0..n {
+            engine
+                .execute(Command::CreateThread {
+                    title: format!("t{i}"),
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn rename(engine: &EngineHandle, id: u64, title: &str) {
+        engine
+            .execute(Command::RenameThread {
+                thread_id: ThreadId::new(id),
+                title: title.into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// `(seq, thread id, title)` of each change, or the whole list.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Seen {
+        List(u64, Vec<(u64, String)>),
+        Upserted(u64, u64, String),
+    }
+
+    async fn seen(stream: &mut ResumeStream, n: usize) -> Vec<Seen> {
+        let mut seen = Vec::new();
+        for _ in 0..n {
+            seen.push(match stream.next().await.unwrap().unwrap() {
+                Change::List { seq, threads } => Seen::List(
+                    seq,
+                    threads.into_iter().map(|t| (t.id.get(), t.title)).collect(),
+                ),
+                Change::Upserted { seq, thread } => {
+                    Seen::Upserted(seq, thread.id.get(), thread.title)
+                }
+            });
+        }
+        seen
+    }
+
+    fn up(seq: u64, id: u64, title: &str) -> Seen {
+        Seen::Upserted(seq, id, title.into())
+    }
+
+    #[test]
+    fn resume_points_are_trusted_only_within_the_same_log() {
+        assert_eq!(start_point(None, None, "log", 7), (None, false));
+        assert_eq!(start_point(Some(0), None, "log", 7), (Some(0), false));
+        assert_eq!(
+            start_point(Some(3), Some("log"), "log", 7),
+            (Some(3), false)
+        );
+        assert_eq!(
+            start_point(Some(7), Some("log"), "log", 7),
+            (Some(7), false)
+        );
+        // Past the end of the log: state was wiped or commits were lost.
+        assert_eq!(start_point(Some(8), Some("log"), "log", 7), (Some(0), true));
+        // Another log, or no log id at all.
+        assert_eq!(
+            start_point(Some(3), Some("other"), "log", 7),
+            (Some(0), true)
+        );
+        assert_eq!(start_point(Some(3), None, "log", 7), (Some(0), true));
+    }
+
+    #[tokio::test]
+    async fn a_fresh_client_gets_the_whole_list_then_live_changes() {
+        let engine = engine_with_capacity(16);
+        create(&engine, 2).await;
+        let (opened, mut stream) = engine.open_stream(Some(0), None).await.unwrap();
+        assert_eq!((opened.latest_seq, opened.reset), (2, false));
+        assert_eq!(
+            seen(&mut stream, 1).await,
+            [Seen::List(2, vec![(2, "t1".into()), (1, "t0".into())])]
+        );
+        rename(&engine, 1, "renamed").await;
+        assert_eq!(seen(&mut stream, 1).await, [up(3, 1, "renamed")]);
+    }
+
+    /// Each thread changed since the resume point comes once, as it is now,
+    /// in the order of its last change.
+    #[tokio::test]
+    async fn a_resume_gets_each_changed_thread_once_in_order_of_its_last_change() {
+        let engine = engine_with_capacity(16);
+        create(&engine, 4).await; // seq 1-4: threads 1-4
+        rename(&engine, 2, "a").await; // 5
+        rename(&engine, 3, "b").await; // 6
+        rename(&engine, 2, "c").await; // 7
+        let log_id = engine.log_id().to_owned();
+        let (opened, mut stream) = engine.open_stream(Some(4), Some(&log_id)).await.unwrap();
+        assert!(!opened.reset);
+        assert_eq!(seen(&mut stream, 2).await, [up(6, 3, "b"), up(7, 2, "c")]);
+        create(&engine, 1).await;
+        assert_eq!(seen(&mut stream, 1).await, [up(8, 5, "t0")]);
+    }
+
+    /// The review's case: threads created and changed while a client was
+    /// away arrive oldest change first, and a client that moves each one
+    /// to the top ends with the list a fresh client gets.
+    #[tokio::test]
+    async fn a_resumed_client_ends_with_the_fresh_clients_order() {
+        let engine = engine_with_capacity(16);
+        create(&engine, 4).await; // seq 1-4: threads 1-4
+        create(&engine, 2).await; // seq 5-6: threads 5, 6
+        rename(&engine, 5, "renamed").await; // seq 7
+        let log_id = engine.log_id().to_owned();
+        let (_, mut resumed) = engine.open_stream(Some(4), Some(&log_id)).await.unwrap();
+        let caught_up = seen(&mut resumed, 2).await;
+        assert_eq!(caught_up, [up(6, 6, "t1"), up(7, 5, "renamed")]);
+        // A client that had 4 3 2 1 and moves each upsert to the top.
+        let mut order = vec![4, 3, 2, 1];
+        for change in &caught_up {
+            let Seen::Upserted(_, id, _) = change else {
+                unreachable!()
+            };
+            order.retain(|existing| existing != id);
+            order.insert(0, *id);
+        }
+        let (_, mut fresh) = engine.open_stream(Some(0), None).await.unwrap();
+        let Seen::List(7, list) = &seen(&mut fresh, 1).await[0] else {
+            panic!("expected the list at seq 7");
+        };
+        let fresh_order: Vec<u64> = list.iter().map(|(id, _)| *id).collect();
+        assert_eq!(order, fresh_order);
+        assert_eq!(fresh_order, [5, 6, 4, 3, 2, 1]);
+    }
+
+    /// Resuming costs no more than starting fresh: when as many threads
+    /// changed as there are, the whole list comes instead.
+    #[tokio::test]
+    async fn a_resume_that_touches_every_thread_gets_the_list() {
+        let engine = engine_with_capacity(16);
+        create(&engine, 2).await;
+        rename(&engine, 1, "x").await;
+        rename(&engine, 2, "y").await;
+        let log_id = engine.log_id().to_owned();
+        let (_, mut stream) = engine.open_stream(Some(2), Some(&log_id)).await.unwrap();
+        assert_eq!(
+            seen(&mut stream, 1).await,
+            [Seen::List(4, vec![(2, "y".into()), (1, "x".into())])]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resume_past_the_end_or_from_another_log_resets_to_the_list() {
+        let engine = engine_with_capacity(16);
+        create(&engine, 2).await;
+        let log_id = engine.log_id().to_owned();
+        for (seq, log) in [(5, log_id.as_str()), (1, "other")] {
+            let (opened, mut stream) = engine.open_stream(Some(seq), Some(log)).await.unwrap();
+            assert!(opened.reset, "{seq} in {log}");
+            assert!(matches!(
+                seen(&mut stream, 1).await.as_slice(),
+                [Seen::List(2, threads)] if threads.len() == 2
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_live_only_stream_skips_what_came_before() {
+        let engine = engine_with_capacity(16);
+        create(&engine, 2).await;
+        let (opened, mut stream) = engine.open_stream(None, None).await.unwrap();
+        assert!(!opened.reset);
+        create(&engine, 1).await;
+        assert_eq!(seen(&mut stream, 1).await, [up(3, 3, "t0")]);
+    }
+
+    /// A stream that falls further behind than the live channel holds
+    /// catches up: nothing lost, nothing twice.
+    #[tokio::test]
+    async fn a_stream_that_lags_catches_up() {
+        let engine = engine_with_capacity(2);
+        create(&engine, 3).await;
+        let (_, mut stream) = engine.open_stream(Some(0), None).await.unwrap();
+        assert!(matches!(
+            seen(&mut stream, 1).await.as_slice(),
+            [Seen::List(3, _)]
+        ));
+        // Ten changes to thread 1 overflow the live channel.
+        for i in 0..10 {
+            rename(&engine, 1, &format!("r{i}")).await;
+        }
+        assert_eq!(seen(&mut stream, 1).await, [up(13, 1, "r9")]);
+        create(&engine, 1).await;
+        assert_eq!(seen(&mut stream, 1).await, [up(14, 4, "t0")]);
+    }
+}

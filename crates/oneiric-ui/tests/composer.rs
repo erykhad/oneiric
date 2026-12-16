@@ -12,7 +12,7 @@ use gpui::{
     Bounds, Entity, Pixels, Role, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
     point, px,
 };
-use oneiric_protocol::{ServerMessage, WireCommand, WireEvent};
+use oneiric_protocol::{WireCommand, WireThread};
 use oneiric_ui::elements::{ElementRegistry, selector};
 use oneiric_ui::test_support::{click, composer_text, open, status_label};
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, SubmissionId, ThreadListModel};
@@ -77,15 +77,12 @@ fn the_row_appears_when_the_daemon_event_arrives(cx: &mut TestAppContext) {
 
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
-            let message = ServerMessage::Event {
-                seq: 1,
-                event: WireEvent::ThreadCreated {
-                    thread_id: 1,
-                    title: "Fix login".into(),
-                    created_at_ms: 0,
-                },
+            let thread = WireThread {
+                thread_id: 1,
+                title: "Fix login".into(),
+                created_at_ms: 0,
             };
-            view.apply(&message, cx);
+            view.upsert(&thread, cx);
         });
     });
     cx.run_until_parked();
@@ -187,7 +184,7 @@ fn a_row_scrolled_under_the_list_edge_is_recorded_by_its_visible_part(cx: &mut T
     // A click aims at the centre of the recorded bounds, so they must be the
     // part of the row that is visible, not its full layout bounds.
     let (_view, _recorder, cx) = open(cx, ThreadListModel::fixture(100));
-    let before = recorded_bounds(cx, "thread-row-1").unwrap();
+    let before = recorded_bounds(cx, &selector::thread_row(1)).unwrap();
     let list_top = before.origin.y;
 
     cx.simulate_event(ScrollEvent {
@@ -198,7 +195,7 @@ fn a_row_scrolled_under_the_list_edge_is_recorded_by_its_visible_part(cx: &mut T
 
     let full = cx.debug_bounds("thread-row-1").unwrap();
     assert!(full.origin.y < list_top, "row 1 is not clipped: {full:?}");
-    let visible = recorded_bounds(cx, "thread-row-1").unwrap();
+    let visible = recorded_bounds(cx, &selector::thread_row(1)).unwrap();
     assert_eq!(visible.origin.y, list_top);
     assert_eq!(visible.bottom(), full.bottom());
     assert_eq!(visible.size.width, full.size.width);

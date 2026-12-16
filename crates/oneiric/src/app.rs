@@ -7,7 +7,7 @@ use gpui::{
     Subscription, Task, Window,
 };
 use oneiric_ui::elements::frame_root;
-use oneiric_ui::view_model::{CommandOutcome, ThreadListModel};
+use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, ThreadListModel};
 use oneiric_ui::views::{ThreadListEvent, ThreadListView};
 
 use crate::connection::{CommandSender, Connection, Update};
@@ -54,8 +54,13 @@ impl AppView {
 
     fn apply(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         self.thread_list.update(cx, |view, cx| match update {
-            Update::Message(message) => view.apply(&message, cx),
-            Update::Status(status) => view.set_status(status, cx),
+            Update::Connecting => view.set_status(ConnectionStatus::Connecting, cx),
+            Update::Connected { reset } => view.connected(reset, cx),
+            Update::Disconnected(reason) => {
+                view.set_status(ConnectionStatus::Disconnected(reason), cx);
+            }
+            Update::ThreadList(threads) => view.show_threads(&threads, cx),
+            Update::ThreadUpserted(thread) => view.upsert(&thread, cx),
             Update::Outcome(id, outcome) => view.command_outcome(id, outcome, window, cx),
         });
     }

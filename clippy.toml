@@ -11,6 +11,6 @@ disallowed-methods = [
 # that allow lifts only this rule. (Built binaries need no lint: Cargo sets
 # CARGO_BIN_EXE_* only for tests/, so env! fails to compile anywhere else.)
 disallowed-types = [
-  { path = "oneiric_test_support::TestDaemon", reason = "a test that starts a daemon belongs in the crate's tests/ directory (AGENTS.md, Tests)" },
+  { path = "oneiric_server::test_support::TestDaemon", reason = "a test that starts a daemon belongs in the crate's tests/ directory (AGENTS.md, Tests)" },
   { path = "oneiric::test_support::Daemon", reason = "a test that starts a daemon belongs in the crate's tests/ directory (AGENTS.md, Tests)" },
 ]

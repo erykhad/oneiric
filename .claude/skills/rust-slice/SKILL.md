@@ -17,7 +17,7 @@ more than one, stop and split it.
    expect. A test that passes before the change proves nothing.
    - Domain rules: unit test in `oneiric-core` against `decide`/`apply`.
    - Anything a client can observe: a protocol-boundary test in
-     `crates/oneiric-client/tests/` using `oneiric_test_support::TestDaemon`.
+     `crates/oneiric-client/tests/` using `oneiric_server::test_support::TestDaemon`.
    - UI: a view-model test in `oneiric-ui`, then `just gallery <component>`.
 3. **Green.** Make it pass with the smallest change. Use `cargo check -p <crate>`
    as the inner loop; it is much faster than a test run.

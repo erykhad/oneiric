@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
 use gpui_component::Root;
-use oneiric_client::{Client, Resume};
-use oneiric_protocol::{ServerMessage, WireEvent};
-use oneiric_test_support::TestDaemon;
+use oneiric_client::{Client, Incoming, Resume};
+use oneiric_protocol::{ServerMessage, WireThread};
+use oneiric_server::test_support::TestDaemon;
 use oneiric_ui::view_model::ConnectionStatus;
 use oneiric_ui::views::ThreadListView;
 
@@ -48,19 +48,19 @@ impl Daemon {
         self.daemon.url()
     }
 
-    /// Every event in the daemon's log, read by a separate client.
-    pub fn events(&self) -> Vec<WireEvent> {
+    /// The daemon's thread list, read by a separate client.
+    pub fn threads(&self) -> Vec<WireThread> {
         self.runtime.block_on(async {
-            let (mut client, welcome) = Client::connect(&self.url(), "check", Resume::FromStart)
+            let (mut client, _) = Client::<()>::connect(&self.url(), "check", Resume::FromStart)
                 .await
                 .unwrap();
-            let mut events = Vec::new();
-            while (events.len() as u64) < welcome.latest_seq {
-                if let ServerMessage::Event { event, .. } = client.next_message().await.unwrap() {
-                    events.push(event);
+            loop {
+                if let Incoming::Message(ServerMessage::ThreadList { threads, .. }) =
+                    client.next_message().await.unwrap()
+                {
+                    return threads;
                 }
             }
-            events
         })
     }
 }

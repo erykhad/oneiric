@@ -9,7 +9,7 @@
 //! against the live window, one request at a time: clicks and keystrokes go
 //! through [`driver`], i.e. GPUI's real input dispatch, and screenshots come
 //! from `Window::render_to_image` (which GPUI gates behind `test-support`;
-//! this crate enables it through `oneiric-ui/capture`).
+//! this crate enables it on its own `gpui` dependency).
 //!
 //! A request carries a [`Ticket`]. The main thread starts an action only by
 //! claiming its ticket, and a caller that stops waiting (it timed out, or
@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use gpui::{AnyWindowHandle, App, AppContext as _, AsyncApp, WeakEntity};
-use oneiric_ui::view_model::{CommandNotice, ConnectionStatus};
+use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus};
 use oneiric_ui::views::ThreadListView;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -327,10 +327,11 @@ fn state_json(view: &ThreadListView, cx: &App) -> Value {
         }
     };
     let notice = match model.notice() {
-        None => Value::Null,
-        Some(CommandNotice::Rejected(reason)) => json!({ "rejected": reason }),
-        Some(CommandNotice::NotSent(reason)) => json!({ "not_sent": reason }),
-        Some(CommandNotice::MaybeNotSent(reason)) => json!({ "may_not_have_been_sent": reason }),
+        None | Some(CommandOutcome::Accepted) => Value::Null,
+        Some(CommandOutcome::Rejected(reason)) => json!({ "rejected": reason }),
+        Some(CommandOutcome::Failed(reason)) => json!({ "failed": reason }),
+        Some(CommandOutcome::NotSent(reason)) => json!({ "not_sent": reason }),
+        Some(CommandOutcome::Unknown(reason)) => json!({ "may_not_have_been_sent": reason }),
     };
     let threads: Vec<Value> = model
         .rows()

@@ -1,33 +1,48 @@
 //! Protocol-boundary tests: a real daemon in-process, a real client, real
 //! frames. The snapshots record what the daemon sends for each scenario.
+//!
+//! These assert `oneiric-server`'s and `oneiric-engine`'s behaviour (what
+//! the daemon sends, how it resumes) as much as this client's; they live
+//! here because they need a client on the other end.
 
 // Integration tests may start a real daemon (clippy.toml, disallowed-types).
 #![allow(clippy::disallowed_types)]
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used)]
 
-use oneiric_client::{Client, Resume};
+use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_protocol::{ServerMessage, WireCommand};
-use oneiric_test_support::TestDaemon;
+use oneiric_server::test_support::TestDaemon;
+
+/// What the daemon sent, when it is not a reply to a command.
+fn message(incoming: Incoming<()>) -> ServerMessage {
+    match incoming {
+        Incoming::Message(message) => message,
+        Incoming::Reply((), reply) => panic!("expected a message, got the reply {reply:?}"),
+    }
+}
 
 async fn create_thread(daemon: &TestDaemon, title: &str) {
     let (mut client, _) = Client::connect(&daemon.url(), "writer", Resume::LiveOnly)
         .await
         .unwrap();
     client
-        .send_command(WireCommand::CreateThread {
-            title: title.into(),
-        })
+        .send_command(
+            WireCommand::CreateThread {
+                title: title.into(),
+            },
+            (),
+        )
         .await
         .unwrap();
     while !matches!(
         client.next_message().await.unwrap(),
-        ServerMessage::Accepted { .. }
+        Incoming::Reply((), Reply::Accepted)
     ) {}
 }
 
 #[tokio::test]
-async fn daemon_creates_a_thread_and_streams_the_event() {
+async fn daemon_creates_a_thread_and_streams_its_row() {
     let daemon = TestDaemon::start().await;
     let (mut client, welcome) = Client::connect(&daemon.url(), "test", Resume::LiveOnly)
         .await
@@ -36,19 +51,28 @@ async fn daemon_creates_a_thread_and_streams_the_event() {
     assert!(!welcome.reset);
 
     client
-        .send_command(WireCommand::CreateThread {
-            title: "Fix login".into(),
-        })
+        .send_command(
+            WireCommand::CreateThread {
+                title: "Fix login".into(),
+            },
+            (),
+        )
         .await
         .unwrap();
 
-    let mut messages = vec![
-        client.next_message().await.unwrap(),
-        client.next_message().await.unwrap(),
-    ];
-    // Live event and command reply race; order them for a stable snapshot.
-    messages.sort_by_key(|m| matches!(m, ServerMessage::Event { .. }));
-    insta::assert_json_snapshot!("create_thread", messages);
+    // The live event and the reply race.
+    let mut event = None;
+    let mut accepted = false;
+    while event.is_none() || !accepted {
+        match client.next_message().await.unwrap() {
+            Incoming::Reply((), reply) => {
+                assert_eq!(reply, Reply::Accepted);
+                accepted = true;
+            }
+            Incoming::Message(message) => event = Some(message),
+        }
+    }
+    insta::assert_json_snapshot!("create_thread", event.unwrap());
 }
 
 #[tokio::test]
@@ -58,14 +82,17 @@ async fn daemon_rejects_invalid_commands() {
         .await
         .unwrap();
     client
-        .send_command(WireCommand::CreateThread { title: " ".into() })
+        .send_command(WireCommand::CreateThread { title: " ".into() }, ())
         .await
         .unwrap();
-    insta::assert_json_snapshot!("reject_empty_title", client.next_message().await.unwrap());
+    assert_eq!(
+        client.next_message().await.unwrap(),
+        Incoming::Reply((), Reply::Rejected("thread title must not be empty".into()))
+    );
 }
 
 #[tokio::test]
-async fn daemon_replays_missed_events_on_resume() {
+async fn daemon_sends_what_changed_on_resume() {
     let daemon = TestDaemon::start().await;
 
     // First client sees thread 1, then disconnects.
@@ -73,14 +100,17 @@ async fn daemon_replays_missed_events_on_resume() {
         .await
         .unwrap();
     first
-        .send_command(WireCommand::CreateThread {
-            title: "one".into(),
-        })
+        .send_command(
+            WireCommand::CreateThread {
+                title: "one".into(),
+            },
+            (),
+        )
         .await
         .unwrap();
     while !matches!(
         first.next_message().await.unwrap(),
-        ServerMessage::Event { .. }
+        Incoming::Message(ServerMessage::ThreadUpserted { .. })
     ) {}
     let resume = first.resume_point();
     first.close().await.unwrap();
@@ -88,21 +118,27 @@ async fn daemon_replays_missed_events_on_resume() {
     // Meanwhile another client creates thread 2.
     create_thread(&daemon, "two").await;
 
-    // The first client reconnects and gets exactly what it missed.
+    // The first client reconnects and gets exactly what changed.
     let (mut resumed, welcome) = Client::connect(&daemon.url(), "first", resume)
         .await
         .unwrap();
     assert_eq!(welcome.latest_seq, 2);
     assert!(!welcome.reset);
     insta::assert_json_snapshot!(
-        "resume_replays_missed",
-        resumed.next_message().await.unwrap()
+        "resume_sends_what_changed",
+        message(resumed.next_message().await.unwrap())
     );
-    assert_eq!(resumed.last_seq, 2);
+    assert_eq!(
+        resumed.resume_point(),
+        Resume::After {
+            log_id: welcome.log_id,
+            seq: 2
+        }
+    );
 }
 
 #[tokio::test]
-async fn daemon_replays_the_whole_log_from_start() {
+async fn daemon_sends_the_whole_list_from_start() {
     let daemon = TestDaemon::start().await;
     create_thread(&daemon, "one").await;
     create_thread(&daemon, "two").await;
@@ -111,38 +147,50 @@ async fn daemon_replays_the_whole_log_from_start() {
         .await
         .unwrap();
     assert!(!welcome.reset);
-    let seqs = [
-        client.next_message().await.unwrap(),
-        client.next_message().await.unwrap(),
-    ]
-    .map(|m| match m {
-        ServerMessage::Event { seq, .. } => seq,
-        other => panic!("expected an event, got {other:?}"),
-    });
-    assert_eq!(seqs, [1, 2]);
+    match message(client.next_message().await.unwrap()) {
+        ServerMessage::ThreadList { seq, threads } => {
+            assert_eq!(seq, 2);
+            let titles: Vec<&str> = threads.iter().map(|t| t.title.as_str()).collect();
+            // Most recently changed first.
+            assert_eq!(titles, ["two", "one"]);
+        }
+        other => panic!("expected the thread list, got {other:?}"),
+    }
 }
 
 #[tokio::test]
 async fn daemon_resets_a_client_that_resumes_beyond_the_log() {
     // E.g. the state directory was wiped, or the last commits were lost.
     let daemon = TestDaemon::start().await;
-    let log_id = Client::connect(&daemon.url(), "probe", Resume::LiveOnly)
+    let log_id = Client::<()>::connect(&daemon.url(), "probe", Resume::LiveOnly)
         .await
         .unwrap()
         .1
         .log_id;
 
-    let (mut stale, welcome) =
-        Client::connect(&daemon.url(), "stale", Resume::After { log_id, seq: 5 })
-            .await
-            .unwrap();
+    let (mut stale, welcome) = Client::connect(
+        &daemon.url(),
+        "stale",
+        Resume::After {
+            log_id: log_id.clone(),
+            seq: 5,
+        },
+    )
+    .await
+    .unwrap();
     assert!(welcome.reset, "a resume point past the log must reset");
-    assert_eq!(stale.last_seq, 0);
+    assert_eq!(stale.resume_point(), Resume::After { log_id, seq: 0 });
 
+    match message(stale.next_message().await.unwrap()) {
+        ServerMessage::ThreadList { seq: 0, threads } => assert!(threads.is_empty()),
+        other => panic!("expected the empty thread list, got {other:?}"),
+    }
     create_thread(&daemon, "after reset").await;
-    match stale.next_message().await.unwrap() {
-        ServerMessage::Event { seq, .. } => assert_eq!(seq, 1),
-        other => panic!("expected event 1, got {other:?}"),
+    match message(stale.next_message().await.unwrap()) {
+        ServerMessage::ThreadUpserted { seq, thread } => {
+            assert_eq!((seq, thread.thread_id), (1, 1))
+        }
+        other => panic!("expected thread 1, got {other:?}"),
     }
 }
 
@@ -162,8 +210,37 @@ async fn daemon_resets_a_client_from_another_log() {
     .await
     .unwrap();
     assert!(welcome.reset, "a resume point from another log must reset");
-    match foreign.next_message().await.unwrap() {
-        ServerMessage::Event { seq, .. } => assert_eq!(seq, 1),
-        other => panic!("expected the full log from event 1, got {other:?}"),
+    match message(foreign.next_message().await.unwrap()) {
+        ServerMessage::ThreadList { seq, threads } => assert_eq!((seq, threads.len()), (1, 1)),
+        other => panic!("expected the whole thread list, got {other:?}"),
+    }
+}
+
+/// A command the state cannot commit is `failed`, not `rejected`: no rule
+/// refused it, nothing was committed, and sending it again may work.
+#[tokio::test]
+async fn daemon_reports_a_write_it_could_not_commit_as_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.sqlite");
+    drop(oneiric_store::Store::open(&db).unwrap());
+    oneiric_store::testing::refuse_appends(&db).unwrap();
+    let daemon = TestDaemon::start_with(oneiric_store::Store::open(&db).unwrap()).await;
+    let (mut client, _) = Client::connect(&daemon.url(), "test", Resume::LiveOnly)
+        .await
+        .unwrap();
+    client
+        .send_command(
+            WireCommand::CreateThread {
+                title: "Fix login".into(),
+            },
+            (),
+        )
+        .await
+        .unwrap();
+    match client.next_message().await.unwrap() {
+        Incoming::Reply((), Reply::Failed(reason)) => {
+            assert!(reason.contains("broken by a migration"), "{reason}");
+        }
+        other => panic!("expected failed, got {other:?}"),
     }
 }

@@ -11,19 +11,18 @@ pub use ids::{ThreadId, Timestamp};
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
-
 /// A request to change state. Commands may be rejected.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     CreateThread { title: String },
     RenameThread { thread_id: ThreadId, title: String },
 }
 
 /// A fact that happened. Events are never rejected once committed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+///
+/// How events are stored is `oneiric-store`'s, and how clients see them is
+/// the server's: neither follows these types' shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     ThreadCreated {
         thread_id: ThreadId,
@@ -34,6 +33,17 @@ pub enum Event {
         thread_id: ThreadId,
         title: String,
     },
+}
+
+impl Event {
+    /// The thread the event is about.
+    pub fn thread_id(&self) -> ThreadId {
+        match self {
+            Self::ThreadCreated { thread_id, .. } | Self::ThreadRenamed { thread_id, .. } => {
+                *thread_id
+            }
+        }
+    }
 }
 
 /// Inputs that would otherwise make [`decide`] impure.
@@ -52,12 +62,12 @@ pub enum DecideError {
 }
 
 /// Projection of all threads, rebuilt by folding events.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct State {
     pub threads: BTreeMap<ThreadId, Thread>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Thread {
     pub id: ThreadId,
     pub title: String,
@@ -200,19 +210,5 @@ mod tests {
             }
         }
         assert_eq!(state.threads[&ThreadId::new(1)].title, "Renamed");
-    }
-
-    #[test]
-    fn events_round_trip_through_json() {
-        let event = Event::ThreadRenamed {
-            thread_id: ThreadId::new(3),
-            title: "t".into(),
-        };
-        let json = serde_json::to_string(&event).unwrap();
-        assert_eq!(
-            json,
-            r#"{"type":"thread_renamed","thread_id":3,"title":"t"}"#
-        );
-        assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), event);
     }
 }

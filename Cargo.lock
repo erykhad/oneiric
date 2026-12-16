@@ -4486,7 +4486,7 @@ dependencies = [
  "oneiric",
  "oneiric-client",
  "oneiric-protocol",
- "oneiric-test-support",
+ "oneiric-server",
  "oneiric-ui",
  "serde_json",
  "thiserror 2.0.21",
@@ -4503,6 +4503,8 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "gpui",
+ "gpui-component",
+ "gpui_platform",
  "image",
  "oneiric",
  "oneiric-loopback",
@@ -4522,8 +4524,10 @@ dependencies = [
  "futures-util",
  "insta",
  "oneiric-protocol",
- "oneiric-test-support",
+ "oneiric-server",
+ "oneiric-store",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
@@ -4533,8 +4537,6 @@ dependencies = [
 name = "oneiric-core"
 version = "0.0.0"
 dependencies = [
- "serde",
- "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -4582,29 +4584,9 @@ name = "oneiric-protocol"
 version = "0.0.0"
 dependencies = [
  "insta",
- "oneiric-core",
  "schemars",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "oneiric-provider"
-version = "0.0.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "oneiric-provider-replay"
-version = "0.0.0"
-dependencies = [
- "oneiric-provider",
- "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -4644,17 +4626,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oneiric-test-support"
-version = "0.0.0"
-dependencies = [
- "oneiric-core",
- "oneiric-engine",
- "oneiric-server",
- "oneiric-store",
- "tokio",
-]
-
-[[package]]
 name = "oneiric-ui"
 version = "0.0.0"
 dependencies = [
@@ -4662,7 +4633,6 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui_platform",
- "image",
  "oneiric-protocol",
  "oneiric-ui",
  "rust-embed",

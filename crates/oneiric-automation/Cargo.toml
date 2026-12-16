@@ -10,15 +10,22 @@ publish.workspace = true
 name = "oneiric-dev"
 path = "src/bin/oneiric-dev.rs"
 
+[[bin]]
+name = "gallery"
+path = "src/bin/gallery.rs"
+
 [dependencies]
 axum.workspace = true
 base64 = "0.23.1"
-gpui.workspace = true
+# test-support: Window::render_to_image, for screenshots and the gallery
+# (Windows has no headless renderer, so a real window opens).
+gpui = { workspace = true, features = ["test-support"] }
+gpui-component.workspace = true
+gpui_platform = { workspace = true, features = ["test-support"] }
 image.workspace = true
 oneiric.workspace = true
 oneiric-loopback.workspace = true
-# capture: Window::render_to_image for screenshots (gpui test-support).
-oneiric-ui = { workspace = true, features = ["capture"] }
+oneiric-ui.workspace = true
 rmcp = { version = "=3.15.0", default-features = false, features = ["macros", "server", "transport-streamable-http-server", "base64"] }
 serde.workspace = true
 serde_json.workspace = true
