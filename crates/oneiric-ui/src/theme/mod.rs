@@ -3,17 +3,18 @@
 //! Two token sources, one theme file, one entry point:
 //!
 //! - gpui-component's [`Theme`] (read with `cx.theme()`) holds the base
-//!   colours its primitives draw with. It loads from the `colors` and
-//!   `highlight` sections of `oneiric.json` through [`ThemeRegistry`].
+//!   colours its primitives draw with, and the UI and code font families.
+//!   It loads from the `colors`, `highlight` and `font` keys of
+//!   `oneiric.json`, in gpui-component's own theme format.
 //! - [`OneiricColors`] (read with [`ActiveColors::colors`], `cx.colors()`)
 //!   holds the rest of the design system's tokens, by the design system's
 //!   names: surfaces, text tones, state and diff colours, agent colours. It
 //!   loads from the `oneiric` section of the same theme in the same file.
 //!
-//! [`init`] sets both together, registers the bundled fonts and puts their
-//! families on the theme. Components take a [`Color`] and the size enums,
-//! never an `Hsla` or pixels; nothing outside this module writes a colour
-//! literal (a test enforces it).
+//! [`init`] registers the bundled fonts and sets both token sources from one
+//! parse of the file. Components take a [`Color`] and the size enums, never
+//! an `Hsla` or pixels; nothing outside this module writes a colour literal
+//! (a test in `tests/` enforces it).
 //!
 //! oneiric is dark-only: there is one theme. gpui-component keeps a light
 //! and a dark slot and switches between them on [`Theme::change`]; both
@@ -21,151 +22,224 @@
 
 mod color;
 mod elevation;
-mod fonts;
-#[cfg(test)]
-mod literals;
 pub mod preview;
 mod size;
 
 pub use color::Color;
-pub use elevation::{Elevation, dialog_shadow};
-pub use fonts::{CODE_FAMILY, UI_FAMILY, tabular_figures};
-pub use size::{BarHeight, ControlSize, HEADING_WEIGHT, IconSize, Radius, RowHeight, TextSize};
+pub use elevation::Elevation;
+pub use size::{
+    BarHeight, ControlSize, ControlSized, HEADING_WEIGHT, IconSize, Radius, RowHeight,
+    StyledTypography, TextSize, tabular_figures,
+};
 
-use gpui::{App, Global, Hsla, Rgba, SharedString, Styled, px};
-use gpui_component::{ActiveTheme as _, Theme, ThemeRegistry};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use gpui::{App, Global, Hsla, Rgba, SharedString};
+use gpui_component::{Theme, ThemeConfig};
 use serde::Deserialize;
 
-use crate::view_model::AgentKind;
+use crate::assets::Assets;
+use crate::view_model::{AgentKind, Tone};
 
-/// The bundled theme file: a gpui-component theme set whose themes also
-/// carry an `oneiric` section.
+/// The bundled theme file: a gpui-component theme set whose theme also
+/// carries an `oneiric` section.
 const THEME_FILE: &str = include_str!("oneiric.json");
 
-/// The name of the one theme in the bundled theme file.
-pub const THEME_NAME: &str = "Oneiric";
+/// The name of the one theme in [`THEME_FILE`].
+const THEME_NAME: &str = "Oneiric";
 
-/// Why the theme could not be loaded. Both are bugs in what is bundled.
+/// Why the theme could not be loaded. Each is a bug in what is bundled.
 #[derive(Debug, thiserror::Error)]
 pub enum ThemeError {
-    #[error("the bundled theme file is invalid: {0}")]
-    Invalid(String),
-    #[error("the bundled fonts could not be registered: {0}")]
-    Fonts(String),
+    #[error("the bundled theme file is invalid")]
+    Invalid(#[from] serde_json::Error),
+    #[error("the bundled theme file has no theme named {THEME_NAME:?}")]
+    Missing,
+    #[error("the bundled fonts could not be registered")]
+    Fonts(#[source] anyhow::Error),
 }
 
-/// The design system's colour tokens beyond gpui-component's set, for one
-/// theme. Names follow Zed where Zed has one.
-/// Hues appear only for state.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OneiricColors {
-    // Surfaces and borders.
-    /// Behind the app: the window border, the scrim's base.
-    pub window_background: Hsla,
-    /// Every pane.
-    pub background: Hsla,
-    /// Cards and overlays.
-    pub surface_raised: Hsla,
-    /// Inputs, the search trigger, banners, label chips, the selected run.
-    pub element_background: Hsla,
-    /// A selected row, an active pill tab, a secondary button.
-    pub element_selected: Hsla,
-    /// Hover, the highlighted palette option.
-    pub element_hover: Hsla,
-    /// A primary (filled) button.
-    pub element_filled: Hsla,
-    /// A switch that is off, a quote rule.
-    pub element_track: Hsla,
-    /// Pane dividers, toolbar bottoms.
-    pub border: Hsla,
-    /// Card borders.
-    pub border_variant: Hsla,
-    /// Chips, the overlay border, menu separators.
-    pub border_strong: Hsla,
+/// One colour token: the group it is shown under, its name and its value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    pub group: &'static str,
+    pub name: SharedString,
+    pub value: Hsla,
+}
 
-    // Text, strongest first.
-    /// Text on a destructive (`danger_filled`) button: white, 5.1:1.
-    pub text_on_filled: Hsla,
-    /// Text on filled neutral buttons.
-    pub text_strong: Hsla,
-    /// Default text.
-    pub text: Hsla,
-    /// Code in diffs.
-    pub text_code: Hsla,
-    /// Secondary rows, plan steps still to do.
-    pub text_secondary: Hsla,
-    /// Folder icons, key hints on buttons.
-    pub icon: Hsla,
-    /// Meta, counts, captions, placeholders.
-    pub text_muted: Hsla,
-    /// Line numbers, hunk markers.
-    pub text_gutter: Hsla,
-    /// Disabled controls, idle rings, file icons. Never body text.
-    pub text_disabled: Hsla,
-    /// The `·` in meta lines.
-    pub separator: Hsla,
+/// Declares [`OneiricColors`] and [`OneiricColors::tokens`] from one list,
+/// so the struct, the token sheet and the tests cannot disagree on which
+/// tokens exist.
+macro_rules! colour_tokens {
+    ($( $group:literal { $( $(#[doc = $doc:literal])* $name:ident ),+ $(,)? } )+) => {
+        /// The design system's colour tokens beyond gpui-component's set.
+        /// Names follow Zed where Zed has one. Hues appear only for state.
+        #[derive(Debug, Clone, PartialEq, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct OneiricColors {
+            $( $( $(#[doc = $doc])* pub $name: Hsla, )+ )+
+            /// Each agent's glyph colour, from the provider's brand
+            /// guidelines.
+            pub agent: AgentColors,
+        }
 
-    // State.
-    /// Links, running, focus, the selected diff line.
-    pub accent: Hsla,
-    pub accent_hover: Hsla,
-    pub accent_background: Hsla,
-    pub info: Hsla,
-    pub info_background: Hsla,
-    /// A switch's track when on.
-    pub switch_on: Hsla,
-    /// Passed, an open PR.
-    pub success: Hsla,
-    /// Behind a success pill.
-    pub success_background: Hsla,
-    /// Added lines, `+N`.
-    pub added: Hsla,
-    /// Behind an added diff line.
-    pub added_background: Hsla,
-    /// Gutter numbers on added lines.
-    pub added_gutter: Hsla,
-    /// Failed, CI failing.
-    pub error: Hsla,
-    pub error_background: Hsla,
-    /// Deleted lines, `−N`.
-    pub deleted: Hsla,
-    pub deleted_background: Hsla,
-    /// Gutter numbers on deleted lines.
-    pub deleted_gutter: Hsla,
-    /// A destructive dialog button.
-    pub danger_filled: Hsla,
-    /// Needs you, in progress.
-    pub warning: Hsla,
-    /// Modified, local commits.
-    pub modified: Hsla,
-    /// A merged PR.
-    pub merged: Hsla,
-    /// Behind modal overlays.
-    pub scrim: Hsla,
-    /// The shadow an overlay casts.
-    pub shadow_overlay: Hsla,
-    /// The shadow a dialog casts.
-    pub shadow_dialog: Hsla,
+        impl OneiricColors {
+            /// Every colour token, in declaration order, agents last.
+            pub fn tokens(&self) -> Vec<Token> {
+                let named = [ $( $( ($group, stringify!($name), self.$name), )+ )+ ];
+                named
+                    .into_iter()
+                    .map(|(group, name, value)| Token {
+                        group,
+                        name: SharedString::new_static(name),
+                        value,
+                    })
+                    .chain(AgentKind::ALL.map(|agent| Token {
+                        group: "Agents",
+                        name: format!("agent.{agent:?}").into(),
+                        value: self.agent.color(agent),
+                    }))
+                    .collect()
+            }
+        }
+    };
+}
 
-    /// Each agent's glyph colour, from the provider's brand guidelines.
-    pub agent: AgentColors,
+colour_tokens! {
+    "Surfaces and borders" {
+        /// Behind the app: the window border, the scrim's base.
+        window_background,
+        /// Every pane.
+        background,
+        /// Cards and overlays.
+        surface_raised,
+        /// Inputs, the search trigger, banners, label chips, the selected run.
+        element_background,
+        /// A selected row, an active pill tab, a secondary button.
+        element_selected,
+        /// Hover, the highlighted palette option.
+        element_hover,
+        /// A primary (filled) button.
+        element_filled,
+        /// A switch that is off, a quote rule.
+        element_track,
+        /// Pane dividers, toolbar bottoms.
+        border,
+        /// Card borders.
+        border_variant,
+        /// Chips, the overlay border, menu separators.
+        border_strong,
+    }
+    "Text" {
+        /// Text on a destructive (`danger_filled`) button: white, 5.1:1.
+        text_on_filled,
+        /// Text on filled neutral buttons.
+        text_strong,
+        /// Default text.
+        text,
+        /// Code in diffs.
+        text_code,
+        /// Secondary rows, plan steps still to do.
+        text_secondary,
+        /// Folder icons, key hints on buttons.
+        icon,
+        /// Meta, counts, captions, placeholders.
+        text_muted,
+        /// Line numbers, hunk markers.
+        text_gutter,
+        /// Disabled controls, idle rings, file icons. Never body text.
+        text_disabled,
+        /// The `·` in meta lines.
+        separator,
+    }
+    "State" {
+        /// Links, running, focus, the selected diff line.
+        accent,
+        accent_hover,
+        accent_background,
+        info,
+        info_background,
+        /// A switch's track when on.
+        switch_on,
+        /// Passed, an open PR.
+        success,
+        /// Behind a success pill.
+        success_background,
+        /// Added lines, `+N`.
+        added,
+        /// Behind an added diff line.
+        added_background,
+        /// Gutter numbers on added lines.
+        added_gutter,
+        /// Failed, CI failing.
+        error,
+        error_background,
+        /// Deleted lines, `−N`.
+        deleted,
+        deleted_background,
+        /// Gutter numbers on deleted lines.
+        deleted_gutter,
+        /// A destructive dialog button.
+        danger_filled,
+        /// Needs you, in progress.
+        warning,
+        /// Modified, local commits.
+        modified,
+        /// A merged PR.
+        merged,
+        /// Behind modal overlays.
+        scrim,
+        /// The shadow an overlay casts.
+        shadow_overlay,
+        /// The shadow a dialog casts.
+        shadow_dialog,
+    }
 }
 
 impl Global for OneiricColors {}
 
-/// The glyph colour of each [`AgentKind`].
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AgentColors {
-    pub claude_code: Hsla,
+impl OneiricColors {
+    /// The colour of `tone`: the one place a state becomes a hue.
+    pub fn tone(&self, tone: Tone) -> Hsla {
+        match tone {
+            Tone::Accent => self.accent,
+            Tone::Success => self.success,
+            Tone::Warning => self.warning,
+            Tone::Error => self.error,
+            Tone::Info => self.info,
+            Tone::Added => self.added,
+            Tone::Deleted => self.deleted,
+            Tone::Modified => self.modified,
+            Tone::Merged => self.merged,
+            Tone::Agent(agent) => self.agent.color(agent),
+        }
+    }
 }
+
+/// The glyph colour of each [`AgentKind`], keyed in the theme file by the
+/// agent's snake_case name. Loading fails if an agent has no colour.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(try_from = "HashMap<AgentKind, Hsla>")]
+pub struct AgentColors([Hsla; AgentKind::ALL.len()]);
 
 impl AgentColors {
     pub fn color(&self, agent: AgentKind) -> Hsla {
-        match agent {
-            AgentKind::ClaudeCode => self.claude_code,
+        self.0[agent as usize]
+    }
+}
+
+impl TryFrom<HashMap<AgentKind, Hsla>> for AgentColors {
+    type Error = String;
+
+    fn try_from(colors: HashMap<AgentKind, Hsla>) -> Result<Self, String> {
+        let mut by_agent = [Hsla::default(); AgentKind::ALL.len()];
+        for agent in AgentKind::ALL {
+            by_agent[agent as usize] = *colors
+                .get(&agent)
+                .ok_or_else(|| format!("no colour for agent {agent:?}"))?;
         }
+        Ok(Self(by_agent))
     }
 }
 
@@ -180,7 +254,7 @@ impl ActiveColors for App {
     }
 }
 
-/// The parts of the theme file this module reads itself.
+/// The theme file: gpui-component's theme config with an `oneiric` section.
 #[derive(Deserialize)]
 struct ThemeFile {
     themes: Vec<ThemeEntry>,
@@ -188,75 +262,38 @@ struct ThemeFile {
 
 #[derive(Deserialize)]
 struct ThemeEntry {
-    name: SharedString,
+    #[serde(flatten)]
+    config: ThemeConfig,
     oneiric: OneiricColors,
 }
 
-/// The `oneiric` section of the bundled theme.
-fn bundled() -> Result<OneiricColors, ThemeError> {
-    let file: ThemeFile =
-        serde_json::from_str(THEME_FILE).map_err(|err| ThemeError::Invalid(err.to_string()))?;
+/// The bundled theme, parsed once: gpui-component's part and ours.
+fn bundled() -> Result<(ThemeConfig, OneiricColors), ThemeError> {
+    let file: ThemeFile = serde_json::from_str(THEME_FILE)?;
     file.themes
         .into_iter()
-        .find(|theme| theme.name == THEME_NAME)
-        .map(|theme| theme.oneiric)
-        .ok_or_else(|| ThemeError::Invalid(format!("no theme named {THEME_NAME:?}")))
+        .find(|theme| theme.config.name == THEME_NAME)
+        .map(|theme| (theme.config, theme.oneiric))
+        .ok_or(ThemeError::Missing)
 }
 
-/// Load the oneiric theme into both token sources and register the bundled
-/// fonts. Call once, after `gpui_component::init`.
+/// Register the bundled fonts and load the oneiric theme into both token
+/// sources. Call once, after `gpui_component::init`.
 pub fn init(cx: &mut App) -> Result<(), ThemeError> {
-    let colors = bundled()?;
-    ThemeRegistry::global_mut(cx)
-        .load_themes_from_str(THEME_FILE)
-        .map_err(|err| ThemeError::Invalid(err.to_string()))?;
-    let config = ThemeRegistry::global(cx)
-        .themes()
-        .get(THEME_NAME)
-        .cloned()
-        .ok_or_else(|| ThemeError::Invalid(format!("no theme named {THEME_NAME:?}")))?;
+    Assets.load_fonts(cx).map_err(ThemeError::Fonts)?;
+    let (config, colors) = bundled()?;
+    let config = Rc::new(config);
     cx.set_global(colors);
     Theme::update(cx, |theme| {
         // Dark only: the light slot holds the same theme (see the module docs).
         theme.light_theme = config.clone();
         theme.apply_config(&config);
     });
-    fonts::register(cx)
+    Ok(())
 }
-
-/// Text and surface styles from the tokens, for any styled element.
-pub trait StyledTheme: Styled + Sized {
-    /// Size, line height, weight and family of `size`.
-    fn typography(self, size: TextSize, cx: &App) -> Self {
-        let theme = cx.theme();
-        let family = if size.is_mono() {
-            theme.mono_font_family.clone()
-        } else {
-            theme.font_family.clone()
-        };
-        self.font_family(family)
-            .text_size(size.size())
-            .line_height(size.line_height())
-            .font_weight(size.weight())
-    }
-
-    /// The background, border and shadow of `elevation`.
-    fn elevation(self, elevation: Elevation, cx: &App) -> Self {
-        let colors = cx.colors();
-        let styled = self
-            .bg(elevation.background(colors))
-            .shadow(elevation.shadow(colors));
-        match elevation.border(colors) {
-            Some(border) => styled.border(px(1.)).border_color(border),
-            None => styled,
-        }
-    }
-}
-
-impl<E: Styled> StyledTheme for E {}
 
 /// `color` as `#rrggbb`, or `#rrggbbaa` when it is not opaque.
-pub fn hex(color: Hsla) -> String {
+pub(crate) fn hex(color: Hsla) -> String {
     let Rgba { r, g, b, a } = Rgba::from(color);
     let byte = |channel: f32| (channel * 255.).round() as u8;
     let rgb = format!("#{:02x}{:02x}{:02x}", byte(r), byte(g), byte(b));
@@ -270,13 +307,13 @@ pub fn hex(color: Hsla) -> String {
 /// The bundled oneiric tokens, for tests.
 #[cfg(test)]
 pub(crate) fn bundled_colors() -> OneiricColors {
-    bundled().unwrap()
+    bundled().unwrap().1
 }
 
 #[cfg(test)]
 mod tests {
     use gpui::TestAppContext;
-    use gpui_component::ThemeMode;
+    use gpui_component::{ActiveTheme as _, ThemeMode};
 
     use super::*;
 
@@ -288,6 +325,43 @@ mod tests {
         assert_eq!(hex(colors.scrim), "#0a0a0c80");
     }
 
+    #[test]
+    fn token_names_are_unique() {
+        let tokens = bundled_colors().tokens();
+        for (index, token) in tokens.iter().enumerate() {
+            assert!(
+                !tokens[..index].iter().any(|t| t.name == token.name),
+                "{}",
+                token.name
+            );
+        }
+    }
+
+    /// Every state tone resolves to the token named after it, and every agent
+    /// to its own colour.
+    #[test]
+    fn every_tone_resolves_to_the_token_named_after_it() {
+        let colors = bundled_colors();
+        let tokens = colors.tokens();
+        for tone in Tone::all() {
+            let name = match tone {
+                Tone::Agent(agent) => format!("agent.{agent:?}"),
+                tone => format!("{tone:?}").to_lowercase(),
+            };
+            let token = tokens
+                .iter()
+                .find(|token| token.name.as_ref() == name)
+                .unwrap_or_else(|| panic!("no token {name}"));
+            assert_eq!(colors.tone(tone), token.value, "{tone:?}");
+        }
+    }
+
+    #[test]
+    fn an_agent_without_a_colour_does_not_load() {
+        let colors: Result<AgentColors, _> = serde_json::from_str("{}");
+        assert!(colors.is_err());
+    }
+
     #[gpui::test]
     fn init_loads_the_theme_into_both_token_sources(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -295,6 +369,8 @@ mod tests {
             let theme = cx.theme();
             assert!(theme.is_dark());
             assert_eq!(theme.theme_name().as_ref(), THEME_NAME);
+            assert_eq!(theme.font_family.as_ref(), "IBM Plex Sans");
+            assert_eq!(theme.mono_font_family.as_ref(), "Lilex");
             assert_eq!(cx.colors(), &bundled_colors());
         });
     }
@@ -311,6 +387,43 @@ mod tests {
             assert!(theme.is_dark());
             assert_eq!(theme.theme_name().as_ref(), THEME_NAME);
             assert_eq!(theme.background, background);
+        });
+    }
+
+    /// gpui-component's `Switch` draws its "on" track in `primary`, and a
+    /// filled (`.primary()`) button reads the separate `button.primary.*`
+    /// slots. So `primary` is `switch_on` and the button slots stay neutral.
+    #[gpui::test]
+    fn switches_are_on_in_switch_on_and_filled_buttons_stay_neutral(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::init(cx).unwrap();
+            let (theme, colors) = (cx.theme(), cx.colors());
+            assert_eq!(hex(theme.tokens.primary.color), hex(colors.switch_on));
+            let button = [
+                (
+                    "button.primary",
+                    theme.button_primary,
+                    colors.element_filled,
+                ),
+                (
+                    "button.primary.hover",
+                    theme.button_primary_hover,
+                    colors.element_track,
+                ),
+                (
+                    "button.primary.active",
+                    theme.button_primary_active,
+                    colors.element_selected,
+                ),
+                (
+                    "button.primary.foreground",
+                    theme.button_primary_foreground,
+                    colors.text_strong,
+                ),
+            ];
+            for (name, theirs, ours) in button {
+                assert_eq!(hex(theirs), hex(ours), "{name}");
+            }
         });
     }
 
@@ -339,7 +452,7 @@ mod tests {
                     colors.text_muted,
                 ),
                 ("accent", theme.accent, colors.element_hover),
-                ("primary", theme.primary, colors.element_filled),
+                ("primary", theme.primary, colors.switch_on),
                 (
                     "primary.foreground",
                     theme.primary_foreground,
@@ -348,7 +461,36 @@ mod tests {
                 ("secondary", theme.secondary, colors.element_selected),
                 ("popover", theme.popover, colors.surface_raised),
                 ("list.hover", theme.list_hover, colors.element_hover),
+                (
+                    "list.active.border",
+                    theme.list_active_border,
+                    colors.element_selected,
+                ),
                 ("tab.active", theme.tab_active, colors.element_selected),
+                ("tab.foreground", theme.tab_foreground, colors.text_muted),
+                ("sidebar", theme.sidebar, colors.background),
+                ("sidebar.foreground", theme.sidebar_foreground, colors.text),
+                ("sidebar.border", theme.sidebar_border, colors.border),
+                (
+                    "sidebar.accent",
+                    theme.sidebar_accent,
+                    colors.element_selected,
+                ),
+                (
+                    "sidebar.accent.foreground",
+                    theme.sidebar_accent_foreground,
+                    colors.text,
+                ),
+                (
+                    "sidebar.primary",
+                    theme.sidebar_primary,
+                    colors.element_filled,
+                ),
+                (
+                    "sidebar.primary.foreground",
+                    theme.sidebar_primary_foreground,
+                    colors.text_strong,
+                ),
                 ("switch", theme.switch, colors.element_track),
                 ("danger", theme.danger, colors.danger_filled),
                 (
@@ -370,6 +512,38 @@ mod tests {
                 .collect();
             assert!(mismatches.is_empty(), "{mismatches:#?}");
         });
+    }
+
+    /// The `highlight` section's diff and status colours say what the
+    /// `oneiric` section says. Read from the file: this build of
+    /// gpui-component (no `tree-sitter` feature) compiles a stub highlighter
+    /// that loads only the syntax colours and ignores these keys.
+    #[test]
+    fn the_highlight_section_agrees_with_the_oneiric_tokens() {
+        let file: serde_json::Value = serde_json::from_str(THEME_FILE).unwrap();
+        let highlight = &file["themes"][0]["highlight"];
+        let c = bundled_colors();
+        let pairs = [
+            ("created", c.added),
+            ("deleted", c.deleted),
+            ("modified", c.modified),
+            ("error", c.error),
+            ("error.background", c.error_background),
+            ("warning", c.warning),
+            ("info", c.info),
+            ("info.background", c.info_background),
+            ("success", c.success),
+            ("success.background", c.success_background),
+            ("editor.background", c.background),
+            ("editor.foreground", c.text_code),
+            ("editor.line_number", c.text_gutter),
+        ];
+        let wrong: Vec<_> = pairs
+            .iter()
+            .filter(|(key, ours)| highlight[key].as_str() != Some(hex(*ours).as_str()))
+            .map(|(key, ours)| format!("{key}: {} != {}", highlight[key], hex(*ours)))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// gpui-component caps the fill of a selected list or table row at 20%

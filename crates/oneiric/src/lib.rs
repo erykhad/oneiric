@@ -13,6 +13,9 @@
 //!   `[dev-dependencies]`): the app against an in-process daemon in a GPUI
 //!   test window.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui::prelude::*;
 use gpui::{App, Bounds, Entity, Window, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
@@ -28,35 +31,53 @@ pub use app::AppView;
 /// Where the app connects unless told otherwise.
 pub const DEFAULT_DAEMON: &str = "ws://127.0.0.1:7878/ws";
 
+/// Why the app could not start.
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error("could not start the connection thread")]
+    Connection(#[from] std::io::Error),
+    #[error("could not start the UI")]
+    Ui(#[from] oneiric_ui::theme::ThemeError),
+}
+
 /// Run the desktop app until its window closes: start the connection thread
 /// to `daemon`, open the window with an [`AppView`] at its root, and call
-/// `on_window_open` once with the window and that view. Fails only if the
-/// connection thread cannot start.
+/// `on_window_open` once with the window and that view. Fails if the
+/// connection thread cannot start or the UI cannot initialise (then no
+/// window opens).
 pub fn run(
     daemon: String,
     on_window_open: impl FnOnce(&mut Window, Entity<AppView>, &mut App) + 'static,
-) -> std::io::Result<()> {
+) -> Result<(), RunError> {
     let connection = connection::start(daemon)?;
-    gpui_platform::application().run(move |cx: &mut App| {
-        if let Err(err) = oneiric_ui::init(cx) {
-            tracing::error!("cannot start the UI: {err}");
-            cx.quit();
-            return;
-        }
-        let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            move |window, cx| {
-                let app = cx.new(|cx| AppView::new(connection, window, cx));
-                on_window_open(window, app.clone(), cx);
-                cx.new(|cx| Root::new(app, window, cx))
-            },
-        )
-        .detach_and_log_err(cx);
-        cx.activate(true);
-    });
-    Ok(())
+    // The UI's init runs inside GPUI's event loop; its error comes out here.
+    let init_error = Rc::new(RefCell::new(None));
+    let init_error_in_loop = init_error.clone();
+    gpui_platform::application()
+        .with_assets(oneiric_ui::assets::Assets)
+        .run(move |cx: &mut App| {
+            if let Err(err) = oneiric_ui::init(cx) {
+                *init_error_in_loop.borrow_mut() = Some(err);
+                cx.quit();
+                return;
+            }
+            let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let app = cx.new(|cx| AppView::new(connection, window, cx));
+                    on_window_open(window, app.clone(), cx);
+                    cx.new(|cx| Root::new(app, window, cx))
+                },
+            )
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
+    match init_error.take() {
+        Some(err) => Err(err.into()),
+        None => Ok(()),
+    }
 }

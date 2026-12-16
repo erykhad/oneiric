@@ -45,8 +45,8 @@ impl Elevation {
         }
     }
 
-    /// The drop shadow: only overlays cast one (`0 12 32`). Dialogs cast the
-    /// deeper [`dialog_shadow`].
+    /// The drop shadow: only overlays cast one (`0 12 32` in
+    /// `shadow_overlay`; dialogs use `shadow_dialog`).
     pub fn shadow(self, colors: &OneiricColors) -> Vec<BoxShadow> {
         match self {
             Elevation::Overlay => {
@@ -55,11 +55,6 @@ impl Elevation {
             _ => Vec::new(),
         }
     }
-}
-
-/// The shadow of a dialog over the scrim (`0 20 48`).
-pub fn dialog_shadow(colors: &OneiricColors) -> Vec<BoxShadow> {
-    vec![BoxShadow::new(px(0.), px(20.), colors.shadow_dialog).blur_radius(px(48.))]
 }
 
 #[cfg(test)]

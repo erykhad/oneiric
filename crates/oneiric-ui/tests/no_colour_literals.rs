@@ -1,8 +1,12 @@
 //! Views never write a literal colour: every colour comes from the theme.
-//! This test reads the crate's sources and fails on a colour literal
-//! anywhere outside `src/theme/`: a call to gpui's `rgb(`, `rgba(` or
-//! `hsla(`, or a `#` hex colour (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`,
-//! the forms gpui parses).
+//! This test reads the crate's sources (`src/` and `tests/`) and fails on a
+//! colour literal anywhere outside `src/theme/`: a call to gpui's `rgb(`,
+//! `rgba(` or `hsla(`, or a `#` hex colour (`#rgb`, `#rgba`, `#rrggbb`,
+//! `#rrggbbaa`, the forms gpui parses). This file is skipped: its fixtures
+//! are colour literals.
+
+// Test helpers may panic on setup failure; clippy only exempts #[test] fns.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
 
@@ -98,6 +102,7 @@ fn ignores_what_only_looks_like_a_colour() {
 fn no_colour_literal_outside_the_theme() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let theme_dir = crate_dir.join("src").join("theme");
+    let this_file = crate_dir.join("tests").join("no_colour_literals.rs");
     let mut offences = Vec::new();
     for dir in ["src", "tests"] {
         let dir = crate_dir.join(dir);
@@ -105,7 +110,7 @@ fn no_colour_literal_outside_the_theme() {
             continue;
         }
         for path in files(&dir) {
-            if path.starts_with(&theme_dir) {
+            if path.starts_with(&theme_dir) || path == this_file {
                 continue;
             }
             let Ok(text) = std::fs::read_to_string(&path) else {

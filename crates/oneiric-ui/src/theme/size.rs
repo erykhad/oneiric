@@ -2,7 +2,10 @@
 //! one of these, never pixels (Zed's `LabelSize` idea). Spacing needs no enum
 //! of its own: it is gpui's `gap_*`/`p_*` scale at a 16px rem.
 
-use gpui::{FontWeight, Pixels, px};
+use std::sync::Arc;
+
+use gpui::{App, FontFeatures, FontWeight, Pixels, Styled, px};
+use gpui_component::{ActiveTheme as _, Sizable};
 
 /// A text style: size, line height, weight and family.
 ///
@@ -63,6 +66,33 @@ impl TextSize {
     }
 }
 
+/// Setting text in a [`TextSize`], like Zed's `StyledTypography`.
+pub trait StyledTypography: Styled + Sized {
+    /// The size, line height, weight and family (UI or code) of `size`.
+    fn typography(self, size: TextSize, cx: &App) -> Self {
+        let theme = cx.theme();
+        let family = if size.is_mono() {
+            theme.mono_font_family.clone()
+        } else {
+            theme.font_family.clone()
+        };
+        self.font_family(family)
+            .text_size(size.size())
+            .line_height(size.line_height())
+            .font_weight(size.weight())
+    }
+}
+
+impl<E: Styled> StyledTypography for E {}
+
+/// Tabular figures, for numbers that change or line up (diff stats, counts,
+/// times, line numbers): pass to `font_features`. IBM Plex Sans's figures
+/// are tabular already (it has no `tnum` feature); this keeps them so in any
+/// font that has one.
+pub fn tabular_figures() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
+}
+
 /// The height of a control. Maps onto gpui-component's `Size` (`.xsmall()`,
 /// `.small()`, …) where a primitive takes one.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -96,16 +126,32 @@ impl ControlSize {
     }
 }
 
+/// The gpui-component size tier whose padding and text size suit each
+/// control size: the tier whose own height (20, 24, 24, 32 for Button) is
+/// nearest. The height itself comes from [`ControlSize::height`], set by
+/// [`ControlSized::control_size`].
 impl From<ControlSize> for gpui_component::Size {
     fn from(size: ControlSize) -> Self {
         match size {
             ControlSize::XSmall => gpui_component::Size::XSmall,
-            ControlSize::Small => gpui_component::Size::Small,
-            ControlSize::Medium => gpui_component::Size::Medium,
-            ControlSize::Large => gpui_component::Size::Large,
+            ControlSize::Small | ControlSize::Medium => gpui_component::Size::Small,
+            ControlSize::Large => gpui_component::Size::Medium,
         }
     }
 }
+
+/// Sizing a gpui-component primitive (`Button`, `Input`, …) by
+/// [`ControlSize`]. gpui-component's own tiers are taller (a Medium button
+/// is 32, a Large input 44), and `Size::Size(px)` does not set a height, so
+/// this picks the tier for padding and text and then sets the height
+/// through `Styled`, which both primitives apply after their own sizing.
+pub trait ControlSized: Sizable + Styled {
+    fn control_size(self, size: ControlSize) -> Self {
+        self.with_size(size).h(size.height())
+    }
+}
+
+impl<T: Sizable + Styled> ControlSized for T {}
 
 /// The height of a list row.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -267,13 +313,85 @@ mod tests {
         assert_eq!(bars, [px(36.), px(30.)]);
     }
 
-    #[test]
-    fn control_sizes_map_onto_gpui_components_sizes() {
-        use gpui_component::Size;
-        let sizes = ControlSize::ALL.map(Size::from);
-        assert_eq!(
-            sizes,
-            [Size::XSmall, Size::Small, Size::Medium, Size::Large]
-        );
+    /// gpui-component's Button and Input, sized with [`ControlSized`] and
+    /// laid out in a test window, are as tall as their [`ControlSize`].
+    mod rendered {
+        use gpui::{
+            AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+            ParentElement as _, Render, TestAppContext, Window, div,
+        };
+        use gpui_component::Root;
+        use gpui_component::button::Button;
+        use gpui_component::input::{Input, InputState};
+
+        use super::*;
+
+        const BUTTONS: [&str; 4] = ["button-xs", "button-sm", "button-md", "button-lg"];
+        const INPUTS: [&str; 4] = ["input-xs", "input-sm", "input-md", "input-lg"];
+
+        struct Controls {
+            inputs: Vec<Entity<InputState>>,
+        }
+
+        impl Render for Controls {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let buttons = ControlSize::ALL.into_iter().zip(BUTTONS).map(|(size, id)| {
+                    div()
+                        .debug_selector(move || id.to_owned())
+                        .child(Button::new(id).label("Send").control_size(size))
+                });
+                let inputs = ControlSize::ALL
+                    .into_iter()
+                    .zip(INPUTS)
+                    .zip(&self.inputs)
+                    .map(|((size, id), input)| {
+                        div()
+                            .w(px(200.))
+                            .debug_selector(move || id.to_owned())
+                            .child(Input::new(input).control_size(size))
+                    });
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_2()
+                    .children(buttons)
+                    .children(inputs)
+            }
+        }
+
+        #[gpui::test]
+        fn buttons_and_inputs_are_as_tall_as_their_control_size(cx: &mut TestAppContext) {
+            cx.update(|cx| crate::init(cx).unwrap());
+            let (_, cx) = cx.add_window_view(|window, cx| {
+                let inputs = (0..INPUTS.len())
+                    .map(|_| cx.new(|cx| InputState::new(window, cx)))
+                    .collect();
+                let controls = cx.new(|_| Controls { inputs });
+                Root::new(controls, window, cx)
+            });
+            cx.run_until_parked();
+            let mut wrong = Vec::new();
+            for (size, (button, input)) in ControlSize::ALL
+                .into_iter()
+                .zip(BUTTONS.into_iter().zip(INPUTS))
+            {
+                for id in [button, input] {
+                    let height = cx
+                        .debug_bounds(id)
+                        .unwrap_or_else(|| panic!("{id}"))
+                        .size
+                        .height;
+                    if height != size.height() {
+                        wrong.push(format!("{id}: {height:?}, want {:?}", size.height()));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
     }
 }

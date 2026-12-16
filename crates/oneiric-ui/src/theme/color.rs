@@ -4,14 +4,13 @@
 use gpui::{App, Hsla};
 
 use super::{ActiveColors as _, OneiricColors};
-use crate::view_model::{AgentKind, Tone};
+use crate::view_model::Tone;
 
 /// A colour role, as in Zed's `ui::Color`. Components take a `Color`, never
-/// an `Hsla`, and resolve it with [`Color::hsla`] when they render, so a
-/// theme switch recolours them.
+/// an `Hsla`, and resolve it with [`Color::hsla`] when they render.
 ///
-/// The first five are text tones (hierarchy); the rest mean state and come
-/// from a view-model's [`Tone`] through `Color::from`.
+/// The text tones give hierarchy; every other colour is a state, a [`Tone`]
+/// from a view-model (`Color::from(tone)`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Color {
     #[default]
@@ -21,19 +20,20 @@ pub enum Color {
     /// Disabled controls and icons only, never body text (3.3:1).
     Disabled,
     Placeholder,
-    Accent,
-    Success,
-    Warning,
-    Error,
-    Info,
-    Added,
-    Deleted,
-    Modified,
-    Merged,
-    Agent(AgentKind),
+    /// A state's hue.
+    Tone(Tone),
 }
 
 impl Color {
+    /// The text tones, strongest first.
+    pub const TEXT: [Color; 5] = [
+        Color::Default,
+        Color::Secondary,
+        Color::Muted,
+        Color::Disabled,
+        Color::Placeholder,
+    ];
+
     /// This colour in the active theme.
     pub fn hsla(self, cx: &App) -> Hsla {
         cx.colors().color(self)
@@ -42,18 +42,7 @@ impl Color {
 
 impl From<Tone> for Color {
     fn from(tone: Tone) -> Self {
-        match tone {
-            Tone::Accent => Color::Accent,
-            Tone::Success => Color::Success,
-            Tone::Warning => Color::Warning,
-            Tone::Error => Color::Error,
-            Tone::Info => Color::Info,
-            Tone::Added => Color::Added,
-            Tone::Deleted => Color::Deleted,
-            Tone::Modified => Color::Modified,
-            Tone::Merged => Color::Merged,
-            Tone::Agent(agent) => Color::Agent(agent),
-        }
+        Color::Tone(tone)
     }
 }
 
@@ -66,16 +55,7 @@ impl OneiricColors {
             Color::Muted => self.text_muted,
             Color::Disabled => self.text_disabled,
             Color::Placeholder => self.text_muted,
-            Color::Accent => self.accent,
-            Color::Success => self.success,
-            Color::Warning => self.warning,
-            Color::Error => self.error,
-            Color::Info => self.info,
-            Color::Added => self.added,
-            Color::Deleted => self.deleted,
-            Color::Modified => self.modified,
-            Color::Merged => self.merged,
-            Color::Agent(agent) => self.agent.color(agent),
+            Color::Tone(tone) => self.tone(tone),
         }
     }
 }
@@ -83,65 +63,41 @@ impl OneiricColors {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::bundled_colors;
+    use crate::theme::{bundled_colors, hex};
+    use crate::view_model::AgentKind;
 
     #[test]
-    fn every_tone_becomes_the_colour_of_the_same_name() {
-        let pairs = [
-            (Tone::Accent, Color::Accent),
-            (Tone::Success, Color::Success),
-            (Tone::Warning, Color::Warning),
-            (Tone::Error, Color::Error),
-            (Tone::Info, Color::Info),
-            (Tone::Added, Color::Added),
-            (Tone::Deleted, Color::Deleted),
-            (Tone::Modified, Color::Modified),
-            (Tone::Merged, Color::Merged),
-            (
-                Tone::Agent(AgentKind::ClaudeCode),
-                Color::Agent(AgentKind::ClaudeCode),
-            ),
+    fn text_tones_resolve_to_their_tokens() {
+        let colors = bundled_colors();
+        let expected = [
+            colors.text,
+            colors.text_secondary,
+            colors.text_muted,
+            colors.text_disabled,
+            colors.text_muted,
         ];
-        for (tone, color) in pairs {
-            assert_eq!(Color::from(tone), color);
-        }
+        assert_eq!(Color::TEXT.map(|color| colors.color(color)), expected);
     }
 
     #[test]
-    fn colours_resolve_to_their_tokens() {
+    fn a_tone_is_its_own_colour() {
         let colors = bundled_colors();
-        let expected = [
-            (Color::Default, colors.text),
-            (Color::Secondary, colors.text_secondary),
-            (Color::Muted, colors.text_muted),
-            (Color::Disabled, colors.text_disabled),
-            (Color::Placeholder, colors.text_muted),
-            (Color::Accent, colors.accent),
-            (Color::Success, colors.success),
-            (Color::Warning, colors.warning),
-            (Color::Error, colors.error),
-            (Color::Info, colors.info),
-            (Color::Added, colors.added),
-            (Color::Deleted, colors.deleted),
-            (Color::Modified, colors.modified),
-            (Color::Merged, colors.merged),
-            (
-                Color::Agent(AgentKind::ClaudeCode),
-                colors.agent.claude_code,
-            ),
-        ];
-        for (color, value) in expected {
-            assert_eq!(colors.color(color), value, "{color:?}");
+        for tone in Tone::all() {
+            assert_eq!(
+                colors.color(Color::from(tone)),
+                colors.tone(tone),
+                "{tone:?}"
+            );
         }
     }
 
     #[test]
     fn state_colours_are_the_values_the_design_system_settled() {
         let colors = bundled_colors();
-        let hex = |color: Color| crate::theme::hex(colors.color(color));
-        assert_eq!(hex(Color::Error), "#d97f84");
-        assert_eq!(hex(Color::Accent), "#74ade8");
-        assert_eq!(hex(Color::Agent(AgentKind::ClaudeCode)), "#d97757");
-        assert_eq!(crate::theme::hex(colors.danger_filled), "#b84a51");
+        let hex_of = |tone: Tone| hex(colors.tone(tone));
+        assert_eq!(hex_of(Tone::Error), "#d97f84");
+        assert_eq!(hex_of(Tone::Accent), "#74ade8");
+        assert_eq!(hex_of(Tone::Agent(AgentKind::ClaudeCode)), "#d97757");
+        assert_eq!(hex(colors.danger_filled), "#b84a51");
     }
 }

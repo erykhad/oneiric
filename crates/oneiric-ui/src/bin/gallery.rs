@@ -98,43 +98,45 @@ fn main() {
         exit_with("--out needs `--features capture` (just gallery does this)");
     }
 
-    gpui_platform::application().run(move |cx: &mut App| {
-        if let Err(err) = oneiric_ui::init(cx) {
-            exit_with(&format!("cannot start the UI: {err}"));
-        }
-        let window_size = match component {
-            Component::ThreadList(..) => size(px(480.0), px(360.0)),
-            Component::Preview(_) => size(px(1280.0), px(980.0)),
-        };
-        let bounds = Bounds::centered(None, window_size, cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            move |window, cx| {
-                if let Some(path) = out {
-                    schedule_capture(window, path);
-                }
-                match component {
-                    Component::ThreadList(model, composer_text) => {
-                        let view = cx.new(|cx| {
-                            let mut view = ThreadListView::new(model, window, cx);
-                            view.set_composer_text(composer_text, window, cx);
-                            view
-                        });
-                        cx.new(|cx| Root::new(view, window, cx))
+    gpui_platform::application()
+        .with_assets(oneiric_ui::assets::Assets)
+        .run(move |cx: &mut App| {
+            if let Err(err) = oneiric_ui::init(cx) {
+                exit_with(&format!("cannot start the UI: {err}"));
+            }
+            let window_size = match component {
+                Component::ThreadList(..) => size(px(480.0), px(360.0)),
+                Component::Preview(_) => size(px(1280.0), px(980.0)),
+            };
+            let bounds = Bounds::centered(None, window_size, cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    if let Some(path) = out {
+                        schedule_capture(window, path);
                     }
-                    Component::Preview(preview) => {
-                        let view = cx.new(|_| Preview(preview));
-                        cx.new(|cx| Root::new(view, window, cx))
+                    match component {
+                        Component::ThreadList(model, composer_text) => {
+                            let view = cx.new(|cx| {
+                                let mut view = ThreadListView::new(model, window, cx);
+                                view.set_composer_text(composer_text, window, cx);
+                                view
+                            });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::Preview(preview) => {
+                            let view = cx.new(|_| Preview(preview));
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
                     }
-                }
-            },
-        )
-        .detach_and_log_err(cx);
-        cx.activate(true);
-    });
+                },
+            )
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
 }
 
 /// Capture two frames from now, so layout and text have settled.

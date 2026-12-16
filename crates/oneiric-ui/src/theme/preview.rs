@@ -1,28 +1,58 @@
 //! The token sheet: every token of the active theme side by side, for the
 //! gallery (`just gallery tokens`).
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Div, Hsla, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
+    AnyElement, App, Div, FontStyle, Hsla, IntoElement, ParentElement, SharedString, Styled,
+    Window, div, px,
 };
 use gpui_component::ActiveTheme as _;
 
 use super::{
-    ActiveColors as _, BarHeight, Color, ControlSize, Elevation, HEADING_WEIGHT, IconSize,
-    OneiricColors, Radius, RowHeight, StyledTheme as _, TextSize, hex,
+    ActiveColors as _, BarHeight, Color, ControlSize, Elevation, HEADING_WEIGHT, IconSize, Radius,
+    RowHeight, StyledTypography as _, TextSize, Token, hex, tabular_figures,
 };
-use crate::view_model::AgentKind;
+use crate::view_model::Tone;
 
-const SAMPLE: &str = "Wire the approval card to the daemon · 0123456789";
+const SAMPLE: &str = "Wire the approval card · 0123456789";
 
-/// Every token of the active theme: colours, text tones, the type scale,
-/// elevations, heights, radii and icon sizes.
+/// A group of at most this many tokens goes under the shortest column
+/// instead of taking a column of its own.
+const SHORT_GROUP: usize = 3;
+
+/// The syntax scopes the theme colours.
+const SYNTAX: [&str; 8] = [
+    "keyword", "function", "type", "string", "property", "variable", "number", "comment",
+];
+
+/// Every token of the active theme: colours, text tones, syntax, the type
+/// scale, elevations, heights, radii and icon sizes.
 pub fn tokens(_window: &mut Window, cx: &mut App) -> AnyElement {
     let colors = cx.colors();
-    let state = column(
-        "State",
-        state(colors).map(|(name, color)| swatch(name, color, cx)),
-        cx,
-    );
+    let tokens = colors.tokens();
+    // Columns of token groups, each with its token count.
+    let mut columns: Vec<(usize, Vec<Div>)> = Vec::new();
+    for (group, tokens) in token_groups(&tokens) {
+        let rows = tokens.iter().map(|token| match token.group {
+            "Text" => tone(token.name.clone(), token.value, cx),
+            _ => swatch(token.name.clone(), token.value, cx),
+        });
+        let section = column(group, rows, cx);
+        let shortest = columns.iter_mut().min_by_key(|(count, _)| *count);
+        match shortest {
+            Some((count, sections)) if tokens.len() <= SHORT_GROUP => {
+                *count += tokens.len();
+                sections.push(section);
+            }
+            _ => columns.push((tokens.len(), vec![section])),
+        }
+    }
+    let groups = columns.into_iter().map(|(_, sections)| stack(sections));
+    let roles = Color::TEXT
+        .into_iter()
+        .map(|color| (format!("{color:?}"), color))
+        .chain(Tone::all().map(|tone| (format!("{tone:?}"), Color::from(tone))))
+        .map(|(name, color)| tone(name.into(), color.hsla(cx), cx));
     div()
         .size_full()
         .flex()
@@ -33,108 +63,31 @@ pub fn tokens(_window: &mut Window, cx: &mut App) -> AnyElement {
         .text_color(colors.text)
         .child(
             row()
-                .child(column(
-                    "Surfaces and borders",
-                    surfaces(colors).map(|(name, color)| swatch(name, color, cx)),
-                    cx,
-                ))
-                .child(column(
-                    "Text",
-                    text(colors).map(|(name, color)| tone(name, color, cx)),
-                    cx,
-                ))
-                .child(state)
-                .child(stack([
-                    column(
-                        "Color",
-                        COLORS.map(|(name, color)| tone(name, color.hsla(cx), cx)),
-                        cx,
-                    ),
-                    icon_sizes(cx),
-                ]))
+                .children(groups)
+                .child(stack([column("Color", roles, cx), syntax(cx)]))
                 .child(stack([elevations(cx), radii(cx)])),
         )
-        .child(row().child(type_scale(cx)).child(heights(cx)))
+        .child(
+            row()
+                .child(type_scale(cx))
+                .child(figures(cx))
+                .child(heights(cx))
+                .child(icon_sizes(cx)),
+        )
         .into_any_element()
 }
 
-fn surfaces(c: &OneiricColors) -> [(&'static str, Hsla); 11] {
-    [
-        ("window_background", c.window_background),
-        ("background", c.background),
-        ("surface_raised", c.surface_raised),
-        ("element_background", c.element_background),
-        ("element_selected", c.element_selected),
-        ("element_hover", c.element_hover),
-        ("element_filled", c.element_filled),
-        ("element_track", c.element_track),
-        ("border", c.border),
-        ("border_variant", c.border_variant),
-        ("border_strong", c.border_strong),
-    ]
+/// `tokens` split into runs of one group, in order.
+fn token_groups(tokens: &[Token]) -> Vec<(&'static str, Vec<&Token>)> {
+    let mut groups: Vec<(&'static str, Vec<&Token>)> = Vec::new();
+    for token in tokens {
+        match groups.last_mut() {
+            Some((group, members)) if *group == token.group => members.push(token),
+            _ => groups.push((token.group, vec![token])),
+        }
+    }
+    groups
 }
-
-fn text(c: &OneiricColors) -> [(&'static str, Hsla); 10] {
-    [
-        ("text_on_filled", c.text_on_filled),
-        ("text_strong", c.text_strong),
-        ("text", c.text),
-        ("text_code", c.text_code),
-        ("text_secondary", c.text_secondary),
-        ("icon", c.icon),
-        ("text_muted", c.text_muted),
-        ("text_gutter", c.text_gutter),
-        ("text_disabled", c.text_disabled),
-        ("separator", c.separator),
-    ]
-}
-
-fn state(c: &OneiricColors) -> [(&'static str, Hsla); 24] {
-    [
-        ("accent", c.accent),
-        ("accent_hover", c.accent_hover),
-        ("accent_background", c.accent_background),
-        ("info", c.info),
-        ("info_background", c.info_background),
-        ("switch_on", c.switch_on),
-        ("success", c.success),
-        ("success_background", c.success_background),
-        ("added", c.added),
-        ("added_background", c.added_background),
-        ("added_gutter", c.added_gutter),
-        ("error", c.error),
-        ("error_background", c.error_background),
-        ("deleted", c.deleted),
-        ("deleted_background", c.deleted_background),
-        ("deleted_gutter", c.deleted_gutter),
-        ("danger_filled", c.danger_filled),
-        ("warning", c.warning),
-        ("modified", c.modified),
-        ("merged", c.merged),
-        ("scrim", c.scrim),
-        ("shadow_overlay", c.shadow_overlay),
-        ("shadow_dialog", c.shadow_dialog),
-        ("agent.claude_code", c.agent.claude_code),
-    ]
-}
-
-const COLORS: [(&str, Color); 15] = [
-    ("Default", Color::Default),
-    ("Secondary", Color::Secondary),
-    ("Muted", Color::Muted),
-    ("Disabled", Color::Disabled),
-    ("Placeholder", Color::Placeholder),
-    ("Accent", Color::Accent),
-    ("Success", Color::Success),
-    ("Warning", Color::Warning),
-    ("Error", Color::Error),
-    ("Info", Color::Info),
-    ("Added", Color::Added),
-    ("Deleted", Color::Deleted),
-    ("Modified", Color::Modified),
-    ("Merged", Color::Merged),
-    ("Agent(ClaudeCode)", Color::Agent(AgentKind::ClaudeCode)),
-];
 
 fn row() -> Div {
     div().flex().flex_row().items_start().gap_8()
@@ -170,7 +123,7 @@ fn label(text: impl Into<SharedString>, size: TextSize, color: Color, cx: &App) 
 }
 
 /// A colour chip, the token's name and its value.
-fn swatch(name: &'static str, color: Hsla, cx: &App) -> Div {
+fn swatch(name: SharedString, color: Hsla, cx: &App) -> Div {
     div()
         .flex()
         .flex_row()
@@ -190,7 +143,7 @@ fn swatch(name: &'static str, color: Hsla, cx: &App) -> Div {
 }
 
 /// Text set in a colour on the pane background, and its value.
-fn tone(name: &'static str, color: Hsla, cx: &App) -> Div {
+fn tone(name: SharedString, color: Hsla, cx: &App) -> Div {
     div()
         .flex()
         .flex_row()
@@ -204,6 +157,33 @@ fn tone(name: &'static str, color: Hsla, cx: &App) -> Div {
                 .child(name),
         )
         .child(label(hex(color), TextSize::CodeSmall, Color::Muted, cx))
+}
+
+/// The syntax colours, each scope set in its own colour and style.
+fn syntax(cx: &App) -> Div {
+    let highlight = cx.theme().highlight_theme.clone();
+    let scopes = SYNTAX.map(|scope| {
+        let style = highlight.style(scope).unwrap_or_default();
+        let color = style.color.unwrap_or(cx.colors().text_code);
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(140.))
+                    .typography(TextSize::Code, cx)
+                    .text_color(color)
+                    .when_some(style.font_style, |this, style| match style {
+                        FontStyle::Italic => this.italic(),
+                        _ => this,
+                    })
+                    .child(scope),
+            )
+            .child(label(hex(color), TextSize::CodeSmall, Color::Muted, cx))
+    });
+    column("Syntax", scopes, cx)
 }
 
 fn type_scale(cx: &App) -> Div {
@@ -253,20 +233,50 @@ fn type_scale(cx: &App) -> Div {
     ))
 }
 
+/// Numbers set with [`tabular_figures`], stacked so the digits line up.
+/// IBM Plex Sans has no `tnum` feature: its figures are tabular by design,
+/// and the feature keeps them so in any font that has one.
+fn figures(cx: &App) -> Div {
+    const NUMBERS: [&str; 3] = ["+111 −11", "+888 −88", "+101 −10"];
+    let lines = NUMBERS.map(|number| label(number, TextSize::Ui, Color::Default, cx));
+    column(
+        "Figures",
+        [
+            label(
+                "tabular (Plex default)",
+                TextSize::CodeSmall,
+                Color::Muted,
+                cx,
+            ),
+            div()
+                .flex()
+                .flex_col()
+                .font_features(tabular_figures())
+                .children(lines),
+        ],
+        cx,
+    )
+}
+
 fn elevations(cx: &App) -> Div {
+    let colors = cx.colors();
     let levels = Elevation::ALL.map(|level| {
-        div()
+        let surface = div()
             .w(px(120.))
             .h(px(52.))
             .p_2()
             .rounded(Radius::Lg.px())
-            .elevation(level, cx)
-            .child(label(
-                format!("{level:?}"),
-                TextSize::Ui,
-                Color::Default,
-                cx,
-            ))
+            .bg(level.background(colors))
+            .shadow(level.shadow(colors))
+            .when_some(level.border(colors), |this, border| {
+                this.border_1().border_color(border)
+            });
+        surface.child(label(
+            format!("{level:?}"),
+            TextSize::Ui,
+            Color::Default,
+            cx,
+        ))
     });
     // On the window background, so `Surface` stands out from it.
     let strip = div()
@@ -274,7 +284,7 @@ fn elevations(cx: &App) -> Div {
         .flex_col()
         .gap_3()
         .p_4()
-        .bg(cx.colors().window_background)
+        .bg(colors.window_background)
         .children(levels);
     column("Elevation", [strip], cx)
 }
