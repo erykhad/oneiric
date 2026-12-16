@@ -1,5 +1,9 @@
 //! Protocol-boundary tests: a real daemon in-process, a real client, real
 //! frames. The snapshots record what the daemon sends for each scenario.
+//!
+//! These assert `oneiric-server`'s and `oneiric-engine`'s behaviour (what
+//! the daemon sends, how it resumes) as much as this client's; they live
+//! here because they need a client on the other end.
 
 // Integration tests may start a real daemon (clippy.toml, disallowed-types).
 #![allow(clippy::disallowed_types)]

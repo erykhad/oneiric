@@ -105,7 +105,7 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
             (selector::STATUS_LINE, Role::Status),
             (selector::COMPOSER_INPUT, Role::TextInput),
             (selector::NEW_THREAD_BUTTON, Role::Button),
-            ("thread-row-1", Role::ListItem),
+            (selector::thread_row(1).as_str(), Role::ListItem),
         ]
     );
     assert_eq!(
@@ -133,7 +133,11 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
         .await
         .unwrap();
 
-    assert!(frame.find("thread-row-2").is_some(), "{:?}", frame.elements);
+    assert!(
+        frame.find(&selector::thread_row(2)).is_some(),
+        "{:?}",
+        frame.elements
+    );
 }
 
 #[gpui::test]

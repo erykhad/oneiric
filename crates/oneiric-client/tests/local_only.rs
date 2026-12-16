@@ -1,6 +1,9 @@
 //! The daemon must refuse connections a web page could make: browsers attach an
 //! `Origin` header to every WebSocket, and DNS rebinding arrives with a foreign
 //! `Host`. Loopback binding alone does not stop either.
+//!
+//! These assert `oneiric-server`'s behaviour (with `oneiric-loopback`'s
+//! policy); they live here because they need a client on the other end.
 
 // Integration tests may start a real daemon (clippy.toml, disallowed-types).
 #![allow(clippy::disallowed_types)]

@@ -33,9 +33,12 @@ a later iOS app are thin clients of its WebSocket protocol.
   forbids it: a dependency cycle; `just deny` keeps `rmcp` inside it), and the
   shipped crates carry no dev-only features or `cfg` branches, except test
   helpers behind a feature named exactly `test-support`, enabled only from
-  `[dev-dependencies]`.
+  `[dev-dependencies]`, and one deliberate exception: `oneiric-ui`'s element
+  registry records each frame's tags and bounds for the automation driver
+  only in builds with debug assertions (`elements.rs`), so release builds
+  skip the per-frame copies.
 - Clients talk to the daemon only through the protocol. Nothing but
-  `oneiric-server` and test support depends on `oneiric-engine`.
+  `oneiric-server` depends on `oneiric-engine`.
 - Behaviour belongs in the daemon. If a client would need logic the daemon
   could compute, compute it in the daemon and send the result as data.
 - Protocol changes are additive within a `PROTOCOL_VERSION`; anything else bumps

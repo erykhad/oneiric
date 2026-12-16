@@ -9,7 +9,7 @@
 //! against the live window, one request at a time: clicks and keystrokes go
 //! through [`driver`], i.e. GPUI's real input dispatch, and screenshots come
 //! from `Window::render_to_image` (which GPUI gates behind `test-support`;
-//! this crate enables it through `oneiric-ui/capture`).
+//! this crate enables it on its own `gpui` dependency).
 //!
 //! A request carries a [`Ticket`]. The main thread starts an action only by
 //! claiming its ticket, and a caller that stops waiting (it timed out, or

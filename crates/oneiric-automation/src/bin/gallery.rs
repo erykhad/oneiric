@@ -6,8 +6,10 @@
 //!             composer-typed, composer-rejected, composer-not-sent
 //! ```
 //!
-//! With `--out` (requires `--features capture`) the window is captured after
-//! it has rendered, saved as PNG, and the process exits.
+//! With `--out` the window is captured after it has rendered, saved as
+//! PNG, and the process exits. Capturing needs GPUI's `test-support`
+//! (`Window::render_to_image`), which this dev-only crate enables, so the
+//! shipped `oneiric-ui` carries no capture feature.
 
 use gpui::prelude::*;
 use gpui::{App, Bounds, WindowBounds, WindowOptions, px, size};
@@ -63,10 +65,6 @@ fn main() {
             "usage: gallery <component> [--out file.png]; components: {COMPONENTS}"
         ));
     };
-    if out.is_some() && !cfg!(feature = "capture") {
-        exit_with("--out needs `--features capture` (just gallery does this)");
-    }
-
     gpui_platform::application().run(move |cx: &mut App| {
         oneiric_ui::init(cx);
         let bounds = Bounds::centered(None, size(px(480.0), px(360.0)), cx);
@@ -93,7 +91,6 @@ fn main() {
 }
 
 /// Capture two frames from now, so layout and text have settled.
-#[cfg(feature = "capture")]
 fn schedule_capture(window: &mut gpui::Window, path: PathBuf) {
     window.on_next_frame(move |window, _cx| {
         window.on_next_frame(move |window, cx| {
@@ -113,9 +110,6 @@ fn schedule_capture(window: &mut gpui::Window, path: PathBuf) {
         });
     });
 }
-
-#[cfg(not(feature = "capture"))]
-fn schedule_capture(_window: &mut gpui::Window, _path: PathBuf) {}
 
 fn exit_with(message: &str) -> ! {
     eprintln!("{message}");

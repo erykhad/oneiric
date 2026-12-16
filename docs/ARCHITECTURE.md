@@ -29,9 +29,9 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the `oneiricd` binary; `TestDaemon` behind `test-support` | Decide anything itself |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
-| `oneiric-ui` | GPUI views, view-models, the `gallery` binary | Talk to the daemon directly |
+| `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging | Hold logic a view-model could, or anything dev-only |
-| `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev` binary | Be depended on by anything that ships |
+| `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev` and `gallery` binaries | Be depended on by anything that ships |
 | `oneiric-process` | Spawning, waiting for and killing processes | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, apply; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater: trial handshake files, atomic writes, the per-user state directory | Do network, archive or signature work |
@@ -258,8 +258,9 @@ Security rules:
   surface's output like any other untrusted local input.
 - Screenshot names are restricted to `[A-Za-z0-9_-]{1,64}`, so files land
   only in `.dev/shots/`.
-- It needs GPUI's `test-support` (for `render_to_image`), which the feature
-  enables through `oneiric-ui/capture`; normal builds stay without it.
+- It needs GPUI's `test-support` (for `render_to_image`), which this
+  dev-only crate enables on its own `gpui` dependency; `oneiric-ui` has no
+  capture feature, and a build of `oneiric` alone stays without it.
 
 ## Updates
 
