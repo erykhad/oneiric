@@ -33,6 +33,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub mod settings;
+
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Messages a client sends to the daemon.

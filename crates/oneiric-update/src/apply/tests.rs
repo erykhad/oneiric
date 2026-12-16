@@ -341,6 +341,7 @@ impl Fixture {
             to: v("0.2.0"),
             old_daemon_pid: Some(OLD_PID),
             state_dir: self.state_dir.clone(),
+            config_dir: None,
             listen: None,
             exit_timeout: Duration::from_secs(30),
             ready_timeout: Some(Duration::from_secs(20)),
@@ -500,6 +501,7 @@ fn the_trial_gets_the_daemon_options_its_log_a_trial_dir_and_its_run() {
     let mut f = Fixture::new();
     let mut request = f.request();
     request.listen = Some("127.0.0.1:9999".into());
+    request.config_dir = Some(f.state_dir.join("config"));
     apply(&f.root, &mut f.host, &request).unwrap();
     let run = last_update(&f.root).unwrap().unwrap().run;
     assert!(!run.is_empty());
@@ -507,6 +509,7 @@ fn the_trial_gets_the_daemon_options_its_log_a_trial_dir_and_its_run() {
         f.host.spawned[0].launch,
         DaemonLaunch {
             state_dir: f.state_dir.clone(),
+            config_dir: Some(f.state_dir.join("config")),
             listen: Some("127.0.0.1:9999".into()),
             log_file: Some(f.paths().log(&v("0.2.0"))),
             trial: Some(TrialLaunch {

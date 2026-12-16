@@ -28,6 +28,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-store` | The SQLite event log, its on-disk event format (pinned by a test) and every SQL statement, including snapshot and restore under the database lock | Know about the network or updates |
 | `oneiric-engine` | The orchestrator thread; command ordering; publishing; each client's resume stream (where it starts, what it missed, live changes) | Open sockets, depend on UI |
 | `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the `oneiricd` binary; `TestDaemon` behind `test-support` | Decide anything itself |
+| `oneiric-settings` | The daemon's `settings.json`: reading it as JSONC into `oneiric_protocol::settings::Settings`, a default for whatever it cannot use, and a problem for each (ADR 0005) | Know about the protocol's messages or the engine |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
@@ -35,7 +36,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev` and `gallery` binaries | Be depended on by anything that ships |
 | `oneiric-process` | Spawning, waiting for and killing processes | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
-| `oneiric-install` | What the daemon shares with the updater: the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state directory | Do network, archive or signature work, or read update records |
+| `oneiric-install` | What the daemon shares with the updater: the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
 
 Planned next, each arriving with the slice that needs it: `oneiric-provider`
 (the provider trait, canonical provider events and capabilities, shaped by

@@ -206,6 +206,9 @@ pub struct ApplyRequest {
     /// their version directory as working directory, so a relative path
     /// would name another database). The database is `state.sqlite` in it.
     pub state_dir: PathBuf,
+    /// The daemon's `--config-dir`, if not the default, as an absolute
+    /// path for the same reason.
+    pub config_dir: Option<PathBuf>,
     /// The daemon's `--listen`, if not the default.
     pub listen: Option<String>,
     /// How long to wait for the old daemon to exit and release the state.
@@ -593,6 +596,7 @@ impl<H: Host> Run<'_, H> {
     fn launch(&self, version: &Version, trial: Option<TrialLaunch>) -> DaemonLaunch {
         DaemonLaunch {
             state_dir: self.request.state_dir.clone(),
+            config_dir: self.request.config_dir.clone(),
             listen: self.request.listen.clone(),
             log_file: Some(self.paths.log(version)),
             trial,

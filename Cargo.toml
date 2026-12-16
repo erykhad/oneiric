@@ -22,6 +22,7 @@ oneiric = { path = "crates/oneiric" }
 oneiric-process = { path = "crates/oneiric-process" }
 oneiric-update = { path = "crates/oneiric-update" }
 oneiric-install = { path = "crates/oneiric-install" }
+oneiric-settings = { path = "crates/oneiric-settings" }
 
 # Third-party crates. Pin fast-moving UI crates exactly.
 anyhow = "1.0.105"
@@ -36,6 +37,7 @@ image = { version = "0.25.1", default-features = false, features = ["png"] }
 gpui-component = "=1.0.0"
 insta = { version = "1.49.0", features = ["json"] }
 jiff = { version = "1.1.1", default-features = false, features = ["std"] }
+jsonc-parser = { version = "0.34.2", features = ["serde"] }
 minisign = "=0.11.0"
 minisign-verify = "=0.3.2"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
@@ -43,6 +45,7 @@ schemars = "1.2.3"
 semver = "1.0.28"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+serde_path_to_error = "0.1.20"
 sha2 = "0.11.3"
 tempfile = "3.27.0"
 thiserror = "2.0.21"

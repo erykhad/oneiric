@@ -140,6 +140,7 @@ struct Setup {
     _dir: tempfile::TempDir,
     root: InstallRoot,
     state_dir: PathBuf,
+    config_dir: PathBuf,
     listen: String,
     old: Option<Child>,
 }
@@ -152,11 +153,15 @@ fn setup() -> Setup {
     install(&root, "0.2.0");
     root.activate(&v("0.1.0")).unwrap();
     let state_dir = dir.path().join("state");
+    // Installed daemons would read the user's own settings by default.
+    let config_dir = dir.path().join("config");
     let listen = free_port();
     let old = Spawn::background(root.program(&v("0.1.0"), DAEMON))
         .args([
             "--state-dir",
             state_dir.to_str().unwrap(),
+            "--config-dir",
+            config_dir.to_str().unwrap(),
             "--listen",
             &listen,
         ])
@@ -168,6 +173,7 @@ fn setup() -> Setup {
         _dir: dir,
         root,
         state_dir,
+        config_dir,
         listen,
         old: Some(old),
     }
@@ -180,6 +186,7 @@ impl Setup {
             to: v("0.2.0"),
             old_daemon_pid: Some(old_pid),
             state_dir: self.state_dir.clone(),
+            config_dir: Some(self.config_dir.clone()),
             listen: Some(self.listen.clone()),
             exit_timeout: PATIENCE,
             ready_timeout: Some(PATIENCE),

@@ -1,0 +1,43 @@
+---
+source: crates/oneiric-protocol/src/settings.rs
+expression: json_schema()
+---
+{
+  "$defs": {
+    "LogLevel": {
+      "description": "How much the daemon logs, least to most.",
+      "enum": [
+        "error",
+        "warn",
+        "info",
+        "debug",
+        "trace"
+      ],
+      "type": "string"
+    },
+    "LogSettings": {
+      "properties": {
+        "level": {
+          "$ref": "#/$defs/LogLevel",
+          "default": "info",
+          "description": "The most detailed records the daemon logs. `RUST_LOG`, when set,\nwins over this.",
+          "x-oneiric-scope": "machine"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Every setting, as all layers add up to.",
+  "properties": {
+    "log": {
+      "$ref": "#/$defs/LogSettings",
+      "default": {
+        "level": "info"
+      },
+      "description": "The daemon's log."
+    }
+  },
+  "title": "Settings",
+  "type": "object"
+}
