@@ -7,6 +7,10 @@
 //! falls back to its default. A file that does not parse at all gives every
 //! default; a setting whose value has the wrong type gives that setting its
 //! default and keeps the rest of the file.
+//!
+//! While the daemon runs, [`Watched`] reads the file again whenever it
+//! changes; a file that then cannot be used at all keeps the last good
+//! settings ([`reload`]).
 
 use std::fmt;
 use std::io;
@@ -16,6 +20,10 @@ use jsonc_parser::ParseOptions;
 use oneiric_protocol::settings::Settings;
 use serde_json::Value;
 use serde_path_to_error::Segment;
+
+mod watch;
+
+pub use watch::{Watched, reload};
 
 /// The settings file's name in the daemon's config directory.
 pub const FILE_NAME: &str = "settings.json";
@@ -39,6 +47,8 @@ pub enum Problem {
     /// One setting's value is not one it can take; that setting has its
     /// default.
     Invalid { key: String, message: String },
+    /// The file is read once and changes need a restart.
+    NotWatched(String),
 }
 
 impl fmt::Display for Problem {
@@ -47,6 +57,9 @@ impl fmt::Display for Problem {
             Self::Unreadable(message) => write!(f, "cannot read the file: {message}"),
             Self::Syntax(message) => write!(f, "{message}; using every default"),
             Self::Invalid { key, message } => write!(f, "`{key}`: {message}; using its default"),
+            Self::NotWatched(message) => {
+                write!(f, "{message}; changes take effect at the next start")
+            }
         }
     }
 }

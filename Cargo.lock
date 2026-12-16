@@ -4627,10 +4627,12 @@ name = "oneiric-settings"
 version = "0.0.0"
 dependencies = [
  "jsonc-parser",
+ "notify",
  "oneiric-protocol",
  "serde_json",
  "serde_path_to_error",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

@@ -4,8 +4,9 @@
 #![allow(clippy::unwrap_used)]
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use oneiric_process::Spawn;
+use oneiric_process::{Child, Spawn};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_oneiricd");
 
@@ -74,4 +75,63 @@ fn a_bad_setting_is_logged_and_the_daemon_carries_on() {
     assert!(log.contains("WARN"), "{log}");
     assert!(log.contains("log.level"), "{log}");
     assert!(log.contains("fenced"), "the daemon went on to start: {log}");
+}
+
+/// A daemon that is killed when the test ends, even by a failed assertion.
+struct Running(Option<Child>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            let _ = child.kill();
+        }
+    }
+}
+
+/// Wait until the log at `path` contains `text`, and return it.
+fn wait_for_log(path: &Path, text: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let log = std::fs::read_to_string(path).unwrap_or_default();
+        if log.contains(text) {
+            return log;
+        }
+        assert!(Instant::now() < deadline, "no {text:?} in: {log}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_running_daemon_follows_changes_to_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let settings = config.join("settings.json");
+    let log = dir.path().join("d.log");
+    let _daemon = Running(Some(
+        Spawn::background(DAEMON)
+            .args([
+                Path::new("--state-dir"),
+                &dir.path().join("state"),
+                Path::new("--config-dir"),
+                &config,
+                Path::new("--log-file"),
+                &log,
+                Path::new("--listen"),
+                Path::new("127.0.0.1:0"),
+            ])
+            .env_remove("RUST_LOG")
+            .start()
+            .unwrap(),
+    ));
+    let started = wait_for_log(&log, "oneiricd listening");
+    assert!(!started.contains("DEBUG"), "{started}");
+
+    std::fs::write(&settings, r#"{ "log": { "level": "debug" } }"#).unwrap();
+    wait_for_log(&log, "settings loaded");
+
+    // A broken file is reported, and the daemon keeps logging at debug.
+    std::fs::write(&settings, r#"{ "log": "#).unwrap();
+    let broken = wait_for_log(&log, "WARN");
+    assert!(broken.contains("line 1"), "{broken}");
 }
