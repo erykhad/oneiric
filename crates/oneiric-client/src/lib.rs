@@ -40,9 +40,9 @@ pub struct Client {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     next_request_id: u64,
     /// Identity of the daemon's event log, from the handshake.
-    pub log_id: String,
+    log_id: String,
     /// Sequence number of the newest event received.
-    pub last_seq: u64,
+    last_seq: u64,
 }
 
 /// What the daemon reported when the connection opened.

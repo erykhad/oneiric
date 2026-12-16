@@ -140,7 +140,10 @@ Every event log has a `log_id`, assigned when the database is created. A
 client sends the `log_id` and the last `seq` it saw in `hello`. The server
 subscribes to live events first, then replays the log after that `seq` in
 batches, then streams live events, skipping anything already sent. A lagging
-connection catches up from the store the same way.
+connection catches up from the store the same way. All of this is the
+engine's resume stream (`EngineHandle::open_stream`); the server only turns
+what it yields into frames. On shutdown (`serve_until`) the server closes
+every connection, and clients reconnect and resume.
 
 The server trusts a resume point only if it names its own log and does not run
 past the end of it. Otherwise (the state directory was wiped, the last commits

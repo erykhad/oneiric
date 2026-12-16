@@ -98,7 +98,13 @@ async fn daemon_replays_missed_events_on_resume() {
         "resume_replays_missed",
         resumed.next_message().await.unwrap()
     );
-    assert_eq!(resumed.last_seq, 2);
+    assert_eq!(
+        resumed.resume_point(),
+        Resume::After {
+            log_id: welcome.log_id,
+            seq: 2
+        }
+    );
 }
 
 #[tokio::test]
@@ -132,12 +138,18 @@ async fn daemon_resets_a_client_that_resumes_beyond_the_log() {
         .1
         .log_id;
 
-    let (mut stale, welcome) =
-        Client::connect(&daemon.url(), "stale", Resume::After { log_id, seq: 5 })
-            .await
-            .unwrap();
+    let (mut stale, welcome) = Client::connect(
+        &daemon.url(),
+        "stale",
+        Resume::After {
+            log_id: log_id.clone(),
+            seq: 5,
+        },
+    )
+    .await
+    .unwrap();
     assert!(welcome.reset, "a resume point past the log must reset");
-    assert_eq!(stale.last_seq, 0);
+    assert_eq!(stale.resume_point(), Resume::After { log_id, seq: 0 });
 
     create_thread(&daemon, "after reset").await;
     match stale.next_message().await.unwrap() {

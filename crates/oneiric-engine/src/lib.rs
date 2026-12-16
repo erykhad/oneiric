@@ -10,6 +10,13 @@
 //! decision or a transaction.
 //!
 //! The actor runs on a dedicated OS thread because SQLite calls block.
+//!
+//! Clients read the log through a resume stream ([`EngineHandle::open_stream`]),
+//! which decides where each client starts and yields every event once.
+
+mod resume;
+
+pub use resume::{Opened, ResumeStream};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -94,7 +101,7 @@ impl EngineHandle {
         self.call(Request::Execute { command, reply }, rx).await?
     }
 
-    pub async fn read_after(
+    pub(crate) async fn read_after(
         &self,
         after: u64,
         limit: usize,
@@ -111,14 +118,13 @@ impl EngineHandle {
         .await?
     }
 
-    pub async fn latest_seq(&self) -> Result<u64, EngineError> {
+    pub(crate) async fn latest_seq(&self) -> Result<u64, EngineError> {
         let (reply, rx) = oneshot::channel();
         self.call(Request::LatestSeq { reply }, rx).await?
     }
 
-    /// Live events committed after this call. Subscribe before reading the
-    /// backlog so nothing falls in the gap; deduplicate by `seq`.
-    pub fn subscribe(&self) -> broadcast::Receiver<CommittedEvent> {
+    /// Live events committed after this call.
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<CommittedEvent> {
         self.events.subscribe()
     }
 
@@ -131,12 +137,24 @@ impl EngineHandle {
     }
 }
 
+/// How many live events a stream may fall behind before it catches up
+/// from the store instead.
+const LIVE_CAPACITY: usize = 1_024;
+
 /// Start the engine thread. It stops when every handle is dropped.
 pub fn spawn(store: Store, clock: impl Clock) -> Result<EngineHandle, EngineError> {
+    spawn_with_capacity(store, clock, LIVE_CAPACITY)
+}
+
+fn spawn_with_capacity(
+    store: Store,
+    clock: impl Clock,
+    live_capacity: usize,
+) -> Result<EngineHandle, EngineError> {
     let state = store.load_state()?;
     let log_id: std::sync::Arc<str> = store.log_id().into();
     let (requests, mut rx) = mpsc::channel::<Request>(256);
-    let (events, _) = broadcast::channel(1_024);
+    let (events, _) = broadcast::channel(live_capacity);
     let publisher = events.clone();
 
     std::thread::Builder::new()
@@ -230,7 +248,7 @@ impl<C: Clock> Actor<C> {
 mod tests {
     use super::*;
 
-    struct FixedClock;
+    pub(crate) struct FixedClock;
 
     impl Clock for FixedClock {
         fn now(&self) -> Timestamp {
@@ -279,13 +297,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subscribers_receive_committed_events() {
+    async fn a_stream_receives_committed_events() {
         let engine = engine();
-        let mut live = engine.subscribe();
+        let (_, mut stream) = engine.open_stream(None, None).await.unwrap();
         engine
             .execute(Command::CreateThread { title: "x".into() })
             .await
             .unwrap();
-        assert_eq!(live.recv().await.unwrap().seq, 1);
+        assert_eq!(stream.next().await.unwrap().unwrap().seq, 1);
     }
 }

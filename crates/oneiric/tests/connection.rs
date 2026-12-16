@@ -215,3 +215,59 @@ async fn once_the_ui_drops_the_updates_sending_commands_fails() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// Wait for the next welcome; whether it resets.
+async fn welcomed(updates: &mut UnboundedReceiver<Update>) -> bool {
+    loop {
+        match next(updates).await {
+            Update::Message(ServerMessage::Welcome { reset, .. }) => return reset,
+            Update::Status(_) => {}
+            other => panic!("unexpected update before the welcome: {other:?}"),
+        }
+    }
+}
+
+/// Create a thread and return the sequence numbers of every event that
+/// arrives until it is accepted and its own event has come.
+async fn create_and_collect(connection: &mut connection::Connection, id: u64) -> Vec<u64> {
+    connection
+        .commands
+        .send(SubmissionId(id), create(&format!("thread {id}")))
+        .unwrap();
+    let (mut accepted, mut seqs) = (false, Vec::new());
+    while !(accepted && !seqs.is_empty()) {
+        match next(&mut connection.updates).await {
+            Update::Outcome(SubmissionId(got), CommandOutcome::Accepted) if got == id => {
+                accepted = true;
+            }
+            Update::Message(ServerMessage::Event { seq, .. }) => seqs.push(seq),
+            other => panic!("unexpected update {other:?}"),
+        }
+    }
+    seqs
+}
+
+/// The daemon restarts: the app reconnects and resumes, missing nothing and
+/// repeating nothing. Its state is wiped: the app is told to reset and gets
+/// the new log from its start.
+#[tokio::test]
+async fn the_app_resumes_after_a_restart_and_resets_after_a_wipe() {
+    let mut daemon = TestDaemon::start_on_disk().await;
+    let mut connection = connection::start(daemon.url()).unwrap();
+    assert!(!welcomed(&mut connection.updates).await);
+    assert_eq!(create_and_collect(&mut connection, 1).await, [1]);
+
+    daemon.restart().await;
+    assert!(
+        !welcomed(&mut connection.updates).await,
+        "a restart must not reset"
+    );
+    assert_eq!(create_and_collect(&mut connection, 2).await, [2]);
+
+    daemon.wipe().await;
+    assert!(
+        welcomed(&mut connection.updates).await,
+        "a wiped log must reset"
+    );
+    assert_eq!(create_and_collect(&mut connection, 3).await, [1]);
+}

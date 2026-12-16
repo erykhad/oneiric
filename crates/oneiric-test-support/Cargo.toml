@@ -11,6 +11,7 @@ oneiric-core.workspace = true
 oneiric-engine.workspace = true
 oneiric-server.workspace = true
 oneiric-store.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 
 [lints]
