@@ -23,12 +23,12 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | Crate | Owns | Must not |
 |---|---|---|
 | `oneiric-core` | Domain types, `decide`, `State::apply` | Do IO, spawn, read the clock |
-| `oneiric-protocol` | Wire messages, `PROTOCOL_VERSION`, JSON Schema | Contain behaviour |
-| `oneiric-store` | The SQLite event log and every SQL statement | Know about the network |
+| `oneiric-protocol` | Wire messages, `PROTOCOL_VERSION`, JSON Schema | Contain behaviour or depend on the domain (`oneiric-core`) |
+| `oneiric-store` | The SQLite event log, its on-disk event format (pinned by a test) and every SQL statement | Know about the network |
 | `oneiric-provider` | Provider trait, canonical provider events, capabilities | Name a specific provider |
 | `oneiric-provider-replay` | Replaying recorded transcripts as a fake provider | Be used in release paths |
 | `oneiric-engine` | The orchestrator thread; command ordering; publishing | Open sockets, depend on UI |
-| `oneiric-server` | WebSocket protocol, handshake, resume; the `oneiricd` binary | Decide anything itself |
+| `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the `oneiricd` binary | Decide anything itself |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
 | `oneiric-test-support` | In-process daemon, fixed clock, fixtures | Be a dependency outside tests and `test-support` features |
@@ -53,8 +53,9 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
    time and the next thread id in `ctx`. A rejection commits nothing.
 4. The store appends the events in one transaction and returns their `seq`s.
 5. The engine applies them to its projection and broadcasts them.
-6. Every connection forwards events with `seq` greater than the last one it
-   sent; the requesting client also gets `accepted`, `rejected` or `failed`.
+6. Every connection sends each changed thread as a row (`thread_upserted`,
+   with the event's `seq`); the requesting client also gets `accepted`,
+   `rejected` or `failed`. Clients render rows; they never interpret events.
 
 ## The desktop app, end to end
 
@@ -79,8 +80,9 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
        → ThreadListView::command_outcome → ThreadListModel::command_outcome
    ← Update::Connecting / Connected { reset } / Disconnected(reason)
        → ThreadListView::set_status / connected
-   ← Update::Event (thread_created events)
-       → ThreadListView::apply → ThreadListModel::apply → cx.notify → re-render
+   ← Update::ThreadList / ThreadUpserted (rows, as the daemon sends them)
+       → ThreadListView::show_threads / upsert → ThreadListModel
+       → cx.notify → re-render
 ```
 
 Views never talk to the daemon: they emit events (GPUI's `EventEmitter`), and
@@ -140,19 +142,29 @@ in-process daemon. A test that starts a daemon still belongs in a crate's
 ## Resume
 
 Every event log has a `log_id`, assigned when the database is created. A
-client sends the `log_id` and the last `seq` it saw in `hello`. The server
-subscribes to live events first, then replays the log after that `seq` in
-batches, then streams live events, skipping anything already sent. A lagging
-connection catches up from the store the same way. All of this is the
-engine's resume stream (`EngineHandle::open_stream`); the server only turns
-what it yields into frames. On shutdown (`serve_until`) the server closes
+client sends the `log_id` and the last `seq` it saw in `hello`. A client
+that starts fresh (`resume_after: 0`) gets the whole thread list
+(`thread_list`, stamped with the latest `seq`). A client that resumes gets
+each thread that changed after its `seq`, once, as it is now, in the order
+of the event that last changed it (`thread_upserted`), or the whole list
+when as many threads changed as there are, so a resume never costs more
+than a fresh start. Then each thread comes as it changes. A client that
+keeps the highest `seq` it received can always resume from it. The engine
+subscribes to live changes before it catches a client up, on its own
+thread so the catch-up matches the projection, and skips live changes the
+catch-up covered; a lagging connection catches up the same way. All of
+this is the engine's resume stream (`EngineHandle::open_stream`); the
+server only turns what it yields into frames. On shutdown (`serve_until`) the server closes
 every connection, and clients reconnect and resume.
 
 The server trusts a resume point only if it names its own log and does not run
 past the end of it. Otherwise (the state directory was wiped, the last commits
 were lost, or the client last talked to another daemon) `welcome.reset` is
-true and the whole log is replayed; the client discards what it had.
-`resume_after: 0` asks for the whole log; no `resume_after` means live only.
+true and the whole thread list follows; the client discards what it had.
+No `resume_after` means live changes only.
+
+The thread list has no cursor: a row is about 100 bytes, so even 10,000
+threads are a 1 MB list. Transcripts will be paged instead (see below).
 
 ## Local only, for now
 
@@ -309,4 +321,6 @@ events and UI that show it, come in a later slice.
 Pairing, per-install tokens and scoped auth (the daemon must stay on 127.0.0.1
 until they exist),
 the outbox and effect worker, persisted projections, provider turns, git,
-terminals, and auto-starting the daemon from the desktop app.
+terminals, and auto-starting the daemon from the desktop app. Transcripts,
+when they come, are fetched per thread and paged backwards with a cursor
+(the latest page first), not sent whole like the thread list.

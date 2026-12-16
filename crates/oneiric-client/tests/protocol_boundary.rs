@@ -38,7 +38,7 @@ async fn create_thread(daemon: &TestDaemon, title: &str) {
 }
 
 #[tokio::test]
-async fn daemon_creates_a_thread_and_streams_the_event() {
+async fn daemon_creates_a_thread_and_streams_its_row() {
     let daemon = TestDaemon::start().await;
     let (mut client, welcome) = Client::connect(&daemon.url(), "test", Resume::LiveOnly)
         .await
@@ -88,7 +88,7 @@ async fn daemon_rejects_invalid_commands() {
 }
 
 #[tokio::test]
-async fn daemon_replays_missed_events_on_resume() {
+async fn daemon_sends_what_changed_on_resume() {
     let daemon = TestDaemon::start().await;
 
     // First client sees thread 1, then disconnects.
@@ -106,7 +106,7 @@ async fn daemon_replays_missed_events_on_resume() {
         .unwrap();
     while !matches!(
         first.next_message().await.unwrap(),
-        Incoming::Message(ServerMessage::Event { .. })
+        Incoming::Message(ServerMessage::ThreadUpserted { .. })
     ) {}
     let resume = first.resume_point();
     first.close().await.unwrap();
@@ -114,14 +114,14 @@ async fn daemon_replays_missed_events_on_resume() {
     // Meanwhile another client creates thread 2.
     create_thread(&daemon, "two").await;
 
-    // The first client reconnects and gets exactly what it missed.
+    // The first client reconnects and gets exactly what changed.
     let (mut resumed, welcome) = Client::connect(&daemon.url(), "first", resume)
         .await
         .unwrap();
     assert_eq!(welcome.latest_seq, 2);
     assert!(!welcome.reset);
     insta::assert_json_snapshot!(
-        "resume_replays_missed",
+        "resume_sends_what_changed",
         message(resumed.next_message().await.unwrap())
     );
     assert_eq!(
@@ -134,7 +134,7 @@ async fn daemon_replays_missed_events_on_resume() {
 }
 
 #[tokio::test]
-async fn daemon_replays_the_whole_log_from_start() {
+async fn daemon_sends_the_whole_list_from_start() {
     let daemon = TestDaemon::start().await;
     create_thread(&daemon, "one").await;
     create_thread(&daemon, "two").await;
@@ -143,15 +143,14 @@ async fn daemon_replays_the_whole_log_from_start() {
         .await
         .unwrap();
     assert!(!welcome.reset);
-    let seqs = [
-        message(client.next_message().await.unwrap()),
-        message(client.next_message().await.unwrap()),
-    ]
-    .map(|m| match m {
-        ServerMessage::Event { seq, .. } => seq,
-        other => panic!("expected an event, got {other:?}"),
-    });
-    assert_eq!(seqs, [1, 2]);
+    match message(client.next_message().await.unwrap()) {
+        ServerMessage::ThreadList { seq, threads } => {
+            assert_eq!(seq, 2);
+            let titles: Vec<&str> = threads.iter().map(|t| t.title.as_str()).collect();
+            assert_eq!(titles, ["one", "two"]);
+        }
+        other => panic!("expected the thread list, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -177,10 +176,14 @@ async fn daemon_resets_a_client_that_resumes_beyond_the_log() {
     assert!(welcome.reset, "a resume point past the log must reset");
     assert_eq!(stale.resume_point(), Resume::After { log_id, seq: 0 });
 
+    match message(stale.next_message().await.unwrap()) {
+        ServerMessage::ThreadList { seq: 0, threads } => assert!(threads.is_empty()),
+        other => panic!("expected the empty thread list, got {other:?}"),
+    }
     create_thread(&daemon, "after reset").await;
     match message(stale.next_message().await.unwrap()) {
-        ServerMessage::Event { seq, .. } => assert_eq!(seq, 1),
-        other => panic!("expected event 1, got {other:?}"),
+        ServerMessage::ThreadUpserted { seq, thread } => assert_eq!((seq, thread.id), (1, 1)),
+        other => panic!("expected thread 1, got {other:?}"),
     }
 }
 
@@ -201,8 +204,8 @@ async fn daemon_resets_a_client_from_another_log() {
     .unwrap();
     assert!(welcome.reset, "a resume point from another log must reset");
     match message(foreign.next_message().await.unwrap()) {
-        ServerMessage::Event { seq, .. } => assert_eq!(seq, 1),
-        other => panic!("expected the full log from event 1, got {other:?}"),
+        ServerMessage::ThreadList { seq, threads } => assert_eq!((seq, threads.len()), (1, 1)),
+        other => panic!("expected the whole thread list, got {other:?}"),
     }
 }
 

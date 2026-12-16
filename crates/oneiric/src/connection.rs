@@ -20,7 +20,7 @@
 use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
-use oneiric_protocol::{ServerMessage, WireCommand, WireEvent};
+use oneiric_protocol::{ServerMessage, WireCommand, WireThread};
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -42,8 +42,10 @@ pub enum Update {
     Connected { reset: bool },
     /// The connection failed or could not be made, and why.
     Disconnected(String),
-    /// A committed event, in log order.
-    Event { seq: u64, event: WireEvent },
+    /// Every thread: replaces what the UI shows.
+    ThreadList(Vec<WireThread>),
+    /// One thread as it is now: replaces its row, or is added at the end.
+    ThreadUpserted(WireThread),
     /// What became of a command the UI handed over.
     Outcome(SubmissionId, CommandOutcome),
 }
@@ -168,9 +170,13 @@ async fn serve(
             incoming = client.next_message() => {
                 let update = match incoming {
                     Ok(Incoming::Reply(id, reply)) => Update::Outcome(id, outcome(reply)),
-                    Ok(Incoming::Message(ServerMessage::Event { seq, event })) => {
+                    Ok(Incoming::Message(ServerMessage::ThreadList { threads, .. })) => {
                         *resume = client.resume_point();
-                        Update::Event { seq, event }
+                        Update::ThreadList(threads)
+                    }
+                    Ok(Incoming::Message(ServerMessage::ThreadUpserted { thread, .. })) => {
+                        *resume = client.resume_point();
+                        Update::ThreadUpserted(thread)
                     }
                     // The daemon is about to close the connection.
                     Ok(Incoming::Message(ServerMessage::Error { message })) => break Stop::Lost(message),

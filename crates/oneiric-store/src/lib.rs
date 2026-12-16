@@ -7,6 +7,8 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+mod encoding;
+
 use oneiric_core::{Event, State, Timestamp};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
@@ -131,7 +133,7 @@ impl Store {
         {
             let mut insert = tx.prepare_cached(INSERT_EVENT)?;
             for event in events {
-                let payload = serde_json::to_string(event).map_err(StoreError::Encode)?;
+                let payload = encoding::encode(event).map_err(StoreError::Encode)?;
                 insert.execute(params![to_i64(recorded_at.as_millis()), payload])?;
                 seqs.push(to_u64(tx.last_insert_rowid()));
             }
@@ -169,8 +171,8 @@ impl Store {
         for row in rows {
             let (seq, recorded_at, payload) = row?;
             let seq = to_u64(seq);
-            let event = serde_json::from_str(&payload)
-                .map_err(|source| StoreError::Payload { seq, source })?;
+            let event =
+                encoding::decode(&payload).map_err(|source| StoreError::Payload { seq, source })?;
             out.push(StoredEvent {
                 seq,
                 recorded_at: Timestamp::from_millis(to_u64(recorded_at)),

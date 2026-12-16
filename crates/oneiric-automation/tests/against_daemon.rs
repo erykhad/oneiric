@@ -12,7 +12,7 @@
 use gpui::{TestAppContext, VisualContext as _};
 use oneiric::test_support::{Daemon, composer_text, has_row, open_app, wait_until};
 use oneiric_automation::driver;
-use oneiric_protocol::WireEvent;
+use oneiric_protocol::WireThread;
 use oneiric_ui::elements::selector;
 
 #[gpui::test]
@@ -38,9 +38,9 @@ async fn the_driver_types_like_a_keyboard_against_the_daemon(cx: &mut TestAppCon
     wait_until(cx, &view, "the new row", |view| has_row(view, "abc"));
     assert_eq!(composer_text(&view, cx), "def");
     assert_eq!(
-        daemon.events(),
-        [WireEvent::ThreadCreated {
-            thread_id: 1,
+        daemon.threads(),
+        [WireThread {
+            id: 1,
             title: "abc".into(),
             created_at_ms: 1_000,
         }]

@@ -7,7 +7,7 @@ use gpui::{
 use gpui_component::ActiveTheme;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
-use oneiric_protocol::{WireCommand, WireEvent};
+use oneiric_protocol::{WireCommand, WireThread};
 
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::view_model::{CommandOutcome, ConnectionStatus, SubmissionId, ThreadListModel};
@@ -63,9 +63,15 @@ impl ThreadListView {
         &self.model
     }
 
-    /// Fold a committed event into the list.
-    pub fn apply(&mut self, event: &WireEvent, cx: &mut Context<Self>) {
-        self.model.apply(event);
+    /// Show `threads`, replacing every row.
+    pub fn show_threads(&mut self, threads: &[WireThread], cx: &mut Context<Self>) {
+        self.model.show_threads(threads);
+        cx.notify();
+    }
+
+    /// Replace `thread`'s row, or add it at the end.
+    pub fn upsert(&mut self, thread: &WireThread, cx: &mut Context<Self>) {
+        self.model.upsert(thread);
         cx.notify();
     }
 

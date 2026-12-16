@@ -1,13 +1,20 @@
 //! Wire protocol between `oneiricd` and its clients (desktop, iOS, tests).
 //!
-//! Messages are JSON text frames tagged by `type`. Every event carries a
-//! sequence number within an event log, and every log has an id. A client
-//! that reconnects sends the log id and the last sequence it saw in
-//! [`ClientMessage::Hello`]; the daemon replays everything after it. If the
-//! resume point does not belong to the daemon's log (another log, or a
-//! sequence the log no longer reaches, e.g. after the state was wiped), the
-//! daemon answers [`ServerMessage::Welcome`] with `reset: true` and replays the
-//! whole log; the client must discard what it had.
+//! Messages are JSON text frames tagged by `type`. The daemon sends what
+//! clients show, as data: the thread list ([`ServerMessage::ThreadList`])
+//! and each thread as it changes ([`ServerMessage::ThreadUpserted`]).
+//! Clients render rows; they never interpret the daemon's events.
+//!
+//! Every change carries the sequence number of the event that made it,
+//! within an event log, and every log has an id. A client that reconnects
+//! sends the log id and the last sequence it saw in [`ClientMessage::Hello`];
+//! the daemon sends each thread that changed since, once, as it is now, in
+//! the order they last changed (or the whole list, when that is smaller).
+//! A client that starts fresh gets the whole list. If the resume point does
+//! not belong to the daemon's log (another log, or a sequence the log no
+//! longer reaches, e.g. after the state was wiped), the daemon answers
+//! [`ServerMessage::Welcome`] with `reset: true` and sends the whole list;
+//! the client must discard what it had.
 //!
 //! Every command gets exactly one reply on the connection that sent it:
 //! [`ServerMessage::Accepted`], [`ServerMessage::Rejected`] or
@@ -20,7 +27,6 @@
 //! The JSON Schema from [`json_schema`] is the contract for non-Rust clients
 //! and is snapshot-tested, so any change shows up in review.
 
-use oneiric_core::{Command, Event, ThreadId, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -34,8 +40,9 @@ pub enum ClientMessage {
     Hello {
         protocol_version: u32,
         client_name: String,
-        /// `None`: live events only. `Some(0)`: the whole log, then live.
-        /// `Some(n)`: events after `n` in the log named by `log_id`.
+        /// `None`: live changes only. `Some(0)`: the whole thread list,
+        /// then live changes. `Some(n)`: what changed after `n` in the log
+        /// named by `log_id`, then live changes.
         resume_after: Option<u64>,
         /// The log `resume_after` refers to, from an earlier `welcome`.
         log_id: Option<String>,
@@ -56,33 +63,26 @@ pub enum ServerMessage {
         log_id: String,
         latest_seq: u64,
         /// The client's resume point did not belong to this log. Discard all
-        /// state; the daemon replays the log from the start.
+        /// state; the whole thread list follows.
         reset: bool,
     },
     /// The command was committed.
-    Accepted {
-        request_id: u64,
-    },
+    Accepted { request_id: u64 },
     /// The command broke a rule (an empty title, an unknown thread) and
     /// nothing was committed. `reason` is the rule's own message.
-    Rejected {
-        request_id: u64,
-        reason: String,
-    },
+    Rejected { request_id: u64, reason: String },
     /// The daemon could not commit the command (its state refused the
     /// write); nothing was committed, and sending it again may work.
-    Failed {
-        request_id: u64,
-        reason: String,
-    },
-    Event {
-        seq: u64,
-        event: WireEvent,
-    },
+    Failed { request_id: u64, reason: String },
+    /// Every thread, as of the event at `seq`, in the order they were
+    /// created: it replaces whatever the client shows.
+    ThreadList { seq: u64, threads: Vec<WireThread> },
+    /// One thread as it is after the event at `seq`: it replaces the row
+    /// with its id, or, for an id the client has not seen, is added at the
+    /// end.
+    ThreadUpserted { seq: u64, thread: WireThread },
     /// The connection is about to close; the client should reconnect and resume.
-    Error {
-        message: String,
-    },
+    Error { message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -92,70 +92,12 @@ pub enum WireCommand {
     RenameThread { thread_id: u64, title: String },
 }
 
+/// A thread as clients show it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum WireEvent {
-    ThreadCreated {
-        thread_id: u64,
-        title: String,
-        created_at_ms: u64,
-    },
-    ThreadRenamed {
-        thread_id: u64,
-        title: String,
-    },
-}
-
-impl From<WireCommand> for Command {
-    fn from(command: WireCommand) -> Self {
-        match command {
-            WireCommand::CreateThread { title } => Command::CreateThread { title },
-            WireCommand::RenameThread { thread_id, title } => Command::RenameThread {
-                thread_id: ThreadId::new(thread_id),
-                title,
-            },
-        }
-    }
-}
-
-impl From<&Event> for WireEvent {
-    fn from(event: &Event) -> Self {
-        match event {
-            Event::ThreadCreated {
-                thread_id,
-                title,
-                created_at,
-            } => WireEvent::ThreadCreated {
-                thread_id: thread_id.get(),
-                title: title.clone(),
-                created_at_ms: created_at.as_millis(),
-            },
-            Event::ThreadRenamed { thread_id, title } => WireEvent::ThreadRenamed {
-                thread_id: thread_id.get(),
-                title: title.clone(),
-            },
-        }
-    }
-}
-
-impl From<WireEvent> for Event {
-    fn from(event: WireEvent) -> Self {
-        match event {
-            WireEvent::ThreadCreated {
-                thread_id,
-                title,
-                created_at_ms,
-            } => Event::ThreadCreated {
-                thread_id: ThreadId::new(thread_id),
-                title,
-                created_at: Timestamp::from_millis(created_at_ms),
-            },
-            WireEvent::ThreadRenamed { thread_id, title } => Event::ThreadRenamed {
-                thread_id: ThreadId::new(thread_id),
-                title,
-            },
-        }
-    }
+pub struct WireThread {
+    pub id: u64,
+    pub title: String,
+    pub created_at_ms: u64,
 }
 
 /// JSON Schema for both message directions, the contract for non-Rust clients.
@@ -192,15 +134,5 @@ mod tests {
             serde_json::to_string(&hello).unwrap(),
             r#"{"type":"hello","protocol_version":1,"client_name":"test","resume_after":4,"log_id":"abc"}"#
         );
-    }
-
-    #[test]
-    fn events_convert_both_ways() {
-        let event = Event::ThreadCreated {
-            thread_id: ThreadId::new(2),
-            title: "t".into(),
-            created_at: Timestamp::from_millis(5),
-        };
-        assert_eq!(Event::from(WireEvent::from(&event)), event);
     }
 }

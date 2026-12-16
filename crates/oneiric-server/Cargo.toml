@@ -14,6 +14,7 @@ path = "src/bin/oneiricd.rs"
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
+oneiric-core.workspace = true
 oneiric-engine.workspace = true
 oneiric-install.workspace = true
 oneiric-loopback.workspace = true

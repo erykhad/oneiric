@@ -3,9 +3,10 @@
 //! One connection = one client. The first frame must be
 //! [`ClientMessage::Hello`]; the server answers with
 //! [`ServerMessage::Welcome`] and streams what the engine's resume stream
-//! yields (the events the client missed, then live ones; see
-//! [`oneiric_engine::ResumeStream`]) while it handles commands, until the
-//! socket closes. The connection only translates frames.
+//! yields (the thread list or what changed since the client's resume point,
+//! then live changes; see [`oneiric_engine::ResumeStream`]) while it
+//! handles commands, until the socket closes. The connection only
+//! translates frames; [`wire`] maps domain types to wire types.
 //!
 //! Binds to loopback by default. Pairing and scoped auth for remote clients
 //! are not implemented yet; do not expose this port beyond 127.0.0.1.
@@ -21,10 +22,12 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use oneiric_engine::{CommittedEvent, EngineError, EngineHandle};
-use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireEvent};
+use oneiric_engine::{EngineError, EngineHandle};
+use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+
+mod wire;
 
 /// What every connection shares: the engine, and the signal to close.
 #[derive(Clone)]
@@ -144,9 +147,9 @@ impl Connection {
                         Some(Err(err)) => return Err(ConnectionError::Socket(err)),
                     }
                 }
-                event = stream.next() => {
-                    match event.map_err(ConnectionError::Engine)? {
-                        Some(event) => self.send_event(event).await?,
+                change = stream.next() => {
+                    match change.map_err(ConnectionError::Engine)? {
+                        Some(change) => self.send(&wire::change(&change)).await?,
                         None => return Ok(()),
                     }
                 }
@@ -199,7 +202,7 @@ impl Connection {
                 request_id,
                 command,
             }) => {
-                let reply = match self.engine.execute(command.into()).await {
+                let reply = match self.engine.execute(wire::command(command)).await {
                     Ok(_) => ServerMessage::Accepted { request_id },
                     Err(EngineError::Rejected(rule)) => ServerMessage::Rejected {
                         request_id,
@@ -229,14 +232,6 @@ impl Connection {
                 .await
             }
         }
-    }
-
-    async fn send_event(&mut self, event: CommittedEvent) -> Result<(), ConnectionError> {
-        self.send(&ServerMessage::Event {
-            seq: event.seq,
-            event: WireEvent::from(&event.event),
-        })
-        .await
     }
 
     async fn send(&mut self, message: &ServerMessage) -> Result<(), ConnectionError> {

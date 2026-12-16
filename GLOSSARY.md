@@ -17,9 +17,12 @@
 - **Log id**: identity of one event log, fixed when its database is created. A
   seq means something only together with its log id.
 - **Resume**: reconnecting with the log id and last seq seen so the daemon
-  replays the gap.
+  sends each thread that changed since, once.
 - **Reset**: the daemon's answer to a resume point outside its log; the client
-  discards its state and receives the whole log again.
+  discards its state and receives the whole thread list again.
+- **Thread list / row**: what the daemon sends clients to show: every thread
+  (`thread_list`) and each thread as it changes (`thread_upserted`). Clients
+  render rows; they never fold events.
 - **Replay provider**: a fake provider that replays a recorded transcript.
 - **Golden transcript**: a recorded protocol exchange that every client's tests replay.
 - **Thread list event**: what the thread list view emits (`ThreadListEvent`,

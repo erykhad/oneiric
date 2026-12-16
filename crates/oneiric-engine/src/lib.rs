@@ -11,17 +11,22 @@
 //!
 //! The actor runs on a dedicated OS thread because SQLite calls block.
 //!
-//! Clients read the log through a resume stream ([`EngineHandle::open_stream`]),
-//! which decides where each client starts and yields every event once.
+//! Clients see the projection through a resume stream
+//! ([`EngineHandle::open_stream`]): the thread list, then each thread as it
+//! changes. It decides where each client starts and sends each change once.
 
 mod resume;
 
-pub use resume::{Opened, ResumeStream};
+pub use resume::{Change, Opened, ResumeStream};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use oneiric_core::{Command, DecideContext, DecideError, Event, State, ThreadId, Timestamp};
-use oneiric_store::{Store, StoreError, StoredEvent};
+use std::collections::BTreeMap;
+
+use oneiric_core::{
+    Command, DecideContext, DecideError, Event, State, Thread, ThreadId, Timestamp,
+};
+use oneiric_store::{Store, StoreError};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Source of time for the engine; tests use a fixed clock.
@@ -58,35 +63,43 @@ pub struct CommittedEvent {
     pub event: Event,
 }
 
-impl From<StoredEvent> for CommittedEvent {
-    fn from(stored: StoredEvent) -> Self {
-        Self {
-            seq: stored.seq,
-            event: stored.event,
-        }
-    }
-}
-
 enum Request {
     Execute {
         command: Command,
         reply: oneshot::Sender<Result<Vec<CommittedEvent>, EngineError>>,
     },
-    ReadAfter {
+    CatchUp {
         after: u64,
-        limit: usize,
-        reply: oneshot::Sender<Result<Vec<CommittedEvent>, EngineError>>,
+        reply: oneshot::Sender<Result<CatchUp, EngineError>>,
     },
     LatestSeq {
         reply: oneshot::Sender<Result<u64, EngineError>>,
     },
 }
 
+/// A thread as it is after the event at `seq`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Changed {
+    pub seq: u64,
+    pub thread: Thread,
+}
+
+/// What a client that last saw `after` needs, read on the engine thread so
+/// it matches the projection exactly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CatchUp {
+    /// Every thread, as of the event at `seq`.
+    List { seq: u64, threads: Vec<Thread> },
+    /// Each thread changed after `after`, once, as it is now, ordered by
+    /// the event that last changed it; `latest` is the log's last event.
+    Changed { latest: u64, changed: Vec<Changed> },
+}
+
 /// Cheap, cloneable handle to the engine thread.
 #[derive(Clone)]
 pub struct EngineHandle {
     requests: mpsc::Sender<Request>,
-    events: broadcast::Sender<CommittedEvent>,
+    changes: broadcast::Sender<Changed>,
     log_id: std::sync::Arc<str>,
 }
 
@@ -101,21 +114,9 @@ impl EngineHandle {
         self.call(Request::Execute { command, reply }, rx).await?
     }
 
-    pub(crate) async fn read_after(
-        &self,
-        after: u64,
-        limit: usize,
-    ) -> Result<Vec<CommittedEvent>, EngineError> {
+    pub(crate) async fn catch_up(&self, after: u64) -> Result<CatchUp, EngineError> {
         let (reply, rx) = oneshot::channel();
-        self.call(
-            Request::ReadAfter {
-                after,
-                limit,
-                reply,
-            },
-            rx,
-        )
-        .await?
+        self.call(Request::CatchUp { after, reply }, rx).await?
     }
 
     pub(crate) async fn latest_seq(&self) -> Result<u64, EngineError> {
@@ -123,9 +124,9 @@ impl EngineHandle {
         self.call(Request::LatestSeq { reply }, rx).await?
     }
 
-    /// Live events committed after this call.
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<CommittedEvent> {
-        self.events.subscribe()
+    /// Each thread as it changes, from this call on.
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Changed> {
+        self.changes.subscribe()
     }
 
     async fn call<T>(&self, request: Request, rx: oneshot::Receiver<T>) -> Result<T, EngineError> {
@@ -137,7 +138,10 @@ impl EngineHandle {
     }
 }
 
-/// How many live events a stream may fall behind before it catches up
+/// Events read from the store at once while catching a client up.
+const CATCH_UP_READ: usize = 1_000;
+
+/// How many live changes a stream may fall behind before it catches up
 /// from the store instead.
 const LIVE_CAPACITY: usize = 1_024;
 
@@ -154,8 +158,8 @@ fn spawn_with_capacity(
     let state = store.load_state()?;
     let log_id: std::sync::Arc<str> = store.log_id().into();
     let (requests, mut rx) = mpsc::channel::<Request>(256);
-    let (events, _) = broadcast::channel(live_capacity);
-    let publisher = events.clone();
+    let (changes, _) = broadcast::channel(live_capacity);
+    let publisher = changes.clone();
 
     std::thread::Builder::new()
         .name("oneiric-engine".into())
@@ -164,7 +168,7 @@ fn spawn_with_capacity(
                 store,
                 state,
                 clock,
-                events: publisher,
+                changes: publisher,
             };
             while let Some(request) = rx.blocking_recv() {
                 actor.handle(request);
@@ -175,7 +179,7 @@ fn spawn_with_capacity(
 
     Ok(EngineHandle {
         requests,
-        events,
+        changes,
         log_id,
     })
 }
@@ -184,7 +188,7 @@ struct Actor<C> {
     store: Store,
     state: State,
     clock: C,
-    events: broadcast::Sender<CommittedEvent>,
+    changes: broadcast::Sender<Changed>,
 }
 
 impl<C: Clock> Actor<C> {
@@ -194,17 +198,8 @@ impl<C: Clock> Actor<C> {
             Request::Execute { command, reply } => {
                 let _ = reply.send(self.execute(&command));
             }
-            Request::ReadAfter {
-                after,
-                limit,
-                reply,
-            } => {
-                let result = self
-                    .store
-                    .read_after(after, limit)
-                    .map(|events| events.into_iter().map(CommittedEvent::from).collect())
-                    .map_err(EngineError::from);
-                let _ = reply.send(result);
+            Request::CatchUp { after, reply } => {
+                let _ = reply.send(self.catch_up(after));
             }
             Request::LatestSeq { reply } => {
                 let _ = reply.send(self.store.latest_seq().map_err(EngineError::from));
@@ -227,10 +222,52 @@ impl<C: Clock> Actor<C> {
             .collect();
         for item in &committed {
             self.state.apply(&item.event);
-            // No subscribers is fine; they read the backlog when they connect.
-            let _ = self.events.send(item.clone());
+            if let Some(thread) = self.state.threads.get(&item.event.thread_id()) {
+                // No subscribers is fine; they catch up when they connect.
+                let _ = self.changes.send(Changed {
+                    seq: item.seq,
+                    thread: thread.clone(),
+                });
+            }
         }
         Ok(committed)
+    }
+
+    /// What a client that last saw `after` needs: from the start (`0`),
+    /// the whole list; otherwise each thread changed since, unless that
+    /// would be as many as the whole list.
+    fn catch_up(&self, after: u64) -> Result<CatchUp, EngineError> {
+        let latest = self.store.latest_seq()?;
+        let list = || CatchUp::List {
+            seq: latest,
+            threads: self.state.threads.values().cloned().collect(),
+        };
+        if after == 0 {
+            return Ok(list());
+        }
+        // The last event that changed each thread.
+        let mut last_change: BTreeMap<ThreadId, u64> = BTreeMap::new();
+        let mut read = after;
+        loop {
+            let batch = self.store.read_after(read, CATCH_UP_READ)?;
+            let Some(last) = batch.last() else { break };
+            read = last.seq;
+            for stored in &batch {
+                last_change.insert(stored.event.thread_id(), stored.seq);
+            }
+            if last_change.len() >= self.state.threads.len() {
+                return Ok(list());
+            }
+        }
+        let mut changed: Vec<Changed> = last_change
+            .into_iter()
+            .filter_map(|(id, seq)| {
+                let thread = self.state.threads.get(&id)?.clone();
+                Some(Changed { seq, thread })
+            })
+            .collect();
+        changed.sort_by_key(|change| change.seq);
+        Ok(CatchUp::Changed { latest, changed })
     }
 
     fn next_thread_id(&self) -> ThreadId {
@@ -297,13 +334,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stream_receives_committed_events() {
+    async fn a_stream_receives_committed_changes() {
         let engine = engine();
         let (_, mut stream) = engine.open_stream(None, None).await.unwrap();
         engine
             .execute(Command::CreateThread { title: "x".into() })
             .await
             .unwrap();
-        assert_eq!(stream.next().await.unwrap().unwrap().seq, 1);
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            Change::Upserted { seq: 1, .. }
+        ));
     }
 }

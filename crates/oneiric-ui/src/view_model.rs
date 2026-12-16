@@ -1,6 +1,6 @@
 //! Plain data the views render. No GPUI types, so tests need no window.
 
-use oneiric_protocol::{WireCommand, WireEvent};
+use oneiric_protocol::{WireCommand, WireThread};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStatus {
@@ -53,8 +53,8 @@ pub enum CommandOutcome {
 /// Why a submission made while not connected was refused.
 pub const NOT_CONNECTED: &str = "not connected to oneiricd";
 
-/// State of the thread list: the connection's status, the threads folded
-/// from the daemon's events, and what became of this UI's commands.
+/// State of the thread list: the connection's status, the rows the daemon
+/// sends, and what became of this UI's commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadListModel {
     rows: Vec<ThreadRow>,
@@ -182,26 +182,17 @@ impl ThreadListModel {
         self.status = ConnectionStatus::Connected;
     }
 
-    /// Fold one committed event into the rows.
-    pub fn apply(&mut self, event: &WireEvent) {
-        match event {
-            WireEvent::ThreadCreated {
-                thread_id, title, ..
-            } => {
-                let row = ThreadRow {
-                    id: *thread_id,
-                    title: title.clone(),
-                };
-                match self.rows.binary_search_by_key(thread_id, |r| r.id) {
-                    Ok(index) => self.rows[index] = row,
-                    Err(index) => self.rows.insert(index, row),
-                }
-            }
-            WireEvent::ThreadRenamed { thread_id, title } => {
-                if let Ok(index) = self.rows.binary_search_by_key(thread_id, |r| r.id) {
-                    self.rows[index].title.clone_from(title);
-                }
-            }
+    /// Show `threads`, in the daemon's order, replacing every row.
+    pub fn show_threads(&mut self, threads: &[WireThread]) {
+        self.rows = threads.iter().map(row).collect();
+    }
+
+    /// Replace the row with `thread`'s id, or add it at the end: the daemon
+    /// decides what a thread looks like and in which order new ones come.
+    pub fn upsert(&mut self, thread: &WireThread) {
+        match self.rows.iter_mut().find(|r| r.id == thread.id) {
+            Some(existing) => *existing = row(thread),
+            None => self.rows.push(row(thread)),
         }
     }
 
@@ -209,14 +200,22 @@ impl ThreadListModel {
     pub fn fixture(count: u64) -> Self {
         let mut model = Self::default();
         model.connected(false);
-        for id in 1..=count {
-            model.apply(&WireEvent::ThreadCreated {
-                thread_id: id,
+        let threads: Vec<WireThread> = (1..=count)
+            .map(|id| WireThread {
+                id,
                 title: format!("Thread {id}: refactor the session state machine"),
                 created_at_ms: 0,
-            });
-        }
+            })
+            .collect();
+        model.show_threads(&threads);
         model
+    }
+}
+
+fn row(thread: &WireThread) -> ThreadRow {
+    ThreadRow {
+        id: thread.id,
+        title: thread.title.clone(),
     }
 }
 
@@ -224,22 +223,34 @@ impl ThreadListModel {
 mod tests {
     use super::*;
 
-    #[test]
-    fn rows_stay_sorted_and_renames_apply() {
-        let mut model = ThreadListModel::default();
-        for id in [3, 1, 2] {
-            model.apply(&WireEvent::ThreadCreated {
-                thread_id: id,
-                title: format!("t{id}"),
-                created_at_ms: 0,
-            });
+    fn thread(id: u64, title: &str) -> WireThread {
+        WireThread {
+            id,
+            title: title.into(),
+            created_at_ms: 0,
         }
-        model.apply(&WireEvent::ThreadRenamed {
-            thread_id: 2,
-            title: "renamed".into(),
-        });
-        let titles: Vec<&str> = model.rows().iter().map(|r| r.title.as_str()).collect();
-        assert_eq!(titles, ["t1", "renamed", "t3"]);
+    }
+
+    fn titles(model: &ThreadListModel) -> Vec<&str> {
+        model.rows().iter().map(|r| r.title.as_str()).collect()
+    }
+
+    /// Rows keep the daemon's order: a known id is replaced in place, a new
+    /// one goes at the end.
+    #[test]
+    fn upserts_replace_known_rows_and_add_new_ones_at_the_end() {
+        let mut model = ThreadListModel::default();
+        model.show_threads(&[thread(1, "t1"), thread(2, "t2")]);
+        model.upsert(&thread(2, "renamed"));
+        model.upsert(&thread(3, "t3"));
+        assert_eq!(titles(&model), ["t1", "renamed", "t3"]);
+    }
+
+    #[test]
+    fn a_thread_list_replaces_every_row() {
+        let mut model = ThreadListModel::fixture(3);
+        model.show_threads(&[thread(7, "only")]);
+        assert_eq!(titles(&model), ["only"]);
     }
 
     #[test]

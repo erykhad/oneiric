@@ -4524,8 +4524,6 @@ dependencies = [
 name = "oneiric-core"
 version = "0.0.0"
 dependencies = [
- "serde",
- "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -4571,7 +4569,6 @@ name = "oneiric-protocol"
 version = "0.0.0"
 dependencies = [
  "insta",
- "oneiric-core",
  "schemars",
  "serde",
  "serde_json",

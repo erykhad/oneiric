@@ -172,8 +172,8 @@ impl<K> Client<K> {
         self.awaiting.into_iter().map(|(_, key)| key).collect()
     }
 
-    /// Next message from the daemon, tracking the latest event sequence and
-    /// matching replies to the commands they answer.
+    /// Next message from the daemon, tracking the latest sequence it has
+    /// seen and matching replies to the commands they answer.
     ///
     /// Cancel-safe: dropping the future before a frame arrives loses nothing.
     pub async fn next_message(&mut self) -> Result<Incoming<K>, ClientError> {
@@ -197,7 +197,7 @@ impl<K> Client<K> {
 
     fn incoming(&mut self, message: ServerMessage) -> Incoming<K> {
         let (request_id, reply) = match message {
-            ServerMessage::Event { seq, .. } => {
+            ServerMessage::ThreadList { seq, .. } | ServerMessage::ThreadUpserted { seq, .. } => {
                 self.last_seq = self.last_seq.max(seq);
                 return Incoming::Message(message);
             }

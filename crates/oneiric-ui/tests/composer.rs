@@ -12,7 +12,7 @@ use gpui::{
     Bounds, Entity, Pixels, Role, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
     point, px,
 };
-use oneiric_protocol::{WireCommand, WireEvent};
+use oneiric_protocol::{WireCommand, WireThread};
 use oneiric_ui::elements::{ElementRegistry, selector};
 use oneiric_ui::test_support::{click, composer_text, open, status_label};
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, SubmissionId, ThreadListModel};
@@ -77,12 +77,12 @@ fn the_row_appears_when_the_daemon_event_arrives(cx: &mut TestAppContext) {
 
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
-            let event = WireEvent::ThreadCreated {
-                thread_id: 1,
+            let thread = WireThread {
+                id: 1,
                 title: "Fix login".into(),
                 created_at_ms: 0,
             };
-            view.apply(&event, cx);
+            view.upsert(&thread, cx);
         });
     });
     cx.run_until_parked();

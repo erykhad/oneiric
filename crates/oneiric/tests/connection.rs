@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use oneiric::connection::{self, Update};
-use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireCommand};
+use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireCommand, WireThread};
 use oneiric_test_support::TestDaemon;
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -113,7 +113,10 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
     while !(outcomes.len() == 2 && created) {
         match next(&mut connection.updates).await {
             Update::Outcome(id, outcome) => outcomes.push((id, outcome)),
-            Update::Event { .. } => created = true,
+            Update::ThreadUpserted(_) => created = true,
+            // A fresh connection starts with the list; a command committed
+            // before it was read is in it.
+            Update::ThreadList(threads) => created |= !threads.is_empty(),
             other => panic!("unexpected update {other:?}"),
         }
     }
@@ -219,34 +222,43 @@ async fn welcomed(updates: &mut UnboundedReceiver<Update>) -> bool {
     }
 }
 
-/// Create a thread and return the sequence numbers of every event that
-/// arrives until it is accepted and its own event has come.
+/// The thread list that must come next.
+async fn thread_list(updates: &mut UnboundedReceiver<Update>) -> Vec<WireThread> {
+    match next(updates).await {
+        Update::ThreadList(threads) => threads,
+        other => panic!("expected the thread list, got {other:?}"),
+    }
+}
+
+/// Create a thread and return the ids of every thread that arrives until
+/// the command is accepted and a thread has come.
 async fn create_and_collect(connection: &mut connection::Connection, id: u64) -> Vec<u64> {
     connection
         .commands
         .send(SubmissionId(id), create(&format!("thread {id}")))
         .unwrap();
-    let (mut accepted, mut seqs) = (false, Vec::new());
-    while !(accepted && !seqs.is_empty()) {
+    let (mut accepted, mut ids) = (false, Vec::new());
+    while !(accepted && !ids.is_empty()) {
         match next(&mut connection.updates).await {
             Update::Outcome(SubmissionId(got), CommandOutcome::Accepted) if got == id => {
                 accepted = true;
             }
-            Update::Event { seq, .. } => seqs.push(seq),
+            Update::ThreadUpserted(thread) => ids.push(thread.id),
             other => panic!("unexpected update {other:?}"),
         }
     }
-    seqs
+    ids
 }
 
 /// The daemon restarts: the app reconnects and resumes, missing nothing and
-/// repeating nothing. Its state is wiped: the app is told to reset and gets
-/// the new log from its start.
+/// repeating nothing (no list again, only the new thread). Its state is
+/// wiped: the app is told to reset and gets the new, empty list.
 #[tokio::test]
 async fn the_app_resumes_after_a_restart_and_resets_after_a_wipe() {
     let mut daemon = TestDaemon::start_on_disk().await;
     let mut connection = connection::start(daemon.url()).unwrap();
     assert!(!welcomed(&mut connection.updates).await);
+    assert!(thread_list(&mut connection.updates).await.is_empty());
     assert_eq!(create_and_collect(&mut connection, 1).await, [1]);
 
     daemon.restart().await;
@@ -261,5 +273,6 @@ async fn the_app_resumes_after_a_restart_and_resets_after_a_wipe() {
         welcomed(&mut connection.updates).await,
         "a wiped log must reset"
     );
+    assert!(thread_list(&mut connection.updates).await.is_empty());
     assert_eq!(create_and_collect(&mut connection, 3).await, [1]);
 }

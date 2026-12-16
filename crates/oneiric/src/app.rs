@@ -59,7 +59,8 @@ impl AppView {
             Update::Disconnected(reason) => {
                 view.set_status(ConnectionStatus::Disconnected(reason), cx);
             }
-            Update::Event { event, .. } => view.apply(&event, cx),
+            Update::ThreadList(threads) => view.show_threads(&threads, cx),
+            Update::ThreadUpserted(thread) => view.upsert(&thread, cx),
             Update::Outcome(id, outcome) => view.command_outcome(id, outcome, window, cx),
         });
     }
