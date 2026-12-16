@@ -63,7 +63,7 @@ pub fn open(
     cx: &mut TestAppContext,
     model: ThreadListModel,
 ) -> (Entity<ThreadListView>, Recorder, &mut VisualTestContext) {
-    cx.update(crate::init);
+    cx.update(crate::init).unwrap();
     let recorder = Recorder::default();
     let sink = recorder.clone();
     let mut view = None;
