@@ -35,7 +35,11 @@
   it, and it is the element's accessibility id (UIA `AutomationId`).
 - **Tag**: an element's selector, AccessKit role and label, applied in one
   place (`Accessible::tagged`) to the accessibility tree, the debug selector
-  and the element registry.
+  and, when the automation surface has installed it, the element registry.
+- **Layout observer**: the one runtime hook a dev tool installs to learn
+  where tagged elements were laid out (`oneiric_ui::elements::LayoutObserver`);
+  the automation surface's element registry is it, and the shipped app has
+  none.
 - **Gallery**: the binary that renders one UI component from fixtures, optionally to a PNG.
 - **Manifest**: the signed JSON document a release publishes per channel;
   it pins each download by size and SHA-256.

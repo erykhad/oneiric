@@ -20,11 +20,11 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use crate::registry::{ElementRegistry, TaggedElement};
 use gpui::{
     AnyWindowHandle, App, AppContext as _, AsyncApp, Keystroke, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point,
 };
-use oneiric_ui::elements::{ElementRegistry, TaggedElement};
 use tokio::sync::oneshot;
 
 /// The most characters [`type_text`] accepts in one call. Each keystroke is
@@ -73,12 +73,15 @@ impl Gesture {
     }
 }
 
-/// Redraw `window` and return the elements of that new frame.
+/// Redraw `window` and return the elements of that new frame. The first
+/// call installs the element registry as the layout observer, so the frame
+/// it waits for is recorded.
 ///
 /// Fails at once if the window is minimised or otherwise not presented: it
 /// draws no frames then, so its last layout may be stale. Fails after
 /// [`FRAME_TIMEOUT`] if no frame comes.
 pub async fn fresh_frame(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<Frame, String> {
+    crate::registry::install();
     let (sender, frame) = oneshot::channel();
     cx.update_window(window, |_, window, cx| {
         if !window.is_visible() {

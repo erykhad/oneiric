@@ -214,13 +214,18 @@ label) with `oneiric_ui::elements::Accessible::tagged`, the one place that
 applies it. The element itself gets GPUI's accessibility attributes: the
 selector as accessibility id (UIA `AutomationId` on Windows), the role and
 the label, so screen readers and UI Automation see what the driver sees. A
-wrapper sets the debug selector (for tests) and, in builds with debug
-assertions, records the tag and the visible bounds (layout bounds clipped
-to the content mask, so a row half scrolled out of a list is clicked in its
-visible half) in the `ElementRegistry` global each frame, for the driver:
+wrapper sets the debug selector (for tests) and, only if a layout observer
+is installed (`elements::LayoutObserver`, at most one per process), reports
+the tag and the visible bounds (layout bounds clipped to the content mask,
+so a row half scrolled out of a list is clicked in its visible half) each
+frame. The driver installs `oneiric_automation::registry`, the
+`ElementRegistry` global, as that observer before the first frame it reads.
+The shipped app installs none, so tagging and the root view's
+`elements::frame_root` attach nothing there. The observer is needed because
 GPUI exposes debug bounds only to test contexts and builds the
-accessibility tree only while assistive technology is connected. The root
-view starts each registry frame (`elements::frame_root`).
+accessibility tree only while assistive technology is connected (reading
+that tree over UI Automation was tried: it works, but its bounds are not
+clipped and each platform needs its own client).
 
 Coordinates: element bounds and click points are logical window pixels;
 screenshots are device pixels. Both tools report `scale_factor`; at 125 %

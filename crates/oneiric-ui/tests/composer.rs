@@ -8,12 +8,9 @@
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use gpui::{
-    Bounds, Entity, Pixels, Role, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
-    point, px,
-};
+use gpui::{Entity, Role, TestAppContext, VisualTestContext};
 use oneiric_protocol::{WireCommand, WireThread};
-use oneiric_ui::elements::{ElementRegistry, selector};
+use oneiric_ui::elements::selector;
 use oneiric_ui::test_support::{click, composer_text, open, status_label};
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, SubmissionId, ThreadListModel};
 use oneiric_ui::views::ThreadListView;
@@ -128,17 +125,16 @@ fn accessibility_nodes(cx: &mut VisualTestContext) -> Vec<(String, String)> {
 }
 
 #[gpui::test]
-fn tagged_elements_are_exposed_to_assistive_technology_and_the_registry(cx: &mut TestAppContext) {
+fn tagged_elements_are_exposed_to_assistive_technology(cx: &mut TestAppContext) {
     // One tag per element feeds the accessibility tree (what screen readers
-    // and UI Automation see), the debug selectors (what tests click) and
-    // the element registry (what the automation surface clicks).
+    // and UI Automation see) and the debug selectors (what tests click).
+    // What the automation surface records is oneiric-automation's test.
     let (_view, _recorder, cx) = open(cx, ThreadListModel::fixture(2));
     cx.simulate_accessibility_activation();
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
 
     let nodes = accessibility_nodes(cx);
-    let elements = cx.update(|_, cx| cx.global::<ElementRegistry>().elements().to_vec());
     for (name, role, label) in [
         (selector::STATUS_LINE, Role::Status, "2 threads"),
         (
@@ -160,45 +156,11 @@ fn tagged_elements_are_exposed_to_assistive_technology_and_the_registry(cx: &mut
     ] {
         let node = (format!("{role:?}"), label.to_owned());
         assert!(nodes.contains(&node), "{node:?} missing from {nodes:#?}");
-
-        let element = elements
-            .iter()
-            .find(|element| element.selector() == name)
-            .unwrap_or_else(|| panic!("{name} missing from {elements:?}"));
-        assert_eq!(element.tag.role, role, "{name}");
-        assert_eq!(element.tag.label, label, "{name}");
-        assert_eq!(Some(element.bounds), cx.debug_bounds(name), "{name}");
+        assert!(
+            cx.debug_bounds(name).is_some(),
+            "{name} has no debug bounds"
+        );
     }
-}
-
-fn recorded_bounds(cx: &mut VisualTestContext, name: &str) -> Option<Bounds<Pixels>> {
-    cx.update(|_, cx| {
-        cx.global::<ElementRegistry>()
-            .find(name)
-            .map(|element| element.bounds)
-    })
-}
-
-#[gpui::test]
-fn a_row_scrolled_under_the_list_edge_is_recorded_by_its_visible_part(cx: &mut TestAppContext) {
-    // A click aims at the centre of the recorded bounds, so they must be the
-    // part of the row that is visible, not its full layout bounds.
-    let (_view, _recorder, cx) = open(cx, ThreadListModel::fixture(100));
-    let before = recorded_bounds(cx, &selector::thread_row(1)).unwrap();
-    let list_top = before.origin.y;
-
-    cx.simulate_event(ScrollEvent {
-        position: before.center(),
-        delta: ScrollDelta::Pixels(point(px(0.0), px(-10.0))),
-        ..Default::default()
-    });
-
-    let full = cx.debug_bounds("thread-row-1").unwrap();
-    assert!(full.origin.y < list_top, "row 1 is not clipped: {full:?}");
-    let visible = recorded_bounds(cx, &selector::thread_row(1)).unwrap();
-    assert_eq!(visible.origin.y, list_top);
-    assert_eq!(visible.bottom(), full.bottom());
-    assert_eq!(visible.size.width, full.size.width);
 }
 
 fn report(
