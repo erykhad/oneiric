@@ -122,6 +122,9 @@ impl InstallRoot {
         self.root.join(POINTER_FILE)
     }
 
+    /// The version pointer, read without the updater lock: a moment's
+    /// reading, for reports and the launcher. A decision reads it through
+    /// [`crate::journal::Journal::pointer`].
     pub fn read_pointer(&self) -> Result<Option<Pointer>, LayoutError> {
         let path = self.pointer_path();
         match std::fs::read(&path) {

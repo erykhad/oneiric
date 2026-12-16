@@ -77,17 +77,19 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use oneiric_install::custody::{
-    self, CustodyError, DbLock, Fence, RealTime, Role, UpdateFence, Wait,
+    self, CustodyError, DbLock, Fence, Fencing, RealTime, Role, UpdateFence, Wait,
 };
-use oneiric_install::trial::{self, DaemonLaunch, Ready, TrialDir, TrialLaunch};
+use oneiric_install::launch::{self, DaemonLaunch, TrialLaunch};
+use oneiric_install::run::RunToken;
+use oneiric_install::trial::{self, Ready, TrialDir};
 use oneiric_store::StoreError;
 use semver::Version;
 
-use self::plan::{Because, Ending, Found, Locked};
+use self::plan::{AbandonReason, Ending, Found, LockedEnding, UnderLock};
 use crate::check::is_plain_file_name;
 use crate::journal::{
-    FenceOwner, Journal, Phase, Snapshot, UpdatePaths, UpdateRecord, fence_on, fence_owner,
-    orphaned_fence, still_fenced,
+    FenceOwner, Journal, JournalError, Phase, Snapshot, UpdatePaths, UpdateRecord, fence_on,
+    fence_owner, orphaned_fence, still_fenced,
 };
 use crate::layout::{DAEMON, InstallRoot, LayoutError, Pointer};
 
@@ -102,14 +104,9 @@ pub trait Host: Wait {
     type Child;
     /// Wait for a process this updater did not start. `true` if it exited.
     fn wait_for_exit(&mut self, pid: u32, timeout: Duration) -> io::Result<bool>;
-    /// Start `oneiricd` as `launch` says. It must write its own log to
-    /// `log` and inherit nothing from the updater.
-    fn spawn_daemon(
-        &mut self,
-        program: &Path,
-        launch: &DaemonLaunch,
-        log: &Path,
-    ) -> io::Result<Self::Child>;
+    /// Start `oneiricd` as `launch` says (which names its log file). It
+    /// must inherit nothing from the updater.
+    fn spawn_daemon(&mut self, program: &Path, launch: &DaemonLaunch) -> io::Result<Self::Child>;
     fn pid(&self, child: &Self::Child) -> u32;
     fn has_exited(&mut self, child: &mut Self::Child) -> io::Result<bool>;
     /// Kill a child this updater started, and wait until it is gone.
@@ -144,17 +141,10 @@ impl Host for SystemHost {
         oneiric_process::wait_for_exit(pid, timeout)
     }
 
-    fn spawn_daemon(
-        &mut self,
-        program: &Path,
-        launch: &DaemonLaunch,
-        log: &Path,
-    ) -> io::Result<Self::Child> {
+    fn spawn_daemon(&mut self, program: &Path, launch: &DaemonLaunch) -> io::Result<Self::Child> {
         let dir = program.parent().unwrap_or(program);
         let child = oneiric_process::Spawn::daemon(program)
             .args(launch.to_args())
-            .arg("--log-file")
-            .arg(log)
             .current_dir(dir)
             .start()?;
         if child.stayed_in_callers_job() {
@@ -305,6 +295,8 @@ pub enum ApplyError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Custody(#[from] CustodyError),
+    #[error("could not encode the update record: {0}")]
+    Encode(serde_json::Error),
     #[error("{} is not a valid update record: {source}", path.display())]
     BadRecord {
         path: PathBuf,
@@ -316,6 +308,30 @@ pub enum ApplyError {
         path: PathBuf,
         source: io::Error,
     },
+}
+
+impl From<JournalError> for ApplyError {
+    fn from(err: JournalError) -> Self {
+        match err {
+            JournalError::Busy => Self::Busy,
+            JournalError::BadRecord { path, source } => Self::BadRecord { path, source },
+            JournalError::Encode(err) => Self::Encode(err),
+            JournalError::FencedByPending { update, root } => {
+                Self::FencedByPending { update, root }
+            }
+            JournalError::Custody(err) => Self::Custody(err),
+            JournalError::Layout(err) => Self::Layout(err),
+            JournalError::Io {
+                action,
+                path,
+                source,
+            } => Self::Io {
+                action,
+                path,
+                source,
+            },
+        }
+    }
 }
 
 fn io_err(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> ApplyError + use<> {
@@ -390,10 +406,10 @@ pub fn apply<H: Host>(
             from: pointer.current.clone(),
             from_previous: pointer.previous,
             to: request.to.clone(),
-            state_db: trial::state_db(&request.state_dir),
+            state_db: launch::state_db(&request.state_dir),
             snapshot: Snapshot::NotTaken,
             phase: Phase::WaitingForOldDaemon,
-            run: crate::layout::random_id(),
+            run: RunToken::random(),
         },
         trial: None,
         ready_timeout: Duration::ZERO,
@@ -571,12 +587,14 @@ impl<H: Host> Run<'_, H> {
         Ok(())
     }
 
-    /// How to start a daemon on the request's state: the trial of this run
-    /// with `trial`, a normal daemon without.
-    fn launch(&self, trial: Option<TrialLaunch>) -> DaemonLaunch {
+    /// How to start `version`'s daemon on the request's state, logging to
+    /// its log under `updates\logs\`: the trial of this run with `trial`, a
+    /// normal daemon without.
+    fn launch(&self, version: &Version, trial: Option<TrialLaunch>) -> DaemonLaunch {
         DaemonLaunch {
             state_dir: self.request.state_dir.clone(),
             listen: self.request.listen.clone(),
+            log_file: Some(self.paths.log(version)),
             trial,
         }
     }
@@ -590,16 +608,17 @@ impl<H: Host> Run<'_, H> {
         let dir = trial_dir.path();
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir).map_err(|err| format!("creating {}: {err}", dir.display()))?;
-        let launch = self.launch(Some(TrialLaunch {
+        let trial = TrialLaunch {
             dir: dir.to_owned(),
             update_id: self.record.id.clone(),
             run: self.record.run.clone(),
-        }));
+        };
+        let launch = self.launch(&self.record.to, Some(trial));
         let program = self.root.program(&self.record.to, DAEMON);
         let log = self.paths.log(&self.record.to);
         let child = self
             .host
-            .spawn_daemon(&program, &launch, &log)
+            .spawn_daemon(&program, &launch)
             .map_err(|err| format!("starting {}: {err}", program.display()))?;
         let pid = self.host.pid(&child);
         self.trial = Some(child);
@@ -721,9 +740,13 @@ impl<H: Host> Run<'_, H> {
         // The fence may have gone while this waited for the lock (deleted
         // by hand); then another daemon may have used the state since, and
         // restoring the snapshot would throw that work away.
-        match plan::under_lock(still_fenced(&self.record), false) {
-            Locked::Abandon(_) => return self.abandon(reason, lock),
-            Locked::Restore => {}
+        let found = UnderLock {
+            still_fenced: still_fenced(&self.record),
+            abandon_asked: false,
+        };
+        match plan::under_lock(found) {
+            LockedEnding::Abandon(_) => return self.abandon(reason, lock),
+            LockedEnding::Restore => {}
         }
         if let Err(err) = put_pointer_back(self.root, &self.record) {
             return Err(incomplete(
@@ -761,10 +784,7 @@ impl<H: Host> Run<'_, H> {
     /// the update as abandoned (its snapshot stays, as a manual backup),
     /// and start the old daemon again. Nothing is restored or lifted.
     fn abandon(&mut self, reason: String, lock: DbLock) -> Result<ApplyOutcome, ApplyError> {
-        let mut reason = format!(
-            "{reason}; the update's fence was gone once the rollback had the database, so \
-             another daemon may have used it since: the database was kept as it was"
-        );
+        let mut reason = format!("{reason}; {}", plan::ROLLBACK_FENCE_GONE);
         if let Err(err) = put_pointer_back(self.root, &self.record) {
             return Err(ApplyError::RollbackIncomplete {
                 id: self.record.id.clone(),
@@ -816,9 +836,8 @@ impl<H: Host> Run<'_, H> {
     fn restart_old(&mut self, reason: &mut String) -> Option<u32> {
         self.request.old_daemon_pid?;
         let program = self.root.program(&self.record.from, DAEMON);
-        let launch = self.launch(None);
-        let log = self.paths.log(&self.record.from);
-        match self.host.spawn_daemon(&program, &launch, &log) {
+        let launch = self.launch(&self.record.from, None);
+        match self.host.spawn_daemon(&program, &launch) {
             Ok(child) => {
                 let pid = self.host.pid(&child);
                 self.host.detach(child);
@@ -832,13 +851,13 @@ impl<H: Host> Run<'_, H> {
     }
 
     fn save(&self) -> Result<(), ApplyError> {
-        self.journal.save(&self.record)
+        Ok(self.journal.save(&self.record)?)
     }
 
     /// Record the final phase and move the record out of `pending.json`.
     fn finish(&mut self, phase: Phase) -> Result<(), ApplyError> {
         self.record.phase = phase;
-        self.journal.finish(&self.record)
+        Ok(self.journal.finish(&self.record)?)
     }
 
     /// Best effort: drop versions, snapshots and trial directories that no
@@ -881,7 +900,7 @@ pub const RECOVER_WAIT_MARGIN: Duration = Duration::from_secs(60);
 /// database of `footprint` bytes (main file and WAL, as
 /// [`Host::state_footprint`] measures them) to give up: as long as a
 /// healthy trial can live, which is its wait for the database lock
-/// ([`oneiric_install::TRIAL_LOCK_PATIENCE`]), the time `apply` gives it
+/// ([`trial::TRIAL_LOCK_PATIENCE`]), the time `apply` gives it
 /// to get ready ([`default_ready_timeout`], which grows with the
 /// database), and its wait for a commit
 /// ([`trial::TRIAL_COMMIT_TIMEOUT`]), plus
@@ -889,7 +908,7 @@ pub const RECOVER_WAIT_MARGIN: Duration = Duration::from_secs(60);
 /// that hangs longer than that is not healthy: `recover` then refuses
 /// (the state is busy) rather than restore under it.
 pub fn default_trial_wait(footprint: u64) -> Duration {
-    oneiric_install::TRIAL_LOCK_PATIENCE
+    trial::TRIAL_LOCK_PATIENCE
         .saturating_add(default_ready_timeout(footprint))
         .saturating_add(trial::TRIAL_COMMIT_TIMEOUT)
         .saturating_add(RECOVER_WAIT_MARGIN)
@@ -1100,23 +1119,22 @@ pub fn recover<H: Host>(
             // Decided again under the lock: the fence may have gone while
             // this waited (deleted by hand), and a normal daemon may have
             // used the state since. Restoring would throw that work away.
-            match plan::under_lock(still_fenced(&record), options.abandon) {
-                Locked::Abandon(Because::FenceGone) => {
+            let found = UnderLock {
+                still_fenced: still_fenced(&record),
+                abandon_asked: options.abandon,
+            };
+            match plan::under_lock(found) {
+                LockedEnding::Abandon(AbandonReason::FenceGone) => {
                     record.phase = Phase::Abandoned {
-                        reason: "the updater stopped mid-update, and the state's fence was gone \
-                                 once recover had the database, so another daemon may have used \
-                                 it since; the database was kept as it was"
-                            .into(),
+                        reason: plan::RECOVER_FENCE_GONE.into(),
                     };
                 }
-                Locked::Abandon(Because::Asked) => {
+                LockedEnding::Abandon(AbandonReason::Asked) => {
                     record.phase = Phase::Abandoned {
-                        reason: "abandoned with `recover --abandon`; the database was kept as it \
-                                 was"
-                        .into(),
+                        reason: plan::RECOVER_ABANDON_ASKED.into(),
                     };
                 }
-                Locked::Restore => {
+                LockedEnding::Restore => {
                     if let Err(err) = restore_state(&lock, &record.snapshot) {
                         return Err(ApplyError::RollbackIncomplete {
                             id: record.id,
@@ -1127,7 +1145,7 @@ pub fn recover<H: Host>(
                         });
                     }
                     record.phase = Phase::RolledBack {
-                        reason: "the updater stopped mid-update".into(),
+                        reason: plan::RECOVER_ROLLED_BACK.into(),
                     };
                     discard_snapshot(&paths, &record.id)?;
                 }

@@ -19,15 +19,47 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use oneiric_install::custody::{self, CustodyError, DbLock, Fence};
+use oneiric_install::fs::remove_file_if_present;
+use oneiric_install::run::RunToken;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::apply::ApplyError;
 use crate::layout::{InstallRoot, LayoutError, Pointer, write_atomic};
 
-fn io_err(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> ApplyError + use<> {
+/// Why the journal could not be read or written. `apply` reports these as
+/// its own errors, with the same messages.
+#[derive(Debug, thiserror::Error)]
+pub enum JournalError {
+    #[error("another oneiric-updater is running in this install root")]
+    Busy,
+    #[error("{} is not a valid update record: {source}", path.display())]
+    BadRecord {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+    #[error("could not encode the update record: {0}")]
+    Encode(serde_json::Error),
+    #[error(
+        "the state is fenced by update {update} of the install at {}, which is still in progress there; run `oneiric-updater recover --root {}`",
+        root.display(),
+        root.display()
+    )]
+    FencedByPending { update: String, root: PathBuf },
+    #[error(transparent)]
+    Custody(#[from] CustodyError),
+    #[error(transparent)]
+    Layout(#[from] LayoutError),
+    #[error("{action} {}: {source}", path.display())]
+    Io {
+        action: &'static str,
+        path: PathBuf,
+        source: io::Error,
+    },
+}
+
+fn io_err(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> JournalError + use<> {
     let path = path.to_owned();
-    move |source| ApplyError::Io {
+    move |source| JournalError::Io {
         action,
         path,
         source,
@@ -52,7 +84,7 @@ pub struct UpdateRecord {
     /// updater writes holds it, so `recover` never trusts a commit file
     /// that an earlier run (of a reused id) left behind.
     #[serde(default)]
-    pub run: String,
+    pub run: RunToken,
 }
 
 /// What this update's copy of the database is.
@@ -174,8 +206,8 @@ pub struct Journal<'a> {
 }
 
 impl<'a> Journal<'a> {
-    /// Take the updater lock, or fail with [`ApplyError::Busy`] at once.
-    pub fn open(root: &'a InstallRoot) -> Result<Self, ApplyError> {
+    /// Take the updater lock, or fail with [`JournalError::Busy`] at once.
+    pub fn open(root: &'a InstallRoot) -> Result<Self, JournalError> {
         let paths = UpdatePaths::new(root);
         std::fs::create_dir_all(&paths.updates).map_err(io_err("creating", &paths.updates))?;
         let path = paths.lock();
@@ -192,7 +224,7 @@ impl<'a> Journal<'a> {
                 paths,
                 _lock: file,
             }),
-            Err(std::fs::TryLockError::WouldBlock) => Err(ApplyError::Busy),
+            Err(std::fs::TryLockError::WouldBlock) => Err(JournalError::Busy),
             Err(std::fs::TryLockError::Error(err)) => Err(io_err("locking", &path)(err)),
         }
     }
@@ -211,30 +243,27 @@ impl<'a> Journal<'a> {
     }
 
     /// The record of the update in progress, if any.
-    pub fn pending(&self) -> Result<Option<UpdateRecord>, ApplyError> {
+    pub fn pending(&self) -> Result<Option<UpdateRecord>, JournalError> {
         read_record(&self.paths.pending())
     }
 
     /// The record of the last update finished, if any.
-    pub fn last(&self) -> Result<Option<UpdateRecord>, ApplyError> {
+    pub fn last(&self) -> Result<Option<UpdateRecord>, JournalError> {
         read_record(&self.paths.last())
     }
 
     /// Record `record` as the update in progress (atomically: a crash
     /// leaves the old record or the new one).
-    pub(crate) fn save(&self, record: &UpdateRecord) -> Result<(), ApplyError> {
+    pub(crate) fn save(&self, record: &UpdateRecord) -> Result<(), JournalError> {
         save_record(&self.paths.pending(), record)
     }
 
     /// Record `record` (in its final phase) as the last update finished and
     /// clear the record of the update in progress.
-    pub(crate) fn finish(&self, record: &UpdateRecord) -> Result<(), ApplyError> {
+    pub(crate) fn finish(&self, record: &UpdateRecord) -> Result<(), JournalError> {
         save_record(&self.paths.last(), record)?;
-        match std::fs::remove_file(self.paths.pending()) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(io_err("removing", &self.paths.pending())(err)),
-        }
+        let pending = self.paths.pending();
+        remove_file_if_present(&pending).map_err(io_err("removing", &pending))
     }
 
     /// Prune old versions (see [`InstallRoot::prune`]), keeping `keep` and
@@ -258,23 +287,23 @@ impl<'a> Journal<'a> {
 
 /// The record of the update in progress, if any, read without the updater
 /// lock: a moment's reading, for reports.
-pub fn pending(root: &InstallRoot) -> Result<Option<UpdateRecord>, ApplyError> {
+pub fn pending(root: &InstallRoot) -> Result<Option<UpdateRecord>, JournalError> {
     read_record(&UpdatePaths::new(root).pending())
 }
 
 /// The record of the last finished update, if any, read without the updater
 /// lock. The daemon reads it to report the result and to avoid retrying a
 /// version that rolled back.
-pub fn last_update(root: &InstallRoot) -> Result<Option<UpdateRecord>, ApplyError> {
+pub fn last_update(root: &InstallRoot) -> Result<Option<UpdateRecord>, JournalError> {
     read_record(&UpdatePaths::new(root).last())
 }
 
-fn read_record(path: &Path) -> Result<Option<UpdateRecord>, ApplyError> {
+fn read_record(path: &Path) -> Result<Option<UpdateRecord>, JournalError> {
     match std::fs::read(path) {
         Ok(bytes) => {
             serde_json::from_slice(&bytes)
                 .map(Some)
-                .map_err(|source| ApplyError::BadRecord {
+                .map_err(|source| JournalError::BadRecord {
                     path: path.to_owned(),
                     source,
                 })
@@ -284,9 +313,9 @@ fn read_record(path: &Path) -> Result<Option<UpdateRecord>, ApplyError> {
     }
 }
 
-fn save_record(path: &Path, record: &UpdateRecord) -> Result<(), ApplyError> {
-    let json = serde_json::to_vec_pretty(record).unwrap_or_default();
-    write_atomic(path, &json).map_err(ApplyError::from)
+fn save_record(path: &Path, record: &UpdateRecord) -> Result<(), JournalError> {
+    let json = serde_json::to_vec_pretty(record).map_err(JournalError::Encode)?;
+    Ok(write_atomic(path, &json)?)
 }
 
 /// Whether, with the database lock held, the state is still fenced for
@@ -324,9 +353,7 @@ pub(crate) fn fence_owner(fence: &Fence, record: Option<&UpdateRecord>) -> Fence
         return FenceOwner::Nobody;
     };
     if let Some(record) = record
-        && !record.run.is_empty()
-        && fence.update_id == record.id
-        && fence.run == record.run
+        && fence.is_run(&record.id, &record.run)
     {
         return FenceOwner::ThisRun;
     }
@@ -334,9 +361,7 @@ pub(crate) fn fence_owner(fence: &Fence, record: Option<&UpdateRecord>) -> Fence
         return FenceOwner::Nobody;
     }
     match pending(&InstallRoot::new(&fence.root)) {
-        Ok(Some(pending)) if pending.id == fence.update_id && pending.run == fence.run => {
-            FenceOwner::Pending
-        }
+        Ok(Some(pending)) if fence.is_run(&pending.id, &pending.run) => FenceOwner::Pending,
         Ok(_) => FenceOwner::Nobody,
         // Cannot tell: assume it is still needed.
         Err(_) => FenceOwner::Pending,
@@ -356,11 +381,11 @@ pub(crate) fn fence_on(
 
 /// With no update pending in this install root and the database lock
 /// held: the fence on `db` that no update owns any more, which may be
-/// lifted, or [`ApplyError::FencedByPending`] if its update is still
+/// lifted, or [`JournalError::FencedByPending`] if its update is still
 /// pending in the install root that set it.
-pub(crate) fn orphaned_fence(lock: &DbLock) -> Result<Option<Fence>, ApplyError> {
+pub(crate) fn orphaned_fence(lock: &DbLock) -> Result<Option<Fence>, JournalError> {
     match fence_on(lock.db(), None)? {
-        Some((Fence::Update(fence), FenceOwner::Pending)) => Err(ApplyError::FencedByPending {
+        Some((Fence::Update(fence), FenceOwner::Pending)) => Err(JournalError::FencedByPending {
             update: fence.update_id,
             root: fence.root,
         }),
@@ -368,14 +393,15 @@ pub(crate) fn orphaned_fence(lock: &DbLock) -> Result<Option<Fence>, ApplyError>
     }
 }
 
-/// Helpers for other crates' tests, behind the `test-support` feature.
-#[cfg(feature = "test-support")]
+/// Helpers for tests in this and other crates (behind the `test-support`
+/// feature for other crates).
+#[cfg(any(test, feature = "test-support"))]
 pub mod testing {
     use super::*;
 
     /// Record `record` as the update in progress in `root`, as an updater
     /// that stopped at `record.phase` left it.
-    pub fn leave_pending(root: &InstallRoot, record: &UpdateRecord) -> Result<(), ApplyError> {
+    pub fn leave_pending(root: &InstallRoot, record: &UpdateRecord) -> Result<(), JournalError> {
         Journal::open(root)?.save(record)
     }
 }
@@ -398,7 +424,7 @@ mod tests {
             state_db: PathBuf::from("state.sqlite"),
             snapshot: Snapshot::NotTaken,
             phase: Phase::Snapshotted,
-            run: "r".into(),
+            run: RunToken::new("r"),
         }
     }
 
@@ -423,7 +449,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = InstallRoot::new(dir.path().join("root"));
         let held = Journal::open(&root).unwrap();
-        assert!(matches!(Journal::open(&root), Err(ApplyError::Busy)));
+        assert!(matches!(Journal::open(&root), Err(JournalError::Busy)));
         drop(held);
         Journal::open(&root).unwrap();
     }

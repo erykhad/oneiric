@@ -141,12 +141,7 @@ impl Host for FakeHost {
         Ok(true)
     }
 
-    fn spawn_daemon(
-        &mut self,
-        program: &Path,
-        launch: &DaemonLaunch,
-        _log: &Path,
-    ) -> io::Result<FakeChild> {
+    fn spawn_daemon(&mut self, program: &Path, launch: &DaemonLaunch) -> io::Result<FakeChild> {
         let behaviour = self
             .behaviours
             .get(program)
@@ -501,7 +496,7 @@ fn a_commit_keeps_a_version_staged_after_it() {
 }
 
 #[test]
-fn the_trial_gets_the_daemon_options_a_trial_dir_and_its_run() {
+fn the_trial_gets_the_daemon_options_its_log_a_trial_dir_and_its_run() {
     let mut f = Fixture::new();
     let mut request = f.request();
     request.listen = Some("127.0.0.1:9999".into());
@@ -513,6 +508,7 @@ fn the_trial_gets_the_daemon_options_a_trial_dir_and_its_run() {
         DaemonLaunch {
             state_dir: f.state_dir.clone(),
             listen: Some("127.0.0.1:9999".into()),
+            log_file: Some(f.paths().log(&v("0.2.0"))),
             trial: Some(TrialLaunch {
                 dir: f.paths().trial_dir("u1"),
                 update_id: "u1".into(),
@@ -1849,7 +1845,7 @@ fn the_default_trial_wait_covers_a_trials_whole_life() {
     const MIB: u64 = 1024 * 1024;
     assert_eq!(default_trial_wait(0), RECOVER_MIN_TRIAL_WAIT);
     let large = 2048 * MIB;
-    let life = oneiric_install::TRIAL_LOCK_PATIENCE
+    let life = oneiric_install::trial::TRIAL_LOCK_PATIENCE
         + default_ready_timeout(large)
         + oneiric_install::trial::TRIAL_COMMIT_TIMEOUT;
     assert!(

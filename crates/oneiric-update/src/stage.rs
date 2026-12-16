@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use semver::Version;
 
 use crate::apply::ApplyError;
-use crate::journal::Journal;
+use crate::journal::{Journal, JournalError};
 use crate::layout::{InstallRoot, LayoutError};
 
 /// No release comes near this; an archive that unpacks to more is refused
@@ -40,6 +40,12 @@ pub enum StageError {
     },
     #[error(transparent)]
     Layout(#[from] LayoutError),
+}
+
+impl From<JournalError> for StageError {
+    fn from(err: JournalError) -> Self {
+        Self::Update(err.into())
+    }
 }
 
 fn io_err(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> StageError + use<> {
@@ -276,12 +282,17 @@ mod tests {
         install_fake_version(&root, "0.1.0");
         root.activate(&v("0.1.0")).unwrap();
         install_fake_version(&root, "0.2.0");
-        std::fs::create_dir_all(root.updates_dir()).unwrap();
-        std::fs::write(
-            root.updates_dir().join("pending.json"),
-            br#"{"id":"u1","from":"0.1.0","to":"0.2.0","state_db":"x","phase":{"phase":"trial","pid":7}}"#,
-        )
-        .unwrap();
+        let record = crate::journal::UpdateRecord {
+            id: "u1".into(),
+            from: v("0.1.0"),
+            from_previous: None,
+            to: v("0.2.0"),
+            state_db: "x".into(),
+            snapshot: crate::journal::Snapshot::NotTaken,
+            phase: crate::journal::Phase::Trial { pid: 7 },
+            run: "r1".into(),
+        };
+        crate::journal::testing::leave_pending(&root, &record).unwrap();
         let before = std::fs::read(root.program(&v("0.2.0"), DAEMON)).unwrap();
         let archive = dir.path().join("r.zip");
         release_zip(&archive, "0.2.0-other");

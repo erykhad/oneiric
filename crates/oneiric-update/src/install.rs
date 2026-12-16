@@ -10,11 +10,12 @@
 
 use std::path::{Path, PathBuf};
 
-use oneiric_install::custody::{CustodyError, DbLock, Fence};
+use oneiric_install::custody::{CustodyError, Fence, Fencing};
+use oneiric_install::lock::{DbLock, LockError};
 use semver::Version;
 
 use crate::apply::ApplyError;
-use crate::journal::{Journal, orphaned_fence};
+use crate::journal::{Journal, JournalError, orphaned_fence};
 use crate::layout::{InstallRoot, LayoutError, Pointer};
 
 /// Why the installer must not switch versions now.
@@ -37,6 +38,12 @@ pub enum InstallError {
     Custody(CustodyError),
     #[error(transparent)]
     Apply(ApplyError),
+}
+
+impl From<JournalError> for InstallError {
+    fn from(err: JournalError) -> Self {
+        ApplyError::from(err).into()
+    }
 }
 
 impl From<ApplyError> for InstallError {
@@ -135,8 +142,8 @@ fn lock_daemon_state(state_db: Option<&Path>) -> Result<Option<DbLock>, InstallE
     }
     match DbLock::try_acquire(db) {
         Ok(lock) => Ok(Some(lock)),
-        Err(CustodyError::Locked(_)) => Err(InstallError::Running(db.to_owned())),
-        Err(err) => Err(InstallError::Custody(err)),
+        Err(LockError::Locked(_)) => Err(InstallError::Running(db.to_owned())),
+        Err(err) => Err(InstallError::Custody(err.into())),
     }
 }
 
@@ -182,7 +189,7 @@ mod tests {
             phase: crate::journal::Phase::Snapshotted,
             run: run.into(),
         };
-        Journal::open(root).unwrap().save(&record).unwrap();
+        crate::journal::testing::leave_pending(root, &record).unwrap();
     }
 
     /// Fence the state as run `run` of update `id` in `f.root` does.

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use oneiric_core::{Event, ThreadId, Timestamp};
 use oneiric_install::custody::{RealTime, Wait};
-use oneiric_install::trial::DaemonLaunch;
+use oneiric_install::launch::DaemonLaunch;
 use oneiric_process::{Child, Output, Spawn};
 use oneiric_store::Store;
 use oneiric_update::apply::{
@@ -42,13 +42,8 @@ impl Host for KeepingHost {
         SystemHost.wait_for_exit(pid, timeout)
     }
 
-    fn spawn_daemon(
-        &mut self,
-        program: &Path,
-        launch: &DaemonLaunch,
-        log: &Path,
-    ) -> std::io::Result<Child> {
-        SystemHost.spawn_daemon(program, launch, log)
+    fn spawn_daemon(&mut self, program: &Path, launch: &DaemonLaunch) -> std::io::Result<Child> {
+        SystemHost.spawn_daemon(program, launch)
     }
 
     fn pid(&self, child: &Child) -> u32 {

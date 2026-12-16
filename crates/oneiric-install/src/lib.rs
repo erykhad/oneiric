@@ -7,6 +7,10 @@
 //! here so `oneiric-server` does not depend on `oneiric-update`.
 
 pub mod custody;
+pub mod fs;
+pub mod launch;
+pub mod lock;
+pub mod run;
 pub mod trial;
 
 use std::io::{self, Write};
@@ -15,10 +19,6 @@ use std::time::Duration;
 
 /// The pointer file in an install root, naming the current version.
 pub const POINTER_FILE: &str = "version.json";
-/// How long a trial daemon waits for the database lock before it starts:
-/// a normal daemon started just before the fence turned it away may hold
-/// it for a moment.
-pub const TRIAL_LOCK_PATIENCE: Duration = Duration::from_secs(15);
 
 /// The install root an executable belongs to, if it is laid out as one:
 /// the launcher sits in the root next to [`POINTER_FILE`], every other

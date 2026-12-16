@@ -82,19 +82,48 @@ pub(super) fn recover(found: Found<'_>) -> Ending {
     }
 }
 
+/// Why `recover` abandoned an update whose fence went while it waited for
+/// the database lock.
+pub(super) const RECOVER_FENCE_GONE: &str = "the updater stopped mid-update, and the state's \
+     fence was gone once recover had the database, so another daemon may have used it since; the \
+     database was kept as it was";
+
+/// Why `recover --abandon` abandoned an update.
+pub(super) const RECOVER_ABANDON_ASKED: &str =
+    "abandoned with `recover --abandon`; the database was kept as it was";
+
+/// Why `recover` rolled an update back.
+pub(super) const RECOVER_ROLLED_BACK: &str = "the updater stopped mid-update";
+
+/// What apply's rollback adds to its reason when the fence went while it
+/// waited for the database lock.
+pub(super) const ROLLBACK_FENCE_GONE: &str = "the update's fence was gone once the rollback had \
+     the database, so another daemon may have used it since: the database was kept as it was";
+
+/// What the decision under the database lock takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct UnderLock {
+    /// Whether the fence, read under the lock, is this run's (a fence that
+    /// cannot be read counts: no daemon starts on it and no update fences
+    /// over it).
+    pub still_fenced: bool,
+    /// The user asked to give the update up (`recover --abandon`).
+    pub abandon_asked: bool,
+}
+
 /// How the update ends once its updater holds the database lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Locked {
+pub(super) enum LockedEnding {
     /// Restore the snapshot: the state is still fenced for this run, so no
     /// daemon but its trial has used it.
     Restore,
     /// Keep the database as it is.
-    Abandon(Because),
+    Abandon(AbandonReason),
 }
 
 /// Why an update that holds the database lock is abandoned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Because {
+pub(super) enum AbandonReason {
     /// The fence went while the updater waited for the lock (deleted by
     /// hand), so another daemon may have used the state since.
     FenceGone,
@@ -102,16 +131,14 @@ pub(super) enum Because {
     Asked,
 }
 
-/// Decide under the database lock. `still_fenced` is whether the fence,
-/// read under the lock, is this run's (a fence that cannot be read counts:
-/// no daemon starts on it and no update fences over it).
-pub(super) fn under_lock(still_fenced: bool, abandon: bool) -> Locked {
-    if !still_fenced {
-        Locked::Abandon(Because::FenceGone)
-    } else if abandon {
-        Locked::Abandon(Because::Asked)
+/// Decide under the database lock.
+pub(super) fn under_lock(found: UnderLock) -> LockedEnding {
+    if !found.still_fenced {
+        LockedEnding::Abandon(AbandonReason::FenceGone)
+    } else if found.abandon_asked {
+        LockedEnding::Abandon(AbandonReason::Asked)
     } else {
-        Locked::Restore
+        LockedEnding::Restore
     }
 }
 
@@ -210,14 +237,24 @@ mod tests {
         }
     }
 
+    fn locked(still_fenced: bool, abandon_asked: bool) -> LockedEnding {
+        under_lock(UnderLock {
+            still_fenced,
+            abandon_asked,
+        })
+    }
+
     #[test]
     fn under_the_lock_only_a_still_fenced_state_is_restored() {
-        assert_eq!(under_lock(true, false), Locked::Restore);
-        assert_eq!(under_lock(true, true), Locked::Abandon(Because::Asked));
+        assert_eq!(locked(true, false), LockedEnding::Restore);
+        assert_eq!(
+            locked(true, true),
+            LockedEnding::Abandon(AbandonReason::Asked)
+        );
         for abandon in [false, true] {
             assert_eq!(
-                under_lock(false, abandon),
-                Locked::Abandon(Because::FenceGone)
+                locked(false, abandon),
+                LockedEnding::Abandon(AbandonReason::FenceGone)
             );
         }
     }

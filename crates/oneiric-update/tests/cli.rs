@@ -3,10 +3,12 @@
 // Test helpers outside #[test] fns may panic on setup failure.
 #![allow(clippy::unwrap_used)]
 
+use oneiric_install::custody::Fencing as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use oneiric_process::{Finished, Spawn};
+use oneiric_update::journal::{self, Phase, Snapshot, UpdateRecord};
 use oneiric_update::layout::{APP, InstallRoot, LAUNCHER, REQUIRED_PROGRAMS, exe};
 use oneiric_update::manifest::Manifest;
 use semver::Version;
@@ -390,13 +392,19 @@ fn recover_abandon_gives_up_an_update_whose_snapshot_is_gone() {
     let state = dir.path().join("state");
     fence(&state, "u1", "r1", &root);
     let db = state.join("state.sqlite");
-    let record = format!(
-        r#"{{"id":"u1","from":"0.1.0","to":"0.2.0","state_db":{},"snapshot":{{"kind":"taken","path":{}}},"phase":{{"phase":"trial","pid":7}},"run":"r1"}}"#,
-        serde_json::to_string(&db).unwrap(),
-        serde_json::to_string(&root.updates_dir().join("snapshots").join("u1.sqlite")).unwrap(),
-    );
-    std::fs::create_dir_all(root.updates_dir()).unwrap();
-    std::fs::write(root.updates_dir().join("pending.json"), record).unwrap();
+    let record = UpdateRecord {
+        id: "u1".into(),
+        from: Version::new(0, 1, 0),
+        from_previous: None,
+        to: Version::new(0, 2, 0),
+        state_db: db,
+        snapshot: Snapshot::Taken {
+            path: root.updates_dir().join("snapshots").join("u1.sqlite"),
+        },
+        phase: Phase::Trial { pid: 7 },
+        run: "r1".into(),
+    };
+    journal::testing::leave_pending(&root, &record).unwrap();
     let recover = |extra: &[&str]| {
         let mut args = vec![
             "recover",

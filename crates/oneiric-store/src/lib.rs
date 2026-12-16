@@ -7,7 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use oneiric_core::{Event, State, Timestamp};
-use oneiric_install::custody::DbLock;
+use oneiric_install::fs::{sidecar, sync_parent};
+use oneiric_install::lock::DbLock;
 use rusqlite::{Connection, OpenFlags, params};
 
 /// The schema this build writes, kept in SQLite's `user_version`. Bump it with
@@ -334,11 +335,7 @@ fn io_err(action: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> S
 }
 
 fn remove_file_if_present(path: &Path) -> Result<(), StoreError> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(io_err("removing", path)(err)),
-    }
+    oneiric_install::fs::remove_file_if_present(path).map_err(io_err("removing", path))
 }
 
 /// Flush a file to disk. Windows flushes only handles opened for writing.
@@ -348,20 +345,6 @@ fn sync_file(path: &Path) -> Result<(), StoreError> {
         .open(path)
         .and_then(|file| file.sync_all())
         .map_err(io_err("syncing", path))
-}
-
-/// Make a rename durable. On Unix that needs an fsync of the directory; on
-/// Windows NTFS journals the rename itself and a directory cannot be opened
-/// for flushing without extra flags, so this is a no-op there.
-fn sync_parent(path: &Path) {
-    #[cfg(unix)]
-    if let Some(dir) = path.parent()
-        && let Ok(dir) = std::fs::File::open(dir)
-    {
-        let _ = dir.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 /// Fail unless `path` is a database SQLite reads without complaint.
@@ -380,13 +363,6 @@ fn quick_check(path: &Path) -> Result<(), StoreError> {
             detail: verdict,
         })
     }
-}
-
-/// `state.sqlite` plus a suffix, e.g. `state.sqlite-wal`.
-fn sidecar(db: &Path, suffix: &str) -> PathBuf {
-    let mut name = db.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
 }
 
 /// A random (version 4) UUID as 32 lowercase hex digits, from the OS

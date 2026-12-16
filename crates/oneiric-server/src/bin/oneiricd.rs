@@ -40,7 +40,9 @@ use anyhow::{Context, bail};
 use clap::Parser;
 use oneiric_engine::SystemClock;
 use oneiric_install::custody::{self, CustodyError, DbLock, Fence, RealTime, Role};
-use oneiric_install::trial::{self, Ready, TRIAL_COMMIT_TIMEOUT, TrialDir};
+use oneiric_install::launch::{self, TrialLaunch, flag};
+use oneiric_install::run::RunToken;
+use oneiric_install::trial::{Ready, TRIAL_COMMIT_TIMEOUT, TrialDir};
 use oneiric_store::Store;
 use tokio::net::TcpListener;
 
@@ -48,24 +50,29 @@ use tokio::net::TcpListener;
 #[derive(Debug, Parser)]
 #[command(name = "oneiricd", version)]
 struct Args {
-    #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:7878")]
+    #[arg(long = flag::LISTEN, value_name = "ADDR", default_value = "127.0.0.1:7878")]
     listen: SocketAddr,
     /// [default: the per-user state directory for an installed build, `.dev`
     /// for a development build]
-    #[arg(long, value_name = "DIR")]
+    #[arg(long = flag::STATE_DIR, value_name = "DIR")]
     state_dir: Option<PathBuf>,
     /// Append the log to this file instead of writing it to stderr.
-    #[arg(long, value_name = "FILE")]
+    #[arg(long = flag::LOG_FILE, value_name = "FILE")]
     log_file: Option<PathBuf>,
     /// Run as the trial of an update, reporting readiness in this directory.
-    #[arg(long, value_name = "DIR", requires = "update_id", requires = "run")]
+    #[arg(
+        long = flag::TRIAL_DIR,
+        value_name = "DIR",
+        requires = "update_id",
+        requires = "run"
+    )]
     trial_dir: Option<PathBuf>,
     /// The update this trial belongs to.
-    #[arg(long, value_name = "ID", requires = "trial_dir")]
+    #[arg(long = flag::UPDATE_ID, value_name = "ID", requires = "trial_dir")]
     update_id: Option<String>,
     /// The run of the update this trial belongs to: its fence and its
     /// commit hold this token.
-    #[arg(long, value_name = "TOKEN", requires = "trial_dir")]
+    #[arg(long = flag::RUN, value_name = "TOKEN", requires = "trial_dir")]
     run: Option<String>,
     /// How long a trial waits for the updater to commit it (`recover`
     /// counts on the default).
@@ -78,19 +85,13 @@ struct Args {
     trial_commit_timeout_secs: u64,
 }
 
-/// What makes this daemon a trial: its directory, update and run.
-struct Trial {
-    dir: TrialDir,
-    update_id: String,
-    run: String,
-}
-
 impl Args {
-    fn trial(&self) -> Option<Trial> {
-        Some(Trial {
-            dir: TrialDir::new(self.trial_dir.clone()?),
+    /// What makes this daemon a trial, as the updater launched it.
+    fn trial(&self) -> Option<TrialLaunch> {
+        Some(TrialLaunch {
+            dir: self.trial_dir.clone()?,
             update_id: self.update_id.clone()?,
-            run: self.run.clone()?,
+            run: RunToken::new(self.run.clone()?),
         })
     }
 }
@@ -138,18 +139,21 @@ fn init_logging(log_file: Option<&Path>) -> anyhow::Result<()> {
 
 /// Report readiness to the updater, then wait for it to commit this run
 /// of the update.
-async fn hold_trial_gate(trial: &Trial, addr: SocketAddr, timeout: Duration) -> anyhow::Result<()> {
+async fn hold_trial_gate(
+    trial: &TrialLaunch,
+    addr: SocketAddr,
+    timeout: Duration,
+) -> anyhow::Result<()> {
     let ready = Ready {
         pid: std::process::id(),
         listen: addr.to_string(),
     };
-    trial
-        .dir
-        .report_ready(&ready)
+    let dir = TrialDir::new(&trial.dir);
+    dir.report_ready(&ready)
         .context("writing the trial ready file")?;
-    tracing::info!(dir = %trial.dir.path().display(), "trial ready; waiting for the updater to commit");
+    tracing::info!(dir = %trial.dir.display(), "trial ready; waiting for the updater to commit");
     let deadline = Instant::now() + timeout;
-    while !trial.dir.is_committed(&trial.run) {
+    while !dir.is_committed(&trial.run) {
         if Instant::now() >= deadline {
             bail!(
                 "trial was not committed within {timeout:?}; exiting so the updater can roll back"
@@ -210,14 +214,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let state_dir = args.state_dir.unwrap_or_else(default_state_dir);
     std::fs::create_dir_all(&state_dir)
         .with_context(|| format!("creating {}", state_dir.display()))?;
-    let db = trial::state_db(&state_dir);
+    let db = launch::state_db(&state_dir);
     // Held until the process exits.
-    let _lock = take_custody(
-        &db,
-        &state_dir,
-        trial.as_ref().map(|t| (t.update_id.clone(), t.run.clone())),
-    )
-    .await?;
+    let _lock = take_custody(&db, &state_dir, trial.clone()).await?;
     // Opening the store migrates it; the write probe proves the migrated
     // state still takes appends; starting the engine replays the whole log.
     // A version that cannot read or write the state fails here, before it
@@ -242,17 +241,20 @@ async fn run(args: Args) -> anyhow::Result<()> {
 
 /// Take custody of the state (see [`custody::admit`]): as a normal daemon,
 /// refused while an update has fenced the state; as the trial of a run of
-/// an update (its id and run token), which may wait a while for the lock,
-/// so off the async threads.
+/// an update, which may wait a while for the lock, so off the async
+/// threads.
 async fn take_custody(
     db: &Path,
     state_dir: &Path,
-    trial: Option<(String, String)>,
+    trial: Option<TrialLaunch>,
 ) -> anyhow::Result<DbLock> {
     let owned = db.to_owned();
     let admitted = tokio::task::spawn_blocking(move || {
         let role = match &trial {
-            Some((update_id, run)) => Role::Trial { update_id, run },
+            Some(trial) => Role::Trial {
+                update_id: &trial.update_id,
+                run: &trial.run,
+            },
             None => Role::Daemon,
         };
         custody::admit(&owned, role, &mut RealTime)
@@ -263,6 +265,11 @@ async fn take_custody(
         Ok(lock) => Ok(lock),
         Err(CustodyError::Fenced { found, .. }) => Err(fenced(db, state_dir, &found)),
         Err(err @ CustodyError::NotFencedFor { .. }) => Err(err.into()),
+        // A fence that cannot be read is reported as it is; the lock's
+        // own failures say they were locking the state.
+        Err(err) if matches!(&err, CustodyError::Io { path, .. } if *path == custody::fence_path(db)) => {
+            Err(err.into())
+        }
         Err(err) => Err(err).context("locking the state"),
     }
 }
@@ -291,7 +298,7 @@ fn fenced(db: &Path, state_dir: &Path, found: &Fence) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
-    use oneiric_install::trial::{DaemonLaunch, TrialLaunch};
+    use oneiric_install::launch::DaemonLaunch;
 
     use super::*;
 
@@ -307,6 +314,7 @@ mod tests {
         let mut launch = DaemonLaunch {
             state_dir: PathBuf::from("state"),
             listen: Some("127.0.0.1:1".into()),
+            log_file: Some(PathBuf::from("d.log")),
             trial: None,
         };
         let parse = |launch: &DaemonLaunch| {
@@ -316,6 +324,7 @@ mod tests {
         let normal = parse(&launch);
         assert_eq!(normal.state_dir, Some(launch.state_dir.clone()));
         assert_eq!(normal.listen.to_string(), "127.0.0.1:1");
+        assert_eq!(normal.log_file, launch.log_file);
         assert!(normal.trial().is_none());
 
         launch.trial = Some(TrialLaunch {
@@ -323,8 +332,6 @@ mod tests {
             update_id: "u1".into(),
             run: "r1".into(),
         });
-        let trial = parse(&launch).trial().unwrap();
-        assert_eq!(trial.dir.path(), Path::new("t"));
-        assert_eq!((&*trial.update_id, &*trial.run), ("u1", "r1"));
+        assert_eq!(parse(&launch).trial(), launch.trial);
     }
 }

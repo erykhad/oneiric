@@ -17,11 +17,12 @@
 //!   daemon can start on the state.
 //!
 //! [`admit`] is the one way a process takes custody, by [`Role`]: a normal
-//! daemon is refused while any fence is up; a trial only on a state fenced
-//! for its update; the updater simply waits for the lock and reads the
-//! fence itself. Lifting a fence that is not exactly one's own needs the
-//! lock in hand ([`DbLock::lift`]); a run lifts its own fence with
-//! [`lift_own`].
+//! daemon is refused while any fence is up; a trial only on a state its run
+//! fenced; the updater simply waits for the lock and reads the fence
+//! itself. Raising a fence, and lifting one that is not exactly one's own,
+//! need the lock in hand ([`Fencing`] is implemented on [`DbLock`]); a run
+//! lifts its own fence with [`lift_own`]. The lock itself
+//! ([`crate::lock`]) knows nothing of updates.
 //!
 //! Whose a fence is (this run's, an update's still pending in some install
 //! root, or nobody's) is the updater's question: answering it means reading
@@ -34,13 +35,19 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{TRIAL_LOCK_PATIENCE, write_atomic};
+use crate::fs::{remove_file_if_present, sidecar, sync_parent};
+pub use crate::lock::DbLock;
+use crate::lock::LockError;
+use crate::run::RunToken;
+use crate::trial::TRIAL_LOCK_PATIENCE;
+use crate::write_atomic;
 
 /// How often a wait for the database lock tries again.
 const LOCK_POLL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, thiserror::Error)]
 pub enum CustodyError {
+    /// Another process holds the database lock (see [`LockError::Locked`]).
     #[error("database {} is in use by another process (a running oneiricd or updater)", .0.display())]
     Locked(PathBuf),
     /// A normal daemon met a fence, or a fence was to be raised over
@@ -81,102 +88,61 @@ fn io_err(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Custod
     }
 }
 
-/// The exclusive claim on one database file. Only its holder may open the
-/// database for writing, snapshot it, restore it or remove it, raise a
-/// fence, or lift a fence that is not its own.
-///
-/// It is an OS file lock (`LockFileEx` on Windows, `flock` elsewhere) on
-/// `<db>.lock`, so it is released when its holder exits or is killed. The
-/// lock file is never deleted. On Windows it is opened without delete
-/// sharing, so nobody can delete it while it is held (a deleted file would
-/// let a second holder lock a new one). Unix cannot prevent the unlink;
-/// there a lock is refused if its file lost its path before it was locked,
-/// and deleting a held lock file by hand remains a known gap.
-#[derive(Debug)]
-pub struct DbLock {
-    db: PathBuf,
-    _file: std::fs::File,
+impl From<LockError> for CustodyError {
+    fn from(err: LockError) -> Self {
+        match err {
+            LockError::Locked(db) => Self::Locked(db),
+            LockError::Io {
+                action,
+                path,
+                source,
+            } => Self::Io {
+                action,
+                path,
+                source,
+            },
+        }
+    }
 }
 
-impl DbLock {
-    /// `state.sqlite.lock` next to `state.sqlite`.
-    pub fn lock_path(db: &Path) -> PathBuf {
-        sidecar(db, ".lock")
-    }
-
-    /// Take the lock, or fail with [`CustodyError::Locked`] at once if
-    /// another holder has it. The database's directory must exist.
-    ///
-    /// This checks no fence: a daemon takes custody through [`admit`].
-    pub fn try_acquire(db: &Path) -> Result<Self, CustodyError> {
-        let path = Self::lock_path(db);
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        // The standard library lets others delete an open file on Windows;
-        // a deleted lock file would let a second daemon lock a new one.
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_SHARE_READ: u32 = 0x1;
-            const FILE_SHARE_WRITE: u32 = 0x2;
-            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
-        }
-        let file = options.open(&path).map_err(io_err("opening", &path))?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(CustodyError::Locked(db.to_owned()));
-            }
-            Err(std::fs::TryLockError::Error(err)) => return Err(io_err("locking", &path)(err)),
-        }
-        // Unix cannot stop the file from being unlinked: a lock on a file
-        // that no longer has this path guards nothing. Refuse it; whoever
-        // holds the old inode still runs.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let held = file.metadata().map_err(io_err("inspecting", &path))?;
-            match std::fs::metadata(&path) {
-                Ok(now) if now.dev() == held.dev() && now.ino() == held.ino() => {}
-                _ => return Err(CustodyError::Locked(db.to_owned())),
-            }
-        }
-        Ok(Self {
-            db: db.to_owned(),
-            _file: file,
-        })
-    }
-
-    /// The database this lock guards.
-    pub fn db(&self) -> &Path {
-        &self.db
-    }
-
+/// What only the holder of the database lock may do with the fence.
+pub trait Fencing {
     /// The fence on the database, read while holding the lock: nobody can
     /// raise another one until it is released.
-    pub fn fence(&self) -> Result<Option<Fence>, CustodyError> {
-        read_fence(&self.db)
-    }
+    fn fence(&self) -> Result<Option<Fence>, CustodyError>;
 
     /// Fence the database for `fence`'s update: until the fence is lifted,
-    /// a daemon that is not that update's trial refuses to start on it.
+    /// a daemon that is not that run's trial refuses to start on it.
     ///
     /// A fence already there is never replaced unless it is this very one
     /// ([`CustodyError::Fenced`]): it may belong to an update that still
     /// needs it. The fence is written to a temporary file, flushed and
     /// renamed into place, so a crash never leaves a torn one.
-    pub fn raise(&self, fence: &UpdateFence) -> Result<(), CustodyError> {
+    fn raise(&self, fence: &UpdateFence) -> Result<(), CustodyError>;
+
+    /// Lift the fence if it is still `seen` (read earlier under this lock),
+    /// whoever set it. `true` if it was lifted. With the lock held nobody
+    /// can raise another fence meanwhile, so `seen` is what is removed.
+    fn lift(&self, seen: &Fence) -> Result<bool, CustodyError>;
+}
+
+impl Fencing for DbLock {
+    fn fence(&self) -> Result<Option<Fence>, CustodyError> {
+        read_fence(self.db())
+    }
+
+    fn raise(&self, fence: &UpdateFence) -> Result<(), CustodyError> {
         let wanted = Fence::Update(fence.clone());
         match self.fence()? {
             Some(found) if found != wanted => {
                 return Err(CustodyError::Fenced {
-                    db: self.db.clone(),
+                    db: self.db().to_owned(),
                     found,
                 });
             }
             _ => {}
         }
-        let path = fence_path(&self.db);
+        let path = fence_path(self.db());
         let json = serde_json::to_vec(fence).map_err(|err| CustodyError::Io {
             action: "encoding",
             path: path.clone(),
@@ -187,13 +153,10 @@ impl DbLock {
         Ok(())
     }
 
-    /// Lift the fence if it is still `seen` (read earlier under this lock),
-    /// whoever set it. `true` if it was lifted. With the lock held nobody
-    /// can raise another fence meanwhile, so `seen` is what is removed.
-    pub fn lift(&self, seen: &Fence) -> Result<bool, CustodyError> {
+    fn lift(&self, seen: &Fence) -> Result<bool, CustodyError> {
         match self.fence()? {
             Some(now) if now == *seen => {
-                remove_fence(&self.db)?;
+                remove_fence(self.db())?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -204,7 +167,7 @@ impl DbLock {
 /// What an update fence (`state.sqlite.updating`) says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fence {
-    /// Raised by an update with [`DbLock::raise`].
+    /// Raised by an update with [`Fencing::raise`].
     Update(UpdateFence),
     /// A fence file that names no update: empty or unreadable (torn by a
     /// crash, or written by hand). It still keeps normal daemons out and
@@ -241,12 +204,19 @@ impl fmt::Display for Fence {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateFence {
     pub update_id: String,
-    /// The run of the update (random per run), so a fence an earlier run
-    /// of a reused id left is told apart from this run's.
-    pub run: String,
+    /// The run of the update, so a fence an earlier run of a reused id
+    /// left is told apart from this run's.
+    pub run: RunToken,
     /// The install root whose updater set the fence; its pending record
     /// says whether the update is still in flight.
     pub root: PathBuf,
+}
+
+impl UpdateFence {
+    /// Whether run `run` of update `update_id` raised this fence.
+    pub fn is_run(&self, update_id: &str, run: &RunToken) -> bool {
+        self.update_id == update_id && self.run.matches(run)
+    }
 }
 
 /// `state.sqlite.updating`: present while an update has fenced `db`.
@@ -270,12 +240,10 @@ pub fn read_fence(db: &Path) -> Result<Option<Fence>, CustodyError> {
 /// Lift the fence on `db` if it is exactly the one run `run` of update
 /// `update_id` raised; `true` if it was lifted. Needs no lock: no one else
 /// raises a fence with this run's random token, and nobody may replace a
-/// fence it does not own. An empty `run` matches nothing.
-pub fn lift_own(db: &Path, update_id: &str, run: &str) -> Result<bool, CustodyError> {
+/// fence it does not own.
+pub fn lift_own(db: &Path, update_id: &str, run: &RunToken) -> Result<bool, CustodyError> {
     match read_fence(db)? {
-        Some(Fence::Update(fence))
-            if !run.is_empty() && fence.update_id == update_id && fence.run == run =>
-        {
+        Some(Fence::Update(fence)) if fence.is_run(update_id, run) => {
             remove_fence(db)?;
             Ok(true)
         }
@@ -316,7 +284,10 @@ pub enum Role<'a> {
     /// [`TRIAL_LOCK_PATIENCE`] for the lock (a normal daemon started in the
     /// moment before the fence turned it away may hold it), then requires
     /// the fence that run raised.
-    Trial { update_id: &'a str, run: &'a str },
+    Trial {
+        update_id: &'a str,
+        run: &'a RunToken,
+    },
     /// The updater: waits up to `patience` for the lock and checks no
     /// fence; it reads and raises fences itself under the lock.
     Updater { patience: Duration },
@@ -341,9 +312,7 @@ pub fn admit(db: &Path, role: Role<'_>, wait: &mut impl Wait) -> Result<DbLock, 
         Role::Trial { update_id, run } => {
             let lock = acquire_within(db, TRIAL_LOCK_PATIENCE, wait)?;
             match lock.fence()? {
-                Some(Fence::Update(fence)) if fence.update_id == update_id && fence.run == run => {
-                    Ok(lock)
-                }
+                Some(Fence::Update(fence)) if fence.is_run(update_id, run) => Ok(lock),
                 found => Err(CustodyError::NotFencedFor {
                     update_id: update_id.to_owned(),
                     found,
@@ -374,40 +343,15 @@ fn acquire_within(
     let deadline = wait.now() + patience;
     loop {
         match DbLock::try_acquire(db) {
-            Err(CustodyError::Locked(_)) if wait.now() < deadline => wait.sleep(LOCK_POLL),
-            result => return result,
+            Err(LockError::Locked(_)) if wait.now() < deadline => wait.sleep(LOCK_POLL),
+            result => return result.map_err(CustodyError::from),
         }
     }
 }
 
 fn remove_fence(db: &Path) -> Result<(), CustodyError> {
     let path = fence_path(db);
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(io_err("removing", &path)(err)),
-    }
-}
-
-/// `state.sqlite` plus a suffix, e.g. `state.sqlite.lock`.
-fn sidecar(db: &Path, suffix: &str) -> PathBuf {
-    let mut name = db.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-
-/// Make a rename durable. On Unix that needs an fsync of the directory; on
-/// Windows NTFS journals the rename itself and a directory cannot be opened
-/// for flushing without extra flags, so this is a no-op there.
-fn sync_parent(path: &Path) {
-    #[cfg(unix)]
-    if let Some(dir) = path.parent()
-        && let Ok(dir) = std::fs::File::open(dir)
-    {
-        let _ = dir.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = path;
+    remove_file_if_present(&path).map_err(io_err("removing", &path))
 }
 
 #[cfg(test)]
@@ -456,45 +400,13 @@ mod tests {
     fn update(id: &str, run: &str) -> UpdateFence {
         UpdateFence {
             update_id: id.into(),
-            run: run.into(),
+            run: RunToken::new(run),
             root: PathBuf::from(r"C:\oneiric"),
         }
     }
 
     fn fence(db: &Path, fence: &UpdateFence) {
         DbLock::try_acquire(db).unwrap().raise(fence).unwrap();
-    }
-
-    #[test]
-    fn only_one_holder_gets_the_lock() {
-        let (_dir, db) = db();
-        let first = DbLock::try_acquire(&db).unwrap();
-        assert!(matches!(
-            DbLock::try_acquire(&db),
-            Err(CustodyError::Locked(_))
-        ));
-        drop(first);
-        DbLock::try_acquire(&db).unwrap();
-    }
-
-    /// Deleting the lock file (by hand, a cleaner, an uninstaller) must not
-    /// let a second holder in. Windows can refuse the delete; Unix cannot
-    /// (see [`DbLock`]).
-    #[cfg(windows)]
-    #[test]
-    fn a_held_lock_file_cannot_be_deleted() {
-        let (_dir, db) = db();
-        let held = DbLock::try_acquire(&db).unwrap();
-        assert!(
-            std::fs::remove_file(DbLock::lock_path(&db)).is_err(),
-            "the held lock file was deleted"
-        );
-        assert!(
-            matches!(DbLock::try_acquire(&db), Err(CustodyError::Locked(_))),
-            "a second holder got the lock after its file was deleted"
-        );
-        drop(held);
-        DbLock::try_acquire(&db).unwrap();
     }
 
     #[test]
@@ -558,14 +470,15 @@ mod tests {
     fn a_run_lifts_only_its_own_fence() {
         let (_dir, db) = db();
         fence(&db, &update("u1", "r1"));
-        assert!(!lift_own(&db, "u1", "r-other").unwrap());
-        assert!(!lift_own(&db, "u2", "r1").unwrap());
-        assert!(!lift_own(&db, "u1", "").unwrap());
+        let r1 = RunToken::new("r1");
+        assert!(!lift_own(&db, "u1", &RunToken::new("r-other")).unwrap());
+        assert!(!lift_own(&db, "u2", &r1).unwrap());
+        assert!(!lift_own(&db, "u1", &RunToken::default()).unwrap());
         assert!(read_fence(&db).unwrap().is_some());
-        assert!(lift_own(&db, "u1", "r1").unwrap());
+        assert!(lift_own(&db, "u1", &r1).unwrap());
         assert_eq!(read_fence(&db).unwrap(), None);
         std::fs::write(fence_path(&db), "").unwrap();
-        assert!(!lift_own(&db, "u1", "r1").unwrap(), "lifted a torn fence");
+        assert!(!lift_own(&db, "u1", &r1).unwrap(), "lifted a torn fence");
     }
 
     #[test]
@@ -574,7 +487,7 @@ mod tests {
         let lock = admit(&db, Role::Daemon, &mut FakeTime::new()).unwrap();
         assert!(matches!(
             DbLock::try_acquire(&db),
-            Err(CustodyError::Locked(_))
+            Err(LockError::Locked(_))
         ));
         drop(lock);
     }
@@ -620,7 +533,7 @@ mod tests {
         let (_dir, db) = db();
         let trial = Role::Trial {
             update_id: "u1",
-            run: "r1",
+            run: &RunToken::new("r1"),
         };
         assert!(matches!(
             admit(&db, trial, &mut FakeTime::new()),
@@ -667,7 +580,7 @@ mod tests {
             &db,
             Role::Trial {
                 update_id: "u1",
-                run: "r1",
+                run: &RunToken::new("r1"),
             },
             &mut time,
         )
@@ -686,7 +599,7 @@ mod tests {
                 &db,
                 Role::Trial {
                     update_id: "u1",
-                    run: "r1",
+                    run: &RunToken::new("r1"),
                 },
                 &mut time
             ),
