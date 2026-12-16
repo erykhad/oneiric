@@ -175,6 +175,22 @@ No `resume_after` means live changes only.
 The thread list has no cursor: a row is about 100 bytes, so even 10,000
 threads are a 1 MB list. Transcripts will be paged instead (see below).
 
+## Settings
+
+The daemon's settings live in `settings.json` (JSONC) in its config
+directory (`--config-dir`: `%APPDATA%\oneiric` when installed, `.dev` in a
+development build); see `docs/adr/0005-settings.md`. Only the daemon reads
+it. `oneiric_settings::Watched` reads it at start and again after each
+change; a file that does not parse keeps the last good settings, and a bad
+value falls back to its default alone. Each problem is logged, and the log
+level (`log.level`, unless `RUST_LOG` is set) follows the file live.
+
+A client that sends `watch_settings` gets a `settings` message (the
+settings and their problems) at once and after every change; clients that
+do not ask get none. The types live in `oneiric_protocol::settings`, and
+their JSON Schema, with each setting's `x-oneiric-scope` (`machine` or
+`user`), is snapshot-tested like the protocol's.
+
 ## Local only, for now
 
 `oneiricd` binds to 127.0.0.1, and that alone does not keep web pages out:

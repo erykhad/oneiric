@@ -51,6 +51,16 @@ impl LogLevel {
     }
 }
 
+/// Something in the settings file that could not be used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SettingsProblem {
+    /// The setting it concerns, as a dotted path (`log.level`); `None` when
+    /// it concerns the whole file.
+    pub key: Option<String>,
+    /// What is wrong and what the daemon does instead, for people.
+    pub message: String,
+}
+
 /// JSON Schema of `settings.json`, for editors.
 pub fn json_schema() -> serde_json::Value {
     serde_json::json!(schemars::schema_for!(Settings))

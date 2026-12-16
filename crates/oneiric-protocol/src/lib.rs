@@ -25,6 +25,10 @@
 //! was committed (its engine stopped), it closes the connection instead of
 //! replying; the client learns the truth from the log when it resumes.
 //!
+//! A client that sends [`ClientMessage::WatchSettings`] gets the daemon's
+//! settings ([`ServerMessage::Settings`]) at once and again whenever they
+//! change, for as long as the connection lasts.
+//!
 //! Changes are additive within a [`PROTOCOL_VERSION`]; anything else bumps it.
 //! Version 1 is unreleased and may still change incompatibly.
 //! The JSON Schema from [`json_schema`] is the contract for non-Rust clients
@@ -56,6 +60,9 @@ pub enum ClientMessage {
         request_id: u64,
         command: WireCommand,
     },
+    /// Send the settings now and whenever they change. Sending it again
+    /// sends them again.
+    WatchSettings,
 }
 
 /// Messages the daemon sends to a client.
@@ -85,6 +92,13 @@ pub enum ServerMessage {
     /// One thread as it is after the event at `seq`, its latest change: its
     /// row, new or not, moves to the top of the list.
     ThreadUpserted { seq: u64, thread: WireThread },
+    /// The daemon's settings as they now are, and what in its settings file
+    /// could not be used (each such setting has its default, or, when the
+    /// whole file could not be used, every setting is as it last was).
+    Settings {
+        settings: settings::Settings,
+        problems: Vec<settings::SettingsProblem>,
+    },
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },
 }

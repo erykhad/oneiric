@@ -167,6 +167,12 @@ impl<K> Client<K> {
         Ok(())
     }
 
+    /// Ask for the daemon's settings: they arrive as
+    /// [`ServerMessage::Settings`] now and again whenever they change.
+    pub async fn watch_settings(&mut self) -> Result<(), ClientError> {
+        self.send(&ClientMessage::WatchSettings).await
+    }
+
     /// The keys of commands sent on this connection that got no reply, in
     /// the order they were sent: once the connection is lost, whether they
     /// were committed is not known here.

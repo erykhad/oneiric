@@ -11,6 +11,7 @@
 #![allow(clippy::unwrap_used)]
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
+use oneiric_protocol::settings::{LogLevel, Settings, SettingsProblem};
 use oneiric_protocol::{ServerMessage, WireCommand};
 use oneiric_server::test_support::TestDaemon;
 
@@ -243,4 +244,62 @@ async fn daemon_reports_a_write_it_could_not_commit_as_failed() {
         }
         other => panic!("expected failed, got {other:?}"),
     }
+}
+
+/// The next message, or a failure after a while instead of a hung test.
+async fn next_within(client: &mut Client<()>) -> ServerMessage {
+    let next = tokio::time::timeout(std::time::Duration::from_secs(10), client.next_message());
+    let incoming = next
+        .await
+        .unwrap_or_else(|_| panic!("no message within 10 s"));
+    message(incoming.unwrap())
+}
+
+fn settings_of(message: ServerMessage) -> (Settings, Vec<SettingsProblem>) {
+    match message {
+        ServerMessage::Settings { settings, problems } => (settings, problems),
+        other => panic!("expected settings, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_client_watching_settings_gets_them_now_and_on_every_change() {
+    let daemon = TestDaemon::start().await;
+    let (mut client, _) = Client::connect(&daemon.url(), "test", Resume::LiveOnly)
+        .await
+        .unwrap();
+    client.watch_settings().await.unwrap();
+    let (settings, problems) = settings_of(next_within(&mut client).await);
+    assert_eq!(settings, Settings::default());
+    assert_eq!(problems, []);
+
+    std::fs::write(daemon.settings_file(), r#"{ "log": { "level": "loud" } }"#).unwrap();
+    let (settings, problems) = settings_of(next_within(&mut client).await);
+    assert_eq!(settings, Settings::default());
+    let [problem] = &problems[..] else {
+        panic!("{problems:?}");
+    };
+    assert_eq!(problem.key.as_deref(), Some("log.level"));
+    assert!(problem.message.contains("loud"), "{problem:?}");
+
+    std::fs::write(daemon.settings_file(), r#"{ "log": { "level": "debug" } }"#).unwrap();
+    let (settings, problems) = settings_of(next_within(&mut client).await);
+    assert_eq!(settings.log.level, LogLevel::Debug);
+    assert_eq!(problems, []);
+}
+
+#[tokio::test]
+async fn a_client_that_does_not_watch_settings_gets_none() {
+    let daemon = TestDaemon::start().await;
+    let (mut client, _) = Client::connect(&daemon.url(), "test", Resume::LiveOnly)
+        .await
+        .unwrap();
+    std::fs::write(daemon.settings_file(), r#"{ "log": { "level": "debug" } }"#).unwrap();
+    // Long enough for the daemon to have read the change.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    create_thread(&daemon, "after").await;
+    assert!(matches!(
+        next_within(&mut client).await,
+        ServerMessage::ThreadUpserted { .. }
+    ));
 }

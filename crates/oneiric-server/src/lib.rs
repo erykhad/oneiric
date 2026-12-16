@@ -5,8 +5,10 @@
 //! [`ServerMessage::Welcome`] and streams what the engine's resume stream
 //! yields (the thread list or what changed since the client's resume point,
 //! then live changes; see [`oneiric_engine::ResumeStream`]) while it
-//! handles commands, until the socket closes. The connection only
-//! translates frames; [`wire`] maps domain types to wire types.
+//! handles commands, until the socket closes. A client that asks to watch
+//! the settings gets them at once and after every change of the settings
+//! file ([`oneiric_settings::Watched`]). The connection only translates
+//! frames; [`wire`] maps domain types to wire types.
 //!
 //! Binds to loopback by default. Pairing and scoped auth for remote clients
 //! are not implemented yet; do not expose this port beyond 127.0.0.1.
@@ -24,6 +26,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use oneiric_engine::{EngineError, EngineHandle};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
+use oneiric_settings::Loaded;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -31,17 +34,24 @@ use tokio::sync::watch;
 pub mod test_support;
 mod wire;
 
-/// What every connection shares: the engine, and the signal to close.
+/// What every connection shares: the engine, the settings, and the signal
+/// to close.
 #[derive(Clone)]
 struct Shared {
     engine: EngineHandle,
+    settings: watch::Receiver<Loaded>,
     /// Becomes `true` when the server shuts down.
     shutdown: watch::Receiver<bool>,
 }
 
-/// Serve until the listener fails.
-pub async fn serve(listener: TcpListener, engine: EngineHandle) -> std::io::Result<()> {
-    serve_until(listener, engine, std::future::pending()).await
+/// Serve until the listener fails. `settings` are the daemon's settings as
+/// they change ([`oneiric_settings::Watched::subscribe`]).
+pub async fn serve(
+    listener: TcpListener,
+    engine: EngineHandle,
+    settings: watch::Receiver<Loaded>,
+) -> std::io::Result<()> {
+    serve_until(listener, engine, settings, std::future::pending()).await
 }
 
 /// Serve until `shutdown` completes: then stop accepting and close every
@@ -50,11 +60,13 @@ pub async fn serve(listener: TcpListener, engine: EngineHandle) -> std::io::Resu
 pub(crate) async fn serve_until(
     listener: TcpListener,
     engine: EngineHandle,
+    settings: watch::Receiver<Loaded>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let (closing, closed) = watch::channel(false);
     let app = Router::new().route("/ws", get(upgrade)).with_state(Shared {
         engine,
+        settings,
         shutdown: closed,
     });
     axum::serve(listener, app)
@@ -110,6 +122,9 @@ impl std::fmt::Display for ConnectionError {
 struct Connection {
     socket: WebSocket,
     engine: EngineHandle,
+    settings: watch::Receiver<Loaded>,
+    /// The client asked for the settings and their changes.
+    watching_settings: bool,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -118,6 +133,8 @@ impl Connection {
         Self {
             socket,
             engine: shared.engine,
+            settings: shared.settings,
+            watching_settings: false,
             shutdown: shared.shutdown,
         }
     }
@@ -147,6 +164,13 @@ impl Connection {
                         Some(Ok(Message::Close(_))) | None => return Err(ConnectionError::Closed),
                         Some(Ok(_)) => {}
                         Some(Err(err)) => return Err(ConnectionError::Socket(err)),
+                    }
+                }
+                changed = self.settings.changed(), if self.watching_settings => {
+                    match changed {
+                        Ok(()) => self.send_settings().await?,
+                        // The daemon stopped following its settings.
+                        Err(_) => self.watching_settings = false,
                     }
                 }
                 change = stream.next() => {
@@ -221,6 +245,10 @@ impl Connection {
                 };
                 self.send(&reply).await
             }
+            Ok(ClientMessage::WatchSettings) => {
+                self.watching_settings = true;
+                self.send_settings().await
+            }
             Ok(ClientMessage::Hello { .. }) => {
                 self.send(&ServerMessage::Error {
                     message: "hello may only be sent once".into(),
@@ -234,6 +262,12 @@ impl Connection {
                 .await
             }
         }
+    }
+
+    /// Send the settings as they now are; a change before this is covered.
+    async fn send_settings(&mut self) -> Result<(), ConnectionError> {
+        let message = wire::settings(&self.settings.borrow_and_update());
+        self.send(&message).await
     }
 
     async fn send(&mut self, message: &ServerMessage) -> Result<(), ConnectionError> {

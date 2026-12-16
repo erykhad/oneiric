@@ -1,6 +1,6 @@
 ---
 source: crates/oneiric-protocol/src/lib.rs
-assertion_line: 123
+assertion_line: 139
 expression: json_schema()
 ---
 {
@@ -112,6 +112,19 @@ expression: json_schema()
           "command"
         ],
         "type": "object"
+      },
+      {
+        "description": "Send the settings now and whenever they change. Sending it again\nsends them again.",
+        "properties": {
+          "type": {
+            "const": "watch_settings",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
       }
     ],
     "title": "ClientMessage"
@@ -119,6 +132,61 @@ expression: json_schema()
   "protocol_version": 1,
   "server_message": {
     "$defs": {
+      "LogLevel": {
+        "description": "How much the daemon logs, least to most.",
+        "enum": [
+          "error",
+          "warn",
+          "info",
+          "debug",
+          "trace"
+        ],
+        "type": "string"
+      },
+      "LogSettings": {
+        "properties": {
+          "level": {
+            "$ref": "#/$defs/LogLevel",
+            "default": "info",
+            "description": "The most detailed records the daemon logs. `RUST_LOG`, when set,\nwins over this.",
+            "x-oneiric-scope": "machine"
+          }
+        },
+        "type": "object"
+      },
+      "Settings": {
+        "description": "Every setting, as all layers add up to.",
+        "properties": {
+          "log": {
+            "$ref": "#/$defs/LogSettings",
+            "default": {
+              "level": "info"
+            },
+            "description": "The daemon's log."
+          }
+        },
+        "type": "object"
+      },
+      "SettingsProblem": {
+        "description": "Something in the settings file that could not be used.",
+        "properties": {
+          "key": {
+            "description": "The setting it concerns, as a dotted path (`log.level`); `None` when\nit concerns the whole file.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "What is wrong and what the daemon does instead, for people.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "type": "object"
+      },
       "WireThread": {
         "description": "A thread as clients show it.",
         "properties": {
@@ -292,6 +360,30 @@ expression: json_schema()
           "type",
           "seq",
           "thread"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The daemon's settings as they now are, and what in its settings file\ncould not be used (each such setting has its default, or, when the\nwhole file could not be used, every setting is as it last was).",
+        "properties": {
+          "problems": {
+            "items": {
+              "$ref": "#/$defs/SettingsProblem"
+            },
+            "type": "array"
+          },
+          "settings": {
+            "$ref": "#/$defs/Settings"
+          },
+          "type": {
+            "const": "settings",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "settings",
+          "problems"
         ],
         "type": "object"
       },
