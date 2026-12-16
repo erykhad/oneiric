@@ -19,11 +19,16 @@ capture = ["gpui/test-support", "gpui_platform/test-support", "dep:image"]
 test-support = ["gpui/test-support"]
 
 [dependencies]
+anyhow.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 gpui_platform.workspace = true
 image = { workspace = true, optional = true }
 oneiric-protocol.workspace = true
+rust-embed = { version = "8.14.0", features = ["include-exclude"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true
@@ -31,4 +36,3 @@ workspace = true
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 oneiric-ui = { workspace = true, features = ["test-support"] }
-serde_json.workspace = true
