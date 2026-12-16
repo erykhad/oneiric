@@ -1,0 +1,19 @@
+[package]
+name = "oneiric-process"
+description = "Process control: the one place that spawns, kills and waits for processes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+waitpid-any.workspace = true
+
+[lints]
+workspace = true
+
+[target."cfg(windows)".dependencies]
+winsafe.workspace = true
+
+[target."cfg(windows)".dev-dependencies]
+win32job = "2.1.0"

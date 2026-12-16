@@ -1,0 +1,52 @@
+[package]
+name = "oneiric-update"
+description = "Self-built updater: signed manifests, staging, install layout, apply with rollback."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "oneiric-updater"
+path = "src/bin/oneiric-updater.rs"
+
+[[bin]]
+name = "oneiric-launcher"
+path = "src/bin/oneiric-launcher.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+dirs.workspace = true
+jiff.workspace = true
+minisign-verify.workspace = true
+oneiric-install.workspace = true
+oneiric-process.workspace = true
+oneiric-protocol.workspace = true
+oneiric-store.workspace = true
+semver = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+uuid.workspace = true
+zip.workspace = true
+
+[features]
+# Test-only API (a fetcher that accepts plain http:// for a local test
+# server). Enabled by this crate's own dev-dependency, never by a release.
+test-support = []
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+oneiric-store = { workspace = true, features = ["test-support"] }
+oneiric-update = { workspace = true, features = ["test-support"] }
+minisign.workspace = true
+oneiric-core.workspace = true
+tempfile.workspace = true
+
+[target."cfg(windows)".dependencies]
+winsafe.workspace = true

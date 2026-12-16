@@ -16,6 +16,8 @@ a later iOS app are thin clients of its WebSocket protocol.
   automation MCP server on 127.0.0.1:7879; see the run-app skill) against
   `.dev/state` with no real data.
 - `just deny`: licenses, advisories and crate-boundary bans.
+- `just installer`: release zip and per-user installer into `target/dist`
+  (needs Inno Setup 6; see `docs/RELEASING.md`).
 
 ## Invariants
 
@@ -57,8 +59,8 @@ a later iOS app are thin clients of its WebSocket protocol.
 - Kill a process by name. Kill only a PID you captured when you spawned it.
 - Edit or delete a failing test to make it pass.
 - Hand-edit dependency versions. Use `cargo add -p <crate>` and say why.
-- Use `unwrap`/`expect` outside tests, or `std::process::Command` outside the
-  process-control crate (clippy enforces both).
+- Use `unwrap`/`expect` outside tests, or `std::process::Command` outside
+  `oneiric-process` (clippy enforces both).
 - Run a dev build against real user data or bind the daemon beyond 127.0.0.1;
   pairing and auth do not exist yet.
 - Commit plans, research notes or scratch files. Use `.scratch/` (ignored).

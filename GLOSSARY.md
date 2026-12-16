@@ -34,3 +34,34 @@
   place (`Accessible::tagged`) to the accessibility tree, the debug selector
   and the element registry.
 - **Gallery**: the binary that renders one UI component from fixtures, optionally to a PNG.
+- **Manifest**: the signed JSON document a release publishes per channel;
+  it pins each download by size and SHA-256.
+- **Install root**: the per-user folder holding the launcher, `version.json`
+  and side-by-side `versions\<version>\` directories.
+- **Pointer**: `version.json`, naming the current and previous versions.
+- **Staged version**: a verified version unpacked next to the running one,
+  not yet current.
+- **Trial**: a new daemon started by the updater that reports ready and
+  serves no one until the update is committed.
+- **Rollback**: restoring the pre-update database snapshot and starting the
+  previous version again after a failed trial.
+- **Snapshot**: the copy of the database an update takes before its trial,
+  valid only while that update is pending.
+- **Database lock**: the OS file lock on `state.sqlite.lock`, held by every
+  running daemon and by the updater while it snapshots or restores. Holding
+  it proves no daemon uses the state.
+- **Update fence**: `state.sqlite.updating`, naming an update, its run
+  token and the install root that set it, from just before its snapshot
+  until its final phase is recorded; only that update's trial may start on
+  the state while it exists. It is owned while that root has the run
+  pending; a fence nobody owns (or one naming no update, e.g. torn) is
+  stale, and `recover`, `activate` and `apply` lift it under the database
+  lock.
+- **Run token**: a random token each run of an update records; the commit
+  file holds it, so `recover` never trusts a commit an earlier run of the
+  same id left behind.
+- **Abandoned update**: one given up without restoring its snapshot
+  (`recover --abandon`, or a state that was no longer fenced for its run
+  when the rollback had the database); the database is kept as it was.
+- **Updater lock**: `updates\update.lock`, held by `apply`, `recover`,
+  staging and `activate`, so one of them runs at a time per install root.

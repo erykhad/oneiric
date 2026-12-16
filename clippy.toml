@@ -2,7 +2,7 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 disallowed-methods = [
   { path = "rusqlite::Connection::open", reason = "Open SQLite only through oneiric-store (Store::open)." },
-  { path = "std::process::Command::new", reason = "Spawn processes only through the process-control crate, which kills whole trees." },
+  { path = "std::process::Command::new", reason = "Spawn processes only through oneiric-process (Spawn), which controls handle inheritance and kills only its own children." },
 ]
 # Test placement (AGENTS.md, Tests): a real daemon makes a test an
 # integration test. Files under a crate's tests/ (and the test-support

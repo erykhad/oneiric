@@ -13,7 +13,9 @@ path = "src/bin/oneiricd.rs"
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+clap.workspace = true
 oneiric-engine.workspace = true
+oneiric-install.workspace = true
 oneiric-loopback.workspace = true
 oneiric-protocol.workspace = true
 oneiric-store.workspace = true
@@ -24,3 +26,11 @@ tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+oneiric-store = { workspace = true, features = ["test-support"] }
+oneiric-core.workspace = true
+oneiric-process.workspace = true
+oneiric-update.workspace = true
+semver.workspace = true
+tempfile.workspace = true

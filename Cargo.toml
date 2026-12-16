@@ -21,25 +21,42 @@ oneiric-client = { path = "crates/oneiric-client" }
 oneiric-test-support = { path = "crates/oneiric-test-support" }
 oneiric-ui = { path = "crates/oneiric-ui" }
 oneiric = { path = "crates/oneiric" }
+oneiric-process = { path = "crates/oneiric-process" }
+oneiric-update = { path = "crates/oneiric-update" }
+oneiric-install = { path = "crates/oneiric-install" }
 
 # Third-party crates. Pin fast-moving UI crates exactly.
 anyhow = "1.0.105"
 axum = { version = "0.8.9", features = ["ws"] }
+# No colour: the CLIs are run by scripts and the installer as often as by people.
+clap = { version = "4.6.10", default-features = false, features = ["derive", "error-context", "help", "std", "suggestions", "usage"] }
+dirs = "6.0.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 image = { version = "0.25.1", default-features = false, features = ["png"] }
 gpui-component = "=1.0.0"
 insta = { version = "1.49.0", features = ["json"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
+minisign = "=0.11.0"
+minisign-verify = "=0.3.2"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 schemars = "1.2.3"
+semver = "1.0.28"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = "0.30.0"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default"] }
+uuid = { version = "1.29.3", features = ["v4"] }
+waitpid-any = "=0.3.1"
+winsafe = { version = "0.0.29", default-features = false, features = ["kernel"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
