@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use semver::Version;
 
-use crate::apply::{ApplyError, UpdaterLock};
+use crate::apply::ApplyError;
+use crate::journal::{Journal, JournalError};
 use crate::layout::{InstallRoot, LayoutError};
 
 /// No release comes near this; an archive that unpacks to more is refused
@@ -39,6 +40,12 @@ pub enum StageError {
     },
     #[error(transparent)]
     Layout(#[from] LayoutError),
+}
+
+impl From<JournalError> for StageError {
+    fn from(err: JournalError) -> Self {
+        Self::Update(err.into())
+    }
 }
 
 fn io_err(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> StageError + use<> {
@@ -75,13 +82,13 @@ fn unpack_limited(
 ) -> Result<PathBuf, StageError> {
     // Read the pointer only under the lock: an `apply` or `activate`
     // running now may be about to change it.
-    let _lock = UpdaterLock::acquire(root)?;
-    if let Some(pointer) = root.read_pointer()?
+    let journal = Journal::open(root)?;
+    if let Some(pointer) = journal.pointer()?
         && (pointer.current == *version || pointer.previous.as_ref() == Some(version))
     {
         return Err(StageError::InUse(version.clone()));
     }
-    if let Some(record) = crate::apply::pending(root)?
+    if let Some(record) = journal.pending()?
         && record.to == *version
     {
         return Err(StageError::PendingUpdate(version.clone()));
@@ -275,12 +282,17 @@ mod tests {
         install_fake_version(&root, "0.1.0");
         root.activate(&v("0.1.0")).unwrap();
         install_fake_version(&root, "0.2.0");
-        std::fs::create_dir_all(root.updates_dir()).unwrap();
-        std::fs::write(
-            root.updates_dir().join("pending.json"),
-            br#"{"id":"u1","from":"0.1.0","to":"0.2.0","state_db":"x","phase":{"phase":"trial","pid":7}}"#,
-        )
-        .unwrap();
+        let record = crate::journal::UpdateRecord {
+            id: "u1".into(),
+            from: v("0.1.0"),
+            from_previous: None,
+            to: v("0.2.0"),
+            state_db: "x".into(),
+            snapshot: crate::journal::Snapshot::NotTaken,
+            phase: crate::journal::Phase::Trial { pid: 7 },
+            run: "r1".into(),
+        };
+        crate::journal::testing::leave_pending(&root, &record).unwrap();
         let before = std::fs::read(root.program(&v("0.2.0"), DAEMON)).unwrap();
         let archive = dir.path().join("r.zip");
         release_zip(&archive, "0.2.0-other");
@@ -304,7 +316,7 @@ mod tests {
         let root = InstallRoot::new(dir.path().join("root"));
         install_fake_version(&root, "0.1.0");
         root.activate(&v("0.1.0")).unwrap();
-        let _other = crate::apply::UpdaterLock::acquire(&root).unwrap();
+        let _other = crate::journal::Journal::open(&root).unwrap();
         let archive = dir.path().join("r.zip");
         release_zip(&archive, "0.1.0");
         assert!(matches!(

@@ -17,6 +17,7 @@ use oneiric_update::apply::{
 use oneiric_update::check::{self, Outcome, Policy};
 use oneiric_update::fetch::Fetcher;
 use oneiric_update::install::{self, InstallError};
+use oneiric_update::journal::Journal;
 use oneiric_update::layout::InstallRoot;
 use oneiric_update::manifest::{current_target, manifest_url, signature_url};
 use oneiric_update::release::{ReleaseFile, ReleaseInfo, build_manifest};
@@ -302,8 +303,10 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
 }
 
 /// The version updates are measured from: the installed one, or this build's.
+/// The pointer is read under the updater lock (see `journal`), so an
+/// `apply` or `activate` in progress cannot change it underneath.
 fn current_version(root: &InstallRoot) -> anyhow::Result<Version> {
-    match root.read_pointer()? {
+    match Journal::open(root)?.pointer()? {
         Some(pointer) => Ok(pointer.current),
         None => Ok(env!("CARGO_PKG_VERSION").parse()?),
     }
@@ -326,10 +329,10 @@ fn status(root: &InstallRoot) -> anyhow::Result<ExitCode> {
         .map(ToString::to_string)
         .collect();
     println!("installed: {}", installed.join(", "));
-    if let Some(record) = apply::pending(root)? {
+    if let Some(record) = oneiric_update::journal::pending(root)? {
         println!("pending update: {}", serde_json::to_string(&record)?);
     }
-    if let Some(record) = apply::last_update(root)? {
+    if let Some(record) = oneiric_update::journal::last_update(root)? {
         println!("last update: {}", serde_json::to_string(&record)?);
     }
     Ok(ExitCode::SUCCESS)
@@ -477,7 +480,7 @@ fn recover(root: &InstallRoot, options: RecoverOptions) -> anyhow::Result<ExitCo
 fn installed_state_db(state_dir: Option<PathBuf>) -> Option<PathBuf> {
     state_dir
         .or_else(oneiric_install::per_user_state_dir)
-        .map(|dir| dir.join("state.sqlite"))
+        .map(|dir| oneiric_install::launch::state_db(&dir))
 }
 
 /// Report an installer refusal with its own exit code.

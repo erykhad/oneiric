@@ -57,11 +57,23 @@
   pending; a fence nobody owns (or one naming no update, e.g. torn) is
   stale, and `recover`, `activate` and `apply` lift it under the database
   lock.
-- **Run token**: a random token each run of an update records; the commit
-  file holds it, so `recover` never trusts a commit an earlier run of the
-  same id left behind.
+- **Run token**: a random token each run of an update records; its fence
+  and its commit file hold it, so neither the trial (`oneiricd --run`) nor
+  `recover` trusts a fence or a commit an earlier run of the same id left
+  behind.
 - **Abandoned update**: one given up without restoring its snapshot
   (`recover --abandon`, or a state that was no longer fenced for its run
   when the rollback had the database); the database is kept as it was.
+- **Custody**: the database lock and the update fence taken together: who
+  uses the state now, and who may use it next
+  (`oneiric_install::custody`).
+- **Admission**: the rule, by role, for whether a process may take custody
+  (`custody::admit`): a normal daemon is refused while any fence is up; a
+  trial only on a state fenced for its update; the updater waits for the
+  lock and checks the fence itself.
 - **Updater lock**: `updates\update.lock`, held by `apply`, `recover`,
   staging and `activate`, so one of them runs at a time per install root.
+- **Journal**: an install root's update records (`pending.json`,
+  `last-update.json`) and its version pointer, reached for a decision only
+  through the updater lock (`oneiric_update::journal::Journal`). It also
+  answers whose an update fence is.

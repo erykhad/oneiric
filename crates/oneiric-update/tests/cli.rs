@@ -3,10 +3,12 @@
 // Test helpers outside #[test] fns may panic on setup failure.
 #![allow(clippy::unwrap_used)]
 
+use oneiric_install::custody::Fencing as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use oneiric_process::{Finished, Spawn};
+use oneiric_update::journal::{self, Phase, Snapshot, UpdateRecord};
 use oneiric_update::layout::{APP, InstallRoot, LAUNCHER, REQUIRED_PROGRAMS, exe};
 use oneiric_update::manifest::Manifest;
 use semver::Version;
@@ -238,7 +240,9 @@ fn apply_resolves_a_relative_state_dir_against_the_callers_directory() {
         .run()
         .unwrap();
     assert_eq!(run.code, Some(2), "{}", text(&run.stderr));
-    let record = oneiric_update::apply::last_update(&root).unwrap().unwrap();
+    let record = oneiric_update::journal::last_update(&root)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         record.state_db,
         dir.path().join("relative-state").join("state.sqlite")
@@ -281,7 +285,8 @@ fn activate_refuses_while_a_daemon_runs() {
     root.activate(&"0.1.0".parse().unwrap()).unwrap();
     let state = dir.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
-    let _daemon = oneiric_store::DbLock::try_acquire(&state.join("state.sqlite")).unwrap();
+    let _daemon =
+        oneiric_install::custody::DbLock::try_acquire(&state.join("state.sqlite")).unwrap();
     let run = updater(&[
         "activate",
         "--root",
@@ -311,9 +316,9 @@ fn activate_refuses_while_a_daemon_runs() {
 /// Fence the state as run `run` of update `update` in `root` does.
 fn fence(state: &Path, update: &str, run: &str, root: &InstallRoot) {
     std::fs::create_dir_all(state).unwrap();
-    oneiric_store::DbLock::try_acquire(&state.join("state.sqlite"))
+    oneiric_install::custody::DbLock::try_acquire(&state.join("state.sqlite"))
         .unwrap()
-        .fence_for_update(&oneiric_store::UpdateFence {
+        .raise(&oneiric_install::custody::UpdateFence {
             update_id: update.into(),
             run: run.into(),
             root: root.path().to_owned(),
@@ -321,8 +326,8 @@ fn fence(state: &Path, update: &str, run: &str, root: &InstallRoot) {
         .unwrap();
 }
 
-fn fence_of(state: &Path) -> Option<oneiric_store::Fence> {
-    oneiric_store::update_fence(&state.join("state.sqlite")).unwrap()
+fn fence_of(state: &Path) -> Option<oneiric_install::custody::Fence> {
+    oneiric_install::custody::read_fence(&state.join("state.sqlite")).unwrap()
 }
 
 /// Re-review finding 2: a fence no update owns kept the daemon out for
@@ -387,13 +392,19 @@ fn recover_abandon_gives_up_an_update_whose_snapshot_is_gone() {
     let state = dir.path().join("state");
     fence(&state, "u1", "r1", &root);
     let db = state.join("state.sqlite");
-    let record = format!(
-        r#"{{"id":"u1","from":"0.1.0","to":"0.2.0","state_db":{},"snapshot":{{"kind":"taken","path":{}}},"phase":{{"phase":"trial","pid":7}},"run":"r1"}}"#,
-        serde_json::to_string(&db).unwrap(),
-        serde_json::to_string(&root.updates_dir().join("snapshots").join("u1.sqlite")).unwrap(),
-    );
-    std::fs::create_dir_all(root.updates_dir()).unwrap();
-    std::fs::write(root.updates_dir().join("pending.json"), record).unwrap();
+    let record = UpdateRecord {
+        id: "u1".into(),
+        from: Version::new(0, 1, 0),
+        from_previous: None,
+        to: Version::new(0, 2, 0),
+        state_db: db,
+        snapshot: Snapshot::Taken {
+            path: root.updates_dir().join("snapshots").join("u1.sqlite"),
+        },
+        phase: Phase::Trial { pid: 7 },
+        run: "r1".into(),
+    };
+    journal::testing::leave_pending(&root, &record).unwrap();
     let recover = |extra: &[&str]| {
         let mut args = vec![
             "recover",

@@ -9,19 +9,21 @@
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used)]
 
-use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use oneiric_core::{Event, ThreadId, Timestamp};
+use oneiric_install::custody::{RealTime, Wait};
+use oneiric_install::launch::DaemonLaunch;
 use oneiric_process::{Child, Output, Spawn};
 use oneiric_store::Store;
 use oneiric_update::apply::{
-    self, ApplyError, ApplyOutcome, ApplyRequest, FreeSpace, Host, Phase, RecoverOptions,
-    Recovered, Snapshot, SystemHost, UpdatePaths, UpdateRecord,
+    self, ApplyError, ApplyOutcome, ApplyRequest, FreeSpace, Host, RecoverOptions, Recovered,
+    SystemHost,
 };
+use oneiric_update::journal::{self, Phase, Snapshot, UpdatePaths, UpdateRecord};
 use oneiric_update::layout::{APP, DAEMON, InstallRoot, UPDATER, exe};
 use semver::Version;
 
@@ -40,13 +42,8 @@ impl Host for KeepingHost {
         SystemHost.wait_for_exit(pid, timeout)
     }
 
-    fn spawn_daemon(
-        &mut self,
-        program: &Path,
-        args: &[OsString],
-        log: &Path,
-    ) -> std::io::Result<Child> {
-        SystemHost.spawn_daemon(program, args, log)
+    fn spawn_daemon(&mut self, program: &Path, launch: &DaemonLaunch) -> std::io::Result<Child> {
+        SystemHost.spawn_daemon(program, launch)
     }
 
     fn pid(&self, child: &Child) -> u32 {
@@ -65,20 +62,22 @@ impl Host for KeepingHost {
         self.kept.push(child);
     }
 
-    fn now(&self) -> Instant {
-        Instant::now()
-    }
-
-    fn sleep(&mut self, duration: Duration) {
-        std::thread::sleep(duration);
-    }
-
     fn available_space(&self, dir: &Path) -> std::io::Result<Option<FreeSpace>> {
         SystemHost.available_space(dir)
     }
 
     fn state_footprint(&self, db: &Path) -> u64 {
         SystemHost.state_footprint(db)
+    }
+}
+
+impl Wait for KeepingHost {
+    fn now(&self) -> Instant {
+        RealTime.now()
+    }
+
+    fn sleep(&mut self, duration: Duration) {
+        RealTime.sleep(duration);
     }
 }
 
@@ -228,7 +227,7 @@ fn an_update_switches_to_the_new_daemon_on_the_same_port() {
         v("0.2.0")
     );
     assert!(answers(&setup.listen), "the new daemon does not answer");
-    let record = apply::last_update(&setup.root).unwrap().unwrap();
+    let record = journal::last_update(&setup.root).unwrap().unwrap();
     assert_eq!(record.phase, Phase::Committed);
     let Snapshot::Taken { path } = record.snapshot else {
         panic!("no snapshot recorded: {:?}", record.snapshot);
@@ -262,7 +261,7 @@ fn a_failed_trial_restarts_the_old_version() {
         v("0.1.0")
     );
     assert!(answers(&setup.listen), "the old version did not come back");
-    let record = apply::last_update(&setup.root).unwrap().unwrap();
+    let record = journal::last_update(&setup.root).unwrap().unwrap();
     assert!(matches!(record.phase, Phase::RolledBack { .. }));
 }
 
@@ -458,10 +457,11 @@ fn work_done_after_a_crash_before_the_fence_survives_recovery() {
     let db = setup.state_dir.join("state.sqlite");
     let paths = UpdatePaths::new(&setup.root);
     std::fs::create_dir_all(paths.snapshots()).unwrap();
-    oneiric_store::DbLock::try_acquire(&db)
-        .unwrap()
-        .snapshot(&paths.snapshot("u1"))
-        .unwrap();
+    oneiric_store::snapshot(
+        &oneiric_install::custody::DbLock::try_acquire(&db).unwrap(),
+        &paths.snapshot("u1"),
+    )
+    .unwrap();
     let record = UpdateRecord {
         id: "u1".into(),
         from: v("0.1.0"),
@@ -474,7 +474,7 @@ fn work_done_after_a_crash_before_the_fence_survives_recovery() {
         phase: Phase::Snapshotted,
         run: "run-1".into(),
     };
-    std::fs::write(paths.pending(), serde_json::to_vec(&record).unwrap()).unwrap();
+    journal::testing::leave_pending(&setup.root, &record).unwrap();
 
     // The user starts oneiric again; nothing fences the state.
     let (daemon, serves) = normal_daemon_serves(&setup, "0.1.0", "again.log");
