@@ -400,6 +400,22 @@ async fn reply_within(client: &mut Client<()>) -> Reply {
     }
 }
 
+/// The messages before the next reply, and the reply.
+async fn until_reply(client: &mut Client<()>) -> (Vec<ServerMessage>, Reply) {
+    let mut before = Vec::new();
+    loop {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(10), client.next_message());
+        match next
+            .await
+            .unwrap_or_else(|_| panic!("no reply within 10 s"))
+            .unwrap()
+        {
+            Incoming::Reply((), reply) => return (before, reply),
+            Incoming::Message(message) => before.push(message),
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_client_watching_settings_gets_them_now_and_on_every_change() {
     let daemon = TestDaemon::start().await;
@@ -467,7 +483,7 @@ async fn a_written_setting_reaches_the_file_and_every_watcher() {
         .await
         .unwrap();
     writer
-        .send_setting("log.level", "debug".into(), Some(version.clone()), ())
+        .send_setting("log.level", "debug".into(), version.clone(), ())
         .await
         .unwrap();
     assert_eq!(reply_within(&mut writer).await, Reply::Accepted);
@@ -486,13 +502,13 @@ async fn a_write_the_daemon_cannot_make_is_rejected() {
     let (mut client, _) = Client::connect(&daemon.url(), "test", Resume::LiveOnly)
         .await
         .unwrap();
-    for (setting, value, version, says) in [
-        ("log.level", "debug", Some("stale"), "changed since"),
-        ("log.levle", "debug", None, "no setting `log.levle`"),
-        ("log.level", "loud", None, "loud"),
+    // No file: its version is empty.
+    for (setting, value, says) in [
+        ("log.levle", "debug", "no setting `log.levle`"),
+        ("log.level", "loud", "loud"),
     ] {
         client
-            .send_setting(setting, value.into(), version.map(Into::into), ())
+            .send_setting(setting, value.into(), String::new(), ())
             .await
             .unwrap();
         match reply_within(&mut client).await {
@@ -501,6 +517,33 @@ async fn a_write_the_daemon_cannot_make_is_rejected() {
         }
     }
     assert!(!daemon.settings_file().exists());
+}
+
+#[tokio::test]
+async fn a_write_against_an_old_version_is_a_conflict_after_the_settings_as_they_are() {
+    let daemon = TestDaemon::start().await;
+    let (mut client, _) = Client::connect(&daemon.url(), "test", Resume::LiveOnly)
+        .await
+        .unwrap();
+    client.watch_settings().await.unwrap();
+    // The daemon may not have read the file yet; it sends it once it has.
+    std::fs::write(daemon.settings_file(), r#"{ "log": { "level": "warn" } }"#).unwrap();
+    loop {
+        let (settings, _) = settings_of(next_within(&mut client).await);
+        if settings.log.level == LogLevel::Warn {
+            break;
+        }
+    }
+    client
+        .send_setting("log.level", "debug".into(), "stale".into(), ())
+        .await
+        .unwrap();
+    let (before, reply) = until_reply(&mut client).await;
+    assert_eq!(reply, Reply::Conflict);
+    // Nothing changed, so nothing new came first.
+    assert_eq!(before, []);
+    let file = std::fs::read_to_string(daemon.settings_file()).unwrap();
+    assert!(file.contains("warn"), "{file}");
 }
 
 #[tokio::test]
@@ -526,18 +569,18 @@ async fn a_reset_removes_the_setting_and_watchers_see_its_default() {
     };
 
     client
-        .reset_setting("log.level", Some(version), ())
+        .reset_setting("log.level", version, ())
         .await
         .unwrap();
-    assert_eq!(reply_within(&mut client).await, Reply::Accepted);
-    loop {
-        let message = next_within(&mut client).await;
-        if !level_status(&message).set_in_file {
-            let (settings, _) = settings_of(message);
-            assert_eq!(settings.log.level, LogLevel::Info);
-            break;
-        }
-    }
+    // The settings the reset left come before its reply.
+    let (before, reply) = until_reply(&mut client).await;
+    assert_eq!(reply, Reply::Accepted);
+    let [message] = &before[..] else {
+        panic!("{before:?}");
+    };
+    assert!(!level_status(message).set_in_file);
+    let (settings, _) = settings_of(message.clone());
+    assert_eq!(settings.log.level, LogLevel::Info);
     let file = std::fs::read_to_string(daemon.settings_file()).unwrap();
     assert!(file.contains("// kept"), "{file}");
     assert!(!file.contains("level"), "{file}");

@@ -13,7 +13,6 @@ use gpui::{
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
-use oneiric_protocol::settings::LogLevel;
 
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
@@ -21,7 +20,7 @@ use crate::theme::{
     StyledTypography as _, TextSize,
 };
 use crate::view_model::settings::{
-    LevelOption, Page, Row, RowControl, SECTIONS, Scope, SectionItem, SettingWrite, SettingsModel,
+    ChoiceOption, Page, Row, RowControl, SECTIONS, Scope, SectionItem, SettingWrite, SettingsModel,
 };
 use crate::view_model::{CommandOutcome, SubmissionId};
 
@@ -133,17 +132,17 @@ impl SettingsView {
         self.set_query("", window, cx);
     }
 
-    fn choose(&mut self, level: LogLevel, cx: &mut Context<Self>) {
+    fn choose(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
         let write = self.model.update(cx, |model, cx| {
             cx.notify();
-            model.choose_log_level(level)
+            model.choose(key, value)
         });
         if let Some((id, write)) = write {
             cx.emit(SettingsEvent::Write { id, write });
         }
     }
 
-    fn reset(&mut self, key: &'static str, cx: &mut Context<Self>) {
+    fn reset(&mut self, key: &str, cx: &mut Context<Self>) {
         let write = self.model.update(cx, |model, cx| {
             cx.notify();
             model.reset(key)
@@ -369,13 +368,17 @@ impl SettingsView {
     }
 
     fn row(&self, row: Row, colors: &OneiricColors, cx: &mut Context<Self>) -> AnyElement {
-        let key = row.def.key;
+        let key = row.def.key.clone();
         let name = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(div().typography(TextSize::Title, cx).child(row.def.name))
+            .child(
+                div()
+                    .typography(TextSize::Title, cx)
+                    .child(row.def.title.clone()),
+            )
             .when(row.def.scope == Scope::Machine, |name| {
                 name.child(chip("This machine", colors, cx))
             })
@@ -399,7 +402,7 @@ impl SettingsView {
                 div()
                     .typography(TextSize::Ui, cx)
                     .text_color(colors.text_muted)
-                    .child(row.def.description),
+                    .child(row.def.description.clone()),
             )
             .when_some(row.overridden.clone(), |about, overridden| {
                 about.child(
@@ -408,7 +411,7 @@ impl SettingsView {
                         .text_color(colors.warning)
                         .child(overridden.clone())
                         .tagged(Tag::new(
-                            selector::settings_overridden(key),
+                            selector::settings_overridden(&key),
                             Role::Status,
                             overridden,
                         )),
@@ -418,12 +421,12 @@ impl SettingsView {
                 div()
                     .typography(TextSize::CodeSmall, cx)
                     .text_color(colors.text_gutter)
-                    .child(key),
+                    .child(key.clone()),
             );
         let control = match &row.control {
-            RowControl::LogLevel(options) => self.segmented(options, row.enabled, colors, cx),
+            RowControl::Choice(options) => self.segmented(&key, options, row.enabled, colors, cx),
         };
-        let reset_selector = selector::settings_reset(key);
+        let reset_selector = selector::settings_reset(&key);
         let controls = div()
             .flex()
             .items_center()
@@ -441,7 +444,7 @@ impl SettingsView {
                         .text_color(colors.text_muted)
                         .cursor_pointer()
                         .hover(|style| style.bg(colors.element_selected).text_color(colors.text))
-                        .on_click(cx.listener(move |this, _, _, cx| this.reset(key, cx)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.reset(&key, cx)))
                         .child("Reset")
                         .tagged(Tag::new(reset_selector, Role::Button, "Reset")),
                 )
@@ -463,7 +466,8 @@ impl SettingsView {
 
     fn segmented(
         &self,
-        options: &[LevelOption],
+        key: &str,
+        options: &[ChoiceOption],
         enabled: bool,
         colors: &OneiricColors,
         cx: &mut Context<Self>,
@@ -471,8 +475,8 @@ impl SettingsView {
         let items: Vec<AnyElement> = options
             .iter()
             .map(|option| {
-                let level = option.level;
-                let selector = selector::log_level_option(level.as_str());
+                let selector = selector::settings_choice(key, &option.value);
+                let (key, value) = (key.to_owned(), option.value.clone());
                 let text = if option.selected {
                     colors.text
                 } else if enabled {
@@ -495,10 +499,12 @@ impl SettingsView {
                             .hover(|style| {
                                 style.bg(colors.element_selected).text_color(colors.text)
                             })
-                            .on_click(cx.listener(move |this, _, _, cx| this.choose(level, cx)))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.choose(&key, &value, cx)),
+                            )
                     })
-                    .child(option.label)
-                    .tagged(Tag::new(selector, Role::RadioButton, option.label))
+                    .child(option.label.clone())
+                    .tagged(Tag::new(selector, Role::RadioButton, option.label.clone()))
                     .into_any_element()
             })
             .collect();

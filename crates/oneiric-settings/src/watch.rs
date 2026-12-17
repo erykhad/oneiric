@@ -110,39 +110,46 @@ struct Followed {
 }
 
 impl Followed {
-    /// Watch the folder of `file`, and take events for its name, if that is
-    /// not done already.
-    fn include(&mut self, file: &Path) -> Result<(), String> {
-        let dir = match file.parent() {
-            Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
-            _ => PathBuf::from("."),
-        };
-        let name = file
-            .file_name()
-            .ok_or_else(|| format!("{} names no file", file.display()))?
-            .to_owned();
-        let mut names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
-        if !names.contains(&name) {
-            names.push(name);
+    /// Watch the settings file at `path` and, if it is a link, the file it
+    /// now links to, and nothing else: a folder only an earlier target
+    /// needed is no longer watched.
+    fn include_settings(&mut self, path: &Path) -> Result<(), String> {
+        let mut files = vec![path.to_owned()];
+        if let Ok(target) = real_file(path)
+            && target != path
+        {
+            files.push(target);
         }
-        drop(names);
-        if !self.dirs.contains(&dir) {
-            self.watcher
-                .watch(&dir, RecursiveMode::NonRecursive)
-                .map_err(|err| format!("cannot watch {}: {err}", dir.display()))?;
-            self.dirs.push(dir);
+        let mut wanted = Vec::new();
+        for file in &files {
+            let dir = match file.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
+                _ => PathBuf::from("."),
+            };
+            let name = file
+                .file_name()
+                .ok_or_else(|| format!("{} names no file", file.display()))?
+                .to_owned();
+            wanted.push((dir, name));
+        }
+        *self.names.lock().unwrap_or_else(PoisonError::into_inner) =
+            wanted.iter().map(|(_, name)| name.clone()).collect();
+        for dir in std::mem::take(&mut self.dirs) {
+            if wanted.iter().any(|(wanted, _)| *wanted == dir) {
+                self.dirs.push(dir);
+            } else {
+                let _ = self.watcher.unwatch(&dir);
+            }
+        }
+        for (dir, _) in wanted {
+            if !self.dirs.contains(&dir) {
+                self.watcher
+                    .watch(&dir, RecursiveMode::NonRecursive)
+                    .map_err(|err| format!("cannot watch {}: {err}", dir.display()))?;
+                self.dirs.push(dir);
+            }
         }
         Ok(())
-    }
-
-    /// Watch the settings file at `path` and, if it is a link, the file it
-    /// now links to.
-    fn include_settings(&mut self, path: &Path) -> Result<(), String> {
-        self.include(path)?;
-        match real_file(path) {
-            Ok(target) if target != path => self.include(&target),
-            _ => Ok(()),
-        }
     }
 }
 
@@ -331,6 +338,31 @@ mod tests {
         let watched = Watched::start(link);
         std::fs::write(&target, r#"{ "log": { "level": "debug" } }"#).unwrap();
         wait_for(&watched, |loaded| loaded.settings == debug());
+    }
+
+    #[test]
+    fn a_repointed_link_stops_watching_the_old_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old");
+        let new = dir.path().join("new");
+        for folder in [&old, &new] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("a.json"), "{}").unwrap();
+        }
+        let link = dir.path().join(FILE_NAME);
+        if !crate::write::tests::symlink(&old.join("a.json"), &link) {
+            return;
+        }
+        let watched = Watched::start(link.clone());
+        std::fs::remove_file(&link).unwrap();
+        assert!(crate::write::tests::symlink(&new.join("b.json"), &link));
+        std::fs::write(new.join("b.json"), r#"{ "log": { "level": "debug" } }"#).unwrap();
+        wait_for(&watched, |loaded| loaded.settings == debug());
+        let followed = watched._watcher.as_ref().unwrap();
+        let followed = followed.lock().unwrap();
+        assert_eq!(followed.dirs, [dir.path().to_owned(), new]);
+        let names = followed.names.lock().unwrap().clone();
+        assert_eq!(names, [OsString::from(FILE_NAME), OsString::from("b.json")]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 ---
 source: crates/oneiric-protocol/src/lib.rs
-assertion_line: 227
+assertion_line: 235
 expression: json_schema()
 ---
 {
@@ -181,14 +181,11 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Set one setting in the daemon's settings file. The reply is\n`accepted`, `rejected` (no such setting, a value it cannot take, a\nfile that changed since `expected_version` or that must be fixed by\nhand) or `failed` (the file could not be written).",
+        "description": "Set one setting in the daemon's settings file. The reply is\n`accepted`, `conflict` (the file changed since `expected_version`),\n`rejected` (no such setting, a value it cannot take, or a file that\nmust be fixed by hand) or `failed` (the file could not be written).",
         "properties": {
           "expected_version": {
-            "description": "The `version` of the settings the client saw; `None` writes\nwhatever the file now holds.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "description": "The `version` of the settings the client saw, so a change made\nsince (by hand, or by another client) is never overwritten.",
+            "type": "string"
           },
           "key": {
             "description": "The setting, as a dotted path (`log.level`).",
@@ -209,7 +206,8 @@ expression: json_schema()
           "type",
           "request_id",
           "key",
-          "value"
+          "value",
+          "expected_version"
         ],
         "type": "object"
       },
@@ -217,10 +215,7 @@ expression: json_schema()
         "description": "Remove one setting from the daemon's settings file, so it has its\ndefault (nothing to do if the file does not set it). Replied to as\n`write_setting` is.",
         "properties": {
           "expected_version": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "key": {
             "type": "string"
@@ -238,7 +233,8 @@ expression: json_schema()
         "required": [
           "type",
           "request_id",
-          "key"
+          "key",
+          "expected_version"
         ],
         "type": "object"
       }
@@ -264,7 +260,8 @@ expression: json_schema()
           "level": {
             "$ref": "#/$defs/LogLevel",
             "default": "info",
-            "description": "The most detailed records the daemon logs. `RUST_LOG`, when set,\nwins over this.",
+            "description": "The most detailed records oneiricd logs. The libraries it uses log\ninfo at most. RUST_LOG, when set, wins over this.",
+            "title": "Log level",
             "x-oneiric-scope": "machine"
           }
         },
@@ -500,6 +497,25 @@ expression: json_schema()
           "type",
           "request_id",
           "reason"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "A setting was not written: the settings file is no longer at the\nwrite's `expected_version` (someone edited it, or another write came\nfirst). A client watching the settings gets them as they now are;\nit may send the write again against that version.",
+        "properties": {
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "conflict",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id"
         ],
         "type": "object"
       },

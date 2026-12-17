@@ -322,8 +322,15 @@ fn outcome(reply: Reply) -> CommandOutcome {
         Reply::Accepted => CommandOutcome::Accepted,
         Reply::Rejected(reason) => CommandOutcome::Rejected(reason),
         Reply::Failed(reason) => CommandOutcome::Failed(reason),
+        // Only a settings write gets this, and the settings as the file now
+        // is arrived before it.
+        Reply::Conflict => CommandOutcome::Rejected(SETTINGS_CHANGED.to_owned()),
     }
 }
+
+/// Why a settings write was not made when the file changed meanwhile.
+const SETTINGS_CHANGED: &str =
+    "the settings file was changed elsewhere meanwhile; this shows it as it is now";
 
 /// Wait for `future` while answering every command with
 /// [`CommandOutcome::NotSent`]. `None` if the UI went away meanwhile.

@@ -4,11 +4,21 @@
 //!
 //! Like the workspace, the window shows only what the daemon sent: a
 //! choice is sent as a write, and the selection moves when the daemon's
-//! settings arrive, never before.
+//! settings arrive, never before. One write is in flight at a time: the
+//! daemon sends the settings a write made before its reply, so once the
+//! reply is in, the next write names the version that write made.
+//!
+//! What a setting is called, what it does, where it applies and what it can
+//! be come from the settings schema ([`definitions`]); the window only
+//! arranges settings into sections.
 
-use oneiric_protocol::settings::{LogLevel, SettingOverride, SettingStatus, Settings};
+use oneiric_protocol::settings::{
+    LogLevel, SettingDefinition, SettingOverride, SettingStatus, Settings, definitions,
+};
 
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, Tone};
+
+pub use oneiric_protocol::settings::Scope;
 
 /// One change to send: set a setting, or reset it to its default.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,33 +28,7 @@ pub struct SettingWrite {
     /// The new value; `None` removes the setting from the file.
     pub value: Option<serde_json::Value>,
     /// The version of the settings this window last showed.
-    pub expected_version: Option<String>,
-}
-
-/// Where a setting applies: the `x-oneiric-scope` of its schema.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Scope {
-    /// The daemon's machine; never leaves it.
-    Machine,
-    /// A personal preference.
-    User,
-}
-
-/// The control a setting is changed with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Control {
-    /// One of [`LOG_LEVELS`].
-    LogLevel,
-}
-
-/// A setting as the window lists it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SettingDef {
-    pub key: &'static str,
-    pub name: &'static str,
-    pub description: &'static str,
-    pub scope: Scope,
-    pub control: Control,
+    pub expected_version: String,
 }
 
 /// A page of the window, listed in its sidebar.
@@ -53,37 +37,24 @@ pub struct SectionDef {
     pub id: &'static str,
     pub label: &'static str,
     pub intro: &'static str,
-    pub settings: &'static [SettingDef],
+    /// Its settings' dotted keys, in the order it lists them.
+    pub keys: &'static [&'static str],
 }
 
-/// Every section, in sidebar order. A setting belongs to exactly one.
+/// Every section, in sidebar order. Every setting belongs to exactly one.
 pub const SECTIONS: &[SectionDef] = &[SectionDef {
     id: "logging",
     label: "Logging",
     intro: "How much oneiricd records about what it does.",
-    settings: &[SettingDef {
-        key: "log.level",
-        name: "Log level",
-        description: "The most detailed records oneiricd logs. RUST_LOG, when set, wins over this.",
-        scope: Scope::Machine,
-        control: Control::LogLevel,
-    }],
+    keys: &["log.level"],
 }];
 
-/// The log levels in the order the control shows them, least to most.
-pub const LOG_LEVELS: [(LogLevel, &str); 5] = [
-    (LogLevel::Error, "Error"),
-    (LogLevel::Warn, "Warn"),
-    (LogLevel::Info, "Info"),
-    (LogLevel::Debug, "Debug"),
-    (LogLevel::Trace, "Trace"),
-];
-
 /// One option of a choice control.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LevelOption {
-    pub level: LogLevel,
-    pub label: &'static str,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceOption {
+    /// The value, as the settings file spells it.
+    pub value: String,
+    pub label: String,
     pub selected: bool,
 }
 
@@ -100,7 +71,7 @@ pub struct SectionItem {
 /// A setting's row on the page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
-    pub def: SettingDef,
+    pub def: SettingDefinition,
     /// The section it belongs to, shown above it in search results.
     pub section: Option<&'static str>,
     /// The settings file sets it (it can be reset).
@@ -113,10 +84,11 @@ pub struct Row {
     pub enabled: bool,
 }
 
-/// A row's control with what it shows, by [`Control`].
+/// A row's control with what it shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowControl {
-    LogLevel([LevelOption; 5]),
+    /// One of a fixed few values, in the schema's order.
+    Choice(Vec<ChoiceOption>),
 }
 
 /// What the window's content shows.
@@ -134,6 +106,8 @@ pub struct Page {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Shown {
     settings: Settings,
+    /// `settings` as the file spells it, to read a setting by its key.
+    values: serde_json::Value,
     version: String,
     status: Vec<SettingStatus>,
     /// About the whole file.
@@ -145,6 +119,10 @@ pub struct SettingsModel {
     status: ConnectionStatus,
     /// `None` until the daemon has sent its settings on this connection.
     shown: Option<Shown>,
+    /// Every setting the schema defines.
+    definitions: Vec<SettingDefinition>,
+    /// The write sent and not yet answered.
+    pending: Option<SubmissionId>,
     /// Why the last write did not go through, until the next one.
     notice: Option<String>,
     next_submission: u64,
@@ -155,6 +133,8 @@ impl Default for SettingsModel {
         Self {
             status: ConnectionStatus::Connecting,
             shown: None,
+            definitions: definitions(),
+            pending: None,
             notice: None,
             next_submission: 1,
         }
@@ -180,8 +160,10 @@ impl SettingsModel {
         status: Vec<SettingStatus>,
         problems: Vec<String>,
     ) {
+        let values = serde_json::to_value(&settings).unwrap_or_default();
         self.shown = Some(Shown {
             settings,
+            values,
             version,
             status,
             problems,
@@ -197,9 +179,22 @@ impl SettingsModel {
             .find(|status| status.key == key)
     }
 
-    /// Whether a change can be sent now: connected, and the settings are in.
+    /// The value of the setting at dotted `key`, once the daemon has sent it.
+    fn value_of(&self, key: &str) -> Option<&serde_json::Value> {
+        key.split('.')
+            .try_fold(&self.shown.as_ref()?.values, |node, name| {
+                node.as_object()?.get(name)
+            })
+    }
+
+    fn definition(&self, key: &str) -> Option<&SettingDefinition> {
+        self.definitions.iter().find(|def| def.key == key)
+    }
+
+    /// Whether a change can be sent now: connected, the settings are in,
+    /// and no write is waiting for its reply.
     pub fn can_change(&self) -> bool {
-        self.status == ConnectionStatus::Connected && self.shown.is_some()
+        self.status == ConnectionStatus::Connected && self.shown.is_some() && self.pending.is_none()
     }
 
     /// The log level the daemon reported, once it has.
@@ -236,8 +231,8 @@ impl SettingsModel {
                 id: section.id,
                 label: section.label,
                 selected: !searching && section.id == selected,
-                has_problem: section.settings.iter().any(|def| {
-                    self.status_of(def.key)
+                has_problem: section.keys.iter().any(|key| {
+                    self.status_of(key)
                         .is_some_and(|status| !status.problems.is_empty())
                 }),
             })
@@ -247,7 +242,8 @@ impl SettingsModel {
     /// What the content shows: the `selected` section, or the settings that
     /// match `query` across every section when it is not blank.
     pub fn page(&self, selected: &str, query: &str) -> Page {
-        let query = query.trim().to_lowercase();
+        let typed = query.trim();
+        let query = typed.to_lowercase();
         if query.is_empty() {
             let section = SECTIONS
                 .iter()
@@ -262,9 +258,9 @@ impl SettingsModel {
                 };
             };
             let rows: Vec<Row> = section
-                .settings
+                .keys
                 .iter()
-                .map(|def| self.row(*def, None))
+                .filter_map(|key| self.row(key, None))
                 .collect();
             return Page {
                 title: section.label.to_owned(),
@@ -275,18 +271,18 @@ impl SettingsModel {
         }
         let rows: Vec<Row> = SECTIONS
             .iter()
-            .flat_map(|section| section.settings.iter().map(move |def| (section, def)))
-            .filter(|(_, def)| {
-                [def.name, def.description, def.key]
+            .flat_map(|section| section.keys.iter().map(move |key| (section, key)))
+            .filter_map(|(section, key)| self.row(key, Some(section.label)))
+            .filter(|row| {
+                [&row.def.title, &row.def.description, &row.def.key]
                     .iter()
                     .any(|text| text.to_lowercase().contains(&query))
             })
-            .map(|(section, def)| self.row(*def, Some(section.label)))
             .collect();
         Page {
             title: "Search".to_owned(),
             intro: match rows.len() {
-                0 => format!("No settings match “{}”.", query),
+                0 => format!("No settings match “{typed}”."),
                 1 => "1 setting".to_owned(),
                 n => format!("{n} settings"),
             },
@@ -301,7 +297,7 @@ impl SettingsModel {
         let file = self.shown.iter().flat_map(|shown| shown.problems.iter());
         let settings = rows
             .iter()
-            .filter_map(|row| self.status_of(row.def.key))
+            .filter_map(|row| self.status_of(&row.def.key))
             .flat_map(|status| status.problems.iter());
         let mut problems: Vec<String> = Vec::new();
         for problem in file.chain(settings) {
@@ -312,20 +308,23 @@ impl SettingsModel {
         problems
     }
 
-    fn row(&self, def: SettingDef, section: Option<&'static str>) -> Row {
-        let control = match def.control {
-            Control::LogLevel => {
-                let current = self.log_level();
-                RowControl::LogLevel(LOG_LEVELS.map(|(level, label)| LevelOption {
-                    level,
-                    label,
-                    selected: current == Some(level),
-                }))
-            }
-        };
-        let status = self.status_of(def.key);
-        Row {
-            def,
+    /// The row of the setting at `key`; `None` if the schema has no such
+    /// setting.
+    fn row(&self, key: &str, section: Option<&'static str>) -> Option<Row> {
+        let def = self.definition(key)?.clone();
+        let current = self.value_of(key).and_then(|value| value.as_str());
+        let control = RowControl::Choice(
+            def.choices
+                .iter()
+                .map(|value| ChoiceOption {
+                    value: value.clone(),
+                    label: label(value),
+                    selected: current == Some(value.as_str()),
+                })
+                .collect(),
+        );
+        let status = self.status_of(key);
+        Some(Row {
             section,
             modified: status.is_some_and(|status| status.set_in_file),
             overridden: status
@@ -333,21 +332,22 @@ impl SettingsModel {
                 .map(overridden),
             control,
             enabled: self.can_change(),
-        }
+            def,
+        })
     }
 
-    /// The write for choosing `level`, with the id its outcome will come
-    /// under; `None` if it is already the level, or nothing can be sent.
-    pub fn choose_log_level(&mut self, level: LogLevel) -> Option<(SubmissionId, SettingWrite)> {
-        if self.log_level() == Some(level) && self.can_change() {
+    /// The write for choosing `value` for the setting at `key`, with the id
+    /// its outcome will come under; `None` if it already has that value,
+    /// or nothing can be sent now.
+    pub fn choose(&mut self, key: &str, value: &str) -> Option<(SubmissionId, SettingWrite)> {
+        if self.can_change() && self.value_of(key).and_then(|v| v.as_str()) == Some(value) {
             return None;
         }
-        let value = serde_json::Value::String(level.as_str().to_owned());
-        self.write("log.level", Some(value))
+        self.write(key, Some(serde_json::Value::String(value.to_owned())))
     }
 
     /// The write that resets `key` to its default; `None` if the file does
-    /// not set it, or nothing can be sent.
+    /// not set it, or nothing can be sent now.
     pub fn reset(&mut self, key: &str) -> Option<(SubmissionId, SettingWrite)> {
         let set = self.status_of(key).is_some_and(|status| status.set_in_file);
         if !set && self.can_change() {
@@ -361,6 +361,10 @@ impl SettingsModel {
         key: &str,
         value: Option<serde_json::Value>,
     ) -> Option<(SubmissionId, SettingWrite)> {
+        if self.pending.is_some() {
+            // The last write's reply, and the settings it made, come first.
+            return None;
+        }
         let Some(shown) = self.shown.as_ref().filter(|_| self.can_change()) else {
             self.notice = Some(format!("Not changed: {NOT_CONNECTED}"));
             return None;
@@ -368,17 +372,23 @@ impl SettingsModel {
         let write = SettingWrite {
             key: key.to_owned(),
             value,
-            expected_version: Some(shown.version.clone()),
+            expected_version: shown.version.clone(),
         };
         self.notice = None;
         let id = SubmissionId(self.next_submission);
         self.next_submission += 1;
+        self.pending = Some(id);
         Some((id, write))
     }
 
-    /// What became of a write. Anything but `Accepted` is shown until the
-    /// next write.
-    pub fn write_outcome(&mut self, _id: SubmissionId, outcome: CommandOutcome) {
+    /// What became of the write `id`. Anything but `Accepted` is shown
+    /// until the next write. An outcome for a write this window is no
+    /// longer waiting for is dropped.
+    pub fn write_outcome(&mut self, id: SubmissionId, outcome: CommandOutcome) {
+        if self.pending != Some(id) {
+            return;
+        }
+        self.pending = None;
         self.notice = match outcome {
             CommandOutcome::Accepted => None,
             CommandOutcome::Rejected(reason) => Some(format!("Not changed: {reason}")),
@@ -417,6 +427,14 @@ impl SettingsModel {
     }
 }
 
+/// A choice's label: its value, capitalized (`debug` → `Debug`).
+fn label(value: &str) -> String {
+    let mut chars = value.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
 /// What a row says about what outranks the file for its setting.
 fn overridden(by: &SettingOverride) -> String {
     format!(
@@ -429,84 +447,61 @@ fn overridden(by: &SettingOverride) -> String {
 mod tests {
     use super::*;
 
-    fn options(row: &Row) -> [LevelOption; 5] {
-        let RowControl::LogLevel(options) = row.control.clone();
+    fn options(row: &Row) -> Vec<ChoiceOption> {
+        let RowControl::Choice(options) = row.control.clone();
         options
     }
 
-    fn selected(row: &Row) -> Vec<LogLevel> {
+    fn selected(row: &Row) -> Vec<String> {
         options(row)
-            .iter()
+            .into_iter()
             .filter(|option| option.selected)
-            .map(|option| option.level)
+            .map(|option| option.value)
             .collect()
-    }
-
-    /// The `x-oneiric-scope` the protocol's schema gives the setting at
-    /// dotted `key`, following `$ref`s into `$defs`.
-    fn schema_scope(key: &str) -> Option<String> {
-        let schema = oneiric_protocol::settings::json_schema();
-        let resolve = |node: &serde_json::Value| -> serde_json::Value {
-            match node.get("$ref").and_then(|r| r.as_str()) {
-                Some(reference) => {
-                    let name = reference.trim_start_matches("#/$defs/");
-                    schema["$defs"][name].clone()
-                }
-                None => node.clone(),
-            }
-        };
-        let mut node = schema.clone();
-        let mut leaf = serde_json::Value::Null;
-        for name in key.split('.') {
-            leaf = resolve(&node)["properties"][name].clone();
-            node = leaf.clone();
-        }
-        leaf.get("x-oneiric-scope")
-            .and_then(|scope| scope.as_str())
-            .map(str::to_owned)
-    }
-
-    #[test]
-    fn every_setting_has_the_scope_its_schema_gives_it() {
-        for def in SECTIONS.iter().flat_map(|section| section.settings) {
-            let expected = match def.scope {
-                Scope::Machine => "machine",
-                Scope::User => "user",
-            };
-            assert_eq!(
-                schema_scope(def.key).as_deref(),
-                Some(expected),
-                "{}",
-                def.key
-            );
-        }
     }
 
     fn log_row(model: &SettingsModel) -> Row {
         model.page("logging", "").rows[0].clone()
     }
 
-    #[test]
-    fn every_setting_key_is_listed_once() {
-        let keys: Vec<_> = SECTIONS
-            .iter()
-            .flat_map(|section| section.settings.iter().map(|def| def.key))
-            .collect();
-        for (index, key) in keys.iter().enumerate() {
-            assert!(!keys[..index].contains(key), "{key}");
-        }
+    fn choose_level(
+        model: &mut SettingsModel,
+        level: LogLevel,
+    ) -> Option<(SubmissionId, SettingWrite)> {
+        model.choose("log.level", level.as_str())
     }
 
     #[test]
-    fn the_daemons_level_is_selected() {
+    fn every_setting_is_in_exactly_one_section() {
+        let listed: Vec<&str> = SECTIONS
+            .iter()
+            .flat_map(|section| section.keys.iter().copied())
+            .collect();
+        let mut defined: Vec<String> = definitions().into_iter().map(|def| def.key).collect();
+        defined.sort();
+        let mut sorted = listed.clone();
+        sorted.sort();
+        assert_eq!(
+            sorted, defined,
+            "a section lists a setting twice, or misses one"
+        );
+    }
+
+    #[test]
+    fn a_row_is_what_the_schema_says() {
         let model = SettingsModel::fixture(LogLevel::Debug);
         let row = log_row(&model);
-        assert_eq!(selected(&row), [LogLevel::Debug]);
-        let labels: Vec<_> = options(&row).iter().map(|option| option.label).collect();
+        assert_eq!(row.def.title, "Log level");
+        assert!(row.def.description.contains("RUST_LOG"));
+        assert_eq!(row.def.scope, Scope::Machine);
+        assert_eq!(selected(&row), ["debug"]);
+        let labels: Vec<_> = options(&row)
+            .into_iter()
+            .map(|option| option.label)
+            .collect();
         assert_eq!(labels, ["Error", "Warn", "Info", "Debug", "Trace"]);
         assert!(row.modified);
         assert!(row.enabled);
-        assert_eq!(row.def.scope, Scope::Machine);
     }
 
     #[test]
@@ -520,9 +515,9 @@ mod tests {
         let mut model = SettingsModel::default();
         model.set_status(ConnectionStatus::Connected);
         let row = log_row(&model);
-        assert_eq!(selected(&row), []);
+        assert_eq!(selected(&row), Vec::<String>::new());
         assert!(!row.enabled);
-        assert_eq!(model.choose_log_level(LogLevel::Debug), None);
+        assert_eq!(choose_level(&mut model, LogLevel::Debug), None);
         assert!(model.notice().is_some());
         assert_eq!(model.status().1, Tone::Warning);
     }
@@ -530,23 +525,23 @@ mod tests {
     #[test]
     fn choosing_a_level_writes_it_against_the_shown_version() {
         let mut model = SettingsModel::fixture(LogLevel::Info);
-        let (_, write) = model.choose_log_level(LogLevel::Trace).unwrap();
+        let (_, write) = choose_level(&mut model, LogLevel::Trace).unwrap();
         assert_eq!(
             write,
             SettingWrite {
                 key: "log.level".into(),
                 value: Some("trace".into()),
-                expected_version: Some("v1".into()),
+                expected_version: "v1".into(),
             }
         );
         // Not optimistic: the selection waits for the daemon.
-        assert_eq!(selected(&log_row(&model)), [LogLevel::Info]);
+        assert_eq!(selected(&log_row(&model)), ["info"]);
     }
 
     #[test]
     fn choosing_the_current_level_sends_nothing() {
         let mut model = SettingsModel::fixture(LogLevel::Warn);
-        assert_eq!(model.choose_log_level(LogLevel::Warn), None);
+        assert_eq!(choose_level(&mut model, LogLevel::Warn), None);
         assert_eq!(model.notice(), None);
     }
 
@@ -555,26 +550,52 @@ mod tests {
         let mut model = SettingsModel::fixture(LogLevel::Debug);
         let (_, write) = model.reset("log.level").unwrap();
         assert_eq!(write.value, None);
-        assert_eq!(write.expected_version.as_deref(), Some("v1"));
+        assert_eq!(write.expected_version, "v1");
         let mut model = SettingsModel::fixture(LogLevel::Info);
         assert_eq!(model.reset("log.level"), None);
     }
 
     #[test]
-    fn each_write_gets_its_own_id() {
+    fn one_write_is_in_flight_at_a_time() {
         let mut model = SettingsModel::fixture(LogLevel::Info);
-        let (first, _) = model.choose_log_level(LogLevel::Debug).unwrap();
-        let (second, _) = model.choose_log_level(LogLevel::Trace).unwrap();
+        let (first, _) = choose_level(&mut model, LogLevel::Debug).unwrap();
+        // A second click before the reply sends nothing, and says nothing.
+        assert_eq!(choose_level(&mut model, LogLevel::Trace), None);
+        assert_eq!(model.reset("log.level"), None);
+        assert_eq!(model.notice(), None);
+        assert!(!log_row(&model).enabled);
+        // The daemon sends the settings the write made, then its reply.
+        let mut settings = Settings::default();
+        settings.log.level = LogLevel::Debug;
+        model.show(settings, "v2".into(), Vec::new(), Vec::new());
+        model.write_outcome(first, CommandOutcome::Accepted);
+        assert!(log_row(&model).enabled);
+        let (second, write) = choose_level(&mut model, LogLevel::Trace).unwrap();
         assert_ne!(first, second);
+        assert_eq!(write.expected_version, "v2");
+    }
+
+    #[test]
+    fn an_outcome_for_another_write_is_dropped() {
+        let mut model = SettingsModel::fixture(LogLevel::Info);
+        let (first, _) = choose_level(&mut model, LogLevel::Debug).unwrap();
+        model.write_outcome(first, CommandOutcome::Accepted);
+        let (second, _) = choose_level(&mut model, LogLevel::Trace).unwrap();
+        // A late reply under the first id changes nothing.
+        model.write_outcome(first, CommandOutcome::Rejected("late".into()));
+        assert_eq!(model.notice(), None);
+        assert!(!log_row(&model).enabled);
+        model.write_outcome(second, CommandOutcome::Accepted);
+        assert!(log_row(&model).enabled);
     }
 
     #[test]
     fn a_write_that_did_not_go_through_says_why_until_the_next() {
         let mut model = SettingsModel::fixture(LogLevel::Info);
-        let (id, _) = model.choose_log_level(LogLevel::Debug).unwrap();
+        let (id, _) = choose_level(&mut model, LogLevel::Debug).unwrap();
         model.write_outcome(id, CommandOutcome::Rejected("the file changed".into()));
         assert_eq!(model.notice(), Some("Not changed: the file changed"));
-        let (id, _) = model.choose_log_level(LogLevel::Debug).unwrap();
+        let (id, _) = choose_level(&mut model, LogLevel::Debug).unwrap();
         assert_eq!(model.notice(), None);
         model.write_outcome(id, CommandOutcome::Accepted);
         assert_eq!(model.notice(), None);
@@ -584,12 +605,12 @@ mod tests {
     fn losing_the_connection_forgets_the_settings() {
         let mut model = SettingsModel::fixture(LogLevel::Debug);
         model.set_status(ConnectionStatus::Disconnected("refused".into()));
-        assert_eq!(selected(&log_row(&model)), []);
+        assert_eq!(selected(&log_row(&model)), Vec::<String>::new());
         assert_eq!(
             model.status(),
             ("Disconnected: refused".to_owned(), Tone::Error)
         );
-        assert_eq!(model.choose_log_level(LogLevel::Info), None);
+        assert_eq!(choose_level(&mut model, LogLevel::Info), None);
     }
 
     #[test]
@@ -633,7 +654,7 @@ mod tests {
     }
 
     #[test]
-    fn a_search_matches_name_description_and_key_across_sections() {
+    fn a_search_matches_title_description_and_key_across_sections() {
         let model = SettingsModel::fixture(LogLevel::Info);
         for query in ["level", "RUST_LOG", "log.lev", "  LOG LEVEL "] {
             let page = model.page("logging", query);
@@ -641,9 +662,10 @@ mod tests {
             assert_eq!(page.rows.len(), 1, "{query}");
             assert_eq!(page.rows[0].section, Some("Logging"), "{query}");
         }
-        let page = model.page("logging", "nothing like it");
+        let page = model.page("logging", " Nothing LIKE it ");
         assert_eq!(page.rows, []);
-        assert!(page.intro.contains("nothing like it"));
+        // Said back as typed.
+        assert_eq!(page.intro, "No settings match “Nothing LIKE it”.");
         // While searching no section is selected.
         assert!(!model.sections("logging", "level")[0].selected);
         assert!(model.sections("logging", " ")[0].selected);

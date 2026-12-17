@@ -74,6 +74,7 @@ fn start_trial_for(
     std::fs::create_dir_all(&trial).unwrap();
     let child = Spawn::background(DAEMON)
         .args(["--state-dir", dir.join("state").to_str().unwrap()])
+        .args(["--config-dir", dir.join("config").to_str().unwrap()])
         .args(["--listen", "127.0.0.1:0"])
         .args(["--trial-dir", trial.to_str().unwrap()])
         .args(["--update-id", update_id])
@@ -151,6 +152,7 @@ fn exits_on_its_own(mut child: oneiric_process::Child) -> bool {
 fn start_daemon(dir: &Path, log: &str) -> oneiric_process::Child {
     Spawn::background(DAEMON)
         .args(["--state-dir", dir.join("state").to_str().unwrap()])
+        .args(["--config-dir", dir.join("config").to_str().unwrap()])
         .args(["--listen", "127.0.0.1:0"])
         .output(Output::AppendTo(dir.join(log)))
         .start()

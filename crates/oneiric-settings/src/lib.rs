@@ -128,30 +128,13 @@ impl Problem {
     }
 }
 
-/// Every setting's dotted key (`log.level`), sorted: the leaves of
-/// [`Settings`], not the groups that hold them.
+/// Every setting's dotted key (`log.level`), sorted: the settings the
+/// schema defines, not the groups that hold them.
 pub fn setting_keys() -> Vec<String> {
-    fn leaves(prefix: &str, value: &Value, keys: &mut Vec<String>) {
-        match value {
-            Value::Object(map) => {
-                for (name, child) in map {
-                    let key = if prefix.is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{prefix}.{name}")
-                    };
-                    leaves(&key, child, keys);
-                }
-            }
-            _ => keys.push(prefix.to_owned()),
-        }
-    }
-    let mut keys = Vec::new();
-    if let Ok(defaults) = serde_json::to_value(Settings::default()) {
-        leaves("", &defaults, &mut keys);
-    }
-    keys.sort();
-    keys
+    oneiric_protocol::settings::definitions()
+        .into_iter()
+        .map(|definition| definition.key)
+        .collect()
 }
 
 /// The value at dotted `key` in `value`, if there is one.

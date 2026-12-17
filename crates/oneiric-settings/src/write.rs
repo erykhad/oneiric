@@ -10,12 +10,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use jsonc_parser::cst::{CstInputValue, CstRootNode};
-use oneiric_protocol::settings::Settings;
 use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::watch::publish;
-use crate::{Loaded, Problem, SCHEMA_REFERENCE, jsonc, parse, real_file, without_bom};
+use crate::{
+    Loaded, Problem, SCHEMA_REFERENCE, jsonc, parse, real_file, setting_keys, without_bom,
+};
 
 const NOT_AN_OBJECT: &str = "the file must hold one JSON object";
 
@@ -78,22 +79,18 @@ impl SettingsWriter {
     }
 
     /// Set the setting at the dotted `key` (`log.level`) to `value`, if the
-    /// file is still at `expected_version` (any version, when `None`).
-    /// Blocks on file IO. Watchers see the new settings when it returns.
-    pub fn set(
-        &self,
-        key: &str,
-        value: &Value,
-        expected_version: Option<&str>,
-    ) -> Result<(), WriteError> {
+    /// file is still at `expected_version` (the `version` of the settings
+    /// the caller saw). Blocks on file IO. Watchers see the new settings
+    /// when it returns.
+    pub fn set(&self, key: &str, value: &Value, expected_version: &str) -> Result<(), WriteError> {
         self.change(expected_version, |text| edit(text, key, value))
     }
 
     /// Remove the setting at the dotted `key` from the file, so it has its
-    /// default, if the file is still at `expected_version` (any version,
-    /// when `None`). A setting the file does not set is left as it is.
+    /// default, if the file is still at `expected_version`. A setting the
+    /// file does not set is left as it is.
     /// Blocks on file IO. Watchers see the new settings when it returns.
-    pub fn reset(&self, key: &str, expected_version: Option<&str>) -> Result<(), WriteError> {
+    pub fn reset(&self, key: &str, expected_version: &str) -> Result<(), WriteError> {
         self.change(expected_version, |text| remove_setting(text, key))
     }
 
@@ -101,7 +98,7 @@ impl SettingsWriter {
     /// `expected_version`; an edit that changes nothing writes nothing.
     fn change(
         &self,
-        expected_version: Option<&str>,
+        expected_version: &str,
         edit: impl FnOnce(&str) -> Result<String, WriteError>,
     ) -> Result<(), WriteError> {
         let _one_at_a_time = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -116,7 +113,7 @@ impl SettingsWriter {
             }
             Err(err) => return Err(WriteError::Io(format!("reading the settings file: {err}"))),
         };
-        if expected_version.is_some_and(|expected| expected != version) {
+        if expected_version != version {
             // Make sure watchers have the file as it is, so reading again
             // and retrying works even if the watcher missed the change.
             let fresh = if version.is_empty() {
@@ -248,22 +245,10 @@ fn remove_setting(text: &str, key: &str) -> Result<String, WriteError> {
     Ok(root.to_string())
 }
 
-/// Whether `path` names a setting: a value in the settings, not a group
-/// of them.
+/// Whether `path` names a setting, not a group of them.
 fn is_setting(path: &[&str]) -> bool {
-    let Ok(mut node) = serde_json::to_value(Settings::default()) else {
-        return false;
-    };
-    for name in path {
-        match node {
-            Value::Object(mut map) => match map.remove(*name) {
-                Some(next) => node = next,
-                None => return false,
-            },
-            _ => return false,
-        }
-    }
-    !node.is_object()
+    let key = path.join(".");
+    setting_keys().contains(&key)
 }
 
 fn input(value: &Value) -> CstInputValue {
@@ -316,14 +301,17 @@ pub(crate) mod tests {
         fn text(&self) -> String {
             std::fs::read_to_string(&self.path).unwrap()
         }
+
+        /// The file's version now.
+        fn version(&self) -> String {
+            load(&self.path).version
+        }
     }
 
     #[test]
     fn a_missing_file_is_created_with_the_setting() {
         let f = fixture(None);
-        f.writer
-            .set("log.level", &json!("debug"), Some(""))
-            .unwrap();
+        f.writer.set("log.level", &json!("debug"), "").unwrap();
         // It points editors at the schema written next to it.
         assert!(
             f.text().contains(r#""$schema": "./settings.schema.json""#),
@@ -345,14 +333,18 @@ pub(crate) mod tests {
 }
 "#;
         let f = fixture(Some(before));
-        f.writer.set("log.level", &json!("trace"), None).unwrap();
+        f.writer
+            .set("log.level", &json!("trace"), &f.version())
+            .unwrap();
         assert_eq!(f.text(), before.replace("\"debug\"", "\"trace\""));
     }
 
     #[test]
     fn a_setting_in_a_group_the_file_lacks_is_added() {
         let f = fixture(Some("{\n  // mine\n  \"other\": true\n}\n"));
-        f.writer.set("log.level", &json!("warn"), None).unwrap();
+        f.writer
+            .set("log.level", &json!("warn"), &f.version())
+            .unwrap();
         let text = f.text();
         assert!(text.contains("// mine"), "{text}");
         assert!(text.contains("\"other\": true"), "{text}");
@@ -365,15 +357,13 @@ pub(crate) mod tests {
         let seen = f.current.borrow().version.clone();
         std::fs::write(&f.path, r#"{ "log": { "level": "error" } }"#).unwrap();
         assert_eq!(
-            f.writer.set("log.level", &json!("trace"), Some(&seen)),
+            f.writer.set("log.level", &json!("trace"), &seen),
             Err(WriteError::Conflict)
         );
         assert!(f.text().contains("error"));
 
         let now = load(&f.path).version;
-        f.writer
-            .set("log.level", &json!("trace"), Some(&now))
-            .unwrap();
+        f.writer.set("log.level", &json!("trace"), &now).unwrap();
         assert!(f.text().contains("trace"));
     }
 
@@ -382,7 +372,7 @@ pub(crate) mod tests {
         let f = fixture(Some("{}"));
         for key in ["log.levle", "log", "", "log.level.more", "nope"] {
             assert_eq!(
-                f.writer.set(key, &json!("debug"), None),
+                f.writer.set(key, &json!("debug"), &f.version()),
                 Err(WriteError::UnknownKey(key.into())),
                 "{key}"
             );
@@ -394,7 +384,7 @@ pub(crate) mod tests {
     fn a_value_the_setting_cannot_take_is_refused() {
         let f = fixture(Some("{}"));
         for value in [json!("loud"), json!(3), json!(null), json!({ "a": 1 })] {
-            let refused = f.writer.set("log.level", &value, None);
+            let refused = f.writer.set("log.level", &value, &f.version());
             assert!(
                 matches!(&refused, Err(WriteError::Invalid { key, .. }) if key == "log.level"),
                 "{value}: {refused:?}"
@@ -407,7 +397,7 @@ pub(crate) mod tests {
     fn a_file_that_does_not_parse_is_left_alone() {
         let f = fixture(Some(r#"{ "log": "#));
         assert!(matches!(
-            f.writer.set("log.level", &json!("debug"), None),
+            f.writer.set("log.level", &json!("debug"), &f.version()),
             Err(WriteError::Unusable(_))
         ));
         assert_eq!(f.text(), r#"{ "log": "#);
@@ -418,11 +408,11 @@ pub(crate) mod tests {
         let text = r#"[ { "log": { "level": "debug" } } ]"#;
         let f = fixture(Some(text));
         assert!(matches!(
-            f.writer.set("log.level", &json!("trace"), None),
+            f.writer.set("log.level", &json!("trace"), &f.version()),
             Err(WriteError::Unusable(_))
         ));
         assert!(matches!(
-            f.writer.reset("log.level", None),
+            f.writer.reset("log.level", &f.version()),
             Err(WriteError::Unusable(_))
         ));
         assert_eq!(f.text(), text);
@@ -431,11 +421,13 @@ pub(crate) mod tests {
     #[test]
     fn a_byte_order_mark_is_kept() {
         let f = fixture(Some("\u{feff}{ \"log\": { \"level\": \"debug\" } }"));
-        f.writer.set("log.level", &json!("trace"), None).unwrap();
+        f.writer
+            .set("log.level", &json!("trace"), &f.version())
+            .unwrap();
         let text = f.text();
         assert!(text.starts_with('\u{feff}'), "{text:?}");
         assert_eq!(parse(&text).settings.log.level, LogLevel::Trace);
-        f.writer.reset("log.level", None).unwrap();
+        f.writer.reset("log.level", &f.version()).unwrap();
         assert!(f.text().starts_with('\u{feff}'));
     }
 
@@ -446,13 +438,13 @@ pub(crate) mod tests {
         std::fs::write(&f.path, r#"{ "log": { "level": "error" } }"#).unwrap();
         let seen = f.current.borrow().version.clone();
         assert_eq!(
-            f.writer.set("log.level", &json!("trace"), Some(&seen)),
+            f.writer.set("log.level", &json!("trace"), &seen),
             Err(WriteError::Conflict)
         );
         let now = f.current.borrow().clone();
         assert_eq!(now.settings.log.level, LogLevel::Error);
         f.writer
-            .set("log.level", &json!("trace"), Some(&now.version))
+            .set("log.level", &json!("trace"), &now.version)
             .unwrap();
     }
 
@@ -485,7 +477,9 @@ pub(crate) mod tests {
         }
         let (tx, _current) = watch::channel(load(&link));
         let writer = SettingsWriter::new(link.clone(), Arc::new(tx));
-        writer.set("log.level", &json!("debug"), None).unwrap();
+        writer
+            .set("log.level", &json!("debug"), &load(&link).version)
+            .unwrap();
         assert!(
             std::fs::symlink_metadata(&link)
                 .unwrap()
@@ -499,7 +493,9 @@ pub(crate) mod tests {
         );
         // A link to a file not made yet: the write makes it.
         std::fs::remove_file(&target).unwrap();
-        writer.set("log.level", &json!("trace"), None).unwrap();
+        writer
+            .set("log.level", &json!("trace"), &load(&link).version)
+            .unwrap();
         assert!(std::fs::read_to_string(&target).unwrap().contains("trace"));
         assert!(
             std::fs::symlink_metadata(&link)
@@ -515,7 +511,7 @@ pub(crate) mod tests {
             "{\n  // mine\n  \"log\": { \"level\": \"debug\" },\n  \"other\": true\n}\n",
         ));
         let seen = f.current.borrow().version.clone();
-        f.writer.reset("log.level", Some(&seen)).unwrap();
+        f.writer.reset("log.level", &seen).unwrap();
         let text = f.text();
         assert!(!text.contains("log"), "{text}");
         assert!(text.contains("// mine"), "{text}");
@@ -529,11 +525,11 @@ pub(crate) mod tests {
     fn resetting_what_the_file_does_not_set_writes_nothing() {
         for text in ["{}", r#"{ "log": {} }"#, r#"{ "log": 3 }"#] {
             let f = fixture(Some(text));
-            f.writer.reset("log.level", None).unwrap();
+            f.writer.reset("log.level", &f.version()).unwrap();
             assert_eq!(f.text(), text);
         }
         let f = fixture(None);
-        f.writer.reset("log.level", Some("")).unwrap();
+        f.writer.reset("log.level", "").unwrap();
         assert!(!f.path.exists());
     }
 
@@ -541,11 +537,11 @@ pub(crate) mod tests {
     fn a_reset_checks_the_key_and_the_version() {
         let f = fixture(Some(r#"{ "log": { "level": "debug" } }"#));
         assert_eq!(
-            f.writer.reset("log", None),
+            f.writer.reset("log", &f.version()),
             Err(WriteError::UnknownKey("log".into()))
         );
         assert_eq!(
-            f.writer.reset("log.level", Some("stale")),
+            f.writer.reset("log.level", "stale"),
             Err(WriteError::Conflict)
         );
         assert!(f.text().contains("debug"));

@@ -445,6 +445,8 @@ fn normal_daemon_serves(setup: &Setup, version: &str, log: &str) -> (Child, bool
         .args([
             "--state-dir",
             setup.state_dir.to_str().unwrap(),
+            "--config-dir",
+            setup.config_dir.to_str().unwrap(),
             "--listen",
             &setup.listen,
         ])

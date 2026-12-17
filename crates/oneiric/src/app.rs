@@ -82,6 +82,17 @@ impl AppView {
                 }
             }
         });
+        // The settings window works through this view: without it, it
+        // would show settings nobody updates and send writes nowhere.
+        cx.on_release(|this: &mut Self, cx| {
+            if let Some(open) = this.settings_window.take() {
+                let handle = open.handle;
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                });
+            }
+        })
+        .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Self {

@@ -163,9 +163,21 @@ impl LogLevelControl {
 
     fn set(&self, level: LogLevel) {
         if let Some(handle) = &self.handle
-            && let Err(err) = handle.reload(EnvFilter::new(level.as_str()))
+            && let Err(err) = handle.reload(level_filter(level))
         {
             tracing::warn!("cannot change the log level: {err}");
+        }
+    }
+}
+
+/// What `log.level` shows: records up to `level` from oneiric's own crates
+/// (`oneiricd`, `oneiric_*`), and at most `info` from the libraries they use,
+/// whose debug records would bury the daemon's own.
+fn level_filter(level: LogLevel) -> EnvFilter {
+    match level {
+        LogLevel::Error | LogLevel::Warn | LogLevel::Info => EnvFilter::new(level.as_str()),
+        LogLevel::Debug | LogLevel::Trace => {
+            EnvFilter::new(format!("info,oneiric={}", level.as_str()))
         }
     }
 }
@@ -176,7 +188,7 @@ impl LogLevelControl {
 fn init_logging(log_file: Option<&Path>, level: LogLevel) -> anyhow::Result<LogLevelControl> {
     let from_env = EnvFilter::try_from_default_env().ok();
     let env_chose = from_env.is_some();
-    let filter = from_env.unwrap_or_else(|| EnvFilter::new(level.as_str()));
+    let filter = from_env.unwrap_or_else(|| level_filter(level));
     let (filter, handle) = reload::Layer::new(filter);
     let registry = tracing_subscriber::registry().with(filter);
     match log_file {
@@ -422,6 +434,24 @@ mod tests {
     #[test]
     fn the_command_line_definition_is_consistent() {
         Args::command().debug_assert();
+    }
+
+    #[test]
+    fn a_detailed_level_details_only_oneirics_own_crates() {
+        use tracing::Level;
+        let subscriber = tracing_subscriber::registry().with(level_filter(LogLevel::Debug));
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracing::enabled!(target: "oneiricd", Level::DEBUG));
+            assert!(tracing::enabled!(target: "oneiric_settings::watch", Level::DEBUG));
+            assert!(!tracing::enabled!(target: "oneiric_server", Level::TRACE));
+            assert!(!tracing::enabled!(target: "hyper::proto", Level::DEBUG));
+            assert!(tracing::enabled!(target: "hyper::proto", Level::INFO));
+        });
+        let subscriber = tracing_subscriber::registry().with(level_filter(LogLevel::Warn));
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(!tracing::enabled!(target: "oneiricd", Level::INFO));
+            assert!(tracing::enabled!(target: "tokio", Level::WARN));
+        });
     }
 
     /// The updater starts daemons with `DaemonLaunch::to_args`; the command

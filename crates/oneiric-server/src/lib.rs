@@ -284,10 +284,10 @@ impl Connection {
             }) => {
                 let writer = self.settings_writer.clone();
                 let written = tokio::task::spawn_blocking(move || {
-                    writer.set(&key, &value, expected_version.as_deref())
+                    writer.set(&key, &value, &expected_version)
                 })
                 .await;
-                self.send(&write_reply(request_id, written)).await
+                self.reply_to_write(request_id, written).await
             }
             Ok(ClientMessage::ResetSetting {
                 request_id,
@@ -295,11 +295,10 @@ impl Connection {
                 expected_version,
             }) => {
                 let writer = self.settings_writer.clone();
-                let written = tokio::task::spawn_blocking(move || {
-                    writer.reset(&key, expected_version.as_deref())
-                })
-                .await;
-                self.send(&write_reply(request_id, written)).await
+                let written =
+                    tokio::task::spawn_blocking(move || writer.reset(&key, &expected_version))
+                        .await;
+                self.reply_to_write(request_id, written).await
             }
             Ok(ClientMessage::WatchSettings) => {
                 self.watching_settings = true;
@@ -318,6 +317,20 @@ impl Connection {
                 .await
             }
         }
+    }
+
+    /// Reply to a settings write. A watching client first gets the settings
+    /// the write left (changed, or as the file now is after a conflict), so
+    /// its next write can name their version as soon as this reply is in.
+    async fn reply_to_write(
+        &mut self,
+        request_id: u64,
+        written: Result<Result<(), WriteError>, tokio::task::JoinError>,
+    ) -> Result<(), ConnectionError> {
+        if self.watching_settings && self.settings.has_changed().unwrap_or(false) {
+            self.send_settings().await?;
+        }
+        self.send(&write_reply(request_id, written)).await
     }
 
     /// Send the settings as they now are; a change before this is covered.
@@ -344,6 +357,7 @@ fn write_reply(
 ) -> ServerMessage {
     match written {
         Ok(Ok(())) => ServerMessage::Accepted { request_id },
+        Ok(Err(WriteError::Conflict)) => ServerMessage::Conflict { request_id },
         Ok(Err(err @ WriteError::Io(_))) => ServerMessage::Failed {
             request_id,
             reason: err.to_string(),

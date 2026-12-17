@@ -43,7 +43,7 @@ enum Component {
     /// The workspace over a model, with text already in its composer.
     Workspace(Box<WorkspaceModel>, &'static str),
     /// The settings window over a model, with text in its search box.
-    Settings(SettingsModel, &'static str),
+    Settings(Box<SettingsModel>, &'static str),
     /// A preview function's sheet.
     Preview(PreviewFn),
 }
@@ -52,7 +52,7 @@ fn component(name: &str) -> Option<Component> {
     match name {
         "tokens" => Some(Component::Preview(oneiric_ui::theme::preview::tokens)),
         "settings-search" => Some(Component::Settings(
-            SettingsModel::fixture(LogLevel::Info),
+            Box::new(SettingsModel::fixture(LogLevel::Info)),
             "level",
         )),
         "settings"
@@ -60,7 +60,7 @@ fn component(name: &str) -> Option<Component> {
         | "settings-overridden"
         | "settings-problems"
         | "settings-disconnected" => {
-            settings_fixture(name).map(|model| Component::Settings(model, ""))
+            settings_fixture(name).map(|model| Component::Settings(Box::new(model), ""))
         }
         _ => fixture(name).map(|(model, text)| Component::Workspace(Box::new(model), text)),
     }
@@ -98,9 +98,10 @@ fn settings_fixture(component: &str) -> Option<SettingsModel> {
                 |status| status.problems.push(problem.into()),
                 Vec::new(),
             );
-            if let Some((id, _)) = model.choose_log_level(LogLevel::Debug) {
+            if let Some((id, _)) = model.choose("log.level", "debug") {
                 let rejected = CommandOutcome::Rejected(
-                    "the settings file changed since it was read; read it again and retry".into(),
+                    "the settings file was changed elsewhere meanwhile; this shows it as it is now"
+                        .into(),
                 );
                 model.write_outcome(id, rejected);
             }
@@ -211,7 +212,7 @@ fn main() {
                             cx.new(|cx| Root::new(view, window, cx))
                         }
                         Component::Settings(model, query) => {
-                            let model = cx.new(|_| model);
+                            let model = cx.new(|_| *model);
                             let view = cx.new(|cx| {
                                 let mut view = SettingsView::new(model, window, cx);
                                 view.set_query(query, window, cx);

@@ -41,7 +41,10 @@
 //! change, for as long as the connection lasts. It changes one with
 //! [`ClientMessage::WriteSetting`], naming the settings version it saw; the
 //! daemon edits its settings file, keeping everything else in it as it was,
-//! and replies like it replies to a command.
+//! and replies like it replies to a command, or with
+//! [`ServerMessage::Conflict`] if the file is no longer at that version.
+//! A client watching the settings gets the settings a write left before
+//! its reply, so its next write can name their version.
 //!
 //! Changes are additive within a [`PROTOCOL_VERSION`]; anything else bumps it.
 //! Version 1 is unreleased and may still change incompatibly.
@@ -79,17 +82,17 @@ pub enum ClientMessage {
     /// sends them again.
     WatchSettings,
     /// Set one setting in the daemon's settings file. The reply is
-    /// `accepted`, `rejected` (no such setting, a value it cannot take, a
-    /// file that changed since `expected_version` or that must be fixed by
-    /// hand) or `failed` (the file could not be written).
+    /// `accepted`, `conflict` (the file changed since `expected_version`),
+    /// `rejected` (no such setting, a value it cannot take, or a file that
+    /// must be fixed by hand) or `failed` (the file could not be written).
     WriteSetting {
         request_id: u64,
         /// The setting, as a dotted path (`log.level`).
         key: String,
         value: serde_json::Value,
-        /// The `version` of the settings the client saw; `None` writes
-        /// whatever the file now holds.
-        expected_version: Option<String>,
+        /// The `version` of the settings the client saw, so a change made
+        /// since (by hand, or by another client) is never overwritten.
+        expected_version: String,
     },
     /// Remove one setting from the daemon's settings file, so it has its
     /// default (nothing to do if the file does not set it). Replied to as
@@ -97,7 +100,7 @@ pub enum ClientMessage {
     ResetSetting {
         request_id: u64,
         key: String,
-        expected_version: Option<String>,
+        expected_version: String,
     },
 }
 
@@ -125,6 +128,11 @@ pub enum ServerMessage {
     /// write) or write the settings file; nothing changed, and sending it
     /// again may work.
     Failed { request_id: u64, reason: String },
+    /// A setting was not written: the settings file is no longer at the
+    /// write's `expected_version` (someone edited it, or another write came
+    /// first). A client watching the settings gets them as they now are;
+    /// it may send the write again against that version.
+    Conflict { request_id: u64 },
     /// Every project, in creation order, and every thread, most recently
     /// changed first, as of the event at `seq`: it replaces whatever the
     /// client shows.

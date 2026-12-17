@@ -75,6 +75,9 @@ pub enum Reply {
     Rejected(String),
     /// The daemon could not commit it; nothing was committed.
     Failed(String),
+    /// A setting was not written: the settings file is no longer at the
+    /// version the write named.
+    Conflict,
 }
 
 /// What arrives on a connection.
@@ -171,7 +174,7 @@ impl<K> Client<K> {
         &mut self,
         setting: &str,
         value: serde_json::Value,
-        expected_version: Option<String>,
+        expected_version: String,
         key: K,
     ) -> Result<(), ClientError> {
         self.request(key, |request_id| ClientMessage::WriteSetting {
@@ -189,7 +192,7 @@ impl<K> Client<K> {
     pub async fn reset_setting(
         &mut self,
         setting: &str,
-        expected_version: Option<String>,
+        expected_version: String,
         key: K,
     ) -> Result<(), ClientError> {
         self.request(key, |request_id| ClientMessage::ResetSetting {
@@ -267,6 +270,7 @@ impl<K> Client<K> {
                 request_id,
                 ref reason,
             } => (request_id, Reply::Failed(reason.clone())),
+            ServerMessage::Conflict { request_id } => (request_id, Reply::Conflict),
             other => return Incoming::Message(other),
         };
         match self.awaiting.iter().position(|(id, _)| *id == request_id) {

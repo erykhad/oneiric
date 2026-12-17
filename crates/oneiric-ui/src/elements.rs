@@ -74,9 +74,10 @@ pub mod selector {
             .map_or_else(|| "none".to_owned(), |id| id.to_string())
     }
 
-    /// The log level option for `level`, as the settings file spells it.
-    pub fn log_level_option(level: &str) -> String {
-        format!("log-level-{level}")
+    /// The option `value` (as the settings file spells it) of the setting
+    /// at dotted `key`.
+    pub fn settings_choice(key: &str, value: &str) -> String {
+        format!("settings-choice-{key}-{value}")
     }
 
     /// A section in the settings window's sidebar.

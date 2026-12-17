@@ -86,6 +86,7 @@ fn help_lists_every_option() {
     for option in [
         "--listen",
         "--state-dir",
+        "--config-dir",
         "--log-file",
         "--trial-dir",
         "--update-id",
