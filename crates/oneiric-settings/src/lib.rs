@@ -19,7 +19,7 @@
 
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use jsonc_parser::ParseOptions;
 use oneiric_protocol::settings::Settings;
@@ -177,6 +177,30 @@ impl fmt::Display for Problem {
             }
         }
     }
+}
+
+/// The file `path` names after following symbolic links, without making it
+/// canonical; `path` itself when it is not a link (or does not exist). A
+/// link to a file that does not exist yet gives that file.
+pub(crate) fn real_file(path: &Path) -> io::Result<PathBuf> {
+    let mut current = path.to_owned();
+    // As many as the systems allow before they give up.
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&current)?;
+                current = match current.parent() {
+                    Some(dir) if target.is_relative() => dir.join(target),
+                    _ => target,
+                };
+            }
+            _ => return Ok(current),
+        }
+    }
+    Err(io::Error::other(format!(
+        "{} links in a loop",
+        path.display()
+    )))
 }
 
 /// Read the settings file at `path`. A missing file is no problem: it means

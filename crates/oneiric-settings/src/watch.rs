@@ -4,7 +4,12 @@
 //! the file may not exist yet, and editors often save by writing a new
 //! file and renaming it over the old one. An editor's save arrives as
 //! several events; they are taken as one change.
+//!
+//! A settings file that is a symbolic link (into a dotfiles repository,
+//! say) is followed: the folder of the file it links to is watched too, and
+//! again whenever the link is pointed elsewhere.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
@@ -12,7 +17,7 @@ use std::time::Duration;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::watch;
 
-use crate::{Loaded, Problem, SettingsWriter, load};
+use crate::{Loaded, Problem, SettingsWriter, load, real_file};
 
 /// How long the file must be quiet before a change is read.
 const SETTLE: Duration = Duration::from_millis(100);
@@ -22,7 +27,7 @@ pub struct Watched {
     current: watch::Receiver<Loaded>,
     writer: SettingsWriter,
     /// Watching stops when this is dropped.
-    _watcher: Option<RecommendedWatcher>,
+    _watcher: Option<Arc<Mutex<Followed>>>,
 }
 
 impl Watched {
@@ -96,49 +101,109 @@ pub fn reload(previous: &Loaded, fresh: Loaded) -> Loaded {
     next
 }
 
+/// What is being watched: the folders, and the file names in them that
+/// are the settings file (its own, and that of the file it links to).
+struct Followed {
+    watcher: RecommendedWatcher,
+    dirs: Vec<PathBuf>,
+    names: Arc<Mutex<Vec<OsString>>>,
+}
+
+impl Followed {
+    /// Watch the folder of `file`, and take events for its name, if that is
+    /// not done already.
+    fn include(&mut self, file: &Path) -> Result<(), String> {
+        let dir = match file.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
+            _ => PathBuf::from("."),
+        };
+        let name = file
+            .file_name()
+            .ok_or_else(|| format!("{} names no file", file.display()))?
+            .to_owned();
+        let mut names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+        drop(names);
+        if !self.dirs.contains(&dir) {
+            self.watcher
+                .watch(&dir, RecursiveMode::NonRecursive)
+                .map_err(|err| format!("cannot watch {}: {err}", dir.display()))?;
+            self.dirs.push(dir);
+        }
+        Ok(())
+    }
+
+    /// Watch the settings file at `path` and, if it is a link, the file it
+    /// now links to.
+    fn include_settings(&mut self, path: &Path) -> Result<(), String> {
+        self.include(path)?;
+        match real_file(path) {
+            Ok(target) if target != path => self.include(&target),
+            _ => Ok(()),
+        }
+    }
+}
+
 fn watch_file(
     path: PathBuf,
     tx: Arc<watch::Sender<Loaded>>,
     lock: Arc<Mutex<()>>,
-) -> Result<RecommendedWatcher, String> {
-    let dir = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
-        _ => PathBuf::from("."),
-    };
-    let name = path
-        .file_name()
-        .ok_or_else(|| format!("{} names no file", path.display()))?
-        .to_owned();
+) -> Result<Arc<Mutex<Followed>>, String> {
+    let names: Arc<Mutex<Vec<OsString>>> = Arc::default();
+    let names_in_events = Arc::clone(&names);
     let (events_tx, events) = mpsc::channel::<()>();
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+    let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let names = names_in_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         // An error (such as lost events) may hide a change: read again.
         let ours = event.map_or(true, |event| {
-            event
-                .paths
-                .iter()
-                .any(|changed| changed.file_name() == Some(name.as_os_str()))
+            event.paths.iter().any(|changed| {
+                changed
+                    .file_name()
+                    .is_some_and(|name| names.iter().any(|ours| ours == name))
+            })
         });
         if ours {
             let _ = events_tx.send(());
         }
     })
-    .map_err(|err| format!("cannot watch {}: {err}", dir.display()))?;
-    watcher
-        .watch(&dir, RecursiveMode::NonRecursive)
-        .map_err(|err| format!("cannot watch {}: {err}", dir.display()))?;
+    .map_err(|err| format!("cannot watch {}: {err}", path.display()))?;
+    let mut followed = Followed {
+        watcher,
+        dirs: Vec::new(),
+        names,
+    };
+    followed.include_settings(&path)?;
+    let followed = Arc::new(Mutex::new(followed));
+    let in_thread = Arc::clone(&followed);
     std::thread::Builder::new()
         .name("settings-watch".into())
-        .spawn(move || follow(&path, &events, &tx, &lock))
+        .spawn(move || follow(&path, &events, &tx, &lock, &in_thread))
         .map_err(|err| format!("cannot start watching: {err}"))?;
-    Ok(watcher)
+    Ok(followed)
 }
 
 /// Read the file again after each burst of events, until the watcher is
 /// dropped. It reads and publishes under the writer's `lock`, so a read
 /// taken before a write is never published after it.
-fn follow(path: &Path, events: &mpsc::Receiver<()>, tx: &watch::Sender<Loaded>, lock: &Mutex<()>) {
+fn follow(
+    path: &Path,
+    events: &mpsc::Receiver<()>,
+    tx: &watch::Sender<Loaded>,
+    lock: &Mutex<()>,
+    followed: &Mutex<Followed>,
+) {
     while events.recv().is_ok() {
         while events.recv_timeout(SETTLE).is_ok() {}
+        // The link may point elsewhere now. If its new folder cannot be
+        // watched, the link's own folder still is.
+        let _ = followed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .include_settings(path);
         let _no_write_meanwhile = lock.lock().unwrap_or_else(PoisonError::into_inner);
         publish(tx, load(path));
     }
@@ -250,6 +315,22 @@ mod tests {
         // Deleted: every default.
         std::fs::remove_file(&path).unwrap();
         wait_for(&watched, |loaded| *loaded == Loaded::default());
+    }
+
+    #[test]
+    fn edits_to_the_file_a_link_names_are_picked_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let target = dotfiles.join("oneiric.json");
+        std::fs::write(&target, "{}").unwrap();
+        let link = dir.path().join(FILE_NAME);
+        if !crate::write::tests::symlink(&target, &link) {
+            return;
+        }
+        let watched = Watched::start(link);
+        std::fs::write(&target, r#"{ "log": { "level": "debug" } }"#).unwrap();
+        wait_for(&watched, |loaded| loaded.settings == debug());
     }
 
     #[test]

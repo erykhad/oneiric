@@ -15,7 +15,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::watch::publish;
-use crate::{Loaded, Problem, jsonc, parse, without_bom};
+use crate::{Loaded, Problem, jsonc, parse, real_file, without_bom};
 
 const NOT_AN_OBJECT: &str = "the file must hold one JSON object";
 
@@ -134,13 +134,16 @@ impl SettingsWriter {
             return Ok(());
         }
         let edited = format!("{bom}{edited}");
-        if let Some(dir) = self.path.parent()
+        // Through a link to the file it names, so the link stays a link.
+        let target = real_file(&self.path)
+            .map_err(|err| WriteError::Io(format!("following the settings file's link: {err}")))?;
+        if let Some(dir) = target.parent()
             && !dir.as_os_str().is_empty()
         {
             std::fs::create_dir_all(dir)
                 .map_err(|err| WriteError::Io(format!("creating {}: {err}", dir.display())))?;
         }
-        oneiric_install::write_atomic(&self.path, edited.as_bytes())
+        oneiric_install::write_atomic(&target, edited.as_bytes())
             .map_err(|err| WriteError::Io(format!("writing the settings file: {err}")))?;
         // Tell watchers now rather than when the file watcher notices; it
         // will then find nothing new.
@@ -274,7 +277,7 @@ fn input(value: &Value) -> CstInputValue {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use oneiric_protocol::settings::LogLevel;
     use serde_json::json;
 
@@ -440,6 +443,59 @@ mod tests {
         f.writer
             .set("log.level", &json!("trace"), Some(&now.version))
             .unwrap();
+    }
+
+    /// Make `link` a symbolic link to `target`; `false` where the system does
+    /// not let this process (Windows without Developer Mode).
+    pub(crate) fn symlink(target: &std::path::Path, link: &std::path::Path) -> bool {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target, link);
+        match made {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("skipped: cannot make a symbolic link here: {err}");
+                false
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_through_a_link_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let target = dotfiles.join("oneiric.json");
+        std::fs::write(&target, "{\n  // mine\n}\n").unwrap();
+        let link = dir.path().join(FILE_NAME);
+        if !symlink(&target, &link) {
+            return;
+        }
+        let (tx, _current) = watch::channel(load(&link));
+        let writer = SettingsWriter::new(link.clone(), Arc::new(tx));
+        writer.set("log.level", &json!("debug"), None).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let written = std::fs::read_to_string(&target).unwrap();
+        assert!(
+            written.contains("// mine") && written.contains("debug"),
+            "{written}"
+        );
+        // A link to a file not made yet: the write makes it.
+        std::fs::remove_file(&target).unwrap();
+        writer.set("log.level", &json!("trace"), None).unwrap();
+        assert!(std::fs::read_to_string(&target).unwrap().contains("trace"));
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[test]

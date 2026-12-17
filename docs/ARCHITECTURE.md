@@ -198,7 +198,10 @@ directory (`--config-dir`: `%APPDATA%\oneiric` when installed, `.dev` in a
 development build); see `docs/adr/0005-settings.md`. Only the daemon reads
 it. `oneiric_settings::Watched` reads it at start and again after each
 change; a file that does not parse keeps the last good settings, and a bad
-value falls back to its default alone. Each problem is logged, and the log
+value falls back to its default alone. A `settings.json` that is a
+symbolic link (into a dotfiles repository) is followed: writes replace the
+file it names, so the link stays a link, and that file's folder is watched
+too. Each problem is logged, and the log
 level (`log.level`, unless `RUST_LOG` is set) follows the file live.
 
 A client that sends `watch_settings` gets a `settings` message (the
