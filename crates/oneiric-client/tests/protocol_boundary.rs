@@ -52,6 +52,9 @@ async fn daemon_creates_a_thread_and_streams_its_row() {
         .unwrap();
     assert_eq!(welcome.latest_seq, 0);
     assert!(!welcome.reset);
+    // It says where the daemon runs, for the client to show.
+    assert!(!welcome.machine.user.is_empty(), "{:?}", welcome.machine);
+    assert!(!welcome.machine.host.is_empty(), "{:?}", welcome.machine);
 
     client
         .send_command(

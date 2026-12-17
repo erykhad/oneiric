@@ -119,6 +119,9 @@ pub enum ServerMessage {
         /// The client's resume point did not belong to this log. Discard all
         /// state; a snapshot follows.
         reset: bool,
+        /// Where the daemon runs, so a client can say which daemon it is
+        /// connected to.
+        machine: WireMachine,
     },
     /// The command was committed (or the setting written).
     Accepted { request_id: u64 },
@@ -195,6 +198,17 @@ pub enum WireCommand {
         thread_id: u64,
         title: String,
     },
+}
+
+/// The machine a daemon runs on and the user it runs as. Not an account:
+/// it names the daemon, for people.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireMachine {
+    /// The user's name as the system shows it (a full name where the system
+    /// has one, else the login name).
+    pub user: String,
+    /// The machine's name as the system shows it.
+    pub host: String,
 }
 
 /// A project as clients show it.

@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{App, Bounds, Entity, Window, WindowBounds, WindowOptions, px, size};
+use gpui::{App, Bounds, Entity, TitlebarOptions, Window, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
 
 pub mod app;
@@ -30,6 +30,9 @@ pub use app::AppView;
 
 /// Where the app connects unless told otherwise.
 pub const DEFAULT_DAEMON: &str = "ws://127.0.0.1:7878/ws";
+
+/// The main window's title, as the system shows it (taskbar, window list).
+const APP_TITLE: &str = "Oneiric";
 
 /// Why the app could not start.
 #[derive(Debug, thiserror::Error)]
@@ -68,6 +71,12 @@ pub fn run(
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(APP_TITLE.into()),
+                        // The workspace's toolbars are the title bar.
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
                 move |window, cx| {

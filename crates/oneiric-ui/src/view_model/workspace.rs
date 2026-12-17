@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use oneiric_protocol::{WireCommand, WireProject, WireThread};
+use oneiric_protocol::{WireCommand, WireMachine, WireProject, WireThread};
 
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, Tone};
 
@@ -125,6 +125,17 @@ pub struct Banner {
     pub detail: String,
 }
 
+/// The sidebar's footer: who the daemon runs as and where, as an avatar's
+/// initial, a name and a machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarFooter {
+    /// One letter for the avatar; empty before the daemon has said who.
+    pub initial: String,
+    pub name: String,
+    /// The daemon's machine, once known.
+    pub host: Option<String>,
+}
+
 /// A submission whose outcome has not arrived yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
@@ -152,6 +163,8 @@ pub struct WorkspaceModel {
     notice: Option<CommandOutcome>,
     next_submission: u64,
     in_flight: Vec<(SubmissionId, Pending)>,
+    /// Where the daemon runs, as it last said.
+    machine: Option<WireMachine>,
 }
 
 impl Default for WorkspaceModel {
@@ -167,6 +180,7 @@ impl Default for WorkspaceModel {
             notice: None,
             next_submission: 1,
             in_flight: Vec::new(),
+            machine: None,
         }
     }
 }
@@ -398,6 +412,37 @@ impl WorkspaceModel {
         }
     }
 
+    /// Where the daemon says it runs (its `welcome`).
+    pub fn set_machine(&mut self, machine: WireMachine) {
+        self.machine = Some(machine);
+    }
+
+    /// What the sidebar's footer shows: the daemon's user and machine, kept
+    /// while the connection is down (the next daemon may say otherwise);
+    /// before any daemon has said, the connection's state.
+    pub fn footer(&self) -> SidebarFooter {
+        match &self.machine {
+            Some(machine) => SidebarFooter {
+                initial: machine
+                    .user
+                    .chars()
+                    .find(|c| c.is_alphanumeric())
+                    .map(|c| c.to_uppercase().collect())
+                    .unwrap_or_default(),
+                name: machine.user.clone(),
+                host: Some(machine.host.clone()),
+            },
+            None => SidebarFooter {
+                initial: String::new(),
+                name: match self.status {
+                    ConnectionStatus::Disconnected(_) => "Not connected".to_owned(),
+                    _ => "Connecting…".to_owned(),
+                },
+                host: None,
+            },
+        }
+    }
+
     /// The connection is up. With `reset` the daemon could not resume from
     /// where these rows came from (a log it no longer has): they are
     /// dropped, and a snapshot follows.
@@ -507,6 +552,7 @@ impl WorkspaceModel {
     pub fn fixture(count: u64) -> Self {
         let mut model = Self::default();
         model.connected(false);
+        model.set_machine(fixture_machine());
         // Thread 1 changed most recently, so it is first.
         let threads: Vec<WireThread> = (1..=count)
             .map(|id| WireThread {
@@ -525,6 +571,7 @@ impl WorkspaceModel {
     pub fn fixture_with_projects() -> Self {
         let mut model = Self::default();
         model.connected(false);
+        model.set_machine(fixture_machine());
         let project = |project_id: u64, name: &str, root: &str| WireProject {
             project_id,
             name: name.into(),
@@ -569,9 +616,62 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
     }
 }
 
+/// The daemon's machine in fixtures: a person and a desktop.
+fn fixture_machine() -> WireMachine {
+    WireMachine {
+        user: "Ada Lovelace".into(),
+        host: "ADA-DESKTOP".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_footer_names_the_daemons_user_and_machine() {
+        let mut model = WorkspaceModel::default();
+        assert_eq!(
+            model.footer(),
+            SidebarFooter {
+                initial: String::new(),
+                name: "Connecting…".into(),
+                host: None,
+            }
+        );
+        model.set_status(ConnectionStatus::Disconnected("refused".into()));
+        assert_eq!(model.footer().name, "Not connected");
+        model.set_machine(WireMachine {
+            user: "eryk hadała".into(),
+            host: "DESKTOP-1".into(),
+        });
+        assert_eq!(
+            model.footer(),
+            SidebarFooter {
+                initial: "E".into(),
+                name: "eryk hadała".into(),
+                host: Some("DESKTOP-1".into()),
+            }
+        );
+        // Kept while the connection is down.
+        model.set_status(ConnectionStatus::Disconnected("lost".into()));
+        assert_eq!(model.footer().host.as_deref(), Some("DESKTOP-1"));
+    }
+
+    #[test]
+    fn an_avatar_starts_with_a_letter_or_digit() {
+        let mut model = WorkspaceModel::default();
+        model.set_machine(WireMachine {
+            user: " _łukasz".into(),
+            host: "h".into(),
+        });
+        assert_eq!(model.footer().initial, "Ł");
+        model.set_machine(WireMachine {
+            user: "--".into(),
+            host: "h".into(),
+        });
+        assert_eq!(model.footer().initial, "");
+    }
 
     fn thread(id: u64, project_id: Option<u64>, title: &str) -> WireThread {
         WireThread {

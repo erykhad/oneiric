@@ -182,6 +182,7 @@ impl Connection {
             log_id: opened.log_id,
             latest_seq: opened.latest_seq,
             reset: opened.reset,
+            machine: wire::machine(),
         })
         .await?;
 

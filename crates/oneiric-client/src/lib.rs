@@ -13,7 +13,7 @@
 //! those commands were committed shows in what the daemon sends on resume.
 
 use futures_util::{SinkExt, StreamExt};
-use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireCommand};
+use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireCommand, WireMachine};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -64,6 +64,8 @@ pub struct Welcome {
     /// The resume point was not honoured: discard local state; a
     /// snapshot follows.
     pub reset: bool,
+    /// Where the daemon runs.
+    pub machine: WireMachine,
 }
 
 /// The daemon's reply to one command.
@@ -123,6 +125,7 @@ impl<K> Client<K> {
                 log_id,
                 latest_seq,
                 reset,
+                machine,
             } => {
                 client.log_id.clone_from(&log_id);
                 client.last_seq = match resume {
@@ -138,6 +141,7 @@ impl<K> Client<K> {
                         log_id,
                         latest_seq,
                         reset,
+                        machine,
                     },
                 ))
             }

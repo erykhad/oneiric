@@ -100,12 +100,11 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
         .iter()
         .map(|e| (e.selector(), e.tag.role))
         .collect();
-    // Sidebar first, then the centre; the status line is painted only when
+    // Sidebar first (its foot last), then the centre; the status line is painted only when
     // there is something wrong to say (not here: connected, no notice).
     assert_eq!(
         summary,
         [
-            (selector::SETTINGS_BUTTON, Role::Button),
             (selector::SIDEBAR_TOGGLE, Role::Button),
             (selector::ADD_PROJECT_BUTTON, Role::Button),
             (
@@ -117,6 +116,7 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
                 Role::ListItem
             ),
             (selector::thread_row(1).as_str(), Role::ListItem),
+            (selector::SIDEBAR_FOOTER, Role::Button),
             (selector::COMPOSER_INPUT, Role::TextInput),
             (selector::NEW_THREAD_BUTTON, Role::Button),
         ]

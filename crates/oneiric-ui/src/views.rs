@@ -6,28 +6,40 @@
 //! group. The sidebars keep the width they are given when the window
 //! resizes; the centre takes the rest.
 //!
-//! - Left: the logo, the app's name, the buttons that open the settings
-//!   window and collapse the sidebar, then the projects with their threads ([`SidebarEntry`]),
-//!   virtualized. While it is collapsed, the centre's toolbar starts with
-//!   the button that expands it.
+//! - Left: the logo, the app's name and the button that collapses the
+//!   sidebar, then the projects with their threads ([`SidebarEntry`]),
+//!   virtualized, and at its foot who and where the daemon runs
+//!   ([`crate::view_model::SidebarFooter`]), whose menu opens the settings.
+//!   While it is collapsed, the centre's toolbar starts with the button
+//!   that expands it.
 //! - Centre: the selected thread, or a draft of a new thread with the
 //!   composer that creates it; a banner under its toolbar while the daemon
 //!   is out of reach or a command did not go through.
 //! - Right: an empty toolbar. Nothing the daemon sends belongs there yet
 //!   (the design puts a thread's changes, files and pull request there).
+//!
+//! The three toolbars are the window's title bar, as in the settings
+//! window: the window draws its own (the app opens it with a transparent
+//! title bar), their empty space moves it, and the right one ends with
+//! Windows' caption buttons ([`crate::components::WindowCaptions`]); on
+//! macOS the leftmost leaves room for the traffic lights.
 
 pub mod settings;
 use gpui::{
-    AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement, PathPromptOptions,
-    Pixels, Render, Role, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
-    uniform_list,
+    Anchor, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement,
+    PathPromptOptions, Pixels, Render, Role, Styled, Subscription, Window, div,
+    prelude::FluentBuilder as _, px, uniform_list,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::DropdownMenu as _;
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::{Icon, IconName};
-use oneiric_protocol::{WireCommand, WireProject, WireThread};
+use oneiric_protocol::{WireCommand, WireMachine, WireProject, WireThread};
 
-use crate::components::{Bar, IconButton, ListRow, Logo, Pane, SectionHeader, StatusBanner};
+use self::settings::OpenSettings;
+use crate::components::{
+    Bar, FooterButton, IconButton, ListRow, Logo, Pane, SectionHeader, StatusBanner,
+};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
     ActiveColors as _, BarHeight, Color, ControlSize, HEADING_WEIGHT, IconSize,
@@ -51,12 +63,11 @@ pub enum WorkspaceEvent {
         id: SubmissionId,
         command: WireCommand,
     },
-    /// Open the settings window.
-    OpenSettings,
 }
 
 const APP_NAME: &str = "Oneiric";
-const SETTINGS_LABEL: &str = "Settings";
+/// The footer menu's item that opens the settings window.
+const SETTINGS_ITEM: &str = "Settings…";
 const COMPOSER_PLACEHOLDER: &str = "New thread title";
 const NEW_THREAD_LABEL: &str = "New thread";
 const ADD_PROJECT_LABEL: &str = "Add project";
@@ -66,7 +77,6 @@ const SIDEBAR_EMPTY: &str = "No projects or threads yet";
 /// cover.
 const FOLDER_ICON: &str = "icons/folder.svg";
 const SIDEBAR_ICON: &str = "icons/panel-left.svg";
-const SETTINGS_ICON: &str = "icons/settings.svg";
 const COLLAPSE_SIDEBAR_LABEL: &str = "Collapse sidebar";
 const EXPAND_SIDEBAR_LABEL: &str = "Expand sidebar";
 const SEND_ICON: &str = "icons/send-horizontal.svg";
@@ -138,10 +148,11 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// The connection is up; with `reset`, drop the rows (see
-    /// [`WorkspaceModel::connected`]).
-    pub fn connected(&mut self, reset: bool, cx: &mut Context<Self>) {
+    /// The connection is up, to the daemon on `machine`; with `reset`, drop
+    /// the rows (see [`WorkspaceModel::connected`]).
+    pub fn connected(&mut self, reset: bool, machine: WireMachine, cx: &mut Context<Self>) {
         self.model.connected(reset);
+        self.model.set_machine(machine);
         cx.notify();
     }
 
@@ -245,11 +256,6 @@ impl WorkspaceView {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Pane {
         let collapse = self.sidebar_toggle(COLLAPSE_SIDEBAR_LABEL, cx);
-        let settings = IconButton::new(
-            Tag::new(selector::SETTINGS_BUTTON, Role::Button, SETTINGS_LABEL),
-            Icon::empty().path(SETTINGS_ICON),
-        )
-        .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::OpenSettings)));
         let add_project = IconButton::new(
             Tag::new(
                 selector::ADD_PROJECT_BUTTON,
@@ -288,6 +294,7 @@ impl WorkspaceView {
         Pane::new()
             .header(
                 Bar::toolbar()
+                    .window_start()
                     .child(Logo::new(IconSize::Medium))
                     .child(
                         // The canvas sets the name at 600, a weight the
@@ -298,7 +305,6 @@ impl WorkspaceView {
                             .text_color(cx.colors().text_secondary)
                             .child(APP_NAME),
                     )
-                    .end(settings)
                     .end(collapse),
             )
             .body(
@@ -312,6 +318,38 @@ impl WorkspaceView {
                     .child(SectionHeader::new(PROJECTS_LABEL).end(add_project))
                     .child(list),
             )
+            .footer(self.render_footer(cx))
+    }
+
+    /// The sidebar's foot: who and where the daemon runs; its menu opens
+    /// the settings ([`OpenSettings`], which the app handles).
+    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let footer = self.model.footer();
+        let label = match &footer.host {
+            Some(host) => format!("{} | {host}", footer.name),
+            None => footer.name.clone(),
+        };
+        let button = FooterButton::new(
+            Tag::new(selector::SIDEBAR_FOOTER, Role::Button, label),
+            footer.initial,
+            footer.name,
+        )
+        .when_some(footer.host, |button, host| button.place(host))
+        .dropdown_menu_with_anchor(Anchor::BottomLeft, |menu, _, _| {
+            menu.menu(SETTINGS_ITEM, Box::new(OpenSettings))
+        });
+        // One grid column: it stretches the menu's trigger wrapper, which
+        // gpui-component sizes to its content, across the sidebar.
+        div()
+            .flex_none()
+            .h(BarHeight::Status.height())
+            .px(SIDEBAR_LIST_INSET)
+            .grid()
+            .grid_cols(1)
+            .items_center()
+            .border_t_1()
+            .border_color(cx.colors().border)
+            .child(button)
     }
 
     fn render_center(&self, cx: &mut Context<Self>) -> Pane {
@@ -327,11 +365,14 @@ impl WorkspaceView {
                 banner.detail,
             )
         });
-        let toolbar = Bar::toolbar().content().map(|bar| {
+        // Part of the window's title bar; at its left edge while the
+        // sidebar is collapsed.
+        let toolbar = Bar::toolbar().content().title_bar().map(|bar| {
             if self.model.sidebar_open() {
                 bar
             } else {
-                bar.start(self.sidebar_toggle(EXPAND_SIDEBAR_LABEL, cx))
+                bar.window_start()
+                    .start(self.sidebar_toggle(EXPAND_SIDEBAR_LABEL, cx))
             }
         });
         let pane = match self.model.center() {
@@ -480,7 +521,7 @@ impl Render for WorkspaceView {
                     .size(RIGHT_WIDTH)
                     .size_range(RIGHT_MIN_WIDTH..RIGHT_MAX_WIDTH)
                     .fixed()
-                    .child(Pane::new().header(Bar::toolbar())),
+                    .child(Pane::new().header(Bar::toolbar().window_end())),
             )
     }
 }

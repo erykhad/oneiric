@@ -19,7 +19,10 @@
 //! shipped `oneiric-ui` carries no capture feature.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Bounds, Context, Window, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    AnyElement, App, Bounds, Context, TitlebarOptions, Window, WindowBounds, WindowOptions, px,
+    size,
+};
 use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingsModel};
@@ -193,6 +196,12 @@ fn main() {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    // As the app opens its windows: they draw their own
+                    // title bars.
+                    titlebar: Some(TitlebarOptions {
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
                 move |window, cx| {
