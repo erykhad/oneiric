@@ -384,6 +384,87 @@ async fn daemon_archives_and_unarchives_rows() {
     assert_eq!(project.archived_at_ms, None);
 }
 
+/// Deleting comes as removed rows: a project's threads before it. The
+/// delete names the threads the user was shown; one they were not
+/// refuses it. A snapshot leaves deleted rows out.
+#[tokio::test]
+async fn daemon_deletes_rows() {
+    let daemon = TestDaemon::start().await;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("oneiric").to_str().unwrap().to_owned();
+    let project = WireCommand::CreateProject { root, name: None };
+    assert_eq!(send(&daemon, project).await, Reply::Accepted);
+    let in_project = WireCommand::CreateThread {
+        title: "in it".into(),
+        project_id: Some(ProjectId::new(1)),
+    };
+    assert_eq!(send(&daemon, in_project).await, Reply::Accepted);
+    create_thread(&daemon, "loose").await;
+    let (mut client, _) = Client::connect(&daemon.url(), "watcher", Resume::LiveOnly)
+        .await
+        .unwrap();
+
+    let unseen = WireCommand::DeleteProject {
+        project_id: ProjectId::new(1),
+        thread_ids: vec![],
+    };
+    assert_eq!(
+        send(&daemon, unseen).await,
+        Reply::Rejected(
+            "the project \"oneiric\" has threads that were not shown when deleting it was confirmed"
+                .into()
+        )
+    );
+    let delete = WireCommand::DeleteProject {
+        project_id: ProjectId::new(1),
+        thread_ids: vec![ThreadId::new(1)],
+    };
+    assert_eq!(send(&daemon, delete).await, Reply::Accepted);
+    assert_eq!(
+        message(client.next_message().await.unwrap()),
+        ServerMessage::ThreadRemoved {
+            seq: 4,
+            thread_id: ThreadId::new(1)
+        }
+    );
+    assert_eq!(
+        message(client.next_message().await.unwrap()),
+        ServerMessage::ProjectRemoved {
+            seq: 5,
+            project_id: ProjectId::new(1)
+        }
+    );
+    let delete = WireCommand::DeleteThread {
+        thread_id: ThreadId::new(2),
+    };
+    assert_eq!(send(&daemon, delete.clone()).await, Reply::Accepted);
+    assert_eq!(
+        message(client.next_message().await.unwrap()),
+        ServerMessage::ThreadRemoved {
+            seq: 6,
+            thread_id: ThreadId::new(2)
+        }
+    );
+    // A removal counts towards where the client resumes from.
+    assert!(matches!(
+        client.resume_point(),
+        Resume::After { seq: 6, .. }
+    ));
+    // Again: accepted, nothing changes.
+    assert_eq!(send(&daemon, delete).await, Reply::Accepted);
+
+    let (mut fresh, _) = Client::connect(&daemon.url(), "fresh", Resume::FromStart)
+        .await
+        .unwrap();
+    let ServerMessage::Snapshot {
+        projects, threads, ..
+    } = message(fresh.next_message().await.unwrap())
+    else {
+        panic!("expected a snapshot");
+    };
+    assert!(projects.is_empty() && threads.is_empty());
+}
+
 /// A command the state cannot commit is `failed`, not `rejected`: no rule
 /// refused it, nothing was committed, and sending it again may work.
 #[tokio::test]

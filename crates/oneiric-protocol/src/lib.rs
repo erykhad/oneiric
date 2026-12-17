@@ -3,7 +3,10 @@
 //! Messages are JSON text frames tagged by `type`. The daemon sends what
 //! clients show, as data (rows): every project and thread
 //! ([`ServerMessage::Snapshot`]), then each one as it changes
-//! ([`ServerMessage::ProjectUpserted`], [`ServerMessage::ThreadUpserted`]).
+//! ([`ServerMessage::ProjectUpserted`], [`ServerMessage::ThreadUpserted`])
+//! or is deleted ([`ServerMessage::ProjectRemoved`],
+//! [`ServerMessage::ThreadRemoved`]; a deleted project's threads are
+//! removed before it, and an id is never used again).
 //! Clients render rows; they never interpret the daemon's events.
 //!
 //! A project is a folder on the daemon's machine; a thread belongs to one
@@ -153,6 +156,13 @@ pub enum ServerMessage {
     /// One thread as it is after the event at `seq`, its latest change: its
     /// row, new or not, moves to the top of the threads.
     ThreadUpserted { seq: u64, thread: WireThread },
+    /// The project was deleted by the event at `seq`: drop its row. Its
+    /// threads came as `thread_removed` before it. A client that never saw
+    /// the project may get this too.
+    ProjectRemoved { seq: u64, project_id: ProjectId },
+    /// The thread was deleted by the event at `seq`: drop its row (a
+    /// client that never saw it may get this too).
+    ThreadRemoved { seq: u64, thread_id: ThreadId },
     /// The daemon's settings as they now are, how each stands, and what in
     /// its settings file could not be used (each such setting has its
     /// default, or, when the whole file could not be used, every setting is
@@ -212,6 +222,19 @@ pub enum WireCommand {
         thread_id: ThreadId,
     },
     UnarchiveThread {
+        thread_id: ThreadId,
+    },
+    /// Delete a project and every thread in it, archived ones too; its
+    /// folder is never touched. `thread_ids` are the project's threads the
+    /// user was shown when they confirmed it: if the project has one that
+    /// is not among them, the delete is rejected and nothing changes.
+    /// Deleting what is deleted is accepted and changes nothing.
+    DeleteProject {
+        project_id: ProjectId,
+        thread_ids: Vec<ThreadId>,
+    },
+    /// Delete a thread; deleting it again is accepted and changes nothing.
+    DeleteThread {
         thread_id: ThreadId,
     },
 }

@@ -56,6 +56,9 @@ pub mod selector {
     pub const SIDEBAR_FOOTER: &str = "sidebar-footer";
     /// The header of what is archived, at the bottom of the sidebar.
     pub const ARCHIVED_ROW: &str = "archived-row";
+    /// The delete dialog's buttons.
+    pub const DELETE_CANCEL: &str = "delete-cancel";
+    pub const DELETE_CONFIRM: &str = "delete-confirm";
     /// The field in a project's or thread's row while it is renamed.
     pub const RENAME_INPUT: &str = "rename-input";
     pub const SETTINGS_SEARCH: &str = "settings-search";

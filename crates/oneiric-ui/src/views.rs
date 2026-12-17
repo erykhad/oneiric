@@ -14,6 +14,9 @@
 //!   ([`Rename`]) renames what is selected; the name is edited in the row.
 //!   The same menu archives it, or unarchives it; what is archived is
 //!   listed under one "Archived" row at the bottom, closed until clicked.
+//!   Its last item deletes it, after a dialog that says what goes and what
+//!   stays ([`crate::view_model::DeletePrompt`]), as Del ([`Delete`]) does
+//!   for the selected thread.
 //!   While it is collapsed, the centre's toolbar starts with the button
 //!   that expands it.
 //! - Centre: the selected thread, or a draft of a new thread with the
@@ -35,11 +38,13 @@ use gpui::{
     Render, Role, Styled, Subscription, WeakEntity, Window, actions, div,
     prelude::FluentBuilder as _, px, uniform_list,
 };
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::dialog::DialogFooter;
 use gpui_component::input::{Escape, Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::resizable::{h_resizable, resizable_panel};
-use gpui_component::{Icon, IconName};
-use oneiric_protocol::{ThreadId, WireCommand, WireMachine, WireProject, WireThread};
+use gpui_component::{Icon, IconName, Sizable as _, WindowExt as _};
+use oneiric_protocol::{ProjectId, ThreadId, WireCommand, WireMachine, WireProject, WireThread};
 
 use self::settings::OpenSettings;
 use crate::components::{
@@ -51,8 +56,8 @@ use crate::theme::{
     StyledTypography as _, TextSize,
 };
 use crate::view_model::{
-    Center, CommandOutcome, ConnectionStatus, Group, NO_PROJECT, Restore, SidebarEntry,
-    SubmissionId, Target, WorkspaceModel,
+    Center, CommandOutcome, ConnectionStatus, DeletePrompt, Group, NO_PROJECT, Restore, Selection,
+    SidebarEntry, SubmissionId, Target, WorkspaceModel,
 };
 
 /// What the workspace asks of its owner. Views never talk to the daemon:
@@ -75,16 +80,23 @@ actions!(
     [
         /// Rename what is selected: the thread shown, or the project a new
         /// thread is being written in. Bound to F2.
-        Rename
+        Rename,
+        /// Delete what is selected, as [`Rename`] picks it, after asking.
+        /// Bound to Del.
+        Delete
     ]
 );
 
 /// The key context of the workspace, for its bindings.
 pub const KEY_CONTEXT: &str = "Workspace";
 
-/// The workspace's keys: F2 renames what is selected.
+/// The workspace's keys: F2 renames what is selected, Del deletes it
+/// (after asking). A field that has focus takes Del first.
 pub fn key_bindings() -> Vec<KeyBinding> {
-    vec![KeyBinding::new("f2", Rename, Some(KEY_CONTEXT))]
+    vec![
+        KeyBinding::new("f2", Rename, Some(KEY_CONTEXT)),
+        KeyBinding::new("delete", Delete, Some(KEY_CONTEXT)),
+    ]
 }
 
 const APP_NAME: &str = "Oneiric";
@@ -93,6 +105,11 @@ const APP_NAME: &str = "Oneiric";
 const RENAME_ITEM: &str = "Rename";
 const ARCHIVE_ITEM: &str = "Archive";
 const UNARCHIVE_ITEM: &str = "Unarchive";
+const DELETE_THREAD_ITEM: &str = "Delete thread…";
+const DELETE_PROJECT_ITEM: &str = "Delete project…";
+const CANCEL_LABEL: &str = "Cancel";
+/// The delete dialog's width.
+const DELETE_DIALOG_WIDTH: Pixels = px(420.);
 /// The header of what is archived, at the bottom of the sidebar.
 const ARCHIVED_LABEL: &str = "Archived";
 /// The footer menu's item that opens the settings window.
@@ -324,6 +341,126 @@ impl WorkspaceView {
         if let Some((id, command)) = submitted {
             cx.emit(WorkspaceEvent::Submit { id, command });
         }
+        cx.notify();
+    }
+
+    /// Ask whether to delete `target`, saying what goes and what stays;
+    /// the delete is sent only if confirmed. Focus starts on Cancel, so
+    /// Enter never deletes unless the delete button has been given focus.
+    ///
+    /// The dialog binds Enter (on key down) to its own confirm, before a
+    /// focused button acts (on key up), so the confirm does what the
+    /// focused button would: delete on the delete button, cancel anywhere
+    /// else.
+    pub fn confirm_delete(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.model.delete_prompt(target) else {
+            return;
+        };
+        let view = cx.entity().downgrade();
+        let cancel = cx.focus_handle();
+        let confirm = cx.focus_handle();
+        // The builder runs again whenever the dialog layer is rebuilt; only
+        // its first run takes focus.
+        let initial_focus = std::cell::Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                cancel.focus(window, cx);
+            }
+            let delete = {
+                let view = view.clone();
+                let prompt = prompt.clone();
+                move |cx: &mut gpui::App| {
+                    let _ = view.update(cx, |this, cx| this.delete(&prompt, cx));
+                }
+            };
+            let on_enter = {
+                let delete = delete.clone();
+                let confirm = confirm.clone();
+                move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut gpui::App| {
+                    if confirm.is_focused(window) {
+                        delete(cx);
+                    }
+                    true
+                }
+            };
+            let colors = cx.colors();
+            dialog
+                .title(
+                    div()
+                        .typography(TextSize::Title, cx)
+                        .font_weight(HEADING_WEIGHT)
+                        .child(prompt.title.clone()),
+                )
+                .on_ok(on_enter)
+                .w(DELETE_DIALOG_WIDTH)
+                .child(
+                    div()
+                        .typography(TextSize::Prose, cx)
+                        .text_color(colors.text_secondary)
+                        .child(prompt.body.clone()),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new(selector::DELETE_CANCEL)
+                                .label(CANCEL_LABEL)
+                                .outline()
+                                .small()
+                                .track_focus(&cancel)
+                                .on_click(|_, window, cx| window.close_dialog(cx))
+                                .tagged(Tag::new(
+                                    selector::DELETE_CANCEL,
+                                    Role::Button,
+                                    CANCEL_LABEL,
+                                )),
+                        )
+                        .child(
+                            Button::new(selector::DELETE_CONFIRM)
+                                .label(prompt.confirm.clone())
+                                .danger()
+                                .small()
+                                .track_focus(&confirm)
+                                .on_click(move |_, window, cx| {
+                                    delete(cx);
+                                    window.close_dialog(cx);
+                                })
+                                .tagged(Tag::new(
+                                    selector::DELETE_CONFIRM,
+                                    Role::Button,
+                                    prompt.confirm.clone(),
+                                )),
+                        ),
+                )
+        });
+    }
+
+    /// Send the delete `prompt` asked about. Rows go when the daemon sends
+    /// them removed.
+    fn delete(&mut self, prompt: &DeletePrompt, cx: &mut Context<Self>) {
+        if let Some((id, command)) = self.model.submit_delete(prompt) {
+            cx.emit(WorkspaceEvent::Submit { id, command });
+        }
+        cx.notify();
+    }
+
+    /// Del: delete the selected thread, after asking. A project is
+    /// deleted only from its menu: Del while writing a new thread in it
+    /// does nothing.
+    fn delete_selected(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if let Selection::Thread(id) = self.model.selection() {
+            self.confirm_delete(Target::Thread(id), window, cx);
+        }
+    }
+
+    /// The daemon deleted the project `id`: its row goes.
+    pub fn remove_project(&mut self, id: ProjectId, cx: &mut Context<Self>) {
+        self.model.remove_project(id);
+        cx.notify();
+    }
+
+    /// The daemon deleted the thread `id`: its row goes.
+    pub fn remove_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        self.model.remove_thread(id);
         cx.notify();
     }
 
@@ -728,8 +865,9 @@ struct RowState {
 }
 
 /// A project's or thread's context menu: Rename, then Archive, or
-/// Unarchive for what is archived. The view may be gone by the time the
-/// menu is used, so each item checks.
+/// Unarchive for what is archived, then, last and in the error colour,
+/// Delete…, which asks first. The view may be gone by the time the menu is
+/// used, so each item checks.
 fn row_menu(
     view: WeakEntity<WorkspaceView>,
     target: Target,
@@ -738,6 +876,11 @@ fn row_menu(
     move |menu, _, _| {
         let rename = view.clone();
         let archive = view.clone();
+        let delete = view.clone();
+        let delete_item = match target {
+            Target::Project(_) => DELETE_PROJECT_ITEM,
+            Target::Thread(_) => DELETE_THREAD_ITEM,
+        };
         menu.item(
             PopupMenuItem::new(RENAME_ITEM)
                 .when(selected, |item| item.action(Box::new(Rename)))
@@ -760,6 +903,18 @@ fn row_menu(
                     }
                 });
             }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(delete_item)
+                // Del deletes the selected thread, so it shows only there.
+                .when(selected && matches!(target, Target::Thread(_)), |item| {
+                    item.action(Box::new(Delete))
+                })
+                .danger()
+                .on_click(move |_, window, cx| {
+                    let _ = delete.update(cx, |this, cx| this.confirm_delete(target, window, cx));
+                }),
         )
     }
 }
@@ -788,6 +943,7 @@ impl Render for WorkspaceView {
             .track_focus(&self.focus)
             .key_context(KEY_CONTEXT)
             .on_action(cx.listener(Self::rename_selected))
+            .on_action(cx.listener(Self::delete_selected))
             // Esc in the rename field (which lets it through) cancels.
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
                 if this.model.renaming().is_some() {

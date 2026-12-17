@@ -261,7 +261,9 @@ impl<K> Client<K> {
         let (request_id, reply) = match message {
             ServerMessage::Snapshot { seq, .. }
             | ServerMessage::ProjectUpserted { seq, .. }
-            | ServerMessage::ThreadUpserted { seq, .. } => {
+            | ServerMessage::ThreadUpserted { seq, .. }
+            | ServerMessage::ProjectRemoved { seq, .. }
+            | ServerMessage::ThreadRemoved { seq, .. } => {
                 self.last_seq = self.last_seq.max(seq);
                 return Incoming::Message(message);
             }

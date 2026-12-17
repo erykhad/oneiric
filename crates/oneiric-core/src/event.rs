@@ -43,6 +43,14 @@ pub enum Event {
     ThreadUnarchived {
         thread_id: ThreadId,
     },
+    /// The project is gone. Its threads were deleted before it, each by
+    /// an event of its own.
+    ProjectDeleted {
+        project_id: ProjectId,
+    },
+    ThreadDeleted {
+        thread_id: ThreadId,
+    },
 }
 
 /// What an event is about: the one project or thread it changes.
@@ -59,11 +67,13 @@ impl Event {
             Self::ProjectCreated { project_id, .. }
             | Self::ProjectRenamed { project_id, .. }
             | Self::ProjectArchived { project_id, .. }
-            | Self::ProjectUnarchived { project_id } => Subject::Project(*project_id),
+            | Self::ProjectUnarchived { project_id }
+            | Self::ProjectDeleted { project_id } => Subject::Project(*project_id),
             Self::ThreadCreated { thread_id, .. }
             | Self::ThreadRenamed { thread_id, .. }
             | Self::ThreadArchived { thread_id, .. }
-            | Self::ThreadUnarchived { thread_id } => Subject::Thread(*thread_id),
+            | Self::ThreadUnarchived { thread_id }
+            | Self::ThreadDeleted { thread_id } => Subject::Thread(*thread_id),
         }
     }
 }

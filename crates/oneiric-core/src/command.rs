@@ -39,4 +39,15 @@ pub enum Command {
     UnarchiveThread {
         thread_id: ThreadId,
     },
+    /// Delete a project and every thread in it. `thread_ids` are the
+    /// threads the user was shown when they confirmed it: a thread in the
+    /// project that is not among them refuses the delete. The folder is
+    /// never touched.
+    DeleteProject {
+        project_id: ProjectId,
+        thread_ids: Vec<ThreadId>,
+    },
+    DeleteThread {
+        thread_id: ThreadId,
+    },
 }

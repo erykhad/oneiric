@@ -13,6 +13,8 @@ pub(super) enum Pending {
     Project,
     /// An archive or unarchive: nothing to put back.
     Archive,
+    /// A delete: nothing to put back.
+    Delete,
     /// A rename: the name goes back into its row if it fails.
     Rename { target: Target, name: String },
 }

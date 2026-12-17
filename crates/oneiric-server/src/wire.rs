@@ -38,6 +38,16 @@ pub(crate) fn command(command: WireCommand) -> Command {
         WireCommand::UnarchiveThread { thread_id } => Command::UnarchiveThread {
             thread_id: thread_id_from_wire(thread_id),
         },
+        WireCommand::DeleteProject {
+            project_id,
+            thread_ids,
+        } => Command::DeleteProject {
+            project_id: project_id_from_wire(project_id),
+            thread_ids: thread_ids.into_iter().map(thread_id_from_wire).collect(),
+        },
+        WireCommand::DeleteThread { thread_id } => Command::DeleteThread {
+            thread_id: thread_id_from_wire(thread_id),
+        },
     }
 }
 
@@ -98,6 +108,14 @@ pub(crate) fn change(change: &Change) -> ServerMessage {
         Change::ThreadUpserted { seq, thread: row } => ServerMessage::ThreadUpserted {
             seq: *seq,
             thread: thread(row),
+        },
+        Change::ProjectRemoved { seq, project_id } => ServerMessage::ProjectRemoved {
+            seq: *seq,
+            project_id: project_id_to_wire(*project_id),
+        },
+        Change::ThreadRemoved { seq, thread_id } => ServerMessage::ThreadRemoved {
+            seq: *seq,
+            thread_id: thread_id_to_wire(*thread_id),
         },
     }
 }

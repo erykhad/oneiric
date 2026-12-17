@@ -9,8 +9,9 @@
 //!   every thread, most recently changed first ([`Change::Snapshot`]);
 //! - from a resume point, each project and thread changed since, once, as
 //!   it is now, in the order of the event that last changed it
-//!   ([`Change::ProjectUpserted`], [`Change::ThreadUpserted`]), or the
-//!   snapshot when that would be as large;
+//!   ([`Change::ProjectUpserted`], [`Change::ThreadUpserted`], or, for one
+//!   deleted since, [`Change::ProjectRemoved`], [`Change::ThreadRemoved`]),
+//!   or the snapshot when that would be as large;
 //! - then each project and thread as it changes, live.
 //!
 //! It subscribes to live changes before catching up, so nothing falls in
@@ -21,7 +22,7 @@
 
 use std::collections::VecDeque;
 
-use oneiric_core::{Project, Thread};
+use oneiric_core::{Project, ProjectId, Thread, ThreadId};
 use tokio::sync::broadcast;
 
 use crate::actor::CaughtUp;
@@ -56,6 +57,11 @@ pub enum Change {
     /// One thread as it is after the event at `seq`, its latest change: it
     /// moves to the top of the threads.
     ThreadUpserted { seq: u64, thread: Thread },
+    /// The project was deleted by the event at `seq`; its threads were
+    /// removed before it.
+    ProjectRemoved { seq: u64, project_id: ProjectId },
+    /// The thread was deleted by the event at `seq`.
+    ThreadRemoved { seq: u64, thread_id: ThreadId },
 }
 
 impl Change {
@@ -64,7 +70,9 @@ impl Change {
         match self {
             Self::Snapshot { seq, .. }
             | Self::ProjectUpserted { seq, .. }
-            | Self::ThreadUpserted { seq, .. } => *seq,
+            | Self::ThreadUpserted { seq, .. }
+            | Self::ProjectRemoved { seq, .. }
+            | Self::ThreadRemoved { seq, .. } => *seq,
         }
     }
 }
@@ -249,6 +257,8 @@ mod tests {
         Snapshot(u64, Vec<(u64, String)>),
         Upserted(u64, u64, String),
         Project(u64, u64, String),
+        ThreadRemoved(u64, u64),
+        ProjectRemoved(u64, u64),
     }
 
     async fn seen(stream: &mut ResumeStream, n: usize) -> Vec<Seen> {
@@ -264,6 +274,12 @@ mod tests {
                 }
                 Change::ProjectUpserted { seq, project } => {
                     Seen::Project(seq, project.id.get(), project.name)
+                }
+                Change::ThreadRemoved { seq, thread_id } => {
+                    Seen::ThreadRemoved(seq, thread_id.get())
+                }
+                Change::ProjectRemoved { seq, project_id } => {
+                    Seen::ProjectRemoved(seq, project_id.get())
                 }
             });
         }
@@ -525,5 +541,65 @@ mod tests {
                 up(8, 3, "in new, renamed"),
             ]
         );
+    }
+
+    async fn delete_thread(engine: &EngineHandle, id: u64) {
+        engine
+            .execute(Command::DeleteThread {
+                thread_id: ThreadId::new(id),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A deleted thread comes as removed, live and to a client that
+    /// resumes from before it was deleted; a snapshot leaves it out.
+    #[tokio::test]
+    async fn a_deleted_thread_comes_as_removed() {
+        let engine = engine_with_capacity(16);
+        create(&engine, 3).await; // seq 1-3: threads 1-3
+        let log_id = engine.log_id().to_owned();
+        let (_, mut live) = engine.open_stream(None, None).await.unwrap();
+        delete_thread(&engine, 2).await; // 4
+        assert_eq!(seen(&mut live, 1).await, [Seen::ThreadRemoved(4, 2)]);
+
+        let (_, mut resumed) = engine.open_stream(Some(3), Some(&log_id)).await.unwrap();
+        assert_eq!(seen(&mut resumed, 1).await, [Seen::ThreadRemoved(4, 2)]);
+        let (_, mut fresh) = engine.open_stream(Some(0), None).await.unwrap();
+        assert_eq!(
+            seen(&mut fresh, 1).await,
+            [Seen::Snapshot(4, vec![(3, "t2".into()), (1, "t0".into())])]
+        );
+
+        // The next thread gets a new id, not the deleted one's.
+        delete_thread(&engine, 3).await; // 5
+        create(&engine, 1).await; // 6
+        assert_eq!(
+            seen(&mut live, 2).await,
+            [Seen::ThreadRemoved(5, 3), up(6, 4, "t0")]
+        );
+    }
+
+    /// A deleted project's threads are removed before it, in one commit.
+    #[tokio::test]
+    async fn a_deleted_project_comes_as_removed_after_its_threads() {
+        let engine = engine_with_capacity(16);
+        create_project(&engine, "a").await; // seq 1: project 1
+        create_project(&engine, "b").await; // 2: project 2
+        create_in(&engine, 1, "t").await; // 3: thread 1
+        create(&engine, 2).await; // 4-5: threads 2-3, so the resume is not a snapshot
+        let log_id = engine.log_id().to_owned();
+        let (_, mut live) = engine.open_stream(None, None).await.unwrap();
+        engine
+            .execute(Command::DeleteProject {
+                project_id: ProjectId::new(1),
+                thread_ids: vec![ThreadId::new(1)],
+            })
+            .await
+            .unwrap(); // 6, 7
+        let removed = [Seen::ThreadRemoved(6, 1), Seen::ProjectRemoved(7, 1)];
+        assert_eq!(seen(&mut live, 2).await, removed);
+        let (_, mut resumed) = engine.open_stream(Some(5), Some(&log_id)).await.unwrap();
+        assert_eq!(seen(&mut resumed, 2).await, removed);
     }
 }

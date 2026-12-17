@@ -182,3 +182,35 @@ fn archiving_a_thread_moves_it_under_archived(cx: &mut TestAppContext) {
     });
     assert!(cx.debug_bounds(selector::ARCHIVED_ROW).is_none());
 }
+
+/// Deleting a project, once confirmed, deletes it and its threads in the
+/// daemon; their rows go when the daemon sends them removed.
+#[gpui::test]
+fn a_confirmed_delete_removes_the_project_and_its_threads(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let (view, cx) = open_app(cx, &daemon);
+    let root = std::env::temp_dir().join("oneiric-delete");
+    let root = root.to_str().unwrap().to_owned();
+    cx.update(|_, cx| view.update(cx, |view, cx| view.add_project(&root, cx)));
+    wait_until(cx, &view, "the project", |view| {
+        view.model().projects().len() == 1
+    });
+    let id = cx.update(|_, cx| view.read(cx).model().projects()[0].id);
+    click(cx, selector::new_thread_in(Group::Project(id)).leak());
+    cx.simulate_input("Doomed");
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &view, "the new row", |view| has_row(view, "Doomed"));
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.confirm_delete(Target::Project(id), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, selector::DELETE_CONFIRM);
+
+    wait_until(cx, &view, "the rows to go", |view| {
+        view.model().projects().is_empty() && view.model().threads().is_empty()
+    });
+    assert!(daemon.threads().is_empty());
+}

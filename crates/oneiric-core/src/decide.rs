@@ -30,6 +30,8 @@ pub enum DecideError {
     UnknownProject(ProjectId),
     #[error("the project {name:?} is archived")]
     ArchivedProject { name: String },
+    #[error("the project {name:?} has threads that were not shown when deleting it was confirmed")]
+    ProjectHasUnseenThreads { name: String },
 }
 
 /// Decide which events a command produces against the current state.
@@ -145,7 +147,55 @@ pub fn decide(
                 }
             }))
         }
+        Command::DeleteProject {
+            project_id,
+            thread_ids,
+        } => delete_project(state, *project_id, thread_ids),
+        Command::DeleteThread { thread_id } => {
+            // A retry of a delete that went through changes nothing.
+            if state.thread_deleted(*thread_id) {
+                return Ok(Vec::new());
+            }
+            if !state.threads.contains_key(thread_id) {
+                return Err(DecideError::UnknownThread(*thread_id));
+            }
+            Ok(vec![Event::ThreadDeleted {
+                thread_id: *thread_id,
+            }])
+        }
     }
+}
+
+/// Delete `project_id` and its threads (see [`Command::DeleteProject`]).
+fn delete_project(
+    state: &State,
+    project_id: ProjectId,
+    shown: &[ThreadId],
+) -> Result<Vec<Event>, DecideError> {
+    // A retry of a delete that went through changes nothing.
+    if state.project_deleted(project_id) {
+        return Ok(Vec::new());
+    }
+    let project = state
+        .projects
+        .get(&project_id)
+        .ok_or(DecideError::UnknownProject(project_id))?;
+    let threads: Vec<ThreadId> = state
+        .threads
+        .values()
+        .filter(|thread| thread.project_id == Some(project_id))
+        .map(|thread| thread.id)
+        .collect();
+    if threads.iter().any(|id| !shown.contains(id)) {
+        return Err(DecideError::ProjectHasUnseenThreads {
+            name: project.name.clone(),
+        });
+    }
+    Ok(threads
+        .into_iter()
+        .map(|thread_id| Event::ThreadDeleted { thread_id })
+        .chain([Event::ProjectDeleted { project_id }])
+        .collect())
 }
 
 /// `event()`, unless `already` holds: then nothing happens.
@@ -527,5 +577,152 @@ mod tests {
             state.apply(&event);
         }
         assert!(decide(&state, &create, ctx(5)).is_ok());
+    }
+
+    fn delete_thread(id: u64) -> Command {
+        Command::DeleteThread {
+            thread_id: ThreadId::new(id),
+        }
+    }
+
+    fn delete_project(id: u64, threads: &[u64]) -> Command {
+        Command::DeleteProject {
+            project_id: ProjectId::new(id),
+            thread_ids: threads.iter().copied().map(ThreadId::new).collect(),
+        }
+    }
+
+    /// A deleted thread is gone from the projection; a later delete of it
+    /// (a retry) is accepted and changes nothing.
+    #[test]
+    fn a_deleted_thread_is_gone() {
+        let mut state = after(&[Command::CreateThread {
+            title: "t".into(),
+            project_id: None,
+        }]);
+        let events = decide(&state, &delete_thread(1), ctx(2)).unwrap();
+        assert_eq!(
+            events,
+            vec![Event::ThreadDeleted {
+                thread_id: ThreadId::new(1)
+            }]
+        );
+        assert_eq!(events[0].subject(), Subject::Thread(ThreadId::new(1)));
+        state.apply(&events[0]);
+        assert!(state.threads.is_empty());
+        assert_eq!(decide(&state, &delete_thread(1), ctx(3)), Ok(vec![]));
+        // A deleted thread takes no other command.
+        let rename = Command::RenameThread {
+            thread_id: ThreadId::new(1),
+            title: "x".into(),
+        };
+        assert_eq!(
+            decide(&state, &rename, ctx(3)),
+            Err(DecideError::UnknownThread(ThreadId::new(1)))
+        );
+        // A thread that never existed is not "already deleted".
+        assert_eq!(
+            decide(&state, &delete_thread(2), ctx(3)),
+            Err(DecideError::UnknownThread(ThreadId::new(2)))
+        );
+    }
+
+    /// Ids are never reused: a new thread or project after the newest was
+    /// deleted gets the next id, not the deleted one's.
+    #[test]
+    fn deleted_ids_are_not_reused() {
+        let mut state = after(&[
+            create_project(&abs("work/a")),
+            Command::CreateThread {
+                title: "t".into(),
+                project_id: None,
+            },
+        ]);
+        assert_eq!(state.next_thread_id(), ThreadId::new(3));
+        for event in decide(&state, &delete_thread(2), ctx(3)).unwrap() {
+            state.apply(&event);
+        }
+        for event in decide(&state, &delete_project(1, &[]), ctx(3)).unwrap() {
+            state.apply(&event);
+        }
+        assert!(state.projects.is_empty() && state.threads.is_empty());
+        assert_eq!(state.next_thread_id(), ThreadId::new(3));
+        assert_eq!(state.next_project_id(), ProjectId::new(2));
+        assert_eq!(State::default().next_thread_id(), ThreadId::new(1));
+    }
+
+    /// Deleting a project deletes its threads with it, archived ones too,
+    /// all in one decision; the folder is not the daemon's to touch.
+    #[test]
+    fn deleting_a_project_deletes_its_threads() {
+        let state = after(&[
+            create_project(&abs("work/a")),
+            Command::CreateThread {
+                title: "t".into(),
+                project_id: Some(ProjectId::new(1)),
+            },
+            Command::CreateThread {
+                title: "loose".into(),
+                project_id: None,
+            },
+            Command::CreateThread {
+                title: "u".into(),
+                project_id: Some(ProjectId::new(1)),
+            },
+            archive_thread(4),
+        ]);
+        let events = decide(&state, &delete_project(1, &[2, 4]), ctx(6)).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                Event::ThreadDeleted {
+                    thread_id: ThreadId::new(2)
+                },
+                Event::ThreadDeleted {
+                    thread_id: ThreadId::new(4)
+                },
+                Event::ProjectDeleted {
+                    project_id: ProjectId::new(1)
+                },
+            ]
+        );
+        let mut state = state;
+        for event in &events {
+            state.apply(event);
+        }
+        assert_eq!(state.threads.len(), 1, "the thread in no project stays");
+        assert_eq!(decide(&state, &delete_project(1, &[]), ctx(7)), Ok(vec![]));
+    }
+
+    /// The delete names the threads the user was shown; a thread started
+    /// in the project since refuses it, so nothing unseen is deleted.
+    #[test]
+    fn a_project_with_threads_the_user_was_not_shown_is_not_deleted() {
+        let state = after(&[
+            create_project(&abs("work/a")),
+            Command::CreateThread {
+                title: "seen".into(),
+                project_id: Some(ProjectId::new(1)),
+            },
+            Command::CreateThread {
+                title: "new".into(),
+                project_id: Some(ProjectId::new(1)),
+            },
+        ]);
+        let refused = decide(&state, &delete_project(1, &[2]), ctx(4));
+        assert_eq!(
+            refused,
+            Err(DecideError::ProjectHasUnseenThreads { name: "a".into() })
+        );
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "the project \"a\" has threads that were not shown when deleting it was confirmed"
+        );
+        // Naming threads that are elsewhere or gone is harmless.
+        assert!(decide(&state, &delete_project(1, &[2, 3, 9]), ctx(4)).is_ok());
+        assert_eq!(
+            decide(&state, &delete_project(5, &[]), ctx(4)),
+            Err(DecideError::UnknownProject(ProjectId::new(5)))
+        );
     }
 }
