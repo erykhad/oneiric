@@ -14,17 +14,32 @@ use gpui::{
 use oneiric_automation::registry::{self, ElementRegistry};
 use oneiric_ui::elements::selector;
 use oneiric_ui::test_support::open;
-use oneiric_ui::view_model::ThreadListModel;
+use oneiric_ui::view_model::{ConnectionStatus, Group, WorkspaceModel};
+
+/// A model with `threads` threads whose connection is down.
+fn disconnected(threads: u64) -> WorkspaceModel {
+    let mut model = WorkspaceModel::fixture(threads);
+    model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
+    model
+}
 
 #[gpui::test]
 fn every_tagged_element_is_recorded_with_its_tag_and_bounds(cx: &mut TestAppContext) {
     assert!(registry::install());
-    let (_view, _recorder, cx) = open(cx, ThreadListModel::fixture(2));
+    // Disconnected, so the status line is painted: it shows only when
+    // something is wrong.
+    let (_view, _recorder, cx) = open(cx, disconnected(2));
     cx.run_until_parked();
 
     let elements = cx.update(|_, cx| cx.global::<ElementRegistry>().elements().to_vec());
     for (name, role, label) in [
-        (selector::STATUS_LINE, Role::Status, "2 threads"),
+        (
+            selector::STATUS_LINE,
+            Role::Status,
+            "Disconnected: connection refused",
+        ),
+        (selector::ADD_PROJECT_BUTTON, Role::Button, "Add project"),
+        ("project-row-none", Role::ListItem, "No project"),
         (
             selector::COMPOSER_INPUT,
             Role::TextInput,
@@ -65,8 +80,10 @@ fn a_row_scrolled_under_the_list_edge_is_recorded_by_its_visible_part(cx: &mut T
     // A click aims at the centre of the recorded bounds, so they must be the
     // part of the row that is visible, not its full layout bounds.
     assert!(registry::install());
-    let (_view, _recorder, cx) = open(cx, ThreadListModel::fixture(100));
-    let before = recorded_bounds(cx, &selector::thread_row(1)).unwrap();
+    let (_view, _recorder, cx) = open(cx, WorkspaceModel::fixture(100));
+    // The list's first row is the "No project" header over the threads.
+    let first = selector::group_row(Group::NoProject);
+    let before = recorded_bounds(cx, &first).unwrap();
     let list_top = before.origin.y;
 
     cx.simulate_event(ScrollEvent {
@@ -75,9 +92,12 @@ fn a_row_scrolled_under_the_list_edge_is_recorded_by_its_visible_part(cx: &mut T
         ..Default::default()
     });
 
-    let full = cx.debug_bounds("thread-row-1").unwrap();
-    assert!(full.origin.y < list_top, "row 1 is not clipped: {full:?}");
-    let visible = recorded_bounds(cx, &selector::thread_row(1)).unwrap();
+    let full = cx.debug_bounds("project-row-none").unwrap();
+    assert!(
+        full.origin.y < list_top,
+        "the first row is not clipped: {full:?}"
+    );
+    let visible = recorded_bounds(cx, &first).unwrap();
     assert_eq!(visible.origin.y, list_top);
     assert_eq!(visible.bottom(), full.bottom());
     assert_eq!(visible.size.width, full.size.width);

@@ -1,5 +1,5 @@
 //! Click-through tests: the desktop app's real wiring (the root view
-//! `AppView`, the thread list view, the connection thread, the protocol
+//! `AppView`, the workspace view, the connection thread, the protocol
 //! client) against a real in-process daemon (`TestDaemon`: server, engine,
 //! SQLite store), through `oneiric::test_support`. Input goes through GPUI's
 //! dispatch in a test window; clicks land on the bounds recorded for debug
@@ -14,7 +14,7 @@ use gpui::TestAppContext;
 use oneiric::test_support::{Daemon, click, composer_text, has_row, open_app, wait_until};
 use oneiric_protocol::WireThread;
 use oneiric_ui::elements::selector;
-use oneiric_ui::view_model::CommandOutcome;
+use oneiric_ui::view_model::{CommandOutcome, Group};
 
 #[gpui::test]
 fn clicking_new_thread_creates_the_thread_in_the_daemon(cx: &mut TestAppContext) {
@@ -37,6 +37,7 @@ fn clicking_new_thread_creates_the_thread_in_the_daemon(cx: &mut TestAppContext)
         daemon.threads(),
         [WireThread {
             thread_id: 1,
+            project_id: None,
             title: "Fix login".into(),
             created_at_ms: 1_000,
         }]
@@ -72,6 +73,38 @@ fn the_daemon_rejecting_an_empty_title_shows_in_the_status_line(cx: &mut TestApp
         status,
         "0 threads · last command rejected: thread title must not be empty"
     );
-    assert!(cx.update(|_, cx| view.read(cx).model().rows().is_empty()));
+    assert!(cx.update(|_, cx| view.read(cx).model().threads().is_empty()));
     assert!(daemon.threads().is_empty());
+}
+
+/// Adding a folder makes a project in the daemon; `+` on it starts a draft,
+/// and the thread the composer creates belongs to that project.
+#[gpui::test]
+fn a_thread_started_from_a_project_belongs_to_it(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let (view, cx) = open_app(cx, &daemon);
+    // Any absolute path: the daemon does not look at the folder.
+    let root = std::env::temp_dir().join("oneiric-click-through");
+    let root = root.to_str().unwrap().to_owned();
+
+    // The "Add project" button opens the platform's folder dialog, which a
+    // test cannot answer; this is what it calls with the folder picked.
+    cx.update(|_, cx| view.update(cx, |view, cx| view.add_project(&root, cx)));
+    wait_until(cx, &view, "the project", |view| {
+        view.model().projects().len() == 1
+    });
+    let project = cx.update(|_, cx| view.read(cx).model().projects()[0].clone());
+    assert_eq!(project.root, root);
+    assert_eq!(project.name, "oneiric-click-through");
+
+    let plus = selector::new_thread_in(Group::Project(project.id)).leak();
+    click(cx, plus);
+    cx.simulate_input("Fix login");
+    cx.simulate_keystrokes("enter");
+
+    wait_until(cx, &view, "the new row", |view| has_row(view, "Fix login"));
+    assert!(cx.debug_bounds("thread-row-1").is_some(), "row not painted");
+    let threads = daemon.threads();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].project_id, Some(project.id));
 }

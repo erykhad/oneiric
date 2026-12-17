@@ -3,7 +3,7 @@
 //!
 //! - [`connection`]: the connection thread (protocol client, reconnect and
 //!   resume, outgoing commands).
-//! - [`app`]: the root view, [`AppView`]: the thread list wired to a
+//! - [`app`]: the root view, [`AppView`]: the workspace wired to a
 //!   connection.
 //! - [`logging`]: where log records (ours and GPUI's) go.
 //! - [`run`]: open the app. The `oneiric` binary calls it with a no-op hook;

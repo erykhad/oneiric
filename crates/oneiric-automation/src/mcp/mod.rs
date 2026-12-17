@@ -29,8 +29,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use gpui::{AnyWindowHandle, App, AppContext as _, AsyncApp, WeakEntity};
-use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus};
-use oneiric_ui::views::ThreadListView;
+use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, Group, Selection, SidebarEntry};
+use oneiric_ui::views::WorkspaceView;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
@@ -155,7 +155,7 @@ enum Request {
 pub fn start(
     options: Options,
     window: AnyWindowHandle,
-    view: WeakEntity<ThreadListView>,
+    view: WeakEntity<WorkspaceView>,
     cx: &mut App,
 ) -> std::io::Result<SocketAddr> {
     let (requests, receiver) = mpsc::unbounded_channel();
@@ -169,7 +169,7 @@ pub fn start(
 async fn serve(
     mut requests: mpsc::UnboundedReceiver<Request>,
     window: AnyWindowHandle,
-    view: WeakEntity<ThreadListView>,
+    view: WeakEntity<WorkspaceView>,
     cx: &mut AsyncApp,
 ) {
     while let Some(request) = requests.recv().await {
@@ -184,7 +184,7 @@ async fn serve(
 async fn handle(
     request: Request,
     window: AnyWindowHandle,
-    view: &WeakEntity<ThreadListView>,
+    view: &WeakEntity<WorkspaceView>,
     cx: &mut AsyncApp,
 ) {
     match request {
@@ -317,7 +317,7 @@ fn role_name(role: gpui::Role) -> String {
     name
 }
 
-fn state_json(view: &ThreadListView, cx: &App) -> Value {
+fn state_json(view: &WorkspaceView, cx: &App) -> Value {
     let model = view.model();
     let connection = match model.status() {
         ConnectionStatus::Connecting => json!({ "state": "connecting" }),
@@ -333,16 +333,46 @@ fn state_json(view: &ThreadListView, cx: &App) -> Value {
         Some(CommandOutcome::NotSent(reason)) => json!({ "not_sent": reason }),
         Some(CommandOutcome::Unknown(reason)) => json!({ "may_not_have_been_sent": reason }),
     };
-    let threads: Vec<Value> = model
-        .rows()
+    let projects: Vec<Value> = model
+        .projects()
         .iter()
-        .map(|row| json!({ "id": row.id, "title": row.title }))
+        .map(|row| json!({ "id": row.id, "name": row.name, "root": row.root }))
+        .collect();
+    let threads: Vec<Value> = model
+        .threads()
+        .iter()
+        .map(|row| json!({ "id": row.id, "project_id": row.project_id, "title": row.title }))
+        .collect();
+    let group = |group: Group| match group {
+        Group::Project(id) => json!(id),
+        Group::NoProject => Value::Null,
+    };
+    let selection = match model.selection() {
+        Selection::Thread(id) => json!({ "thread": id }),
+        Selection::Draft(draft) => json!({ "draft_in_project": group(draft) }),
+    };
+    let sidebar: Vec<Value> = model
+        .entries()
+        .iter()
+        .map(|entry| match entry {
+            SidebarEntry::Group {
+                group: id,
+                name,
+                collapsed,
+                ..
+            } => json!({ "project": group(*id), "name": name, "collapsed": collapsed }),
+            SidebarEntry::Thread { id, title, .. } => json!({ "thread": id, "title": title }),
+        })
         .collect();
     json!({
         "connection": connection,
         "status_line": model.status_label(),
         "notice": notice,
+        "projects": projects,
         "threads": threads,
+        "selection": selection,
+        "sidebar_open": model.sidebar_open(),
+        "sidebar": sidebar,
         "composer": view.composer_text(cx),
     })
 }
@@ -352,7 +382,7 @@ mod tests {
     use gpui::{Role, TestAppContext, VisualContext as _};
     use oneiric_ui::elements::selector;
     use oneiric_ui::test_support::open;
-    use oneiric_ui::view_model::ThreadListModel;
+    use oneiric_ui::view_model::WorkspaceModel;
 
     use super::*;
 
@@ -406,7 +436,7 @@ mod tests {
 
     #[gpui::test]
     async fn the_window_skips_a_click_its_caller_gave_up_on(cx: &mut TestAppContext) {
-        let (view, recorder, cx) = open(cx, ThreadListModel::fixture(0));
+        let (view, recorder, cx) = open(cx, WorkspaceModel::fixture(0));
         let (requests, receiver) = mpsc::unbounded_channel();
         let window = cx.window_handle();
         let weak = view.downgrade();

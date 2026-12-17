@@ -37,7 +37,7 @@ pub enum ClientError {
 pub enum Resume {
     /// Only changes committed after connecting.
     LiveOnly,
-    /// The whole thread list, then live changes.
+    /// A snapshot of every project and thread, then live changes.
     FromStart,
     /// What changed after `seq` in the log `log_id`, then live changes.
     After { log_id: String, seq: u64 },
@@ -61,8 +61,8 @@ pub struct Welcome {
     pub protocol_version: u32,
     pub log_id: String,
     pub latest_seq: u64,
-    /// The resume point was not honoured: discard local state; the whole
-    /// thread list follows.
+    /// The resume point was not honoured: discard local state; a
+    /// snapshot follows.
     pub reset: bool,
 }
 
@@ -199,7 +199,9 @@ impl<K> Client<K> {
 
     fn incoming(&mut self, message: ServerMessage) -> Incoming<K> {
         let (request_id, reply) = match message {
-            ServerMessage::ThreadList { seq, .. } | ServerMessage::ThreadUpserted { seq, .. } => {
+            ServerMessage::Snapshot { seq, .. }
+            | ServerMessage::ProjectUpserted { seq, .. }
+            | ServerMessage::ThreadUpserted { seq, .. } => {
                 self.last_seq = self.last_seq.max(seq);
                 return Incoming::Message(message);
             }

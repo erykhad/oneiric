@@ -34,14 +34,38 @@ use gpui::{
 use gpui_component::button::Button;
 use gpui_component::input::Input;
 
-/// Selectors of the thread list's elements. Rows are `thread-row-<id>`.
+/// Selectors of the workspace's elements. Threads are `thread-row-<id>`;
+/// a project's header is `project-row-<id>` and its new-thread button
+/// `new-thread-in-project-<id>`; the group of threads in no project uses
+/// `none` for the id.
 pub mod selector {
+    use crate::view_model::Group;
+
     pub const COMPOSER_INPUT: &str = "composer-input";
     pub const NEW_THREAD_BUTTON: &str = "new-thread-button";
     pub const STATUS_LINE: &str = "status-line";
+    pub const ADD_PROJECT_BUTTON: &str = "add-project-button";
+    /// Collapses the left sidebar (in its toolbar) or expands it again (at
+    /// the start of the centre's toolbar, while it is collapsed).
+    pub const SIDEBAR_TOGGLE: &str = "sidebar-toggle";
 
     pub fn thread_row(id: u64) -> String {
         format!("thread-row-{id}")
+    }
+
+    pub fn group_row(group: Group) -> String {
+        format!("project-row-{}", group_id(group))
+    }
+
+    pub fn new_thread_in(group: Group) -> String {
+        format!("new-thread-in-project-{}", group_id(group))
+    }
+
+    fn group_id(group: Group) -> String {
+        match group {
+            Group::Project(id) => id.to_string(),
+            Group::NoProject => "none".to_owned(),
+        }
     }
 }
 
@@ -91,6 +115,17 @@ impl Accessible for Div {
     fn accessible(self, tag: &Tag) -> Stateful<Div> {
         self.id(tag.selector.clone())
             .role(tag.role)
+            .accessibility_id(tag.selector.clone())
+            .aria_label(tag.label.clone())
+    }
+}
+
+/// A div that already has an id (one made clickable, say) keeps it.
+impl Accessible for Stateful<Div> {
+    type Output = Stateful<Div>;
+
+    fn accessible(self, tag: &Tag) -> Stateful<Div> {
+        self.role(tag.role)
             .accessibility_id(tag.selector.clone())
             .aria_label(tag.label.clone())
     }

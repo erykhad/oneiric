@@ -1,4 +1,4 @@
-//! The thread list's composer, driven through GPUI's real input dispatch in a
+//! The workspace's sidebar and composer, driven through GPUI's real input dispatch in a
 //! test window: clicks land on the bounds recorded for debug selectors, and
 //! typing goes through key dispatch and the focused input handler.
 //!
@@ -12,13 +12,13 @@ use gpui::{Entity, Role, TestAppContext, VisualTestContext};
 use oneiric_protocol::{WireCommand, WireThread};
 use oneiric_ui::elements::selector;
 use oneiric_ui::test_support::{click, composer_text, open, status_label};
-use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, SubmissionId, ThreadListModel};
-use oneiric_ui::views::ThreadListView;
+use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, SubmissionId, WorkspaceModel};
+use oneiric_ui::views::WorkspaceView;
 use serde_json::Value;
 
 #[gpui::test]
 fn clicking_new_thread_sends_the_typed_title_and_clears_the_input(cx: &mut TestAppContext) {
-    let (view, recorder, cx) = open(cx, ThreadListModel::fixture(0));
+    let (view, recorder, cx) = open(cx, WorkspaceModel::fixture(0));
 
     click(cx, selector::COMPOSER_INPUT);
     cx.simulate_input("Fix login");
@@ -29,18 +29,19 @@ fn clicking_new_thread_sends_the_typed_title_and_clears_the_input(cx: &mut TestA
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
-            title: "Fix login".into()
+            title: "Fix login".into(),
+            project_id: None,
         }]
     );
     assert_eq!(composer_text(&view, cx), "");
     // Never optimistic: no row until the daemon's event arrives.
-    assert!(cx.update(|_, cx| view.read(cx).model().rows().is_empty()));
+    assert!(cx.update(|_, cx| view.read(cx).model().threads().is_empty()));
     assert!(cx.debug_bounds("thread-row-1").is_none());
 }
 
 #[gpui::test]
 fn enter_in_the_input_submits(cx: &mut TestAppContext) {
-    let (view, recorder, cx) = open(cx, ThreadListModel::fixture(0));
+    let (view, recorder, cx) = open(cx, WorkspaceModel::fixture(0));
 
     click(cx, selector::COMPOSER_INPUT);
     cx.simulate_input("Ship it");
@@ -49,7 +50,8 @@ fn enter_in_the_input_submits(cx: &mut TestAppContext) {
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
-            title: "Ship it".into()
+            title: "Ship it".into(),
+            project_id: None,
         }]
     );
     assert_eq!(composer_text(&view, cx), "");
@@ -57,29 +59,33 @@ fn enter_in_the_input_submits(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn an_empty_title_is_sent_for_the_daemon_to_judge(cx: &mut TestAppContext) {
-    let (_view, recorder, cx) = open(cx, ThreadListModel::fixture(0));
+    let (_view, recorder, cx) = open(cx, WorkspaceModel::fixture(0));
 
     click(cx, selector::NEW_THREAD_BUTTON);
 
     assert_eq!(
         recorder.sent(),
-        [WireCommand::CreateThread { title: "".into() }]
+        [WireCommand::CreateThread {
+            title: "".into(),
+            project_id: None,
+        }]
     );
 }
 
 #[gpui::test]
 fn the_row_appears_when_the_daemon_event_arrives(cx: &mut TestAppContext) {
-    let (view, _recorder, cx) = open(cx, ThreadListModel::fixture(0));
+    let (view, _recorder, cx) = open(cx, WorkspaceModel::fixture(0));
     assert!(cx.debug_bounds("thread-row-1").is_none());
 
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
             let thread = WireThread {
                 thread_id: 1,
+                project_id: None,
                 title: "Fix login".into(),
                 created_at_ms: 0,
             };
-            view.upsert(&thread, cx);
+            view.upsert_thread(&thread, cx);
         });
     });
     cx.run_until_parked();
@@ -90,7 +96,7 @@ fn the_row_appears_when_the_daemon_event_arrives(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn submitting_while_disconnected_sends_nothing_and_keeps_the_text(cx: &mut TestAppContext) {
-    let mut model = ThreadListModel::default();
+    let mut model = WorkspaceModel::default();
     model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
     let (view, recorder, cx) = open(cx, model);
 
@@ -129,14 +135,24 @@ fn tagged_elements_are_exposed_to_assistive_technology(cx: &mut TestAppContext) 
     // One tag per element feeds the accessibility tree (what screen readers
     // and UI Automation see) and the debug selectors (what tests click).
     // What the automation surface records is oneiric-automation's test.
-    let (_view, _recorder, cx) = open(cx, ThreadListModel::fixture(2));
+    // Disconnected, so the status line is painted: it shows only when
+    // something is wrong.
+    let mut model = WorkspaceModel::fixture(2);
+    model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
+    let (_view, _recorder, cx) = open(cx, model);
     cx.simulate_accessibility_activation();
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
 
     let nodes = accessibility_nodes(cx);
     for (name, role, label) in [
-        (selector::STATUS_LINE, Role::Status, "2 threads"),
+        (
+            selector::STATUS_LINE,
+            Role::Status,
+            "Disconnected: connection refused",
+        ),
+        (selector::ADD_PROJECT_BUTTON, Role::Button, "Add project"),
+        ("project-row-none", Role::ListItem, "No project"),
         (
             selector::COMPOSER_INPUT,
             Role::TextInput,
@@ -164,7 +180,7 @@ fn tagged_elements_are_exposed_to_assistive_technology(cx: &mut TestAppContext) 
 }
 
 fn report(
-    view: &Entity<ThreadListView>,
+    view: &Entity<WorkspaceView>,
     cx: &mut VisualTestContext,
     id: SubmissionId,
     outcome: CommandOutcome,
@@ -179,7 +195,7 @@ fn report(
 fn a_command_that_was_not_sent_after_all_puts_the_text_back(cx: &mut TestAppContext) {
     // The view-model thought it was connected, but the connection thread was
     // reconnecting and refused the command after the composer was cleared.
-    let (view, recorder, cx) = open(cx, ThreadListModel::fixture(0));
+    let (view, recorder, cx) = open(cx, WorkspaceModel::fixture(0));
     click(cx, selector::COMPOSER_INPUT);
     cx.simulate_input("Fix login");
     cx.simulate_keystrokes("enter");
@@ -199,7 +215,7 @@ fn a_command_that_was_not_sent_after_all_puts_the_text_back(cx: &mut TestAppCont
 
 #[gpui::test]
 fn a_command_whose_reply_was_lost_puts_the_text_back_and_says_so(cx: &mut TestAppContext) {
-    let (view, recorder, cx) = open(cx, ThreadListModel::fixture(0));
+    let (view, recorder, cx) = open(cx, WorkspaceModel::fixture(0));
     click(cx, selector::COMPOSER_INPUT);
     cx.simulate_input("Fix login");
     cx.simulate_keystrokes("enter");

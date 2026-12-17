@@ -7,15 +7,30 @@
 //! still read (or the schema version is bumped and the update path
 //! restores the snapshot instead of migrating down).
 
-use oneiric_core::{Event, ThreadId, Timestamp};
+use oneiric_core::{Event, ProjectId, ThreadId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// An event as stored in the `payload` column.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Stored {
+    ProjectCreated {
+        project_id: u64,
+        name: String,
+        root: String,
+        /// Milliseconds since the Unix epoch.
+        created_at: u64,
+    },
+    ProjectRenamed {
+        project_id: u64,
+        name: String,
+    },
     ThreadCreated {
         thread_id: u64,
+        /// Absent for a thread in no project, and in every log written
+        /// before projects existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<u64>,
         title: String,
         /// Milliseconds since the Unix epoch.
         created_at: u64,
@@ -28,12 +43,29 @@ enum Stored {
 
 pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
     let stored = match event {
+        Event::ProjectCreated {
+            project_id,
+            name,
+            root,
+            created_at,
+        } => Stored::ProjectCreated {
+            project_id: project_id.get(),
+            name: name.clone(),
+            root: root.clone(),
+            created_at: created_at.as_millis(),
+        },
+        Event::ProjectRenamed { project_id, name } => Stored::ProjectRenamed {
+            project_id: project_id.get(),
+            name: name.clone(),
+        },
         Event::ThreadCreated {
             thread_id,
+            project_id,
             title,
             created_at,
         } => Stored::ThreadCreated {
             thread_id: thread_id.get(),
+            project_id: project_id.map(ProjectId::get),
             title: title.clone(),
             created_at: created_at.as_millis(),
         },
@@ -47,12 +79,29 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
 
 pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
     Ok(match serde_json::from_str(payload)? {
+        Stored::ProjectCreated {
+            project_id,
+            name,
+            root,
+            created_at,
+        } => Event::ProjectCreated {
+            project_id: ProjectId::new(project_id),
+            name,
+            root,
+            created_at: Timestamp::from_millis(created_at),
+        },
+        Stored::ProjectRenamed { project_id, name } => Event::ProjectRenamed {
+            project_id: ProjectId::new(project_id),
+            name,
+        },
         Stored::ThreadCreated {
             thread_id,
+            project_id,
             title,
             created_at,
         } => Event::ThreadCreated {
             thread_id: ThreadId::new(thread_id),
+            project_id: project_id.map(ProjectId::new),
             title,
             created_at: Timestamp::from_millis(created_at),
         },
@@ -72,12 +121,38 @@ mod tests {
     fn pinned() -> Vec<(Event, &'static str)> {
         vec![
             (
+                Event::ProjectCreated {
+                    project_id: ProjectId::new(2),
+                    name: "oneiric".into(),
+                    root: "C:\\work\\oneiric".into(),
+                    created_at: Timestamp::from_millis(1_000),
+                },
+                r#"{"type":"project_created","project_id":2,"name":"oneiric","root":"C:\\work\\oneiric","created_at":1000}"#,
+            ),
+            (
+                Event::ProjectRenamed {
+                    project_id: ProjectId::new(2),
+                    name: "app".into(),
+                },
+                r#"{"type":"project_renamed","project_id":2,"name":"app"}"#,
+            ),
+            (
                 Event::ThreadCreated {
                     thread_id: ThreadId::new(1),
+                    project_id: None,
                     title: "Fix login".into(),
                     created_at: Timestamp::from_millis(1_000),
                 },
                 r#"{"type":"thread_created","thread_id":1,"title":"Fix login","created_at":1000}"#,
+            ),
+            (
+                Event::ThreadCreated {
+                    thread_id: ThreadId::new(4),
+                    project_id: Some(ProjectId::new(2)),
+                    title: "Fix login".into(),
+                    created_at: Timestamp::from_millis(1_000),
+                },
+                r#"{"type":"thread_created","thread_id":4,"project_id":2,"title":"Fix login","created_at":1000}"#,
             ),
             (
                 Event::ThreadRenamed {
@@ -103,9 +178,12 @@ mod tests {
     fn every_variant_is_pinned() {
         for (event, _) in pinned() {
             match event {
-                Event::ThreadCreated { .. } | Event::ThreadRenamed { .. } => {}
+                Event::ProjectCreated { .. }
+                | Event::ProjectRenamed { .. }
+                | Event::ThreadCreated { .. }
+                | Event::ThreadRenamed { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 2);
+        assert_eq!(pinned().len(), 5);
     }
 }

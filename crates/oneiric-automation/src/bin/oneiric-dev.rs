@@ -34,8 +34,8 @@ fn main() {
     tracing::info!(daemon, "starting");
     let result = oneiric::run(daemon, move |window, app, cx| {
         let options = mcp::Options { port, shots_dir };
-        let thread_list = app.read(cx).thread_list().downgrade();
-        match mcp::start(options, window.window_handle(), thread_list, cx) {
+        let workspace = app.read(cx).workspace().downgrade();
+        match mcp::start(options, window.window_handle(), workspace, cx) {
             Ok(addr) => {
                 tracing::info!("automation: MCP server at http://{addr}/mcp (dev build only)")
             }

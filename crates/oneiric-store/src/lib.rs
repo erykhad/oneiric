@@ -1,7 +1,7 @@
 //! Durable event log in a single SQLite file (WAL mode, one writer).
 //!
-//! Today the store keeps the event log and rebuilds the projection by folding
-//! it on open. Persisted projections, command receipts and the outbox join it
+//! Today the store keeps the event log (projects and threads alike) and
+//! rebuilds the projection by folding it on open. Persisted projections, command receipts and the outbox join it
 //! in the same transaction as they are needed.
 
 use std::path::{Path, PathBuf};
@@ -391,6 +391,7 @@ mod tests {
     fn created(id: u64) -> Event {
         Event::ThreadCreated {
             thread_id: ThreadId::new(id),
+            project_id: None,
             title: format!("thread {id}"),
             created_at: Timestamp::from_millis(10),
         }
