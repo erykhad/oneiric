@@ -24,7 +24,8 @@ use std::collections::VecDeque;
 use oneiric_core::{Project, Thread};
 use tokio::sync::broadcast;
 
-use crate::{CaughtUp, EngineError, EngineHandle};
+use crate::actor::CaughtUp;
+use crate::{EngineError, EngineHandle};
 
 /// What a client is told when its stream opens.
 #[derive(Debug, Clone, PartialEq, Eq)]

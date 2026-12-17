@@ -15,12 +15,27 @@
 //!
 //! Which groups are collapsed, whether the sidebar is, and what is
 //! selected are this window's own state, never sent to the daemon.
+//!
+//! The model keeps the state and answers for it; how the sidebar is laid
+//! out (`sidebar`), how the status line and banner word things (`status`)
+//! and which submissions are in flight (`submissions`) are worked out in
+//! modules of their own. Fixtures for the gallery and tests are in
+//! `fixtures`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use oneiric_protocol::{WireCommand, WireMachine, WireProject, WireThread};
 
-use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, Tone};
+use self::submissions::{Pending, Submissions};
+use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId};
+
+mod fixtures;
+mod sidebar;
+mod status;
+mod submissions;
+
+pub use self::sidebar::SidebarEntry;
+pub use self::status::Banner;
 
 /// The label of the group of threads that belong to no project.
 pub const NO_PROJECT: &str = "No project";
@@ -80,28 +95,6 @@ pub enum Selection {
     Draft(Group),
 }
 
-/// One row of the left sidebar.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SidebarEntry {
-    /// A group's header: its name, how many threads it has, whether they
-    /// are hidden, whether the draft being written is for it, and what its
-    /// new-thread button is called.
-    Group {
-        group: Group,
-        name: String,
-        thread_count: usize,
-        new_thread_label: String,
-        collapsed: bool,
-        drafting: bool,
-    },
-    /// A thread in the group above it.
-    Thread {
-        id: u64,
-        title: String,
-        selected: bool,
-    },
-}
-
 /// What the centre pane shows, ready to render.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Center {
@@ -116,15 +109,6 @@ pub enum Center {
     },
 }
 
-/// What the banner over the centre pane says: a headline, what it means,
-/// and the state's tone. The full text is [`WorkspaceModel::status_label`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Banner {
-    pub tone: Tone,
-    pub title: String,
-    pub detail: String,
-}
-
 /// The sidebar's footer: who the daemon runs as and where, as an avatar's
 /// initial, a name and a machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,15 +118,6 @@ pub struct SidebarFooter {
     pub name: String,
     /// The daemon's machine, once known.
     pub host: Option<String>,
-}
-
-/// A submission whose outcome has not arrived yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Pending {
-    /// A new thread: its title goes back in the composer if it fails.
-    Thread(String),
-    /// A new project.
-    Project,
 }
 
 /// State of the window: the connection's status, the rows the daemon
@@ -161,8 +136,7 @@ pub struct WorkspaceModel {
     entries: Vec<SidebarEntry>,
     status: ConnectionStatus,
     notice: Option<CommandOutcome>,
-    next_submission: u64,
-    in_flight: Vec<(SubmissionId, Pending)>,
+    submissions: Submissions,
     /// Where the daemon runs, as it last said.
     machine: Option<WireMachine>,
 }
@@ -178,8 +152,7 @@ impl Default for WorkspaceModel {
             entries: Vec::new(),
             status: ConnectionStatus::Connecting,
             notice: None,
-            next_submission: 1,
-            in_flight: Vec::new(),
+            submissions: Submissions::default(),
             machine: None,
         }
     }
@@ -214,24 +187,7 @@ impl WorkspaceModel {
 
     /// Text for the status line.
     pub fn status_label(&self) -> String {
-        let base = match &self.status {
-            ConnectionStatus::Connecting => "Connecting to oneiricd…".to_owned(),
-            ConnectionStatus::Connected => format!("{} threads", self.threads.len()),
-            ConnectionStatus::Disconnected(reason) => format!("Disconnected: {reason}"),
-        };
-        match &self.notice {
-            Some(CommandOutcome::Rejected(reason)) => {
-                format!("{base} · last command rejected: {reason}")
-            }
-            Some(CommandOutcome::Failed(reason)) => {
-                format!("{base} · last command failed: {reason}")
-            }
-            Some(CommandOutcome::NotSent(reason)) => format!("{base} · command not sent: {reason}"),
-            Some(CommandOutcome::Unknown(reason)) => {
-                format!("{base} · command may not have been sent: {reason}")
-            }
-            Some(CommandOutcome::Accepted) | None => base,
-        }
+        status::status_label(&self.status, self.notice.as_ref(), self.threads.len())
     }
 
     /// What the status line says about the last command, until the next
@@ -244,46 +200,7 @@ impl WorkspaceModel {
     /// daemon is out of reach, or the last command did not go through.
     /// While connected with nothing to report there is none.
     pub fn banner(&self) -> Option<Banner> {
-        let notice = match &self.notice {
-            Some(CommandOutcome::Rejected(reason)) => {
-                Some((Tone::Error, "Last command rejected", reason))
-            }
-            Some(CommandOutcome::Failed(reason)) => {
-                Some((Tone::Error, "Last command failed", reason))
-            }
-            Some(CommandOutcome::NotSent(reason)) => {
-                Some((Tone::Warning, "Command not sent", reason))
-            }
-            Some(CommandOutcome::Unknown(reason)) => {
-                Some((Tone::Warning, "Command may not have been sent", reason))
-            }
-            Some(CommandOutcome::Accepted) | None => None,
-        };
-        let banner = |tone, title: &str, detail: String| Banner {
-            tone,
-            title: title.to_owned(),
-            detail,
-        };
-        match (&self.status, notice) {
-            (ConnectionStatus::Connected, None) => None,
-            (ConnectionStatus::Connected, Some((tone, title, reason))) => {
-                Some(banner(tone, title, reason.clone()))
-            }
-            (ConnectionStatus::Connecting, notice) => Some(banner(
-                Tone::Warning,
-                "Connecting to oneiricd",
-                notice.map_or_else(String::new, |(_, title, reason)| {
-                    format!("{title}: {reason}")
-                }),
-            )),
-            (ConnectionStatus::Disconnected(why), notice) => {
-                let mut detail = format!("{why}. Reconnecting.");
-                if let Some((_, title, reason)) = notice {
-                    detail.push_str(&format!(" {title}: {reason}."));
-                }
-                Some(banner(Tone::Warning, "Not connected to oneiricd", detail))
-            }
-        }
+        status::banner(&self.status, self.notice.as_ref())
     }
 
     /// Whether the left sidebar is shown.
@@ -379,10 +296,7 @@ impl WorkspaceModel {
             return None;
         }
         self.notice = None;
-        let id = SubmissionId(self.next_submission);
-        self.next_submission += 1;
-        self.in_flight.push((id, pending));
-        Some((id, command))
+        Some((self.submissions.start(pending), command))
     }
 
     /// Record what became of submission `id`, given what the composer holds
@@ -396,11 +310,7 @@ impl WorkspaceModel {
         outcome: CommandOutcome,
         composer: &str,
     ) -> Option<String> {
-        let pending = self
-            .in_flight
-            .iter()
-            .position(|(submitted, _)| *submitted == id)
-            .map(|index| self.in_flight.remove(index).1);
+        let pending = self.submissions.finish(id);
         if outcome == CommandOutcome::Accepted {
             self.notice = None;
             return None;
@@ -508,95 +418,12 @@ impl WorkspaceModel {
             self.selection = Selection::Draft(Group::NoProject);
         }
 
-        let mut by_group: HashMap<Group, Vec<&ThreadRow>> = HashMap::new();
-        for thread in &self.threads {
-            by_group.entry(thread.group()).or_default().push(thread);
-        }
-        let groups = self
-            .projects
-            .iter()
-            .map(|project| (Group::Project(project.id), project.name.clone()))
-            .chain(
-                by_group
-                    .contains_key(&Group::NoProject)
-                    .then(|| (Group::NoProject, NO_PROJECT.to_owned())),
-            );
-        let mut entries = Vec::with_capacity(self.projects.len() + self.threads.len() + 1);
-        for (group, name) in groups {
-            let collapsed = self.collapsed.contains(&group);
-            let threads = by_group.get(&group).map_or(&[][..], Vec::as_slice);
-            entries.push(SidebarEntry::Group {
-                group,
-                new_thread_label: format!("New thread in {name}"),
-                name,
-                thread_count: threads.len(),
-                collapsed,
-                drafting: self.selection == Selection::Draft(group),
-            });
-            if collapsed {
-                continue;
-            }
-            for thread in threads {
-                entries.push(SidebarEntry::Thread {
-                    id: thread.id,
-                    title: thread.title.clone(),
-                    selected: self.selection == Selection::Thread(thread.id),
-                });
-            }
-        }
-        self.entries = entries;
-    }
-
-    /// A model with `count` threads in no project, for the gallery and
-    /// tests.
-    pub fn fixture(count: u64) -> Self {
-        let mut model = Self::default();
-        model.connected(false);
-        model.set_machine(fixture_machine());
-        // Thread 1 changed most recently, so it is first.
-        let threads: Vec<WireThread> = (1..=count)
-            .map(|id| WireThread {
-                thread_id: id,
-                project_id: None,
-                title: format!("Thread {id}: refactor the session state machine"),
-                created_at_ms: 0,
-            })
-            .collect();
-        model.show_snapshot(&[], &threads);
-        model
-    }
-
-    /// A model with two projects, their threads, and a thread in no
-    /// project, for the gallery and tests.
-    pub fn fixture_with_projects() -> Self {
-        let mut model = Self::default();
-        model.connected(false);
-        model.set_machine(fixture_machine());
-        let project = |project_id: u64, name: &str, root: &str| WireProject {
-            project_id,
-            name: name.into(),
-            root: root.into(),
-            created_at_ms: 0,
-        };
-        let thread = |thread_id: u64, project_id: Option<u64>, title: &str| WireThread {
-            thread_id,
-            project_id,
-            title: title.into(),
-            created_at_ms: 0,
-        };
-        model.show_snapshot(
-            &[
-                project(1, "oneiric", "C:\\work\\oneiric"),
-                project(2, "the-zed", "C:\\work\\the-zed"),
-            ],
-            &[
-                thread(4, Some(1), "Projects and threads in the sidebar"),
-                thread(3, None, "Draft release notes"),
-                thread(2, Some(2), "Read how the sidebar groups threads"),
-                thread(1, Some(1), "Refactor the session state machine"),
-            ],
+        self.entries = sidebar::entries(
+            &self.projects,
+            &self.threads,
+            &self.collapsed,
+            self.selection,
         );
-        model
     }
 }
 
@@ -616,17 +443,10 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
     }
 }
 
-/// The daemon's machine in fixtures: a person and a desktop.
-fn fixture_machine() -> WireMachine {
-    WireMachine {
-        user: "Ada Lovelace".into(),
-        host: "ADA-DESKTOP".into(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view_model::Tone;
 
     #[test]
     fn the_footer_names_the_daemons_user_and_machine() {

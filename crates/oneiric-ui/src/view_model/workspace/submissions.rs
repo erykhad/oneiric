@@ -1,0 +1,67 @@
+//! [`Submissions`]: the commands this window sent whose outcome has not
+//! arrived yet, each under the [`SubmissionId`] its outcome comes back with.
+
+use crate::view_model::SubmissionId;
+
+/// What a submission was, for when its outcome arrives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Pending {
+    /// A new thread: its title goes back in the composer if it fails.
+    Thread(String),
+    /// A new project.
+    Project,
+}
+
+/// Submissions in flight, and the id the next one gets. Ids start at 1 and
+/// are never reused, so a late outcome can never be taken for another's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Submissions {
+    next: u64,
+    in_flight: Vec<(SubmissionId, Pending)>,
+}
+
+impl Default for Submissions {
+    fn default() -> Self {
+        Self {
+            next: 1,
+            in_flight: Vec::new(),
+        }
+    }
+}
+
+impl Submissions {
+    /// Record `pending` as sent; returns the id its outcome will carry.
+    pub(super) fn start(&mut self, pending: Pending) -> SubmissionId {
+        let id = SubmissionId(self.next);
+        self.next += 1;
+        self.in_flight.push((id, pending));
+        id
+    }
+
+    /// The submission `id`, no longer in flight, if it was: each outcome
+    /// is used once.
+    pub(super) fn finish(&mut self, id: SubmissionId) -> Option<Pending> {
+        let index = self
+            .in_flight
+            .iter()
+            .position(|(submitted, _)| *submitted == id)?;
+        Some(self.in_flight.remove(index).1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_submission_gets_a_new_id_and_finishes_once() {
+        let mut submissions = Submissions::default();
+        let first = submissions.start(Pending::Thread("a".into()));
+        let second = submissions.start(Pending::Project);
+        assert_eq!((first, second), (SubmissionId(1), SubmissionId(2)));
+        assert_eq!(submissions.finish(second), Some(Pending::Project));
+        assert_eq!(submissions.finish(second), None);
+        assert_eq!(submissions.finish(first), Some(Pending::Thread("a".into())));
+        assert_eq!(submissions.start(Pending::Project), SubmissionId(3));
+    }
+}
