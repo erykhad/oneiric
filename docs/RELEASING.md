@@ -141,6 +141,13 @@ its reason. It takes no snapshot and runs no trial: the new
 daemon migrates the state on its first start, with no way back (see ADR
 0004). In-place updates (`oneiric-updater apply`) do both.
 
+The app icon is `assets/brand/oneiric.ico`, generated from
+`assets/brand/app-icon.svg` (`cargo run -p oneiric-automation --bin
+brand-icon`; a test fails while the two disagree). The build scripts of
+`oneiric` and `oneiric-update` compile it into `oneiric.exe` (Explorer, and
+GPUI's window icon) and `oneiric-launcher.exe` (the Start-menu shortcut and
+the uninstall entry), and the installer uses it for `setup.exe`.
+
 Uninstalling removes the programs and update records but keeps user data
 (`%LOCALAPPDATA%\oneiric\state`), including an update fence on it, which may
 belong to another install; one this install set is owned by no update once

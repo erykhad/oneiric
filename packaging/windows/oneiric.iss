@@ -43,10 +43,10 @@
 [Setup]
 ; Never change AppId: it ties upgrades and the uninstaller to earlier installs.
 AppId={{0545E3B1-2FE6-40EA-86CA-71D3553B89ED}
-AppName=oneiric
+AppName=Oneiric
 AppVersion={#AppVersion}
-AppVerName=oneiric {#AppVersion}
-AppPublisher=oneiric
+AppVerName=Oneiric {#AppVersion}
+AppPublisher=Oneiric
 AppPublisherURL=https://github.com/erykhad/oneiric
 AppSupportURL=https://github.com/erykhad/oneiric/issues
 DefaultDirName={localappdata}\Programs\oneiric
@@ -67,8 +67,12 @@ WizardStyle=modern
 ; Always write a setup log (%TEMP%\Setup Log <date> #<n>.txt): what
 ; oneiric-updater printed when it refused goes there.
 SetupLogging=yes
+; setup.exe's own icon; the programs carry the same one (their build
+; scripts compile assets/brand/oneiric.rc), so the shortcut and the
+; uninstall entry show it too.
+SetupIconFile={#SourcePath}..\..\assets\brand\oneiric.ico
 UninstallDisplayIcon={app}\oneiric-launcher.exe
-UninstallDisplayName=oneiric
+UninstallDisplayName=Oneiric
 
 [Files]
 Source: "{#SourceDir}\oneiric-launcher.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -77,7 +81,7 @@ Source: "{#SourceDir}\oneiricd.exe"; DestDir: "{app}\versions\{#AppVersion}"; Fl
 Source: "{#SourceDir}\oneiric-updater.exe"; DestDir: "{app}\versions\{#AppVersion}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\oneiric"; Filename: "{app}\oneiric-launcher.exe"; WorkingDir: "{app}"
+Name: "{autoprograms}\Oneiric"; Filename: "{app}\oneiric-launcher.exe"; WorkingDir: "{app}"
 
 [Run]
 ; version.json is switched in CurStepChanged below, where its result is checked.

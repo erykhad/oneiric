@@ -1,4 +1,4 @@
-//! The app's root view: the thread list wired to a connection. The shipped
+//! The app's root view: the workspace wired to a connection. The shipped
 //! binary, `oneiric-dev` and the click-through tests all build it with
 //! [`AppView::new`].
 
@@ -7,18 +7,18 @@ use gpui::{
     Subscription, Task, Window,
 };
 use oneiric_ui::elements::frame_root;
-use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, ThreadListModel};
-use oneiric_ui::views::{ThreadListEvent, ThreadListView};
+use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, WorkspaceModel};
+use oneiric_ui::views::{WorkspaceEvent, WorkspaceView};
 
 use crate::connection::{CommandSender, Connection, Update};
 
-/// Owns the thread list and its connection: it forwards the list's
-/// [`ThreadListEvent::Submit`]s to the connection thread and applies the
+/// Owns the workspace and its connection: it forwards the workspace's
+/// [`WorkspaceEvent::Submit`]s to the connection thread and applies the
 /// connection's updates as they arrive. Dropping it drops the subscription
 /// and cancels the update task, which drops the connection's ends, so the
 /// connection thread stops too.
 pub struct AppView {
-    thread_list: Entity<ThreadListView>,
+    workspace: Entity<WorkspaceView>,
     commands: CommandSender,
     _subscriptions: Vec<Subscription>,
     _updates: Task<()>,
@@ -30,8 +30,8 @@ impl AppView {
             commands,
             mut updates,
         } = connection;
-        let thread_list = cx.new(|cx| ThreadListView::new(ThreadListModel::default(), window, cx));
-        let subscriptions = vec![cx.subscribe_in(&thread_list, window, Self::on_thread_list_event)];
+        let workspace = cx.new(|cx| WorkspaceView::new(WorkspaceModel::default(), window, cx));
+        let subscriptions = vec![cx.subscribe_in(&workspace, window, Self::on_workspace_event)];
         let updates = cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = updates.recv().await {
                 let applied = this.update_in(cx, |this, window, cx| this.apply(update, window, cx));
@@ -41,40 +41,41 @@ impl AppView {
             }
         });
         Self {
-            thread_list,
+            workspace,
             commands,
             _subscriptions: subscriptions,
             _updates: updates,
         }
     }
 
-    pub fn thread_list(&self) -> &Entity<ThreadListView> {
-        &self.thread_list
+    pub fn workspace(&self) -> &Entity<WorkspaceView> {
+        &self.workspace
     }
 
     fn apply(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
-        self.thread_list.update(cx, |view, cx| match update {
+        self.workspace.update(cx, |view, cx| match update {
             Update::Connecting => view.set_status(ConnectionStatus::Connecting, cx),
             Update::Connected { reset } => view.connected(reset, cx),
             Update::Disconnected(reason) => {
                 view.set_status(ConnectionStatus::Disconnected(reason), cx);
             }
-            Update::ThreadList(threads) => view.show_threads(&threads, cx),
-            Update::ThreadUpserted(thread) => view.upsert(&thread, cx),
+            Update::Snapshot { projects, threads } => view.show_snapshot(&projects, &threads, cx),
+            Update::ProjectUpserted(project) => view.upsert_project(&project, cx),
+            Update::ThreadUpserted(thread) => view.upsert_thread(&thread, cx),
             Update::Outcome(id, outcome) => view.command_outcome(id, outcome, window, cx),
         });
     }
 
-    fn on_thread_list_event(
+    fn on_workspace_event(
         &mut self,
-        thread_list: &Entity<ThreadListView>,
-        event: &ThreadListEvent,
+        workspace: &Entity<WorkspaceView>,
+        event: &WorkspaceEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ThreadListEvent::Submit { id, command } = event;
+        let WorkspaceEvent::Submit { id, command } = event;
         if let Err(reason) = self.commands.send(*id, command.clone()) {
-            thread_list.update(cx, |view, cx| {
+            workspace.update(cx, |view, cx| {
                 view.command_outcome(*id, CommandOutcome::NotSent(reason), window, cx);
             });
         }
@@ -83,6 +84,6 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        frame_root(cx).size_full().child(self.thread_list.clone())
+        frame_root(cx).size_full().child(self.workspace.clone())
     }
 }

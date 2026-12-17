@@ -30,7 +30,7 @@ snapshots:
     cargo insta pending-snapshots
 
 # Render one UI component to .dev/shots/<component>.png. Read the image afterwards.
-gallery component="thread-list":
+gallery component="workspace":
     cargo run -p oneiric-automation --bin gallery -- {{ component }} --out .dev/shots/{{ component }}.png
 
 # Run the daemon in the foreground against .dev/state.

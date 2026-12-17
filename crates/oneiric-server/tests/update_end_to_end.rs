@@ -268,6 +268,7 @@ fn a_failed_trial_restarts_the_old_version() {
 fn created(id: u64) -> Event {
     Event::ThreadCreated {
         thread_id: ThreadId::new(id),
+        project_id: None,
         title: format!("thread {id}"),
         created_at: Timestamp::from_millis(1),
     }
