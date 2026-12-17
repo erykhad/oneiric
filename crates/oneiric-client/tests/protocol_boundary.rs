@@ -266,6 +266,7 @@ fn versioned_settings_of(message: ServerMessage) -> (Settings, Vec<SettingsProbl
             settings,
             problems,
             version,
+            ..
         } => (settings, problems, version),
         other => panic!("expected settings, got {other:?}"),
     }
@@ -386,4 +387,51 @@ async fn a_write_the_daemon_cannot_make_is_rejected() {
         }
     }
     assert!(!daemon.settings_file().exists());
+}
+
+#[tokio::test]
+async fn a_reset_removes_the_setting_and_watchers_see_its_default() {
+    let daemon = TestDaemon::start().await;
+    std::fs::write(
+        daemon.settings_file(),
+        "{\n  // kept\n  \"log\": { \"level\": \"warn\" }\n}\n",
+    )
+    .unwrap();
+    let (mut client, _) = Client::connect(&daemon.url(), "test", Resume::LiveOnly)
+        .await
+        .unwrap();
+    client.watch_settings().await.unwrap();
+    // The daemon may not have read the file yet; it sends it once it has.
+    let version = loop {
+        if let ServerMessage::Settings {
+            version,
+            set_in_file,
+            ..
+        } = next_within(&mut client).await
+            && set_in_file == ["log.level"]
+        {
+            break version;
+        }
+    };
+
+    client
+        .reset_setting("log.level", Some(version), ())
+        .await
+        .unwrap();
+    assert_eq!(reply_within(&mut client).await, Reply::Accepted);
+    loop {
+        if let ServerMessage::Settings {
+            settings,
+            set_in_file,
+            ..
+        } = next_within(&mut client).await
+            && set_in_file.is_empty()
+        {
+            assert_eq!(settings.log.level, LogLevel::Info);
+            break;
+        }
+    }
+    let file = std::fs::read_to_string(daemon.settings_file()).unwrap();
+    assert!(file.contains("// kept"), "{file}");
+    assert!(!file.contains("level"), "{file}");
 }

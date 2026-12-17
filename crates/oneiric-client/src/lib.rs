@@ -183,6 +183,23 @@ impl<K> Client<K> {
         .await
     }
 
+    /// Remove one of the daemon's settings from its file, so it has its
+    /// default, if its settings are still at `expected_version`. Its reply
+    /// arrives as [`Incoming::Reply`] with `key`.
+    pub async fn reset_setting(
+        &mut self,
+        setting: &str,
+        expected_version: Option<String>,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::ResetSetting {
+            request_id,
+            key: setting.to_owned(),
+            expected_version,
+        })
+        .await
+    }
+
     /// Send the message `make` builds with a new request id, and keep `key`
     /// for its reply.
     async fn request(

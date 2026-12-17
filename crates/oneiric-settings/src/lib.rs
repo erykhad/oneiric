@@ -45,6 +45,41 @@ pub struct Loaded {
     /// Which contents of the file these are: a hash of its bytes, or empty
     /// when there is no file. A write names the version it changes.
     pub version: String,
+    /// The settings the file sets (with a value they can take), as dotted
+    /// keys in [`setting_keys`] order; every other setting has its default.
+    pub set_in_file: Vec<String>,
+}
+
+/// Every setting's dotted key (`log.level`), sorted: the leaves of
+/// [`Settings`], not the groups that hold them.
+pub fn setting_keys() -> Vec<String> {
+    fn leaves(prefix: &str, value: &Value, keys: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                for (name, child) in map {
+                    let key = if prefix.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{prefix}.{name}")
+                    };
+                    leaves(&key, child, keys);
+                }
+            }
+            _ => keys.push(prefix.to_owned()),
+        }
+    }
+    let mut keys = Vec::new();
+    if let Ok(defaults) = serde_json::to_value(Settings::default()) {
+        leaves("", &defaults, &mut keys);
+    }
+    keys.sort();
+    keys
+}
+
+/// The value at dotted `key` in `value`, if there is one.
+fn lookup<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    key.split('.')
+        .try_fold(value, |node, name| node.as_object()?.get(name))
 }
 
 /// Why some or all of a settings file was not used.
@@ -122,10 +157,15 @@ fn interpret(text: &str) -> Loaded {
     loop {
         match serde_path_to_error::deserialize::<_, Settings>(&value) {
             Ok(settings) => {
+                let set_in_file = setting_keys()
+                    .into_iter()
+                    .filter(|key| lookup(&value, key).is_some())
+                    .collect();
                 return Loaded {
                     settings,
                     problems,
                     version: String::new(),
+                    set_in_file,
                 };
             }
             Err(err) => {
@@ -225,6 +265,24 @@ mod tests {
             let loaded = parse(text);
             assert_eq!(loaded.settings, Settings::default(), "{text:?}");
             assert_eq!(loaded.problems, [], "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_settings_the_file_sets_are_listed() {
+        assert_eq!(setting_keys(), ["log.level"]);
+        assert_eq!(
+            parse(r#"{ "log": { "level": "info" } }"#).set_in_file,
+            ["log.level"]
+        );
+        // Groups, unknown keys and values that were dropped are not.
+        for text in [
+            "{}",
+            r#"{ "log": {} }"#,
+            r#"{ "other": 1 }"#,
+            r#"{ "log": { "level": "loud" } }"#,
+        ] {
+            assert_eq!(parse(text).set_in_file, Vec::<String>::new(), "{text}");
         }
     }
 

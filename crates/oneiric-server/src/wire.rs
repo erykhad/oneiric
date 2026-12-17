@@ -46,6 +46,7 @@ pub(crate) fn settings(loaded: &Loaded) -> ServerMessage {
         settings: loaded.settings.clone(),
         problems: loaded.problems.iter().map(problem).collect(),
         version: loaded.version.clone(),
+        set_in_file: loaded.set_in_file.clone(),
     }
 }
 
@@ -108,6 +109,7 @@ mod tests {
         let loaded = Loaded {
             settings: Default::default(),
             version: String::new(),
+            set_in_file: Vec::new(),
             problems: vec![
                 Problem::Invalid {
                     key: "log.level".into(),

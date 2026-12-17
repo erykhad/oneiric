@@ -1,6 +1,6 @@
 ---
 source: crates/oneiric-protocol/src/lib.rs
-assertion_line: 160
+assertion_line: 171
 expression: json_schema()
 ---
 {
@@ -156,6 +156,35 @@ expression: json_schema()
           "request_id",
           "key",
           "value"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Remove one setting from the daemon's settings file, so it has its\ndefault (nothing to do if the file does not set it). Replied to as\n`write_setting` is.",
+        "properties": {
+          "expected_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "reset_setting",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "key"
         ],
         "type": "object"
       }
@@ -405,6 +434,13 @@ expression: json_schema()
             },
             "type": "array"
           },
+          "set_in_file": {
+            "description": "The settings the file sets, as dotted keys; every other one has\nits default.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "settings": {
             "$ref": "#/$defs/Settings"
           },
@@ -421,7 +457,8 @@ expression: json_schema()
           "type",
           "settings",
           "problems",
-          "version"
+          "version",
+          "set_in_file"
         ],
         "type": "object"
       },

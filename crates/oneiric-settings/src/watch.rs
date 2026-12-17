@@ -75,6 +75,7 @@ pub fn reload(previous: &Loaded, fresh: Loaded) -> Loaded {
     let mut next = if unusable {
         Loaded {
             settings: previous.settings.clone(),
+            set_in_file: previous.set_in_file.clone(),
             ..fresh
         }
     } else {
@@ -158,6 +159,7 @@ mod tests {
         let good = parse(r#"{ "log": { "level": "debug" } }"#);
         let broken = reload(&good, parse(r#"{ "log": "#));
         assert_eq!(broken.settings, debug());
+        assert_eq!(broken.set_in_file, ["log.level"]);
         assert!(matches!(&broken.problems[..], [Problem::Syntax(_)]));
 
         let unreadable = Loaded {

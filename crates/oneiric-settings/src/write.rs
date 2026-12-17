@@ -78,6 +78,24 @@ impl SettingsWriter {
         value: &Value,
         expected_version: Option<&str>,
     ) -> Result<(), WriteError> {
+        self.change(expected_version, |text| edit(text, key, value))
+    }
+
+    /// Remove the setting at the dotted `key` from the file, so it has its
+    /// default, if the file is still at `expected_version` (any version,
+    /// when `None`). A setting the file does not set is left as it is.
+    /// Blocks on file IO. Watchers see the new settings when it returns.
+    pub fn reset(&self, key: &str, expected_version: Option<&str>) -> Result<(), WriteError> {
+        self.change(expected_version, |text| remove_setting(text, key))
+    }
+
+    /// Edit the file with `edit`, one change at a time, if it is still at
+    /// `expected_version`; an edit that changes nothing writes nothing.
+    fn change(
+        &self,
+        expected_version: Option<&str>,
+        edit: impl FnOnce(&str) -> Result<String, WriteError>,
+    ) -> Result<(), WriteError> {
         let _one_at_a_time = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         let (text, version) = match std::fs::read_to_string(&self.path) {
             Ok(text) => {
@@ -93,7 +111,10 @@ impl SettingsWriter {
         if expected_version.is_some_and(|expected| expected != version) {
             return Err(WriteError::Conflict);
         }
-        let edited = edit(&text, key, value)?;
+        let edited = edit(&text)?;
+        if edited == text {
+            return Ok(());
+        }
         if let Some(dir) = self.path.parent()
             && !dir.as_os_str().is_empty()
         {
@@ -157,6 +178,46 @@ fn edit(text: &str, key: &str, value: &Value) -> Result<String, WriteError> {
         }),
         None => Ok(edited),
     }
+}
+
+/// The file's text without the setting at `key`, and without the groups
+/// that held only it; everything else kept as it was.
+fn remove_setting(text: &str, key: &str) -> Result<String, WriteError> {
+    let path: Vec<&str> = key.split('.').collect();
+    if !is_setting(&path) {
+        return Err(WriteError::UnknownKey(key.to_owned()));
+    }
+    let root =
+        CstRootNode::parse(text, &jsonc()).map_err(|err| WriteError::Unusable(err.to_string()))?;
+    let Some((name, groups)) = path.split_last() else {
+        return Err(WriteError::UnknownKey(key.to_owned()));
+    };
+    let Some(mut object) = root.object_value() else {
+        return Ok(text.to_owned());
+    };
+    // Each group's property, outermost first, to drop the ones left empty.
+    let mut group_props = Vec::new();
+    for group in groups {
+        let Some(prop) = object.get(group) else {
+            return Ok(text.to_owned());
+        };
+        let Some(inner) = prop.object_value() else {
+            return Ok(text.to_owned());
+        };
+        group_props.push((prop, inner.clone()));
+        object = inner;
+    }
+    let Some(prop) = object.get(name) else {
+        return Ok(text.to_owned());
+    };
+    prop.remove();
+    for (prop, inner) in group_props.into_iter().rev() {
+        if !inner.properties().is_empty() {
+            break;
+        }
+        prop.remove();
+    }
+    Ok(root.to_string())
 }
 
 /// Whether `path` names a setting: a value in the settings, not a group
@@ -316,6 +377,48 @@ mod tests {
             Err(WriteError::Unusable(_))
         ));
         assert_eq!(f.text(), r#"{ "log": "#);
+    }
+
+    #[test]
+    fn a_reset_removes_the_setting_and_its_empty_group() {
+        let f = fixture(Some(
+            "{\n  // mine\n  \"log\": { \"level\": \"debug\" },\n  \"other\": true\n}\n",
+        ));
+        let seen = f.current.borrow().version.clone();
+        f.writer.reset("log.level", Some(&seen)).unwrap();
+        let text = f.text();
+        assert!(!text.contains("log"), "{text}");
+        assert!(text.contains("// mine"), "{text}");
+        assert!(text.contains("\"other\": true"), "{text}");
+        let current = f.current.borrow().clone();
+        assert_eq!(current.settings.log.level, LogLevel::Info);
+        assert_eq!(current.set_in_file, Vec::<String>::new());
+    }
+
+    #[test]
+    fn resetting_what_the_file_does_not_set_writes_nothing() {
+        for text in ["{}", r#"{ "log": {} }"#, r#"{ "log": 3 }"#] {
+            let f = fixture(Some(text));
+            f.writer.reset("log.level", None).unwrap();
+            assert_eq!(f.text(), text);
+        }
+        let f = fixture(None);
+        f.writer.reset("log.level", Some("")).unwrap();
+        assert!(!f.path.exists());
+    }
+
+    #[test]
+    fn a_reset_checks_the_key_and_the_version() {
+        let f = fixture(Some(r#"{ "log": { "level": "debug" } }"#));
+        assert_eq!(
+            f.writer.reset("log", None),
+            Err(WriteError::UnknownKey("log".into()))
+        );
+        assert_eq!(
+            f.writer.reset("log.level", Some("stale")),
+            Err(WriteError::Conflict)
+        );
+        assert!(f.text().contains("debug"));
     }
 
     #[test]

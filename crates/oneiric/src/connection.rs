@@ -61,6 +61,8 @@ pub enum Update {
         settings: Settings,
         problems: Vec<SettingsProblem>,
         version: String,
+        /// The settings the daemon's file sets; the rest have defaults.
+        set_in_file: Vec<String>,
     },
     /// What became of a setting write the UI handed over.
     SettingOutcome(SubmissionId, CommandOutcome),
@@ -240,9 +242,12 @@ async fn serve(
                     Ok(Incoming::Message(ServerMessage::ThreadUpserted { thread, .. })) => {
                         Update::ThreadUpserted(thread)
                     }
-                    Ok(Incoming::Message(ServerMessage::Settings { settings, problems, version })) => {
-                        Update::Settings { settings, problems, version }
-                    }
+                    Ok(Incoming::Message(ServerMessage::Settings {
+                        settings,
+                        problems,
+                        version,
+                        set_in_file,
+                    })) => Update::Settings { settings, problems, version, set_in_file },
                     // The daemon is about to close the connection.
                     Ok(Incoming::Message(ServerMessage::Error { message })) => break Stop::Lost(message),
                     // Nothing else is sent once connected.

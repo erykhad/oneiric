@@ -197,8 +197,10 @@ value falls back to its default alone. Each problem is logged, and the log
 level (`log.level`, unless `RUST_LOG` is set) follows the file live.
 
 A client that sends `watch_settings` gets a `settings` message (the
-settings, their problems and the file's `version`) at once and after every
-change; clients that do not ask get none. `write_setting` sets one setting
+settings, their problems, the file's `version` and the keys it sets,
+`set_in_file`) at once and after every change; clients that do not ask get
+none. `reset_setting` removes one setting from the file (and a group it
+leaves empty), so it has its default. `write_setting` sets one setting
 by its dotted key, if the file is still at the `version` the client names:
 the daemon edits the file through a concrete syntax tree, so comments,
 order and formatting stay as they were, writes it atomically, and replies

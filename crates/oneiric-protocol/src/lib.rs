@@ -79,6 +79,14 @@ pub enum ClientMessage {
         /// whatever the file now holds.
         expected_version: Option<String>,
     },
+    /// Remove one setting from the daemon's settings file, so it has its
+    /// default (nothing to do if the file does not set it). Replied to as
+    /// `write_setting` is.
+    ResetSetting {
+        request_id: u64,
+        key: String,
+        expected_version: Option<String>,
+    },
 }
 
 /// Messages the daemon sends to a client.
@@ -119,6 +127,9 @@ pub enum ServerMessage {
         /// Which contents of the settings file these are; a write names it
         /// as its `expected_version`. Empty when there is no file.
         version: String,
+        /// The settings the file sets, as dotted keys; every other one has
+        /// its default.
+        set_in_file: Vec<String>,
     },
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },

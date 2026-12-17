@@ -274,22 +274,19 @@ impl Connection {
                     writer.set(&key, &value, expected_version.as_deref())
                 })
                 .await;
-                let reply = match written {
-                    Ok(Ok(())) => ServerMessage::Accepted { request_id },
-                    Ok(Err(err @ WriteError::Io(_))) => ServerMessage::Failed {
-                        request_id,
-                        reason: err.to_string(),
-                    },
-                    Ok(Err(err)) => ServerMessage::Rejected {
-                        request_id,
-                        reason: err.to_string(),
-                    },
-                    Err(err) => ServerMessage::Failed {
-                        request_id,
-                        reason: format!("the write did not finish: {err}"),
-                    },
-                };
-                self.send(&reply).await
+                self.send(&write_reply(request_id, written)).await
+            }
+            Ok(ClientMessage::ResetSetting {
+                request_id,
+                key,
+                expected_version,
+            }) => {
+                let writer = self.settings_writer.clone();
+                let written = tokio::task::spawn_blocking(move || {
+                    writer.reset(&key, expected_version.as_deref())
+                })
+                .await;
+                self.send(&write_reply(request_id, written)).await
             }
             Ok(ClientMessage::WatchSettings) => {
                 self.watching_settings = true;
@@ -323,5 +320,28 @@ impl Connection {
             .send(Message::Text(text.into()))
             .await
             .map_err(ConnectionError::Socket)
+    }
+}
+
+/// The reply to a settings write or reset: what the writer said, or
+/// `failed` if its blocking task did not finish.
+fn write_reply(
+    request_id: u64,
+    written: Result<Result<(), WriteError>, tokio::task::JoinError>,
+) -> ServerMessage {
+    match written {
+        Ok(Ok(())) => ServerMessage::Accepted { request_id },
+        Ok(Err(err @ WriteError::Io(_))) => ServerMessage::Failed {
+            request_id,
+            reason: err.to_string(),
+        },
+        Ok(Err(err)) => ServerMessage::Rejected {
+            request_id,
+            reason: err.to_string(),
+        },
+        Err(err) => ServerMessage::Failed {
+            request_id,
+            reason: format!("the write did not finish: {err}"),
+        },
     }
 }

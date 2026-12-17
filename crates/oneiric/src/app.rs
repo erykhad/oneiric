@@ -150,6 +150,7 @@ impl AppView {
                 settings,
                 problems,
                 version,
+                ..
             } => self.settings.update(cx, |view, cx| {
                 view.show(settings, problems, version, cx);
             }),
