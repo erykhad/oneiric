@@ -20,6 +20,9 @@ use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, Tone}
 
 pub use oneiric_protocol::settings::Scope;
 
+/// What a write is called in the page's notice.
+const SUBJECT: &str = "Setting";
+
 /// What a write that met a `conflict` says: the daemon sent the file as it
 /// now is just before.
 pub const SETTINGS_CHANGED: &str =
@@ -375,7 +378,7 @@ impl SettingsModel {
             return None;
         }
         let Some(shown) = self.shown.as_ref().filter(|_| self.can_change()) else {
-            self.notice = Some(format!("Not changed: {NOT_CONNECTED}"));
+            self.notice = notice(&CommandOutcome::NotSent(NOT_CONNECTED.to_owned()));
             return None;
         };
         let write = SettingWrite {
@@ -398,13 +401,7 @@ impl SettingsModel {
             return;
         }
         self.pending = None;
-        self.notice = match outcome {
-            CommandOutcome::Accepted => None,
-            CommandOutcome::Rejected(reason) => Some(format!("Not changed: {reason}")),
-            CommandOutcome::Failed(reason) => Some(format!("Not saved: {reason}")),
-            CommandOutcome::NotSent(reason) => Some(format!("Not changed: {reason}")),
-            CommandOutcome::Unknown(reason) => Some(format!("May not have been saved: {reason}")),
-        };
+        self.notice = notice(&outcome);
     }
 
     /// A connected model showing `level`, set in the file unless it is the
@@ -434,6 +431,14 @@ impl SettingsModel {
         model.show(settings, "v1".into(), vec![level_status], file_problems);
         model
     }
+}
+
+/// What the page says about a write's `outcome`: nothing if it went
+/// through, else what became of it and why.
+fn notice(outcome: &CommandOutcome) -> Option<String> {
+    outcome
+        .problem(SUBJECT)
+        .map(|problem| format!("{}: {}", problem.headline, problem.reason))
 }
 
 /// A choice's label: its value, capitalized (`debug` → `Debug`).
@@ -527,7 +532,10 @@ mod tests {
         assert_eq!(selected(&row), Vec::<String>::new());
         assert!(!row.enabled);
         assert_eq!(choose_level(&mut model, LogLevel::Debug), None);
-        assert!(model.notice().is_some());
+        assert_eq!(
+            model.notice(),
+            Some("Setting not sent: not connected to oneiricd")
+        );
         assert_eq!(model.status().1, Tone::Warning);
     }
 
@@ -613,7 +621,7 @@ mod tests {
         let mut model = SettingsModel::fixture(LogLevel::Info);
         let (id, _) = choose_level(&mut model, LogLevel::Debug).unwrap();
         model.write_outcome(id, CommandOutcome::Rejected("the file changed".into()));
-        assert_eq!(model.notice(), Some("Not changed: the file changed"));
+        assert_eq!(model.notice(), Some("Setting rejected: the file changed"));
         let (id, _) = choose_level(&mut model, LogLevel::Debug).unwrap();
         assert_eq!(model.notice(), None);
         model.write_outcome(id, CommandOutcome::Accepted);

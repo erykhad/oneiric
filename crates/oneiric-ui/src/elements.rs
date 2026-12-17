@@ -42,6 +42,8 @@ use gpui_component::input::Input;
 /// its override note `settings-overridden-<key>`; sections are
 /// `settings-section-<id>`.
 pub mod selector {
+    use oneiric_protocol::ThreadId;
+
     use crate::view_model::Group;
 
     pub const COMPOSER_INPUT: &str = "composer-input";
@@ -57,8 +59,8 @@ pub mod selector {
     pub const SETTINGS_PROBLEMS: &str = "settings-problems";
     pub const SETTINGS_NOTICE: &str = "settings-notice";
 
-    pub fn thread_row(id: u64) -> String {
-        format!("thread-row-{id}")
+    pub fn thread_row(id: ThreadId) -> String {
+        format!("thread-row-{}", id.get())
     }
 
     pub fn group_row(group: Group) -> String {
@@ -72,7 +74,7 @@ pub mod selector {
     fn group_id(group: Group) -> String {
         group
             .project_id()
-            .map_or_else(|| "none".to_owned(), |id| id.to_string())
+            .map_or_else(|| "none".to_owned(), |id| id.get().to_string())
     }
 
     /// The option `value` (as the settings file spells it) of the setting

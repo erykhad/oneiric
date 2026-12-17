@@ -6,30 +6,51 @@
 use oneiric_core::{Command, Project, ProjectId, Thread, ThreadId};
 use oneiric_engine::Change;
 use oneiric_protocol::settings::{SettingOverride, SettingStatus};
-use oneiric_protocol::{ServerMessage, WireCommand, WireMachine, WireProject, WireThread};
+use oneiric_protocol::{
+    self as protocol, ServerMessage, WireCommand, WireMachine, WireProject, WireThread,
+};
 use oneiric_settings::Loaded;
 
 pub(crate) fn command(command: WireCommand) -> Command {
     match command {
         WireCommand::CreateProject { root, name } => Command::CreateProject { root, name },
         WireCommand::RenameProject { project_id, name } => Command::RenameProject {
-            project_id: ProjectId::new(project_id),
+            project_id: project_id_from_wire(project_id),
             name,
         },
         WireCommand::CreateThread { title, project_id } => Command::CreateThread {
             title,
-            project_id: project_id.map(ProjectId::new),
+            project_id: project_id.map(project_id_from_wire),
         },
         WireCommand::RenameThread { thread_id, title } => Command::RenameThread {
-            thread_id: ThreadId::new(thread_id),
+            thread_id: thread_id_from_wire(thread_id),
             title,
         },
     }
 }
 
+// The core's ids and the protocol's carry the same number. Both types are
+// foreign here, so these are functions, not `From` impls.
+
+fn project_id_from_wire(id: protocol::ProjectId) -> ProjectId {
+    ProjectId::new(id.get())
+}
+
+fn project_id_to_wire(id: ProjectId) -> protocol::ProjectId {
+    protocol::ProjectId::new(id.get())
+}
+
+fn thread_id_from_wire(id: protocol::ThreadId) -> ThreadId {
+    ThreadId::new(id.get())
+}
+
+fn thread_id_to_wire(id: ThreadId) -> protocol::ThreadId {
+    protocol::ThreadId::new(id.get())
+}
+
 pub(crate) fn project(project: &Project) -> WireProject {
     WireProject {
-        project_id: project.id.get(),
+        project_id: project_id_to_wire(project.id),
         name: project.name.clone(),
         root: project.root.as_str().to_owned(),
         created_at_ms: project.created_at.as_millis(),
@@ -38,8 +59,8 @@ pub(crate) fn project(project: &Project) -> WireProject {
 
 pub(crate) fn thread(thread: &Thread) -> WireThread {
     WireThread {
-        thread_id: thread.id.get(),
-        project_id: thread.project_id.map(ProjectId::get),
+        thread_id: thread_id_to_wire(thread.id),
+        project_id: thread.project_id.map(project_id_to_wire),
         title: thread.title.clone(),
         created_at_ms: thread.created_at.as_millis(),
     }
@@ -152,8 +173,8 @@ mod tests {
             ServerMessage::ThreadUpserted {
                 seq: 9,
                 thread: WireThread {
-                    thread_id: 2,
-                    project_id: Some(4),
+                    thread_id: protocol::ThreadId::new(2),
+                    project_id: Some(protocol::ProjectId::new(4)),
                     title: "t".into(),
                     created_at_ms: 5,
                 },
@@ -177,7 +198,7 @@ mod tests {
             ServerMessage::ProjectUpserted {
                 seq: 3,
                 project: WireProject {
-                    project_id: 4,
+                    project_id: protocol::ProjectId::new(4),
                     name: "oneiric".into(),
                     root: "/work/oneiric".into(),
                     created_at_ms: 5,
@@ -190,7 +211,7 @@ mod tests {
     fn commands_arrive_as_domain_commands() {
         assert_eq!(
             command(WireCommand::RenameThread {
-                thread_id: 3,
+                thread_id: protocol::ThreadId::new(3),
                 title: "x".into()
             }),
             Command::RenameThread {
@@ -201,7 +222,7 @@ mod tests {
         assert_eq!(
             command(WireCommand::CreateThread {
                 title: "x".into(),
-                project_id: Some(2),
+                project_id: Some(protocol::ProjectId::new(2)),
             }),
             Command::CreateThread {
                 title: "x".into(),

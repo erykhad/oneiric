@@ -15,6 +15,8 @@ use crate::view_model::Tone;
 pub enum Color {
     #[default]
     Default,
+    /// Text one step below the body (the `text_secondary` token), such as
+    /// the window's caption glyphs.
     Secondary,
     Muted,
     /// Disabled controls and icons only, never body text (3.3:1).

@@ -190,7 +190,7 @@ impl RowHeight {
 pub enum BarHeight {
     /// 36: every pane's top bar.
     Toolbar,
-    /// 30: the composer bar, panel footers.
+    /// 30: the composer bar, the sidebar's footer.
     Status,
 }
 

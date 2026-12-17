@@ -185,19 +185,55 @@ pub enum WireCommand {
         name: Option<String>,
     },
     RenameProject {
-        project_id: u64,
+        project_id: ProjectId,
         name: String,
     },
     /// Start a thread in the project `project_id`, or in none when absent.
     CreateThread {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        project_id: Option<u64>,
+        project_id: Option<ProjectId>,
     },
     RenameThread {
-        thread_id: u64,
+        thread_id: ThreadId,
         title: String,
     },
+}
+
+/// A project's id on the wire: a bare number, allocated by the daemon,
+/// never by clients.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(transparent)]
+pub struct ProjectId(u64);
+
+impl ProjectId {
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// A thread's id on the wire: a bare number, allocated by the daemon,
+/// never by clients.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(transparent)]
+pub struct ThreadId(u64);
+
+impl ThreadId {
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
 }
 
 /// The machine a daemon runs on and the user it runs as. Not an account:
@@ -214,7 +250,7 @@ pub struct WireMachine {
 /// A project as clients show it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireProject {
-    pub project_id: u64,
+    pub project_id: ProjectId,
     pub name: String,
     /// The folder, an absolute path on the daemon's machine.
     pub root: String,
@@ -224,9 +260,9 @@ pub struct WireProject {
 /// A thread as clients show it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireThread {
-    pub thread_id: u64,
+    pub thread_id: ThreadId,
     /// The project the thread belongs to; `null` for none.
-    pub project_id: Option<u64>,
+    pub project_id: Option<ProjectId>,
     pub title: String,
     pub created_at_ms: u64,
 }
@@ -278,5 +314,19 @@ mod tests {
         let json = r#"{"type":"create_thread","title":"t"}"#;
         assert_eq!(serde_json::to_string(&command).unwrap(), json);
         assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+    }
+
+    /// Ids are typed in Rust and bare numbers on the wire.
+    #[test]
+    fn ids_are_bare_numbers_on_the_wire() {
+        let thread = WireThread {
+            thread_id: ThreadId::new(7),
+            project_id: Some(ProjectId::new(3)),
+            title: "t".into(),
+            created_at_ms: 0,
+        };
+        let json = r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0}"#;
+        assert_eq!(serde_json::to_string(&thread).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
     }
 }

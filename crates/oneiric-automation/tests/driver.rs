@@ -11,7 +11,7 @@ use gpui::{
     Pixels, Point, Role, TestAppContext, VisualContext as _, VisualTestContext, WindowVisibility,
 };
 use oneiric_automation::driver;
-use oneiric_protocol::WireCommand;
+use oneiric_protocol::{ThreadId, WireCommand};
 use oneiric_ui::elements::selector;
 use oneiric_ui::test_support::{composer_text, open};
 use oneiric_ui::view_model::{Group, WorkspaceModel};
@@ -115,7 +115,10 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
                 selector::group_row(Group::NoProject).as_str(),
                 Role::ListItem
             ),
-            (selector::thread_row(1).as_str(), Role::ListItem),
+            (
+                selector::thread_row(ThreadId::new(1)).as_str(),
+                Role::ListItem
+            ),
             (selector::SIDEBAR_FOOTER, Role::Button),
             (selector::COMPOSER_INPUT, Role::TextInput),
             (selector::NEW_THREAD_BUTTON, Role::Button),
@@ -134,7 +137,7 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
             let thread = oneiric_protocol::WireThread {
-                thread_id: 2,
+                thread_id: ThreadId::new(2),
                 project_id: None,
                 title: "Second".into(),
                 created_at_ms: 0,
@@ -148,7 +151,9 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
         .unwrap();
 
     assert!(
-        frame.find(&selector::thread_row(2)).is_some(),
+        frame
+            .find(&selector::thread_row(ThreadId::new(2)))
+            .is_some(),
         "{:?}",
         frame.elements
     );

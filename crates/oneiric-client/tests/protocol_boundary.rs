@@ -12,7 +12,7 @@
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_protocol::settings::{LogLevel, SettingOverride, SettingStatus, Settings};
-use oneiric_protocol::{ServerMessage, WireCommand};
+use oneiric_protocol::{ProjectId, ServerMessage, ThreadId, WireCommand};
 use oneiric_server::test_support::TestDaemon;
 
 /// What the daemon sent, when it is not a reply to a command.
@@ -211,7 +211,7 @@ async fn daemon_resets_a_client_that_resumes_beyond_the_log() {
     create_thread(&daemon, "after reset").await;
     match message(stale.next_message().await.unwrap()) {
         ServerMessage::ThreadUpserted { seq, thread } => {
-            assert_eq!((seq, thread.thread_id), (1, 1))
+            assert_eq!((seq, thread.thread_id), (1, ThreadId::new(1)))
         }
         other => panic!("expected thread 1, got {other:?}"),
     }
@@ -254,7 +254,7 @@ async fn daemon_keeps_projects_and_their_threads() {
     assert_eq!(send(&daemon, create_project()).await, Reply::Accepted);
     let thread = WireCommand::CreateThread {
         title: "Fix login".into(),
-        project_id: Some(1),
+        project_id: Some(ProjectId::new(1)),
     };
     assert_eq!(send(&daemon, thread).await, Reply::Accepted);
     create_thread(&daemon, "loose").await;
@@ -266,7 +266,7 @@ async fn daemon_keeps_projects_and_their_threads() {
     assert_eq!(reason, format!("{root} is already the project \"oneiric\""));
     let orphan = WireCommand::CreateThread {
         title: "x".into(),
-        project_id: Some(9),
+        project_id: Some(ProjectId::new(9)),
     };
     assert_eq!(
         send(&daemon, orphan).await,
@@ -289,16 +289,19 @@ async fn daemon_keeps_projects_and_their_threads() {
         .iter()
         .map(|p| (p.project_id, p.name.as_str(), p.root.as_str()))
         .collect();
-    assert_eq!(projects, [(1, "oneiric", root.as_str())]);
+    assert_eq!(projects, [(ProjectId::new(1), "oneiric", root.as_str())]);
     let threads: Vec<_> = threads
         .iter()
         .map(|t| (t.title.as_str(), t.project_id))
         .collect();
-    assert_eq!(threads, [("loose", None), ("Fix login", Some(1))]);
+    assert_eq!(
+        threads,
+        [("loose", None), ("Fix login", Some(ProjectId::new(1)))]
+    );
 
     // A renamed project keeps its place and comes as a row of its own.
     let rename = WireCommand::RenameProject {
-        project_id: 1,
+        project_id: ProjectId::new(1),
         name: "app".into(),
     };
     assert_eq!(send(&daemon, rename).await, Reply::Accepted);
@@ -306,7 +309,7 @@ async fn daemon_keeps_projects_and_their_threads() {
         ServerMessage::ProjectUpserted { seq, project } => {
             assert_eq!(
                 (seq, project.project_id, project.name.as_str()),
-                (4, 1, "app")
+                (4, ProjectId::new(1), "app")
             );
         }
         other => panic!("expected project 1, got {other:?}"),

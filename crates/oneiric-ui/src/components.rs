@@ -6,8 +6,8 @@
 //!
 //! - [`Pane`]: a panel's surface: an optional [`Bar`] on top, a body that
 //!   takes the rest, an optional footer.
-//! - [`Bar`]: the 36px strip across the top of a pane (or 30px at its
-//!   foot): a leading action, a title and meta, or children, then actions.
+//! - [`Bar`]: the 36px strip across the top of a pane: a leading action,
+//!   a title and meta, or children, then actions.
 //!   Top bars can be the window's title bar ([`Bar::title_bar`]).
 //! - [`WindowCaptions`]: Windows' minimize, maximize and close buttons, as
 //!   a window that draws its own title bar shows them.
@@ -92,8 +92,8 @@ impl Pane {
         self
     }
 
-    /// What sits at the bottom: a [`Bar::footer`], or a taller strip of
-    /// its own such as the composer.
+    /// What sits at the bottom, such as the sidebar's [`FooterButton`] or
+    /// the composer.
     pub fn footer(mut self, footer: impl IntoElement) -> Self {
         self.footer = Some(footer.into_any_element());
         self
@@ -135,22 +135,13 @@ struct TitleBarPart {
     end: bool,
 }
 
-/// Which side of a pane a [`Bar`] sits on: its divider faces the body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Edge {
-    Top,
-    Bottom,
-}
-
-/// A strip across a pane: [`Bar::toolbar`] on top (36px) or
-/// [`Bar::footer`] at the bottom (30px), with a 1px divider towards the
-/// body. It lays out a leading action, a title and meta, or children, on
-/// the left and its end slot on the right. A sidebar's bar is inset 14px on the left; a
-/// content pane's ([`Bar::content`]) 20px, in line with what it heads.
+/// The strip across the top of a pane ([`Bar::toolbar`], 36px), with a
+/// 1px divider under it. It lays out a leading action, a title and meta,
+/// or children, on the left and its end slot on the right. A sidebar's bar
+/// is inset 14px on the left; a content pane's ([`Bar::content`]) 20px, in
+/// line with what it heads.
 #[derive(IntoElement)]
 pub struct Bar {
-    height: BarHeight,
-    edge: Edge,
     content: bool,
     title_bar: TitleBarPart,
     start: Option<AnyElement>,
@@ -163,18 +154,7 @@ pub struct Bar {
 impl Bar {
     /// A pane's top bar.
     pub fn toolbar() -> Self {
-        Self::new(BarHeight::Toolbar, Edge::Top)
-    }
-
-    /// A pane's bottom bar.
-    pub fn footer() -> Self {
-        Self::new(BarHeight::Status, Edge::Bottom)
-    }
-
-    fn new(height: BarHeight, edge: Edge) -> Self {
         Self {
-            height,
-            edge,
             content: false,
             title_bar: TitleBarPart::default(),
             start: None,
@@ -292,7 +272,7 @@ impl RenderOnce for Bar {
             .child(middle);
         div()
             .flex_none()
-            .h(self.height.height())
+            .h(BarHeight::Toolbar.height())
             .map(|bar| {
                 let (left, right) = if self.content {
                     (px(20.), px(12.))
@@ -310,10 +290,7 @@ impl RenderOnce for Bar {
             .items_center()
             .gap_3()
             .border_color(colors.border)
-            .map(|bar| match self.edge {
-                Edge::Top => bar.border_b_1(),
-                Edge::Bottom => bar.border_t_1(),
-            })
+            .border_b_1()
             .child(start)
             .child(
                 div()
@@ -364,7 +341,7 @@ impl RenderOnce for WindowCaptions {
                 .justify_center()
                 .font_family("Segoe MDL2 Assets")
                 .text_size(px(10.))
-                .text_color(colors.text_secondary)
+                .text_color(colors.color(Color::Secondary))
                 .hover(move |style| style.bg(hover_bg).text_color(hover_text))
                 .window_control_area(area)
                 .child(glyph)

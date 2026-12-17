@@ -9,7 +9,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use gpui::{Entity, Role, TestAppContext, VisualTestContext};
-use oneiric_protocol::{WireCommand, WireThread};
+use oneiric_protocol::{ThreadId, WireCommand, WireThread};
 use oneiric_ui::elements::selector;
 use oneiric_ui::test_support::{click, composer_text, open, status_label};
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, SubmissionId, WorkspaceModel};
@@ -80,7 +80,7 @@ fn the_row_appears_when_the_daemon_event_arrives(cx: &mut TestAppContext) {
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
             let thread = WireThread {
-                thread_id: 1,
+                thread_id: ThreadId::new(1),
                 project_id: None,
                 title: "Fix login".into(),
                 created_at_ms: 0,

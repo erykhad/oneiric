@@ -12,7 +12,7 @@
 
 use gpui::TestAppContext;
 use oneiric::test_support::{Daemon, click, composer_text, has_row, open_app, wait_until};
-use oneiric_protocol::WireThread;
+use oneiric_protocol::{ThreadId, WireThread};
 use oneiric_ui::elements::selector;
 use oneiric_ui::view_model::{CommandOutcome, Group};
 
@@ -36,7 +36,7 @@ fn clicking_new_thread_creates_the_thread_in_the_daemon(cx: &mut TestAppContext)
     assert_eq!(
         daemon.threads(),
         [WireThread {
-            thread_id: 1,
+            thread_id: ThreadId::new(1),
             project_id: None,
             title: "Fix login".into(),
             created_at_ms: 1_000,
@@ -71,7 +71,7 @@ fn the_daemon_rejecting_an_empty_title_shows_in_the_status_line(cx: &mut TestApp
     let status = cx.update(|_, cx| view.read(cx).model().status_label());
     assert_eq!(
         status,
-        "0 threads · last command rejected: thread title must not be empty"
+        "0 threads · command rejected: thread title must not be empty"
     );
     assert!(cx.update(|_, cx| view.read(cx).model().threads().is_empty()));
     assert!(daemon.threads().is_empty());

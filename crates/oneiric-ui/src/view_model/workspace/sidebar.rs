@@ -6,6 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use oneiric_protocol::ThreadId;
+
 use super::{Group, NO_PROJECT, ProjectRow, Selection, ThreadRow};
 
 /// One row of the left sidebar.
@@ -24,7 +26,7 @@ pub enum SidebarEntry {
     },
     /// A thread in the group above it.
     Thread {
-        id: u64,
+        id: ThreadId,
         title: String,
         selected: bool,
     },

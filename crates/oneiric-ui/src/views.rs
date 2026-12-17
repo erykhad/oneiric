@@ -34,7 +34,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::DropdownMenu as _;
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::{Icon, IconName};
-use oneiric_protocol::{WireCommand, WireMachine, WireProject, WireThread};
+use oneiric_protocol::{ThreadId, WireCommand, WireMachine, WireProject, WireThread};
 
 use self::settings::OpenSettings;
 use crate::components::{
@@ -224,7 +224,7 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn select_thread(&mut self, id: u64, cx: &mut Context<Self>) {
+    fn select_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         self.model.select_thread(id);
         cx.notify();
     }

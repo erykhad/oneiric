@@ -24,7 +24,7 @@
 
 use std::collections::HashSet;
 
-use oneiric_protocol::{WireCommand, WireMachine, WireProject, WireThread};
+use oneiric_protocol::{ProjectId, ThreadId, WireCommand, WireMachine, WireProject, WireThread};
 
 use self::submissions::{Pending, Submissions};
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId};
@@ -43,7 +43,7 @@ pub const NO_PROJECT: &str = "No project";
 /// A project as the daemon sent it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectRow {
-    pub id: u64,
+    pub id: ProjectId,
     pub name: String,
     /// Its folder, an absolute path on the daemon's machine.
     pub root: String,
@@ -52,8 +52,8 @@ pub struct ProjectRow {
 /// A thread as the daemon sent it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadRow {
-    pub id: u64,
-    pub project_id: Option<u64>,
+    pub id: ThreadId,
+    pub project_id: Option<ProjectId>,
     pub title: String,
 }
 
@@ -67,18 +67,18 @@ impl ThreadRow {
 /// A group of threads in the sidebar: one project's, or those in none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Group {
-    Project(u64),
+    Project(ProjectId),
     NoProject,
 }
 
 impl Group {
     /// The group of a thread whose `project_id` this is.
-    pub fn of(project_id: Option<u64>) -> Self {
+    pub fn of(project_id: Option<ProjectId>) -> Self {
         project_id.map_or(Group::NoProject, Group::Project)
     }
 
     /// The `project_id` a thread created in this group is sent with.
-    pub fn project_id(self) -> Option<u64> {
+    pub fn project_id(self) -> Option<ProjectId> {
         match self {
             Group::Project(id) => Some(id),
             Group::NoProject => None,
@@ -90,7 +90,7 @@ impl Group {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
     /// A thread.
-    Thread(u64),
+    Thread(ThreadId),
     /// A new thread, not yet sent, in a group: the composer creates it.
     Draft(Group),
 }
@@ -234,7 +234,7 @@ impl WorkspaceModel {
     }
 
     /// Show `thread` in the centre pane.
-    pub fn select_thread(&mut self, id: u64) {
+    pub fn select_thread(&mut self, id: ThreadId) {
         if self.threads.iter().any(|thread| thread.id == id) {
             self.selection = Selection::Thread(id);
             self.rebuild();
@@ -391,7 +391,7 @@ impl WorkspaceModel {
         self.rebuild();
     }
 
-    fn project(&self, id: u64) -> Option<&ProjectRow> {
+    fn project(&self, id: ProjectId) -> Option<&ProjectRow> {
         self.projects.iter().find(|project| project.id == id)
     }
 
@@ -495,8 +495,8 @@ mod tests {
 
     fn thread(id: u64, project_id: Option<u64>, title: &str) -> WireThread {
         WireThread {
-            thread_id: id,
-            project_id,
+            thread_id: ThreadId::new(id),
+            project_id: project_id.map(ProjectId::new),
             title: title.into(),
             created_at_ms: 0,
         }
@@ -504,7 +504,7 @@ mod tests {
 
     fn project(id: u64, name: &str) -> WireProject {
         WireProject {
-            project_id: id,
+            project_id: ProjectId::new(id),
             name: name.into(),
             root: format!("C:\\work\\{name}"),
             created_at_ms: 0,
@@ -606,19 +606,19 @@ mod tests {
     #[test]
     fn a_collapsed_group_hides_its_threads_until_expanded() {
         let mut model = WorkspaceModel::fixture_with_projects();
-        model.toggle_group(Group::Project(1));
+        model.toggle_group(Group::Project(ProjectId::new(1)));
         assert_eq!(sidebar(&model)[..2], ["> oneiric (2)", "# the-zed (1)"]);
         // Collapsing survives new rows.
         model.upsert_thread(&thread(9, Some(1), "new"));
         assert_eq!(sidebar(&model)[0], "> oneiric (3)");
-        model.toggle_group(Group::Project(1));
+        model.toggle_group(Group::Project(ProjectId::new(1)));
         assert_eq!(sidebar(&model)[..2], ["# oneiric (3)", "- new"]);
     }
 
     #[test]
     fn selecting_a_thread_shows_it_in_the_centre() {
         let mut model = WorkspaceModel::fixture_with_projects();
-        model.select_thread(2);
+        model.select_thread(ThreadId::new(2));
         assert_eq!(
             model.center(),
             Center::Thread {
@@ -628,8 +628,8 @@ mod tests {
         );
         assert!(sidebar(&model).contains(&"- Read how the sidebar groups threads *".to_owned()));
         // Unknown threads cannot be selected.
-        model.select_thread(99);
-        assert_eq!(model.selection(), Selection::Thread(2));
+        model.select_thread(ThreadId::new(99));
+        assert_eq!(model.selection(), Selection::Thread(ThreadId::new(2)));
     }
 
     /// A draft in a project shows where the thread will run, and its
@@ -637,7 +637,7 @@ mod tests {
     #[test]
     fn a_draft_creates_its_thread_in_its_project() {
         let mut model = WorkspaceModel::fixture_with_projects();
-        model.start_draft(Group::Project(2));
+        model.start_draft(Group::Project(ProjectId::new(2)));
         assert_eq!(
             model.center(),
             Center::Draft {
@@ -651,7 +651,7 @@ mod tests {
             command,
             WireCommand::CreateThread {
                 title: "Fix login".into(),
-                project_id: Some(2),
+                project_id: Some(ProjectId::new(2)),
             }
         );
     }
@@ -659,7 +659,7 @@ mod tests {
     #[test]
     fn with_a_thread_selected_the_composer_sends_nothing() {
         let mut model = WorkspaceModel::fixture_with_projects();
-        model.select_thread(1);
+        model.select_thread(ThreadId::new(1));
         assert_eq!(model.submit_create_thread("x"), None);
         assert_eq!(model.notice(), None);
     }
@@ -669,13 +669,13 @@ mod tests {
     #[test]
     fn a_selection_that_is_gone_falls_back_to_a_draft() {
         let mut model = WorkspaceModel::fixture_with_projects();
-        model.select_thread(4);
+        model.select_thread(ThreadId::new(4));
         model.connected(true);
         assert_eq!(model.selection(), Selection::Draft(Group::NoProject));
         assert!(model.entries().is_empty());
 
         let mut model = WorkspaceModel::fixture_with_projects();
-        model.start_draft(Group::Project(1));
+        model.start_draft(Group::Project(ProjectId::new(1)));
         model.show_snapshot(&[], &[]);
         assert_eq!(model.selection(), Selection::Draft(Group::NoProject));
     }
@@ -703,7 +703,7 @@ mod tests {
         assert_eq!(model.command_outcome(id, rejected, ""), None);
         assert_eq!(
             model.status_label(),
-            "0 threads · last command rejected: C:\\work is already the project \"work\""
+            "0 threads · command rejected: C:\\work is already the project \"work\""
         );
     }
 
@@ -732,7 +732,7 @@ mod tests {
         model.command_outcome(id, CommandOutcome::Rejected("empty title".into()), "");
         assert_eq!(
             model.status_label(),
-            "2 threads · last command rejected: empty title"
+            "2 threads · command rejected: empty title"
         );
         model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
         assert!(
@@ -752,7 +752,7 @@ mod tests {
         assert_eq!(restored.as_deref(), Some("Fix login"));
         assert_eq!(
             model.status_label(),
-            "0 threads · last command failed: disk full"
+            "0 threads · command failed: disk full"
         );
     }
 
@@ -829,7 +829,7 @@ mod tests {
             ),
             (
                 CommandOutcome::Rejected("title too long".into()),
-                "0 threads · last command rejected: title too long",
+                "0 threads · command rejected: title too long",
             ),
         ] {
             let mut model = WorkspaceModel::fixture(0);
@@ -892,12 +892,12 @@ mod tests {
     #[test]
     fn the_sidebar_collapses_and_expands() {
         let mut model = WorkspaceModel::fixture_with_projects();
-        model.select_thread(2);
+        model.select_thread(ThreadId::new(2));
         assert!(model.sidebar_open());
         model.toggle_sidebar();
         assert!(!model.sidebar_open());
         assert_eq!(model.entries().len(), 7);
-        assert_eq!(model.selection(), Selection::Thread(2));
+        assert_eq!(model.selection(), Selection::Thread(ThreadId::new(2)));
         model.toggle_sidebar();
         assert!(model.sidebar_open());
     }
@@ -915,7 +915,7 @@ mod tests {
             model.banner(),
             Some(Banner {
                 tone: Tone::Error,
-                title: "Last command rejected".into(),
+                title: "Command rejected".into(),
                 detail: "empty title".into(),
             })
         );
@@ -926,8 +926,7 @@ mod tests {
             Some(Banner {
                 tone: Tone::Warning,
                 title: "Not connected to oneiricd".into(),
-                detail: "connection refused. Reconnecting. Last command rejected: empty title."
-                    .into(),
+                detail: "connection refused. Reconnecting. Command rejected: empty title.".into(),
             })
         );
         assert_eq!(

@@ -25,6 +25,7 @@ use gpui::{
 };
 use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
+use oneiric_protocol::{ProjectId, ThreadId};
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingsModel};
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, Group, WorkspaceModel};
 use oneiric_ui::views::WorkspaceView;
@@ -129,23 +130,23 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
         "workspace-empty" => Some((disconnected(), "")),
         "workspace-collapsed" => {
             let mut model = WorkspaceModel::fixture_with_projects();
-            model.toggle_group(Group::Project(1));
+            model.toggle_group(Group::Project(ProjectId::new(1)));
             Some((model, ""))
         }
         "sidebar-collapsed" => {
             let mut model = WorkspaceModel::fixture_with_projects();
-            model.select_thread(4);
+            model.select_thread(ThreadId::new(4));
             model.toggle_sidebar();
             Some((model, ""))
         }
         "thread-selected" => {
             let mut model = WorkspaceModel::fixture_with_projects();
-            model.select_thread(4);
+            model.select_thread(ThreadId::new(4));
             Some((model, ""))
         }
         "composer-in-project" => {
             let mut model = WorkspaceModel::fixture_with_projects();
-            model.start_draft(Group::Project(2));
+            model.start_draft(Group::Project(ProjectId::new(2)));
             Some((model, "Port the sidebar's project groups"))
         }
         "composer-typed" => Some((WorkspaceModel::fixture(3), "Fix the login redirect")),
