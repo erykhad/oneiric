@@ -10,6 +10,8 @@
 //!   sidebar, then the projects with their threads ([`SidebarEntry`]),
 //!   virtualized, and at its foot who and where the daemon runs
 //!   ([`crate::view_model::SidebarFooter`]), whose menu opens the settings.
+//!   A project's or thread's row renames it from its context menu, or F2
+//!   ([`Rename`]) renames what is selected; the name is edited in the row.
 //!   While it is collapsed, the centre's toolbar starts with the button
 //!   that expands it.
 //! - Centre: the selected thread, or a draft of a new thread with the
@@ -26,12 +28,13 @@
 
 pub mod settings;
 use gpui::{
-    Anchor, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement,
-    PathPromptOptions, Pixels, Render, Role, Styled, Subscription, Window, div,
+    Anchor, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement, PathPromptOptions, Pixels,
+    Render, Role, Styled, Subscription, WeakEntity, Window, actions, div,
     prelude::FluentBuilder as _, px, uniform_list,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::menu::DropdownMenu as _;
+use gpui_component::input::{Escape, Input, InputEvent, InputState};
+use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::{Icon, IconName};
 use oneiric_protocol::{ThreadId, WireCommand, WireMachine, WireProject, WireThread};
@@ -46,8 +49,8 @@ use crate::theme::{
     StyledTypography as _, TextSize,
 };
 use crate::view_model::{
-    Center, CommandOutcome, ConnectionStatus, Group, NO_PROJECT, SidebarEntry, SubmissionId,
-    WorkspaceModel,
+    Center, CommandOutcome, ConnectionStatus, Group, NO_PROJECT, RenameTarget, Restore,
+    SidebarEntry, SubmissionId, WorkspaceModel,
 };
 
 /// What the workspace asks of its owner. Views never talk to the daemon:
@@ -65,7 +68,26 @@ pub enum WorkspaceEvent {
     },
 }
 
+actions!(
+    workspace,
+    [
+        /// Rename what is selected: the thread shown, or the project a new
+        /// thread is being written in. Bound to F2.
+        Rename
+    ]
+);
+
+/// The key context of the workspace, for its bindings.
+pub const KEY_CONTEXT: &str = "Workspace";
+
+/// The workspace's keys: F2 renames what is selected.
+pub fn key_bindings() -> Vec<KeyBinding> {
+    vec![KeyBinding::new("f2", Rename, Some(KEY_CONTEXT))]
+}
+
 const APP_NAME: &str = "Oneiric";
+/// The context menu's item that renames a project or thread.
+const RENAME_ITEM: &str = "Rename";
 /// The footer menu's item that opens the settings window.
 const SETTINGS_ITEM: &str = "Settings…";
 const COMPOSER_PLACEHOLDER: &str = "New thread title";
@@ -97,26 +119,60 @@ const SIDEBAR_LIST_INSET: Pixels = px(6.);
 pub struct WorkspaceView {
     model: WorkspaceModel,
     composer: Entity<InputState>,
+    /// The field in the row being renamed; one rename at a time.
+    rename: Entity<InputState>,
+    /// Focused when a sidebar row is clicked, so F2 reaches the workspace.
+    focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<WorkspaceEvent> for WorkspaceView {}
 
+impl Focusable for WorkspaceView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
 impl WorkspaceView {
-    pub fn new(model: WorkspaceModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(mut model: WorkspaceModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder(COMPOSER_PLACEHOLDER));
-        let subscriptions = vec![cx.subscribe_in(
-            &composer,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    this.submit(window, cx);
-                }
-            },
-        )];
+        let rename = cx.new(|cx| InputState::new(window, cx));
+        // A model that arrives mid-rename (a gallery fixture) shows the
+        // name in its field.
+        if let Some(name) = model
+            .renaming()
+            .and_then(|target| model.start_rename(target))
+        {
+            rename.update(cx, |input, cx| input.set_value(name, window, cx));
+        }
+        let subscriptions = vec![
+            cx.subscribe_in(
+                &composer,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.submit(window, cx);
+                    }
+                },
+            ),
+            // Enter, or leaving the field, renames; Esc cancels.
+            cx.subscribe_in(
+                &rename,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        this.commit_rename(window, cx)
+                    }
+                    _ => {}
+                },
+            ),
+        ];
         Self {
             model,
             composer,
+            rename,
+            focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
     }
@@ -173,7 +229,8 @@ impl WorkspaceView {
 
     /// Show what became of submission `id`. If a new thread did not go
     /// through, its title goes back into the composer (unless the user has
-    /// typed since).
+    /// typed since); if a rename did not, it opens again with the name
+    /// typed (unless another one is open).
     pub fn command_outcome(
         &mut self,
         id: SubmissionId,
@@ -182,10 +239,70 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let composer = self.composer_text(cx);
-        if let Some(title) = self.model.command_outcome(id, outcome, &composer) {
-            self.set_composer_text(&title, window, cx);
+        match self.model.command_outcome(id, outcome, &composer) {
+            Some(Restore::Composer(title)) => self.set_composer_text(&title, window, cx),
+            Some(Restore::Rename(name)) => self.edit_name(&name, window, cx),
+            None => {}
         }
         cx.notify();
+    }
+
+    /// Start renaming `target` in its row, with its name selected in the
+    /// field.
+    pub fn start_rename(
+        &mut self,
+        target: RenameTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(name) = self.model.start_rename(target) {
+            self.edit_name(&name, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The text of the rename field (for tests and dev tools).
+    pub fn rename_text(&self, cx: &gpui::App) -> String {
+        self.rename.read(cx).value().to_string()
+    }
+
+    /// Put `name` in the rename field, selected, and focus it.
+    fn edit_name(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.rename.update(cx, |input, cx| {
+            input.set_value(name, window, cx);
+            input.select_all(window, cx);
+            input.focus(window, cx);
+        });
+    }
+
+    /// Send the name in the rename field, if it changed. The rename ends
+    /// (unless nothing could be sent) and focus goes back to the sidebar.
+    fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.renaming().is_none() {
+            return;
+        }
+        let name = self.rename_text(cx);
+        if let Some((id, command)) = self.model.submit_rename(&name) {
+            cx.emit(WorkspaceEvent::Submit { id, command });
+        }
+        if self.model.renaming().is_none() {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// Stop renaming; nothing is sent.
+    fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.cancel_rename();
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// F2: rename what is selected, if it has a name to change.
+    fn rename_selected(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self.model.rename_selection() {
+            self.start_rename(target, window, cx);
+        }
     }
 
     /// Ask the daemon to add the folder `root` as a project. The "Add
@@ -224,8 +341,9 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn select_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+    fn select_thread(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         self.model.select_thread(id);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -237,8 +355,9 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn toggle_group(&mut self, group: Group, cx: &mut Context<Self>) {
+    fn toggle_group(&mut self, group: Group, window: &mut Window, cx: &mut Context<Self>) {
         self.model.toggle_group(group);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -282,7 +401,7 @@ impl WorkspaceView {
                     range
                         .filter_map(|index| {
                             let entry = this.model.entries().get(index)?.clone();
-                            Some(sidebar_row(entry, cx))
+                            Some(sidebar_row(entry, &this.rename, cx))
                         })
                         .collect::<Vec<_>>()
                 }),
@@ -465,8 +584,15 @@ impl WorkspaceView {
 }
 
 /// One sidebar row: a project (click to show or hide its threads; `+`, on
-/// hover, to start a thread in it) or a thread (click to show it).
-fn sidebar_row(entry: SidebarEntry, cx: &mut Context<WorkspaceView>) -> ListRow {
+/// hover, to start a thread in it) or a thread (click to show it). Either
+/// renames from its context menu, and while it is being renamed shows the
+/// `rename` field in its label's place.
+fn sidebar_row(
+    entry: SidebarEntry,
+    rename: &Entity<InputState>,
+    cx: &mut Context<WorkspaceView>,
+) -> ListRow {
+    let view = cx.entity().downgrade();
     match entry {
         SidebarEntry::Group {
             group,
@@ -474,6 +600,7 @@ fn sidebar_row(entry: SidebarEntry, cx: &mut Context<WorkspaceView>) -> ListRow 
             thread_count,
             new_thread_label,
             drafting,
+            renaming,
             ..
         } => {
             let new_thread = IconButton::new(
@@ -486,27 +613,70 @@ fn sidebar_row(entry: SidebarEntry, cx: &mut Context<WorkspaceView>) -> ListRow 
             )
             .size(IconSize::Small)
             .on_click(cx.listener(move |this, _, window, cx| this.start_draft(group, window, cx)));
-            ListRow::new(Tag::new(selector::group_row(group), Role::ListItem, name))
+            let row = ListRow::new(Tag::new(selector::group_row(group), Role::ListItem, &name))
                 .icon(Icon::empty().path(FOLDER_ICON))
                 .meta(thread_count.to_string())
                 .end_on_hover(new_thread)
                 .selected(drafting)
-                .on_click(cx.listener(move |this, _, _window, cx| this.toggle_group(group, cx)))
+                .when(renaming, |row| row.editor(rename_field(rename, &name, cx)))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.toggle_group(group, window, cx)),
+                );
+            // "No project" is not a project: nothing to rename.
+            match group.project_id() {
+                Some(id) => row.context_menu(rename_menu(view, RenameTarget::Project(id))),
+                None => row,
+            }
         }
         SidebarEntry::Thread {
             id,
             title,
             selected,
-        } => ListRow::new(Tag::new(selector::thread_row(id), Role::ListItem, title))
+            renaming,
+        } => ListRow::new(Tag::new(selector::thread_row(id), Role::ListItem, &title))
             .nested()
             .selected(selected)
-            .on_click(cx.listener(move |this, _, _window, cx| this.select_thread(id, cx))),
+            .when(renaming, |row| row.editor(rename_field(rename, &title, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.select_thread(id, window, cx)))
+            .context_menu(rename_menu(view, RenameTarget::Thread(id))),
+    }
+}
+
+/// The field that edits `name` in its row: borderless, in the row's own
+/// text size, so the name stays where it was.
+fn rename_field(rename: &Entity<InputState>, name: &str, cx: &gpui::App) -> impl IntoElement {
+    Input::new(rename)
+        .appearance(false)
+        .px_0()
+        .typography(TextSize::Ui, cx)
+        .tagged(Tag::new(
+            selector::RENAME_INPUT,
+            Role::TextInput,
+            format!("Rename {name}"),
+        ))
+}
+
+/// A sidebar row's context menu: Rename, with F2 as its key.
+fn rename_menu(
+    view: WeakEntity<WorkspaceView>,
+    target: RenameTarget,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, _| {
+        let view = view.clone();
+        menu.item(
+            PopupMenuItem::new(RENAME_ITEM)
+                .action(Box::new(Rename))
+                .on_click(move |_, window, cx| {
+                    // The view may be gone by the time the menu is used.
+                    let _ = view.update(cx, |this, cx| this.start_rename(target, window, cx));
+                }),
+        )
     }
 }
 
 impl Render for WorkspaceView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        h_resizable("workspace")
+        let panes = h_resizable("workspace")
             .child(
                 resizable_panel()
                     .size(LEFT_WIDTH)
@@ -522,6 +692,20 @@ impl Render for WorkspaceView {
                     .size_range(RIGHT_MIN_WIDTH..RIGHT_MAX_WIDTH)
                     .fixed()
                     .child(Pane::new().header(Bar::toolbar().window_end())),
-            )
+            );
+        div()
+            .size_full()
+            .track_focus(&self.focus)
+            .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(Self::rename_selected))
+            // Esc in the rename field (which lets it through) cancels.
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.model.renaming().is_some() {
+                    this.cancel_rename(window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .child(panes)
     }
 }

@@ -14,7 +14,9 @@
 //! - [`SectionHeader`]: a muted 26px label over a list ("Projects"), with
 //!   actions.
 //! - [`ListRow`]: a 28px row: an icon or a nested row's marker column, a
-//!   label, meta and actions at the end, hover and selected states.
+//!   label (or a field editing it), meta and actions at the end, hover and
+//!   selected states, and a context menu (gpui-component's
+//!   [`ContextMenuExt`]).
 //! - [`IconButton`]: an icon that acts, bare (toolbars, section headers) or
 //!   in a square ghost frame (the composer's send).
 //! - [`StatusBanner`]: the strip under a pane's toolbar that says what is
@@ -25,13 +27,16 @@
 //!   a chevron; it opens a menu (gpui-component's [`DropdownMenu`]).
 //!
 //! [`DropdownMenu`]: gpui_component::menu::DropdownMenu
+//! [`ContextMenuExt`]: gpui_component::menu::ContextMenuExt
+
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, Hsla, IntoElement, ParentElement, Pixels,
+    AnyElement, App, ClickEvent, Context, Div, ElementId, Hsla, IntoElement, ParentElement, Pixels,
     RenderOnce, SharedString, Stateful, Styled, Window, WindowControlArea, div, prelude::*, px,
     relative, svg,
 };
-use gpui_component::menu::DropdownMenu;
+use gpui_component::menu::{ContextMenuExt as _, DropdownMenu, PopupMenu};
 use gpui_component::{Icon, Selectable};
 
 use crate::elements::{Accessible as _, Tag};
@@ -414,18 +419,26 @@ impl RenderOnce for SectionHeader {
 /// row, an inset and a marker column), its label, then meta and actions.
 /// Highlighted on hover and when selected. Its [`Tag`] names it (the
 /// selector is also its element id) and, with [`ListRow::on_click`], the
-/// whole row is the click target.
+/// whole row is the click target. With [`ListRow::editor`] a field takes
+/// the label's place (a rename) and the row does not take clicks; with
+/// [`ListRow::context_menu`] a right click (or Shift+F10 while focus is in
+/// it) opens a menu.
 #[derive(IntoElement)]
 pub struct ListRow {
     tag: Tag,
     icon: Option<Icon>,
     nested: bool,
     label: SharedString,
+    editor: Option<AnyElement>,
     meta: Option<SharedString>,
     end_on_hover: Vec<AnyElement>,
     selected: bool,
     on_click: Option<ClickHandler>,
+    context_menu: Option<MenuBuilder>,
 }
+
+/// Builds a [`ListRow`]'s context menu each time it opens.
+type MenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 impl ListRow {
     /// A row labelled with `tag`'s label.
@@ -435,11 +448,29 @@ impl ListRow {
             tag,
             icon: None,
             nested: false,
+            editor: None,
             meta: None,
             end_on_hover: Vec::new(),
             selected: false,
             on_click: None,
+            context_menu: None,
         }
+    }
+
+    /// A field in the label's place, editing it (a rename). While it is
+    /// there the row takes no clicks, so clicking in the field stays in it.
+    pub fn editor(mut self, editor: impl IntoElement) -> Self {
+        self.editor = Some(editor.into_any_element());
+        self
+    }
+
+    /// The menu a right click on the row opens, built by `menu` each time.
+    pub fn context_menu(
+        mut self,
+        menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+    ) -> Self {
+        self.context_menu = Some(Rc::new(menu));
+        self
     }
 
     /// The icon before the label, [`IconSize::Medium`].
@@ -492,7 +523,13 @@ impl RenderOnce for ListRow {
             colors.icon,
         );
         let group: SharedString = format!("{}-hover", self.tag.selector).into();
-        div()
+        let menu_id: SharedString = format!("{}-menu", self.tag.selector).into();
+        let editing = self.editor.is_some();
+        let label = match self.editor {
+            Some(editor) => div().flex_1().min_w_0().child(editor),
+            None => div().flex_1().min_w_0().truncate().child(self.label),
+        };
+        let row = div()
             .id(ElementId::Name(self.tag.selector.clone()))
             .group(group.clone())
             .flex_none()
@@ -520,7 +557,7 @@ impl RenderOnce for ListRow {
                     .text_color(icon_color)
                     .child(icon.size(IconSize::Medium.px()))
             }))
-            .child(div().flex_1().min_w_0().truncate().child(self.label))
+            .child(label)
             .children(
                 self.meta
                     .map(|meta| div().flex_none().text_color(muted).child(meta)),
@@ -536,10 +573,19 @@ impl RenderOnce for ListRow {
                         .children(self.end_on_hover),
                 )
             })
-            .when_some(self.on_click, |row, handler| {
+            .when_some(self.on_click.filter(|_| !editing), |row, handler| {
                 row.cursor_pointer().on_click(handler)
             })
-            .tagged(self.tag)
+            .tagged(self.tag);
+        match self.context_menu {
+            // The wrapper gets an id of its own so each row keeps its own
+            // menu open across renders.
+            Some(menu) => row
+                .id(menu_id)
+                .context_menu(move |popup, window, cx| menu(popup, window, cx))
+                .into_any_element(),
+            None => row.into_any_element(),
+        }
     }
 }
 

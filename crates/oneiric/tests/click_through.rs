@@ -14,7 +14,7 @@ use gpui::TestAppContext;
 use oneiric::test_support::{Daemon, click, composer_text, has_row, open_app, wait_until};
 use oneiric_protocol::{ThreadId, WireThread};
 use oneiric_ui::elements::selector;
-use oneiric_ui::view_model::{CommandOutcome, Group};
+use oneiric_ui::view_model::{CommandOutcome, Group, RenameTarget};
 
 #[gpui::test]
 fn clicking_new_thread_creates_the_thread_in_the_daemon(cx: &mut TestAppContext) {
@@ -107,4 +107,39 @@ fn a_thread_started_from_a_project_belongs_to_it(cx: &mut TestAppContext) {
     let threads = daemon.threads();
     assert_eq!(threads.len(), 1);
     assert_eq!(threads[0].project_id, Some(project.id));
+}
+
+/// F2 while writing a thread in a project renames the project in its row;
+/// a name the daemon refuses opens the rename again, and the one it takes
+/// shows when the daemon sends the project renamed.
+#[gpui::test]
+fn renaming_a_project_in_its_row_renames_it_in_the_daemon(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let (view, cx) = open_app(cx, &daemon);
+    let root = std::env::temp_dir().join("oneiric-rename");
+    let root = root.to_str().unwrap().to_owned();
+    cx.update(|_, cx| view.update(cx, |view, cx| view.add_project(&root, cx)));
+    wait_until(cx, &view, "the project", |view| {
+        view.model().projects().len() == 1
+    });
+    let id = cx.update(|_, cx| view.read(cx).model().projects()[0].id);
+    click(cx, selector::new_thread_in(Group::Project(id)).leak());
+
+    // The name is selected: Backspace empties it, which the daemon refuses.
+    cx.simulate_keystrokes("f2 backspace enter");
+    wait_until(cx, &view, "the rejection", |view| {
+        matches!(view.model().notice(), Some(CommandOutcome::Rejected(_)))
+    });
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).model().renaming()),
+        Some(RenameTarget::Project(id)),
+        "the refused rename opens again"
+    );
+
+    cx.simulate_input("Renamed");
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &view, "the renamed project", |view| {
+        view.model().projects()[0].name == "Renamed"
+    });
+    assert_eq!(cx.update(|_, cx| view.read(cx).model().renaming()), None);
 }

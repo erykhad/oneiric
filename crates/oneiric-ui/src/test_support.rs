@@ -57,13 +57,14 @@ impl Render for TestRoot {
     }
 }
 
-/// A 960×640 test window showing a workspace over `model`, and what it
-/// submits.
+/// A 960×640 test window showing a workspace over `model`, with the
+/// workspace's keys bound as the app binds them, and what it submits.
 pub fn open(
     cx: &mut TestAppContext,
     model: WorkspaceModel,
 ) -> (Entity<WorkspaceView>, Recorder, &mut VisualTestContext) {
     cx.update(crate::init).unwrap();
+    cx.update(|cx| cx.bind_keys(crate::views::key_bindings()));
     let recorder = Recorder::default();
     let sink = recorder.clone();
     let mut view = None;

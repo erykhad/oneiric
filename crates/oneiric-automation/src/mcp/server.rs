@@ -245,7 +245,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "The workspace's view-model as JSON: connection, status line, notice about the last command that did not go through, projects, threads (project_id null for none), selection, whether the sidebar is open and its rows top to bottom, and composer text. Current even while the window is minimised."
+        description = "The workspace's view-model as JSON: connection, status line, notice about the last command that did not go through, projects, threads (project_id null for none), selection, whether the sidebar is open and its rows top to bottom, the rename in progress (the project or thread and the text in its field, null for none), and composer text. Current even while the window is minimised."
     )]
     async fn state(&self) -> Result<CallToolResult, ErrorData> {
         Ok(json_result(self.ask(Request::State).await))

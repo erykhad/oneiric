@@ -4,7 +4,7 @@
 //! gallery <component> [--out <file.png>]
 //! components: workspace, workspace-empty, workspace-long,
 //!             workspace-collapsed, sidebar-collapsed, thread-selected,
-//!             composer-in-project,
+//!             project-renaming, thread-renaming, composer-in-project,
 //!             composer-typed, composer-rejected, composer-not-sent,
 //!             settings, settings-modified, settings-overridden, settings-problems,
 //!             settings-disconnected, settings-search,
@@ -27,14 +27,17 @@ use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
 use oneiric_protocol::{ProjectId, ThreadId};
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingsModel};
-use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, Group, WorkspaceModel};
+use oneiric_ui::view_model::{
+    CommandOutcome, ConnectionStatus, Group, RenameTarget, WorkspaceModel,
+};
 use oneiric_ui::views::WorkspaceView;
 use oneiric_ui::views::settings::{SETTINGS_WINDOW, SettingsView};
 use std::path::PathBuf;
 
 const COMPONENTS: &str = "workspace, workspace-empty, workspace-long, workspace-collapsed, \
                           sidebar-collapsed, \
-                          thread-selected, composer-in-project, composer-typed, \
+                          thread-selected, project-renaming, thread-renaming, \
+                          composer-in-project, composer-typed, \
                           composer-rejected, composer-not-sent, \
                           settings, settings-modified, settings-overridden, settings-problems, \
                           settings-disconnected, settings-search, tokens";
@@ -142,6 +145,17 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
         "thread-selected" => {
             let mut model = WorkspaceModel::fixture_with_projects();
             model.select_thread(ThreadId::new(4));
+            Some((model, ""))
+        }
+        "project-renaming" => {
+            let mut model = WorkspaceModel::fixture_with_projects();
+            model.start_rename(RenameTarget::Project(ProjectId::new(2)));
+            Some((model, ""))
+        }
+        "thread-renaming" => {
+            let mut model = WorkspaceModel::fixture_with_projects();
+            model.select_thread(ThreadId::new(4));
+            model.start_rename(RenameTarget::Thread(ThreadId::new(4)));
             Some((model, ""))
         }
         "composer-in-project" => {
