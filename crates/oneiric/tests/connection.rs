@@ -11,7 +11,9 @@ use std::time::Duration;
 use futures_util::{SinkExt as _, StreamExt as _};
 use oneiric::connection::{self, Update};
 use oneiric_protocol::settings::LogLevel;
-use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireCommand, WireThread};
+use oneiric_protocol::{
+    ClientMessage, PROTOCOL_VERSION, ServerMessage, WireCommand, WireMachine, WireThread,
+};
 use oneiric_server::test_support::TestDaemon;
 use oneiric_ui::view_model::settings::SettingWrite;
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
@@ -153,6 +155,10 @@ async fn daemon_that_hangs_up_after_a_command() -> String {
             log_id: "fake".into(),
             latest_seq: 0,
             reset: false,
+            machine: WireMachine {
+                user: "Test".into(),
+                host: "fake".into(),
+            },
         };
         socket
             .send(Message::text(serde_json::to_string(&welcome).unwrap()))
@@ -220,7 +226,7 @@ async fn once_the_ui_drops_the_updates_sending_commands_fails() {
 async fn welcomed(updates: &mut UnboundedReceiver<Update>) -> bool {
     loop {
         match next(updates).await {
-            Update::Connected { reset } => return reset,
+            Update::Connected { reset, .. } => return reset,
             Update::Connecting | Update::Disconnected(_) => {}
             other => panic!("unexpected update before the welcome: {other:?}"),
         }

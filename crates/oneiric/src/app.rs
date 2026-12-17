@@ -9,20 +9,18 @@ use gpui::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Styled as _,
     Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
-    actions,
 };
 use gpui_component::Root;
 use oneiric_ui::elements::frame_root;
 use oneiric_ui::view_model::settings::SettingsModel;
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, WorkspaceModel};
 use oneiric_ui::views::settings::{
-    self, SETTINGS_WINDOW, SETTINGS_WINDOW_MIN, SettingsEvent, SettingsView, TITLE, write_outcome,
+    self, OpenSettings, SETTINGS_WINDOW, SETTINGS_WINDOW_MIN, SettingsEvent, SettingsView, TITLE,
+    write_outcome,
 };
 use oneiric_ui::views::{WorkspaceEvent, WorkspaceView};
 
 use crate::connection::{CommandSender, Connection, Update};
-
-actions!(oneiric, [OpenSettings]);
 
 /// The keystroke that opens the settings, as platforms have it.
 pub const OPEN_SETTINGS_KEY: &str = if cfg!(target_os = "macos") {
@@ -212,9 +210,9 @@ impl AppView {
             }),
             Update::SettingOutcome(id, outcome) => write_outcome(&self.settings, id, outcome, cx),
             Update::Connecting => self.set_status(ConnectionStatus::Connecting, cx),
-            Update::Connected { reset } => {
+            Update::Connected { reset, machine } => {
                 self.workspace
-                    .update(cx, |view, cx| view.connected(reset, cx));
+                    .update(cx, |view, cx| view.connected(reset, machine, cx));
                 self.set_settings_status(ConnectionStatus::Connected, cx);
             }
             Update::Disconnected(reason) => {
@@ -263,7 +261,6 @@ impl AppView {
                     });
                 }
             }
-            WorkspaceEvent::OpenSettings => self.open_settings(cx),
         }
     }
 

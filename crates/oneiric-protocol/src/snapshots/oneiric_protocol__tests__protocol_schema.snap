@@ -336,6 +336,24 @@ expression: json_schema()
         },
         "type": "object"
       },
+      "WireMachine": {
+        "description": "The machine a daemon runs on and the user it runs as. Not an account:\nit names the daemon, for people.",
+        "properties": {
+          "host": {
+            "description": "The machine's name as the system shows it.",
+            "type": "string"
+          },
+          "user": {
+            "description": "The user's name as the system shows it (a full name where the system\nhas one, else the login name).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user",
+          "host"
+        ],
+        "type": "object"
+      },
       "WireProject": {
         "description": "A project as clients show it.",
         "properties": {
@@ -413,6 +431,10 @@ expression: json_schema()
             "description": "Identity of the daemon's event log.",
             "type": "string"
           },
+          "machine": {
+            "$ref": "#/$defs/WireMachine",
+            "description": "Where the daemon runs, so a client can say which daemon it is\nconnected to."
+          },
           "protocol_version": {
             "format": "uint32",
             "minimum": 0,
@@ -432,7 +454,8 @@ expression: json_schema()
           "protocol_version",
           "log_id",
           "latest_seq",
-          "reset"
+          "reset",
+          "machine"
         ],
         "type": "object"
       },

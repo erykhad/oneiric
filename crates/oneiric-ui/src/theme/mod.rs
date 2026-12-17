@@ -139,6 +139,8 @@ colour_tokens! {
         border_variant,
         /// Chips, the overlay border, menu separators.
         border_strong,
+        /// Behind a person's initial in an avatar.
+        avatar_background,
     }
     "Text" {
         /// Text on a destructive (`danger_filled`) button: white, 5.1:1.

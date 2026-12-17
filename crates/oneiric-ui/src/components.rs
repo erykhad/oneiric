@@ -8,6 +8,9 @@
 //!   takes the rest, an optional footer.
 //! - [`Bar`]: the 36px strip across the top of a pane (or 30px at its
 //!   foot): a leading action, a title and meta, or children, then actions.
+//!   Top bars can be the window's title bar ([`Bar::title_bar`]).
+//! - [`WindowCaptions`]: Windows' minimize, maximize and close buttons, as
+//!   a window that draws its own title bar shows them.
 //! - [`SectionHeader`]: a muted 26px label over a list ("Projects"), with
 //!   actions.
 //! - [`ListRow`]: a 28px row: an icon or a nested row's marker column, a
@@ -18,12 +21,18 @@
 //!   wrong (the daemon is out of reach, a command did not go through).
 //! - [`Logo`]: Oneiric's mark, a crescent with a spark in its opening
 //!   (the canvas's "Oneiric logo" artboard).
+//! - [`FooterButton`]: the sidebar's foot: an avatar, who and where, and
+//!   a chevron; it opens a menu (gpui-component's [`DropdownMenu`]).
+//!
+//! [`DropdownMenu`]: gpui_component::menu::DropdownMenu
 
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, IntoElement, ParentElement, Pixels, RenderOnce,
-    SharedString, Styled, Window, div, prelude::*, px, relative, svg,
+    AnyElement, App, ClickEvent, Div, ElementId, Hsla, IntoElement, ParentElement, Pixels,
+    RenderOnce, SharedString, Stateful, Styled, Window, WindowControlArea, div, prelude::*, px,
+    relative, svg,
 };
-use gpui_component::Icon;
+use gpui_component::menu::DropdownMenu;
+use gpui_component::{Icon, Selectable};
 
 use crate::elements::{Accessible as _, Tag};
 use crate::theme::{
@@ -45,6 +54,11 @@ const SIDEBAR_BAR_RIGHT: Pixels = px(10.);
 /// thread's status dot goes).
 const NESTED_INSET: Pixels = px(14.);
 const MARKER_WIDTH: Pixels = px(12.);
+/// Room for macOS's own window buttons, which sit over the top-left of a
+/// window that draws its own title bar.
+pub const TRAFFIC_LIGHTS: Pixels = px(78.);
+/// The width of one of Windows' caption buttons.
+const CAPTION_WIDTH: Pixels = px(46.);
 /// The banner's height and its status dot.
 const BANNER_MIN_HEIGHT: Pixels = px(34.);
 const DOT: Pixels = px(7.);
@@ -110,6 +124,17 @@ impl RenderOnce for Pane {
     }
 }
 
+/// What of the window's title bar a [`Bar`] is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TitleBarPart {
+    /// It moves the window.
+    drag: bool,
+    /// It starts at the window's left edge.
+    start: bool,
+    /// It ends at the window's right edge.
+    end: bool,
+}
+
 /// Which side of a pane a [`Bar`] sits on: its divider faces the body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Edge {
@@ -127,6 +152,7 @@ pub struct Bar {
     height: BarHeight,
     edge: Edge,
     content: bool,
+    title_bar: TitleBarPart,
     start: Option<AnyElement>,
     title: Option<SharedString>,
     meta: Option<SharedString>,
@@ -150,6 +176,7 @@ impl Bar {
             height,
             edge,
             content: false,
+            title_bar: TitleBarPart::default(),
             start: None,
             title: None,
             meta: None,
@@ -161,6 +188,32 @@ impl Bar {
     /// Inset as a content pane's bar (20px), not a sidebar's (14px).
     pub fn content(mut self) -> Self {
         self.content = true;
+        self
+    }
+
+    /// Part of the window's title bar (the window draws its own): its
+    /// title, meta, children and empty space move the window, and a
+    /// double-click maximizes it. Its leading action and end slot stay
+    /// buttons; children must not be interactive.
+    pub fn title_bar(mut self) -> Self {
+        self.title_bar.drag = true;
+        self
+    }
+
+    /// At the window's left edge, as part of its title bar: on macOS it
+    /// leaves room for the traffic lights.
+    pub fn window_start(mut self) -> Self {
+        self.title_bar.drag = true;
+        self.title_bar.start = true;
+        self
+    }
+
+    /// At the window's right edge, as part of its title bar: on Windows it
+    /// ends with the caption buttons ([`WindowCaptions`]), flush with the
+    /// edge.
+    pub fn window_end(mut self) -> Self {
+        self.title_bar.drag = true;
+        self.title_bar.end = true;
         self
     }
 
@@ -198,13 +251,21 @@ impl ParentElement for Bar {
 impl RenderOnce for Bar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.colors();
-        let start = div()
+        let part = self.title_bar;
+        let captions = part.end && cfg!(target_os = "windows");
+        // What moves the window: everything but the leading action and the
+        // end slot (a drag area under a button would take its clicks).
+        let middle = div()
+            .id("title-bar-drag")
             .flex_1()
             .min_w_0()
+            .h_full()
             .flex()
             .items_center()
             .gap_2()
-            .children(self.start)
+            .when(part.drag, |middle| {
+                middle.window_control_area(WindowControlArea::Drag)
+            })
             .children(self.title.map(|title| {
                 div()
                     .flex_shrink_0()
@@ -220,15 +281,30 @@ impl RenderOnce for Bar {
                     .child(meta)
             }))
             .children(self.children);
+        let start = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .children(self.start)
+            .child(middle);
         div()
             .flex_none()
             .h(self.height.height())
             .map(|bar| {
-                if self.content {
-                    bar.pl_5().pr_3()
+                let (left, right) = if self.content {
+                    (px(20.), px(12.))
                 } else {
-                    bar.pl(SIDEBAR_BAR_LEFT).pr(SIDEBAR_BAR_RIGHT)
-                }
+                    (SIDEBAR_BAR_LEFT, SIDEBAR_BAR_RIGHT)
+                };
+                let left = if part.start && cfg!(target_os = "macos") {
+                    TRAFFIC_LIGHTS
+                } else {
+                    left
+                };
+                bar.pl(left).pr(if captions { px(0.) } else { right })
             })
             .flex()
             .items_center()
@@ -247,6 +323,77 @@ impl RenderOnce for Bar {
                     .gap_3()
                     .children(self.end),
             )
+            .when(captions, |bar| bar.child(WindowCaptions::new()))
+    }
+}
+
+/// Windows' minimize, maximize and close buttons, for a window that draws
+/// its own title bar: as tall as their parent, flush with its right edge.
+/// The system hit-tests them by their window control areas, so they need
+/// no click handlers; the glyphs are Segoe MDL2 Assets', which every
+/// Windows 10 and 11 has, as Windows draws its own. Elsewhere it draws
+/// nothing: macOS keeps its traffic lights.
+#[derive(IntoElement, Default)]
+pub struct WindowCaptions;
+
+impl WindowCaptions {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl RenderOnce for WindowCaptions {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.colors();
+        let caption = |id: &'static str,
+                       glyph: &'static str,
+                       area: WindowControlArea,
+                       hover: Option<Hsla>| {
+            let hover_bg = hover.unwrap_or(colors.element_selected);
+            let hover_text = if hover.is_some() {
+                colors.text_on_filled
+            } else {
+                colors.text_strong
+            };
+            div()
+                .id(id)
+                .w(CAPTION_WIDTH)
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family("Segoe MDL2 Assets")
+                .text_size(px(10.))
+                .text_color(colors.text_secondary)
+                .hover(move |style| style.bg(hover_bg).text_color(hover_text))
+                .window_control_area(area)
+                .child(glyph)
+        };
+        div()
+            .flex_none()
+            .h_full()
+            .flex()
+            .when(cfg!(target_os = "windows"), |captions| {
+                captions
+                    .child(caption(
+                        "minimize",
+                        "\u{E921}",
+                        WindowControlArea::Min,
+                        None,
+                    ))
+                    .child(caption(
+                        "maximize",
+                        "\u{E922}",
+                        WindowControlArea::Max,
+                        None,
+                    ))
+                    .child(caption(
+                        "close",
+                        "\u{E8BB}",
+                        WindowControlArea::Close,
+                        Some(colors.caption_close_hover),
+                    ))
+            })
     }
 }
 
@@ -604,5 +751,138 @@ impl RenderOnce for Logo {
             .size(size)
             .child(layer(MARK_MOON, colors.text))
             .child(layer(MARK_SPARK, colors.accent))
+    }
+}
+
+/// The avatar's diameter, and the footer button's height (the canvas's 20
+/// and 24).
+const AVATAR: Pixels = px(20.);
+const FOOTER_BUTTON_HEIGHT: Pixels = px(24.);
+/// Bundled in `assets/icons`, as gpui-component's own icons are not.
+const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
+
+/// The sidebar's foot, as the canvas's workspace artboard draws it: an
+/// avatar with an initial, a name, `|` and where, then a chevron. It is a
+/// trigger for gpui-component's [`DropdownMenu`], which opens the menu and
+/// marks it selected while the menu is open. Its [`Tag`] names it.
+#[derive(IntoElement)]
+pub struct FooterButton {
+    base: Stateful<Div>,
+    tag: Tag,
+    initial: SharedString,
+    name: SharedString,
+    place: Option<SharedString>,
+    selected: bool,
+}
+
+impl FooterButton {
+    pub fn new(tag: Tag, initial: impl Into<SharedString>, name: impl Into<SharedString>) -> Self {
+        Self {
+            base: div().id(ElementId::Name(tag.selector.clone())),
+            tag,
+            initial: initial.into(),
+            name: name.into(),
+            place: None,
+            selected: false,
+        }
+    }
+
+    /// Where, after the name: the machine a daemon runs on.
+    pub fn place(mut self, place: impl Into<SharedString>) -> Self {
+        self.place = Some(place.into());
+        self
+    }
+}
+
+impl Selectable for FooterButton {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl Styled for FooterButton {
+    fn style(&mut self) -> &mut gpui::StyleRefinement {
+        self.base.style()
+    }
+}
+
+impl InteractiveElement for FooterButton {
+    fn interactivity(&mut self) -> &mut gpui::Interactivity {
+        self.base.interactivity()
+    }
+}
+
+impl DropdownMenu for FooterButton {}
+
+impl RenderOnce for FooterButton {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.colors();
+        let hover = colors.ghost_element_hover;
+        let avatar = div()
+            .flex_none()
+            .size(AVATAR)
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(colors.avatar_background)
+            .text_color(colors.text)
+            .child(self.initial);
+        let label = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(colors.text)
+                    .child(self.name),
+            )
+            // Both give way when the sidebar is narrow.
+            .children(self.place.map(|place| {
+                div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_none().text_color(colors.separator).child("|"))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(colors.color(Color::Muted))
+                            .child(place),
+                    )
+            }));
+        self.base
+            .w_full()
+            .h(FOOTER_BUTTON_HEIGHT)
+            .px_1p5()
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded(Radius::Sm.px())
+            .typography(TextSize::Ui, cx)
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover))
+            .when(self.selected, |button| button.bg(colors.element_selected))
+            .child(avatar)
+            .child(label)
+            .child(
+                Icon::empty()
+                    .path(CHEVRON_DOWN_ICON)
+                    .size(IconSize::Small.px())
+                    .text_color(colors.color(Color::Muted)),
+            )
+            .tagged(self.tag)
+            .w_full()
     }
 }

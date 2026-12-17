@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_protocol::settings::{SettingStatus, Settings};
-use oneiric_protocol::{ServerMessage, WireCommand, WireProject, WireThread};
+use oneiric_protocol::{ServerMessage, WireCommand, WireMachine, WireProject, WireThread};
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingWrite};
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -44,9 +44,10 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum Update {
     /// Connecting (again).
     Connecting,
-    /// Connected. With `reset`, the daemon could not resume from where the
-    /// UI was: discard what it shows; a snapshot follows.
-    Connected { reset: bool },
+    /// Connected to the daemon on `machine`. With `reset`, the daemon could
+    /// not resume from where the UI was: discard what it shows; a snapshot
+    /// follows.
+    Connected { reset: bool, machine: WireMachine },
     /// The connection failed or could not be made, and why.
     Disconnected(String),
     /// Every project and thread: replaces what the UI shows.
@@ -200,6 +201,7 @@ async fn run(
                 resume = client.resume_point();
                 let connected = Update::Connected {
                     reset: welcome.reset,
+                    machine: welcome.machine,
                 };
                 if updates.send(connected).is_err() {
                     return;

@@ -114,11 +114,25 @@ command is emitted, and the user's text is never lost: every
 submission gets exactly one outcome, and unless it is `accepted` the title
 goes back into the composer (if the user has not typed since).
 
+The sidebar's foot shows who and where the daemon runs: an avatar with the
+user's initial, the user's name and the machine's, as `welcome.machine`
+says (`oneiricd` reads them from the system; it is not an account). It is a
+gpui-component dropdown menu whose item dispatches `OpenSettings`, which
+`AppView` handles.
+
+Both windows draw their own title bars (`TitlebarOptions::appears_transparent`).
+In the main window the three panes' toolbars are the title bar
+(`Bar::title_bar`, `window_start`, `window_end`): their empty space,
+titles and the logo move the window and a double-click maximizes it,
+through GPUI's window control areas; buttons stay outside those areas,
+since on Windows a drag area under a button would take its clicks. On
+Windows the rightmost toolbar ends with the caption buttons
+(`WindowCaptions`, shared with the settings window); on macOS the leftmost
+leaves room for the traffic lights.
+
 The settings window is a second OS window (`oneiric_ui::views::settings`),
-opened from the gear in the sidebar's top bar or `Ctrl+,` (`Cmd+,` on
-macOS); opening it again brings it forward. It draws its own title bar
-(caption buttons through GPUI's window control areas on Windows; macOS
-keeps its own), a sidebar with search and the sections, and one row per
+opened from the sidebar footer's menu or `Ctrl+,` (`Cmd+,` on macOS);
+opening it again brings it forward. It shows its title bar, a sidebar with search and the sections, and one row per
 setting: title, scope, a dot and Reset when the file sets it, description,
 key and control. The title, description, scope and choices come from the
 settings schema (`oneiric_protocol::settings::definitions`); the window
@@ -208,7 +222,9 @@ The server trusts a resume point only if it names its own log and does not run
 past the end of it. Otherwise (the state directory was wiped, the last commits
 were lost, or the client last talked to another daemon) `welcome.reset` is
 true and a snapshot follows; the client discards what it had.
-No `resume_after` means live changes only.
+No `resume_after` means live changes only. `welcome` also names the
+daemon's machine and user (`WireMachine`), so a client can say which daemon
+it is connected to.
 
 The snapshot has no cursor: a row is about 100 bytes, so even 10,000
 threads are a 1 MB snapshot. Transcripts will be paged instead (see below).

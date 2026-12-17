@@ -51,7 +51,7 @@ pub mod selector {
     /// Collapses the left sidebar (in its toolbar) or expands it again (at
     /// the start of the centre's toolbar, while it is collapsed).
     pub const SIDEBAR_TOGGLE: &str = "sidebar-toggle";
-    pub const SETTINGS_BUTTON: &str = "settings-button";
+    pub const SIDEBAR_FOOTER: &str = "sidebar-footer";
     pub const SETTINGS_SEARCH: &str = "settings-search";
     pub const SETTINGS_STATUS: &str = "settings-status";
     pub const SETTINGS_PROBLEMS: &str = "settings-problems";

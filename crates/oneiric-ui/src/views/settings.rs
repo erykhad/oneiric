@@ -14,6 +14,7 @@ use gpui::{
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
 
+use crate::components::{TRAFFIC_LIGHTS, WindowCaptions};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
     ActiveColors as _, BarHeight, ControlSize, HEADING_WEIGHT, OneiricColors, Radius, RowHeight,
@@ -41,6 +42,11 @@ pub enum SettingsEvent {
 pub const TITLE: &str = "Settings";
 
 actions!(settings, [CloseSettings, FocusSearch]);
+
+// Opens the settings window; the app binds it to `Ctrl+,` (`Cmd+,` on
+// macOS) and handles it. It lives here so views can offer it (the sidebar
+// footer's menu does).
+actions!(oneiric, [OpenSettings]);
 
 /// The key context of the settings window, for its bindings.
 pub const KEY_CONTEXT: &str = "SettingsWindow";
@@ -72,8 +78,6 @@ pub const SETTINGS_WINDOW_MIN: Size<Pixels> = Size {
 const SEARCH_PLACEHOLDER: &str = "Search settings";
 const SIDEBAR_WIDTH: Pixels = px(232.);
 const CONTENT_WIDTH: Pixels = px(720.);
-/// Room for macOS's own window buttons, which sit over the title bar.
-const TRAFFIC_LIGHTS: Pixels = px(78.);
 
 pub struct SettingsView {
     model: Entity<SettingsModel>,
@@ -181,29 +185,7 @@ impl SettingsView {
             .border_b_1()
             .border_color(colors.border)
             .child(title)
-            .when(cfg!(target_os = "windows"), |bar| {
-                bar.child(caption(
-                    "minimize",
-                    "\u{E921}",
-                    WindowControlArea::Min,
-                    colors,
-                    None,
-                ))
-                .child(caption(
-                    "maximize",
-                    "\u{E922}",
-                    WindowControlArea::Max,
-                    colors,
-                    None,
-                ))
-                .child(caption(
-                    "close",
-                    "\u{E8BB}",
-                    WindowControlArea::Close,
-                    colors,
-                    Some(colors.caption_close_hover),
-                ))
-            })
+            .child(WindowCaptions::new())
     }
 
     fn sidebar(&self, colors: &OneiricColors, query: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -529,37 +511,6 @@ impl SettingsView {
             .children(items)
             .into_any_element()
     }
-}
-
-/// One of Windows' caption buttons: the system hit-tests it by its control
-/// area, so it needs no click handler. The glyphs are Segoe MDL2 Assets',
-/// which every Windows 10 and 11 has, as Windows draws its own.
-fn caption(
-    id: &'static str,
-    glyph: &'static str,
-    area: WindowControlArea,
-    colors: &OneiricColors,
-    hover: Option<Hsla>,
-) -> impl IntoElement {
-    let hover_bg = hover.unwrap_or(colors.element_selected);
-    let hover_text = if hover.is_some() {
-        colors.text_on_filled
-    } else {
-        colors.text_strong
-    };
-    div()
-        .id(id)
-        .w(px(46.))
-        .h_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .font_family("Segoe MDL2 Assets")
-        .text_size(px(10.))
-        .text_color(colors.text_secondary)
-        .hover(|style| style.bg(hover_bg).text_color(hover_text))
-        .window_control_area(area)
-        .child(glyph)
 }
 
 fn dot(color: Hsla) -> impl IntoElement {

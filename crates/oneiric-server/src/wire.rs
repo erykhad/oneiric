@@ -6,7 +6,7 @@
 use oneiric_core::{Command, Project, ProjectId, Thread, ThreadId};
 use oneiric_engine::Change;
 use oneiric_protocol::settings::{SettingOverride, SettingStatus};
-use oneiric_protocol::{ServerMessage, WireCommand, WireProject, WireThread};
+use oneiric_protocol::{ServerMessage, WireCommand, WireMachine, WireProject, WireThread};
 use oneiric_settings::Loaded;
 
 pub(crate) fn command(command: WireCommand) -> Command {
@@ -95,11 +95,46 @@ pub(crate) fn settings(loaded: &Loaded, overrides: &[(String, SettingOverride)])
     }
 }
 
+/// The machine this daemon runs on and its user, as `welcome` names them.
+/// Read once: neither changes while the daemon runs.
+pub(crate) fn machine() -> WireMachine {
+    static MACHINE: std::sync::OnceLock<WireMachine> = std::sync::OnceLock::new();
+    MACHINE
+        .get_or_init(|| WireMachine {
+            user: first_named([whoami::realname(), whoami::username()]),
+            host: first_named([whoami::devicename(), whoami::hostname()]),
+        })
+        .clone()
+}
+
+/// The first of `names` the system could tell and that is not blank.
+fn first_named<E, const N: usize>(names: [Result<String, E>; N]) -> String {
+    names
+        .into_iter()
+        .filter_map(Result::ok)
+        .map(|name| name.trim().to_owned())
+        .find(|name| !name.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use oneiric_core::{ProjectRoot, Timestamp};
 
     use super::*;
+
+    #[test]
+    fn a_machine_is_named_by_the_first_name_the_system_tells() {
+        let denied = || Err(std::io::Error::other("denied"));
+        assert_eq!(
+            first_named([Ok::<_, std::io::Error>("  ".into()), Ok("eryk".into())]),
+            "eryk"
+        );
+        assert_eq!(first_named([denied(), Ok("Eryk H".into())]), "Eryk H");
+        assert_eq!(first_named([denied(), denied()]), "unknown");
+        let machine = machine();
+        assert!(!machine.user.is_empty() && !machine.host.is_empty());
+    }
 
     #[test]
     fn a_thread_leaves_as_its_row() {
