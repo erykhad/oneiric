@@ -1,25 +1,66 @@
-//! The app's root view: the workspace wired to a connection. The shipped
-//! binary, `oneiric-dev` and the click-through tests all build it with
-//! [`AppView::new`].
+//! The app's root view: the workspace wired to a connection, and the
+//! settings window. The shipped binary, `oneiric-dev` and the click-through
+//! tests all build it with [`AppView::new`].
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use gpui::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
-    Subscription, Task, Window,
+    App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Styled as _,
+    Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
+    actions,
 };
+use gpui_component::Root;
 use oneiric_ui::elements::frame_root;
+use oneiric_ui::view_model::settings::SettingsModel;
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, WorkspaceModel};
+use oneiric_ui::views::settings::{
+    self, SETTINGS_WINDOW, SETTINGS_WINDOW_MIN, SettingsEvent, SettingsView, TITLE, write_outcome,
+};
 use oneiric_ui::views::{WorkspaceEvent, WorkspaceView};
 
 use crate::connection::{CommandSender, Connection, Update};
 
-/// Owns the workspace and its connection: it forwards the workspace's
-/// [`WorkspaceEvent::Submit`]s to the connection thread and applies the
-/// connection's updates as they arrive. Dropping it drops the subscription
-/// and cancels the update task, which drops the connection's ends, so the
-/// connection thread stops too.
+actions!(oneiric, [OpenSettings]);
+
+/// The keystroke that opens the settings, as platforms have it.
+pub const OPEN_SETTINGS_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-,"
+} else {
+    "ctrl-,"
+};
+
+/// Bind the app's keys: [`OPEN_SETTINGS_KEY`] opens the settings, and the
+/// settings window's own ([`settings::key_bindings`]).
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(OPEN_SETTINGS_KEY, OpenSettings, None)]);
+    cx.bind_keys(settings::key_bindings());
+}
+
+/// The open settings window.
+struct SettingsWindow {
+    handle: WindowHandle<Root>,
+    _events: Subscription,
+}
+
+/// Owns the workspace, the daemon's settings, the settings window and the
+/// connection: it forwards what the views ask for to the connection thread
+/// and applies the connection's updates as they arrive. Dropping it drops
+/// the subscriptions and cancels the update task, which drops the
+/// connection's ends, so the connection thread stops too.
 pub struct AppView {
     workspace: Entity<WorkspaceView>,
+    /// The daemon's settings, kept while the window is closed, so it opens
+    /// up to date.
+    settings: Entity<SettingsModel>,
+    settings_window: Option<SettingsWindow>,
+    /// The settings window is being opened.
+    opening_settings: bool,
     commands: CommandSender,
+    /// Focused when the window opens, so the app's keys work before
+    /// anything is clicked.
+    focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
     _updates: Task<()>,
 }
@@ -31,6 +72,7 @@ impl AppView {
             mut updates,
         } = connection;
         let workspace = cx.new(|cx| WorkspaceView::new(WorkspaceModel::default(), window, cx));
+        let settings = cx.new(|_| SettingsModel::default());
         let subscriptions = vec![cx.subscribe_in(&workspace, window, Self::on_workspace_event)];
         let updates = cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = updates.recv().await {
@@ -40,9 +82,26 @@ impl AppView {
                 }
             }
         });
+        // The settings window works through this view: without it, it
+        // would show settings nobody updates and send writes nowhere.
+        cx.on_release(|this: &mut Self, cx| {
+            if let Some(open) = this.settings_window.take() {
+                let handle = open.handle;
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                });
+            }
+        })
+        .detach();
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         Self {
             workspace,
+            settings,
+            settings_window: None,
+            opening_settings: false,
             commands,
+            focus,
             _subscriptions: subscriptions,
             _updates: updates,
         }
@@ -52,17 +111,140 @@ impl AppView {
         &self.workspace
     }
 
-    fn apply(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
-        self.workspace.update(cx, |view, cx| match update {
-            Update::Connecting => view.set_status(ConnectionStatus::Connecting, cx),
-            Update::Connected { reset } => view.connected(reset, cx),
-            Update::Disconnected(reason) => {
-                view.set_status(ConnectionStatus::Disconnected(reason), cx);
+    /// The daemon's settings, as the settings window shows them.
+    pub fn settings(&self) -> &Entity<SettingsModel> {
+        &self.settings
+    }
+
+    /// The settings window, if it is open.
+    pub fn settings_window(&self) -> Option<WindowHandle<Root>> {
+        self.settings_window.as_ref().map(|open| open.handle)
+    }
+
+    /// Open the settings window, or bring it forward if it is open.
+    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if self.opening_settings {
+            return;
+        }
+        if let Some(open) = &self.settings_window
+            && open
+                .handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
+        }
+        // Closed from its title bar: start again.
+        self.settings_window = None;
+        let model = self.settings.clone();
+        let bounds = Bounds::centered(None, SETTINGS_WINDOW, cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(SETTINGS_WINDOW_MIN),
+            titlebar: Some(TitlebarOptions {
+                title: Some(TITLE.into()),
+                // The window draws its own title bar.
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // Its events are wired as the view is made, so nothing it asks for
+        // before the window has finished opening is lost.
+        let events = Rc::new(RefCell::new(None));
+        let events_in_window = events.clone();
+        let app = cx.weak_entity();
+        let opening = cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| SettingsView::new(model, window, cx));
+            window.focus(&view.focus_handle(cx), cx);
+            *events_in_window.borrow_mut() = Some(cx.subscribe(&view, move |view, event, cx| {
+                let _ = app.update(cx, |this, cx| this.on_settings_event(view, event, cx));
+            }));
+            cx.new(|cx| Root::new(view, window, cx))
+        });
+        self.opening_settings = true;
+        cx.spawn(async move |this, cx| {
+            let opened = opening.await;
+            let handle = opened.as_ref().ok().copied();
+            let kept = this.update(cx, |this, _| {
+                this.opening_settings = false;
+                match (opened, events.borrow_mut().take()) {
+                    (Ok(handle), Some(events)) => {
+                        this.settings_window = Some(SettingsWindow {
+                            handle,
+                            _events: events,
+                        });
+                    }
+                    (Ok(_), None) => tracing::error!("the settings window opened without its view"),
+                    (Err(err), _) => {
+                        tracing::error!("could not open the settings window: {err:#}");
+                    }
+                }
+            });
+            // The main window closed while this one opened: it has no owner.
+            if kept.is_err()
+                && let Some(handle) = handle
+            {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
-            Update::Snapshot { projects, threads } => view.show_snapshot(&projects, &threads, cx),
-            Update::ProjectUpserted(project) => view.upsert_project(&project, cx),
-            Update::ThreadUpserted(thread) => view.upsert_thread(&thread, cx),
-            Update::Outcome(id, outcome) => view.command_outcome(id, outcome, window, cx),
+        })
+        .detach();
+    }
+
+    fn close_settings(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = self.settings_window.take() {
+            let _ = open
+                .handle
+                .update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    fn apply(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+        match update {
+            Update::Settings {
+                settings,
+                version,
+                status,
+                problems,
+            } => self.settings.update(cx, |model, cx| {
+                model.show(settings, version, status, problems);
+                cx.notify();
+            }),
+            Update::SettingOutcome(id, outcome) => write_outcome(&self.settings, id, outcome, cx),
+            Update::Connecting => self.set_status(ConnectionStatus::Connecting, cx),
+            Update::Connected { reset } => {
+                self.workspace
+                    .update(cx, |view, cx| view.connected(reset, cx));
+                self.set_settings_status(ConnectionStatus::Connected, cx);
+            }
+            Update::Disconnected(reason) => {
+                self.set_status(ConnectionStatus::Disconnected(reason), cx);
+            }
+            Update::Snapshot { projects, threads } => self
+                .workspace
+                .update(cx, |view, cx| view.show_snapshot(&projects, &threads, cx)),
+            Update::ProjectUpserted(project) => self
+                .workspace
+                .update(cx, |view, cx| view.upsert_project(&project, cx)),
+            Update::ThreadUpserted(thread) => self
+                .workspace
+                .update(cx, |view, cx| view.upsert_thread(&thread, cx)),
+            Update::Outcome(id, outcome) => self.workspace.update(cx, |view, cx| {
+                view.command_outcome(id, outcome, window, cx);
+            }),
+        }
+    }
+
+    fn set_status(&mut self, status: ConnectionStatus, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |view, cx| view.set_status(status.clone(), cx));
+        self.set_settings_status(status, cx);
+    }
+
+    fn set_settings_status(&mut self, status: ConnectionStatus, cx: &mut Context<Self>) {
+        self.settings.update(cx, |model, cx| {
+            model.set_status(status);
+            cx.notify();
         });
     }
 
@@ -73,17 +255,41 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let WorkspaceEvent::Submit { id, command } = event;
-        if let Err(reason) = self.commands.send(*id, command.clone()) {
-            workspace.update(cx, |view, cx| {
-                view.command_outcome(*id, CommandOutcome::NotSent(reason), window, cx);
-            });
+        match event {
+            WorkspaceEvent::Submit { id, command } => {
+                if let Err(reason) = self.commands.send(*id, command.clone()) {
+                    workspace.update(cx, |view, cx| {
+                        view.command_outcome(*id, CommandOutcome::NotSent(reason), window, cx);
+                    });
+                }
+            }
+            WorkspaceEvent::OpenSettings => self.open_settings(cx),
+        }
+    }
+
+    fn on_settings_event(
+        &mut self,
+        _view: Entity<SettingsView>,
+        event: &SettingsEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SettingsEvent::Write { id, write } => {
+                if let Err(reason) = self.commands.send_setting(*id, write.clone()) {
+                    write_outcome(&self.settings, *id, CommandOutcome::NotSent(reason), cx);
+                }
+            }
+            SettingsEvent::Close => self.close_settings(cx),
         }
     }
 }
 
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        frame_root(cx).size_full().child(self.workspace.clone())
+        frame_root(cx)
+            .track_focus(&self.focus)
+            .size_full()
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
+            .child(self.workspace.clone())
     }
 }

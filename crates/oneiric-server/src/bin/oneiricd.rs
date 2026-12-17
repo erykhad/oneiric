@@ -34,7 +34,7 @@
 //! logged as a warning.
 //!
 //! With `--log-file` the daemon writes its log there (appending) instead of
-//! to stderr; the updater starts daemons that way, with no inherited
+//! to stdout; the updater starts daemons that way, with no inherited
 //! handles at all.
 
 use std::fs::OpenOptions;
@@ -51,7 +51,7 @@ use oneiric_install::custody::{self, CustodyError, DbLock, Fence, RealTime, Role
 use oneiric_install::launch::{self, TrialLaunch, flag};
 use oneiric_install::run::RunToken;
 use oneiric_install::trial::{Ready, TRIAL_COMMIT_TIMEOUT, TrialDir};
-use oneiric_protocol::settings::LogLevel;
+use oneiric_protocol::settings::{LogLevel, SettingOverride};
 use oneiric_settings::{Loaded, Watched};
 use oneiric_store::Store;
 use tokio::net::TcpListener;
@@ -73,7 +73,7 @@ struct Args {
     /// directory for an installed build, `.dev` for a development build]
     #[arg(long = flag::CONFIG_DIR, value_name = "DIR")]
     config_dir: Option<PathBuf>,
-    /// Append the log to this file instead of writing it to stderr.
+    /// Append the log to this file instead of writing it to stdout.
     #[arg(long = flag::LOG_FILE, value_name = "FILE")]
     log_file: Option<PathBuf>,
     /// Run as the trial of an update, reporting readiness in this directory.
@@ -148,14 +148,36 @@ fn default_config_dir() -> PathBuf {
 struct LogLevelControl {
     /// `None` when `RUST_LOG` chose the filter.
     handle: Option<reload::Handle<EnvFilter, Registry>>,
+    /// `RUST_LOG`, when it chose the filter.
+    rust_log: Option<String>,
 }
 
 impl LogLevelControl {
+    /// What outranks `log.level`: `RUST_LOG`, when it chose the filter.
+    fn log_level_override(&self) -> Option<SettingOverride> {
+        self.rust_log.clone().map(|value| SettingOverride {
+            source: "RUST_LOG".to_owned(),
+            value,
+        })
+    }
+
     fn set(&self, level: LogLevel) {
         if let Some(handle) = &self.handle
-            && let Err(err) = handle.reload(EnvFilter::new(level.as_str()))
+            && let Err(err) = handle.reload(level_filter(level))
         {
             tracing::warn!("cannot change the log level: {err}");
+        }
+    }
+}
+
+/// What `log.level` shows: records up to `level` from oneiric's own crates
+/// (`oneiricd`, `oneiric_*`), and at most `info` from the libraries they use,
+/// whose debug records would bury the daemon's own.
+fn level_filter(level: LogLevel) -> EnvFilter {
+    match level {
+        LogLevel::Error | LogLevel::Warn | LogLevel::Info => EnvFilter::new(level.as_str()),
+        LogLevel::Debug | LogLevel::Trace => {
+            EnvFilter::new(format!("info,oneiric={}", level.as_str()))
         }
     }
 }
@@ -166,7 +188,7 @@ impl LogLevelControl {
 fn init_logging(log_file: Option<&Path>, level: LogLevel) -> anyhow::Result<LogLevelControl> {
     let from_env = EnvFilter::try_from_default_env().ok();
     let env_chose = from_env.is_some();
-    let filter = from_env.unwrap_or_else(|| EnvFilter::new(level.as_str()));
+    let filter = from_env.unwrap_or_else(|| level_filter(level));
     let (filter, handle) = reload::Layer::new(filter);
     let registry = tracing_subscriber::registry().with(filter);
     match log_file {
@@ -193,6 +215,7 @@ fn init_logging(log_file: Option<&Path>, level: LogLevel) -> anyhow::Result<LogL
     }));
     Ok(LogLevelControl {
         handle: (!env_chose).then_some(handle),
+        rust_log: env_chose.then(|| std::env::var("RUST_LOG").ok()).flatten(),
     })
 }
 
@@ -206,9 +229,13 @@ fn settings_changed(loaded: &Loaded, file: &Path, log: &LogLevelControl) {
     tracing::debug!(file = %file.display(), "settings loaded");
 }
 
-/// Follow the settings file for as long as the daemon runs.
-fn follow_settings(settings: &Watched, file: PathBuf, log: LogLevelControl) {
-    let mut changes = settings.subscribe();
+/// Follow the settings file for as long as the daemon runs, from what
+/// `changes` last saw (what was acted on at start).
+fn follow_settings(
+    mut changes: tokio::sync::watch::Receiver<Loaded>,
+    file: PathBuf,
+    log: LogLevelControl,
+) {
     tokio::spawn(async move {
         while changes.changed().await.is_ok() {
             let loaded = changes.borrow_and_update().clone();
@@ -263,9 +290,13 @@ fn main() -> ExitCode {
     // So it can be watched before there is a file; if this fails, watching
     // fails too and says so.
     let _ = std::fs::create_dir_all(&config_dir);
+    // For editors: logged once logging is up.
+    let schema = oneiric_settings::write_schema(&config_dir);
     let settings_file = config_dir.join(oneiric_settings::FILE_NAME);
     let settings = Watched::start(settings_file.clone());
-    let loaded = settings.current();
+    // Taken together, so a change after this read is still followed.
+    let mut changes = settings.subscribe();
+    let loaded = changes.borrow_and_update().clone();
     let log = match init_logging(args.log_file.as_deref(), loaded.settings.log.level) {
         Ok(log) => log,
         Err(err) => {
@@ -274,6 +305,13 @@ fn main() -> ExitCode {
         }
     };
     settings_changed(&loaded, &settings_file, &log);
+    if let Err(err) = schema {
+        tracing::warn!(dir = %config_dir.display(), "cannot write the settings schema: {err}");
+    }
+    let mut daemon_settings = oneiric_server::DaemonSettings::of(&settings);
+    if let Some(by) = log.log_level_override() {
+        daemon_settings = daemon_settings.overridden("log.level", by);
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -285,8 +323,8 @@ fn main() -> ExitCode {
         }
     };
     let daemon = async {
-        follow_settings(&settings, settings_file, log);
-        run(args, oneiric_server::DaemonSettings::of(&settings)).await
+        follow_settings(changes, settings_file, log);
+        run(args, daemon_settings).await
     };
     match runtime.block_on(daemon) {
         Ok(()) => ExitCode::SUCCESS,
@@ -400,6 +438,24 @@ mod tests {
     #[test]
     fn the_command_line_definition_is_consistent() {
         Args::command().debug_assert();
+    }
+
+    #[test]
+    fn a_detailed_level_details_only_oneirics_own_crates() {
+        use tracing::Level;
+        let subscriber = tracing_subscriber::registry().with(level_filter(LogLevel::Debug));
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracing::enabled!(target: "oneiricd", Level::DEBUG));
+            assert!(tracing::enabled!(target: "oneiric_settings::watch", Level::DEBUG));
+            assert!(!tracing::enabled!(target: "oneiric_server", Level::TRACE));
+            assert!(!tracing::enabled!(target: "hyper::proto", Level::DEBUG));
+            assert!(tracing::enabled!(target: "hyper::proto", Level::INFO));
+        });
+        let subscriber = tracing_subscriber::registry().with(level_filter(LogLevel::Warn));
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(!tracing::enabled!(target: "oneiricd", Level::INFO));
+            assert!(tracing::enabled!(target: "tokio", Level::WARN));
+        });
     }
 
     /// The updater starts daemons with `DaemonLaunch::to_args`; the command

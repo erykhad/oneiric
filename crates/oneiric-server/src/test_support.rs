@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 
 use oneiric_core::Timestamp;
 use oneiric_engine::Clock;
+use oneiric_protocol::settings::SettingOverride;
 use oneiric_settings::Watched;
 use oneiric_store::Store;
 use tokio::net::TcpListener;
@@ -42,6 +43,8 @@ pub struct TestDaemon {
     /// Holds the settings file; kept across restarts.
     config: tempfile::TempDir,
     settings: Watched,
+    /// What outranks the settings file, as `RUST_LOG` does in `oneiricd`.
+    overrides: Vec<(String, SettingOverride)>,
 }
 
 struct Running {
@@ -56,18 +59,39 @@ impl TestDaemon {
 
     /// A daemon on `store` (a file a test has prepared, say).
     pub async fn start_with(store: Store) -> Self {
+        Self::start_overridden(store, Vec::new()).await
+    }
+
+    /// An in-memory daemon where `overrides` outrank its settings file, as
+    /// `RUST_LOG` outranks `log.level` in `oneiricd`.
+    pub async fn start_with_overrides(overrides: Vec<(String, SettingOverride)>) -> Self {
+        let store = Store::open_in_memory().expect("in-memory store");
+        Self::start_overridden(store, overrides).await
+    }
+
+    async fn start_overridden(store: Store, overrides: Vec<(String, SettingOverride)>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
         let config = tempfile::tempdir().expect("temporary directory");
         let settings = Watched::start(config.path().join(oneiric_settings::FILE_NAME));
-        Self {
+        let mut daemon = Self {
             addr,
-            running: Running::serve(listener, store, crate::DaemonSettings::of(&settings)),
+            running: Running::idle(),
             dir: None,
             generation: 0,
             config,
             settings,
-        }
+            overrides,
+        };
+        daemon.running = Running::serve(listener, store, daemon.daemon_settings());
+        daemon
+    }
+
+    fn daemon_settings(&self) -> crate::DaemonSettings {
+        self.overrides.iter().fold(
+            crate::DaemonSettings::of(&self.settings),
+            |settings, (key, by)| settings.overridden(key, by.clone()),
+        )
     }
 
     /// A daemon whose log is a file in a temporary directory.
@@ -112,11 +136,19 @@ impl TestDaemon {
     async fn run_again(&mut self, store: Store) {
         self.running.stop().await;
         let listener = TcpListener::bind(self.addr).await.expect("bind again");
-        self.running = Running::serve(listener, store, crate::DaemonSettings::of(&self.settings));
+        self.running = Running::serve(listener, store, self.daemon_settings());
     }
 }
 
 impl Running {
+    /// Nothing running yet.
+    fn idle() -> Self {
+        Self {
+            task: tokio::spawn(async {}),
+            stop: None,
+        }
+    }
+
     fn serve(listener: TcpListener, store: Store, settings: crate::DaemonSettings) -> Self {
         let engine = oneiric_engine::spawn(store, FixedClock(Timestamp::from_millis(1_000)))
             .expect("engine");

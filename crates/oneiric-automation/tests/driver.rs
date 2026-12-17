@@ -105,6 +105,7 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
     assert_eq!(
         summary,
         [
+            (selector::SETTINGS_BUTTON, Role::Button),
             (selector::SIDEBAR_TOGGLE, Role::Button),
             (selector::ADD_PROJECT_BUTTON, Role::Button),
             (

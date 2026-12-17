@@ -114,6 +114,25 @@ command is emitted, and the user's text is never lost: every
 submission gets exactly one outcome, and unless it is `accepted` the title
 goes back into the composer (if the user has not typed since).
 
+The settings window is a second OS window (`oneiric_ui::views::settings`),
+opened from the gear in the sidebar's top bar or `Ctrl+,` (`Cmd+,` on
+macOS); opening it again brings it forward. It draws its own title bar
+(caption buttons through GPUI's window control areas on Windows; macOS
+keeps its own), a sidebar with search and the sections, and one row per
+setting: title, scope, a dot and Reset when the file sets it, description,
+key and control. The title, description, scope and choices come from the
+settings schema (`oneiric_protocol::settings::definitions`); the window
+only groups settings into sections. `AppView` owns the daemon's settings as an
+`Entity<SettingsModel>`, so the window opens up to date; the view keeps
+only its search text and section. The connection thread sends
+`watch_settings` on every connection and forwards `Update::Settings`; a
+choice is a `write_setting` and Reset a `reset_setting`, whose replies come
+back as `Update::SettingOutcome`, numbered apart from commands. As with
+rows, the selection moves only when the daemon's settings arrive, and one
+write is in flight at a time. Closing the main window closes it too. The dev
+automation surface records the main window's elements only, so it cannot
+drive the settings window yet.
+
 Nothing is queued while disconnected. If the view-model knows it is not
 connected, it does not send and the composer keeps the text; the status line
 says "command not sent: not connected to oneiricd". If the connection drops
@@ -201,20 +220,39 @@ directory (`--config-dir`: `%APPDATA%\oneiric` when installed, `.dev` in a
 development build); see `docs/adr/0006-settings.md`. Only the daemon reads
 it. `oneiric_settings::Watched` reads it at start and again after each
 change; a file that does not parse keeps the last good settings, and a bad
-value falls back to its default alone. Each problem is logged, and the log
-level (`log.level`, unless `RUST_LOG` is set) follows the file live.
+value falls back to its default alone. A `settings.json` that is a
+symbolic link (into a dotfiles repository) is followed: writes replace the
+file it names, so the link stays a link, and that file's folder is watched
+too. Each problem is logged, and the log
+level (`log.level`, unless `RUST_LOG` is set) follows the file live; at
+`debug` and `trace` the libraries oneiricd uses still log `info` at most.
 
 A client that sends `watch_settings` gets a `settings` message (the
-settings, their problems and the file's `version`) at once and after every
-change; clients that do not ask get none. `write_setting` sets one setting
-by its dotted key, if the file is still at the `version` the client names:
-the daemon edits the file through a concrete syntax tree, so comments,
-order and formatting stay as they were, writes it atomically, and replies
-`accepted`, `rejected` (unknown key, a value the setting cannot take, a
-stale version, a file that must be fixed by hand) or `failed` (IO). Writes
-run one at a time (`oneiric_settings::SettingsWriter`). The types live in `oneiric_protocol::settings`, and
-their JSON Schema, with each setting's `x-oneiric-scope` (`machine` or
-`user`), is snapshot-tested like the protocol's.
+settings, the file's `version`, every setting's `status` and the problems
+about the whole file) at once and after every change; clients that do not
+ask get none. A setting's status says whether the file sets it, what could
+not be used for it (the daemon decides which setting a problem concerns,
+not the client), and what outranks the file for it: `oneiricd` reports
+`RUST_LOG` as overriding `log.level` (`DaemonSettings::overridden`).
+`reset_setting` removes one setting from the file (and a group it leaves
+empty), so it has its default. `write_setting` sets one setting by its
+dotted key, if the file is still at the `version` the client names (a
+SHA-256 of the file's bytes, empty when there is none; clients treat it
+as opaque): the daemon edits the file through a concrete syntax tree, so
+comments, order and formatting stay as they were, writes it atomically,
+and replies `accepted`, `conflict` (the file is no longer at that
+version), `rejected` (unknown key, a value the setting cannot take, a
+file that must be fixed by hand) or `failed` (IO). A watching client gets
+the settings a write left before its reply. Writes run one at a time
+(`oneiric_settings::SettingsWriter`). Which keys are settings comes from
+the schema: each property with an `x-oneiric-scope` is one, whatever its
+value's shape, and any other is a group of them. The types live in
+`oneiric_protocol::settings`. At start `oneiricd` writes their JSON Schema
+to `settings.schema.json` next to `settings.json`, and a `settings.json`
+the daemon creates begins with `"$schema": "./settings.schema.json"`, so
+editors complete, check and explain the file. The schema, with each
+setting's `x-oneiric-scope` (`machine` or `user`), is snapshot-tested like
+the protocol's.
 
 ## Local only, for now
 

@@ -28,8 +28,9 @@ pub struct Recorder(Rc<RefCell<Vec<(SubmissionId, WireCommand)>>>);
 
 impl Recorder {
     fn record(&self, event: &WorkspaceEvent) {
-        let WorkspaceEvent::Submit { id, command } = event;
-        self.0.borrow_mut().push((*id, command.clone()));
+        if let WorkspaceEvent::Submit { id, command } = event {
+            self.0.borrow_mut().push((*id, command.clone()));
+        }
     }
 
     pub fn sent(&self) -> Vec<WireCommand> {

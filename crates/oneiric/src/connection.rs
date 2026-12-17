@@ -1,14 +1,17 @@
 //! The connection thread: one protocol client on its own tokio runtime.
 //!
 //! It tells the UI what happens as [`Update`]s (connection status, the
-//! project and thread rows the daemon sends, and what became of each
-//! command) and sends the commands the UI hands to [`CommandSender`],
-//! selecting over both. It reconnects every second, resuming from the last
-//! change it saw. A daemon that does not complete the handshake within
-//! [`CONNECT_TIMEOUT`] counts as a failed connection attempt.
+//! project and thread rows and settings the daemon sends, and what became
+//! of each command and setting write) and sends what the UI hands to
+//! [`CommandSender`], selecting over both. Every connection watches the
+//! daemon's settings, so they arrive after each (re)connect and on change.
+//! It reconnects every second, resuming from the last change it saw. A
+//! daemon that does not complete the handshake within [`CONNECT_TIMEOUT`]
+//! counts as a failed connection attempt.
 //!
 //! Every command the UI hands over gets exactly one [`Update::Outcome`] under
-//! its [`SubmissionId`]:
+//! its [`SubmissionId`], and every setting write one
+//! [`Update::SettingOutcome`] under its own:
 //!
 //! - `Accepted` / `Rejected` / `Failed`: the daemon's reply, which the
 //!   client matches to the submission.
@@ -22,7 +25,9 @@
 use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
+use oneiric_protocol::settings::{SettingStatus, Settings};
 use oneiric_protocol::{ServerMessage, WireCommand, WireProject, WireThread};
+use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingWrite};
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -57,9 +62,53 @@ pub enum Update {
     ThreadUpserted(WireThread),
     /// What became of a command the UI handed over.
     Outcome(SubmissionId, CommandOutcome),
+    /// The daemon's settings, as they now are.
+    Settings {
+        settings: Settings,
+        version: String,
+        /// Each setting's status: set in the file, its problems, what
+        /// outranks it.
+        status: Vec<SettingStatus>,
+        /// What concerns the whole file.
+        problems: Vec<String>,
+    },
+    /// What became of a setting write the UI handed over.
+    SettingOutcome(SubmissionId, CommandOutcome),
 }
 
-type Submission = (SubmissionId, WireCommand);
+/// What the UI hands to the connection thread.
+#[derive(Debug)]
+enum Submission {
+    Command(SubmissionId, WireCommand),
+    Setting(SubmissionId, SettingWrite),
+}
+
+/// Whose request a reply answers: the workspace and the settings window
+/// number their submissions each on their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Command(SubmissionId),
+    Setting(SubmissionId),
+}
+
+impl Submission {
+    fn origin(&self) -> Origin {
+        match self {
+            Submission::Command(id, _) => Origin::Command(*id),
+            Submission::Setting(id, _) => Origin::Setting(*id),
+        }
+    }
+}
+
+impl Origin {
+    /// The update that reports `outcome` for this submission.
+    fn outcome(self, outcome: CommandOutcome) -> Update {
+        match self {
+            Origin::Command(id) => Update::Outcome(id, outcome),
+            Origin::Setting(id) => Update::SettingOutcome(id, outcome),
+        }
+    }
+}
 
 /// Hands commands to the connection thread. Fails only once the thread has
 /// stopped; the outcome of a sent command arrives later as an
@@ -69,8 +118,18 @@ pub struct CommandSender(UnboundedSender<Submission>);
 
 impl CommandSender {
     pub fn send(&self, id: SubmissionId, command: WireCommand) -> Result<(), String> {
+        self.submit(Submission::Command(id, command))
+    }
+
+    /// Hand over a setting write; its outcome arrives as
+    /// [`Update::SettingOutcome`].
+    pub fn send_setting(&self, id: SubmissionId, write: SettingWrite) -> Result<(), String> {
+        self.submit(Submission::Setting(id, write))
+    }
+
+    fn submit(&self, submission: Submission) -> Result<(), String> {
         self.0
-            .send((id, command))
+            .send(submission)
             .map_err(|_| "the connection thread has stopped".to_owned())
     }
 }
@@ -165,13 +224,17 @@ async fn run(
     }
 }
 
-/// Stream messages and send commands until the connection fails.
+/// Watch the settings, then stream messages and send commands until the
+/// connection fails.
 async fn serve(
-    mut client: Client<SubmissionId>,
+    mut client: Client<Origin>,
     resume: &mut Resume,
     commands: &mut UnboundedReceiver<Submission>,
     updates: &UnboundedSender<Update>,
 ) -> Stop {
+    if let Err(err) = client.watch_settings().await {
+        return Stop::Lost(err.to_string());
+    }
     let stop = loop {
         // Both branches are cancel-safe: `next_message` loses nothing when
         // dropped before a frame arrives, and `recv` never loses a command.
@@ -180,7 +243,7 @@ async fn serve(
                 // The client tracks the highest seq it received.
                 *resume = client.resume_point();
                 let update = match incoming {
-                    Ok(Incoming::Reply(id, reply)) => Update::Outcome(id, outcome(reply)),
+                    Ok(Incoming::Reply(origin, reply)) => origin.outcome(outcome(reply)),
                     Ok(Incoming::Message(ServerMessage::Snapshot { projects, threads, .. })) => {
                         Update::Snapshot { projects, threads }
                     }
@@ -190,6 +253,12 @@ async fn serve(
                     Ok(Incoming::Message(ServerMessage::ThreadUpserted { thread, .. })) => {
                         Update::ThreadUpserted(thread)
                     }
+                    Ok(Incoming::Message(ServerMessage::Settings {
+                        settings,
+                        version,
+                        status,
+                        problems,
+                    })) => Update::Settings { settings, version, status, problems },
                     // The daemon is about to close the connection.
                     Ok(Incoming::Message(ServerMessage::Error { message })) => break Stop::Lost(message),
                     // Nothing else is sent once connected.
@@ -204,15 +273,31 @@ async fn serve(
                 }
             }
             command = commands.recv() => {
-                let Some((id, command)) = command else {
+                let Some(submission) = command else {
                     break Stop::Shutdown;
                 };
-                if let Err(err) = client.send_command(command, id).await {
+                let origin = submission.origin();
+                let sent = match submission {
+                    Submission::Command(_, command) => client.send_command(command, origin).await,
+                    Submission::Setting(_, write) => match write.value {
+                        Some(value) => {
+                            client
+                                .send_setting(&write.key, value, write.expected_version, origin)
+                                .await
+                        }
+                        None => {
+                            client
+                                .reset_setting(&write.key, write.expected_version, origin)
+                                .await
+                        }
+                    },
+                };
+                if let Err(err) = sent {
                     // The frame may have gone out before the send failed:
                     // whether the daemon has it is not known.
                     let reason = err.to_string();
                     let outcome = CommandOutcome::Unknown(reason.clone());
-                    if updates.send(Update::Outcome(id, outcome)).is_err() {
+                    if updates.send(origin.outcome(outcome)).is_err() {
                         break Stop::Shutdown;
                     }
                     break Stop::Lost(reason);
@@ -222,9 +307,9 @@ async fn serve(
     };
     if let Stop::Lost(reason) = &stop {
         // Sent, but the reply went down with the connection.
-        for id in client.into_unanswered() {
+        for origin in client.into_unanswered() {
             let outcome = CommandOutcome::Unknown(reason.clone());
-            if updates.send(Update::Outcome(id, outcome)).is_err() {
+            if updates.send(origin.outcome(outcome)).is_err() {
                 return Stop::Shutdown;
             }
         }
@@ -237,6 +322,9 @@ fn outcome(reply: Reply) -> CommandOutcome {
         Reply::Accepted => CommandOutcome::Accepted,
         Reply::Rejected(reason) => CommandOutcome::Rejected(reason),
         Reply::Failed(reason) => CommandOutcome::Failed(reason),
+        // Only a settings write gets this, and the settings as the file now
+        // is arrived before it.
+        Reply::Conflict => CommandOutcome::Rejected(SETTINGS_CHANGED.to_owned()),
     }
 }
 
@@ -252,9 +340,9 @@ async fn refusing_commands<T>(
         tokio::select! {
             output = &mut future => return Some(output),
             command = commands.recv() => {
-                let (id, _) = command?;
+                let origin = command?.origin();
                 let outcome = CommandOutcome::NotSent(NOT_CONNECTED.to_owned());
-                updates.send(Update::Outcome(id, outcome)).ok()?;
+                updates.send(origin.outcome(outcome)).ok()?;
             }
         }
     }

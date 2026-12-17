@@ -48,6 +48,9 @@ deny = [
   { crate = "gpui_platform", wrappers = ["oneiric-ui", "oneiric", "oneiric-automation"] },
   # Only the server may reach into the engine.
   { crate = "oneiric-engine", wrappers = ["oneiric-server"] },
+  # Only the daemon reads and writes settings.json (ADR 0006); clients go
+  # through the protocol.
+  { crate = "oneiric-settings", wrappers = ["oneiric-server"] },
   # The dev-only control surface's MCP SDK stays in oneiric-automation.
   # (`oneiric` cannot depend on oneiric-automation at all: Cargo rejects the
   # cycle, since oneiric-automation depends on oneiric.)

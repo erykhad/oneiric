@@ -135,3 +135,21 @@ fn a_running_daemon_follows_changes_to_the_file() {
     let broken = wait_for_log(&log, "WARN");
     assert!(broken.contains("line 1"), "{broken}");
 }
+
+#[test]
+fn the_daemon_writes_the_schema_next_to_the_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let dev = dir.path().join(".dev");
+    std::fs::create_dir_all(&dev).unwrap();
+    std::fs::write(dev.join("state.sqlite.updating"), "guard").unwrap();
+    let config = dir.path().join("config");
+    let run = Spawn::background(DAEMON)
+        .args([Path::new("--config-dir"), &config])
+        .current_dir(dir.path())
+        .env_remove("RUST_LOG")
+        .run()
+        .unwrap();
+    assert_eq!(run.code, Some(1), "the fenced daemon should exit: {run:?}");
+    let schema = std::fs::read_to_string(config.join("settings.schema.json")).unwrap();
+    assert!(schema.contains("x-oneiric-scope"), "{schema}");
+}

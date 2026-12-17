@@ -203,6 +203,8 @@ colour_tokens! {
         shadow_overlay,
         /// The shadow a dialog casts.
         shadow_dialog,
+        /// Behind a window's close button under the pointer (Windows).
+        caption_close_hover,
     }
 }
 

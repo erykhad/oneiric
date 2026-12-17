@@ -1,0 +1,668 @@
+//! The settings window: its own title bar, a sidebar with search and the
+//! sections, and the selected section's settings, one row each. Changes are
+//! sent as they are made; there is no Save.
+//!
+//! The view holds what is local to the window (the search text and the
+//! selected section); the daemon's settings live in a [`SettingsModel`]
+//! entity its owner keeps, so the window opens up to date.
+
+use gpui::{
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
+    KeyBinding, ParentElement, Pixels, Render, Role, SharedString, Size, Styled, Subscription,
+    Window, WindowControlArea, actions, div, prelude::*, px,
+};
+use gpui_component::Sizable as _;
+use gpui_component::input::{Input, InputEvent, InputState};
+
+use crate::elements::{Accessible as _, Tag, selector};
+use crate::theme::{
+    ActiveColors as _, BarHeight, ControlSize, HEADING_WEIGHT, OneiricColors, Radius, RowHeight,
+    StyledTypography as _, TextSize,
+};
+use crate::view_model::settings::{
+    ChoiceOption, Page, Row, RowControl, SECTIONS, Scope, SectionItem, SettingWrite, SettingsModel,
+};
+use crate::view_model::{CommandOutcome, SubmissionId};
+
+/// What the settings window asks of its owner, which sends changes to the
+/// daemon and closes the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsEvent {
+    /// Send `write`; report what became of it under `id` to the model
+    /// ([`SettingsModel::write_outcome`]).
+    Write {
+        id: SubmissionId,
+        write: SettingWrite,
+    },
+    /// Close the window.
+    Close,
+}
+
+pub const TITLE: &str = "Settings";
+
+actions!(settings, [CloseSettings, FocusSearch]);
+
+/// The key context of the settings window, for its bindings.
+pub const KEY_CONTEXT: &str = "SettingsWindow";
+
+/// The settings window's keys: Esc closes it, `Ctrl+F` (`Cmd+F` on macOS)
+/// goes to the search box.
+pub fn key_bindings() -> Vec<KeyBinding> {
+    let find = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    };
+    vec![
+        KeyBinding::new("escape", CloseSettings, Some(KEY_CONTEXT)),
+        KeyBinding::new(find, FocusSearch, Some(KEY_CONTEXT)),
+    ]
+}
+
+/// The window's size when it opens, and the smallest it can be made.
+pub const SETTINGS_WINDOW: Size<Pixels> = Size {
+    width: px(960.),
+    height: px(640.),
+};
+pub const SETTINGS_WINDOW_MIN: Size<Pixels> = Size {
+    width: px(640.),
+    height: px(420.),
+};
+
+const SEARCH_PLACEHOLDER: &str = "Search settings";
+const SIDEBAR_WIDTH: Pixels = px(232.);
+const CONTENT_WIDTH: Pixels = px(720.);
+/// Room for macOS's own window buttons, which sit over the title bar.
+const TRAFFIC_LIGHTS: Pixels = px(78.);
+
+pub struct SettingsView {
+    model: Entity<SettingsModel>,
+    search: Entity<InputState>,
+    section: &'static str,
+    focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<SettingsEvent> for SettingsView {}
+
+impl Focusable for SettingsView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl SettingsView {
+    pub fn new(model: Entity<SettingsModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(SEARCH_PLACEHOLDER));
+        let subscriptions = vec![
+            cx.observe(&model, |_, _, cx| cx.notify()),
+            cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+                if let InputEvent::Change = event {
+                    cx.notify();
+                }
+            }),
+        ];
+        Self {
+            model,
+            search,
+            section: SECTIONS.first().map_or("", |section| section.id),
+            focus: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn model(&self) -> &Entity<SettingsModel> {
+        &self.model
+    }
+
+    /// What the search box holds.
+    pub fn query(&self, cx: &App) -> String {
+        self.search.read(cx).value().to_string()
+    }
+
+    /// Put text in the search box, as if typed (for gallery fixtures).
+    pub fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |input, cx| input.set_value(query, window, cx));
+        cx.notify();
+    }
+
+    fn select(&mut self, section: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.section = section;
+        self.set_query("", window, cx);
+    }
+
+    fn choose(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
+        let write = self.model.update(cx, |model, cx| {
+            cx.notify();
+            model.choose(key, value)
+        });
+        if let Some((id, write)) = write {
+            cx.emit(SettingsEvent::Write { id, write });
+        }
+    }
+
+    fn reset(&mut self, key: &str, cx: &mut Context<Self>) {
+        let write = self.model.update(cx, |model, cx| {
+            cx.notify();
+            model.reset(key)
+        });
+        if let Some((id, write)) = write {
+            cx.emit(SettingsEvent::Write { id, write });
+        }
+    }
+
+    fn focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.search.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
+    fn title_bar(&self, colors: &OneiricColors, cx: &App) -> impl IntoElement {
+        let title = div()
+            .id("settings-title")
+            .flex_1()
+            .h_full()
+            .flex()
+            .items_center()
+            .pl(if cfg!(target_os = "macos") {
+                TRAFFIC_LIGHTS
+            } else {
+                px(14.)
+            })
+            .window_control_area(WindowControlArea::Drag)
+            .typography(TextSize::Ui, cx)
+            .font_weight(HEADING_WEIGHT)
+            .text_color(colors.text_secondary)
+            .child(TITLE);
+        div()
+            .flex_none()
+            .h(BarHeight::Toolbar.height())
+            .flex()
+            .border_b_1()
+            .border_color(colors.border)
+            .child(title)
+            .when(cfg!(target_os = "windows"), |bar| {
+                bar.child(caption(
+                    "minimize",
+                    "\u{E921}",
+                    WindowControlArea::Min,
+                    colors,
+                    None,
+                ))
+                .child(caption(
+                    "maximize",
+                    "\u{E922}",
+                    WindowControlArea::Max,
+                    colors,
+                    None,
+                ))
+                .child(caption(
+                    "close",
+                    "\u{E8BB}",
+                    WindowControlArea::Close,
+                    colors,
+                    Some(colors.caption_close_hover),
+                ))
+            })
+    }
+
+    fn sidebar(&self, colors: &OneiricColors, query: &str, cx: &mut Context<Self>) -> AnyElement {
+        let model = self.model.read(cx);
+        let sections = model.sections(self.section, query);
+        let (status, tone) = model.status();
+        let search = div()
+            .h(RowHeight::Default.height())
+            .flex()
+            .items_center()
+            .gap_2()
+            .pl_1()
+            .pr_2()
+            .mb(px(6.))
+            .rounded(Radius::Md.px())
+            .bg(colors.element_background)
+            .child(
+                Input::new(&self.search)
+                    .appearance(false)
+                    .with_size(gpui_component::Size::XSmall)
+                    .tagged(Tag::new(
+                        selector::SETTINGS_SEARCH,
+                        Role::SearchInput,
+                        SEARCH_PLACEHOLDER,
+                    ))
+                    .flex_1(),
+            )
+            .child(key_cap(
+                if cfg!(target_os = "macos") {
+                    "Cmd+F"
+                } else {
+                    "Ctrl+F"
+                },
+                colors,
+                cx,
+            ));
+        let items: Vec<AnyElement> = sections
+            .into_iter()
+            .map(|item| self.section_item(item, colors, cx))
+            .collect();
+        div()
+            .w(SIDEBAR_WIDTH)
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p_2()
+            .border_r_1()
+            .border_color(colors.border)
+            .child(search)
+            .children(items)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .typography(TextSize::Ui, cx)
+                    .text_color(colors.text_muted)
+                    .child(dot(colors.tone(tone)))
+                    .child(div().child(status.clone()))
+                    .tagged(Tag::new(selector::SETTINGS_STATUS, Role::Status, status)),
+            )
+            .into_any_element()
+    }
+
+    fn section_item(
+        &self,
+        item: SectionItem,
+        colors: &OneiricColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = item.id;
+        let selector = selector::settings_section(id);
+        div()
+            .id(SharedString::from(selector.clone()))
+            .h(RowHeight::Default.height())
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .rounded(Radius::Md.px())
+            .typography(TextSize::Ui, cx)
+            .map(|row| {
+                if item.selected {
+                    row.bg(colors.element_selected).text_color(colors.text)
+                } else {
+                    row.text_color(colors.text_secondary)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(colors.element_background))
+                }
+            })
+            .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
+            .child(div().flex_1().child(item.label))
+            .when(item.has_problem, |row| row.child(dot(colors.error)))
+            .tagged(Tag::new(selector, Role::Tab, item.label))
+            .into_any_element()
+    }
+
+    fn content(&self, colors: &OneiricColors, query: &str, cx: &mut Context<Self>) -> AnyElement {
+        let model = self.model.read(cx);
+        let Page {
+            title,
+            intro,
+            problems,
+            rows,
+        } = model.page(self.section, query);
+        let notice = model.notice().map(str::to_owned);
+        let header = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .pb_3()
+            .child(
+                div()
+                    .typography(TextSize::Title, cx)
+                    .font_weight(HEADING_WEIGHT)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .typography(TextSize::Ui, cx)
+                    .text_color(colors.text_muted)
+                    .child(intro),
+            );
+        let rows: Vec<AnyElement> = rows
+            .into_iter()
+            .map(|row| self.row(row, colors, cx))
+            .collect();
+        div()
+            .id("settings-content")
+            .flex_1()
+            .min_w_0()
+            .overflow_y_scroll()
+            .px_8()
+            .pt_5()
+            .pb_8()
+            .child(
+                div()
+                    .max_w(CONTENT_WIDTH)
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .when(!problems.is_empty(), |page| {
+                        page.child(problem_banner(&problems, colors, cx))
+                    })
+                    .when_some(notice, |page, notice| {
+                        page.child(
+                            div()
+                                .pb_2()
+                                .typography(TextSize::Ui, cx)
+                                .text_color(colors.error)
+                                .child(notice.clone())
+                                .tagged(Tag::new(selector::SETTINGS_NOTICE, Role::Status, notice)),
+                        )
+                    })
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
+    fn row(&self, row: Row, colors: &OneiricColors, cx: &mut Context<Self>) -> AnyElement {
+        let key = row.def.key.clone();
+        let name = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .typography(TextSize::Title, cx)
+                    .child(row.def.title.clone()),
+            )
+            .when(row.def.scope == Scope::Machine, |name| {
+                name.child(chip("This machine", colors, cx))
+            })
+            .when(row.modified, |name| name.child(dot(colors.accent)));
+        let about = div()
+            .flex_1()
+            .min_w(px(260.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .when_some(row.section, |about, section| {
+                about.child(
+                    div()
+                        .typography(TextSize::Ui, cx)
+                        .text_color(colors.text_muted)
+                        .child(section),
+                )
+            })
+            .child(name)
+            .child(
+                div()
+                    .typography(TextSize::Ui, cx)
+                    .text_color(colors.text_muted)
+                    .child(row.def.description.clone()),
+            )
+            .when_some(row.overridden.clone(), |about, overridden| {
+                about.child(
+                    div()
+                        .typography(TextSize::Ui, cx)
+                        .text_color(colors.warning)
+                        .child(overridden.clone())
+                        .tagged(Tag::new(
+                            selector::settings_overridden(&key),
+                            Role::Status,
+                            overridden,
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .typography(TextSize::CodeSmall, cx)
+                    .text_color(colors.text_gutter)
+                    .child(key.clone()),
+            );
+        let control = match &row.control {
+            RowControl::Choice(options) => self.segmented(&key, options, row.enabled, colors, cx),
+        };
+        let reset_selector = selector::settings_reset(&key);
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            // Shown while the file sets it, so the row does not jump while a
+            // write is on its way; it acts only when a change can be sent.
+            .when(row.modified, |controls| {
+                let enabled = row.enabled;
+                controls.child(
+                    div()
+                        .id(SharedString::from(reset_selector.clone()))
+                        .h(ControlSize::Medium.height())
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .rounded(Radius::Sm.px())
+                        .typography(TextSize::Ui, cx)
+                        .text_color(if enabled {
+                            colors.text_muted
+                        } else {
+                            colors.text_disabled
+                        })
+                        .when(enabled, |reset| {
+                            reset
+                                .cursor_pointer()
+                                .hover(|style| {
+                                    style.bg(colors.element_selected).text_color(colors.text)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| this.reset(&key, cx)))
+                        })
+                        .child("Reset")
+                        .tagged(Tag::new(reset_selector, Role::Button, "Reset")),
+                )
+            })
+            .child(control);
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x_6()
+            .gap_y(px(10.))
+            .py_3p5()
+            .border_t_1()
+            .border_color(colors.border)
+            .child(about)
+            .child(controls)
+            .into_any_element()
+    }
+
+    fn segmented(
+        &self,
+        key: &str,
+        options: &[ChoiceOption],
+        enabled: bool,
+        colors: &OneiricColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let items: Vec<AnyElement> = options
+            .iter()
+            .map(|option| {
+                let selector = selector::settings_choice(key, &option.value);
+                let (key, value) = (key.to_owned(), option.value.clone());
+                let text = if option.selected {
+                    colors.text
+                } else if enabled {
+                    colors.text_muted
+                } else {
+                    colors.text_disabled
+                };
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .h(ControlSize::Small.height())
+                    .px_2p5()
+                    .flex()
+                    .items_center()
+                    .rounded(Radius::Xs.px())
+                    .typography(TextSize::Ui, cx)
+                    .text_color(text)
+                    .when(option.selected, |item| item.bg(colors.element_hover))
+                    .when(enabled && !option.selected, |item| {
+                        item.cursor_pointer()
+                            .hover(|style| {
+                                style.bg(colors.element_selected).text_color(colors.text)
+                            })
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.choose(&key, &value, cx)),
+                            )
+                    })
+                    .child(option.label.clone())
+                    .tagged(Tag::new(selector, Role::RadioButton, option.label.clone()))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .flex()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(Radius::Md.px())
+            .bg(colors.window_background)
+            .children(items)
+            .into_any_element()
+    }
+}
+
+/// One of Windows' caption buttons: the system hit-tests it by its control
+/// area, so it needs no click handler. The glyphs are Segoe MDL2 Assets',
+/// which every Windows 10 and 11 has, as Windows draws its own.
+fn caption(
+    id: &'static str,
+    glyph: &'static str,
+    area: WindowControlArea,
+    colors: &OneiricColors,
+    hover: Option<Hsla>,
+) -> impl IntoElement {
+    let hover_bg = hover.unwrap_or(colors.element_selected);
+    let hover_text = if hover.is_some() {
+        colors.text_on_filled
+    } else {
+        colors.text_strong
+    };
+    div()
+        .id(id)
+        .w(px(46.))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family("Segoe MDL2 Assets")
+        .text_size(px(10.))
+        .text_color(colors.text_secondary)
+        .hover(|style| style.bg(hover_bg).text_color(hover_text))
+        .window_control_area(area)
+        .child(glyph)
+}
+
+fn dot(color: Hsla) -> impl IntoElement {
+    div()
+        .flex_none()
+        .size(px(6.))
+        .rounded(Radius::Full.px())
+        .bg(color)
+}
+
+fn chip(label: &'static str, colors: &OneiricColors, cx: &App) -> impl IntoElement {
+    div()
+        .h(px(18.))
+        .px_1p5()
+        .flex()
+        .items_center()
+        .rounded(Radius::Sm.px())
+        .bg(colors.element_background)
+        .typography(TextSize::Ui, cx)
+        .text_color(colors.text_muted)
+        .child(label)
+}
+
+fn key_cap(label: &'static str, colors: &OneiricColors, cx: &App) -> impl IntoElement {
+    div()
+        .flex_none()
+        .h(px(18.))
+        .px(px(5.))
+        .flex()
+        .items_center()
+        .rounded(Radius::Xs.px())
+        .border_1()
+        .border_color(colors.border_strong)
+        .typography(TextSize::Ui, cx)
+        .text_color(colors.icon)
+        .child(label)
+}
+
+fn problem_banner(problems: &[String], colors: &OneiricColors, cx: &App) -> AnyElement {
+    let summary = problems.join("\n");
+    div()
+        .mb_2()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .px_3()
+        .py_2()
+        .rounded(Radius::Md.px())
+        .bg(colors.error_background)
+        .typography(TextSize::Ui, cx)
+        .child(
+            div()
+                .text_color(colors.error)
+                .child("oneiricd could not use all of settings.json"),
+        )
+        .children(problems.iter().map(|problem| {
+            div()
+                .text_color(colors.text_secondary)
+                .child(problem.clone())
+        }))
+        .tagged(Tag::new(selector::SETTINGS_PROBLEMS, Role::Status, summary))
+        .into_any_element()
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.colors().clone();
+        let query = self.query(cx);
+        let title_bar = self.title_bar(&colors, cx).into_any_element();
+        let sidebar = self.sidebar(&colors, &query, cx);
+        let content = self.content(&colors, &query, cx);
+        div()
+            .track_focus(&self.focus)
+            .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(|_, _: &CloseSettings, _, cx| cx.emit(SettingsEvent::Close)))
+            .on_action(cx.listener(Self::focus_search))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(colors.background)
+            .text_color(colors.text)
+            .typography(TextSize::Ui, cx)
+            .child(title_bar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(sidebar)
+                    .child(content),
+            )
+    }
+}
+
+/// What became of a write, for owners that hold the model.
+pub fn write_outcome(
+    model: &Entity<SettingsModel>,
+    id: SubmissionId,
+    outcome: CommandOutcome,
+    cx: &mut App,
+) {
+    model.update(cx, |model, cx| {
+        model.write_outcome(id, outcome);
+        cx.notify();
+    });
+}

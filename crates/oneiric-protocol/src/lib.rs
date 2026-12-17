@@ -41,7 +41,10 @@
 //! change, for as long as the connection lasts. It changes one with
 //! [`ClientMessage::WriteSetting`], naming the settings version it saw; the
 //! daemon edits its settings file, keeping everything else in it as it was,
-//! and replies like it replies to a command.
+//! and replies like it replies to a command, or with
+//! [`ServerMessage::Conflict`] if the file is no longer at that version.
+//! A client watching the settings gets the settings a write left before
+//! its reply, so its next write can name their version.
 //!
 //! Changes are additive within a [`PROTOCOL_VERSION`]; anything else bumps it.
 //! Version 1 is unreleased and may still change incompatibly.
@@ -79,17 +82,28 @@ pub enum ClientMessage {
     /// sends them again.
     WatchSettings,
     /// Set one setting in the daemon's settings file. The reply is
-    /// `accepted`, `rejected` (no such setting, a value it cannot take, a
-    /// file that changed since `expected_version` or that must be fixed by
-    /// hand) or `failed` (the file could not be written).
+    /// `accepted`, `conflict` (the file changed since `expected_version`),
+    /// `rejected` (no such setting, a value it cannot take, or a file that
+    /// must be fixed by hand) or `failed` (the file could not be written).
     WriteSetting {
         request_id: u64,
         /// The setting, as a dotted path (`log.level`).
         key: String,
         value: serde_json::Value,
-        /// The `version` of the settings the client saw; `None` writes
-        /// whatever the file now holds.
-        expected_version: Option<String>,
+        /// The `version` of the settings the client saw, so a change made
+        /// since (by hand, or by another client) is never overwritten.
+        expected_version: String,
+    },
+    /// Remove one setting from the daemon's settings file, so it has its
+    /// default (nothing to do if the file does not set it). Replied to as
+    /// `write_setting` is.
+    ResetSetting {
+        request_id: u64,
+        /// The setting, as a dotted path (`log.level`).
+        key: String,
+        /// The `version` of the settings the client saw, as for
+        /// `write_setting`.
+        expected_version: String,
     },
 }
 
@@ -117,6 +131,11 @@ pub enum ServerMessage {
     /// write) or write the settings file; nothing changed, and sending it
     /// again may work.
     Failed { request_id: u64, reason: String },
+    /// A setting was not written: the settings file is no longer at the
+    /// write's `expected_version` (someone edited it, or another write came
+    /// first). A client watching the settings gets them as they now are;
+    /// it may send the write again against that version.
+    Conflict { request_id: u64 },
     /// Every project, in creation order, and every thread, most recently
     /// changed first, as of the event at `seq`: it replaces whatever the
     /// client shows.
@@ -131,15 +150,21 @@ pub enum ServerMessage {
     /// One thread as it is after the event at `seq`, its latest change: its
     /// row, new or not, moves to the top of the threads.
     ThreadUpserted { seq: u64, thread: WireThread },
-    /// The daemon's settings as they now are, and what in its settings file
-    /// could not be used (each such setting has its default, or, when the
-    /// whole file could not be used, every setting is as it last was).
+    /// The daemon's settings as they now are, how each stands, and what in
+    /// its settings file could not be used (each such setting has its
+    /// default, or, when the whole file could not be used, every setting is
+    /// as it last was).
     Settings {
         settings: settings::Settings,
-        problems: Vec<settings::SettingsProblem>,
         /// Which contents of the settings file these are; a write names it
         /// as its `expected_version`. Empty when there is no file.
         version: String,
+        /// Every setting's status: whether the file sets it, what could not
+        /// be used for it, and what outranks it.
+        status: Vec<settings::SettingStatus>,
+        /// What concerns the whole file rather than one setting (it does
+        /// not parse, cannot be read, or is not watched), for people.
+        problems: Vec<String>,
     },
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },

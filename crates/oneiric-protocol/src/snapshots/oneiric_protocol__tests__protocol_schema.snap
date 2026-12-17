@@ -1,6 +1,5 @@
 ---
 source: crates/oneiric-protocol/src/lib.rs
-assertion_line: 213
 expression: json_schema()
 ---
 {
@@ -181,14 +180,11 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Set one setting in the daemon's settings file. The reply is\n`accepted`, `rejected` (no such setting, a value it cannot take, a\nfile that changed since `expected_version` or that must be fixed by\nhand) or `failed` (the file could not be written).",
+        "description": "Set one setting in the daemon's settings file. The reply is\n`accepted`, `conflict` (the file changed since `expected_version`),\n`rejected` (no such setting, a value it cannot take, or a file that\nmust be fixed by hand) or `failed` (the file could not be written).",
         "properties": {
           "expected_version": {
-            "description": "The `version` of the settings the client saw; `None` writes\nwhatever the file now holds.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "description": "The `version` of the settings the client saw, so a change made\nsince (by hand, or by another client) is never overwritten.",
+            "type": "string"
           },
           "key": {
             "description": "The setting, as a dotted path (`log.level`).",
@@ -209,7 +205,37 @@ expression: json_schema()
           "type",
           "request_id",
           "key",
-          "value"
+          "value",
+          "expected_version"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Remove one setting from the daemon's settings file, so it has its\ndefault (nothing to do if the file does not set it). Replied to as\n`write_setting` is.",
+        "properties": {
+          "expected_version": {
+            "description": "The `version` of the settings the client saw, as for\n`write_setting`.",
+            "type": "string"
+          },
+          "key": {
+            "description": "The setting, as a dotted path (`log.level`).",
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "reset_setting",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "key",
+          "expected_version"
         ],
         "type": "object"
       }
@@ -235,10 +261,66 @@ expression: json_schema()
           "level": {
             "$ref": "#/$defs/LogLevel",
             "default": "info",
-            "description": "The most detailed records the daemon logs. `RUST_LOG`, when set,\nwins over this.",
+            "description": "The most detailed records oneiricd logs. The libraries it uses log\ninfo at most. RUST_LOG, when set, wins over this.",
+            "title": "Log level",
             "x-oneiric-scope": "machine"
           }
         },
+        "type": "object"
+      },
+      "SettingOverride": {
+        "description": "What outranks the settings file for one setting.",
+        "properties": {
+          "source": {
+            "description": "Where it comes from: an environment variable's name (`RUST_LOG`).",
+            "type": "string"
+          },
+          "value": {
+            "description": "What it is set to there, as written.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "value"
+        ],
+        "type": "object"
+      },
+      "SettingStatus": {
+        "description": "How one setting stands, beyond its value: what a client shows next to\nit. The daemon sends one for every setting.",
+        "properties": {
+          "key": {
+            "description": "The setting, as a dotted path (`log.level`).",
+            "type": "string"
+          },
+          "overridden_by": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SettingOverride"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Something outranks the file for this setting, so the value the\nsettings hold is not the one in effect."
+          },
+          "problems": {
+            "description": "What the daemon could not use from the file for this setting, and\nwhat it does instead, for people.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "set_in_file": {
+            "description": "The settings file sets it; otherwise it has its default.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "set_in_file",
+          "problems"
+        ],
         "type": "object"
       },
       "Settings": {
@@ -252,26 +334,6 @@ expression: json_schema()
             "description": "The daemon's log."
           }
         },
-        "type": "object"
-      },
-      "SettingsProblem": {
-        "description": "Something in the settings file that could not be used.",
-        "properties": {
-          "key": {
-            "description": "The setting it concerns, as a dotted path (`log.level`); `None` when\nit concerns the whole file.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "message": {
-            "description": "What is wrong and what the daemon does instead, for people.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "message"
-        ],
         "type": "object"
       },
       "WireProject": {
@@ -440,6 +502,25 @@ expression: json_schema()
         "type": "object"
       },
       {
+        "description": "A setting was not written: the settings file is no longer at the\nwrite's `expected_version` (someone edited it, or another write came\nfirst). A client watching the settings gets them as they now are;\nit may send the write again against that version.",
+        "properties": {
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "conflict",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id"
+        ],
+        "type": "object"
+      },
+      {
         "description": "Every project, in creation order, and every thread, most recently\nchanged first, as of the event at `seq`: it replaces whatever the\nclient shows.",
         "properties": {
           "projects": {
@@ -519,16 +600,24 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "The daemon's settings as they now are, and what in its settings file\ncould not be used (each such setting has its default, or, when the\nwhole file could not be used, every setting is as it last was).",
+        "description": "The daemon's settings as they now are, how each stands, and what in\nits settings file could not be used (each such setting has its\ndefault, or, when the whole file could not be used, every setting is\nas it last was).",
         "properties": {
           "problems": {
+            "description": "What concerns the whole file rather than one setting (it does\nnot parse, cannot be read, or is not watched), for people.",
             "items": {
-              "$ref": "#/$defs/SettingsProblem"
+              "type": "string"
             },
             "type": "array"
           },
           "settings": {
             "$ref": "#/$defs/Settings"
+          },
+          "status": {
+            "description": "Every setting's status: whether the file sets it, what could not\nbe used for it, and what outranks it.",
+            "items": {
+              "$ref": "#/$defs/SettingStatus"
+            },
+            "type": "array"
           },
           "type": {
             "const": "settings",
@@ -542,8 +631,9 @@ expression: json_schema()
         "required": [
           "type",
           "settings",
-          "problems",
-          "version"
+          "version",
+          "status",
+          "problems"
         ],
         "type": "object"
       },

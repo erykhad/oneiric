@@ -25,6 +25,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use oneiric_engine::{EngineError, EngineHandle};
+use oneiric_protocol::settings::SettingOverride;
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
 use oneiric_settings::{Loaded, SettingsWriter, WriteError};
 use tokio::net::TcpListener;
@@ -44,12 +45,15 @@ struct Shared {
     shutdown: watch::Receiver<bool>,
 }
 
-/// The daemon's settings, for its connections: as they change, and how to
-/// change them ([`oneiric_settings::Watched`]).
+/// The daemon's settings, for its connections: as they change, how to
+/// change them ([`oneiric_settings::Watched`]), and what outranks the file
+/// for some of them (`RUST_LOG` for `log.level`).
 #[derive(Clone)]
 pub struct DaemonSettings {
     pub changes: watch::Receiver<Loaded>,
     pub writer: SettingsWriter,
+    /// Dotted setting keys, and what outranks the file for each.
+    pub overrides: Vec<(String, SettingOverride)>,
 }
 
 impl DaemonSettings {
@@ -57,7 +61,14 @@ impl DaemonSettings {
         Self {
             changes: watched.subscribe(),
             writer: watched.writer(),
+            overrides: Vec::new(),
         }
+    }
+
+    /// The same, with `by` outranking the file for the setting at `key`.
+    pub fn overridden(mut self, key: &str, by: SettingOverride) -> Self {
+        self.overrides.push((key.to_owned(), by));
+        self
     }
 }
 
@@ -140,6 +151,7 @@ struct Connection {
     engine: EngineHandle,
     settings: watch::Receiver<Loaded>,
     settings_writer: SettingsWriter,
+    settings_overrides: Vec<(String, SettingOverride)>,
     /// The client asked for the settings and their changes.
     watching_settings: bool,
     shutdown: watch::Receiver<bool>,
@@ -152,6 +164,7 @@ impl Connection {
             engine: shared.engine,
             settings: shared.settings.changes,
             settings_writer: shared.settings.writer,
+            settings_overrides: shared.settings.overrides,
             watching_settings: false,
             shutdown: shared.shutdown,
         }
@@ -271,25 +284,21 @@ impl Connection {
             }) => {
                 let writer = self.settings_writer.clone();
                 let written = tokio::task::spawn_blocking(move || {
-                    writer.set(&key, &value, expected_version.as_deref())
+                    writer.set(&key, &value, &expected_version)
                 })
                 .await;
-                let reply = match written {
-                    Ok(Ok(())) => ServerMessage::Accepted { request_id },
-                    Ok(Err(err @ WriteError::Io(_))) => ServerMessage::Failed {
-                        request_id,
-                        reason: err.to_string(),
-                    },
-                    Ok(Err(err)) => ServerMessage::Rejected {
-                        request_id,
-                        reason: err.to_string(),
-                    },
-                    Err(err) => ServerMessage::Failed {
-                        request_id,
-                        reason: format!("the write did not finish: {err}"),
-                    },
-                };
-                self.send(&reply).await
+                self.reply_to_write(request_id, written).await
+            }
+            Ok(ClientMessage::ResetSetting {
+                request_id,
+                key,
+                expected_version,
+            }) => {
+                let writer = self.settings_writer.clone();
+                let written =
+                    tokio::task::spawn_blocking(move || writer.reset(&key, &expected_version))
+                        .await;
+                self.reply_to_write(request_id, written).await
             }
             Ok(ClientMessage::WatchSettings) => {
                 self.watching_settings = true;
@@ -310,9 +319,23 @@ impl Connection {
         }
     }
 
+    /// Reply to a settings write. A watching client first gets the settings
+    /// the write left (changed, or as the file now is after a conflict), so
+    /// its next write can name their version as soon as this reply is in.
+    async fn reply_to_write(
+        &mut self,
+        request_id: u64,
+        written: Result<Result<(), WriteError>, tokio::task::JoinError>,
+    ) -> Result<(), ConnectionError> {
+        if self.watching_settings && self.settings.has_changed().unwrap_or(false) {
+            self.send_settings().await?;
+        }
+        self.send(&write_reply(request_id, written)).await
+    }
+
     /// Send the settings as they now are; a change before this is covered.
     async fn send_settings(&mut self) -> Result<(), ConnectionError> {
-        let message = wire::settings(&self.settings.borrow_and_update());
+        let message = wire::settings(&self.settings.borrow_and_update(), &self.settings_overrides);
         self.send(&message).await
     }
 
@@ -323,5 +346,29 @@ impl Connection {
             .send(Message::Text(text.into()))
             .await
             .map_err(ConnectionError::Socket)
+    }
+}
+
+/// The reply to a settings write or reset: what the writer said, or
+/// `failed` if its blocking task did not finish.
+fn write_reply(
+    request_id: u64,
+    written: Result<Result<(), WriteError>, tokio::task::JoinError>,
+) -> ServerMessage {
+    match written {
+        Ok(Ok(())) => ServerMessage::Accepted { request_id },
+        Ok(Err(WriteError::Conflict)) => ServerMessage::Conflict { request_id },
+        Ok(Err(err @ WriteError::Io(_))) => ServerMessage::Failed {
+            request_id,
+            reason: err.to_string(),
+        },
+        Ok(Err(err)) => ServerMessage::Rejected {
+            request_id,
+            reason: err.to_string(),
+        },
+        Err(err) => ServerMessage::Failed {
+            request_id,
+            reason: format!("the write did not finish: {err}"),
+        },
     }
 }

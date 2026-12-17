@@ -11,7 +11,7 @@
 #![allow(clippy::unwrap_used)]
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
-use oneiric_protocol::settings::{LogLevel, Settings, SettingsProblem};
+use oneiric_protocol::settings::{LogLevel, SettingOverride, SettingStatus, Settings};
 use oneiric_protocol::{ServerMessage, WireCommand};
 use oneiric_server::test_support::TestDaemon;
 
@@ -349,18 +349,38 @@ async fn next_within(client: &mut Client<()>) -> ServerMessage {
     message(incoming.unwrap())
 }
 
-fn settings_of(message: ServerMessage) -> (Settings, Vec<SettingsProblem>) {
+/// The settings, and every problem: the file's and each setting's.
+fn settings_of(message: ServerMessage) -> (Settings, Vec<String>) {
     let (settings, problems, _) = versioned_settings_of(message);
     (settings, problems)
 }
 
-fn versioned_settings_of(message: ServerMessage) -> (Settings, Vec<SettingsProblem>, String) {
+/// The status of `log.level` in a settings message.
+fn level_status(message: &ServerMessage) -> SettingStatus {
+    match message {
+        ServerMessage::Settings { status, .. } => status
+            .iter()
+            .find(|status| status.key == "log.level")
+            .cloned()
+            .unwrap(),
+        other => panic!("expected settings, got {other:?}"),
+    }
+}
+
+fn versioned_settings_of(message: ServerMessage) -> (Settings, Vec<String>, String) {
     match message {
         ServerMessage::Settings {
             settings,
             problems,
             version,
-        } => (settings, problems, version),
+            status,
+        } => {
+            let problems = problems
+                .into_iter()
+                .chain(status.into_iter().flat_map(|status| status.problems))
+                .collect();
+            (settings, problems, version)
+        }
         other => panic!("expected settings, got {other:?}"),
     }
 }
@@ -380,6 +400,22 @@ async fn reply_within(client: &mut Client<()>) -> Reply {
     }
 }
 
+/// The messages before the next reply, and the reply.
+async fn until_reply(client: &mut Client<()>) -> (Vec<ServerMessage>, Reply) {
+    let mut before = Vec::new();
+    loop {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(10), client.next_message());
+        match next
+            .await
+            .unwrap_or_else(|_| panic!("no reply within 10 s"))
+            .unwrap()
+        {
+            Incoming::Reply((), reply) => return (before, reply),
+            Incoming::Message(message) => before.push(message),
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_client_watching_settings_gets_them_now_and_on_every_change() {
     let daemon = TestDaemon::start().await;
@@ -389,21 +425,22 @@ async fn a_client_watching_settings_gets_them_now_and_on_every_change() {
     client.watch_settings().await.unwrap();
     let (settings, problems) = settings_of(next_within(&mut client).await);
     assert_eq!(settings, Settings::default());
-    assert_eq!(problems, []);
+    assert_eq!(problems, Vec::<String>::new());
 
     std::fs::write(daemon.settings_file(), r#"{ "log": { "level": "loud" } }"#).unwrap();
-    let (settings, problems) = settings_of(next_within(&mut client).await);
+    let message = next_within(&mut client).await;
+    let status = level_status(&message);
+    let (settings, problems) = settings_of(message);
     assert_eq!(settings, Settings::default());
-    let [problem] = &problems[..] else {
+    let [problem] = &status.problems[..] else {
         panic!("{problems:?}");
     };
-    assert_eq!(problem.key.as_deref(), Some("log.level"));
-    assert!(problem.message.contains("loud"), "{problem:?}");
+    assert!(problem.contains("loud"), "{problem:?}");
 
     std::fs::write(daemon.settings_file(), r#"{ "log": { "level": "debug" } }"#).unwrap();
     let (settings, problems) = settings_of(next_within(&mut client).await);
     assert_eq!(settings.log.level, LogLevel::Debug);
-    assert_eq!(problems, []);
+    assert_eq!(problems, Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -446,14 +483,14 @@ async fn a_written_setting_reaches_the_file_and_every_watcher() {
         .await
         .unwrap();
     writer
-        .send_setting("log.level", "debug".into(), Some(version.clone()), ())
+        .send_setting("log.level", "debug".into(), version.clone(), ())
         .await
         .unwrap();
     assert_eq!(reply_within(&mut writer).await, Reply::Accepted);
 
     let (settings, problems, new_version) = versioned_settings_of(next_within(&mut watcher).await);
     assert_eq!(settings.log.level, LogLevel::Debug);
-    assert_eq!(problems, []);
+    assert_eq!(problems, Vec::<String>::new());
     assert_ne!(new_version, version);
     let file = std::fs::read_to_string(daemon.settings_file()).unwrap();
     assert!(file.contains("// kept"), "{file}");
@@ -465,13 +502,13 @@ async fn a_write_the_daemon_cannot_make_is_rejected() {
     let (mut client, _) = Client::connect(&daemon.url(), "test", Resume::LiveOnly)
         .await
         .unwrap();
-    for (setting, value, version, says) in [
-        ("log.level", "debug", Some("stale"), "changed since"),
-        ("log.levle", "debug", None, "no setting `log.levle`"),
-        ("log.level", "loud", None, "loud"),
+    // No file: its version is empty.
+    for (setting, value, says) in [
+        ("log.levle", "debug", "no setting `log.levle`"),
+        ("log.level", "loud", "loud"),
     ] {
         client
-            .send_setting(setting, value.into(), version.map(Into::into), ())
+            .send_setting(setting, value.into(), String::new(), ())
             .await
             .unwrap();
         match reply_within(&mut client).await {
@@ -480,4 +517,87 @@ async fn a_write_the_daemon_cannot_make_is_rejected() {
         }
     }
     assert!(!daemon.settings_file().exists());
+}
+
+#[tokio::test]
+async fn a_write_against_an_old_version_is_a_conflict_after_the_settings_as_they_are() {
+    let daemon = TestDaemon::start().await;
+    let (mut client, _) = Client::connect(&daemon.url(), "test", Resume::LiveOnly)
+        .await
+        .unwrap();
+    client.watch_settings().await.unwrap();
+    // The daemon may not have read the file yet; it sends it once it has.
+    std::fs::write(daemon.settings_file(), r#"{ "log": { "level": "warn" } }"#).unwrap();
+    loop {
+        let (settings, _) = settings_of(next_within(&mut client).await);
+        if settings.log.level == LogLevel::Warn {
+            break;
+        }
+    }
+    client
+        .send_setting("log.level", "debug".into(), "stale".into(), ())
+        .await
+        .unwrap();
+    let (before, reply) = until_reply(&mut client).await;
+    assert_eq!(reply, Reply::Conflict);
+    // Nothing changed, so nothing new came first.
+    assert_eq!(before, []);
+    let file = std::fs::read_to_string(daemon.settings_file()).unwrap();
+    assert!(file.contains("warn"), "{file}");
+}
+
+#[tokio::test]
+async fn a_reset_removes_the_setting_and_watchers_see_its_default() {
+    let daemon = TestDaemon::start().await;
+    std::fs::write(
+        daemon.settings_file(),
+        "{\n  // kept\n  \"log\": { \"level\": \"warn\" }\n}\n",
+    )
+    .unwrap();
+    let (mut client, _) = Client::connect(&daemon.url(), "test", Resume::LiveOnly)
+        .await
+        .unwrap();
+    client.watch_settings().await.unwrap();
+    // The daemon may not have read the file yet; it sends it once it has.
+    let version = loop {
+        let message = next_within(&mut client).await;
+        if level_status(&message).set_in_file
+            && let ServerMessage::Settings { version, .. } = message
+        {
+            break version;
+        }
+    };
+
+    client
+        .reset_setting("log.level", version, ())
+        .await
+        .unwrap();
+    // The settings the reset left come before its reply.
+    let (before, reply) = until_reply(&mut client).await;
+    assert_eq!(reply, Reply::Accepted);
+    let [message] = &before[..] else {
+        panic!("{before:?}");
+    };
+    assert!(!level_status(message).set_in_file);
+    let (settings, _) = settings_of(message.clone());
+    assert_eq!(settings.log.level, LogLevel::Info);
+    let file = std::fs::read_to_string(daemon.settings_file()).unwrap();
+    assert!(file.contains("// kept"), "{file}");
+    assert!(!file.contains("level"), "{file}");
+}
+
+#[tokio::test]
+async fn a_setting_something_outranks_says_what() {
+    let rust_log = SettingOverride {
+        source: "RUST_LOG".into(),
+        value: "oneiric_server=trace,info".into(),
+    };
+    let daemon =
+        TestDaemon::start_with_overrides(vec![("log.level".into(), rust_log.clone())]).await;
+    let (mut client, _) = Client::connect(&daemon.url(), "test", Resume::LiveOnly)
+        .await
+        .unwrap();
+    client.watch_settings().await.unwrap();
+    let status = level_status(&next_within(&mut client).await);
+    assert_eq!(status.overridden_by, Some(rust_log));
 }

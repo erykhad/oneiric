@@ -5,9 +5,9 @@
 
 use oneiric_core::{Command, Project, ProjectId, Thread, ThreadId};
 use oneiric_engine::Change;
-use oneiric_protocol::settings::SettingsProblem;
+use oneiric_protocol::settings::{SettingOverride, SettingStatus};
 use oneiric_protocol::{ServerMessage, WireCommand, WireProject, WireThread};
-use oneiric_settings::{Loaded, Problem};
+use oneiric_settings::Loaded;
 
 pub(crate) fn command(command: WireCommand) -> Command {
     match command {
@@ -67,22 +67,31 @@ pub(crate) fn change(change: &Change) -> ServerMessage {
     }
 }
 
-pub(crate) fn settings(loaded: &Loaded) -> ServerMessage {
+/// The settings message: the settings, each setting's status (with what
+/// outranks the file, from `overrides`), and the problems about the whole
+/// file.
+pub(crate) fn settings(loaded: &Loaded, overrides: &[(String, SettingOverride)]) -> ServerMessage {
     ServerMessage::Settings {
         settings: loaded.settings.clone(),
-        problems: loaded.problems.iter().map(problem).collect(),
         version: loaded.version.clone(),
-    }
-}
-
-fn problem(problem: &Problem) -> SettingsProblem {
-    let key = match problem {
-        Problem::Invalid { key, .. } => Some(key.clone()),
-        Problem::Unreadable(_) | Problem::Syntax(_) | Problem::NotWatched(_) => None,
-    };
-    SettingsProblem {
-        key,
-        message: problem.to_string(),
+        status: loaded
+            .setting_states()
+            .into_iter()
+            .map(|state| SettingStatus {
+                overridden_by: overrides
+                    .iter()
+                    .find(|(key, _)| *key == state.key)
+                    .map(|(_, by)| by.clone()),
+                problems: state.problems.iter().map(ToString::to_string).collect(),
+                set_in_file: state.set_in_file,
+                key: state.key,
+            })
+            .collect(),
+        problems: loaded
+            .file_problems()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
     }
 }
 
@@ -167,24 +176,36 @@ mod tests {
     }
 
     #[test]
-    fn a_problem_names_its_setting_when_it_has_one() {
-        let loaded = Loaded {
-            settings: Default::default(),
-            version: String::new(),
-            problems: vec![
-                Problem::Invalid {
-                    key: "log.level".into(),
-                    message: "unknown variant".into(),
-                },
-                Problem::Syntax("expected `}` on line 2 column 1".into()),
-            ],
+    fn every_setting_gets_a_status_and_the_file_its_problems() {
+        let loaded = oneiric_settings::parse(r#"{ "log": { "level": "loud" } }"#);
+        let rust_log = SettingOverride {
+            source: "RUST_LOG".into(),
+            value: "debug".into(),
         };
-        let ServerMessage::Settings { problems, .. } = settings(&loaded) else {
+        let ServerMessage::Settings {
+            status, problems, ..
+        } = settings(&loaded, &[("log.level".into(), rust_log.clone())])
+        else {
             panic!("not settings");
         };
-        assert_eq!(problems[0].key.as_deref(), Some("log.level"));
-        assert_eq!(problems[0].message, loaded.problems[0].to_string());
-        assert_eq!(problems[1].key, None);
-        assert!(problems[1].message.contains("line 2"));
+        assert_eq!(problems, Vec::<String>::new());
+        let [level] = &status[..] else {
+            panic!("{status:?}");
+        };
+        assert_eq!(level.key, "log.level");
+        assert!(!level.set_in_file);
+        assert_eq!(level.overridden_by, Some(rust_log));
+        assert!(level.problems[0].contains("loud"), "{:?}", level.problems);
+
+        let broken = oneiric_settings::parse(r#"{ "log": "#);
+        let ServerMessage::Settings {
+            status, problems, ..
+        } = settings(&broken, &[])
+        else {
+            panic!("not settings");
+        };
+        assert!(problems[0].contains("line 1"), "{problems:?}");
+        assert_eq!(status[0].problems, Vec::<String>::new());
+        assert_eq!(status[0].overridden_by, None);
     }
 }

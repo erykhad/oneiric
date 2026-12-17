@@ -19,7 +19,7 @@
 
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use jsonc_parser::ParseOptions;
 use oneiric_protocol::settings::Settings;
@@ -36,6 +36,28 @@ pub use write::{SettingsWriter, WriteError};
 /// The settings file's name in the daemon's config directory.
 pub const FILE_NAME: &str = "settings.json";
 
+/// The JSON Schema of the settings file, written next to it for editors.
+pub const SCHEMA_FILE_NAME: &str = "settings.schema.json";
+
+/// How a settings file the daemon creates points editors at the schema:
+/// relative to the file, so it is right wherever the folder is.
+pub(crate) const SCHEMA_REFERENCE: &str = "./settings.schema.json";
+
+/// Write the settings file's JSON Schema into `dir`, so editors complete,
+/// check and explain `settings.json`; nothing is written if it is already
+/// there as it should be. `true` if it was written.
+pub fn write_schema(dir: &Path) -> io::Result<bool> {
+    let mut schema = serde_json::to_string_pretty(&oneiric_protocol::settings::json_schema())
+        .map_err(io::Error::other)?;
+    schema.push('\n');
+    let path = dir.join(SCHEMA_FILE_NAME);
+    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == schema) {
+        return Ok(false);
+    }
+    oneiric_install::write_atomic(&path, schema.as_bytes())?;
+    Ok(true)
+}
+
 /// What a settings file amounts to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Loaded {
@@ -45,6 +67,92 @@ pub struct Loaded {
     /// Which contents of the file these are: a hash of its bytes, or empty
     /// when there is no file. A write names the version it changes.
     pub version: String,
+    /// The settings the file sets (with a value they can take), as dotted
+    /// keys in [`setting_keys`] order; every other setting has its default.
+    pub set_in_file: Vec<String>,
+}
+
+/// How one setting stands in the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingState {
+    pub key: String,
+    /// The file sets it; otherwise it has its default.
+    pub set_in_file: bool,
+    /// What could not be used for it.
+    pub problems: Vec<Problem>,
+}
+
+impl Loaded {
+    /// Every setting, in [`setting_keys`] order: whether the file sets it
+    /// and the problems that concern it (its own value, or the group that
+    /// holds it).
+    pub fn setting_states(&self) -> Vec<SettingState> {
+        setting_keys()
+            .into_iter()
+            .map(|key| SettingState {
+                set_in_file: self.set_in_file.contains(&key),
+                problems: self
+                    .problems
+                    .iter()
+                    .filter(|problem| problem.concerns(&key))
+                    .cloned()
+                    .collect(),
+                key,
+            })
+            .collect()
+    }
+
+    /// The problems that concern the whole file rather than one setting.
+    pub fn file_problems(&self) -> Vec<Problem> {
+        self.problems
+            .iter()
+            .filter(|problem| !matches!(problem, Problem::Invalid { .. }))
+            .cloned()
+            .collect()
+    }
+}
+
+impl Problem {
+    /// Whether this is about the setting at dotted `key`: its value, the
+    /// group that holds it, or a part of its value.
+    pub fn concerns(&self, key: &str) -> bool {
+        let Self::Invalid { key: found, .. } = self else {
+            return false;
+        };
+        within(key, found) || within(found, key)
+    }
+}
+
+/// Whether the dotted path `inner` is `outer` or lies inside it.
+fn within(inner: &str, outer: &str) -> bool {
+    inner
+        .strip_prefix(outer)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
+}
+
+/// The setting the value at dotted `path` belongs to: the setting itself,
+/// or one whose value (a map, say) holds it.
+fn setting_holding(path: &str, keys: &[String]) -> Option<String> {
+    keys.iter().find(|key| within(path, key)).cloned()
+}
+
+/// Every setting's dotted key (`log.level`), sorted: the settings the
+/// schema defines, not the groups that hold them.
+pub fn setting_keys() -> Vec<String> {
+    // Built from the schema once, not on every read of the file.
+    static KEYS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        oneiric_protocol::settings::definitions()
+            .into_iter()
+            .map(|definition| definition.key)
+            .collect()
+    });
+    KEYS.clone()
+}
+
+/// The value at dotted `key` in `value`, if there is one.
+pub(crate) fn lookup<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    key.split('.')
+        .try_fold(value, |node, name| node.as_object()?.get(name))
 }
 
 /// Why some or all of a settings file was not used.
@@ -60,19 +168,56 @@ pub enum Problem {
     Invalid { key: String, message: String },
     /// The file is read once and changes need a restart.
     NotWatched(String),
+    /// A change left the file unusable (the problem inside, `Unreadable`
+    /// or `Syntax`): the settings it last had are kept, not the defaults.
+    KeptLastGood(Box<Problem>),
 }
 
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unreadable(message) => write!(f, "cannot read the file: {message}"),
+            Self::Unreadable(message) => {
+                write!(f, "cannot read the file: {message}; using every default")
+            }
             Self::Syntax(message) => write!(f, "{message}; using every default"),
+            Self::KeptLastGood(inner) => {
+                let what = match &**inner {
+                    Self::Unreadable(message) => format!("cannot read the file: {message}"),
+                    Self::Syntax(message) => message.clone(),
+                    other => other.to_string(),
+                };
+                write!(f, "{what}; keeping the settings it last had")
+            }
             Self::Invalid { key, message } => write!(f, "`{key}`: {message}; using its default"),
             Self::NotWatched(message) => {
                 write!(f, "{message}; changes take effect at the next start")
             }
         }
     }
+}
+
+/// The file `path` names after following symbolic links, without making it
+/// canonical; `path` itself when it is not a link (or does not exist). A
+/// link to a file that does not exist yet gives that file.
+pub(crate) fn real_file(path: &Path) -> io::Result<PathBuf> {
+    let mut current = path.to_owned();
+    // As many as the systems allow before they give up.
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&current)?;
+                current = match current.parent() {
+                    Some(dir) if target.is_relative() => dir.join(target),
+                    _ => target,
+                };
+            }
+            _ => return Ok(current),
+        }
+    }
+    Err(io::Error::other(format!(
+        "{} links in a loop",
+        path.display()
+    )))
 }
 
 /// Read the settings file at `path`. A missing file is no problem: it means
@@ -88,11 +233,22 @@ pub fn load(path: &Path) -> Loaded {
     }
 }
 
-/// Turn the text of a settings file into settings and problems.
+/// Turn the text of a settings file into settings and problems. A leading
+/// byte order mark (Notepad's "UTF-8 with BOM") is not part of the JSON; the
+/// version is of the text as it is.
 pub fn parse(text: &str) -> Loaded {
     Loaded {
         version: version(text),
-        ..interpret(text)
+        ..interpret(without_bom(text).1)
+    }
+}
+
+/// `text` split into its byte order mark, if it starts with one, and the
+/// rest.
+pub(crate) fn without_bom(text: &str) -> (&str, &str) {
+    match text.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", text),
     }
 }
 
@@ -122,18 +278,38 @@ fn interpret(text: &str) -> Loaded {
     loop {
         match serde_path_to_error::deserialize::<_, Settings>(&value) {
             Ok(settings) => {
+                let set_in_file = setting_keys()
+                    .into_iter()
+                    .filter(|key| lookup(&value, key).is_some())
+                    .collect();
                 return Loaded {
                     settings,
                     problems,
                     version: String::new(),
+                    set_in_file,
                 };
             }
             Err(err) => {
-                let dropped = remove(&mut value, err.path());
-                problems.push(Problem::Invalid {
-                    key: err.path().to_string(),
-                    message: err.inner().to_string(),
-                });
+                let found = err.path().to_string();
+                // A bad part of a setting's value (an entry of a map) costs
+                // the whole setting: it has its default, never a part.
+                let (dropped, problem) = match setting_holding(&found, &setting_keys()) {
+                    Some(setting) if setting != found => (
+                        remove_key(&mut value, &setting),
+                        Problem::Invalid {
+                            message: format!("at `{found}`: {}", err.inner()),
+                            key: setting,
+                        },
+                    ),
+                    _ => (
+                        remove(&mut value, err.path()),
+                        Problem::Invalid {
+                            key: found,
+                            message: err.inner().to_string(),
+                        },
+                    ),
+                };
+                problems.push(problem);
                 if !dropped {
                     return Loaded {
                         problems,
@@ -169,6 +345,24 @@ fn syntax(message: String) -> Loaded {
     }
 }
 
+/// Remove the value at dotted `key` from `value`; false if there is none.
+fn remove_key(value: &mut Value, key: &str) -> bool {
+    let names: Vec<&str> = key.split('.').collect();
+    let Some((last, parents)) = names.split_last() else {
+        return false;
+    };
+    let mut current = value;
+    for name in parents {
+        match current.as_object_mut().and_then(|map| map.get_mut(*name)) {
+            Some(next) => current = next,
+            None => return false,
+        }
+    }
+    current
+        .as_object_mut()
+        .is_some_and(|map| map.remove(*last).is_some())
+}
+
 /// Remove the value at `path` from `value`; false if there is none.
 fn remove(value: &mut Value, path: &serde_path_to_error::Path) -> bool {
     let segments: Vec<&Segment> = path.iter().collect();
@@ -200,11 +394,34 @@ fn remove(value: &mut Value, path: &serde_path_to_error::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use oneiric_protocol::settings::LogLevel;
+    use serde_json::json;
 
     use super::*;
 
     fn level(loaded: &Loaded) -> LogLevel {
         loaded.settings.log.level
+    }
+
+    #[test]
+    fn a_bad_part_of_a_value_is_charged_to_its_setting() {
+        let keys = ["env".to_owned(), "log.level".to_owned()];
+        assert_eq!(setting_holding("env.A", &keys).as_deref(), Some("env"));
+        assert_eq!(setting_holding("env[0]", &keys).as_deref(), Some("env"));
+        assert_eq!(
+            setting_holding("log.level", &keys).as_deref(),
+            Some("log.level")
+        );
+        assert_eq!(setting_holding("envy", &keys), None);
+        assert_eq!(setting_holding("log", &keys), None);
+    }
+
+    #[test]
+    fn a_whole_setting_can_be_removed_by_key() {
+        let mut value = json!({ "env": { "A": 3, "B": "b" }, "log": { "level": "x" } });
+        assert!(remove_key(&mut value, "env"));
+        assert!(remove_key(&mut value, "log.level"));
+        assert!(!remove_key(&mut value, "log.level"));
+        assert_eq!(value, json!({ "log": {} }));
     }
 
     #[test]
@@ -225,6 +442,73 @@ mod tests {
             let loaded = parse(text);
             assert_eq!(loaded.settings, Settings::default(), "{text:?}");
             assert_eq!(loaded.problems, [], "{text:?}");
+        }
+    }
+
+    #[test]
+    fn each_setting_gets_the_problems_that_concern_it() {
+        for (text, concerned) in [
+            (r#"{ "log": { "level": "loud" } }"#, true),
+            (r#"{ "log": 3 }"#, true),
+            (r#"{ "log": { "level": "debug" } }"#, false),
+        ] {
+            let loaded = parse(text);
+            let states = loaded.setting_states();
+            assert_eq!(states.len(), setting_keys().len(), "{text}");
+            assert_eq!(states[0].key, "log.level");
+            assert_eq!(!states[0].problems.is_empty(), concerned, "{text}");
+            assert_eq!(loaded.file_problems(), [], "{text}");
+        }
+        let states = parse(r#"{ "log": { "level": "debug" } }"#).setting_states();
+        assert!(states[0].set_in_file);
+        // A key that only starts the same is another setting.
+        let lookalike = Problem::Invalid {
+            key: "lo".into(),
+            message: "no".into(),
+        };
+        assert!(!lookalike.concerns("log.level"));
+        // A file that does not parse concerns the file, not a setting.
+        let broken = parse(r#"{ "log": "#);
+        assert_eq!(broken.file_problems().len(), 1);
+        assert!(broken.setting_states()[0].problems.is_empty());
+    }
+
+    #[test]
+    fn the_schema_is_written_once_for_editors() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(write_schema(dir.path()).unwrap());
+        assert!(!write_schema(dir.path()).unwrap());
+        let text = std::fs::read_to_string(dir.path().join(SCHEMA_FILE_NAME)).unwrap();
+        let schema: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(schema, oneiric_protocol::settings::json_schema());
+        // A file pointing at it is still read as before.
+        let loaded = parse(&format!(r#"{{ "$schema": "{SCHEMA_REFERENCE}" }}"#));
+        assert_eq!(loaded.problems, []);
+        assert_eq!(loaded.set_in_file, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_part_of_the_json() {
+        let loaded = parse("\u{feff}{ \"log\": { \"level\": \"debug\" } }");
+        assert_eq!(loaded.problems, []);
+        assert_eq!(level(&loaded), LogLevel::Debug);
+    }
+
+    #[test]
+    fn the_settings_the_file_sets_are_listed() {
+        assert_eq!(setting_keys(), ["log.level"]);
+        assert_eq!(
+            parse(r#"{ "log": { "level": "info" } }"#).set_in_file,
+            ["log.level"]
+        );
+        // Groups, unknown keys and values that were dropped are not.
+        for text in [
+            "{}",
+            r#"{ "log": {} }"#,
+            r#"{ "other": 1 }"#,
+            r#"{ "log": { "level": "loud" } }"#,
+        ] {
+            assert_eq!(parse(text).set_in_file, Vec::<String>::new(), "{text}");
         }
     }
 

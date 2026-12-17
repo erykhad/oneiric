@@ -20,7 +20,8 @@ expression: json_schema()
         "level": {
           "$ref": "#/$defs/LogLevel",
           "default": "info",
-          "description": "The most detailed records the daemon logs. `RUST_LOG`, when set,\nwins over this.",
+          "description": "The most detailed records oneiricd logs. The libraries it uses log\ninfo at most. RUST_LOG, when set, wins over this.",
+          "title": "Log level",
           "x-oneiric-scope": "machine"
         }
       },

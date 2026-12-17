@@ -5,6 +5,10 @@
 //! setting's schema carries `x-oneiric-scope`: `machine` for a setting that
 //! belongs to the daemon's machine and never leaves it, `user` for a
 //! personal preference that may later sync between daemons.
+//!
+//! The schema is also where a client finds what it shows for a setting:
+//! its title, its description, its scope and the values it can take
+//! ([`definitions`]), so no client writes them out again.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -20,9 +24,9 @@ pub struct Settings {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct LogSettings {
-    /// The most detailed records the daemon logs. `RUST_LOG`, when set,
-    /// wins over this.
-    #[schemars(extend("x-oneiric-scope" = "machine"))]
+    /// The most detailed records oneiricd logs. The libraries it uses log
+    /// info at most. RUST_LOG, when set, wins over this.
+    #[schemars(title = "Log level", extend("x-oneiric-scope" = "machine"))]
     pub level: LogLevel,
 }
 
@@ -51,19 +55,135 @@ impl LogLevel {
     }
 }
 
-/// Something in the settings file that could not be used.
+/// How one setting stands, beyond its value: what a client shows next to
+/// it. The daemon sends one for every setting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SettingsProblem {
-    /// The setting it concerns, as a dotted path (`log.level`); `None` when
-    /// it concerns the whole file.
-    pub key: Option<String>,
-    /// What is wrong and what the daemon does instead, for people.
-    pub message: String,
+pub struct SettingStatus {
+    /// The setting, as a dotted path (`log.level`).
+    pub key: String,
+    /// The settings file sets it; otherwise it has its default.
+    pub set_in_file: bool,
+    /// What the daemon could not use from the file for this setting, and
+    /// what it does instead, for people.
+    pub problems: Vec<String>,
+    /// Something outranks the file for this setting, so the value the
+    /// settings hold is not the one in effect.
+    pub overridden_by: Option<SettingOverride>,
+}
+
+/// What outranks the settings file for one setting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SettingOverride {
+    /// Where it comes from: an environment variable's name (`RUST_LOG`).
+    pub source: String,
+    /// What it is set to there, as written.
+    pub value: String,
 }
 
 /// JSON Schema of `settings.json`, for editors.
 pub fn json_schema() -> serde_json::Value {
     serde_json::json!(schemars::schema_for!(Settings))
+}
+
+/// Where a setting applies: its `x-oneiric-scope`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// The daemon's machine; the setting never leaves it.
+    Machine,
+    /// A personal preference.
+    User,
+}
+
+/// One setting as the schema describes it: what a client shows for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingDefinition {
+    /// Its dotted path (`log.level`).
+    pub key: String,
+    /// Its name, for people (`Log level`).
+    pub title: String,
+    /// What it does, for people, as one paragraph.
+    pub description: String,
+    pub scope: Scope,
+    /// The values it can take, in the schema's order, when it takes one of
+    /// a fixed few; empty otherwise.
+    pub choices: Vec<String>,
+}
+
+/// Every setting, sorted by key: each property of [`json_schema`] that
+/// carries `x-oneiric-scope`. Any other property is a group of settings,
+/// so a setting may hold an object or a map and still be one setting.
+pub fn definitions() -> Vec<SettingDefinition> {
+    let mut found = Found::default();
+    let schema = json_schema();
+    walk(&schema, &schema, "", &mut found);
+    found.settings.sort_by(|a, b| a.key.cmp(&b.key));
+    found.settings
+}
+
+#[derive(Default)]
+struct Found {
+    settings: Vec<SettingDefinition>,
+    /// Properties that are neither a setting nor a group of them.
+    unscoped: Vec<String>,
+}
+
+/// Collect the settings among `node`'s properties, `prefix` being `node`'s
+/// own dotted path.
+fn walk(root: &serde_json::Value, node: &serde_json::Value, prefix: &str, found: &mut Found) {
+    let Some(properties) = resolve(root, node)
+        .get("properties")
+        .and_then(|value| value.as_object())
+    else {
+        return;
+    };
+    for (name, property) in properties {
+        let key = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}.{name}")
+        };
+        let scope = match property.get("x-oneiric-scope").and_then(|v| v.as_str()) {
+            Some("machine") => Some(Scope::Machine),
+            Some("user") => Some(Scope::User),
+            _ => None,
+        };
+        let target = resolve(root, property);
+        match scope {
+            Some(scope) => found.settings.push(SettingDefinition {
+                title: text(property, target, "title").unwrap_or_else(|| key.clone()),
+                description: text(property, target, "description").unwrap_or_default(),
+                scope,
+                choices: target
+                    .get("enum")
+                    .and_then(|values| values.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|value| value.as_str().map(str::to_owned))
+                    .collect(),
+                key,
+            }),
+            None if target.get("properties").is_some() => walk(root, property, &key, found),
+            None => found.unscoped.push(key),
+        }
+    }
+}
+
+/// The definition `node` refers to (`$ref`), or `node` itself.
+fn resolve<'a>(root: &'a serde_json::Value, node: &'a serde_json::Value) -> &'a serde_json::Value {
+    node.get("$ref")
+        .and_then(|reference| reference.as_str())
+        .and_then(|reference| reference.strip_prefix('#'))
+        .and_then(|pointer| root.pointer(pointer))
+        .unwrap_or(node)
+}
+
+/// The property's own `field`, else its definition's, as one paragraph.
+fn text(property: &serde_json::Value, target: &serde_json::Value, field: &str) -> Option<String> {
+    let value = property
+        .get(field)
+        .or_else(|| target.get(field))?
+        .as_str()?;
+    Some(value.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 #[cfg(test)]
@@ -75,6 +195,63 @@ mod tests {
         insta::with_settings!({ sort_maps => true }, {
             insta::assert_json_snapshot!("settings_schema", json_schema());
         });
+    }
+
+    #[test]
+    fn every_setting_is_defined_from_the_schema() {
+        let definitions = definitions();
+        assert_eq!(
+            definitions,
+            [SettingDefinition {
+                key: "log.level".into(),
+                title: "Log level".into(),
+                description: "The most detailed records oneiricd logs. The libraries it uses \
+                              log info at most. RUST_LOG, when set, wins over this."
+                    .into(),
+                scope: Scope::Machine,
+                choices: ["error", "warn", "info", "debug", "trace"]
+                    .map(String::from)
+                    .into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn every_property_is_a_setting_or_a_group_of_them() {
+        let mut found = Found::default();
+        let schema = json_schema();
+        walk(&schema, &schema, "", &mut found);
+        assert_eq!(
+            found.unscoped,
+            Vec::<String>::new(),
+            "give each setting an x-oneiric-scope"
+        );
+    }
+
+    #[test]
+    fn a_setting_may_hold_a_map() {
+        let schema = serde_json::json!({
+            "properties": {
+                "env": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "x-oneiric-scope": "user",
+                },
+                "group": { "$ref": "#/$defs/Group" },
+            },
+            "$defs": {
+                "Group": {
+                    "properties": {
+                        "opt": { "type": ["string", "null"], "x-oneiric-scope": "machine" },
+                    },
+                },
+            },
+        });
+        let mut found = Found::default();
+        walk(&schema, &schema, "", &mut found);
+        let keys: Vec<&str> = found.settings.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys, ["env", "group.opt"]);
+        assert!(found.unscoped.is_empty());
     }
 
     #[test]

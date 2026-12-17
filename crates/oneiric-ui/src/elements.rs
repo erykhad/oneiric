@@ -34,10 +34,13 @@ use gpui::{
 use gpui_component::button::Button;
 use gpui_component::input::Input;
 
-/// Selectors of the workspace's elements. Threads are `thread-row-<id>`;
-/// a project's header is `project-row-<id>` and its new-thread button
-/// `new-thread-in-project-<id>`; the group of threads in no project uses
-/// `none` for the id.
+/// Selectors of the workspace's and the settings window's elements. Threads
+/// are `thread-row-<id>`; a project's header is `project-row-<id>` and its
+/// new-thread button `new-thread-in-project-<id>`; the group of threads in
+/// no project uses `none` for the id. A setting's options are
+/// `settings-choice-<key>-<value>`, its Reset `settings-reset-<key>` and
+/// its override note `settings-overridden-<key>`; sections are
+/// `settings-section-<id>`.
 pub mod selector {
     use crate::view_model::Group;
 
@@ -48,6 +51,11 @@ pub mod selector {
     /// Collapses the left sidebar (in its toolbar) or expands it again (at
     /// the start of the centre's toolbar, while it is collapsed).
     pub const SIDEBAR_TOGGLE: &str = "sidebar-toggle";
+    pub const SETTINGS_BUTTON: &str = "settings-button";
+    pub const SETTINGS_SEARCH: &str = "settings-search";
+    pub const SETTINGS_STATUS: &str = "settings-status";
+    pub const SETTINGS_PROBLEMS: &str = "settings-problems";
+    pub const SETTINGS_NOTICE: &str = "settings-notice";
 
     pub fn thread_row(id: u64) -> String {
         format!("thread-row-{id}")
@@ -65,6 +73,27 @@ pub mod selector {
         group
             .project_id()
             .map_or_else(|| "none".to_owned(), |id| id.to_string())
+    }
+
+    /// The option `value` (as the settings file spells it) of the setting
+    /// at dotted `key`.
+    pub fn settings_choice(key: &str, value: &str) -> String {
+        format!("settings-choice-{key}-{value}")
+    }
+
+    /// A section in the settings window's sidebar.
+    pub fn settings_section(id: &str) -> String {
+        format!("settings-section-{id}")
+    }
+
+    /// The note that something outranks the setting at dotted `key`.
+    pub fn settings_overridden(key: &str) -> String {
+        format!("settings-overridden-{key}")
+    }
+
+    /// The Reset button of the setting at dotted `key`.
+    pub fn settings_reset(key: &str) -> String {
+        format!("settings-reset-{key}")
     }
 }
 

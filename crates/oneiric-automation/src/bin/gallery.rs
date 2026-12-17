@@ -6,6 +6,8 @@
 //!             workspace-collapsed, sidebar-collapsed, thread-selected,
 //!             composer-in-project,
 //!             composer-typed, composer-rejected, composer-not-sent,
+//!             settings, settings-modified, settings-overridden, settings-problems,
+//!             settings-disconnected, settings-search,
 //!             tokens
 //! ```
 //!
@@ -19,14 +21,19 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Bounds, Context, Window, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
+use oneiric_protocol::settings::{LogLevel, SettingOverride};
+use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingsModel};
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, Group, WorkspaceModel};
 use oneiric_ui::views::WorkspaceView;
+use oneiric_ui::views::settings::{SETTINGS_WINDOW, SettingsView};
 use std::path::PathBuf;
 
 const COMPONENTS: &str = "workspace, workspace-empty, workspace-long, workspace-collapsed, \
                           sidebar-collapsed, \
                           thread-selected, composer-in-project, composer-typed, \
-                          composer-rejected, composer-not-sent, tokens";
+                          composer-rejected, composer-not-sent, \
+                          settings, settings-modified, settings-overridden, settings-problems, \
+                          settings-disconnected, settings-search, tokens";
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
@@ -35,6 +42,8 @@ type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
 enum Component {
     /// The workspace over a model, with text already in its composer.
     Workspace(Box<WorkspaceModel>, &'static str),
+    /// The settings window over a model, with text in its search box.
+    Settings(Box<SettingsModel>, &'static str),
     /// A preview function's sheet.
     Preview(PreviewFn),
 }
@@ -42,6 +51,17 @@ enum Component {
 fn component(name: &str) -> Option<Component> {
     match name {
         "tokens" => Some(Component::Preview(oneiric_ui::theme::preview::tokens)),
+        "settings-search" => Some(Component::Settings(
+            Box::new(SettingsModel::fixture(LogLevel::Info)),
+            "level",
+        )),
+        "settings"
+        | "settings-modified"
+        | "settings-overridden"
+        | "settings-problems"
+        | "settings-disconnected" => {
+            settings_fixture(name).map(|model| Component::Settings(Box::new(model), ""))
+        }
         _ => fixture(name).map(|(model, text)| Component::Workspace(Box::new(model), text)),
     }
 }
@@ -52,6 +72,44 @@ struct Preview(PreviewFn);
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         (self.0)(window, cx)
+    }
+}
+
+/// A settings window model.
+fn settings_fixture(component: &str) -> Option<SettingsModel> {
+    match component {
+        "settings" => Some(SettingsModel::fixture(LogLevel::Info)),
+        "settings-modified" => Some(SettingsModel::fixture(LogLevel::Debug)),
+        "settings-overridden" => Some(SettingsModel::fixture_with(
+            LogLevel::Warn,
+            |status| {
+                status.overridden_by = Some(SettingOverride {
+                    source: "RUST_LOG".into(),
+                    value: "debug".into(),
+                });
+            },
+            Vec::new(),
+        )),
+        "settings-problems" => {
+            let problem = "`log.level`: unknown variant `loud`, expected one of `error`, \
+                           `warn`, `info`, `debug`, `trace`; using its default";
+            let mut model = SettingsModel::fixture_with(
+                LogLevel::Info,
+                |status| status.problems.push(problem.into()),
+                Vec::new(),
+            );
+            if let Some((id, _)) = model.choose("log.level", "debug") {
+                let rejected = CommandOutcome::Rejected(SETTINGS_CHANGED.into());
+                model.write_outcome(id, rejected);
+            }
+            Some(model)
+        }
+        "settings-disconnected" => {
+            let mut model = SettingsModel::default();
+            model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
+            Some(model)
+        }
+        _ => None,
     }
 }
 
@@ -128,6 +186,7 @@ fn main() {
             }
             let window_size = match component {
                 Component::Workspace(..) => size(px(1200.0), px(720.0)),
+                Component::Settings(..) => SETTINGS_WINDOW,
                 Component::Preview(_) => size(px(1280.0), px(980.0)),
             };
             let bounds = Bounds::centered(None, window_size, cx);
@@ -145,6 +204,15 @@ fn main() {
                             let view = cx.new(|cx| {
                                 let mut view = WorkspaceView::new(*model, window, cx);
                                 view.set_composer_text(composer_text, window, cx);
+                                view
+                            });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::Settings(model, query) => {
+                            let model = cx.new(|_| *model);
+                            let view = cx.new(|cx| {
+                                let mut view = SettingsView::new(model, window, cx);
+                                view.set_query(query, window, cx);
                                 view
                             });
                             cx.new(|cx| Root::new(view, window, cx))

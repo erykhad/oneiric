@@ -6,8 +6,8 @@
 //! group. The sidebars keep the width they are given when the window
 //! resizes; the centre takes the rest.
 //!
-//! - Left: the logo, the app's name and the button that collapses the
-//!   sidebar, then the projects with their threads ([`SidebarEntry`]),
+//! - Left: the logo, the app's name, the buttons that open the settings
+//!   window and collapse the sidebar, then the projects with their threads ([`SidebarEntry`]),
 //!   virtualized. While it is collapsed, the centre's toolbar starts with
 //!   the button that expands it.
 //! - Centre: the selected thread, or a draft of a new thread with the
@@ -16,6 +16,7 @@
 //! - Right: an empty toolbar. Nothing the daemon sends belongs there yet
 //!   (the design puts a thread's changes, files and pull request there).
 
+pub mod settings;
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement, PathPromptOptions,
     Pixels, Render, Role, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
@@ -50,9 +51,12 @@ pub enum WorkspaceEvent {
         id: SubmissionId,
         command: WireCommand,
     },
+    /// Open the settings window.
+    OpenSettings,
 }
 
 const APP_NAME: &str = "Oneiric";
+const SETTINGS_LABEL: &str = "Settings";
 const COMPOSER_PLACEHOLDER: &str = "New thread title";
 const NEW_THREAD_LABEL: &str = "New thread";
 const ADD_PROJECT_LABEL: &str = "Add project";
@@ -62,6 +66,7 @@ const SIDEBAR_EMPTY: &str = "No projects or threads yet";
 /// cover.
 const FOLDER_ICON: &str = "icons/folder.svg";
 const SIDEBAR_ICON: &str = "icons/panel-left.svg";
+const SETTINGS_ICON: &str = "icons/settings.svg";
 const COLLAPSE_SIDEBAR_LABEL: &str = "Collapse sidebar";
 const EXPAND_SIDEBAR_LABEL: &str = "Expand sidebar";
 const SEND_ICON: &str = "icons/send-horizontal.svg";
@@ -240,6 +245,11 @@ impl WorkspaceView {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Pane {
         let collapse = self.sidebar_toggle(COLLAPSE_SIDEBAR_LABEL, cx);
+        let settings = IconButton::new(
+            Tag::new(selector::SETTINGS_BUTTON, Role::Button, SETTINGS_LABEL),
+            Icon::empty().path(SETTINGS_ICON),
+        )
+        .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::OpenSettings)));
         let add_project = IconButton::new(
             Tag::new(
                 selector::ADD_PROJECT_BUTTON,
@@ -288,6 +298,7 @@ impl WorkspaceView {
                             .text_color(cx.colors().text_secondary)
                             .child(APP_NAME),
                     )
+                    .end(settings)
                     .end(collapse),
             )
             .body(
