@@ -2,7 +2,9 @@
 //!
 //! ```text
 //! gallery <component> [--out <file.png>]
-//! components: thread-list, thread-list-empty, thread-list-long,
+//! components: workspace, workspace-empty, workspace-long,
+//!             workspace-collapsed, sidebar-collapsed, thread-selected,
+//!             composer-in-project,
 //!             composer-typed, composer-rejected, composer-not-sent,
 //!             settings, settings-modified, settings-overridden, settings-problems,
 //!             settings-disconnected, settings-search,
@@ -21,13 +23,15 @@ use gpui::{AnyElement, App, Bounds, Context, Window, WindowBounds, WindowOptions
 use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
 use oneiric_ui::view_model::settings::SettingsModel;
-use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, ThreadListModel};
-use oneiric_ui::views::ThreadListView;
+use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, Group, WorkspaceModel};
+use oneiric_ui::views::WorkspaceView;
 use oneiric_ui::views::settings::{SETTINGS_WINDOW, SettingsView};
 use std::path::PathBuf;
 
-const COMPONENTS: &str = "thread-list, thread-list-empty, thread-list-long, \
-                          composer-typed, composer-rejected, composer-not-sent, \
+const COMPONENTS: &str = "workspace, workspace-empty, workspace-long, workspace-collapsed, \
+                          sidebar-collapsed, \
+                          thread-selected, composer-in-project, composer-typed, \
+                          composer-rejected, composer-not-sent, \
                           settings, settings-modified, settings-overridden, settings-problems, \
                           settings-disconnected, settings-search, tokens";
 
@@ -36,8 +40,8 @@ type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
 
 /// What the gallery renders.
 enum Component {
-    /// The thread list over a model, with text already in its composer.
-    ThreadList(ThreadListModel, &'static str),
+    /// The workspace over a model, with text already in its composer.
+    Workspace(Box<WorkspaceModel>, &'static str),
     /// The settings window over a model, with text in its search box.
     Settings(SettingsModel, &'static str),
     /// A preview function's sheet.
@@ -58,7 +62,7 @@ fn component(name: &str) -> Option<Component> {
         | "settings-disconnected" => {
             settings_fixture(name).map(|model| Component::Settings(model, ""))
         }
-        _ => fixture(name).map(|(model, text)| Component::ThreadList(model, text)),
+        _ => fixture(name).map(|(model, text)| Component::Workspace(Box::new(model), text)),
     }
 }
 
@@ -112,19 +116,40 @@ fn settings_fixture(component: &str) -> Option<SettingsModel> {
 }
 
 /// A model and the text already typed into the composer.
-fn fixture(component: &str) -> Option<(ThreadListModel, &'static str)> {
+fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
     let disconnected = || {
-        let mut model = ThreadListModel::default();
+        let mut model = WorkspaceModel::default();
         model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
         model
     };
     match component {
-        "thread-list" => Some((ThreadListModel::fixture(5), "")),
-        "thread-list-long" => Some((ThreadListModel::fixture(10_000), "")),
-        "thread-list-empty" => Some((disconnected(), "")),
-        "composer-typed" => Some((ThreadListModel::fixture(3), "Fix the login redirect")),
+        "workspace" => Some((WorkspaceModel::fixture_with_projects(), "")),
+        "workspace-long" => Some((WorkspaceModel::fixture(10_000), "")),
+        "workspace-empty" => Some((disconnected(), "")),
+        "workspace-collapsed" => {
+            let mut model = WorkspaceModel::fixture_with_projects();
+            model.toggle_group(Group::Project(1));
+            Some((model, ""))
+        }
+        "sidebar-collapsed" => {
+            let mut model = WorkspaceModel::fixture_with_projects();
+            model.select_thread(4);
+            model.toggle_sidebar();
+            Some((model, ""))
+        }
+        "thread-selected" => {
+            let mut model = WorkspaceModel::fixture_with_projects();
+            model.select_thread(4);
+            Some((model, ""))
+        }
+        "composer-in-project" => {
+            let mut model = WorkspaceModel::fixture_with_projects();
+            model.start_draft(Group::Project(2));
+            Some((model, "Port the sidebar's project groups"))
+        }
+        "composer-typed" => Some((WorkspaceModel::fixture(3), "Fix the login redirect")),
         "composer-rejected" => {
-            let mut model = ThreadListModel::fixture(3);
+            let mut model = WorkspaceModel::fixture(3);
             if let Some((id, _)) = model.submit_create_thread("") {
                 let rejected = CommandOutcome::Rejected("thread title must not be empty".into());
                 model.command_outcome(id, rejected, "");
@@ -162,7 +187,7 @@ fn main() {
                 exit_with(&format!("cannot start the UI: {err}"));
             }
             let window_size = match component {
-                Component::ThreadList(..) => size(px(480.0), px(360.0)),
+                Component::Workspace(..) => size(px(1200.0), px(720.0)),
                 Component::Settings(..) => SETTINGS_WINDOW,
                 Component::Preview(_) => size(px(1280.0), px(980.0)),
             };
@@ -177,9 +202,9 @@ fn main() {
                         schedule_capture(window, path);
                     }
                     match component {
-                        Component::ThreadList(model, composer_text) => {
+                        Component::Workspace(model, composer_text) => {
                             let view = cx.new(|cx| {
-                                let mut view = ThreadListView::new(model, window, cx);
+                                let mut view = WorkspaceView::new(*model, window, cx);
                                 view.set_composer_text(composer_text, window, cx);
                                 view
                             });

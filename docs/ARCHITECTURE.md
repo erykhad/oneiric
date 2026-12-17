@@ -28,12 +28,12 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-store` | The SQLite event log, its on-disk event format (pinned by a test) and every SQL statement, including snapshot and restore under the database lock | Know about the network or updates |
 | `oneiric-engine` | The orchestrator thread; command ordering; publishing; each client's resume stream (where it starts, what it missed, live changes) | Open sockets, depend on UI |
 | `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the `oneiricd` binary; `TestDaemon` behind `test-support` | Decide anything itself |
-| `oneiric-settings` | The daemon's `settings.json`: reading it as JSONC into `oneiric_protocol::settings::Settings`, a default for whatever it cannot use, and a problem for each; watching it and keeping the last good settings when a change leaves it unusable; writing one setting while keeping the rest of the file (ADR 0005) | Know about the protocol's messages or the engine |
+| `oneiric-settings` | The daemon's `settings.json`: reading it as JSONC into `oneiric_protocol::settings::Settings`, a default for whatever it cannot use, and a problem for each; watching it and keeping the last good settings when a change leaves it unusable; writing one setting while keeping the rest of the file (ADR 0006) | Know about the protocol's messages or the engine |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging | Hold logic a view-model could, or anything dev-only |
-| `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev` and `gallery` binaries | Be depended on by anything that ships |
+| `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries | Be depended on by anything that ships |
 | `oneiric-process` | Spawning, waiting for and killing processes | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater: the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
@@ -52,24 +52,35 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
 2. `oneiric-server` converts it to a `oneiric_core::Command` and calls
    `EngineHandle::execute`.
 3. The engine thread calls `decide(&state, &command, ctx)` with the current
-   time and the next thread id in `ctx`. A rejection commits nothing.
+   time and the next thread and project ids in `ctx`. A rejection commits nothing.
 4. The store appends the events in one transaction and returns their `seq`s.
 5. The engine applies them to its projection and broadcasts them.
-6. Every connection sends each changed thread as a row (`thread_upserted`,
-   with the event's `seq`); the requesting client also gets `accepted`,
+6. Every connection sends each changed project or thread as a row
+   (`project_upserted`, `thread_upserted`, with the event's `seq`); the requesting client also gets `accepted`,
    `rejected` or `failed`. Clients render rows; they never interpret events.
+
+## Projects and threads
+
+A project is a folder on the daemon's machine, known by its absolute root
+path; no two projects share a folder (compared with separators unified, and
+case folded on Windows and macOS). A thread belongs to one project or to
+none. Both are events in the one log and rows on the wire. Projects are
+listed in creation order, threads most recently changed first; the
+desktop sidebar groups threads under their project, threads in no project
+last. Why, and what T3 Code, Zed and Orca do: `docs/adr/0005-projects-and-threads.md`.
 
 ## The desktop app, end to end
 
 ```
- "New thread" click or Enter
-   → ThreadListView::submit           (oneiric-ui; reads the composer text)
-   → ThreadListModel::submit_create_thread   (view-model: a SubmissionId and
-                                       the WireCommand, or "not sent" if not
+ Send click or Enter in a draft's composer
+   → WorkspaceView::submit            (oneiric-ui; reads the composer text)
+   → WorkspaceModel::submit_create_thread    (view-model: a SubmissionId and
+                                       the WireCommand for the draft's
+                                       project, or "not sent" if not
                                        connected)
-   → cx.emit(ThreadListEvent::Submit)  (GPUI EventEmitter; the view clears the
+   → cx.emit(WorkspaceEvent::Submit)  (GPUI EventEmitter; the view clears the
                                        composer)
-   → AppView::on_thread_list_event    (oneiric::app, the root view; subscribed
+   → AppView::on_workspace_event      (oneiric::app, the root view; subscribed
                                        with cx.subscribe_in. CommandSender::send,
                                        a channel to the connection thread;
                                        NotSent if it stopped)
@@ -79,32 +90,32 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
      → oneiricd                        as the key its reply comes back under;
                                        then the path above)
    ← Update::Outcome(id, accepted / rejected / failed / not sent / unknown)
-       → ThreadListView::command_outcome → ThreadListModel::command_outcome
+       → WorkspaceView::command_outcome → WorkspaceModel::command_outcome
    ← Update::Connecting / Connected { reset } / Disconnected(reason)
-       → ThreadListView::set_status / connected
-   ← Update::ThreadList / ThreadUpserted (rows, as the daemon sends them)
-       → ThreadListView::show_threads / upsert → ThreadListModel
-       → cx.notify → re-render
+       → WorkspaceView::set_status / connected
+   ← Update::Snapshot / ProjectUpserted / ThreadUpserted (rows, as sent)
+       → WorkspaceView::show_snapshot / upsert_project / upsert_thread
+       → WorkspaceModel (regroups the sidebar's rows) → cx.notify → re-render
 ```
 
 Views never talk to the daemon: they emit events (GPUI's `EventEmitter`), and
 the root view `oneiric::AppView` subscribes and forwards them. It owns, as
-Zed's `Workspace` does, the thread list entity, the command sender, the
+Zed's `Workspace` does, the workspace entity, the command sender, the
 subscription and the task that applies the connection's updates through
-`ThreadListView` methods (which notify); dropping it drops the subscription
+`WorkspaceView` methods (which notify); dropping it drops the subscription
 and cancels the task, which drops the connection's ends and stops the
 connection thread. `oneiric::run` builds the window as gpui-component's
 `Root` around an `AppView`; `oneiric-dev` and the tests use the same
 constructor. The UI
 does not validate titles: it sends what was typed and shows the daemon's
-`rejected` reason in the status line. Rows appear only when the daemon's
+`rejected` reason in the status banner. Rows appear only when the daemon's
 event arrives, never optimistically. The composer is cleared once the
 command is emitted, and the user's text is never lost: every
 submission gets exactly one outcome, and unless it is `accepted` the title
 goes back into the composer (if the user has not typed since).
 
 The settings window is a second OS window (`oneiric_ui::views::settings`),
-opened from the thread list's Settings button or `Ctrl+,` (`Cmd+,` on
+opened from the gear in the sidebar's top bar or `Ctrl+,` (`Cmd+,` on
 macOS); opening it again brings it forward. It draws its own title bar
 (caption buttons through GPUI's window control areas on Windows; macOS
 keeps its own), a sidebar with search and the sections, and one row per
@@ -153,7 +164,7 @@ Test helpers that tests in several crates share live behind a feature named
 idiom; release builds never include them):
 `oneiric_server::test_support::TestDaemon` runs the engine and server
 in-process, wired as `oneiricd` wires them, and can restart or wipe its
-log; `oneiric_ui::test_support` puts a thread list in a GPUI test window and
+log; `oneiric_ui::test_support` puts a workspace in a GPUI test window and
 records its events; `oneiric::test_support` opens the whole app against an
 in-process daemon. A test that starts a daemon still belongs in a crate's
 `tests/` (clippy's `disallowed-types` lists `TestDaemon` and
@@ -163,39 +174,47 @@ in-process daemon. A test that starts a daemon still belongs in a crate's
 
 Every event log has a `log_id`, assigned when the database is created. A
 client sends the `log_id` and the last `seq` it saw in `hello`. A client
-that starts fresh (`resume_after: 0`) gets the whole thread list
-(`thread_list`, stamped with the latest `seq`). A client that resumes gets
-each thread that changed after its `seq`, once, as it is now, in the order
-of the event that last changed it (`thread_upserted`), or the whole list
-when as many threads changed as there are, so a resume never costs more
-than a fresh start. Then each thread comes as it changes. A client that
-keeps the highest `seq` it received can always resume from it. The engine
-subscribes to live changes before it catches a client up, on its own
-thread so the catch-up matches the projection, and skips live changes the
-catch-up covered; a lagging connection catches up the same way. All of
+that starts fresh (`resume_after: 0`) gets a snapshot of every project and
+thread (`snapshot`, stamped with the latest `seq`). A client that resumes
+gets each project and thread that changed after its `seq`, once, as it is
+now, in the order of the event that last changed it (`project_upserted`,
+`thread_upserted`), or the snapshot when as many changed as there are, so a
+resume never costs more than a fresh start. The snapshot also comes when a
+project the client has never seen changed again after it was created: in
+order of last change it would arrive after its threads or after newer
+projects. Then each comes as it changes. Rows never go back in `seq`, so
+a client that keeps the highest `seq` it received can always resume from
+it. The engine subscribes to live changes before it catches a client up,
+on its own thread so the catch-up matches the projection, and skips live
+changes the catch-up covered; a lagging connection catches up the same
+way. All of
 this is the engine's resume stream (`EngineHandle::open_stream`); the
 server only turns what it yields into frames. A server shut down with
 `serve_until` (the test daemon's restart and wipe) closes every
 connection, and clients reconnect and resume.
 
-The list is most recently changed first, and a client moves each
-upserted row to the top. Catch-up sends rows oldest change first, so a
-resumed client ends with exactly the order a fresh client gets.
+Threads are most recently changed first, and a client moves each upserted
+thread to the top; projects keep creation order, and a new one goes last.
+Catch-up sends rows oldest change first, so a resumed client ends with
+exactly the order a fresh client gets, and a thread's project always
+arrives before the thread. A client that asks for live changes only
+(`resume_after: null`) gets no rows from before it connected, so a thread
+may name a project it never got.
 
 The server trusts a resume point only if it names its own log and does not run
 past the end of it. Otherwise (the state directory was wiped, the last commits
 were lost, or the client last talked to another daemon) `welcome.reset` is
-true and the whole thread list follows; the client discards what it had.
+true and a snapshot follows; the client discards what it had.
 No `resume_after` means live changes only.
 
-The thread list has no cursor: a row is about 100 bytes, so even 10,000
-threads are a 1 MB list. Transcripts will be paged instead (see below).
+The snapshot has no cursor: a row is about 100 bytes, so even 10,000
+threads are a 1 MB snapshot. Transcripts will be paged instead (see below).
 
 ## Settings
 
 The daemon's settings live in `settings.json` (JSONC) in its config
 directory (`--config-dir`: `%APPDATA%\oneiric` when installed, `.dev` in a
-development build); see `docs/adr/0005-settings.md`. Only the daemon reads
+development build); see `docs/adr/0006-settings.md`. Only the daemon reads
 it. `oneiric_settings::Watched` reads it at start and again after each
 change; a file that does not parse keeps the last good settings, and a bad
 value falls back to its default alone. A `settings.json` that is a
@@ -251,7 +270,7 @@ runs.
 | `click` | Redraws, then mouse move, down and up at the centre of an element's visible part, by selector |
 | `type_text` | One keystroke per character into the focused element (newline = Enter); at most 1000 characters per call |
 | `press_keys` | Keystrokes in GPUI notation (`enter`, `ctrl-a backspace`) |
-| `state` | The thread list's view-model as JSON |
+| `state` | The workspace's view-model as JSON: connection, status line, projects, threads, selection, sidebar rows, composer |
 
 Input is real: `oneiric_automation::driver` calls `Window::dispatch_event` and
 `Window::dispatch_keystroke`, the entry points platform input uses, so hit
@@ -388,4 +407,4 @@ until they exist),
 the outbox and effect worker, persisted projections, provider turns, git,
 terminals, and auto-starting the daemon from the desktop app. Transcripts,
 when they come, are fetched per thread and paged backwards with a cursor
-(the latest page first), not sent whole like the thread list.
+(the latest page first), not sent whole like the snapshot.

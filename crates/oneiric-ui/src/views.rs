@@ -1,28 +1,51 @@
 //! GPUI views. Keep logic out of here; put it in the view-model.
+//!
+//! [`WorkspaceView`] is the window, laid out as the design canvas's
+//! workspace artboard: three panes side by side, built from
+//! [`crate::components`] and sized with gpui-component's resizable panel
+//! group. The sidebars keep the width they are given when the window
+//! resizes; the centre takes the rest.
+//!
+//! - Left: the logo, the app's name, the buttons that open the settings
+//!   window and collapse the sidebar, then the projects with their threads ([`SidebarEntry`]),
+//!   virtualized. While it is collapsed, the centre's toolbar starts with
+//!   the button that expands it.
+//! - Centre: the selected thread, or a draft of a new thread with the
+//!   composer that creates it; a banner under its toolbar while the daemon
+//!   is out of reach or a command did not go through.
+//! - Right: an empty toolbar. Nothing the daemon sends belongs there yet
+//!   (the design puts a thread's changes, files and pull request there).
 
 pub mod settings;
-
 use gpui::{
-    Context, Entity, EventEmitter, IntoElement, ParentElement, Render, Role, Styled, Subscription,
-    Window, div, prelude::*, uniform_list,
+    AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement, PathPromptOptions,
+    Pixels, Render, Role, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    uniform_list,
 };
-use gpui_component::ActiveTheme;
-use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
-use oneiric_protocol::{WireCommand, WireThread};
+use gpui_component::resizable::{h_resizable, resizable_panel};
+use gpui_component::{Icon, IconName};
+use oneiric_protocol::{WireCommand, WireProject, WireThread};
 
+use crate::components::{Bar, IconButton, ListRow, Logo, Pane, SectionHeader, StatusBanner};
 use crate::elements::{Accessible as _, Tag, selector};
-use crate::theme::{ControlSize, ControlSized as _};
-use crate::view_model::{CommandOutcome, ConnectionStatus, SubmissionId, ThreadListModel};
+use crate::theme::{
+    ActiveColors as _, BarHeight, Color, ControlSize, HEADING_WEIGHT, IconSize,
+    StyledTypography as _, TextSize,
+};
+use crate::view_model::{
+    Center, CommandOutcome, ConnectionStatus, Group, NO_PROJECT, SidebarEntry, SubmissionId,
+    WorkspaceModel,
+};
 
-/// What the thread list asks of its owner. Views never talk to the daemon:
+/// What the workspace asks of its owner. Views never talk to the daemon:
 /// they emit events (GPUI's [`EventEmitter`]) and whoever subscribes acts on
-/// them. The desktop app forwards [`ThreadListEvent::Submit`] to its
+/// them. The desktop app forwards [`WorkspaceEvent::Submit`] to its
 /// connection thread; tests subscribe and record.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ThreadListEvent {
+pub enum WorkspaceEvent {
     /// Send `command` to the daemon. The subscriber reports what became of
-    /// it under `id` through [`ThreadListView::command_outcome`], including
+    /// it under `id` through [`WorkspaceView::command_outcome`], including
     /// [`CommandOutcome::NotSent`] if it cannot be handed over at all.
     Submit {
         id: SubmissionId,
@@ -32,22 +55,45 @@ pub enum ThreadListEvent {
     OpenSettings,
 }
 
+const APP_NAME: &str = "Oneiric";
+const SETTINGS_LABEL: &str = "Settings";
 const COMPOSER_PLACEHOLDER: &str = "New thread title";
 const NEW_THREAD_LABEL: &str = "New thread";
-const SETTINGS_LABEL: &str = "Settings";
+const ADD_PROJECT_LABEL: &str = "Add project";
+const PROJECTS_LABEL: &str = "Projects";
+const SIDEBAR_EMPTY: &str = "No projects or threads yet";
+/// Icons bundled in `assets/icons` that gpui-component's own names do not
+/// cover.
+const FOLDER_ICON: &str = "icons/folder.svg";
+const SIDEBAR_ICON: &str = "icons/panel-left.svg";
+const SETTINGS_ICON: &str = "icons/settings.svg";
+const COLLAPSE_SIDEBAR_LABEL: &str = "Collapse sidebar";
+const EXPAND_SIDEBAR_LABEL: &str = "Expand sidebar";
+const SEND_ICON: &str = "icons/send-horizontal.svg";
 
-/// The list of threads with a status header and a composer for new threads.
-/// Virtualized with `uniform_list`.
-pub struct ThreadListView {
-    model: ThreadListModel,
+/// The design's widths: the sidebar 272px, the right pane 420px and no
+/// wider than 540; the centre takes the rest. The sidebar may be dragged
+/// between Zed's threads-sidebar limits (200 to 800).
+const LEFT_WIDTH: Pixels = px(272.);
+const LEFT_MIN_WIDTH: Pixels = px(200.);
+const LEFT_MAX_WIDTH: Pixels = px(800.);
+const RIGHT_WIDTH: Pixels = px(420.);
+const RIGHT_MIN_WIDTH: Pixels = px(280.);
+const RIGHT_MAX_WIDTH: Pixels = px(540.);
+/// The sidebar list's inset from the pane's edges.
+const SIDEBAR_LIST_INSET: Pixels = px(6.);
+
+/// The window's three panes over a [`WorkspaceModel`].
+pub struct WorkspaceView {
+    model: WorkspaceModel,
     composer: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
-impl EventEmitter<ThreadListEvent> for ThreadListView {}
+impl EventEmitter<WorkspaceEvent> for WorkspaceView {}
 
-impl ThreadListView {
-    pub fn new(model: ThreadListModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
+impl WorkspaceView {
+    pub fn new(model: WorkspaceModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder(COMPOSER_PLACEHOLDER));
         let subscriptions = vec![cx.subscribe_in(
             &composer,
@@ -65,24 +111,35 @@ impl ThreadListView {
         }
     }
 
-    pub fn model(&self) -> &ThreadListModel {
+    pub fn model(&self) -> &WorkspaceModel {
         &self.model
     }
 
-    /// Show `threads`, replacing every row.
-    pub fn show_threads(&mut self, threads: &[WireThread], cx: &mut Context<Self>) {
-        self.model.show_threads(threads);
+    /// Show `projects` and `threads`, replacing every row.
+    pub fn show_snapshot(
+        &mut self,
+        projects: &[WireProject],
+        threads: &[WireThread],
+        cx: &mut Context<Self>,
+    ) {
+        self.model.show_snapshot(projects, threads);
         cx.notify();
     }
 
-    /// Replace `thread`'s row, or add it at the end.
-    pub fn upsert(&mut self, thread: &WireThread, cx: &mut Context<Self>) {
-        self.model.upsert(thread);
+    /// Replace `project`'s row, or add it last.
+    pub fn upsert_project(&mut self, project: &WireProject, cx: &mut Context<Self>) {
+        self.model.upsert_project(project);
+        cx.notify();
+    }
+
+    /// Move `thread`'s row, new or not, to the top of its group.
+    pub fn upsert_thread(&mut self, thread: &WireThread, cx: &mut Context<Self>) {
+        self.model.upsert_thread(thread);
         cx.notify();
     }
 
     /// The connection is up; with `reset`, drop the rows (see
-    /// [`ThreadListModel::connected`]).
+    /// [`WorkspaceModel::connected`]).
     pub fn connected(&mut self, reset: bool, cx: &mut Context<Self>) {
         self.model.connected(reset);
         cx.notify();
@@ -103,8 +160,9 @@ impl ThreadListView {
             .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
-    /// Show what became of submission `id`. If it did not go through, its
-    /// title goes back into the composer (unless the user has typed since).
+    /// Show what became of submission `id`. If a new thread did not go
+    /// through, its title goes back into the composer (unless the user has
+    /// typed since).
     pub fn command_outcome(
         &mut self,
         id: SubmissionId,
@@ -119,109 +177,106 @@ impl ThreadListView {
         cx.notify();
     }
 
-    /// Emit the composer's text as a [`ThreadListEvent::Submit`] and clear the
+    /// Ask the daemon to add the folder `root` as a project. The "Add
+    /// project" button picks the folder with the platform's dialog and
+    /// calls this; tests and dev tools call it directly.
+    pub fn add_project(&mut self, root: &str, cx: &mut Context<Self>) {
+        if let Some((id, command)) = self.model.submit_create_project(root) {
+            cx.emit(WorkspaceEvent::Submit { id, command });
+        }
+        cx.notify();
+    }
+
+    /// Pick a folder with the platform's dialog and add it as a project.
+    /// The folder is on this machine, which is the daemon's while the
+    /// daemon serves loopback only.
+    fn pick_project_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(ADD_PROJECT_LABEL.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(root) = paths
+                .first()
+                .map(|path| path.to_string_lossy().into_owned())
+            else {
+                return;
+            };
+            // The view may be gone by the time the dialog closes.
+            let _ = this.update(cx, |this, cx| this.add_project(&root, cx));
+        })
+        .detach();
+    }
+
+    fn select_thread(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.model.select_thread(id);
+        cx.notify();
+    }
+
+    /// Start a new thread in `group`, with the composer focused.
+    fn start_draft(&mut self, group: Group, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.start_draft(group);
+        self.composer
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn toggle_group(&mut self, group: Group, cx: &mut Context<Self>) {
+        self.model.toggle_group(group);
+        cx.notify();
+    }
+
+    /// Emit the composer's text as a [`WorkspaceEvent::Submit`] and clear the
     /// composer; [`Self::command_outcome`] restores the text if the command
     /// then does not go through.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = self.composer_text(cx);
         if let Some((id, command)) = self.model.submit_create_thread(&title) {
             self.set_composer_text("", window, cx);
-            cx.emit(ThreadListEvent::Submit { id, command });
+            cx.emit(WorkspaceEvent::Submit { id, command });
         }
         cx.notify();
     }
-}
 
-impl Render for ThreadListView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let status = self.model.status_label();
-        let title = div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .child(div().text_lg().child("Threads"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(status.clone())
-                    .tagged(Tag::new(selector::STATUS_LINE, Role::Status, status)),
-            );
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(title)
-            .child(
-                Button::new(selector::SETTINGS_BUTTON)
-                    .ghost()
-                    .control_size(ControlSize::Medium)
-                    .label(SETTINGS_LABEL)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ThreadListEvent::OpenSettings)))
-                    .tagged(Tag::new(
-                        selector::SETTINGS_BUTTON,
-                        Role::Button,
-                        SETTINGS_LABEL,
-                    )),
-            );
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> Pane {
+        let collapse = self.sidebar_toggle(COLLAPSE_SIDEBAR_LABEL, cx);
+        let settings = IconButton::new(
+            Tag::new(selector::SETTINGS_BUTTON, Role::Button, SETTINGS_LABEL),
+            Icon::empty().path(SETTINGS_ICON),
+        )
+        .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::OpenSettings)));
+        let add_project = IconButton::new(
+            Tag::new(
+                selector::ADD_PROJECT_BUTTON,
+                Role::Button,
+                ADD_PROJECT_LABEL,
+            ),
+            IconName::Plus,
+        )
+        .size(IconSize::Small)
+        .on_click(cx.listener(|this, _, window, cx| this.pick_project_folder(window, cx)));
 
-        let composer = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                Input::new(&self.composer)
-                    .tagged(Tag::new(
-                        selector::COMPOSER_INPUT,
-                        Role::TextInput,
-                        COMPOSER_PLACEHOLDER,
-                    ))
-                    .flex_1(),
-            )
-            .child(
-                Button::new(selector::NEW_THREAD_BUTTON)
-                    .primary()
-                    .label(NEW_THREAD_LABEL)
-                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-                    .tagged(Tag::new(
-                        selector::NEW_THREAD_BUTTON,
-                        Role::Button,
-                        NEW_THREAD_LABEL,
-                    )),
-            );
-
-        let body = if self.model.rows().is_empty() {
+        let list = if self.model.entries().is_empty() {
             div()
-                .flex_1()
-                .p_3()
-                .text_color(theme.muted_foreground)
-                .child("No threads yet")
+                .px_2()
+                .py_1()
+                .text_color(cx.colors().color(Color::Muted))
+                .child(SIDEBAR_EMPTY)
                 .into_any_element()
         } else {
             uniform_list(
-                "threads",
-                self.model.rows().len(),
-                cx.processor(|this, range: std::ops::Range<usize>, _window, _cx| {
+                "sidebar-entries",
+                self.model.entries().len(),
+                cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                     range
                         .filter_map(|index| {
-                            let row = this.model.rows().get(index)?;
-                            let tag = Tag::new(
-                                selector::thread_row(row.id),
-                                Role::ListItem,
-                                row.title.clone(),
-                            );
-                            Some(div().px_3().py_1().child(row.title.clone()).tagged(tag))
+                            let entry = this.model.entries().get(index)?.clone();
+                            Some(sidebar_row(entry, cx))
                         })
                         .collect::<Vec<_>>()
                 }),
@@ -230,14 +285,202 @@ impl Render for ThreadListView {
             .into_any_element()
         };
 
+        Pane::new()
+            .header(
+                Bar::toolbar()
+                    .child(Logo::new(IconSize::Medium))
+                    .child(
+                        // The canvas sets the name at 600, a weight the
+                        // bundled fonts do not have; the heading weight is
+                        // the heaviest they do.
+                        div()
+                            .font_weight(HEADING_WEIGHT)
+                            .text_color(cx.colors().text_secondary)
+                            .child(APP_NAME),
+                    )
+                    .end(settings)
+                    .end(collapse),
+            )
+            .body(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .px(SIDEBAR_LIST_INSET)
+                    .py_0p5()
+                    .child(SectionHeader::new(PROJECTS_LABEL).end(add_project))
+                    .child(list),
+            )
+    }
+
+    fn render_center(&self, cx: &mut Context<Self>) -> Pane {
+        let banner = self.model.banner().map(|banner| {
+            StatusBanner::new(
+                Tag::new(
+                    selector::STATUS_LINE,
+                    Role::Status,
+                    self.model.status_label(),
+                ),
+                banner.tone,
+                banner.title,
+                banner.detail,
+            )
+        });
+        let toolbar = Bar::toolbar().content().map(|bar| {
+            if self.model.sidebar_open() {
+                bar
+            } else {
+                bar.start(self.sidebar_toggle(EXPAND_SIDEBAR_LABEL, cx))
+            }
+        });
+        let pane = match self.model.center() {
+            Center::Thread { title, project } => {
+                Pane::new().header(toolbar.title(title).meta(project))
+            }
+            Center::Draft { project, root } => Pane::new()
+                .header(toolbar.title(NEW_THREAD_LABEL).meta(project))
+                .footer(self.render_composer(root, cx)),
+        };
+        pane.body(div().children(banner)).body(div().flex_1())
+    }
+
+    /// The button that collapses the sidebar or expands it again; `label`
+    /// says which.
+    fn sidebar_toggle(&self, label: &'static str, cx: &mut Context<Self>) -> IconButton {
+        IconButton::new(
+            Tag::new(selector::SIDEBAR_TOGGLE, Role::Button, label),
+            Icon::empty().path(SIDEBAR_ICON),
+        )
+        .on_click(cx.listener(|this, _, _window, cx| this.toggle_sidebar(cx)))
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.model.toggle_sidebar();
+        cx.notify();
+    }
+
+    /// The composer: a borderless field over a bar that says where the
+    /// thread will run (the project's folder) and sends it.
+    fn render_composer(&self, root: Option<String>, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.colors();
+        let place = match root {
+            Some(root) => div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(Icon::empty().path(FOLDER_ICON).size(IconSize::Small.px()))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .typography(TextSize::CodeSmall, cx)
+                        .text_color(colors.text_secondary)
+                        .child(root),
+                ),
+            None => div().child(NO_PROJECT),
+        };
+        let send = IconButton::new(
+            Tag::new(selector::NEW_THREAD_BUTTON, Role::Button, NEW_THREAD_LABEL),
+            Icon::empty().path(SEND_ICON),
+        )
+        .framed(ControlSize::Medium)
+        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         div()
-            .size_full()
+            .flex_none()
             .flex()
             .flex_col()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(header)
-            .child(composer)
-            .child(body)
+            .child(
+                div().px_5().py_1p5().child(
+                    Input::new(&self.composer)
+                        .appearance(false)
+                        // Its text lines up with the bar below.
+                        .px_0()
+                        .typography(TextSize::Prose, cx)
+                        .tagged(Tag::new(
+                            selector::COMPOSER_INPUT,
+                            Role::TextInput,
+                            COMPOSER_PLACEHOLDER,
+                        )),
+                ),
+            )
+            .child(
+                div()
+                    .h(BarHeight::Status.height())
+                    .pl_5()
+                    .pr_2()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .text_color(colors.color(Color::Muted))
+                    .child(place)
+                    .child(div().flex_1())
+                    .child(send),
+            )
+    }
+}
+
+/// One sidebar row: a project (click to show or hide its threads; `+`, on
+/// hover, to start a thread in it) or a thread (click to show it).
+fn sidebar_row(entry: SidebarEntry, cx: &mut Context<WorkspaceView>) -> ListRow {
+    match entry {
+        SidebarEntry::Group {
+            group,
+            name,
+            thread_count,
+            new_thread_label,
+            drafting,
+            ..
+        } => {
+            let new_thread = IconButton::new(
+                Tag::new(
+                    selector::new_thread_in(group),
+                    Role::Button,
+                    new_thread_label,
+                ),
+                IconName::Plus,
+            )
+            .size(IconSize::Small)
+            .on_click(cx.listener(move |this, _, window, cx| this.start_draft(group, window, cx)));
+            ListRow::new(Tag::new(selector::group_row(group), Role::ListItem, name))
+                .icon(Icon::empty().path(FOLDER_ICON))
+                .meta(thread_count.to_string())
+                .end_on_hover(new_thread)
+                .selected(drafting)
+                .on_click(cx.listener(move |this, _, _window, cx| this.toggle_group(group, cx)))
+        }
+        SidebarEntry::Thread {
+            id,
+            title,
+            selected,
+        } => ListRow::new(Tag::new(selector::thread_row(id), Role::ListItem, title))
+            .nested()
+            .selected(selected)
+            .on_click(cx.listener(move |this, _, _window, cx| this.select_thread(id, cx))),
+    }
+}
+
+impl Render for WorkspaceView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        h_resizable("workspace")
+            .child(
+                resizable_panel()
+                    .size(LEFT_WIDTH)
+                    .size_range(LEFT_MIN_WIDTH..LEFT_MAX_WIDTH)
+                    .fixed()
+                    .visible(self.model.sidebar_open())
+                    .child(self.render_sidebar(cx)),
+            )
+            .child(resizable_panel().child(self.render_center(cx)))
+            .child(
+                resizable_panel()
+                    .size(RIGHT_WIDTH)
+                    .size_range(RIGHT_MIN_WIDTH..RIGHT_MAX_WIDTH)
+                    .fixed()
+                    .child(Pane::new().header(Bar::toolbar())),
+            )
     }
 }

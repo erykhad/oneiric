@@ -1,13 +1,13 @@
 //! The connection thread: one protocol client on its own tokio runtime.
 //!
 //! It tells the UI what happens as [`Update`]s (connection status, the
-//! thread rows and settings the daemon sends, and what became of each
-//! command and setting write) and sends what the UI hands to
+//! project and thread rows and settings the daemon sends, and what became
+//! of each command and setting write) and sends what the UI hands to
 //! [`CommandSender`], selecting over both. Every connection watches the
-//! daemon's settings, so they arrive after each (re)connect and on change. It
-//! reconnects every second, resuming from the last change it saw. A daemon
-//! that does not complete the handshake within [`CONNECT_TIMEOUT`] counts
-//! as a failed connection attempt.
+//! daemon's settings, so they arrive after each (re)connect and on change.
+//! It reconnects every second, resuming from the last change it saw. A
+//! daemon that does not complete the handshake within [`CONNECT_TIMEOUT`]
+//! counts as a failed connection attempt.
 //!
 //! Every command the UI hands over gets exactly one [`Update::Outcome`] under
 //! its [`SubmissionId`], and every setting write one
@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_protocol::settings::{SettingStatus, Settings};
-use oneiric_protocol::{ServerMessage, WireCommand, WireThread};
+use oneiric_protocol::{ServerMessage, WireCommand, WireProject, WireThread};
 use oneiric_ui::view_model::settings::SettingWrite;
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -45,12 +45,18 @@ pub enum Update {
     /// Connecting (again).
     Connecting,
     /// Connected. With `reset`, the daemon could not resume from where the
-    /// UI was: discard what it shows; the whole list follows.
+    /// UI was: discard what it shows; a snapshot follows.
     Connected { reset: bool },
     /// The connection failed or could not be made, and why.
     Disconnected(String),
-    /// Every thread: replaces what the UI shows.
-    ThreadList(Vec<WireThread>),
+    /// Every project and thread: replaces what the UI shows.
+    Snapshot {
+        projects: Vec<WireProject>,
+        threads: Vec<WireThread>,
+    },
+    /// One project as it is after its latest change: it keeps its place,
+    /// or goes last if new.
+    ProjectUpserted(WireProject),
     /// One thread as it is after its latest change: its row moves to the
     /// top.
     ThreadUpserted(WireThread),
@@ -77,7 +83,7 @@ enum Submission {
     Setting(SubmissionId, SettingWrite),
 }
 
-/// Whose request a reply answers: the thread list and the settings window
+/// Whose request a reply answers: the workspace and the settings window
 /// number their submissions each on their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Origin {
@@ -190,7 +196,7 @@ async fn run(
         };
         let reason = match connected {
             Ok((client, welcome)) => {
-                // On reset the view-model drops its rows before the list arrives.
+                // On reset the view-model drops its rows before the snapshot arrives.
                 resume = client.resume_point();
                 let connected = Update::Connected {
                     reset: welcome.reset,
@@ -238,8 +244,11 @@ async fn serve(
                 *resume = client.resume_point();
                 let update = match incoming {
                     Ok(Incoming::Reply(origin, reply)) => origin.outcome(outcome(reply)),
-                    Ok(Incoming::Message(ServerMessage::ThreadList { threads, .. })) => {
-                        Update::ThreadList(threads)
+                    Ok(Incoming::Message(ServerMessage::Snapshot { projects, threads, .. })) => {
+                        Update::Snapshot { projects, threads }
+                    }
+                    Ok(Incoming::Message(ServerMessage::ProjectUpserted { project, .. })) => {
+                        Update::ProjectUpserted(project)
                     }
                     Ok(Incoming::Message(ServerMessage::ThreadUpserted { thread, .. })) => {
                         Update::ThreadUpserted(thread)

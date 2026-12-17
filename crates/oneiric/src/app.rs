@@ -1,4 +1,4 @@
-//! The app's root view: the thread list wired to a connection, and the
+//! The app's root view: the workspace wired to a connection, and the
 //! settings window. The shipped binary, `oneiric-dev` and the click-through
 //! tests all build it with [`AppView::new`].
 
@@ -14,11 +14,11 @@ use gpui::{
 use gpui_component::Root;
 use oneiric_ui::elements::frame_root;
 use oneiric_ui::view_model::settings::SettingsModel;
-use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, ThreadListModel};
+use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, WorkspaceModel};
 use oneiric_ui::views::settings::{
     self, SETTINGS_WINDOW, SETTINGS_WINDOW_MIN, SettingsEvent, SettingsView, TITLE, write_outcome,
 };
-use oneiric_ui::views::{ThreadListEvent, ThreadListView};
+use oneiric_ui::views::{WorkspaceEvent, WorkspaceView};
 
 use crate::connection::{CommandSender, Connection, Update};
 
@@ -44,13 +44,13 @@ struct SettingsWindow {
     _events: Subscription,
 }
 
-/// Owns the thread list, the daemon's settings, the settings window and the
+/// Owns the workspace, the daemon's settings, the settings window and the
 /// connection: it forwards what the views ask for to the connection thread
 /// and applies the connection's updates as they arrive. Dropping it drops
 /// the subscriptions and cancels the update task, which drops the
 /// connection's ends, so the connection thread stops too.
 pub struct AppView {
-    thread_list: Entity<ThreadListView>,
+    workspace: Entity<WorkspaceView>,
     /// The daemon's settings, kept while the window is closed, so it opens
     /// up to date.
     settings: Entity<SettingsModel>,
@@ -71,9 +71,9 @@ impl AppView {
             commands,
             mut updates,
         } = connection;
-        let thread_list = cx.new(|cx| ThreadListView::new(ThreadListModel::default(), window, cx));
+        let workspace = cx.new(|cx| WorkspaceView::new(WorkspaceModel::default(), window, cx));
         let settings = cx.new(|_| SettingsModel::default());
-        let subscriptions = vec![cx.subscribe_in(&thread_list, window, Self::on_thread_list_event)];
+        let subscriptions = vec![cx.subscribe_in(&workspace, window, Self::on_workspace_event)];
         let updates = cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = updates.recv().await {
                 let applied = this.update_in(cx, |this, window, cx| this.apply(update, window, cx));
@@ -85,7 +85,7 @@ impl AppView {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Self {
-            thread_list,
+            workspace,
             settings,
             settings_window: None,
             opening_settings: false,
@@ -96,8 +96,8 @@ impl AppView {
         }
     }
 
-    pub fn thread_list(&self) -> &Entity<ThreadListView> {
-        &self.thread_list
+    pub fn workspace(&self) -> &Entity<WorkspaceView> {
+        &self.workspace
     }
 
     /// The daemon's settings, as the settings window shows them.
@@ -190,27 +190,30 @@ impl AppView {
             Update::SettingOutcome(id, outcome) => write_outcome(&self.settings, id, outcome, cx),
             Update::Connecting => self.set_status(ConnectionStatus::Connecting, cx),
             Update::Connected { reset } => {
-                self.thread_list
+                self.workspace
                     .update(cx, |view, cx| view.connected(reset, cx));
                 self.set_settings_status(ConnectionStatus::Connected, cx);
             }
             Update::Disconnected(reason) => {
                 self.set_status(ConnectionStatus::Disconnected(reason), cx);
             }
-            Update::ThreadList(threads) => self
-                .thread_list
-                .update(cx, |view, cx| view.show_threads(&threads, cx)),
+            Update::Snapshot { projects, threads } => self
+                .workspace
+                .update(cx, |view, cx| view.show_snapshot(&projects, &threads, cx)),
+            Update::ProjectUpserted(project) => self
+                .workspace
+                .update(cx, |view, cx| view.upsert_project(&project, cx)),
             Update::ThreadUpserted(thread) => self
-                .thread_list
-                .update(cx, |view, cx| view.upsert(&thread, cx)),
-            Update::Outcome(id, outcome) => self.thread_list.update(cx, |view, cx| {
+                .workspace
+                .update(cx, |view, cx| view.upsert_thread(&thread, cx)),
+            Update::Outcome(id, outcome) => self.workspace.update(cx, |view, cx| {
                 view.command_outcome(id, outcome, window, cx);
             }),
         }
     }
 
     fn set_status(&mut self, status: ConnectionStatus, cx: &mut Context<Self>) {
-        self.thread_list
+        self.workspace
             .update(cx, |view, cx| view.set_status(status.clone(), cx));
         self.set_settings_status(status, cx);
     }
@@ -222,22 +225,22 @@ impl AppView {
         });
     }
 
-    fn on_thread_list_event(
+    fn on_workspace_event(
         &mut self,
-        thread_list: &Entity<ThreadListView>,
-        event: &ThreadListEvent,
+        workspace: &Entity<WorkspaceView>,
+        event: &WorkspaceEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
-            ThreadListEvent::Submit { id, command } => {
+            WorkspaceEvent::Submit { id, command } => {
                 if let Err(reason) = self.commands.send(*id, command.clone()) {
-                    thread_list.update(cx, |view, cx| {
+                    workspace.update(cx, |view, cx| {
                         view.command_outcome(*id, CommandOutcome::NotSent(reason), window, cx);
                     });
                 }
             }
-            ThreadListEvent::OpenSettings => self.open_settings(cx),
+            WorkspaceEvent::OpenSettings => self.open_settings(cx),
         }
     }
 
@@ -264,6 +267,6 @@ impl Render for AppView {
             .track_focus(&self.focus)
             .size_full()
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
-            .child(self.thread_list.clone())
+            .child(self.workspace.clone())
     }
 }

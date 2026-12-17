@@ -21,7 +21,7 @@ use oneiric_client::{Client, Incoming, Resume};
 use oneiric_protocol::{ServerMessage, WireThread};
 use oneiric_server::test_support::TestDaemon;
 use oneiric_ui::view_model::ConnectionStatus;
-use oneiric_ui::views::ThreadListView;
+use oneiric_ui::views::WorkspaceView;
 
 pub use oneiric_ui::test_support::{click, composer_text, status_label};
 
@@ -53,14 +53,14 @@ impl Daemon {
         self.daemon.settings_file()
     }
 
-    /// The daemon's thread list, read by a separate client.
+    /// The daemon's threads, read by a separate client.
     pub fn threads(&self) -> Vec<WireThread> {
         self.runtime.block_on(async {
             let (mut client, _) = Client::<()>::connect(&self.url(), "check", Resume::FromStart)
                 .await
                 .unwrap();
             loop {
-                if let Incoming::Message(ServerMessage::ThreadList { threads, .. }) =
+                if let Incoming::Message(ServerMessage::Snapshot { threads, .. }) =
                     client.next_message().await.unwrap()
                 {
                     return threads;
@@ -72,13 +72,13 @@ impl Daemon {
 
 /// A 960×640 test window with the app's root view ([`AppView`], as
 /// `oneiric::run` builds it, keys bound) connected to `daemon`, once it is
-/// connected; and its thread list.
+/// connected; and its workspace.
 pub fn open_app<'a>(
     cx: &'a mut TestAppContext,
     daemon: &Daemon,
-) -> (Entity<ThreadListView>, &'a mut VisualTestContext) {
+) -> (Entity<WorkspaceView>, &'a mut VisualTestContext) {
     let (app, cx) = open_root(cx, daemon);
-    let view = cx.update(|_, cx| app.read(cx).thread_list().clone());
+    let view = cx.update(|_, cx| app.read(cx).workspace().clone());
     (view, cx)
 }
 
@@ -100,7 +100,7 @@ pub fn open_root<'a>(
     });
     cx.simulate_resize(size(px(960.0), px(640.0)));
     let root = root.unwrap();
-    let view = cx.update(|_, cx| root.read(cx).thread_list().clone());
+    let view = cx.update(|_, cx| root.read(cx).workspace().clone());
     wait_until(cx, &view, "the connection", |view| {
         view.model().status() == &ConnectionStatus::Connected
     });
@@ -125,12 +125,12 @@ pub fn wait_for_app(
     }
 }
 
-/// Run the window until `done` holds for the thread list; panics after 10 s.
+/// Run the window until `done` holds for the workspace; panics after 10 s.
 pub fn wait_until(
     cx: &mut VisualTestContext,
-    view: &Entity<ThreadListView>,
+    view: &Entity<WorkspaceView>,
     what: &str,
-    done: impl Fn(&ThreadListView) -> bool,
+    done: impl Fn(&WorkspaceView) -> bool,
 ) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -147,6 +147,6 @@ pub fn wait_until(
     }
 }
 
-pub fn has_row(view: &ThreadListView, title: &str) -> bool {
-    view.model().rows().iter().any(|row| row.title == title)
+pub fn has_row(view: &WorkspaceView, title: &str) -> bool {
+    view.model().threads().iter().any(|row| row.title == title)
 }

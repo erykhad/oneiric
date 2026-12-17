@@ -34,13 +34,22 @@ use gpui::{
 use gpui_component::button::Button;
 use gpui_component::input::Input;
 
-/// Selectors of the thread list's and the settings window's elements.
-/// Rows are `thread-row-<id>`; log level options `log-level-<level>`;
-/// settings sections `settings-section-<id>`; Reset `settings-reset-<key>`.
+/// Selectors of the workspace's and the settings window's elements. Threads
+/// are `thread-row-<id>`; a project's header is `project-row-<id>` and its
+/// new-thread button `new-thread-in-project-<id>`; the group of threads in
+/// no project uses `none` for the id. Log level options are
+/// `log-level-<level>`, settings sections `settings-section-<id>`, Reset
+/// `settings-reset-<key>`.
 pub mod selector {
+    use crate::view_model::Group;
+
     pub const COMPOSER_INPUT: &str = "composer-input";
     pub const NEW_THREAD_BUTTON: &str = "new-thread-button";
     pub const STATUS_LINE: &str = "status-line";
+    pub const ADD_PROJECT_BUTTON: &str = "add-project-button";
+    /// Collapses the left sidebar (in its toolbar) or expands it again (at
+    /// the start of the centre's toolbar, while it is collapsed).
+    pub const SIDEBAR_TOGGLE: &str = "sidebar-toggle";
     pub const SETTINGS_BUTTON: &str = "settings-button";
     pub const SETTINGS_SEARCH: &str = "settings-search";
     pub const SETTINGS_STATUS: &str = "settings-status";
@@ -49,6 +58,20 @@ pub mod selector {
 
     pub fn thread_row(id: u64) -> String {
         format!("thread-row-{id}")
+    }
+
+    pub fn group_row(group: Group) -> String {
+        format!("project-row-{}", group_id(group))
+    }
+
+    pub fn new_thread_in(group: Group) -> String {
+        format!("new-thread-in-project-{}", group_id(group))
+    }
+
+    fn group_id(group: Group) -> String {
+        group
+            .project_id()
+            .map_or_else(|| "none".to_owned(), |id| id.to_string())
     }
 
     /// The log level option for `level`, as the settings file spells it.
@@ -123,8 +146,7 @@ impl Accessible for Div {
     }
 }
 
-/// A div that already has an id, because it handles clicks: give it the
-/// tag's selector as its id, so GPUI exposes it as the plain-`Div` case does.
+/// A div that already has an id (one made clickable, say) keeps it.
 impl Accessible for Stateful<Div> {
     type Output = Stateful<Div>;
 

@@ -1,8 +1,8 @@
 //! The settings window, through the desktop app's real wiring against a
 //! real in-process daemon (see `click_through.rs`): it opens from the
-//! thread list and from `Ctrl+,`, shows the daemon's settings, writes a
-//! change into the daemon's `settings.json`, resets one, and closes with
-//! Esc.
+//! sidebar's Settings button and from `Ctrl+,`, shows the daemon's
+//! settings, writes a change into the daemon's `settings.json`, resets one,
+//! and closes with Esc.
 
 // Integration tests may start a real daemon (clippy.toml, disallowed-types).
 #![allow(clippy::disallowed_types)]

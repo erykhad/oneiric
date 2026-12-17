@@ -22,7 +22,7 @@ Prerequisites: Rust via rustup (the pinned toolchain installs itself from
 ```
 just check            # fmt, clippy, tests
 just dev              # daemon + oneiric-dev (desktop app + dev-only MCP server) against .dev/state
-just gallery          # render the thread list to .dev/shots/thread-list.png
+just gallery          # render the workspace to .dev/shots/workspace.png
 just deny             # licenses, advisories, crate-boundary bans
 ```
 

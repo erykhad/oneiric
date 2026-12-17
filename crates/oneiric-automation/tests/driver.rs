@@ -14,7 +14,7 @@ use oneiric_automation::driver;
 use oneiric_protocol::WireCommand;
 use oneiric_ui::elements::selector;
 use oneiric_ui::test_support::{composer_text, open};
-use oneiric_ui::view_model::ThreadListModel;
+use oneiric_ui::view_model::{Group, WorkspaceModel};
 
 async fn click(cx: &mut VisualTestContext, selector: &str) -> Result<Point<Pixels>, String> {
     let window = cx.window_handle();
@@ -44,7 +44,7 @@ async fn press_keys(cx: &mut VisualTestContext, keys: &str) -> Result<(), String
 
 #[gpui::test]
 async fn clicking_and_typing_by_selector_submits_a_command(cx: &mut TestAppContext) {
-    let (view, recorder, cx) = open(cx, ThreadListModel::fixture(0));
+    let (view, recorder, cx) = open(cx, WorkspaceModel::fixture(0));
 
     let point = click(cx, selector::COMPOSER_INPUT).await.unwrap();
     assert_eq!(
@@ -60,7 +60,8 @@ async fn clicking_and_typing_by_selector_submits_a_command(cx: &mut TestAppConte
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
-            title: "Fix the Login, now!".into()
+            title: "Fix the Login, now!".into(),
+            project_id: None,
         }]
     );
     assert_eq!(composer_text(&view, cx), "");
@@ -68,7 +69,7 @@ async fn clicking_and_typing_by_selector_submits_a_command(cx: &mut TestAppConte
 
 #[gpui::test]
 async fn clicking_the_button_by_selector_submits(cx: &mut TestAppContext) {
-    let (_view, recorder, cx) = open(cx, ThreadListModel::fixture(0));
+    let (_view, recorder, cx) = open(cx, WorkspaceModel::fixture(0));
 
     click(cx, selector::NEW_THREAD_BUTTON).await.unwrap();
 
@@ -77,7 +78,7 @@ async fn clicking_the_button_by_selector_submits(cx: &mut TestAppContext) {
 
 #[gpui::test]
 async fn unknown_selectors_and_keys_are_errors(cx: &mut TestAppContext) {
-    let (_view, recorder, cx) = open(cx, ThreadListModel::fixture(0));
+    let (_view, recorder, cx) = open(cx, WorkspaceModel::fixture(0));
 
     let error = click(cx, "nope").await.unwrap_err();
     assert!(error.contains("new-thread-button"), "{error}");
@@ -89,7 +90,7 @@ async fn unknown_selectors_and_keys_are_errors(cx: &mut TestAppContext) {
 
 #[gpui::test]
 async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
-    let (_view, _recorder, cx) = open(cx, ThreadListModel::fixture(1));
+    let (_view, _recorder, cx) = open(cx, WorkspaceModel::fixture(1));
 
     let frame = driver::fresh_frame(cx.window_handle(), &mut cx.to_async())
         .await
@@ -99,14 +100,25 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
         .iter()
         .map(|e| (e.selector(), e.tag.role))
         .collect();
+    // Sidebar first, then the centre; the status line is painted only when
+    // there is something wrong to say (not here: connected, no notice).
     assert_eq!(
         summary,
         [
-            (selector::STATUS_LINE, Role::Status),
             (selector::SETTINGS_BUTTON, Role::Button),
+            (selector::SIDEBAR_TOGGLE, Role::Button),
+            (selector::ADD_PROJECT_BUTTON, Role::Button),
+            (
+                selector::new_thread_in(Group::NoProject).as_str(),
+                Role::Button
+            ),
+            (
+                selector::group_row(Group::NoProject).as_str(),
+                Role::ListItem
+            ),
+            (selector::thread_row(1).as_str(), Role::ListItem),
             (selector::COMPOSER_INPUT, Role::TextInput),
             (selector::NEW_THREAD_BUTTON, Role::Button),
-            (selector::thread_row(1).as_str(), Role::ListItem),
         ]
     );
     assert_eq!(
@@ -117,16 +129,17 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
 
 #[gpui::test]
 async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppContext) {
-    let (view, _recorder, cx) = open(cx, ThreadListModel::fixture(1));
+    let (view, _recorder, cx) = open(cx, WorkspaceModel::fixture(1));
     // A row arrives and nothing has painted it yet.
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
             let thread = oneiric_protocol::WireThread {
                 thread_id: 2,
+                project_id: None,
                 title: "Second".into(),
                 created_at_ms: 0,
             };
-            view.upsert(&thread, cx);
+            view.upsert_thread(&thread, cx);
         });
     });
 
@@ -145,7 +158,7 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
 async fn typing_a_newline_submits_before_the_rest_is_typed(cx: &mut TestAppContext) {
     // As with a real keyboard: Enter submits "abc" (and clears the composer)
     // before "def" is typed.
-    let (view, recorder, cx) = open(cx, ThreadListModel::fixture(0));
+    let (view, recorder, cx) = open(cx, WorkspaceModel::fixture(0));
     click(cx, selector::COMPOSER_INPUT).await.unwrap();
 
     type_text(cx, "abc\ndef").await.unwrap();
@@ -153,7 +166,8 @@ async fn typing_a_newline_submits_before_the_rest_is_typed(cx: &mut TestAppConte
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
-            title: "abc".into()
+            title: "abc".into(),
+            project_id: None,
         }]
     );
     assert_eq!(composer_text(&view, cx), "def");
@@ -169,7 +183,7 @@ fn text_longer_than_the_limit_is_refused_before_typing() {
 
 #[gpui::test]
 async fn a_hidden_window_refuses_clicks_instead_of_using_stale_bounds(cx: &mut TestAppContext) {
-    let (_view, recorder, cx) = open(cx, ThreadListModel::fixture(0));
+    let (_view, recorder, cx) = open(cx, WorkspaceModel::fixture(0));
     cx.simulate_visibility_change(WindowVisibility::Hidden);
 
     let error = click(cx, selector::NEW_THREAD_BUTTON).await.unwrap_err();

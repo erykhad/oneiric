@@ -50,7 +50,7 @@ pub fn per_user_state_dir() -> Option<PathBuf> {
 }
 
 /// Where an installed build keeps the daemon's `settings.json`: the per-user
-/// config directory, apart from the state (see `docs/adr/0005-settings.md`).
+/// config directory, apart from the state (see `docs/adr/0006-settings.md`).
 ///
 /// - Windows: `%APPDATA%\oneiric` (the Roaming AppData known folder)
 /// - macOS: `~/Library/Application Support/oneiric`

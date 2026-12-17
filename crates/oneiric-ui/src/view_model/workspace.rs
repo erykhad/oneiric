@@ -1,0 +1,1018 @@
+//! [`WorkspaceModel`]: what the window shows, as plain data.
+//!
+//! The daemon sends rows: projects in creation order and threads most
+//! recently changed first. The model keeps them as sent and works out what
+//! the panels show from them:
+//!
+//! - the left sidebar's [`SidebarEntry`]s, a flat list (so it can be
+//!   virtualized) of each project's header followed by its threads, then
+//!   the threads in no project under a header of their own (Zed's sidebar
+//!   flattens its project groups the same way);
+//! - the centre pane ([`Center`]): the selected thread, or a draft of a new
+//!   thread in a project, whose composer sends `create_thread`;
+//! - the status banner over the centre pane, while the daemon is out of
+//!   reach or the last command did not go through.
+//!
+//! Which groups are collapsed, whether the sidebar is, and what is
+//! selected are this window's own state, never sent to the daemon.
+
+use std::collections::{HashMap, HashSet};
+
+use oneiric_protocol::{WireCommand, WireProject, WireThread};
+
+use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, Tone};
+
+/// The label of the group of threads that belong to no project.
+pub const NO_PROJECT: &str = "No project";
+
+/// A project as the daemon sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRow {
+    pub id: u64,
+    pub name: String,
+    /// Its folder, an absolute path on the daemon's machine.
+    pub root: String,
+}
+
+/// A thread as the daemon sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadRow {
+    pub id: u64,
+    pub project_id: Option<u64>,
+    pub title: String,
+}
+
+impl ThreadRow {
+    /// The sidebar group the thread is listed in.
+    pub fn group(&self) -> Group {
+        Group::of(self.project_id)
+    }
+}
+
+/// A group of threads in the sidebar: one project's, or those in none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Group {
+    Project(u64),
+    NoProject,
+}
+
+impl Group {
+    /// The group of a thread whose `project_id` this is.
+    pub fn of(project_id: Option<u64>) -> Self {
+        project_id.map_or(Group::NoProject, Group::Project)
+    }
+
+    /// The `project_id` a thread created in this group is sent with.
+    pub fn project_id(self) -> Option<u64> {
+        match self {
+            Group::Project(id) => Some(id),
+            Group::NoProject => None,
+        }
+    }
+}
+
+/// What the centre pane shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selection {
+    /// A thread.
+    Thread(u64),
+    /// A new thread, not yet sent, in a group: the composer creates it.
+    Draft(Group),
+}
+
+/// One row of the left sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarEntry {
+    /// A group's header: its name, how many threads it has, whether they
+    /// are hidden, whether the draft being written is for it, and what its
+    /// new-thread button is called.
+    Group {
+        group: Group,
+        name: String,
+        thread_count: usize,
+        new_thread_label: String,
+        collapsed: bool,
+        drafting: bool,
+    },
+    /// A thread in the group above it.
+    Thread {
+        id: u64,
+        title: String,
+        selected: bool,
+    },
+}
+
+/// What the centre pane shows, ready to render.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Center {
+    /// The selected thread: its title, and its project's name (or
+    /// [`NO_PROJECT`]).
+    Thread { title: String, project: String },
+    /// A new thread in `project` (its name), to be run in `root` (`None`
+    /// for no project). The composer is shown.
+    Draft {
+        project: String,
+        root: Option<String>,
+    },
+}
+
+/// What the banner over the centre pane says: a headline, what it means,
+/// and the state's tone. The full text is [`WorkspaceModel::status_label`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Banner {
+    pub tone: Tone,
+    pub title: String,
+    pub detail: String,
+}
+
+/// A submission whose outcome has not arrived yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pending {
+    /// A new thread: its title goes back in the composer if it fails.
+    Thread(String),
+    /// A new project.
+    Project,
+}
+
+/// State of the window: the connection's status, the rows the daemon
+/// sends, what is selected and collapsed, and what became of this UI's
+/// commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceModel {
+    /// In creation order.
+    projects: Vec<ProjectRow>,
+    /// Most recently changed first.
+    threads: Vec<ThreadRow>,
+    collapsed: HashSet<Group>,
+    selection: Selection,
+    sidebar_open: bool,
+    /// The sidebar's rows, rebuilt whenever what they show changes.
+    entries: Vec<SidebarEntry>,
+    status: ConnectionStatus,
+    notice: Option<CommandOutcome>,
+    next_submission: u64,
+    in_flight: Vec<(SubmissionId, Pending)>,
+}
+
+impl Default for WorkspaceModel {
+    fn default() -> Self {
+        Self {
+            projects: Vec::new(),
+            threads: Vec::new(),
+            collapsed: HashSet::new(),
+            selection: Selection::Draft(Group::NoProject),
+            sidebar_open: true,
+            entries: Vec::new(),
+            status: ConnectionStatus::Connecting,
+            notice: None,
+            next_submission: 1,
+            in_flight: Vec::new(),
+        }
+    }
+}
+
+impl WorkspaceModel {
+    pub fn projects(&self) -> &[ProjectRow] {
+        &self.projects
+    }
+
+    /// Every thread, most recently changed first.
+    pub fn threads(&self) -> &[ThreadRow] {
+        &self.threads
+    }
+
+    /// The left sidebar's rows, top to bottom.
+    pub fn entries(&self) -> &[SidebarEntry] {
+        &self.entries
+    }
+
+    pub fn selection(&self) -> Selection {
+        self.selection
+    }
+
+    pub fn status(&self) -> &ConnectionStatus {
+        &self.status
+    }
+
+    pub fn set_status(&mut self, status: ConnectionStatus) {
+        self.status = status;
+    }
+
+    /// Text for the status line.
+    pub fn status_label(&self) -> String {
+        let base = match &self.status {
+            ConnectionStatus::Connecting => "Connecting to oneiricd…".to_owned(),
+            ConnectionStatus::Connected => format!("{} threads", self.threads.len()),
+            ConnectionStatus::Disconnected(reason) => format!("Disconnected: {reason}"),
+        };
+        match &self.notice {
+            Some(CommandOutcome::Rejected(reason)) => {
+                format!("{base} · last command rejected: {reason}")
+            }
+            Some(CommandOutcome::Failed(reason)) => {
+                format!("{base} · last command failed: {reason}")
+            }
+            Some(CommandOutcome::NotSent(reason)) => format!("{base} · command not sent: {reason}"),
+            Some(CommandOutcome::Unknown(reason)) => {
+                format!("{base} · command may not have been sent: {reason}")
+            }
+            Some(CommandOutcome::Accepted) | None => base,
+        }
+    }
+
+    /// What the status line says about the last command, until the next
+    /// submission: never [`CommandOutcome::Accepted`].
+    pub fn notice(&self) -> Option<&CommandOutcome> {
+        self.notice.as_ref()
+    }
+
+    /// The banner over the centre pane, if there is anything to say: the
+    /// daemon is out of reach, or the last command did not go through.
+    /// While connected with nothing to report there is none.
+    pub fn banner(&self) -> Option<Banner> {
+        let notice = match &self.notice {
+            Some(CommandOutcome::Rejected(reason)) => {
+                Some((Tone::Error, "Last command rejected", reason))
+            }
+            Some(CommandOutcome::Failed(reason)) => {
+                Some((Tone::Error, "Last command failed", reason))
+            }
+            Some(CommandOutcome::NotSent(reason)) => {
+                Some((Tone::Warning, "Command not sent", reason))
+            }
+            Some(CommandOutcome::Unknown(reason)) => {
+                Some((Tone::Warning, "Command may not have been sent", reason))
+            }
+            Some(CommandOutcome::Accepted) | None => None,
+        };
+        let banner = |tone, title: &str, detail: String| Banner {
+            tone,
+            title: title.to_owned(),
+            detail,
+        };
+        match (&self.status, notice) {
+            (ConnectionStatus::Connected, None) => None,
+            (ConnectionStatus::Connected, Some((tone, title, reason))) => {
+                Some(banner(tone, title, reason.clone()))
+            }
+            (ConnectionStatus::Connecting, notice) => Some(banner(
+                Tone::Warning,
+                "Connecting to oneiricd",
+                notice.map_or_else(String::new, |(_, title, reason)| {
+                    format!("{title}: {reason}")
+                }),
+            )),
+            (ConnectionStatus::Disconnected(why), notice) => {
+                let mut detail = format!("{why}. Reconnecting.");
+                if let Some((_, title, reason)) = notice {
+                    detail.push_str(&format!(" {title}: {reason}."));
+                }
+                Some(banner(Tone::Warning, "Not connected to oneiricd", detail))
+            }
+        }
+    }
+
+    /// Whether the left sidebar is shown.
+    pub fn sidebar_open(&self) -> bool {
+        self.sidebar_open
+    }
+
+    /// Collapse the left sidebar, or expand it again.
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_open = !self.sidebar_open;
+    }
+
+    /// What the centre pane shows.
+    pub fn center(&self) -> Center {
+        match self.selection {
+            Selection::Thread(id) => {
+                let thread = self.threads.iter().find(|thread| thread.id == id);
+                Center::Thread {
+                    title: thread.map(|t| t.title.clone()).unwrap_or_default(),
+                    project: self.group_name(thread.map_or(Group::NoProject, ThreadRow::group)),
+                }
+            }
+            Selection::Draft(group) => Center::Draft {
+                project: self.group_name(group),
+                root: group
+                    .project_id()
+                    .and_then(|id| self.project(id))
+                    .map(|project| project.root.clone()),
+            },
+        }
+    }
+
+    /// Show `thread` in the centre pane.
+    pub fn select_thread(&mut self, id: u64) {
+        if self.threads.iter().any(|thread| thread.id == id) {
+            self.selection = Selection::Thread(id);
+            self.rebuild();
+        }
+    }
+
+    /// Start writing a new thread in `group`: the centre pane shows the
+    /// composer, and what is sent goes to that group's project.
+    pub fn start_draft(&mut self, group: Group) {
+        self.selection = Selection::Draft(group);
+        self.rebuild();
+    }
+
+    /// Hide or show `group`'s threads.
+    pub fn toggle_group(&mut self, group: Group) {
+        if !self.collapsed.remove(&group) {
+            self.collapsed.insert(group);
+        }
+        self.rebuild();
+    }
+
+    /// The command for the composer's text: a new thread in the drafted
+    /// group, with the id its outcome will be reported under. `None` if it
+    /// must not be sent: no draft is open, or there is no connection.
+    ///
+    /// The title is sent exactly as typed: whether it is valid is the
+    /// daemon's decision, and a rejection comes back as
+    /// [`CommandOutcome::Rejected`]. Nothing is added to the rows here; the
+    /// row appears when the daemon sends it. While disconnected nothing is
+    /// queued: the status line says the command was not sent.
+    pub fn submit_create_thread(&mut self, title: &str) -> Option<(SubmissionId, WireCommand)> {
+        let Selection::Draft(group) = self.selection else {
+            return None;
+        };
+        let command = WireCommand::CreateThread {
+            title: title.to_owned(),
+            project_id: group.project_id(),
+        };
+        self.submit(Pending::Thread(title.to_owned()), command)
+    }
+
+    /// The command that adds the folder `root` as a project, named by the
+    /// daemon after the folder. `None` while not connected.
+    pub fn submit_create_project(&mut self, root: &str) -> Option<(SubmissionId, WireCommand)> {
+        let command = WireCommand::CreateProject {
+            root: root.to_owned(),
+            name: None,
+        };
+        self.submit(Pending::Project, command)
+    }
+
+    fn submit(
+        &mut self,
+        pending: Pending,
+        command: WireCommand,
+    ) -> Option<(SubmissionId, WireCommand)> {
+        if self.status != ConnectionStatus::Connected {
+            self.notice = Some(CommandOutcome::NotSent(NOT_CONNECTED.to_owned()));
+            return None;
+        }
+        self.notice = None;
+        let id = SubmissionId(self.next_submission);
+        self.next_submission += 1;
+        self.in_flight.push((id, pending));
+        Some((id, command))
+    }
+
+    /// Record what became of submission `id`, given what the composer holds
+    /// now. Returns the title of a new thread to put back in the composer
+    /// when it did not go through (or may not have) and the composer is
+    /// empty, so the user's text is never lost; text typed since is left
+    /// alone.
+    pub fn command_outcome(
+        &mut self,
+        id: SubmissionId,
+        outcome: CommandOutcome,
+        composer: &str,
+    ) -> Option<String> {
+        let pending = self
+            .in_flight
+            .iter()
+            .position(|(submitted, _)| *submitted == id)
+            .map(|index| self.in_flight.remove(index).1);
+        if outcome == CommandOutcome::Accepted {
+            self.notice = None;
+            return None;
+        }
+        self.notice = Some(outcome);
+        match pending {
+            Some(Pending::Thread(title)) if composer.is_empty() && !title.is_empty() => Some(title),
+            _ => None,
+        }
+    }
+
+    /// The connection is up. With `reset` the daemon could not resume from
+    /// where these rows came from (a log it no longer has): they are
+    /// dropped, and a snapshot follows.
+    pub fn connected(&mut self, reset: bool) {
+        if reset {
+            self.projects.clear();
+            self.threads.clear();
+            self.notice = None;
+            self.rebuild();
+        }
+        self.status = ConnectionStatus::Connected;
+    }
+
+    /// Show `projects` and `threads`, in the daemon's order, replacing
+    /// every row.
+    pub fn show_snapshot(&mut self, projects: &[WireProject], threads: &[WireThread]) {
+        self.projects = projects.iter().map(project_row).collect();
+        self.threads = threads.iter().map(thread_row).collect();
+        self.rebuild();
+    }
+
+    /// `project` changed: a known one keeps its place, a new one goes last.
+    pub fn upsert_project(&mut self, project: &WireProject) {
+        let row = project_row(project);
+        match self.projects.iter_mut().find(|known| known.id == row.id) {
+            Some(known) => *known = row,
+            None => self.projects.push(row),
+        }
+        self.rebuild();
+    }
+
+    /// `thread` just changed: its row, new or not, moves to the top.
+    pub fn upsert_thread(&mut self, thread: &WireThread) {
+        self.threads.retain(|known| known.id != thread.thread_id);
+        self.threads.insert(0, thread_row(thread));
+        self.rebuild();
+    }
+
+    fn project(&self, id: u64) -> Option<&ProjectRow> {
+        self.projects.iter().find(|project| project.id == id)
+    }
+
+    fn group_name(&self, group: Group) -> String {
+        match group.project_id() {
+            Some(id) => self
+                .project(id)
+                .map(|project| project.name.clone())
+                .unwrap_or_default(),
+            None => NO_PROJECT.to_owned(),
+        }
+    }
+
+    /// Recompute the sidebar's rows, and let go of a selection whose thread
+    /// or project is gone.
+    fn rebuild(&mut self) {
+        let selection_exists = match self.selection {
+            Selection::Thread(id) => self.threads.iter().any(|thread| thread.id == id),
+            Selection::Draft(group) => group
+                .project_id()
+                .is_none_or(|id| self.project(id).is_some()),
+        };
+        if !selection_exists {
+            self.selection = Selection::Draft(Group::NoProject);
+        }
+
+        let mut by_group: HashMap<Group, Vec<&ThreadRow>> = HashMap::new();
+        for thread in &self.threads {
+            by_group.entry(thread.group()).or_default().push(thread);
+        }
+        let groups = self
+            .projects
+            .iter()
+            .map(|project| (Group::Project(project.id), project.name.clone()))
+            .chain(
+                by_group
+                    .contains_key(&Group::NoProject)
+                    .then(|| (Group::NoProject, NO_PROJECT.to_owned())),
+            );
+        let mut entries = Vec::with_capacity(self.projects.len() + self.threads.len() + 1);
+        for (group, name) in groups {
+            let collapsed = self.collapsed.contains(&group);
+            let threads = by_group.get(&group).map_or(&[][..], Vec::as_slice);
+            entries.push(SidebarEntry::Group {
+                group,
+                new_thread_label: format!("New thread in {name}"),
+                name,
+                thread_count: threads.len(),
+                collapsed,
+                drafting: self.selection == Selection::Draft(group),
+            });
+            if collapsed {
+                continue;
+            }
+            for thread in threads {
+                entries.push(SidebarEntry::Thread {
+                    id: thread.id,
+                    title: thread.title.clone(),
+                    selected: self.selection == Selection::Thread(thread.id),
+                });
+            }
+        }
+        self.entries = entries;
+    }
+
+    /// A model with `count` threads in no project, for the gallery and
+    /// tests.
+    pub fn fixture(count: u64) -> Self {
+        let mut model = Self::default();
+        model.connected(false);
+        // Thread 1 changed most recently, so it is first.
+        let threads: Vec<WireThread> = (1..=count)
+            .map(|id| WireThread {
+                thread_id: id,
+                project_id: None,
+                title: format!("Thread {id}: refactor the session state machine"),
+                created_at_ms: 0,
+            })
+            .collect();
+        model.show_snapshot(&[], &threads);
+        model
+    }
+
+    /// A model with two projects, their threads, and a thread in no
+    /// project, for the gallery and tests.
+    pub fn fixture_with_projects() -> Self {
+        let mut model = Self::default();
+        model.connected(false);
+        let project = |project_id: u64, name: &str, root: &str| WireProject {
+            project_id,
+            name: name.into(),
+            root: root.into(),
+            created_at_ms: 0,
+        };
+        let thread = |thread_id: u64, project_id: Option<u64>, title: &str| WireThread {
+            thread_id,
+            project_id,
+            title: title.into(),
+            created_at_ms: 0,
+        };
+        model.show_snapshot(
+            &[
+                project(1, "oneiric", "C:\\work\\oneiric"),
+                project(2, "the-zed", "C:\\work\\the-zed"),
+            ],
+            &[
+                thread(4, Some(1), "Projects and threads in the sidebar"),
+                thread(3, None, "Draft release notes"),
+                thread(2, Some(2), "Read how the sidebar groups threads"),
+                thread(1, Some(1), "Refactor the session state machine"),
+            ],
+        );
+        model
+    }
+}
+
+fn project_row(project: &WireProject) -> ProjectRow {
+    ProjectRow {
+        id: project.project_id,
+        name: project.name.clone(),
+        root: project.root.clone(),
+    }
+}
+
+fn thread_row(thread: &WireThread) -> ThreadRow {
+    ThreadRow {
+        id: thread.thread_id,
+        project_id: thread.project_id,
+        title: thread.title.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread(id: u64, project_id: Option<u64>, title: &str) -> WireThread {
+        WireThread {
+            thread_id: id,
+            project_id,
+            title: title.into(),
+            created_at_ms: 0,
+        }
+    }
+
+    fn project(id: u64, name: &str) -> WireProject {
+        WireProject {
+            project_id: id,
+            name: name.into(),
+            root: format!("C:\\work\\{name}"),
+            created_at_ms: 0,
+        }
+    }
+
+    fn titles(model: &WorkspaceModel) -> Vec<&str> {
+        model.threads().iter().map(|r| r.title.as_str()).collect()
+    }
+
+    /// The sidebar as text: `# group (threads)`, `- thread`, `> collapsed
+    /// group`, a `*` after a selected thread or the group being drafted in.
+    fn sidebar(model: &WorkspaceModel) -> Vec<String> {
+        model
+            .entries()
+            .iter()
+            .map(|entry| match entry {
+                SidebarEntry::Group {
+                    name,
+                    thread_count,
+                    collapsed,
+                    drafting,
+                    ..
+                } => format!(
+                    "{} {name} ({thread_count}){}",
+                    if *collapsed { ">" } else { "#" },
+                    if *drafting { " *" } else { "" }
+                ),
+                SidebarEntry::Thread {
+                    title, selected, ..
+                } => format!("- {title}{}", if *selected { " *" } else { "" }),
+            })
+            .collect()
+    }
+
+    /// The list is most recently changed first: an upserted row, known or
+    /// new, moves to the top, and appears once.
+    #[test]
+    fn an_upserted_thread_moves_to_the_top() {
+        let mut model = WorkspaceModel::default();
+        model.show_snapshot(&[], &[thread(2, None, "t2"), thread(1, None, "t1")]);
+        model.upsert_thread(&thread(1, None, "renamed"));
+        assert_eq!(titles(&model), ["renamed", "t2"]);
+        model.upsert_thread(&thread(3, None, "t3"));
+        assert_eq!(titles(&model), ["t3", "renamed", "t2"]);
+    }
+
+    /// Each project heads its threads, in the daemon's order: projects as
+    /// created, threads most recent first. Threads in no project come
+    /// last, under a header of their own.
+    #[test]
+    fn the_sidebar_groups_threads_under_their_project() {
+        let model = WorkspaceModel::fixture_with_projects();
+        assert_eq!(
+            sidebar(&model),
+            [
+                "# oneiric (2)",
+                "- Projects and threads in the sidebar",
+                "- Refactor the session state machine",
+                "# the-zed (1)",
+                "- Read how the sidebar groups threads",
+                "# No project (1) *",
+                "- Draft release notes",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_project_without_threads_is_a_header_alone_and_no_project_needs_threads() {
+        let mut model = WorkspaceModel::default();
+        model.show_snapshot(&[project(1, "empty")], &[]);
+        assert_eq!(sidebar(&model), ["# empty (0)"]);
+    }
+
+    /// A renamed project keeps its place; a new one goes last.
+    #[test]
+    fn an_upserted_project_keeps_its_place() {
+        let mut model = WorkspaceModel::default();
+        model.show_snapshot(&[project(1, "a"), project(2, "b")], &[]);
+        model.upsert_project(&project(1, "renamed"));
+        model.upsert_project(&project(3, "c"));
+        assert_eq!(sidebar(&model), ["# renamed (0)", "# b (0)", "# c (0)"]);
+    }
+
+    #[test]
+    fn a_thread_moving_to_the_top_stays_in_its_group() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.upsert_thread(&thread(1, Some(1), "Refactor, again"));
+        assert_eq!(
+            sidebar(&model)[..3],
+            [
+                "# oneiric (2)",
+                "- Refactor, again",
+                "- Projects and threads in the sidebar"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_collapsed_group_hides_its_threads_until_expanded() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.toggle_group(Group::Project(1));
+        assert_eq!(sidebar(&model)[..2], ["> oneiric (2)", "# the-zed (1)"]);
+        // Collapsing survives new rows.
+        model.upsert_thread(&thread(9, Some(1), "new"));
+        assert_eq!(sidebar(&model)[0], "> oneiric (3)");
+        model.toggle_group(Group::Project(1));
+        assert_eq!(sidebar(&model)[..2], ["# oneiric (3)", "- new"]);
+    }
+
+    #[test]
+    fn selecting_a_thread_shows_it_in_the_centre() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.select_thread(2);
+        assert_eq!(
+            model.center(),
+            Center::Thread {
+                title: "Read how the sidebar groups threads".into(),
+                project: "the-zed".into(),
+            }
+        );
+        assert!(sidebar(&model).contains(&"- Read how the sidebar groups threads *".to_owned()));
+        // Unknown threads cannot be selected.
+        model.select_thread(99);
+        assert_eq!(model.selection(), Selection::Thread(2));
+    }
+
+    /// A draft in a project shows where the thread will run, and its
+    /// composer sends `create_thread` for that project.
+    #[test]
+    fn a_draft_creates_its_thread_in_its_project() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.start_draft(Group::Project(2));
+        assert_eq!(
+            model.center(),
+            Center::Draft {
+                project: "the-zed".into(),
+                root: Some("C:\\work\\the-zed".into()),
+            }
+        );
+        assert!(sidebar(&model).contains(&"# the-zed (1) *".to_owned()));
+        let (_, command) = model.submit_create_thread("Fix login").unwrap();
+        assert_eq!(
+            command,
+            WireCommand::CreateThread {
+                title: "Fix login".into(),
+                project_id: Some(2),
+            }
+        );
+    }
+
+    #[test]
+    fn with_a_thread_selected_the_composer_sends_nothing() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.select_thread(1);
+        assert_eq!(model.submit_create_thread("x"), None);
+        assert_eq!(model.notice(), None);
+    }
+
+    /// A selection whose thread or project the daemon no longer sends falls
+    /// back to a draft in no project.
+    #[test]
+    fn a_selection_that_is_gone_falls_back_to_a_draft() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.select_thread(4);
+        model.connected(true);
+        assert_eq!(model.selection(), Selection::Draft(Group::NoProject));
+        assert!(model.entries().is_empty());
+
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.start_draft(Group::Project(1));
+        model.show_snapshot(&[], &[]);
+        assert_eq!(model.selection(), Selection::Draft(Group::NoProject));
+    }
+
+    #[test]
+    fn adding_a_project_sends_its_folder_for_the_daemon_to_name() {
+        let mut model = WorkspaceModel::fixture(0);
+        let (_, command) = model.submit_create_project("C:\\work\\oneiric").unwrap();
+        assert_eq!(
+            command,
+            WireCommand::CreateProject {
+                root: "C:\\work\\oneiric".into(),
+                name: None,
+            }
+        );
+    }
+
+    /// A refused project says why in the status line; it never touches the
+    /// composer.
+    #[test]
+    fn a_rejected_project_is_shown_and_restores_nothing() {
+        let mut model = WorkspaceModel::fixture(0);
+        let (id, _) = model.submit_create_project("C:\\work").unwrap();
+        let rejected = CommandOutcome::Rejected("C:\\work is already the project \"work\"".into());
+        assert_eq!(model.command_outcome(id, rejected, ""), None);
+        assert_eq!(
+            model.status_label(),
+            "0 threads · last command rejected: C:\\work is already the project \"work\""
+        );
+    }
+
+    #[test]
+    fn a_snapshot_replaces_every_row() {
+        let mut model = WorkspaceModel::fixture(3);
+        model.show_snapshot(&[], &[thread(7, None, "only")]);
+        assert_eq!(titles(&model), ["only"]);
+    }
+
+    #[test]
+    fn a_reset_discards_all_rows() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.connected(false);
+        assert_eq!(model.threads().len(), 4, "a resume keeps the rows");
+        model.connected(true);
+        assert!(model.threads().is_empty() && model.projects().is_empty());
+        assert_eq!(model.status(), &ConnectionStatus::Connected);
+    }
+
+    #[test]
+    fn status_label_tracks_connection_and_rejections() {
+        let mut model = WorkspaceModel::fixture(2);
+        assert_eq!(model.status_label(), "2 threads");
+        let (id, _) = model.submit_create_thread(" ").unwrap();
+        model.command_outcome(id, CommandOutcome::Rejected("empty title".into()), "");
+        assert_eq!(
+            model.status_label(),
+            "2 threads · last command rejected: empty title"
+        );
+        model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
+        assert!(
+            model
+                .status_label()
+                .starts_with("Disconnected: connection refused")
+        );
+    }
+
+    /// A failed command was not committed: the title goes back, and the
+    /// status line says it failed rather than that it was refused.
+    #[test]
+    fn a_failed_command_says_so_and_keeps_the_title() {
+        let mut model = WorkspaceModel::fixture(0);
+        let (id, _) = model.submit_create_thread("Fix login").unwrap();
+        let restored = model.command_outcome(id, CommandOutcome::Failed("disk full".into()), "");
+        assert_eq!(restored.as_deref(), Some("Fix login"));
+        assert_eq!(
+            model.status_label(),
+            "0 threads · last command failed: disk full"
+        );
+    }
+
+    #[test]
+    fn submitting_while_connected_yields_create_thread_without_judging_the_title() {
+        let mut model = WorkspaceModel::fixture(0);
+        // The daemon decides what a valid title is; the UI sends what was typed.
+        for title in ["Fix login", "", "   "] {
+            let (_, command) = model.submit_create_thread(title).unwrap();
+            assert_eq!(
+                command,
+                WireCommand::CreateThread {
+                    title: title.into(),
+                    project_id: None,
+                }
+            );
+        }
+        // Nothing is shown optimistically: rows come only from the daemon.
+        assert!(model.threads().is_empty());
+    }
+
+    #[test]
+    fn submitting_while_disconnected_is_refused_and_shown() {
+        let mut model = WorkspaceModel::default();
+        model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
+        assert_eq!(model.submit_create_thread("Fix login"), None);
+        assert_eq!(model.submit_create_project("C:\\work"), None);
+        assert_eq!(
+            model.status_label(),
+            "Disconnected: connection refused · command not sent: not connected to oneiricd"
+        );
+        // Still connecting counts as not connected.
+        let mut model = WorkspaceModel::default();
+        assert_eq!(model.submit_create_thread("Fix login"), None);
+        assert!(
+            model
+                .status_label()
+                .ends_with("command not sent: not connected to oneiricd")
+        );
+    }
+
+    #[test]
+    fn a_command_the_connection_could_not_send_is_shown_until_the_next_reply() {
+        let mut model = WorkspaceModel::fixture(1);
+        let (first, _) = model.submit_create_thread("a").unwrap();
+        model.command_outcome(first, CommandOutcome::NotSent("connection lost".into()), "");
+        assert_eq!(
+            model.status_label(),
+            "1 threads · command not sent: connection lost"
+        );
+        let (second, _) = model.submit_create_thread("b").unwrap();
+        model.command_outcome(second, CommandOutcome::Accepted, "");
+        assert_eq!(model.status_label(), "1 threads");
+    }
+
+    #[test]
+    fn submissions_get_distinct_ids() {
+        let mut model = WorkspaceModel::fixture(0);
+        let (a, _) = model.submit_create_thread("a").unwrap();
+        let (b, _) = model.submit_create_project("C:\\b").unwrap();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn the_title_comes_back_when_the_command_did_not_go_through() {
+        for (outcome, label) in [
+            (
+                CommandOutcome::NotSent(NOT_CONNECTED.into()),
+                "0 threads · command not sent: not connected to oneiricd",
+            ),
+            (
+                CommandOutcome::Unknown("connection reset".into()),
+                "0 threads · command may not have been sent: connection reset",
+            ),
+            (
+                CommandOutcome::Rejected("title too long".into()),
+                "0 threads · last command rejected: title too long",
+            ),
+        ] {
+            let mut model = WorkspaceModel::fixture(0);
+            let (id, _) = model.submit_create_thread("Fix login").unwrap();
+            // The view cleared the composer when it handed the command over.
+            assert_eq!(
+                model.command_outcome(id, outcome.clone(), ""),
+                Some("Fix login".to_owned()),
+                "{outcome:?}"
+            );
+            assert_eq!(model.status_label(), label);
+        }
+    }
+
+    #[test]
+    fn an_accepted_title_does_not_come_back() {
+        let mut model = WorkspaceModel::fixture(0);
+        let (id, _) = model.submit_create_thread("Fix login").unwrap();
+        assert_eq!(
+            model.command_outcome(id, CommandOutcome::Accepted, ""),
+            None
+        );
+        assert_eq!(model.status_label(), "0 threads");
+    }
+
+    #[test]
+    fn text_typed_since_is_not_overwritten() {
+        let mut model = WorkspaceModel::fixture(0);
+        let (id, _) = model.submit_create_thread("abc").unwrap();
+        let outcome = CommandOutcome::NotSent(NOT_CONNECTED.into());
+        assert_eq!(model.command_outcome(id, outcome, "def"), None);
+        // The notice still says what happened.
+        assert!(
+            model
+                .status_label()
+                .ends_with("command not sent: not connected to oneiricd")
+        );
+    }
+
+    #[test]
+    fn an_outcome_is_used_once() {
+        let mut model = WorkspaceModel::fixture(0);
+        let (id, _) = model.submit_create_thread("abc").unwrap();
+        let outcome = CommandOutcome::Unknown("connection reset".into());
+        assert!(model.command_outcome(id, outcome.clone(), "").is_some());
+        assert_eq!(model.command_outcome(id, outcome, ""), None);
+    }
+
+    #[test]
+    fn a_new_submission_clears_the_previous_notice() {
+        let mut model = WorkspaceModel::fixture(1);
+        let (id, _) = model.submit_create_thread(" ").unwrap();
+        model.command_outcome(id, CommandOutcome::Rejected("empty title".into()), "");
+        assert!(model.submit_create_thread("ok").is_some());
+        assert_eq!(model.status_label(), "1 threads");
+    }
+
+    /// Collapsing the sidebar hides it and nothing else: what it lists and
+    /// what is selected stay as they were.
+    #[test]
+    fn the_sidebar_collapses_and_expands() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.select_thread(2);
+        assert!(model.sidebar_open());
+        model.toggle_sidebar();
+        assert!(!model.sidebar_open());
+        assert_eq!(model.entries().len(), 7);
+        assert_eq!(model.selection(), Selection::Thread(2));
+        model.toggle_sidebar();
+        assert!(model.sidebar_open());
+    }
+
+    /// The banner says nothing while all is well, and otherwise names the
+    /// problem in the state's tone.
+    #[test]
+    fn the_banner_shows_only_problems() {
+        let mut model = WorkspaceModel::fixture(1);
+        assert_eq!(model.banner(), None);
+
+        let (id, _) = model.submit_create_thread(" ").unwrap();
+        model.command_outcome(id, CommandOutcome::Rejected("empty title".into()), "");
+        assert_eq!(
+            model.banner(),
+            Some(Banner {
+                tone: Tone::Error,
+                title: "Last command rejected".into(),
+                detail: "empty title".into(),
+            })
+        );
+
+        model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
+        assert_eq!(
+            model.banner(),
+            Some(Banner {
+                tone: Tone::Warning,
+                title: "Not connected to oneiricd".into(),
+                detail: "connection refused. Reconnecting. Last command rejected: empty title."
+                    .into(),
+            })
+        );
+        assert_eq!(
+            WorkspaceModel::default().banner().map(|b| b.title),
+            Some("Connecting to oneiricd".into())
+        );
+    }
+}

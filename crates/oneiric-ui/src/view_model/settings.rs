@@ -2,7 +2,7 @@
 //! what became of this window's writes, and what the window shows for a
 //! section or a search.
 //!
-//! Like the thread list, the window shows only what the daemon sent: a
+//! Like the workspace, the window shows only what the daemon sent: a
 //! choice is sent as a write, and the selection moves when the daemon's
 //! settings arrive, never before.
 

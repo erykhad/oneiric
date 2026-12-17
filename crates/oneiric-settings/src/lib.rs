@@ -1,5 +1,5 @@
 //! The daemon's settings file, `settings.json` (see
-//! `docs/adr/0005-settings.md`).
+//! `docs/adr/0006-settings.md`).
 //!
 //! The file is JSONC: JSON with comments and trailing commas. It sets only
 //! what it changes; everything else keeps its default. A broken file never

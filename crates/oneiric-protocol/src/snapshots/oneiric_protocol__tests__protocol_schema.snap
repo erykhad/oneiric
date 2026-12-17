@@ -1,6 +1,6 @@
 ---
 source: crates/oneiric-protocol/src/lib.rs
-assertion_line: 174
+assertion_line: 227
 expression: json_schema()
 ---
 {
@@ -9,7 +9,61 @@ expression: json_schema()
       "WireCommand": {
         "oneOf": [
           {
+            "description": "Add the folder at `root`, an absolute path on the daemon's machine,\nas a project. Without a `name` it is named after the folder. A\nfolder can be only one project.",
             "properties": {
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "root": {
+                "type": "string"
+              },
+              "type": {
+                "const": "create_project",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "root"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": {
+                "const": "rename_project",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "project_id",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Start a thread in the project `project_id`, or in none when absent.",
+            "properties": {
+              "project_id": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "title": {
                 "type": "string"
               },
@@ -71,7 +125,7 @@ expression: json_schema()
             "type": "integer"
           },
           "resume_after": {
-            "description": "`None`: live changes only. `Some(0)`: the whole thread list,\nthen live changes. `Some(n)`: what changed after `n` in the log\nnamed by `log_id`, then live changes.",
+            "description": "`None`: live changes only, so rows may name projects the client\nhas not seen. `Some(0)`: a snapshot, then live changes.\n`Some(n)`: what changed after `n` in the log named by `log_id`,\nthen live changes.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -284,6 +338,35 @@ expression: json_schema()
         },
         "type": "object"
       },
+      "WireProject": {
+        "description": "A project as clients show it.",
+        "properties": {
+          "created_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "root": {
+            "description": "The folder, an absolute path on the daemon's machine.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "name",
+          "root",
+          "created_at_ms"
+        ],
+        "type": "object"
+      },
       "WireThread": {
         "description": "A thread as clients show it.",
         "properties": {
@@ -291,6 +374,15 @@ expression: json_schema()
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "project_id": {
+            "description": "The project the thread belongs to; `null` for none.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "thread_id": {
             "format": "uint64",
@@ -329,7 +421,7 @@ expression: json_schema()
             "type": "integer"
           },
           "reset": {
-            "description": "The client's resume point did not belong to this log. Discard all\nstate; the whole thread list follows.",
+            "description": "The client's resume point did not belong to this log. Discard all\nstate; a snapshot follows.",
             "type": "boolean"
           },
           "type": {
@@ -366,7 +458,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "The command broke a rule (an empty title, an unknown thread) and\nnothing was committed, or the setting was refused and the file left\nas it was. `reason` is the rule's own message.",
+        "description": "The command broke a rule (an empty title, an unknown thread, a\nfolder that is already a project) and nothing was committed, or the\nsetting was refused and the file left as it was. `reason` is the\nrule's own message.",
         "properties": {
           "reason": {
             "type": "string"
@@ -412,8 +504,14 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Every thread, as of the event at `seq`, most recently changed\nfirst: it replaces whatever the client shows.",
+        "description": "Every project, in creation order, and every thread, most recently\nchanged first, as of the event at `seq`: it replaces whatever the\nclient shows.",
         "properties": {
+          "projects": {
+            "items": {
+              "$ref": "#/$defs/WireProject"
+            },
+            "type": "array"
+          },
           "seq": {
             "format": "uint64",
             "minimum": 0,
@@ -426,19 +524,43 @@ expression: json_schema()
             "type": "array"
           },
           "type": {
-            "const": "thread_list",
+            "const": "snapshot",
             "type": "string"
           }
         },
         "required": [
           "type",
           "seq",
+          "projects",
           "threads"
         ],
         "type": "object"
       },
       {
-        "description": "One thread as it is after the event at `seq`, its latest change: its\nrow, new or not, moves to the top of the list.",
+        "description": "One project as it is after the event at `seq`, its latest change. A\nknown project keeps its place; a new one goes last.",
+        "properties": {
+          "project": {
+            "$ref": "#/$defs/WireProject"
+          },
+          "seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "project_upserted",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "seq",
+          "project"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "One thread as it is after the event at `seq`, its latest change: its\nrow, new or not, moves to the top of the threads.",
         "properties": {
           "seq": {
             "format": "uint64",
