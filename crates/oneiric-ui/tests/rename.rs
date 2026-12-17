@@ -1,6 +1,6 @@
 //! Renaming a project or thread in its sidebar row, driven through GPUI's
 //! real input dispatch in a test window: F2 or the row's context menu opens
-//! the name in a field, Enter or leaving the field sends the rename, Esc
+//! the name in a field, Enter sends the rename, Esc or leaving the field
 //! cancels it.
 //!
 //! The test subscribes to the view's events and only records them; the same
@@ -104,10 +104,10 @@ fn escape_cancels_the_rename(cx: &mut TestAppContext) {
     assert!(recorder.sent().is_empty());
 }
 
-/// Leaving the field (clicking another row) renames, as in Zed's project
-/// panel.
+/// Leaving the field (clicking another row) cancels, as Esc does: only
+/// Enter sends a name, so a half-typed one is never sent by a stray click.
 #[gpui::test]
-fn leaving_the_field_sends_the_rename(cx: &mut TestAppContext) {
+fn leaving_the_field_cancels_the_rename(cx: &mut TestAppContext) {
     let (view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_projects());
     // GPUI tells a field it lost focus only in the active window.
     cx.update(|window, _| window.activate_window());
@@ -117,14 +117,9 @@ fn leaving_the_field_sends_the_rename(cx: &mut TestAppContext) {
 
     click(cx, named(selector::thread_row(ThreadId::new(2))));
 
-    assert_eq!(
-        recorder.sent(),
-        [WireCommand::RenameThread {
-            thread_id: ThreadId::new(3),
-            title: "Release notes".into(),
-        }]
-    );
+    assert!(recorder.sent().is_empty());
     assert_eq!(renaming(&view, cx), None);
+    assert!(!field_shown(cx));
 }
 
 #[gpui::test]

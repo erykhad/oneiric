@@ -239,7 +239,7 @@ impl WorkspaceModel {
     pub fn center(&self) -> Center {
         match self.selection {
             Selection::Thread(id) => {
-                let thread = self.threads.iter().find(|thread| thread.id == id);
+                let thread = self.thread(id);
                 Center::Thread {
                     title: thread.map(|t| t.title.clone()).unwrap_or_default(),
                     project: self.group_name(thread.map_or(Group::NoProject, ThreadRow::group)),
@@ -298,9 +298,10 @@ impl WorkspaceModel {
         self.submit(Pending::Thread(title.to_owned()), command)
     }
 
-    /// What F2 renames: the selected thread, or the project a draft is
-    /// for. `None` for a draft in no project, which has no name to change.
-    pub fn rename_selection(&self) -> Option<RenameTarget> {
+    /// What is selected, as a project or thread a command can act on (F2
+    /// renames it): the selected thread, or the project a draft is for.
+    /// `None` for a draft in no project, which has no name to change.
+    pub fn selected_target(&self) -> Option<RenameTarget> {
         match self.selection {
             Selection::Thread(id) => Some(RenameTarget::Thread(id)),
             Selection::Draft(group) => group.project_id().map(RenameTarget::Project),
@@ -494,15 +495,15 @@ impl WorkspaceModel {
         self.projects.iter().find(|project| project.id == id)
     }
 
+    fn thread(&self, id: ThreadId) -> Option<&ThreadRow> {
+        self.threads.iter().find(|thread| thread.id == id)
+    }
+
     /// The name `target` has now, if the daemon has sent its row.
     fn name_of(&self, target: RenameTarget) -> Option<&str> {
         match target {
             RenameTarget::Project(id) => self.project(id).map(|project| project.name.as_str()),
-            RenameTarget::Thread(id) => self
-                .threads
-                .iter()
-                .find(|thread| thread.id == id)
-                .map(|thread| thread.title.as_str()),
+            RenameTarget::Thread(id) => self.thread(id).map(|thread| thread.title.as_str()),
         }
     }
 
@@ -1072,17 +1073,17 @@ mod tests {
         let mut model = WorkspaceModel::fixture_with_projects();
         model.select_thread(ThreadId::new(2));
         assert_eq!(
-            model.rename_selection(),
+            model.selected_target(),
             Some(RenameTarget::Thread(ThreadId::new(2)))
         );
         model.start_draft(Group::Project(ProjectId::new(1)));
         assert_eq!(
-            model.rename_selection(),
+            model.selected_target(),
             Some(RenameTarget::Project(ProjectId::new(1)))
         );
         // "No project" is not a project: it has no name to change.
         model.start_draft(Group::NoProject);
-        assert_eq!(model.rename_selection(), None);
+        assert_eq!(model.selected_target(), None);
     }
 
     /// Renaming edits the name in its row; the daemon's row, when it comes,

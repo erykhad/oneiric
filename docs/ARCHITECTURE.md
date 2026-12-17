@@ -118,8 +118,9 @@ A project or thread is renamed in its sidebar row: Rename in the row's
 context menu (gpui-component's `ContextMenuExt`, so Shift+F10 opens it too),
 or F2 (the `Rename` action, in the `Workspace` key context) on what is
 selected: the thread shown, or the project a draft is for. The name, selected,
-is edited in place; Enter or leaving the field sends `rename_project` or
-`rename_thread`, Esc cancels, and a name left as it was sends nothing
+is edited in place; Enter sends `rename_project` or `rename_thread`, and
+Esc or leaving the field cancels (so a stray click never sends a half-typed
+name), and a name left as it was sends nothing
 (renaming a thread to its own title would still move it to the top). As with
 new threads, the row keeps its name until the daemon sends it renamed, and a
 rename that does not go through opens again with what was typed, unless

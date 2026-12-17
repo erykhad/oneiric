@@ -135,17 +135,9 @@ impl Focusable for WorkspaceView {
 }
 
 impl WorkspaceView {
-    pub fn new(mut model: WorkspaceModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(model: WorkspaceModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder(COMPOSER_PLACEHOLDER));
         let rename = cx.new(|cx| InputState::new(window, cx));
-        // A model that arrives mid-rename (a gallery fixture) shows the
-        // name in its field.
-        if let Some(name) = model
-            .renaming()
-            .and_then(|target| model.start_rename(target))
-        {
-            rename.update(cx, |input, cx| input.set_value(name, window, cx));
-        }
         let subscriptions = vec![
             cx.subscribe_in(
                 &composer,
@@ -156,13 +148,15 @@ impl WorkspaceView {
                     }
                 },
             ),
-            // Enter, or leaving the field, renames; Esc cancels.
+            // Enter renames; Esc, or leaving the field, cancels, so only
+            // Enter sends a name.
             cx.subscribe_in(
                 &rename,
                 window,
                 |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
-                        this.commit_rename(window, cx)
+                    InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
+                    InputEvent::Blur if this.model.renaming().is_some() => {
+                        this.cancel_rename(window, cx)
                     }
                     _ => {}
                 },
@@ -261,7 +255,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// The text of the rename field (for tests and dev tools).
+    /// The name in the rename field as typed so far.
     pub fn rename_text(&self, cx: &gpui::App) -> String {
         self.rename.read(cx).value().to_string()
     }
@@ -300,7 +294,7 @@ impl WorkspaceView {
 
     /// F2: rename what is selected, if it has a name to change.
     fn rename_selected(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(target) = self.model.rename_selection() {
+        if let Some(target) = self.model.selected_target() {
             self.start_rename(target, window, cx);
         }
     }
@@ -624,7 +618,9 @@ fn sidebar_row(
                 );
             // "No project" is not a project: nothing to rename.
             match group.project_id() {
-                Some(id) => row.context_menu(rename_menu(view, RenameTarget::Project(id))),
+                Some(id) => {
+                    row.context_menu(rename_menu(view, RenameTarget::Project(id), drafting))
+                }
                 None => row,
             }
         }
@@ -638,7 +634,7 @@ fn sidebar_row(
             .selected(selected)
             .when(renaming, |row| row.editor(rename_field(rename, &title, cx)))
             .on_click(cx.listener(move |this, _, window, cx| this.select_thread(id, window, cx)))
-            .context_menu(rename_menu(view, RenameTarget::Thread(id))),
+            .context_menu(rename_menu(view, RenameTarget::Thread(id), selected)),
     }
 }
 
@@ -656,16 +652,18 @@ fn rename_field(rename: &Entity<InputState>, name: &str, cx: &gpui::App) -> impl
         ))
 }
 
-/// A sidebar row's context menu: Rename, with F2 as its key.
+/// A sidebar row's context menu: Rename. F2 shows as its key only on the
+/// row that is `selected`, the one F2 acts on.
 fn rename_menu(
     view: WeakEntity<WorkspaceView>,
     target: RenameTarget,
+    selected: bool,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _, _| {
         let view = view.clone();
         menu.item(
             PopupMenuItem::new(RENAME_ITEM)
-                .action(Box::new(Rename))
+                .when(selected, |item| item.action(Box::new(Rename)))
                 .on_click(move |_, window, cx| {
                     // The view may be gone by the time the menu is used.
                     let _ = view.update(cx, |this, cx| this.start_rename(target, window, cx));
