@@ -1,11 +1,13 @@
 //! The one place domain types meet wire types: commands arrive as
 //! [`WireCommand`], and what clients show leaves as [`WireProject`] and
-//! [`WireThread`] rows. The protocol crate knows nothing of the domain, and
-//! the domain nothing of the protocol.
+//! [`WireThread`] rows and settings with their problems. The protocol crate
+//! knows nothing of the domain, and the domain nothing of the protocol.
 
 use oneiric_core::{Command, Project, ProjectId, Thread, ThreadId};
 use oneiric_engine::Change;
+use oneiric_protocol::settings::SettingsProblem;
 use oneiric_protocol::{ServerMessage, WireCommand, WireProject, WireThread};
+use oneiric_settings::{Loaded, Problem};
 
 pub(crate) fn command(command: WireCommand) -> Command {
     match command {
@@ -62,6 +64,25 @@ pub(crate) fn change(change: &Change) -> ServerMessage {
             seq: *seq,
             thread: thread(row),
         },
+    }
+}
+
+pub(crate) fn settings(loaded: &Loaded) -> ServerMessage {
+    ServerMessage::Settings {
+        settings: loaded.settings.clone(),
+        problems: loaded.problems.iter().map(problem).collect(),
+        version: loaded.version.clone(),
+    }
+}
+
+fn problem(problem: &Problem) -> SettingsProblem {
+    let key = match problem {
+        Problem::Invalid { key, .. } => Some(key.clone()),
+        Problem::Unreadable(_) | Problem::Syntax(_) | Problem::NotWatched(_) => None,
+    };
+    SettingsProblem {
+        key,
+        message: problem.to_string(),
     }
 }
 
@@ -143,5 +164,27 @@ mod tests {
                 project_id: Some(ProjectId::new(2)),
             }
         );
+    }
+
+    #[test]
+    fn a_problem_names_its_setting_when_it_has_one() {
+        let loaded = Loaded {
+            settings: Default::default(),
+            version: String::new(),
+            problems: vec![
+                Problem::Invalid {
+                    key: "log.level".into(),
+                    message: "unknown variant".into(),
+                },
+                Problem::Syntax("expected `}` on line 2 column 1".into()),
+            ],
+        };
+        let ServerMessage::Settings { problems, .. } = settings(&loaded) else {
+            panic!("not settings");
+        };
+        assert_eq!(problems[0].key.as_deref(), Some("log.level"));
+        assert_eq!(problems[0].message, loaded.problems[0].to_string());
+        assert_eq!(problems[1].key, None);
+        assert!(problems[1].message.contains("line 2"));
     }
 }

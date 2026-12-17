@@ -52,6 +52,8 @@ pub struct Spawn {
     args: Vec<OsString>,
     output: Output,
     current_dir: Option<PathBuf>,
+    /// Environment changes: a value to set, or `None` to remove.
+    env: Vec<(OsString, Option<OsString>)>,
     kind: Kind,
 }
 
@@ -95,6 +97,7 @@ impl Spawn {
             args: Vec::new(),
             output: Output::Null,
             current_dir: None,
+            env: Vec::new(),
             kind,
         }
     }
@@ -123,6 +126,29 @@ impl Spawn {
         self
     }
 
+    /// Set an environment variable for the process. Not for
+    /// [`Spawn::daemon`], which inherits the caller's environment as it is.
+    pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.env.push((key.into(), Some(value.into())));
+        self
+    }
+
+    /// Remove an environment variable for the process. Not for
+    /// [`Spawn::daemon`].
+    pub fn env_remove(mut self, key: impl Into<OsString>) -> Self {
+        self.env.push((key.into(), None));
+        self
+    }
+
+    fn apply_env(&self, command: &mut std::process::Command) {
+        for (key, value) in &self.env {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+    }
+
     /// Start the process.
     #[allow(clippy::disallowed_methods)] // this crate is the sanctioned place
     pub fn start(self) -> io::Result<Child> {
@@ -134,6 +160,7 @@ impl Spawn {
         if let Some(dir) = &self.current_dir {
             command.current_dir(dir);
         }
+        self.apply_env(&mut command);
         match &self.output {
             Output::Null => {
                 command.stdout(Stdio::null()).stderr(Stdio::null());
@@ -166,6 +193,12 @@ impl Spawn {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a daemon inherits no handles, so it cannot be given an output file; pass it a log path instead",
+            ));
+        }
+        if !self.env.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a daemon inherits the environment as it is; pass it options instead",
             ));
         }
         #[cfg(windows)]
@@ -222,6 +255,7 @@ impl Spawn {
         if let Some(dir) = &self.current_dir {
             command.current_dir(dir);
         }
+        self.apply_env(&mut command);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -576,6 +610,40 @@ mod tests {
         assert!(!finished.success());
         assert!(String::from_utf8_lossy(&finished.stdout).contains("out"));
         assert!(String::from_utf8_lossy(&finished.stderr).contains("err"));
+    }
+
+    fn print_env(key: &str) -> Spawn {
+        if cfg!(windows) {
+            // `set` prints every variable starting with the name, or fails.
+            Spawn::background("cmd").args(["/C", "set", key])
+        } else {
+            Spawn::background("sh").args(["-c", &format!("echo ${{{key}-unset}}")])
+        }
+    }
+
+    #[test]
+    fn the_environment_can_be_set_and_removed() {
+        let key = "ONEIRIC_PROCESS_TEST_VAR";
+        let set = print_env(key).env(key, "on").run().unwrap();
+        assert!(
+            String::from_utf8_lossy(&set.stdout).contains("on"),
+            "{set:?}"
+        );
+        let removed = print_env(key).env(key, "on").env_remove(key).run().unwrap();
+        assert!(
+            !String::from_utf8_lossy(&removed.stdout).contains("on"),
+            "{removed:?}"
+        );
+    }
+
+    #[test]
+    fn a_daemon_takes_no_environment_changes() {
+        let err = sleeper(1).env("A", "B").start();
+        assert!(err.is_ok(), "a background process takes them");
+        err.unwrap().kill().unwrap();
+        let program = if cfg!(windows) { "ping" } else { "sleep" };
+        let err = Spawn::daemon(program).env_remove("A").start().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

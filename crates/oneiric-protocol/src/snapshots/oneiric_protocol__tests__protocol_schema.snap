@@ -1,5 +1,6 @@
 ---
 source: crates/oneiric-protocol/src/lib.rs
+assertion_line: 213
 expression: json_schema()
 ---
 {
@@ -165,6 +166,52 @@ expression: json_schema()
           "command"
         ],
         "type": "object"
+      },
+      {
+        "description": "Send the settings now and whenever they change. Sending it again\nsends them again.",
+        "properties": {
+          "type": {
+            "const": "watch_settings",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Set one setting in the daemon's settings file. The reply is\n`accepted`, `rejected` (no such setting, a value it cannot take, a\nfile that changed since `expected_version` or that must be fixed by\nhand) or `failed` (the file could not be written).",
+        "properties": {
+          "expected_version": {
+            "description": "The `version` of the settings the client saw; `None` writes\nwhatever the file now holds.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "description": "The setting, as a dotted path (`log.level`).",
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "write_setting",
+            "type": "string"
+          },
+          "value": true
+        },
+        "required": [
+          "type",
+          "request_id",
+          "key",
+          "value"
+        ],
+        "type": "object"
       }
     ],
     "title": "ClientMessage"
@@ -172,6 +219,61 @@ expression: json_schema()
   "protocol_version": 1,
   "server_message": {
     "$defs": {
+      "LogLevel": {
+        "description": "How much the daemon logs, least to most.",
+        "enum": [
+          "error",
+          "warn",
+          "info",
+          "debug",
+          "trace"
+        ],
+        "type": "string"
+      },
+      "LogSettings": {
+        "properties": {
+          "level": {
+            "$ref": "#/$defs/LogLevel",
+            "default": "info",
+            "description": "The most detailed records the daemon logs. `RUST_LOG`, when set,\nwins over this.",
+            "x-oneiric-scope": "machine"
+          }
+        },
+        "type": "object"
+      },
+      "Settings": {
+        "description": "Every setting, as all layers add up to.",
+        "properties": {
+          "log": {
+            "$ref": "#/$defs/LogSettings",
+            "default": {
+              "level": "info"
+            },
+            "description": "The daemon's log."
+          }
+        },
+        "type": "object"
+      },
+      "SettingsProblem": {
+        "description": "Something in the settings file that could not be used.",
+        "properties": {
+          "key": {
+            "description": "The setting it concerns, as a dotted path (`log.level`); `None` when\nit concerns the whole file.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "What is wrong and what the daemon does instead, for people.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "type": "object"
+      },
       "WireProject": {
         "description": "A project as clients show it.",
         "properties": {
@@ -273,7 +375,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "The command was committed.",
+        "description": "The command was committed (or the setting written).",
         "properties": {
           "request_id": {
             "format": "uint64",
@@ -292,7 +394,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "The command broke a rule (an empty title, an unknown thread, a\nfolder that is already a project) and nothing was committed.\n`reason` is the rule's own message.",
+        "description": "The command broke a rule (an empty title, an unknown thread, a\nfolder that is already a project) and nothing was committed, or the\nsetting was refused and the file left as it was. `reason` is the\nrule's own message.",
         "properties": {
           "reason": {
             "type": "string"
@@ -315,7 +417,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "The daemon could not commit the command (its state refused the\nwrite); nothing was committed, and sending it again may work.",
+        "description": "The daemon could not commit the command (its state refused the\nwrite) or write the settings file; nothing changed, and sending it\nagain may work.",
         "properties": {
           "reason": {
             "type": "string"
@@ -413,6 +515,35 @@ expression: json_schema()
           "type",
           "seq",
           "thread"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The daemon's settings as they now are, and what in its settings file\ncould not be used (each such setting has its default, or, when the\nwhole file could not be used, every setting is as it last was).",
+        "properties": {
+          "problems": {
+            "items": {
+              "$ref": "#/$defs/SettingsProblem"
+            },
+            "type": "array"
+          },
+          "settings": {
+            "$ref": "#/$defs/Settings"
+          },
+          "type": {
+            "const": "settings",
+            "type": "string"
+          },
+          "version": {
+            "description": "Which contents of the settings file these are; a write names it\nas its `expected_version`. Empty when there is no file.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "settings",
+          "problems",
+          "version"
         ],
         "type": "object"
       },

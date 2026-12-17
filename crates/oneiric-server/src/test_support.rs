@@ -1,7 +1,8 @@
 //! An in-process daemon for tests in this and other crates, behind the
 //! `test-support` feature: enable it only from `[dev-dependencies]` (or
 //! another crate's `test-support` feature), never in a shipped build. It
-//! wires the engine and the server as `oneiricd` does.
+//! wires the engine and the server as `oneiricd` does, with a settings
+//! file of its own in a temporary directory ([`TestDaemon::settings_file`]).
 
 // Tests may panic on setup failure; that is the point of a test helper.
 #![allow(clippy::expect_used)]
@@ -12,6 +13,7 @@ use std::net::SocketAddr;
 
 use oneiric_core::Timestamp;
 use oneiric_engine::Clock;
+use oneiric_settings::Watched;
 use oneiric_store::Store;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -37,6 +39,9 @@ pub struct TestDaemon {
     dir: Option<tempfile::TempDir>,
     /// Which database file in `dir` is current; a wipe moves to the next.
     generation: u32,
+    /// Holds the settings file; kept across restarts.
+    config: tempfile::TempDir,
+    settings: Watched,
 }
 
 struct Running {
@@ -53,11 +58,15 @@ impl TestDaemon {
     pub async fn start_with(store: Store) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
+        let config = tempfile::tempdir().expect("temporary directory");
+        let settings = Watched::start(config.path().join(oneiric_settings::FILE_NAME));
         Self {
             addr,
-            running: Running::serve(listener, store),
+            running: Running::serve(listener, store, crate::DaemonSettings::of(&settings)),
             dir: None,
             generation: 0,
+            config,
+            settings,
         }
     }
 
@@ -72,6 +81,12 @@ impl TestDaemon {
 
     pub fn url(&self) -> String {
         format!("ws://{}/ws", self.addr)
+    }
+
+    /// The daemon's `settings.json` (absent until a test writes it). The
+    /// daemon follows changes to it, as `oneiricd` does.
+    pub fn settings_file(&self) -> std::path::PathBuf {
+        self.config.path().join(oneiric_settings::FILE_NAME)
     }
 
     /// Stop the daemon (closing every connection) and start it again on the
@@ -97,12 +112,12 @@ impl TestDaemon {
     async fn run_again(&mut self, store: Store) {
         self.running.stop().await;
         let listener = TcpListener::bind(self.addr).await.expect("bind again");
-        self.running = Running::serve(listener, store);
+        self.running = Running::serve(listener, store, crate::DaemonSettings::of(&self.settings));
     }
 }
 
 impl Running {
-    fn serve(listener: TcpListener, store: Store) -> Self {
+    fn serve(listener: TcpListener, store: Store, settings: crate::DaemonSettings) -> Self {
         let engine = oneiric_engine::spawn(store, FixedClock(Timestamp::from_millis(1_000)))
             .expect("engine");
         let (stop, stopped) = oneshot::channel::<()>();
@@ -110,7 +125,7 @@ impl Running {
             let shutdown = async move {
                 let _ = stopped.await;
             };
-            let _ = crate::serve_until(listener, engine, shutdown).await;
+            let _ = crate::serve_until(listener, engine, settings, shutdown).await;
         });
         Self {
             task,

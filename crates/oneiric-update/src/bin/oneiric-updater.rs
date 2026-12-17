@@ -133,6 +133,10 @@ struct ApplyArgs {
     /// The daemon's state directory.
     #[arg(long, value_name = "DIR", value_parser = absolute)]
     state_dir: PathBuf,
+    /// The directory holding the daemon's `settings.json` [default: the
+    /// daemon's].
+    #[arg(long, value_name = "DIR", value_parser = absolute)]
+    config_dir: Option<PathBuf>,
     /// The address the new daemon listens on [default: the daemon's].
     #[arg(long, value_name = "ADDR")]
     listen: Option<String>,
@@ -406,6 +410,7 @@ fn apply_cmd(args: ApplyArgs) -> anyhow::Result<ExitCode> {
         to,
         old_daemon_pid: args.wait_pid,
         state_dir: args.state_dir,
+        config_dir: args.config_dir,
         listen: args.listen,
         exit_timeout: args.exit_timeout,
         ready_timeout: args.ready_timeout,

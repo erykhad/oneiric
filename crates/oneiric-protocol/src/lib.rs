@@ -36,6 +36,13 @@
 //! was committed (its engine stopped), it closes the connection instead of
 //! replying; the client learns the truth from the log when it resumes.
 //!
+//! A client that sends [`ClientMessage::WatchSettings`] gets the daemon's
+//! settings ([`ServerMessage::Settings`]) at once and again whenever they
+//! change, for as long as the connection lasts. It changes one with
+//! [`ClientMessage::WriteSetting`], naming the settings version it saw; the
+//! daemon edits its settings file, keeping everything else in it as it was,
+//! and replies like it replies to a command.
+//!
 //! Changes are additive within a [`PROTOCOL_VERSION`]; anything else bumps it.
 //! Version 1 is unreleased and may still change incompatibly.
 //! The JSON Schema from [`json_schema`] is the contract for non-Rust clients
@@ -43,6 +50,8 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+pub mod settings;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -66,6 +75,22 @@ pub enum ClientMessage {
         request_id: u64,
         command: WireCommand,
     },
+    /// Send the settings now and whenever they change. Sending it again
+    /// sends them again.
+    WatchSettings,
+    /// Set one setting in the daemon's settings file. The reply is
+    /// `accepted`, `rejected` (no such setting, a value it cannot take, a
+    /// file that changed since `expected_version` or that must be fixed by
+    /// hand) or `failed` (the file could not be written).
+    WriteSetting {
+        request_id: u64,
+        /// The setting, as a dotted path (`log.level`).
+        key: String,
+        value: serde_json::Value,
+        /// The `version` of the settings the client saw; `None` writes
+        /// whatever the file now holds.
+        expected_version: Option<String>,
+    },
 }
 
 /// Messages the daemon sends to a client.
@@ -81,14 +106,16 @@ pub enum ServerMessage {
         /// state; a snapshot follows.
         reset: bool,
     },
-    /// The command was committed.
+    /// The command was committed (or the setting written).
     Accepted { request_id: u64 },
     /// The command broke a rule (an empty title, an unknown thread, a
-    /// folder that is already a project) and nothing was committed.
-    /// `reason` is the rule's own message.
+    /// folder that is already a project) and nothing was committed, or the
+    /// setting was refused and the file left as it was. `reason` is the
+    /// rule's own message.
     Rejected { request_id: u64, reason: String },
     /// The daemon could not commit the command (its state refused the
-    /// write); nothing was committed, and sending it again may work.
+    /// write) or write the settings file; nothing changed, and sending it
+    /// again may work.
     Failed { request_id: u64, reason: String },
     /// Every project, in creation order, and every thread, most recently
     /// changed first, as of the event at `seq`: it replaces whatever the
@@ -104,6 +131,16 @@ pub enum ServerMessage {
     /// One thread as it is after the event at `seq`, its latest change: its
     /// row, new or not, moves to the top of the threads.
     ThreadUpserted { seq: u64, thread: WireThread },
+    /// The daemon's settings as they now are, and what in its settings file
+    /// could not be used (each such setting has its default, or, when the
+    /// whole file could not be used, every setting is as it last was).
+    Settings {
+        settings: settings::Settings,
+        problems: Vec<settings::SettingsProblem>,
+        /// Which contents of the settings file these are; a write names it
+        /// as its `expected_version`. Empty when there is no file.
+        version: String,
+    },
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },
 }

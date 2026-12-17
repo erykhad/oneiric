@@ -18,6 +18,7 @@ pub fn state_db(state_dir: &Path) -> PathBuf {
 /// `oneiricd`'s long option names, without the leading `--`.
 pub mod flag {
     pub const STATE_DIR: &str = "state-dir";
+    pub const CONFIG_DIR: &str = "config-dir";
     pub const LISTEN: &str = "listen";
     pub const LOG_FILE: &str = "log-file";
     pub const TRIAL_DIR: &str = "trial-dir";
@@ -29,6 +30,8 @@ pub mod flag {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonLaunch {
     pub state_dir: PathBuf,
+    /// The directory holding `settings.json`, if not the daemon's default.
+    pub config_dir: Option<PathBuf>,
     /// The address, if not the default.
     pub listen: Option<String>,
     /// Where the daemon appends its log, instead of stderr (the updater
@@ -63,6 +66,9 @@ impl DaemonLaunch {
             args.push(value);
         };
         push(flag::STATE_DIR, self.state_dir.clone().into());
+        if let Some(config_dir) = &self.config_dir {
+            push(flag::CONFIG_DIR, config_dir.clone().into());
+        }
         if let Some(listen) = &self.listen {
             push(flag::LISTEN, listen.into());
         }
@@ -83,9 +89,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_normal_launch_names_its_state_address_and_log() {
+    fn a_normal_launch_names_its_state_config_address_and_log() {
         let launch = DaemonLaunch {
             state_dir: PathBuf::from("s"),
+            config_dir: Some(PathBuf::from("c")),
             listen: Some("127.0.0.1:1".into()),
             log_file: Some(PathBuf::from("d.log")),
             trial: None,
@@ -95,6 +102,8 @@ mod tests {
             [
                 "--state-dir",
                 "s",
+                "--config-dir",
+                "c",
                 "--listen",
                 "127.0.0.1:1",
                 "--log-file",
@@ -109,6 +118,7 @@ mod tests {
     fn a_trial_launch_names_its_directory_update_and_run() {
         let launch = DaemonLaunch {
             state_dir: PathBuf::from("s"),
+            config_dir: None,
             listen: None,
             log_file: None,
             trial: Some(TrialLaunch {

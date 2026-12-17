@@ -49,6 +49,18 @@ pub fn per_user_state_dir() -> Option<PathBuf> {
     dirs::data_local_dir().map(|base| base.join("oneiric").join("state"))
 }
 
+/// Where an installed build keeps the daemon's `settings.json`: the per-user
+/// config directory, apart from the state (see `docs/adr/0006-settings.md`).
+///
+/// - Windows: `%APPDATA%\oneiric` (the Roaming AppData known folder)
+/// - macOS: `~/Library/Application Support/oneiric`
+/// - elsewhere: `$XDG_CONFIG_HOME/oneiric` or `~/.config/oneiric`
+///
+/// `None` if the system names no such directory.
+pub fn per_user_config_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|base| base.join("oneiric"))
+}
+
 /// Write `bytes` to `path` so readers see the old or the new contents, never
 /// a mix: write a sibling temp file, flush it to disk, rename it over `path`.
 /// Retries briefly, because on Windows a reader holding the file open makes

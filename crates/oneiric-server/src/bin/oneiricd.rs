@@ -25,6 +25,14 @@
 //! reports ready. Without a commit in time it exits with an error so the
 //! updater can roll back. See `oneiric_update::apply`.
 //!
+//! Settings come from `settings.json` in the config directory
+//! (`--config-dir`; by default `%APPDATA%\oneiric` on Windows for an
+//! installed build and `.dev` for a development build; see
+//! `oneiric_settings`). The daemon reads it at start and again whenever it
+//! changes, and logs at `log.level` unless `RUST_LOG` is set. A change that
+//! leaves the file unusable keeps the last good settings; every problem is
+//! logged as a warning.
+//!
 //! With `--log-file` the daemon writes its log there (appending) instead of
 //! to stderr; the updater starts daemons that way, with no inherited
 //! handles at all.
@@ -43,8 +51,13 @@ use oneiric_install::custody::{self, CustodyError, DbLock, Fence, RealTime, Role
 use oneiric_install::launch::{self, TrialLaunch, flag};
 use oneiric_install::run::RunToken;
 use oneiric_install::trial::{Ready, TRIAL_COMMIT_TIMEOUT, TrialDir};
+use oneiric_protocol::settings::LogLevel;
+use oneiric_settings::{Loaded, Watched};
 use oneiric_store::Store;
 use tokio::net::TcpListener;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Registry, reload};
 
 /// The oneiric daemon.
 #[derive(Debug, Parser)]
@@ -56,6 +69,10 @@ struct Args {
     /// for a development build]
     #[arg(long = flag::STATE_DIR, value_name = "DIR")]
     state_dir: Option<PathBuf>,
+    /// The directory holding `settings.json` [default: the per-user config
+    /// directory for an installed build, `.dev` for a development build]
+    #[arg(long = flag::CONFIG_DIR, value_name = "DIR")]
+    config_dir: Option<PathBuf>,
     /// Append the log to this file instead of writing it to stderr.
     #[arg(long = flag::LOG_FILE, value_name = "FILE")]
     log_file: Option<PathBuf>,
@@ -96,24 +113,62 @@ impl Args {
     }
 }
 
+/// Whether this binary runs from an install root.
+fn installed() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| oneiric_install::install_root_of(&exe))
+        .is_some()
+}
+
 /// The state directory when none is given: per-user for an installed
 /// build, `.dev` for a development build.
 fn default_state_dir() -> PathBuf {
-    let installed = std::env::current_exe()
-        .ok()
-        .and_then(|exe| oneiric_install::install_root_of(&exe))
-        .is_some();
-    if installed && let Some(dir) = oneiric_install::per_user_state_dir() {
+    if installed()
+        && let Some(dir) = oneiric_install::per_user_state_dir()
+    {
         return dir;
     }
     PathBuf::from(".dev")
 }
 
-/// Log to `log_file` if given, else to stderr. Panics are logged too, so a
-/// daemon without a console still leaves a trace.
-fn init_logging(log_file: Option<&Path>) -> anyhow::Result<()> {
-    let filter =
-        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+/// The config directory when none is given: per-user for an installed
+/// build, `.dev` for a development build.
+fn default_config_dir() -> PathBuf {
+    if installed()
+        && let Some(dir) = oneiric_install::per_user_config_dir()
+    {
+        return dir;
+    }
+    PathBuf::from(".dev")
+}
+
+/// Sets what the log shows as the settings change, unless `RUST_LOG`
+/// chose it.
+struct LogLevelControl {
+    /// `None` when `RUST_LOG` chose the filter.
+    handle: Option<reload::Handle<EnvFilter, Registry>>,
+}
+
+impl LogLevelControl {
+    fn set(&self, level: LogLevel) {
+        if let Some(handle) = &self.handle
+            && let Err(err) = handle.reload(EnvFilter::new(level.as_str()))
+        {
+            tracing::warn!("cannot change the log level: {err}");
+        }
+    }
+}
+
+/// Log to `log_file` if given, else to stdout, showing what `RUST_LOG`
+/// asks for when it is set and valid, else `level`. Panics are logged too,
+/// so a daemon without a console still leaves a trace.
+fn init_logging(log_file: Option<&Path>, level: LogLevel) -> anyhow::Result<LogLevelControl> {
+    let from_env = EnvFilter::try_from_default_env().ok();
+    let env_chose = from_env.is_some();
+    let filter = from_env.unwrap_or_else(|| EnvFilter::new(level.as_str()));
+    let (filter, handle) = reload::Layer::new(filter);
+    let registry = tracing_subscriber::registry().with(filter);
     match log_file {
         Some(path) => {
             let file = OpenOptions::new()
@@ -121,20 +176,45 @@ fn init_logging(log_file: Option<&Path>) -> anyhow::Result<()> {
                 .append(true)
                 .open(path)
                 .with_context(|| format!("opening log file {}", path.display()))?;
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_ansi(false)
-                .with_writer(Mutex::new(file))
+            registry
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_writer(Mutex::new(file)),
+                )
                 .init();
         }
-        None => tracing_subscriber::fmt().with_env_filter(filter).init(),
+        None => registry.with(tracing_subscriber::fmt::layer()).init(),
     }
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         tracing::error!("panic: {info}");
         default_hook(info);
     }));
-    Ok(())
+    Ok(LogLevelControl {
+        handle: (!env_chose).then_some(handle),
+    })
+}
+
+/// Act on the settings as they now are: report their problems and set the
+/// log level.
+fn settings_changed(loaded: &Loaded, file: &Path, log: &LogLevelControl) {
+    for problem in &loaded.problems {
+        tracing::warn!(file = %file.display(), "settings: {problem}");
+    }
+    log.set(loaded.settings.log.level);
+    tracing::debug!(file = %file.display(), "settings loaded");
+}
+
+/// Follow the settings file for as long as the daemon runs.
+fn follow_settings(settings: &Watched, file: PathBuf, log: LogLevelControl) {
+    let mut changes = settings.subscribe();
+    tokio::spawn(async move {
+        while changes.changed().await.is_ok() {
+            let loaded = changes.borrow_and_update().clone();
+            settings_changed(&loaded, &file, &log);
+        }
+    });
 }
 
 /// Report readiness to the updater, then wait for it to commit this run
@@ -179,10 +259,21 @@ fn main() -> ExitCode {
             };
         }
     };
-    if let Err(err) = init_logging(args.log_file.as_deref()) {
-        eprintln!("oneiricd: {err:#}");
-        return ExitCode::FAILURE;
-    }
+    let config_dir = args.config_dir.clone().unwrap_or_else(default_config_dir);
+    // So it can be watched before there is a file; if this fails, watching
+    // fails too and says so.
+    let _ = std::fs::create_dir_all(&config_dir);
+    let settings_file = config_dir.join(oneiric_settings::FILE_NAME);
+    let settings = Watched::start(settings_file.clone());
+    let loaded = settings.current();
+    let log = match init_logging(args.log_file.as_deref(), loaded.settings.log.level) {
+        Ok(log) => log,
+        Err(err) => {
+            eprintln!("oneiricd: {err:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    settings_changed(&loaded, &settings_file, &log);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -193,7 +284,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(args)) {
+    let daemon = async {
+        follow_settings(&settings, settings_file, log);
+        run(args, oneiric_server::DaemonSettings::of(&settings)).await
+    };
+    match runtime.block_on(daemon) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!("{err:#}");
@@ -203,7 +298,7 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(args: Args) -> anyhow::Result<()> {
+async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Result<()> {
     if !args.listen.ip().is_loopback() {
         tracing::warn!(
             listen = %args.listen,
@@ -235,7 +330,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         hold_trial_gate(trial, addr, timeout).await?;
     }
     tracing::info!(%addr, state = %state_dir.display(), "oneiricd listening");
-    oneiric_server::serve(listener, engine).await?;
+    oneiric_server::serve(listener, engine, settings).await?;
     Ok(())
 }
 
@@ -313,6 +408,7 @@ mod tests {
     fn the_command_line_takes_every_launch_the_updater_makes() {
         let mut launch = DaemonLaunch {
             state_dir: PathBuf::from("state"),
+            config_dir: Some(PathBuf::from("config")),
             listen: Some("127.0.0.1:1".into()),
             log_file: Some(PathBuf::from("d.log")),
             trial: None,
@@ -323,6 +419,7 @@ mod tests {
         };
         let normal = parse(&launch);
         assert_eq!(normal.state_dir, Some(launch.state_dir.clone()));
+        assert_eq!(normal.config_dir, launch.config_dir);
         assert_eq!(normal.listen.to_string(), "127.0.0.1:1");
         assert_eq!(normal.log_file, launch.log_file);
         assert!(normal.trial().is_none());
