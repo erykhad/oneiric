@@ -3,7 +3,10 @@
 - **Daemon (`oneiricd`)**: the process that owns all execution and state.
 - **Client**: anything that speaks the protocol to the daemon (desktop app, iOS
   app, tests). Clients render data; they do not decide.
-- **Thread**: one conversation with a coding agent, with its own history.
+- **Project**: a folder on the daemon's machine that threads work in,
+  known by its absolute root path; one project per folder.
+- **Thread**: one conversation with a coding agent, with its own history. It
+  belongs to one project or to none.
 - **Turn**: one prompt to a provider and everything it produces until it ends.
 - **Provider**: a coding agent backend (Claude Code, Codex, an ACP agent).
 - **Adapter**: code that maps one provider's protocol onto canonical provider events.
@@ -17,19 +20,28 @@
 - **Log id**: identity of one event log, fixed when its database is created. A
   seq means something only together with its log id.
 - **Resume**: reconnecting with the log id and last seq seen so the daemon
-  sends each thread that changed since, once.
+  sends each project and thread that changed since, once.
 - **Reset**: the daemon's answer to a resume point outside its log; the client
-  discards its state and receives the whole thread list again.
-- **Thread list / row**: what the daemon sends clients to show: every thread
-  (`thread_list`) and each thread as it changes (`thread_upserted`). Clients
-  render rows; they never fold events.
+  discards its state and receives a snapshot again.
+- **Snapshot (protocol) / row**: what the daemon sends clients to show:
+  every project and thread (`snapshot`), then each one as it changes
+  (`project_upserted`, `thread_upserted`). Clients render rows; they never
+  fold events. Not a database snapshot.
 - **Replay provider**: a fake provider that replays a recorded transcript.
 - **Golden transcript**: a recorded protocol exchange that every client's tests replay.
-- **Thread list event**: what the thread list view emits (`ThreadListEvent`,
+- **Workspace**: the desktop window's three panes (`WorkspaceView` over
+  `WorkspaceModel`): the sidebar of projects and threads, the centre, and
+  the right pane.
+- **Group**: a project's threads in the sidebar, or the threads in no
+  project; it collapses as one.
+- **Draft**: a new thread being written in the centre pane for a group,
+  not yet sent; the composer creates it.
+- **Workspace event**: what the workspace view emits (`WorkspaceEvent`,
   GPUI's `EventEmitter`) instead of talking to the daemon; the root view
   subscribes and forwards `Submit` to its connection thread.
-- **Root view (`AppView`)**: the desktop window's top view; owns the thread
-  list, the connection's command sender, the subscription and the update task.
+- **Root view (`AppView`)**: the desktop window's top view; owns the
+  workspace, the connection's command sender, the subscription and the
+  update task.
 - **Selector**: the stable name of an element a user can act on
   (`new-thread-button`); tests and the automation surface find elements by
   it, and it is the element's accessibility id (UIA `AutomationId`).
@@ -52,8 +64,9 @@
   serves no one until the update is committed.
 - **Rollback**: restoring the pre-update database snapshot and starting the
   previous version again after a failed trial.
-- **Snapshot**: the copy of the database an update takes before its trial,
-  valid only while that update is pending.
+- **Database snapshot**: the copy of the database an update takes before
+  its trial, valid only while that update is pending. Not the protocol's
+  `snapshot` message.
 - **Database lock**: the OS file lock on `state.sqlite.lock`, held by every
   running daemon and by the updater while it snapshots or restores. Holding
   it proves no daemon uses the state.

@@ -8,13 +8,16 @@
 //!   to coding agents, on 127.0.0.1 only.
 //! - [`registry`]: where each tagged element was laid out, which the driver
 //!   reads; the driver installs it as `oneiric-ui`'s layout observer.
+//! - [`brand`]: the Windows app icon, rendered from the logo's SVG.
 //! - `oneiric-dev` (binary): the desktop app with the control surface
-//!   started. `just dev` runs it.
+//!   started. `just dev` runs it. `brand-icon` (binary) writes the icon.
 //!
 //! In builds without debug assertions the crate is empty and `oneiric-dev`
 //! refuses to run, so a release build of the whole workspace still works but
 //! cannot contain the control surface.
 
+#[cfg(debug_assertions)]
+pub mod brand;
 #[cfg(debug_assertions)]
 pub mod driver;
 #[cfg(debug_assertions)]

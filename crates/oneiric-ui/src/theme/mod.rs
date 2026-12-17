@@ -120,8 +120,15 @@ colour_tokens! {
         element_background,
         /// A selected row, an active pill tab, a secondary button.
         element_selected,
-        /// Hover, the highlighted palette option.
+        /// Hover on a tinted control (a secondary button), never on a row.
         element_hover,
+        /// Hover on a transparent element: a list row, a palette option, an
+        /// inactive tab (Zed's name). The same value as
+        /// `element_background`, a step below `element_selected`.
+        ghost_element_hover,
+        /// The palette option the keyboard has highlighted, on the
+        /// palette's raised surface.
+        option_highlighted,
         /// A primary (filled) button.
         element_filled,
         /// A switch that is off, a quote rule.
@@ -335,6 +342,18 @@ mod tests {
         assert_eq!(hex(colors.scrim), "#0a0a0c80");
     }
 
+    /// Hover is two tokens, as the design canvas draws it: rows and palette
+    /// options a step below the selected fill, tinted controls a step above.
+    #[test]
+    fn hover_tokens_are_the_canvas_values() {
+        let colors = bundled_colors();
+        assert_eq!(hex(colors.ghost_element_hover), "#26272a");
+        assert_eq!(colors.ghost_element_hover, colors.element_background);
+        assert_eq!(hex(colors.element_selected), "#2a2b2f");
+        assert_eq!(hex(colors.option_highlighted), "#2d2e32");
+        assert_eq!(hex(colors.element_hover), "#303135");
+    }
+
     #[test]
     fn token_names_are_unique() {
         let tokens = bundled_colors().tokens();
@@ -470,7 +489,7 @@ mod tests {
                 ),
                 ("secondary", theme.secondary, colors.element_selected),
                 ("popover", theme.popover, colors.surface_raised),
-                ("list.hover", theme.list_hover, colors.element_hover),
+                ("list.hover", theme.list_hover, colors.ghost_element_hover),
                 (
                     "list.active.border",
                     theme.list_active_border,

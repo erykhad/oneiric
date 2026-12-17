@@ -1,22 +1,33 @@
 //! Wire protocol between `oneiricd` and its clients (desktop, iOS, tests).
 //!
 //! Messages are JSON text frames tagged by `type`. The daemon sends what
-//! clients show, as data: the thread list ([`ServerMessage::ThreadList`])
-//! and each thread as it changes ([`ServerMessage::ThreadUpserted`]).
+//! clients show, as data (rows): every project and thread
+//! ([`ServerMessage::Snapshot`]), then each one as it changes
+//! ([`ServerMessage::ProjectUpserted`], [`ServerMessage::ThreadUpserted`]).
 //! Clients render rows; they never interpret the daemon's events.
+//!
+//! A project is a folder on the daemon's machine; a thread belongs to one
+//! project or to none (`project_id: null`). Projects are in creation order
+//! (ascending `project_id`): an upserted project keeps its place, and a new
+//! one goes last. Threads are most recently changed first: a client moves
+//! each upserted thread to the top. A client that starts from a snapshot or
+//! resumes gets a thread's project before the thread. A client that asks
+//! for live changes only (`resume_after: null`) gets no row from before it
+//! connected, so a thread may name a project it has not seen.
 //!
 //! Every change carries the sequence number of the event that made it,
 //! within an event log, and every log has an id. A client that reconnects
 //! sends the log id and the last sequence it saw in [`ClientMessage::Hello`];
-//! the daemon sends each thread that changed since, once, as it is now,
-//! oldest change first (or the whole list, when that is no larger). The
-//! list is most recently changed first, and a client moves each upserted
-//! row to the top, so a resumed client ends with the order a fresh one
-//! gets.
-//! A client that starts fresh gets the whole list. If the resume point does
+//! the daemon sends each project and thread that changed since, once, as it
+//! is now, oldest change first, so a resumed client ends with the order a
+//! fresh one gets. A snapshot comes instead when that would be no larger,
+//! or when rows in that order would break the promises above (a project
+//! new to the client that changed again after it was created could arrive
+//! after its threads, or after newer projects).
+//! A client that starts fresh gets a snapshot. If the resume point does
 //! not belong to the daemon's log (another log, or a sequence the log no
 //! longer reaches, e.g. after the state was wiped), the daemon answers
-//! [`ServerMessage::Welcome`] with `reset: true` and sends the whole list;
+//! [`ServerMessage::Welcome`] with `reset: true` and sends a snapshot;
 //! the client must discard what it had.
 //!
 //! Every command gets exactly one reply on the connection that sent it:
@@ -43,9 +54,10 @@ pub enum ClientMessage {
     Hello {
         protocol_version: u32,
         client_name: String,
-        /// `None`: live changes only. `Some(0)`: the whole thread list,
-        /// then live changes. `Some(n)`: what changed after `n` in the log
-        /// named by `log_id`, then live changes.
+        /// `None`: live changes only, so rows may name projects the client
+        /// has not seen. `Some(0)`: a snapshot, then live changes.
+        /// `Some(n)`: what changed after `n` in the log named by `log_id`,
+        /// then live changes.
         resume_after: Option<u64>,
         /// The log `resume_after` refers to, from an earlier `welcome`.
         log_id: Option<String>,
@@ -66,22 +78,31 @@ pub enum ServerMessage {
         log_id: String,
         latest_seq: u64,
         /// The client's resume point did not belong to this log. Discard all
-        /// state; the whole thread list follows.
+        /// state; a snapshot follows.
         reset: bool,
     },
     /// The command was committed.
     Accepted { request_id: u64 },
-    /// The command broke a rule (an empty title, an unknown thread) and
-    /// nothing was committed. `reason` is the rule's own message.
+    /// The command broke a rule (an empty title, an unknown thread, a
+    /// folder that is already a project) and nothing was committed.
+    /// `reason` is the rule's own message.
     Rejected { request_id: u64, reason: String },
     /// The daemon could not commit the command (its state refused the
     /// write); nothing was committed, and sending it again may work.
     Failed { request_id: u64, reason: String },
-    /// Every thread, as of the event at `seq`, most recently changed
-    /// first: it replaces whatever the client shows.
-    ThreadList { seq: u64, threads: Vec<WireThread> },
+    /// Every project, in creation order, and every thread, most recently
+    /// changed first, as of the event at `seq`: it replaces whatever the
+    /// client shows.
+    Snapshot {
+        seq: u64,
+        projects: Vec<WireProject>,
+        threads: Vec<WireThread>,
+    },
+    /// One project as it is after the event at `seq`, its latest change. A
+    /// known project keeps its place; a new one goes last.
+    ProjectUpserted { seq: u64, project: WireProject },
     /// One thread as it is after the event at `seq`, its latest change: its
-    /// row, new or not, moves to the top of the list.
+    /// row, new or not, moves to the top of the threads.
     ThreadUpserted { seq: u64, thread: WireThread },
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },
@@ -90,14 +111,46 @@ pub enum ServerMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WireCommand {
-    CreateThread { title: String },
-    RenameThread { thread_id: u64, title: String },
+    /// Add the folder at `root`, an absolute path on the daemon's machine,
+    /// as a project. Without a `name` it is named after the folder. A
+    /// folder can be only one project.
+    CreateProject {
+        root: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    RenameProject {
+        project_id: u64,
+        name: String,
+    },
+    /// Start a thread in the project `project_id`, or in none when absent.
+    CreateThread {
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<u64>,
+    },
+    RenameThread {
+        thread_id: u64,
+        title: String,
+    },
+}
+
+/// A project as clients show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireProject {
+    pub project_id: u64,
+    pub name: String,
+    /// The folder, an absolute path on the daemon's machine.
+    pub root: String,
+    pub created_at_ms: u64,
 }
 
 /// A thread as clients show it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireThread {
     pub thread_id: u64,
+    /// The project the thread belongs to; `null` for none.
+    pub project_id: Option<u64>,
     pub title: String,
     pub created_at_ms: u64,
 }
@@ -136,5 +189,18 @@ mod tests {
             serde_json::to_string(&hello).unwrap(),
             r#"{"type":"hello","protocol_version":1,"client_name":"test","resume_after":4,"log_id":"abc"}"#
         );
+    }
+
+    /// A thread in no project is created as it always was: `project_id`
+    /// is left out, and a message without it still reads.
+    #[test]
+    fn create_thread_without_a_project_is_unchanged() {
+        let command = WireCommand::CreateThread {
+            title: "t".into(),
+            project_id: None,
+        };
+        let json = r#"{"type":"create_thread","title":"t"}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
     }
 }

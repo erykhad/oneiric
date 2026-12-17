@@ -14,6 +14,8 @@ use rust_embed::RustEmbed;
 #[derive(RustEmbed)]
 #[folder = "../../assets"]
 #[include = "fonts/**/*.ttf"]
+#[include = "icons/**/*.svg"]
+#[include = "brand/**/*.svg"]
 #[include = "themes/**/*.json"]
 pub struct Assets;
 
@@ -73,6 +75,14 @@ mod tests {
         );
         for font in fonts {
             assert!(!Assets.load(&font).unwrap().unwrap().is_empty(), "{font}");
+        }
+    }
+
+    /// The logo's two layers (see `components::Logo`).
+    #[test]
+    fn the_logo_is_bundled() {
+        for path in ["brand/mark-moon.svg", "brand/mark-spark.svg"] {
+            assert!(!Assets.load(path).unwrap().unwrap().is_empty(), "{path}");
         }
     }
 

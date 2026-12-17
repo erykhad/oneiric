@@ -7,6 +7,7 @@ expression: message(resumed.next_message().await.unwrap())
   "seq": 2,
   "thread": {
     "thread_id": 2,
+    "project_id": null,
     "title": "two",
     "created_at_ms": 1000
   }

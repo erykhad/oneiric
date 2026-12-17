@@ -26,6 +26,7 @@ async fn next(updates: &mut UnboundedReceiver<Update>) -> Update {
 fn create(title: &str) -> WireCommand {
     WireCommand::CreateThread {
         title: title.into(),
+        project_id: None,
     }
 }
 
@@ -114,9 +115,9 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
         match next(&mut connection.updates).await {
             Update::Outcome(id, outcome) => outcomes.push((id, outcome)),
             Update::ThreadUpserted(_) => created = true,
-            // A fresh connection starts with the list; a command committed
+            // A fresh connection starts with a snapshot; a command committed
             // before it was read is in it.
-            Update::ThreadList(threads) => created |= !threads.is_empty(),
+            Update::Snapshot { threads, .. } => created |= !threads.is_empty(),
             other => panic!("unexpected update {other:?}"),
         }
     }
@@ -222,11 +223,11 @@ async fn welcomed(updates: &mut UnboundedReceiver<Update>) -> bool {
     }
 }
 
-/// The thread list that must come next.
+/// The threads of the snapshot that must come next.
 async fn thread_list(updates: &mut UnboundedReceiver<Update>) -> Vec<WireThread> {
     match next(updates).await {
-        Update::ThreadList(threads) => threads,
-        other => panic!("expected the thread list, got {other:?}"),
+        Update::Snapshot { threads, .. } => threads,
+        other => panic!("expected a snapshot, got {other:?}"),
     }
 }
 

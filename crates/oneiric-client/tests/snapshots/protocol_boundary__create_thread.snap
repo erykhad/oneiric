@@ -7,6 +7,7 @@ expression: event.unwrap()
   "seq": 1,
   "thread": {
     "thread_id": 1,
+    "project_id": null,
     "title": "Fix login",
     "created_at_ms": 1000
   }

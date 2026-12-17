@@ -1,0 +1,5 @@
+// The Windows app icon, compiled into oneiric.exe and oneiric-launcher.exe
+// by their crates' build scripts. Resource 1 is the icon GPUI loads for
+// its windows (and the one Explorer shows). oneiric.ico is generated from
+// app-icon.svg: cargo run -p oneiric-automation --bin brand-icon
+1 ICON "oneiric.ico"

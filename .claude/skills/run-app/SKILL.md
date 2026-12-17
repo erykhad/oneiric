@@ -12,7 +12,7 @@ have looked at it.
 ## A UI component (gallery)
 
 1. `just gallery <component>`. Components are listed in
-   `crates/oneiric-automation/src/bin/gallery.rs` (`thread-list`, `composer-typed`,
+   `crates/oneiric-automation/src/bin/gallery.rs` (`workspace`, `composer-typed`,
    `composer-rejected`, ...). It opens a real window, captures it, writes
    `.dev/shots/<component>.png` and exits.
 2. Read the PNG and compare it with what the change should produce.
