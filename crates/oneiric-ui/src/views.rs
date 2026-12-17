@@ -12,6 +12,8 @@
 //!   ([`crate::view_model::SidebarFooter`]), whose menu opens the settings.
 //!   A project's or thread's row renames it from its context menu, or F2
 //!   ([`Rename`]) renames what is selected; the name is edited in the row.
+//!   The same menu archives it, or unarchives it; what is archived is
+//!   listed under one "Archived" row at the bottom, closed until clicked.
 //!   While it is collapsed, the centre's toolbar starts with the button
 //!   that expands it.
 //! - Centre: the selected thread, or a draft of a new thread with the
@@ -49,8 +51,8 @@ use crate::theme::{
     StyledTypography as _, TextSize,
 };
 use crate::view_model::{
-    Center, CommandOutcome, ConnectionStatus, Group, NO_PROJECT, RenameTarget, Restore,
-    SidebarEntry, SubmissionId, WorkspaceModel,
+    Center, CommandOutcome, ConnectionStatus, Group, NO_PROJECT, Restore, SidebarEntry,
+    SubmissionId, Target, WorkspaceModel,
 };
 
 /// What the workspace asks of its owner. Views never talk to the daemon:
@@ -86,8 +88,13 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 }
 
 const APP_NAME: &str = "Oneiric";
-/// The context menu's item that renames a project or thread.
+/// The context menu's items that rename, archive and unarchive a project
+/// or thread.
 const RENAME_ITEM: &str = "Rename";
+const ARCHIVE_ITEM: &str = "Archive";
+const UNARCHIVE_ITEM: &str = "Unarchive";
+/// The header of what is archived, at the bottom of the sidebar.
+const ARCHIVED_LABEL: &str = "Archived";
 /// The footer menu's item that opens the settings window.
 const SETTINGS_ITEM: &str = "Settings…";
 const COMPOSER_PLACEHOLDER: &str = "New thread title";
@@ -98,6 +105,7 @@ const SIDEBAR_EMPTY: &str = "No projects or threads yet";
 /// Icons bundled in `assets/icons` that gpui-component's own names do not
 /// cover.
 const FOLDER_ICON: &str = "icons/folder.svg";
+const ARCHIVE_ICON: &str = "icons/archive.svg";
 const SIDEBAR_ICON: &str = "icons/panel-left.svg";
 const COLLAPSE_SIDEBAR_LABEL: &str = "Collapse sidebar";
 const EXPAND_SIDEBAR_LABEL: &str = "Expand sidebar";
@@ -243,12 +251,7 @@ impl WorkspaceView {
 
     /// Start renaming `target` in its row, with its name selected in the
     /// field.
-    pub fn start_rename(
-        &mut self,
-        target: RenameTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn start_rename(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(name) = self.model.start_rename(target) {
             self.edit_name(&name, window, cx);
         }
@@ -297,6 +300,21 @@ impl WorkspaceView {
         if let Some(target) = self.model.selected_target() {
             self.start_rename(target, window, cx);
         }
+    }
+
+    /// Ask the daemon to archive `target` (or, with `archive` false, to
+    /// unarchive it). Its row moves when the daemon sends it changed.
+    pub fn archive(&mut self, target: Target, archive: bool, cx: &mut Context<Self>) {
+        if let Some((id, command)) = self.model.submit_archive(target, archive) {
+            cx.emit(WorkspaceEvent::Submit { id, command });
+        }
+        cx.notify();
+    }
+
+    fn toggle_archived(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.toggle_archived();
+        window.focus(&self.focus, cx);
+        cx.notify();
     }
 
     /// Ask the daemon to add the folder `root` as a project. The "Add
@@ -578,9 +596,11 @@ impl WorkspaceView {
 }
 
 /// One sidebar row: a project (click to show or hide its threads; `+`, on
-/// hover, to start a thread in it) or a thread (click to show it). Either
-/// renames from its context menu, and while it is being renamed shows the
-/// `rename` field in its label's place.
+/// hover, to start a thread in it unless it is archived), a thread (click
+/// to show it), or the "Archived" header (click to show or hide what is
+/// archived). A project or thread renames and archives (or unarchives)
+/// from its context menu, and while it is being renamed shows the `rename`
+/// field in its label's place.
 fn sidebar_row(
     entry: SidebarEntry,
     rename: &Entity<InputState>,
@@ -595,6 +615,7 @@ fn sidebar_row(
             new_thread_label,
             drafting,
             renaming,
+            archived,
             ..
         } => {
             let new_thread = IconButton::new(
@@ -610,17 +631,29 @@ fn sidebar_row(
             let row = ListRow::new(Tag::new(selector::group_row(group), Role::ListItem, &name))
                 .icon(Icon::empty().path(FOLDER_ICON))
                 .meta(thread_count.to_string())
-                .end_on_hover(new_thread)
+                // An archived project takes no new threads.
+                .map(|row| {
+                    if archived {
+                        row.reserve_end()
+                    } else {
+                        row.end_on_hover(new_thread)
+                    }
+                })
                 .selected(drafting)
                 .when(renaming, |row| row.editor(rename_field(rename, &name, cx)))
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.toggle_group(group, window, cx)),
                 );
-            // "No project" is not a project: nothing to rename.
+            // "No project" is not a project: nothing to rename or archive.
             match group.project_id() {
-                Some(id) => {
-                    row.context_menu(rename_menu(view, RenameTarget::Project(id), drafting))
-                }
+                Some(id) => row.context_menu(row_menu(
+                    view,
+                    Target::Project(id),
+                    RowState {
+                        selected: drafting,
+                        archived,
+                    },
+                )),
                 None => row,
             }
         }
@@ -629,12 +662,29 @@ fn sidebar_row(
             title,
             selected,
             renaming,
+            archived,
+            meta,
         } => ListRow::new(Tag::new(selector::thread_row(id), Role::ListItem, &title))
             .nested()
             .selected(selected)
+            .when_some(meta, |row, meta| row.meta(meta).reserve_end())
             .when(renaming, |row| row.editor(rename_field(rename, &title, cx)))
             .on_click(cx.listener(move |this, _, window, cx| this.select_thread(id, window, cx)))
-            .context_menu(rename_menu(view, RenameTarget::Thread(id), selected)),
+            .context_menu(row_menu(
+                view,
+                Target::Thread(id),
+                RowState { selected, archived },
+            )),
+        SidebarEntry::Archived { count, .. } => ListRow::new(Tag::new(
+            selector::ARCHIVED_ROW,
+            Role::ListItem,
+            ARCHIVED_LABEL,
+        ))
+        .icon(Icon::empty().path(ARCHIVE_ICON))
+        .muted()
+        .meta(count.to_string())
+        .reserve_end()
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_archived(window, cx))),
     }
 }
 
@@ -652,22 +702,42 @@ fn rename_field(rename: &Entity<InputState>, name: &str, cx: &gpui::App) -> impl
         ))
 }
 
-/// A sidebar row's context menu: Rename. F2 shows as its key only on the
-/// row that is `selected`, the one F2 acts on.
-fn rename_menu(
-    view: WeakEntity<WorkspaceView>,
-    target: RenameTarget,
+/// What a row's context menu depends on: whether the row is the
+/// selection (the one F2 acts on, so the menu shows F2 only there) and
+/// whether it is archived (Unarchive instead of Archive).
+#[derive(Clone, Copy)]
+struct RowState {
     selected: bool,
+    archived: bool,
+}
+
+/// A project's or thread's context menu: Rename, then Archive, or
+/// Unarchive for what is archived. The view may be gone by the time the
+/// menu is used, so each item checks.
+fn row_menu(
+    view: WeakEntity<WorkspaceView>,
+    target: Target,
+    RowState { selected, archived }: RowState,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _, _| {
-        let view = view.clone();
+        let rename = view.clone();
+        let archive = view.clone();
         menu.item(
             PopupMenuItem::new(RENAME_ITEM)
                 .when(selected, |item| item.action(Box::new(Rename)))
                 .on_click(move |_, window, cx| {
-                    // The view may be gone by the time the menu is used.
-                    let _ = view.update(cx, |this, cx| this.start_rename(target, window, cx));
+                    let _ = rename.update(cx, |this, cx| this.start_rename(target, window, cx));
                 }),
+        )
+        .item(
+            PopupMenuItem::new(if archived {
+                UNARCHIVE_ITEM
+            } else {
+                ARCHIVE_ITEM
+            })
+            .on_click(move |_, _, cx| {
+                let _ = archive.update(cx, |this, cx| this.archive(target, !archived, cx));
+            }),
         )
     }
 }

@@ -28,6 +28,8 @@ pub enum DecideError {
     DuplicateRoot { root: ProjectRoot, name: String },
     #[error("{0} does not exist")]
     UnknownProject(ProjectId),
+    #[error("the project {name:?} is archived")]
+    ArchivedProject { name: String },
 }
 
 /// Decide which events a command produces against the current state.
@@ -66,10 +68,16 @@ pub fn decide(
             }])
         }
         Command::CreateThread { title, project_id } => {
-            if let Some(project_id) = project_id
-                && !state.projects.contains_key(project_id)
-            {
-                return Err(DecideError::UnknownProject(*project_id));
+            if let Some(project_id) = project_id {
+                let project = state
+                    .projects
+                    .get(project_id)
+                    .ok_or(DecideError::UnknownProject(*project_id))?;
+                if project.archived_at.is_some() {
+                    return Err(DecideError::ArchivedProject {
+                        name: project.name.clone(),
+                    });
+                }
             }
             let title = validated_title(title)?;
             Ok(vec![Event::ThreadCreated {
@@ -89,7 +97,60 @@ pub fn decide(
                 title,
             }])
         }
+        // Archiving what is archived (or the reverse) changes nothing: a
+        // second click or a retry is accepted with no event.
+        Command::ArchiveProject { project_id } => {
+            let project = state
+                .projects
+                .get(project_id)
+                .ok_or(DecideError::UnknownProject(*project_id))?;
+            Ok(unless(project.archived_at.is_some(), || {
+                Event::ProjectArchived {
+                    project_id: *project_id,
+                    archived_at: ctx.now,
+                }
+            }))
+        }
+        Command::UnarchiveProject { project_id } => {
+            let project = state
+                .projects
+                .get(project_id)
+                .ok_or(DecideError::UnknownProject(*project_id))?;
+            Ok(unless(project.archived_at.is_none(), || {
+                Event::ProjectUnarchived {
+                    project_id: *project_id,
+                }
+            }))
+        }
+        Command::ArchiveThread { thread_id } => {
+            let thread = state
+                .threads
+                .get(thread_id)
+                .ok_or(DecideError::UnknownThread(*thread_id))?;
+            Ok(unless(thread.archived_at.is_some(), || {
+                Event::ThreadArchived {
+                    thread_id: *thread_id,
+                    archived_at: ctx.now,
+                }
+            }))
+        }
+        Command::UnarchiveThread { thread_id } => {
+            let thread = state
+                .threads
+                .get(thread_id)
+                .ok_or(DecideError::UnknownThread(*thread_id))?;
+            Ok(unless(thread.archived_at.is_none(), || {
+                Event::ThreadUnarchived {
+                    thread_id: *thread_id,
+                }
+            }))
+        }
     }
+}
+
+/// `event()`, unless `already` holds: then nothing happens.
+fn unless(already: bool, event: impl FnOnce() -> Event) -> Vec<Event> {
+    if already { Vec::new() } else { vec![event()] }
 }
 
 fn validated_title(title: &str) -> Result<String, DecideError> {
@@ -333,5 +394,138 @@ mod tests {
             name: "x".into(),
         };
         assert_eq!(renamed.subject(), Subject::Project(ProjectId::new(1)));
+    }
+
+    fn archive_thread(id: u64) -> Command {
+        Command::ArchiveThread {
+            thread_id: ThreadId::new(id),
+        }
+    }
+
+    fn archive_project(id: u64) -> Command {
+        Command::ArchiveProject {
+            project_id: ProjectId::new(id),
+        }
+    }
+
+    /// Archiving hides, and unarchiving brings back: it is a time on the
+    /// row, and nothing else changes.
+    #[test]
+    fn a_thread_is_archived_and_unarchived() {
+        let state = after(&[Command::CreateThread {
+            title: "t".into(),
+            project_id: None,
+        }]);
+        let events = decide(&state, &archive_thread(1), ctx(2)).unwrap();
+        assert_eq!(
+            events,
+            vec![Event::ThreadArchived {
+                thread_id: ThreadId::new(1),
+                archived_at: Timestamp::from_millis(1_000),
+            }]
+        );
+        let mut state = state;
+        state.apply(&events[0]);
+        assert_eq!(
+            state.threads[&ThreadId::new(1)].archived_at,
+            Some(Timestamp::from_millis(1_000))
+        );
+        let unarchive = Command::UnarchiveThread {
+            thread_id: ThreadId::new(1),
+        };
+        let events = decide(&state, &unarchive, ctx(3)).unwrap();
+        assert_eq!(
+            events,
+            vec![Event::ThreadUnarchived {
+                thread_id: ThreadId::new(1),
+            }]
+        );
+        state.apply(&events[0]);
+        assert_eq!(state.threads[&ThreadId::new(1)].archived_at, None);
+    }
+
+    /// Archiving what is archived, or unarchiving what is not, changes
+    /// nothing and is not an error: a second click, or a retry, is fine.
+    #[test]
+    fn repeating_an_archive_changes_nothing() {
+        let state = after(&[
+            create_project(&abs("work/oneiric")),
+            Command::CreateThread {
+                title: "t".into(),
+                project_id: None,
+            },
+            archive_project(1),
+            archive_thread(2),
+        ]);
+        assert_eq!(decide(&state, &archive_project(1), ctx(5)), Ok(vec![]));
+        assert_eq!(decide(&state, &archive_thread(2), ctx(5)), Ok(vec![]));
+        let fresh = after(&[create_project(&abs("work/oneiric"))]);
+        let unarchive = Command::UnarchiveProject {
+            project_id: ProjectId::new(1),
+        };
+        assert_eq!(decide(&fresh, &unarchive, ctx(2)), Ok(vec![]));
+    }
+
+    #[test]
+    fn only_existing_projects_and_threads_are_archived() {
+        let state = State::default();
+        assert_eq!(
+            decide(&state, &archive_thread(4), ctx(1)),
+            Err(DecideError::UnknownThread(ThreadId::new(4)))
+        );
+        assert_eq!(
+            decide(&state, &archive_project(4), ctx(1)),
+            Err(DecideError::UnknownProject(ProjectId::new(4)))
+        );
+        let unarchive = Command::UnarchiveThread {
+            thread_id: ThreadId::new(4),
+        };
+        assert_eq!(
+            decide(&state, &unarchive, ctx(1)),
+            Err(DecideError::UnknownThread(ThreadId::new(4)))
+        );
+    }
+
+    /// An archived project's threads are hidden with it; they keep their
+    /// own archived times, so unarchiving the project brings back exactly
+    /// the threads it hid. No thread is started in it until it is back.
+    #[test]
+    fn an_archived_project_takes_no_new_threads() {
+        let mut state = after(&[
+            create_project(&abs("work/oneiric")),
+            Command::CreateThread {
+                title: "t".into(),
+                project_id: Some(ProjectId::new(1)),
+            },
+            archive_project(1),
+        ]);
+        assert_eq!(
+            state.projects[&ProjectId::new(1)].archived_at,
+            Some(Timestamp::from_millis(1_000))
+        );
+        assert_eq!(state.threads[&ThreadId::new(2)].archived_at, None);
+        let create = Command::CreateThread {
+            title: "new".into(),
+            project_id: Some(ProjectId::new(1)),
+        };
+        let refused = decide(&state, &create, ctx(4));
+        assert_eq!(
+            refused,
+            Err(DecideError::ArchivedProject {
+                name: "oneiric".into()
+            })
+        );
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "the project \"oneiric\" is archived"
+        );
+        let unarchive = Command::UnarchiveProject {
+            project_id: ProjectId::new(1),
+        };
+        for event in decide(&state, &unarchive, ctx(4)).unwrap() {
+            assert_eq!(event.subject(), Subject::Project(ProjectId::new(1)));
+            state.apply(&event);
+        }
+        assert!(decide(&state, &create, ctx(5)).is_ok());
     }
 }

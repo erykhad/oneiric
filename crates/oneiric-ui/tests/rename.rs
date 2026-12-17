@@ -14,7 +14,7 @@ use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
 use oneiric_protocol::{ProjectId, ThreadId, WireCommand};
 use oneiric_ui::elements::selector;
 use oneiric_ui::test_support::{click, open};
-use oneiric_ui::view_model::{Group, RenameTarget, WorkspaceModel};
+use oneiric_ui::view_model::{Group, Target, WorkspaceModel};
 use oneiric_ui::views::WorkspaceView;
 
 /// GPUI finds debug selectors by `&'static str`; the sidebar's are made
@@ -23,7 +23,7 @@ fn named(selector: String) -> &'static str {
     selector.leak()
 }
 
-fn renaming(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) -> Option<RenameTarget> {
+fn renaming(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) -> Option<Target> {
     cx.update(|_, cx| view.read(cx).model().renaming())
 }
 
@@ -41,10 +41,7 @@ fn f2_renames_the_selected_thread_and_enter_sends_it(cx: &mut TestAppContext) {
     click(cx, named(selector::thread_row(ThreadId::new(2))));
 
     cx.simulate_keystrokes("f2");
-    assert_eq!(
-        renaming(&view, cx),
-        Some(RenameTarget::Thread(ThreadId::new(2)))
-    );
+    assert_eq!(renaming(&view, cx), Some(Target::Thread(ThreadId::new(2))));
     assert!(field_shown(cx));
     assert_eq!(
         rename_text(&view, cx),
@@ -76,7 +73,7 @@ fn f2_while_writing_a_thread_in_a_project_renames_the_project(cx: &mut TestAppCo
     cx.simulate_keystrokes("f2");
     assert_eq!(
         renaming(&view, cx),
-        Some(RenameTarget::Project(ProjectId::new(1)))
+        Some(Target::Project(ProjectId::new(1)))
     );
     cx.simulate_input("Oneiric app");
     cx.simulate_keystrokes("enter");
@@ -143,7 +140,7 @@ fn a_rows_context_menu_renames_it(cx: &mut TestAppContext) {
 
     assert_eq!(
         renaming(&view, cx),
-        Some(RenameTarget::Project(ProjectId::new(2)))
+        Some(Target::Project(ProjectId::new(2)))
     );
     assert_eq!(rename_text(&view, cx), "the-zed");
     cx.simulate_input("zed");

@@ -29,6 +29,20 @@ pub enum Event {
         thread_id: ThreadId,
         title: String,
     },
+    ProjectArchived {
+        project_id: ProjectId,
+        archived_at: Timestamp,
+    },
+    ProjectUnarchived {
+        project_id: ProjectId,
+    },
+    ThreadArchived {
+        thread_id: ThreadId,
+        archived_at: Timestamp,
+    },
+    ThreadUnarchived {
+        thread_id: ThreadId,
+    },
 }
 
 /// What an event is about: the one project or thread it changes.
@@ -42,12 +56,14 @@ impl Event {
     /// The project or thread the event changes.
     pub fn subject(&self) -> Subject {
         match self {
-            Self::ProjectCreated { project_id, .. } | Self::ProjectRenamed { project_id, .. } => {
-                Subject::Project(*project_id)
-            }
-            Self::ThreadCreated { thread_id, .. } | Self::ThreadRenamed { thread_id, .. } => {
-                Subject::Thread(*thread_id)
-            }
+            Self::ProjectCreated { project_id, .. }
+            | Self::ProjectRenamed { project_id, .. }
+            | Self::ProjectArchived { project_id, .. }
+            | Self::ProjectUnarchived { project_id } => Subject::Project(*project_id),
+            Self::ThreadCreated { thread_id, .. }
+            | Self::ThreadRenamed { thread_id, .. }
+            | Self::ThreadArchived { thread_id, .. }
+            | Self::ThreadUnarchived { thread_id } => Subject::Thread(*thread_id),
         }
     }
 }

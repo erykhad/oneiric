@@ -44,6 +44,7 @@ async fn the_driver_types_like_a_keyboard_against_the_daemon(cx: &mut TestAppCon
             project_id: None,
             title: "abc".into(),
             created_at_ms: 1_000,
+            archived_at_ms: None,
         }]
     );
 }
