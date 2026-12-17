@@ -12,7 +12,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use oneiric::connection::{self, Update};
 use oneiric_protocol::settings::LogLevel;
 use oneiric_protocol::{
-    ClientMessage, PROTOCOL_VERSION, ServerMessage, WireCommand, WireMachine, WireThread,
+    ClientMessage, PROTOCOL_VERSION, ServerMessage, ThreadId, WireCommand, WireMachine, WireThread,
 };
 use oneiric_server::test_support::TestDaemon;
 use oneiric_ui::view_model::settings::SettingWrite;
@@ -247,7 +247,7 @@ async fn thread_list(updates: &mut UnboundedReceiver<Update>) -> Vec<WireThread>
 
 /// Create a thread and return the ids of every thread that arrives until
 /// the command is accepted and a thread has come.
-async fn create_and_collect(connection: &mut connection::Connection, id: u64) -> Vec<u64> {
+async fn create_and_collect(connection: &mut connection::Connection, id: u64) -> Vec<ThreadId> {
     connection
         .commands
         .send(SubmissionId(id), create(&format!("thread {id}")))
@@ -277,14 +277,20 @@ async fn the_app_resumes_after_a_restart_and_resets_after_a_wipe() {
     let mut connection = connection::start(daemon.url()).unwrap();
     assert!(!welcomed(&mut connection.updates).await);
     assert!(thread_list(&mut connection.updates).await.is_empty());
-    assert_eq!(create_and_collect(&mut connection, 1).await, [1]);
+    assert_eq!(
+        create_and_collect(&mut connection, 1).await,
+        [ThreadId::new(1)]
+    );
 
     daemon.restart().await;
     assert!(
         !welcomed(&mut connection.updates).await,
         "a restart must not reset"
     );
-    assert_eq!(create_and_collect(&mut connection, 2).await, [2]);
+    assert_eq!(
+        create_and_collect(&mut connection, 2).await,
+        [ThreadId::new(2)]
+    );
 
     daemon.wipe().await;
     assert!(
@@ -292,7 +298,10 @@ async fn the_app_resumes_after_a_restart_and_resets_after_a_wipe() {
         "a wiped log must reset"
     );
     assert!(thread_list(&mut connection.updates).await.is_empty());
-    assert_eq!(create_and_collect(&mut connection, 3).await, [1]);
+    assert_eq!(
+        create_and_collect(&mut connection, 3).await,
+        [ThreadId::new(1)]
+    );
 }
 
 #[tokio::test]

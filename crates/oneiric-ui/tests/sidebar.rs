@@ -11,7 +11,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use gpui::{TestAppContext, VisualTestContext};
-use oneiric_protocol::WireCommand;
+use oneiric_protocol::{ProjectId, ThreadId, WireCommand};
 use oneiric_ui::elements::selector;
 use oneiric_ui::test_support::{click, open};
 use oneiric_ui::view_model::{Center, Group, Selection, WorkspaceModel};
@@ -30,7 +30,10 @@ fn painted(cx: &mut VisualTestContext, selector: String) -> bool {
 fn plus_on_a_project_starts_a_thread_in_it(cx: &mut TestAppContext) {
     let (view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_projects());
 
-    click(cx, named(selector::new_thread_in(Group::Project(2))));
+    click(
+        cx,
+        named(selector::new_thread_in(Group::Project(ProjectId::new(2)))),
+    );
     // The composer has focus: typing goes straight in.
     cx.simulate_input("Port the sidebar");
     cx.simulate_keystrokes("enter");
@@ -39,29 +42,38 @@ fn plus_on_a_project_starts_a_thread_in_it(cx: &mut TestAppContext) {
         recorder.sent(),
         [WireCommand::CreateThread {
             title: "Port the sidebar".into(),
-            project_id: Some(2),
+            project_id: Some(ProjectId::new(2)),
         }]
     );
     // `+` does not collapse the project it sits on.
-    assert!(painted(cx, selector::thread_row(2)));
+    assert!(painted(cx, selector::thread_row(ThreadId::new(2))));
     assert_eq!(
         cx.update(|_, cx| view.read(cx).model().selection()),
-        Selection::Draft(Group::Project(2))
+        Selection::Draft(Group::Project(ProjectId::new(2)))
     );
 }
 
 #[gpui::test]
 fn clicking_a_project_collapses_and_expands_its_threads(cx: &mut TestAppContext) {
     let (_view, _recorder, cx) = open(cx, WorkspaceModel::fixture_with_projects());
-    assert!(painted(cx, selector::thread_row(4)));
+    assert!(painted(cx, selector::thread_row(ThreadId::new(4))));
 
-    click(cx, named(selector::group_row(Group::Project(1))));
-    assert!(!painted(cx, selector::thread_row(4)));
-    assert!(!painted(cx, selector::thread_row(1)));
-    assert!(painted(cx, selector::thread_row(2)), "other projects stay");
+    click(
+        cx,
+        named(selector::group_row(Group::Project(ProjectId::new(1)))),
+    );
+    assert!(!painted(cx, selector::thread_row(ThreadId::new(4))));
+    assert!(!painted(cx, selector::thread_row(ThreadId::new(1))));
+    assert!(
+        painted(cx, selector::thread_row(ThreadId::new(2))),
+        "other projects stay"
+    );
 
-    click(cx, named(selector::group_row(Group::Project(1))));
-    assert!(painted(cx, selector::thread_row(4)));
+    click(
+        cx,
+        named(selector::group_row(Group::Project(ProjectId::new(1)))),
+    );
+    assert!(painted(cx, selector::thread_row(ThreadId::new(4))));
 }
 
 #[gpui::test]
@@ -69,7 +81,7 @@ fn clicking_a_thread_shows_it_instead_of_the_composer(cx: &mut TestAppContext) {
     let (view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_projects());
     assert!(cx.debug_bounds(selector::COMPOSER_INPUT).is_some());
 
-    click(cx, named(selector::thread_row(2)));
+    click(cx, named(selector::thread_row(ThreadId::new(2))));
 
     assert_eq!(
         cx.update(|_, cx| view.read(cx).model().center()),
@@ -111,13 +123,13 @@ fn the_sidebar_collapses_and_comes_back(cx: &mut TestAppContext) {
 
     click(cx, selector::SIDEBAR_TOGGLE);
     assert!(!cx.update(|_, cx| view.read(cx).model().sidebar_open()));
-    assert!(!painted(cx, selector::thread_row(4)));
+    assert!(!painted(cx, selector::thread_row(ThreadId::new(4))));
     assert!(cx.debug_bounds(selector::ADD_PROJECT_BUTTON).is_none());
     // Now at the start of the centre's toolbar, at the window's left edge.
     assert!(toggle_x(cx) < in_sidebar, "the expand button did not move");
 
     click(cx, selector::SIDEBAR_TOGGLE);
     assert!(cx.update(|_, cx| view.read(cx).model().sidebar_open()));
-    assert!(painted(cx, selector::thread_row(4)));
+    assert!(painted(cx, selector::thread_row(ThreadId::new(4))));
     assert_eq!(toggle_x(cx), in_sidebar);
 }

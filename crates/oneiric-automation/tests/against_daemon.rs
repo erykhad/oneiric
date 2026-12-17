@@ -12,7 +12,7 @@
 use gpui::{TestAppContext, VisualContext as _};
 use oneiric::test_support::{Daemon, composer_text, has_row, open_app, wait_until};
 use oneiric_automation::driver;
-use oneiric_protocol::WireThread;
+use oneiric_protocol::{ThreadId, WireThread};
 use oneiric_ui::elements::selector;
 
 #[gpui::test]
@@ -40,7 +40,7 @@ async fn the_driver_types_like_a_keyboard_against_the_daemon(cx: &mut TestAppCon
     assert_eq!(
         daemon.threads(),
         [WireThread {
-            thread_id: 1,
+            thread_id: ThreadId::new(1),
             project_id: None,
             title: "abc".into(),
             created_at_ms: 1_000,

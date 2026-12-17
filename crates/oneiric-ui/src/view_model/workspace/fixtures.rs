@@ -1,6 +1,6 @@
 //! Ready-made models for the gallery and tests.
 
-use oneiric_protocol::{WireMachine, WireProject, WireThread};
+use oneiric_protocol::{ProjectId, ThreadId, WireMachine, WireProject, WireThread};
 
 use super::WorkspaceModel;
 
@@ -14,7 +14,7 @@ impl WorkspaceModel {
         // Thread 1 changed most recently, so it is first.
         let threads: Vec<WireThread> = (1..=count)
             .map(|id| WireThread {
-                thread_id: id,
+                thread_id: ThreadId::new(id),
                 project_id: None,
                 title: format!("Thread {id}: refactor the session state machine"),
                 created_at_ms: 0,
@@ -31,14 +31,14 @@ impl WorkspaceModel {
         model.connected(false);
         model.set_machine(fixture_machine());
         let project = |project_id: u64, name: &str, root: &str| WireProject {
-            project_id,
+            project_id: ProjectId::new(project_id),
             name: name.into(),
             root: root.into(),
             created_at_ms: 0,
         };
         let thread = |thread_id: u64, project_id: Option<u64>, title: &str| WireThread {
-            thread_id,
-            project_id,
+            thread_id: ThreadId::new(thread_id),
+            project_id: project_id.map(ProjectId::new),
             title: title.into(),
             created_at_ms: 0,
         };

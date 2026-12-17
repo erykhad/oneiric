@@ -47,7 +47,7 @@ use crate::theme::{
 };
 use crate::view_model::{
     Center, CommandOutcome, ConnectionStatus, Group, NO_PROJECT, SidebarEntry, SubmissionId,
-    WorkspaceModel,
+    ThreadId, WorkspaceModel,
 };
 
 /// What the workspace asks of its owner. Views never talk to the daemon:
@@ -224,7 +224,7 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn select_thread(&mut self, id: u64, cx: &mut Context<Self>) {
+    fn select_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         self.model.select_thread(id);
         cx.notify();
     }

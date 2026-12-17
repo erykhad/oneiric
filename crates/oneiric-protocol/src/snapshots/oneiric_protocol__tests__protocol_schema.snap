@@ -5,6 +5,18 @@ expression: json_schema()
 {
   "client_message": {
     "$defs": {
+      "ProjectId": {
+        "description": "A project's id on the wire: a bare number, allocated by the daemon,\nnever by clients.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "ThreadId": {
+        "description": "A thread's id on the wire: a bare number, allocated by the daemon,\nnever by clients.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
       "WireCommand": {
         "oneOf": [
           {
@@ -36,9 +48,7 @@ expression: json_schema()
                 "type": "string"
               },
               "project_id": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
+                "$ref": "#/$defs/ProjectId"
               },
               "type": {
                 "const": "rename_project",
@@ -56,11 +66,13 @@ expression: json_schema()
             "description": "Start a thread in the project `project_id`, or in none when absent.",
             "properties": {
               "project_id": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": [
-                  "integer",
-                  "null"
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ProjectId"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               },
               "title": {
@@ -80,9 +92,7 @@ expression: json_schema()
           {
             "properties": {
               "thread_id": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
+                "$ref": "#/$defs/ThreadId"
               },
               "title": {
                 "type": "string"
@@ -268,6 +278,12 @@ expression: json_schema()
         },
         "type": "object"
       },
+      "ProjectId": {
+        "description": "A project's id on the wire: a bare number, allocated by the daemon,\nnever by clients.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
       "SettingOverride": {
         "description": "What outranks the settings file for one setting.",
         "properties": {
@@ -336,6 +352,12 @@ expression: json_schema()
         },
         "type": "object"
       },
+      "ThreadId": {
+        "description": "A thread's id on the wire: a bare number, allocated by the daemon,\nnever by clients.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
       "WireMachine": {
         "description": "The machine a daemon runs on and the user it runs as. Not an account:\nit names the daemon, for people.",
         "properties": {
@@ -366,9 +388,7 @@ expression: json_schema()
             "type": "string"
           },
           "project_id": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
+            "$ref": "#/$defs/ProjectId"
           },
           "root": {
             "description": "The folder, an absolute path on the daemon's machine.",
@@ -392,18 +412,18 @@ expression: json_schema()
             "type": "integer"
           },
           "project_id": {
-            "description": "The project the thread belongs to; `null` for none.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The project the thread belongs to; `null` for none."
           },
           "thread_id": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
+            "$ref": "#/$defs/ThreadId"
           },
           "title": {
             "type": "string"

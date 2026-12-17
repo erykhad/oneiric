@@ -6,6 +6,7 @@
 
 mod workspace;
 
+pub use oneiric_protocol::{ProjectId, ThreadId};
 pub use workspace::{
     Banner, Center, Group, NO_PROJECT, ProjectRow, Selection, SidebarEntry, SidebarFooter,
     ThreadRow, WorkspaceModel,
@@ -102,6 +103,38 @@ pub enum CommandOutcome {
     Unknown(String),
 }
 
+/// A command that did not go through (or may not have), worded once for
+/// every surface that reports one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Problem<'a> {
+    pub tone: Tone,
+    /// What was sent and what became of it, capitalised: "Command
+    /// rejected".
+    pub headline: String,
+    /// Why, as the daemon or the connection said.
+    pub reason: &'a str,
+}
+
+impl CommandOutcome {
+    /// How this outcome reads for `subject`, a capitalised noun for what
+    /// was sent ("Command", "Setting"), or `None` for an accepted
+    /// command, which is nothing to report.
+    pub(crate) fn problem(&self, subject: &str) -> Option<Problem<'_>> {
+        let (tone, phrase, reason) = match self {
+            CommandOutcome::Accepted => return None,
+            CommandOutcome::Rejected(reason) => (Tone::Error, "rejected", reason),
+            CommandOutcome::Failed(reason) => (Tone::Error, "failed", reason),
+            CommandOutcome::NotSent(reason) => (Tone::Warning, "not sent", reason),
+            CommandOutcome::Unknown(reason) => (Tone::Warning, "may not have been sent", reason),
+        };
+        Some(Problem {
+            tone,
+            headline: format!("{subject} {phrase}"),
+            reason,
+        })
+    }
+}
+
 /// Why a submission made while not connected was refused.
 pub const NOT_CONNECTED: &str = "not connected to oneiricd";
 
@@ -114,6 +147,48 @@ mod tests {
         for (index, agent) in AgentKind::ALL.into_iter().enumerate() {
             assert_eq!(agent as usize, index, "{agent:?}");
         }
+    }
+
+    /// Every surface words an outcome from the same table, naming its own
+    /// subject.
+    #[test]
+    fn an_outcome_is_worded_the_same_for_any_subject() {
+        let cases = [
+            (
+                CommandOutcome::Rejected("r".into()),
+                Tone::Error,
+                "rejected",
+            ),
+            (CommandOutcome::Failed("r".into()), Tone::Error, "failed"),
+            (
+                CommandOutcome::NotSent("r".into()),
+                Tone::Warning,
+                "not sent",
+            ),
+            (
+                CommandOutcome::Unknown("r".into()),
+                Tone::Warning,
+                "may not have been sent",
+            ),
+        ];
+        for (outcome, tone, phrase) in cases {
+            for subject in ["Command", "Setting"] {
+                assert_eq!(
+                    outcome.problem(subject),
+                    Some(Problem {
+                        tone,
+                        headline: format!("{subject} {phrase}"),
+                        reason: "r",
+                    }),
+                    "{outcome:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_accepted_command_is_no_problem() {
+        assert_eq!(CommandOutcome::Accepted.problem("Command"), None);
     }
 
     #[test]
