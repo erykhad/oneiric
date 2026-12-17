@@ -124,11 +124,15 @@ impl SettingsWriter {
             publish(&self.current, fresh);
             return Err(WriteError::Conflict);
         }
+        // Through a link to the file it names, so the link stays a link.
+        let target = real_file(&self.path)
+            .map_err(|err| WriteError::Io(format!("following the settings file's link: {err}")))?;
         // A byte order mark stays as it was, outside what is edited.
         let (bom, body) = without_bom(&text);
         // A file this makes points editors at the schema written next to
-        // it; one that exists is left to its author.
-        let new_file = version.is_empty();
+        // it (so not one made elsewhere, through a link); one that exists
+        // is left to its author.
+        let new_file = version.is_empty() && target.parent() == self.path.parent();
         let start = format!("{{\n  \"$schema\": \"{SCHEMA_REFERENCE}\"\n}}\n");
         let body = if new_file { start.as_str() } else { body };
         let edited = edit(body)?;
@@ -136,9 +140,6 @@ impl SettingsWriter {
             return Ok(());
         }
         let edited = format!("{bom}{edited}");
-        // Through a link to the file it names, so the link stays a link.
-        let target = real_file(&self.path)
-            .map_err(|err| WriteError::Io(format!("following the settings file's link: {err}")))?;
         if let Some(dir) = target.parent()
             && !dir.as_os_str().is_empty()
         {
@@ -258,7 +259,13 @@ fn remove_setting(text: &str, key: &str) -> Result<String, WriteError> {
     };
     prop.remove();
     for (prop, inner) in group_props.into_iter().rev() {
-        if !inner.properties().is_empty() {
+        // A group left with only a comment keeps it, and so stays.
+        let bare: String = inner
+            .to_string()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if bare != "{}" {
             break;
         }
         prop.remove();
@@ -554,6 +561,12 @@ pub(crate) mod tests {
             .set("log.level", &json!("trace"), &load(&link).version)
             .unwrap();
         assert!(std::fs::read_to_string(&target).unwrap().contains("trace"));
+        // Made away from the schema, so it does not point at one.
+        assert!(
+            !std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("$schema")
+        );
         assert!(
             std::fs::symlink_metadata(&link)
                 .unwrap()
@@ -576,6 +589,17 @@ pub(crate) mod tests {
         let current = f.current.borrow().clone();
         assert_eq!(current.settings.log.level, LogLevel::Info);
         assert_eq!(current.set_in_file, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_reset_keeps_a_group_that_holds_a_comment() {
+        let f = fixture(Some(
+            "{\n  \"log\": {\n    // why: chasing a bug\n    \"level\": \"debug\"\n  }\n}\n",
+        ));
+        f.writer.reset("log.level", &f.version()).unwrap();
+        let text = f.text();
+        assert!(text.contains("// why: chasing a bug"), "{text}");
+        assert!(!text.contains("level"), "{text}");
     }
 
     #[test]

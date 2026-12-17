@@ -139,10 +139,14 @@ fn setting_holding(path: &str, keys: &[String]) -> Option<String> {
 /// Every setting's dotted key (`log.level`), sorted: the settings the
 /// schema defines, not the groups that hold them.
 pub fn setting_keys() -> Vec<String> {
-    oneiric_protocol::settings::definitions()
-        .into_iter()
-        .map(|definition| definition.key)
-        .collect()
+    // Built from the schema once, not on every read of the file.
+    static KEYS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        oneiric_protocol::settings::definitions()
+            .into_iter()
+            .map(|definition| definition.key)
+            .collect()
+    });
+    KEYS.clone()
 }
 
 /// The value at dotted `key` in `value`, if there is one.

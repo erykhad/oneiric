@@ -141,12 +141,19 @@ impl Followed {
                 let _ = self.watcher.unwatch(&dir);
             }
         }
-        for (dir, _) in wanted {
-            if !self.dirs.contains(&dir) {
-                self.watcher
-                    .watch(&dir, RecursiveMode::NonRecursive)
-                    .map_err(|err| format!("cannot watch {}: {err}", dir.display()))?;
-                self.dirs.push(dir);
+        // Only the settings file's own folder must be watched. A link may
+        // point into a folder that does not exist yet; repointing or fixing
+        // the link changes the own folder, and then the target is tried again.
+        for (index, (dir, _)) in wanted.into_iter().enumerate() {
+            if self.dirs.contains(&dir) {
+                continue;
+            }
+            match self.watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                Ok(()) => self.dirs.push(dir),
+                Err(err) if index == 0 => {
+                    return Err(format!("cannot watch {}: {err}", dir.display()));
+                }
+                Err(_) => {}
             }
         }
         Ok(())
@@ -391,6 +398,32 @@ mod tests {
         assert_eq!(followed.dirs, [dir.path().to_owned(), new]);
         let names = followed.names.lock().unwrap().clone();
         assert_eq!(names, [OsString::from(FILE_NAME), OsString::from("b.json")]);
+    }
+
+    #[test]
+    fn a_link_into_a_missing_folder_is_still_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join(FILE_NAME);
+        let missing = dir.path().join("missing").join("a.json");
+        if !crate::write::tests::symlink(&missing, &link) {
+            return;
+        }
+        let watched = Watched::start(link.clone());
+        assert!(
+            !watched
+                .current()
+                .problems
+                .iter()
+                .any(|problem| matches!(problem, Problem::NotWatched(_))),
+            "{:?}",
+            watched.current().problems
+        );
+        // Fixing the link is noticed.
+        let real = dir.path().join("real.json");
+        std::fs::write(&real, r#"{ "log": { "level": "debug" } }"#).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        assert!(crate::write::tests::symlink(&real, &link));
+        wait_for(&watched, |loaded| loaded.settings == debug());
     }
 
     #[test]

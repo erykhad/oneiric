@@ -99,7 +99,10 @@ pub enum ClientMessage {
     /// `write_setting` is.
     ResetSetting {
         request_id: u64,
+        /// The setting, as a dotted path (`log.level`).
         key: String,
+        /// The `version` of the settings the client saw, as for
+        /// `write_setting`.
         expected_version: String,
     },
 }

@@ -20,6 +20,11 @@ use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, Tone}
 
 pub use oneiric_protocol::settings::Scope;
 
+/// What a write that met a `conflict` says: the daemon sent the file as it
+/// now is just before.
+pub const SETTINGS_CHANGED: &str =
+    "the settings file was changed elsewhere meanwhile; this shows it as it is now";
+
 /// One change to send: set a setting, or reset it to its default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingWrite {
@@ -145,8 +150,12 @@ impl SettingsModel {
     pub fn set_status(&mut self, status: ConnectionStatus) {
         // Settings from an earlier connection may be stale: the daemon sends
         // them again once connected.
+        // A write in flight has had its outcome by now (the connection
+        // reports unanswered writes before it reports the loss); none is
+        // left waiting, so the window cannot stay disabled.
         if status != ConnectionStatus::Connected {
             self.shown = None;
+            self.pending = None;
         }
         self.status = status;
     }
@@ -573,6 +582,16 @@ mod tests {
         let (second, write) = choose_level(&mut model, LogLevel::Trace).unwrap();
         assert_ne!(first, second);
         assert_eq!(write.expected_version, "v2");
+    }
+
+    #[test]
+    fn losing_the_connection_ends_a_write_in_flight() {
+        let mut model = SettingsModel::fixture(LogLevel::Info);
+        choose_level(&mut model, LogLevel::Debug).unwrap();
+        model.set_status(ConnectionStatus::Disconnected("lost".into()));
+        model.set_status(ConnectionStatus::Connected);
+        model.show(Settings::default(), "v2".into(), Vec::new(), Vec::new());
+        assert!(log_row(&model).enabled);
     }
 
     #[test]

@@ -37,9 +37,10 @@ use gpui_component::input::Input;
 /// Selectors of the workspace's and the settings window's elements. Threads
 /// are `thread-row-<id>`; a project's header is `project-row-<id>` and its
 /// new-thread button `new-thread-in-project-<id>`; the group of threads in
-/// no project uses `none` for the id. Log level options are
-/// `log-level-<level>`, settings sections `settings-section-<id>`, Reset
-/// `settings-reset-<key>`.
+/// no project uses `none` for the id. A setting's options are
+/// `settings-choice-<key>-<value>`, its Reset `settings-reset-<key>` and
+/// its override note `settings-overridden-<key>`; sections are
+/// `settings-section-<id>`.
 pub mod selector {
     use crate::view_model::Group;
 

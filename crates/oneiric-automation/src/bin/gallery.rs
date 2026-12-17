@@ -22,7 +22,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Bounds, Context, Window, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
-use oneiric_ui::view_model::settings::SettingsModel;
+use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingsModel};
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, Group, WorkspaceModel};
 use oneiric_ui::views::WorkspaceView;
 use oneiric_ui::views::settings::{SETTINGS_WINDOW, SettingsView};
@@ -99,10 +99,7 @@ fn settings_fixture(component: &str) -> Option<SettingsModel> {
                 Vec::new(),
             );
             if let Some((id, _)) = model.choose("log.level", "debug") {
-                let rejected = CommandOutcome::Rejected(
-                    "the settings file was changed elsewhere meanwhile; this shows it as it is now"
-                        .into(),
-                );
+                let rejected = CommandOutcome::Rejected(SETTINGS_CHANGED.into());
                 model.write_outcome(id, rejected);
             }
             Some(model)

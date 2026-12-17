@@ -214,9 +214,11 @@ expression: json_schema()
         "description": "Remove one setting from the daemon's settings file, so it has its\ndefault (nothing to do if the file does not set it). Replied to as\n`write_setting` is.",
         "properties": {
           "expected_version": {
+            "description": "The `version` of the settings the client saw, as for\n`write_setting`.",
             "type": "string"
           },
           "key": {
+            "description": "The setting, as a dotted path (`log.level`).",
             "type": "string"
           },
           "request_id": {

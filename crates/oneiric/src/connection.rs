@@ -27,7 +27,7 @@ use std::time::Duration;
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_protocol::settings::{SettingStatus, Settings};
 use oneiric_protocol::{ServerMessage, WireCommand, WireProject, WireThread};
-use oneiric_ui::view_model::settings::SettingWrite;
+use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingWrite};
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -327,10 +327,6 @@ fn outcome(reply: Reply) -> CommandOutcome {
         Reply::Conflict => CommandOutcome::Rejected(SETTINGS_CHANGED.to_owned()),
     }
 }
-
-/// Why a settings write was not made when the file changed meanwhile.
-const SETTINGS_CHANGED: &str =
-    "the settings file was changed elsewhere meanwhile; this shows it as it is now";
 
 /// Wait for `future` while answering every command with
 /// [`CommandOutcome::NotSent`]. `None` if the UI went away meanwhile.

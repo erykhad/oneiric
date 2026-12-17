@@ -149,24 +149,30 @@ impl AppView {
             }),
             ..Default::default()
         };
-        let created = Rc::new(RefCell::new(None));
-        let created_in_window = created.clone();
+        // Its events are wired as the view is made, so nothing it asks for
+        // before the window has finished opening is lost.
+        let events = Rc::new(RefCell::new(None));
+        let events_in_window = events.clone();
+        let app = cx.weak_entity();
         let opening = cx.open_window(options, move |window, cx| {
             let view = cx.new(|cx| SettingsView::new(model, window, cx));
             window.focus(&view.focus_handle(cx), cx);
-            *created_in_window.borrow_mut() = Some(view.clone());
+            *events_in_window.borrow_mut() = Some(cx.subscribe(&view, move |view, event, cx| {
+                let _ = app.update(cx, |this, cx| this.on_settings_event(view, event, cx));
+            }));
             cx.new(|cx| Root::new(view, window, cx))
         });
         self.opening_settings = true;
         cx.spawn(async move |this, cx| {
             let opened = opening.await;
-            let _ = this.update(cx, |this, cx| {
+            let handle = opened.as_ref().ok().copied();
+            let kept = this.update(cx, |this, _| {
                 this.opening_settings = false;
-                match (opened, created.borrow_mut().take()) {
-                    (Ok(handle), Some(view)) => {
+                match (opened, events.borrow_mut().take()) {
+                    (Ok(handle), Some(events)) => {
                         this.settings_window = Some(SettingsWindow {
                             handle,
-                            _events: cx.subscribe(&view, Self::on_settings_event),
+                            _events: events,
                         });
                     }
                     (Ok(_), None) => tracing::error!("the settings window opened without its view"),
@@ -175,6 +181,12 @@ impl AppView {
                     }
                 }
             });
+            // The main window closed while this one opened: it has no owner.
+            if kept.is_err()
+                && let Some(handle) = handle
+            {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
         })
         .detach();
     }

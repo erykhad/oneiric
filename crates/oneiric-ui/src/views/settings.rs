@@ -431,7 +431,10 @@ impl SettingsView {
             .flex()
             .items_center()
             .gap_2()
-            .when(row.modified && row.enabled, |controls| {
+            // Shown while the file sets it, so the row does not jump while a
+            // write is on its way; it acts only when a change can be sent.
+            .when(row.modified, |controls| {
+                let enabled = row.enabled;
                 controls.child(
                     div()
                         .id(SharedString::from(reset_selector.clone()))
@@ -441,10 +444,19 @@ impl SettingsView {
                         .items_center()
                         .rounded(Radius::Sm.px())
                         .typography(TextSize::Ui, cx)
-                        .text_color(colors.text_muted)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(colors.element_selected).text_color(colors.text))
-                        .on_click(cx.listener(move |this, _, _, cx| this.reset(&key, cx)))
+                        .text_color(if enabled {
+                            colors.text_muted
+                        } else {
+                            colors.text_disabled
+                        })
+                        .when(enabled, |reset| {
+                            reset
+                                .cursor_pointer()
+                                .hover(|style| {
+                                    style.bg(colors.element_selected).text_color(colors.text)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| this.reset(&key, cx)))
+                        })
                         .child("Reset")
                         .tagged(Tag::new(reset_selector, Role::Button, "Reset")),
                 )
