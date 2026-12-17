@@ -84,6 +84,7 @@ fn the_row_appears_when_the_daemon_event_arrives(cx: &mut TestAppContext) {
                 project_id: None,
                 title: "Fix login".into(),
                 created_at_ms: 0,
+                archived_at_ms: None,
             };
             view.upsert_thread(&thread, cx);
         });

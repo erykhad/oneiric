@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use gpui::{AnyWindowHandle, App, AppContext as _, AsyncApp, WeakEntity};
 use oneiric_ui::view_model::{
-    CommandOutcome, ConnectionStatus, Group, RenameTarget, Selection, SidebarEntry,
+    CommandOutcome, ConnectionStatus, Group, Selection, SidebarEntry, Target,
 };
 use oneiric_ui::views::WorkspaceView;
 use serde_json::{Value, json};
@@ -338,12 +338,21 @@ fn state_json(view: &WorkspaceView, cx: &App) -> Value {
     let projects: Vec<Value> = model
         .projects()
         .iter()
-        .map(|row| json!({ "id": row.id, "name": row.name, "root": row.root }))
+        .map(|row| {
+            json!({ "id": row.id, "name": row.name, "root": row.root, "archived": row.archived })
+        })
         .collect();
     let threads: Vec<Value> = model
         .threads()
         .iter()
-        .map(|row| json!({ "id": row.id, "project_id": row.project_id, "title": row.title }))
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "project_id": row.project_id,
+                "title": row.title,
+                "archived": row.archived,
+            })
+        })
         .collect();
     let group = |group: Group| group.project_id().map_or(Value::Null, |id| json!(id));
     let selection = match model.selection() {
@@ -353,8 +362,8 @@ fn state_json(view: &WorkspaceView, cx: &App) -> Value {
     // What is being renamed, and the name in its field so far.
     let renaming = match model.renaming() {
         None => Value::Null,
-        Some(RenameTarget::Project(id)) => json!({ "project": id, "text": view.rename_text(cx) }),
-        Some(RenameTarget::Thread(id)) => json!({ "thread": id, "text": view.rename_text(cx) }),
+        Some(Target::Project(id)) => json!({ "project": id, "text": view.rename_text(cx) }),
+        Some(Target::Thread(id)) => json!({ "thread": id, "text": view.rename_text(cx) }),
     };
     let sidebar: Vec<Value> = model
         .entries()
@@ -367,6 +376,9 @@ fn state_json(view: &WorkspaceView, cx: &App) -> Value {
                 ..
             } => json!({ "project": group(*id), "name": name, "collapsed": collapsed }),
             SidebarEntry::Thread { id, title, .. } => json!({ "thread": id, "title": title }),
+            SidebarEntry::Archived { count, collapsed } => {
+                json!({ "archived": count, "collapsed": collapsed })
+            }
         })
         .collect();
     json!({

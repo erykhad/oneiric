@@ -108,6 +108,72 @@ expression: json_schema()
               "title"
             ],
             "type": "object"
+          },
+          {
+            "description": "Hide a project, and its threads with it, until it is unarchived. It\ntakes no new threads meanwhile. Archiving what is archived (or\nunarchiving what is not) is accepted and changes nothing.",
+            "properties": {
+              "project_id": {
+                "$ref": "#/$defs/ProjectId"
+              },
+              "type": {
+                "const": "archive_project",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "project_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "project_id": {
+                "$ref": "#/$defs/ProjectId"
+              },
+              "type": {
+                "const": "unarchive_project",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "project_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Hide a thread until it is unarchived; repeating it changes nothing.",
+            "properties": {
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "archive_thread",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "unarchive_thread",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id"
+            ],
+            "type": "object"
           }
         ]
       }
@@ -379,6 +445,16 @@ expression: json_schema()
       "WireProject": {
         "description": "A project as clients show it.",
         "properties": {
+          "archived_at_ms": {
+            "default": null,
+            "description": "When it was archived; `null` while it is not. An archived project's\nthreads are hidden with it, whatever their own `archived_at_ms`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "created_at_ms": {
             "format": "uint64",
             "minimum": 0,
@@ -406,6 +482,16 @@ expression: json_schema()
       "WireThread": {
         "description": "A thread as clients show it.",
         "properties": {
+          "archived_at_ms": {
+            "default": null,
+            "description": "When it was archived; `null` while it is not.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "created_at_ms": {
             "format": "uint64",
             "minimum": 0,

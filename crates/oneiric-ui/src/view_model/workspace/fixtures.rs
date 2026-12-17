@@ -18,6 +18,7 @@ impl WorkspaceModel {
                 project_id: None,
                 title: format!("Thread {id}: refactor the session state machine"),
                 created_at_ms: 0,
+                archived_at_ms: None,
             })
             .collect();
         model.show_snapshot(&[], &threads);
@@ -35,12 +36,14 @@ impl WorkspaceModel {
             name: name.into(),
             root: root.into(),
             created_at_ms: 0,
+            archived_at_ms: None,
         };
         let thread = |thread_id: u64, project_id: Option<u64>, title: &str| WireThread {
             thread_id: ThreadId::new(thread_id),
             project_id: project_id.map(ProjectId::new),
             title: title.into(),
             created_at_ms: 0,
+            archived_at_ms: None,
         };
         model.show_snapshot(
             &[
@@ -54,6 +57,38 @@ impl WorkspaceModel {
                 thread(1, Some(1), "Refactor the session state machine"),
             ],
         );
+        model
+    }
+}
+
+impl WorkspaceModel {
+    /// [`Self::fixture_with_projects`] with an archived project and an
+    /// archived thread, the "Archived" group open, for the gallery and
+    /// tests.
+    pub fn fixture_with_archived() -> Self {
+        let mut model = Self::fixture_with_projects();
+        model.upsert_project(&WireProject {
+            project_id: ProjectId::new(3),
+            name: "prototype".into(),
+            root: "C:\\work\\prototype".into(),
+            created_at_ms: 0,
+            archived_at_ms: Some(1),
+        });
+        model.upsert_thread(&WireThread {
+            thread_id: ThreadId::new(5),
+            project_id: Some(ProjectId::new(3)),
+            title: "Try a webview shell".into(),
+            created_at_ms: 0,
+            archived_at_ms: None,
+        });
+        model.upsert_thread(&WireThread {
+            thread_id: ThreadId::new(3),
+            project_id: None,
+            title: "Draft release notes".into(),
+            created_at_ms: 0,
+            archived_at_ms: Some(1),
+        });
+        model.toggle_archived();
         model
     }
 }

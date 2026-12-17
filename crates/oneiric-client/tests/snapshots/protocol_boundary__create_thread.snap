@@ -9,6 +9,7 @@ expression: event.unwrap()
     "thread_id": 1,
     "project_id": null,
     "title": "Fix login",
-    "created_at_ms": 1000
+    "created_at_ms": 1000,
+    "archived_at_ms": null
   }
 }

@@ -7,8 +7,8 @@
 mod workspace;
 
 pub use workspace::{
-    Banner, Center, Group, NO_PROJECT, ProjectRow, RenameTarget, Restore, Selection, SidebarEntry,
-    SidebarFooter, ThreadRow, WorkspaceModel,
+    Banner, Center, Group, NO_PROJECT, ProjectRow, Restore, Selection, SidebarEntry, SidebarFooter,
+    Target, ThreadRow, WorkspaceModel,
 };
 
 pub mod settings;

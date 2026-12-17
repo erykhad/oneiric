@@ -198,6 +198,22 @@ pub enum WireCommand {
         thread_id: ThreadId,
         title: String,
     },
+    /// Hide a project, and its threads with it, until it is unarchived. It
+    /// takes no new threads meanwhile. Archiving what is archived (or
+    /// unarchiving what is not) is accepted and changes nothing.
+    ArchiveProject {
+        project_id: ProjectId,
+    },
+    UnarchiveProject {
+        project_id: ProjectId,
+    },
+    /// Hide a thread until it is unarchived; repeating it changes nothing.
+    ArchiveThread {
+        thread_id: ThreadId,
+    },
+    UnarchiveThread {
+        thread_id: ThreadId,
+    },
 }
 
 /// A project's id on the wire: a bare number, allocated by the daemon,
@@ -255,6 +271,10 @@ pub struct WireProject {
     /// The folder, an absolute path on the daemon's machine.
     pub root: String,
     pub created_at_ms: u64,
+    /// When it was archived; `null` while it is not. An archived project's
+    /// threads are hidden with it, whatever their own `archived_at_ms`.
+    #[serde(default)]
+    pub archived_at_ms: Option<u64>,
 }
 
 /// A thread as clients show it.
@@ -265,6 +285,9 @@ pub struct WireThread {
     pub project_id: Option<ProjectId>,
     pub title: String,
     pub created_at_ms: u64,
+    /// When it was archived; `null` while it is not.
+    #[serde(default)]
+    pub archived_at_ms: Option<u64>,
 }
 
 /// JSON Schema for both message directions, the contract for non-Rust clients.
@@ -324,8 +347,10 @@ mod tests {
             project_id: Some(ProjectId::new(3)),
             title: "t".into(),
             created_at_ms: 0,
+            archived_at_ms: None,
         };
-        let json = r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0}"#;
+        let json =
+            r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
         assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
     }

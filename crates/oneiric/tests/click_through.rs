@@ -14,7 +14,7 @@ use gpui::TestAppContext;
 use oneiric::test_support::{Daemon, click, composer_text, has_row, open_app, wait_until};
 use oneiric_protocol::{ThreadId, WireThread};
 use oneiric_ui::elements::selector;
-use oneiric_ui::view_model::{CommandOutcome, Group, RenameTarget};
+use oneiric_ui::view_model::{CommandOutcome, Group, Target};
 
 #[gpui::test]
 fn clicking_new_thread_creates_the_thread_in_the_daemon(cx: &mut TestAppContext) {
@@ -40,6 +40,7 @@ fn clicking_new_thread_creates_the_thread_in_the_daemon(cx: &mut TestAppContext)
             project_id: None,
             title: "Fix login".into(),
             created_at_ms: 1_000,
+            archived_at_ms: None,
         }]
     );
 }
@@ -132,7 +133,7 @@ fn renaming_a_project_in_its_row_renames_it_in_the_daemon(cx: &mut TestAppContex
     });
     assert_eq!(
         cx.update(|_, cx| view.read(cx).model().renaming()),
-        Some(RenameTarget::Project(id)),
+        Some(Target::Project(id)),
         "the refused rename opens again"
     );
 
@@ -142,4 +143,42 @@ fn renaming_a_project_in_its_row_renames_it_in_the_daemon(cx: &mut TestAppContex
         view.model().projects()[0].name == "Renamed"
     });
     assert_eq!(cx.update(|_, cx| view.read(cx).model().renaming()), None);
+}
+
+/// Archiving a thread from its menu moves it under "Archived" once the
+/// daemon has archived it; unarchiving brings it back to its group.
+#[gpui::test]
+fn archiving_a_thread_moves_it_under_archived(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let (view, cx) = open_app(cx, &daemon);
+    click(cx, selector::COMPOSER_INPUT);
+    cx.simulate_input("Old idea");
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &view, "the new row", |view| has_row(view, "Old idea"));
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.archive(Target::Thread(ThreadId::new(1)), cx)
+        })
+    });
+    wait_until(cx, &view, "the archived row", |view| {
+        view.model().threads()[0].archived
+    });
+    assert!(
+        cx.debug_bounds("thread-row-1").is_none(),
+        "hidden until opened"
+    );
+    click(cx, selector::ARCHIVED_ROW);
+    assert!(cx.debug_bounds("thread-row-1").is_some());
+    assert!(daemon.threads()[0].archived_at_ms.is_some());
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.unarchive(Target::Thread(ThreadId::new(1)), cx)
+        })
+    });
+    wait_until(cx, &view, "the unarchived row", |view| {
+        !view.model().threads()[0].archived
+    });
+    assert!(cx.debug_bounds(selector::ARCHIVED_ROW).is_none());
 }

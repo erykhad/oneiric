@@ -316,6 +316,74 @@ async fn daemon_keeps_projects_and_their_threads() {
     }
 }
 
+/// Archiving changes a row: it comes again with the time it was archived,
+/// and without it once unarchived. An archived project takes no new thread.
+#[tokio::test]
+async fn daemon_archives_and_unarchives_rows() {
+    let daemon = TestDaemon::start().await;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("oneiric").to_str().unwrap().to_owned();
+    let project = WireCommand::CreateProject { root, name: None };
+    assert_eq!(send(&daemon, project).await, Reply::Accepted);
+    create_thread(&daemon, "loose").await;
+    let (mut client, _) = Client::connect(&daemon.url(), "watcher", Resume::LiveOnly)
+        .await
+        .unwrap();
+
+    let archive = WireCommand::ArchiveThread {
+        thread_id: ThreadId::new(1),
+    };
+    assert_eq!(send(&daemon, archive.clone()).await, Reply::Accepted);
+    let ServerMessage::ThreadUpserted { seq, thread } =
+        message(client.next_message().await.unwrap())
+    else {
+        panic!("expected thread 1");
+    };
+    assert_eq!((seq, thread.thread_id), (3, ThreadId::new(1)));
+    assert!(thread.archived_at_ms.is_some());
+    // Again: accepted, and nothing changes, so no row comes.
+    assert_eq!(send(&daemon, archive).await, Reply::Accepted);
+    let unarchive = WireCommand::UnarchiveThread {
+        thread_id: ThreadId::new(1),
+    };
+    assert_eq!(send(&daemon, unarchive).await, Reply::Accepted);
+    let ServerMessage::ThreadUpserted { seq, thread } =
+        message(client.next_message().await.unwrap())
+    else {
+        panic!("expected thread 1");
+    };
+    assert_eq!((seq, thread.archived_at_ms), (4, None));
+
+    let archive = WireCommand::ArchiveProject {
+        project_id: ProjectId::new(1),
+    };
+    assert_eq!(send(&daemon, archive).await, Reply::Accepted);
+    let ServerMessage::ProjectUpserted { project, .. } =
+        message(client.next_message().await.unwrap())
+    else {
+        panic!("expected project 1");
+    };
+    assert!(project.archived_at_ms.is_some());
+    let thread = WireCommand::CreateThread {
+        title: "x".into(),
+        project_id: Some(ProjectId::new(1)),
+    };
+    assert_eq!(
+        send(&daemon, thread).await,
+        Reply::Rejected("the project \"oneiric\" is archived".into())
+    );
+    let unarchive = WireCommand::UnarchiveProject {
+        project_id: ProjectId::new(1),
+    };
+    assert_eq!(send(&daemon, unarchive).await, Reply::Accepted);
+    let ServerMessage::ProjectUpserted { project, .. } =
+        message(client.next_message().await.unwrap())
+    else {
+        panic!("expected project 1");
+    };
+    assert_eq!(project.archived_at_ms, None);
+}
+
 /// A command the state cannot commit is `failed`, not `rejected`: no rule
 /// refused it, nothing was committed, and sending it again may work.
 #[tokio::test]

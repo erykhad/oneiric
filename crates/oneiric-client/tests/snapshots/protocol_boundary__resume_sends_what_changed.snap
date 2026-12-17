@@ -9,6 +9,7 @@ expression: message(resumed.next_message().await.unwrap())
     "thread_id": 2,
     "project_id": null,
     "title": "two",
-    "created_at_ms": 1000
+    "created_at_ms": 1000,
+    "archived_at_ms": null
   }
 }

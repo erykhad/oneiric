@@ -7,6 +7,8 @@
   known by its absolute root path; one project per folder.
 - **Thread**: one conversation with a coding agent, with its own history. It
   belongs to one project or to none.
+- **Archived**: a project or thread hidden until it is unarchived; nothing
+  else about it changes. An archived project hides its threads with it.
 - **Turn**: one prompt to a provider and everything it produces until it ends.
 - **Provider**: a coding agent backend (Claude Code, Codex, an ACP agent).
 - **Adapter**: code that maps one provider's protocol onto canonical provider events.

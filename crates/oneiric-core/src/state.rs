@@ -19,6 +19,9 @@ pub struct Project {
     pub name: String,
     pub root: ProjectRoot,
     pub created_at: Timestamp,
+    /// When it was archived; `None` while it is not. Its threads are
+    /// hidden with it.
+    pub archived_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +31,8 @@ pub struct Thread {
     pub project_id: Option<ProjectId>,
     pub title: String,
     pub created_at: Timestamp,
+    /// When it was archived; `None` while it is not.
+    pub archived_at: Option<Timestamp>,
 }
 
 impl State {
@@ -46,6 +51,7 @@ impl State {
                         name: name.clone(),
                         root: root.clone(),
                         created_at: *created_at,
+                        archived_at: None,
                     },
                 );
             }
@@ -67,12 +73,39 @@ impl State {
                         project_id: *project_id,
                         title: title.clone(),
                         created_at: *created_at,
+                        archived_at: None,
                     },
                 );
             }
             Event::ThreadRenamed { thread_id, title } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.title.clone_from(title);
+                }
+            }
+            Event::ProjectArchived {
+                project_id,
+                archived_at,
+            } => {
+                if let Some(project) = self.projects.get_mut(project_id) {
+                    project.archived_at = Some(*archived_at);
+                }
+            }
+            Event::ProjectUnarchived { project_id } => {
+                if let Some(project) = self.projects.get_mut(project_id) {
+                    project.archived_at = None;
+                }
+            }
+            Event::ThreadArchived {
+                thread_id,
+                archived_at,
+            } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.archived_at = Some(*archived_at);
+                }
+            }
+            Event::ThreadUnarchived { thread_id } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.archived_at = None;
                 }
             }
         }

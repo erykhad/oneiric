@@ -54,6 +54,8 @@ pub mod selector {
     /// the start of the centre's toolbar, while it is collapsed).
     pub const SIDEBAR_TOGGLE: &str = "sidebar-toggle";
     pub const SIDEBAR_FOOTER: &str = "sidebar-footer";
+    /// The header of what is archived, at the bottom of the sidebar.
+    pub const ARCHIVED_ROW: &str = "archived-row";
     /// The field in a project's or thread's row while it is renamed.
     pub const RENAME_INPUT: &str = "rename-input";
     pub const SETTINGS_SEARCH: &str = "settings-search";

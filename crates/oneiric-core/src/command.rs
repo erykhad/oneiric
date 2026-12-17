@@ -25,4 +25,18 @@ pub enum Command {
         thread_id: ThreadId,
         title: String,
     },
+    /// Hide a project, and its threads with it, until it is unarchived.
+    ArchiveProject {
+        project_id: ProjectId,
+    },
+    UnarchiveProject {
+        project_id: ProjectId,
+    },
+    /// Hide a thread until it is unarchived.
+    ArchiveThread {
+        thread_id: ThreadId,
+    },
+    UnarchiveThread {
+        thread_id: ThreadId,
+    },
 }

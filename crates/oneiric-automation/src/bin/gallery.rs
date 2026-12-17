@@ -4,7 +4,8 @@
 //! gallery <component> [--out <file.png>]
 //! components: workspace, workspace-empty, workspace-long,
 //!             workspace-collapsed, sidebar-collapsed, thread-selected,
-//!             project-renaming, thread-renaming, composer-in-project,
+//!             project-renaming, thread-renaming, sidebar-archived,
+//!             composer-in-project,
 //!             composer-typed, composer-rejected, composer-not-sent,
 //!             settings, settings-modified, settings-overridden, settings-problems,
 //!             settings-disconnected, settings-search,
@@ -27,9 +28,7 @@ use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
 use oneiric_protocol::{ProjectId, ThreadId};
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingsModel};
-use oneiric_ui::view_model::{
-    CommandOutcome, ConnectionStatus, Group, RenameTarget, WorkspaceModel,
-};
+use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, Group, Target, WorkspaceModel};
 use oneiric_ui::views::WorkspaceView;
 use oneiric_ui::views::settings::{SETTINGS_WINDOW, SettingsView};
 use std::path::PathBuf;
@@ -37,6 +36,7 @@ use std::path::PathBuf;
 const COMPONENTS: &str = "workspace, workspace-empty, workspace-long, workspace-collapsed, \
                           sidebar-collapsed, \
                           thread-selected, project-renaming, thread-renaming, \
+                          sidebar-archived, \
                           composer-in-project, composer-typed, \
                           composer-rejected, composer-not-sent, \
                           settings, settings-modified, settings-overridden, settings-problems, \
@@ -50,7 +50,7 @@ enum Component {
     /// The workspace over a model, with text already in its composer.
     Workspace(Box<WorkspaceModel>, &'static str),
     /// The workspace over a model, renaming a row.
-    Renaming(Box<WorkspaceModel>, RenameTarget),
+    Renaming(Box<WorkspaceModel>, Target),
     /// The settings window over a model, with text in its search box.
     Settings(Box<SettingsModel>, &'static str),
     /// A preview function's sheet.
@@ -73,14 +73,14 @@ fn component(name: &str) -> Option<Component> {
         }
         "project-renaming" => Some(Component::Renaming(
             Box::new(WorkspaceModel::fixture_with_projects()),
-            RenameTarget::Project(ProjectId::new(2)),
+            Target::Project(ProjectId::new(2)),
         )),
         "thread-renaming" => {
             let mut model = WorkspaceModel::fixture_with_projects();
             model.select_thread(ThreadId::new(4));
             Some(Component::Renaming(
                 Box::new(model),
-                RenameTarget::Thread(ThreadId::new(4)),
+                Target::Thread(ThreadId::new(4)),
             ))
         }
         _ => fixture(name).map(|(model, text)| Component::Workspace(Box::new(model), text)),
@@ -161,6 +161,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
             model.select_thread(ThreadId::new(4));
             Some((model, ""))
         }
+        "sidebar-archived" => Some((WorkspaceModel::fixture_with_archived(), "")),
         "composer-in-project" => {
             let mut model = WorkspaceModel::fixture_with_projects();
             model.start_draft(Group::Project(ProjectId::new(2)));

@@ -11,7 +11,8 @@
 //! - the centre pane ([`Center`]): the selected thread, or a draft of a new
 //!   thread in a project, whose composer sends `create_thread`;
 //! - a rename of a project or thread, edited in its sidebar row, which
-//!   sends `rename_project` or `rename_thread`;
+//!   sends `rename_project` or `rename_thread`, and archiving or
+//!   unarchiving one;
 //! - the status banner over the centre pane, while the daemon is out of
 //!   reach or the last command did not go through.
 //!
@@ -49,6 +50,8 @@ pub struct ProjectRow {
     pub name: String,
     /// Its folder, an absolute path on the daemon's machine.
     pub root: String,
+    /// Archived: listed under "Archived" with all its threads.
+    pub archived: bool,
 }
 
 /// A thread as the daemon sent it.
@@ -57,6 +60,8 @@ pub struct ThreadRow {
     pub id: ThreadId,
     pub project_id: Option<ProjectId>,
     pub title: String,
+    /// Archived: listed under "Archived".
+    pub archived: bool,
 }
 
 impl ThreadRow {
@@ -88,9 +93,9 @@ impl Group {
     }
 }
 
-/// What a rename changes: a project's name or a thread's title.
+/// A project or thread that a rename or an archive acts on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RenameTarget {
+pub enum Target {
     Project(ProjectId),
     Thread(ThreadId),
 }
@@ -149,9 +154,11 @@ pub struct WorkspaceModel {
     /// Most recently changed first.
     threads: Vec<ThreadRow>,
     collapsed: HashSet<Group>,
+    /// Whether the "Archived" group is open; it starts closed.
+    archived_open: bool,
     selection: Selection,
     /// The row whose name is being edited, if any: one at a time.
-    renaming: Option<RenameTarget>,
+    renaming: Option<Target>,
     sidebar_open: bool,
     /// The sidebar's rows, rebuilt whenever what they show changes.
     entries: Vec<SidebarEntry>,
@@ -168,6 +175,7 @@ impl Default for WorkspaceModel {
             projects: Vec::new(),
             threads: Vec::new(),
             collapsed: HashSet::new(),
+            archived_open: false,
             selection: Selection::Draft(Group::NoProject),
             renaming: None,
             sidebar_open: true,
@@ -301,22 +309,22 @@ impl WorkspaceModel {
     /// What is selected, as a project or thread a command can act on (F2
     /// renames it): the selected thread, or the project a draft is for.
     /// `None` for a draft in no project, which has no name to change.
-    pub fn selected_target(&self) -> Option<RenameTarget> {
+    pub fn selected_target(&self) -> Option<Target> {
         match self.selection {
-            Selection::Thread(id) => Some(RenameTarget::Thread(id)),
-            Selection::Draft(group) => group.project_id().map(RenameTarget::Project),
+            Selection::Thread(id) => Some(Target::Thread(id)),
+            Selection::Draft(group) => group.project_id().map(Target::Project),
         }
     }
 
     /// The row whose name is being edited, if any.
-    pub fn renaming(&self) -> Option<RenameTarget> {
+    pub fn renaming(&self) -> Option<Target> {
         self.renaming
     }
 
     /// Start editing `target`'s name in its row, ending any other rename.
     /// Returns the name to edit, or `None` (and starts nothing) if the
     /// daemon has sent no such row.
-    pub fn start_rename(&mut self, target: RenameTarget) -> Option<String> {
+    pub fn start_rename(&mut self, target: Target) -> Option<String> {
         let name = self.name_of(target)?.to_owned();
         self.renaming = Some(target);
         self.rebuild();
@@ -345,11 +353,11 @@ impl WorkspaceModel {
             return None;
         }
         let command = match target {
-            RenameTarget::Project(project_id) => WireCommand::RenameProject {
+            Target::Project(project_id) => WireCommand::RenameProject {
                 project_id,
                 name: name.to_owned(),
             },
-            RenameTarget::Thread(thread_id) => WireCommand::RenameThread {
+            Target::Thread(thread_id) => WireCommand::RenameThread {
                 thread_id,
                 title: name.to_owned(),
             },
@@ -365,6 +373,32 @@ impl WorkspaceModel {
             self.cancel_rename();
         }
         submitted
+    }
+
+    /// Show or hide what is archived.
+    pub fn toggle_archived(&mut self) {
+        self.archived_open = !self.archived_open;
+        self.rebuild();
+    }
+
+    /// The command that archives `target`, with the id its outcome will be
+    /// reported under. Nothing moves here: the row moves when the daemon
+    /// sends it archived. `None` while not connected.
+    pub fn submit_archive(&mut self, target: Target) -> Option<(SubmissionId, WireCommand)> {
+        let command = match target {
+            Target::Project(project_id) => WireCommand::ArchiveProject { project_id },
+            Target::Thread(thread_id) => WireCommand::ArchiveThread { thread_id },
+        };
+        self.submit(Pending::Archive, command)
+    }
+
+    /// The command that unarchives `target`, as [`Self::submit_archive`].
+    pub fn submit_unarchive(&mut self, target: Target) -> Option<(SubmissionId, WireCommand)> {
+        let command = match target {
+            Target::Project(project_id) => WireCommand::UnarchiveProject { project_id },
+            Target::Thread(thread_id) => WireCommand::UnarchiveThread { thread_id },
+        };
+        self.submit(Pending::Archive, command)
     }
 
     /// The command that adds the folder `root` as a project, named by the
@@ -500,31 +534,26 @@ impl WorkspaceModel {
     }
 
     /// The name `target` has now, if the daemon has sent its row.
-    fn name_of(&self, target: RenameTarget) -> Option<&str> {
+    fn name_of(&self, target: Target) -> Option<&str> {
         match target {
-            RenameTarget::Project(id) => self.project(id).map(|project| project.name.as_str()),
-            RenameTarget::Thread(id) => self.thread(id).map(|thread| thread.title.as_str()),
+            Target::Project(id) => self.project(id).map(|project| project.name.as_str()),
+            Target::Thread(id) => self.thread(id).map(|thread| thread.title.as_str()),
         }
     }
 
     fn group_name(&self, group: Group) -> String {
-        match group.project_id() {
-            Some(id) => self
-                .project(id)
-                .map(|project| project.name.clone())
-                .unwrap_or_default(),
-            None => NO_PROJECT.to_owned(),
-        }
+        group_name(&self.projects, group)
     }
 
     /// Recompute the sidebar's rows, and let go of a selection or a rename
-    /// whose thread or project is gone.
+    /// whose thread or project is gone, and of a draft in a project that is
+    /// archived (it takes no new threads).
     fn rebuild(&mut self) {
         let selection_exists = match self.selection {
             Selection::Thread(id) => self.threads.iter().any(|thread| thread.id == id),
             Selection::Draft(group) => group
                 .project_id()
-                .is_none_or(|id| self.project(id).is_some()),
+                .is_none_or(|id| self.project(id).is_some_and(|project| !project.archived)),
         };
         if !selection_exists {
             self.selection = Selection::Draft(Group::NoProject);
@@ -538,10 +567,25 @@ impl WorkspaceModel {
         self.entries = sidebar::entries(
             &self.projects,
             &self.threads,
-            &self.collapsed,
-            self.selection,
-            self.renaming,
+            &sidebar::Shown {
+                collapsed: &self.collapsed,
+                archived_open: self.archived_open,
+                selection: self.selection,
+                renaming: self.renaming,
+            },
         );
+    }
+}
+
+/// What `group` is called: its project's name, or [`NO_PROJECT`].
+fn group_name(projects: &[ProjectRow], group: Group) -> String {
+    match group.project_id() {
+        Some(id) => projects
+            .iter()
+            .find(|project| project.id == id)
+            .map(|project| project.name.clone())
+            .unwrap_or_default(),
+        None => NO_PROJECT.to_owned(),
     }
 }
 
@@ -550,6 +594,7 @@ fn project_row(project: &WireProject) -> ProjectRow {
         id: project.project_id,
         name: project.name.clone(),
         root: project.root.clone(),
+        archived: project.archived_at_ms.is_some(),
     }
 }
 
@@ -558,6 +603,7 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         id: thread.thread_id,
         project_id: thread.project_id,
         title: thread.title.clone(),
+        archived: thread.archived_at_ms.is_some(),
     }
 }
 
@@ -617,6 +663,7 @@ mod tests {
             project_id: project_id.map(ProjectId::new),
             title: title.into(),
             created_at_ms: 0,
+            archived_at_ms: None,
         }
     }
 
@@ -626,7 +673,23 @@ mod tests {
             name: name.into(),
             root: format!("C:\\work\\{name}"),
             created_at_ms: 0,
+            archived_at_ms: None,
         }
+    }
+
+    fn archived<T>(mut row: T, set: impl FnOnce(&mut T)) -> T {
+        set(&mut row);
+        row
+    }
+
+    fn archived_thread(id: u64, project_id: Option<u64>, title: &str) -> WireThread {
+        archived(thread(id, project_id, title), |t| {
+            t.archived_at_ms = Some(5)
+        })
+    }
+
+    fn archived_project(id: u64, name: &str) -> WireProject {
+        archived(project(id, name), |p| p.archived_at_ms = Some(5))
     }
 
     fn titles(model: &WorkspaceModel) -> Vec<&str> {
@@ -658,6 +721,7 @@ mod tests {
                     title,
                     selected,
                     renaming,
+                    meta,
                     ..
                 } => {
                     let title = if *renaming {
@@ -665,7 +729,14 @@ mod tests {
                     } else {
                         title.clone()
                     };
-                    format!("- {title}{}", if *selected { " *" } else { "" })
+                    let meta = meta.as_ref().map(|m| format!(" · {m}")).unwrap_or_default();
+                    format!("- {title}{meta}{}", if *selected { " *" } else { "" })
+                }
+                SidebarEntry::Archived { count, collapsed } => {
+                    format!(
+                        "{} Archived ({count})",
+                        if *collapsed { ">>" } else { "##" }
+                    )
                 }
             })
             .collect()
@@ -1074,12 +1145,12 @@ mod tests {
         model.select_thread(ThreadId::new(2));
         assert_eq!(
             model.selected_target(),
-            Some(RenameTarget::Thread(ThreadId::new(2)))
+            Some(Target::Thread(ThreadId::new(2)))
         );
         model.start_draft(Group::Project(ProjectId::new(1)));
         assert_eq!(
             model.selected_target(),
-            Some(RenameTarget::Project(ProjectId::new(1)))
+            Some(Target::Project(ProjectId::new(1)))
         );
         // "No project" is not a project: it has no name to change.
         model.start_draft(Group::NoProject);
@@ -1093,14 +1164,11 @@ mod tests {
         let mut model = WorkspaceModel::fixture_with_projects();
         assert_eq!(
             model
-                .start_rename(RenameTarget::Project(ProjectId::new(1)))
+                .start_rename(Target::Project(ProjectId::new(1)))
                 .as_deref(),
             Some("oneiric")
         );
-        assert_eq!(
-            model.renaming(),
-            Some(RenameTarget::Project(ProjectId::new(1)))
-        );
+        assert_eq!(model.renaming(), Some(Target::Project(ProjectId::new(1))));
         assert_eq!(sidebar(&model)[0], "# [oneiric] (2)");
         let (_, command) = model.submit_rename("Oneiric app").unwrap();
         assert_eq!(
@@ -1119,7 +1187,7 @@ mod tests {
         let mut model = WorkspaceModel::fixture_with_projects();
         assert_eq!(
             model
-                .start_rename(RenameTarget::Thread(ThreadId::new(3)))
+                .start_rename(Target::Thread(ThreadId::new(3)))
                 .as_deref(),
             Some("Draft release notes")
         );
@@ -1140,7 +1208,7 @@ mod tests {
     #[test]
     fn an_unchanged_name_ends_the_rename_and_sends_nothing() {
         let mut model = WorkspaceModel::fixture_with_projects();
-        model.start_rename(RenameTarget::Thread(ThreadId::new(3)));
+        model.start_rename(Target::Thread(ThreadId::new(3)));
         assert_eq!(model.submit_rename("Draft release notes"), None);
         assert_eq!(model.renaming(), None);
         assert_eq!(model.notice(), None);
@@ -1149,7 +1217,7 @@ mod tests {
     #[test]
     fn a_cancelled_rename_sends_nothing() {
         let mut model = WorkspaceModel::fixture_with_projects();
-        model.start_rename(RenameTarget::Project(ProjectId::new(2)));
+        model.start_rename(Target::Project(ProjectId::new(2)));
         model.cancel_rename();
         assert_eq!(model.renaming(), None);
         assert_eq!(model.submit_rename("x"), None);
@@ -1158,21 +1226,12 @@ mod tests {
     #[test]
     fn only_known_rows_and_one_at_a_time_are_renamed() {
         let mut model = WorkspaceModel::fixture_with_projects();
-        assert_eq!(
-            model.start_rename(RenameTarget::Project(ProjectId::new(9))),
-            None
-        );
-        assert_eq!(
-            model.start_rename(RenameTarget::Thread(ThreadId::new(9))),
-            None
-        );
+        assert_eq!(model.start_rename(Target::Project(ProjectId::new(9))), None);
+        assert_eq!(model.start_rename(Target::Thread(ThreadId::new(9))), None);
         assert_eq!(model.renaming(), None);
-        model.start_rename(RenameTarget::Project(ProjectId::new(1)));
-        model.start_rename(RenameTarget::Thread(ThreadId::new(4)));
-        assert_eq!(
-            model.renaming(),
-            Some(RenameTarget::Thread(ThreadId::new(4)))
-        );
+        model.start_rename(Target::Project(ProjectId::new(1)));
+        model.start_rename(Target::Thread(ThreadId::new(4)));
+        assert_eq!(model.renaming(), Some(Target::Thread(ThreadId::new(4))));
         assert_eq!(
             sidebar(&model)[..2],
             ["# oneiric (2)", "- [Projects and threads in the sidebar]"]
@@ -1183,7 +1242,7 @@ mod tests {
     #[test]
     fn a_rename_whose_row_is_gone_ends() {
         let mut model = WorkspaceModel::fixture_with_projects();
-        model.start_rename(RenameTarget::Project(ProjectId::new(1)));
+        model.start_rename(Target::Project(ProjectId::new(1)));
         model.connected(true);
         assert_eq!(model.renaming(), None);
     }
@@ -1194,12 +1253,9 @@ mod tests {
     fn a_rename_while_disconnected_is_not_sent_and_stays_open() {
         let mut model = WorkspaceModel::fixture_with_projects();
         model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
-        model.start_rename(RenameTarget::Project(ProjectId::new(1)));
+        model.start_rename(Target::Project(ProjectId::new(1)));
         assert_eq!(model.submit_rename("app"), None);
-        assert_eq!(
-            model.renaming(),
-            Some(RenameTarget::Project(ProjectId::new(1)))
-        );
+        assert_eq!(model.renaming(), Some(Target::Project(ProjectId::new(1))));
         assert!(
             model
                 .status_label()
@@ -1213,17 +1269,14 @@ mod tests {
     #[test]
     fn a_rename_that_did_not_go_through_opens_again_with_the_typed_name() {
         let mut model = WorkspaceModel::fixture_with_projects();
-        model.start_rename(RenameTarget::Project(ProjectId::new(1)));
+        model.start_rename(Target::Project(ProjectId::new(1)));
         let (id, _) = model.submit_rename("").unwrap();
         let rejected = CommandOutcome::Rejected("project name must not be empty".into());
         assert_eq!(
             model.command_outcome(id, rejected.clone(), ""),
             Some(Restore::Rename(String::new()))
         );
-        assert_eq!(
-            model.renaming(),
-            Some(RenameTarget::Project(ProjectId::new(1)))
-        );
+        assert_eq!(model.renaming(), Some(Target::Project(ProjectId::new(1))));
         assert_eq!(
             model.status_label(),
             "4 threads · command rejected: project name must not be empty"
@@ -1231,18 +1284,15 @@ mod tests {
 
         // Another rename opened meanwhile is left alone.
         model.cancel_rename();
-        model.start_rename(RenameTarget::Thread(ThreadId::new(1)));
+        model.start_rename(Target::Thread(ThreadId::new(1)));
         let (id, _) = model.submit_rename("x").unwrap();
-        model.start_rename(RenameTarget::Thread(ThreadId::new(2)));
+        model.start_rename(Target::Thread(ThreadId::new(2)));
         assert_eq!(model.command_outcome(id, rejected.clone(), ""), None);
-        assert_eq!(
-            model.renaming(),
-            Some(RenameTarget::Thread(ThreadId::new(2)))
-        );
+        assert_eq!(model.renaming(), Some(Target::Thread(ThreadId::new(2))));
 
         // An accepted rename does not come back.
         model.cancel_rename();
-        model.start_rename(RenameTarget::Thread(ThreadId::new(1)));
+        model.start_rename(Target::Thread(ThreadId::new(1)));
         let (id, _) = model.submit_rename("y").unwrap();
         assert_eq!(
             model.command_outcome(id, CommandOutcome::Accepted, ""),
@@ -1251,10 +1301,132 @@ mod tests {
         assert_eq!(model.renaming(), None);
 
         // Nor does one whose row is gone.
-        model.start_rename(RenameTarget::Thread(ThreadId::new(1)));
+        model.start_rename(Target::Thread(ThreadId::new(1)));
         let (id, _) = model.submit_rename("z").unwrap();
         model.show_snapshot(&[], &[]);
         assert_eq!(model.command_outcome(id, rejected, ""), None);
         assert_eq!(model.renaming(), None);
+    }
+
+    /// Archived rows leave their groups for one "Archived" group at the
+    /// bottom, collapsed until opened: archived projects with all their
+    /// threads, then archived threads of other groups, named with their
+    /// project.
+    #[test]
+    fn archived_rows_are_grouped_at_the_bottom_and_hidden_until_opened() {
+        let mut model = WorkspaceModel::default();
+        model.show_snapshot(
+            &[project(1, "oneiric"), archived_project(2, "old")],
+            &[
+                thread(5, Some(1), "active"),
+                archived_thread(4, Some(1), "done"),
+                thread(3, Some(2), "in old"),
+                archived_thread(2, None, "loose"),
+            ],
+        );
+        assert_eq!(
+            sidebar(&model),
+            ["# oneiric (1)", "- active", ">> Archived (3)"]
+        );
+        model.toggle_archived();
+        assert_eq!(
+            sidebar(&model),
+            [
+                "# oneiric (1)",
+                "- active",
+                "## Archived (3)",
+                "# old (1)",
+                "- in old",
+                "- done · oneiric",
+                "- loose · No project",
+            ]
+        );
+    }
+
+    #[test]
+    fn with_nothing_archived_there_is_no_archived_group() {
+        let model = WorkspaceModel::fixture_with_projects();
+        assert!(
+            !model
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry, SidebarEntry::Archived { .. }))
+        );
+    }
+
+    /// Archiving sends the command; the row moves only when the daemon
+    /// sends it archived.
+    #[test]
+    fn archiving_and_unarchiving_send_their_commands() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        let (_, command) = model
+            .submit_archive(Target::Thread(ThreadId::new(2)))
+            .unwrap();
+        assert_eq!(
+            command,
+            WireCommand::ArchiveThread {
+                thread_id: ThreadId::new(2)
+            }
+        );
+        let (_, command) = model
+            .submit_archive(Target::Project(ProjectId::new(1)))
+            .unwrap();
+        assert_eq!(
+            command,
+            WireCommand::ArchiveProject {
+                project_id: ProjectId::new(1)
+            }
+        );
+        let (_, command) = model
+            .submit_unarchive(Target::Project(ProjectId::new(1)))
+            .unwrap();
+        assert_eq!(
+            command,
+            WireCommand::UnarchiveProject {
+                project_id: ProjectId::new(1)
+            }
+        );
+        let (_, command) = model
+            .submit_unarchive(Target::Thread(ThreadId::new(2)))
+            .unwrap();
+        assert_eq!(
+            command,
+            WireCommand::UnarchiveThread {
+                thread_id: ThreadId::new(2)
+            }
+        );
+        assert_eq!(sidebar(&model).len(), 7, "nothing moved yet");
+
+        model.set_status(ConnectionStatus::Disconnected("refused".into()));
+        assert_eq!(model.submit_archive(Target::Thread(ThreadId::new(2))), None);
+    }
+
+    /// An archived project's header has no new-thread button, and a draft
+    /// in it goes back to no project: it takes no new threads.
+    #[test]
+    fn a_project_being_archived_ends_a_draft_in_it() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.start_draft(Group::Project(ProjectId::new(2)));
+        model.upsert_project(&archived_project(2, "the-zed"));
+        assert_eq!(model.selection(), Selection::Draft(Group::NoProject));
+        model.toggle_archived();
+        let header = model
+            .entries()
+            .iter()
+            .find(|entry| matches!(entry, SidebarEntry::Group { group, .. } if *group == Group::Project(ProjectId::new(2))))
+            .unwrap();
+        assert!(matches!(header, SidebarEntry::Group { archived: true, .. }));
+    }
+
+    /// A selected thread stays selected when it is archived; it is shown
+    /// under "Archived" once that is open.
+    #[test]
+    fn an_archived_thread_stays_selected() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.select_thread(ThreadId::new(3));
+        model.upsert_thread(&archived_thread(3, None, "Draft release notes"));
+        assert_eq!(model.selection(), Selection::Thread(ThreadId::new(3)));
+        model.toggle_archived();
+        assert!(sidebar(&model).contains(&"- Draft release notes · No project *".to_owned()));
     }
 }

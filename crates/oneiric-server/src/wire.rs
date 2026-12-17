@@ -26,6 +26,18 @@ pub(crate) fn command(command: WireCommand) -> Command {
             thread_id: thread_id_from_wire(thread_id),
             title,
         },
+        WireCommand::ArchiveProject { project_id } => Command::ArchiveProject {
+            project_id: project_id_from_wire(project_id),
+        },
+        WireCommand::UnarchiveProject { project_id } => Command::UnarchiveProject {
+            project_id: project_id_from_wire(project_id),
+        },
+        WireCommand::ArchiveThread { thread_id } => Command::ArchiveThread {
+            thread_id: thread_id_from_wire(thread_id),
+        },
+        WireCommand::UnarchiveThread { thread_id } => Command::UnarchiveThread {
+            thread_id: thread_id_from_wire(thread_id),
+        },
     }
 }
 
@@ -54,6 +66,7 @@ pub(crate) fn project(project: &Project) -> WireProject {
         name: project.name.clone(),
         root: project.root.as_str().to_owned(),
         created_at_ms: project.created_at.as_millis(),
+        archived_at_ms: project.archived_at.map(|at| at.as_millis()),
     }
 }
 
@@ -63,6 +76,7 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
         project_id: thread.project_id.map(project_id_to_wire),
         title: thread.title.clone(),
         created_at_ms: thread.created_at.as_millis(),
+        archived_at_ms: thread.archived_at.map(|at| at.as_millis()),
     }
 }
 
@@ -164,6 +178,7 @@ mod tests {
             project_id: Some(ProjectId::new(4)),
             title: "t".into(),
             created_at: Timestamp::from_millis(5),
+            archived_at: Some(Timestamp::from_millis(7)),
         };
         assert_eq!(
             change(&Change::ThreadUpserted {
@@ -177,6 +192,7 @@ mod tests {
                     project_id: Some(protocol::ProjectId::new(4)),
                     title: "t".into(),
                     created_at_ms: 5,
+                    archived_at_ms: Some(7),
                 },
             }
         );
@@ -189,6 +205,7 @@ mod tests {
             name: "oneiric".into(),
             root: ProjectRoot::from_stored("/work/oneiric".into()),
             created_at: Timestamp::from_millis(5),
+            archived_at: None,
         };
         assert_eq!(
             change(&Change::ProjectUpserted {
@@ -202,6 +219,7 @@ mod tests {
                     name: "oneiric".into(),
                     root: "/work/oneiric".into(),
                     created_at_ms: 5,
+                    archived_at_ms: None,
                 },
             }
         );

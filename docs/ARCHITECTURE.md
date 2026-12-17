@@ -64,7 +64,10 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
 A project is a folder on the daemon's machine, known by its absolute root
 path; no two projects share a folder (compared with separators unified, and
 case folded on Windows and macOS). A thread belongs to one project or to
-none. Both are events in the one log and rows on the wire. Projects are
+none. Both are events in the one log and rows on the wire. Either can be archived:
+hidden until unarchived, with nothing else changed; an archived project
+hides its threads with it and takes no new ones
+(`docs/adr/0007-archiving-and-deleting.md`). Projects are
 listed in creation order, threads most recently changed first; the
 desktop sidebar groups threads under their project, threads in no project
 last. Why, and what T3 Code, Zed and Orca do: `docs/adr/0005-projects-and-threads.md`.
@@ -124,7 +127,9 @@ name), and a name left as it was sends nothing
 (renaming a thread to its own title would still move it to the top). As with
 new threads, the row keeps its name until the daemon sends it renamed, and a
 rename that does not go through opens again with what was typed, unless
-another rename is open by then.
+another rename is open by then. The same menu archives or unarchives the row;
+archived projects (with their threads) and threads are listed under one
+"Archived" row at the bottom of the sidebar, closed until clicked.
 
 The sidebar's foot shows who and where the daemon runs: an avatar with the
 user's initial, the user's name and the machine's, as `welcome.machine`

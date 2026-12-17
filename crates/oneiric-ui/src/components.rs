@@ -429,9 +429,11 @@ pub struct ListRow {
     icon: Option<Icon>,
     nested: bool,
     label: SharedString,
+    muted: bool,
     editor: Option<AnyElement>,
     meta: Option<SharedString>,
     end_on_hover: Vec<AnyElement>,
+    reserve_end: bool,
     selected: bool,
     on_click: Option<ClickHandler>,
     context_menu: Option<MenuBuilder>,
@@ -448,13 +450,29 @@ impl ListRow {
             tag,
             icon: None,
             nested: false,
+            muted: false,
             editor: None,
             meta: None,
             end_on_hover: Vec::new(),
+            reserve_end: false,
             selected: false,
             on_click: None,
             context_menu: None,
         }
+    }
+
+    /// The label in [`Color::Muted`], as a section's name (the sidebar's
+    /// "Archived") is set.
+    pub fn muted(mut self) -> Self {
+        self.muted = true;
+        self
+    }
+
+    /// Keep the room a small hover action takes at the end, though the row
+    /// has none, so its meta lines up with rows that do.
+    pub fn reserve_end(mut self) -> Self {
+        self.reserve_end = true;
+        self
     }
 
     /// A field in the label's place, editing it (a rename). While it is
@@ -527,7 +545,12 @@ impl RenderOnce for ListRow {
         let editing = self.editor.is_some();
         let label = match self.editor {
             Some(editor) => div().flex_1().min_w_0().child(editor),
-            None => div().flex_1().min_w_0().truncate().child(self.label),
+            None => div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .when(self.muted, |label| label.text_color(muted))
+                .child(self.label),
         };
         let row = div()
             .id(ElementId::Name(self.tag.selector.clone()))
@@ -562,6 +585,9 @@ impl RenderOnce for ListRow {
                 self.meta
                     .map(|meta| div().flex_none().text_color(muted).child(meta)),
             )
+            .when(self.reserve_end && self.end_on_hover.is_empty(), |row| {
+                row.child(div().flex_none().w(IconSize::Small.px()))
+            })
             .when(!self.end_on_hover.is_empty(), |row| {
                 row.child(
                     div()
