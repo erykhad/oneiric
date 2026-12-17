@@ -124,7 +124,7 @@ expression: json_schema()
             "type": "integer"
           },
           "resume_after": {
-            "description": "`None`: live changes only. `Some(0)`: a snapshot, then live\nchanges. `Some(n)`: what changed after `n` in the log\nnamed by `log_id`, then live changes.",
+            "description": "`None`: live changes only, so rows may name projects the client\nhas not seen. `Some(0)`: a snapshot, then live changes.\n`Some(n)`: what changed after `n` in the log named by `log_id`,\nthen live changes.",
             "format": "uint64",
             "minimum": 0,
             "type": [

@@ -6,10 +6,10 @@
 //! group. The sidebars keep the width they are given when the window
 //! resizes; the centre takes the rest.
 //!
-//! - Left: the logo, the app's name and the button that collapses the sidebar, then
-//!   the projects with their threads ([`SidebarEntry`]), virtualized. While
-//!   it is collapsed, the centre's toolbar starts with the button that
-//!   expands it.
+//! - Left: the logo, the app's name and the button that collapses the
+//!   sidebar, then the projects with their threads ([`SidebarEntry`]),
+//!   virtualized. While it is collapsed, the centre's toolbar starts with
+//!   the button that expands it.
 //! - Centre: the selected thread, or a draft of a new thread with the
 //!   composer that creates it; a banner under its toolbar while the daemon
 //!   is out of reach or a command did not go through.

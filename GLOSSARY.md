@@ -23,9 +23,10 @@
   sends each project and thread that changed since, once.
 - **Reset**: the daemon's answer to a resume point outside its log; the client
   discards its state and receives a snapshot again.
-- **Snapshot / row**: what the daemon sends clients to show: every project
-  and thread (`snapshot`), then each one as it changes (`project_upserted`,
-  `thread_upserted`). Clients render rows; they never fold events.
+- **Snapshot (protocol) / row**: what the daemon sends clients to show:
+  every project and thread (`snapshot`), then each one as it changes
+  (`project_upserted`, `thread_upserted`). Clients render rows; they never
+  fold events. Not a database snapshot.
 - **Replay provider**: a fake provider that replays a recorded transcript.
 - **Golden transcript**: a recorded protocol exchange that every client's tests replay.
 - **Workspace**: the desktop window's three panes (`WorkspaceView` over
@@ -63,8 +64,9 @@
   serves no one until the update is committed.
 - **Rollback**: restoring the pre-update database snapshot and starting the
   previous version again after a failed trial.
-- **Snapshot**: the copy of the database an update takes before its trial,
-  valid only while that update is pending.
+- **Database snapshot**: the copy of the database an update takes before
+  its trial, valid only while that update is pending. Not the protocol's
+  `snapshot` message.
 - **Database lock**: the OS file lock on `state.sqlite.lock`, held by every
   running daemon and by the updater while it snapshots or restores. Holding
   it proves no daemon uses the state.

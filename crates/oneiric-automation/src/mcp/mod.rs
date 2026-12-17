@@ -343,10 +343,7 @@ fn state_json(view: &WorkspaceView, cx: &App) -> Value {
         .iter()
         .map(|row| json!({ "id": row.id, "project_id": row.project_id, "title": row.title }))
         .collect();
-    let group = |group: Group| match group {
-        Group::Project(id) => json!(id),
-        Group::NoProject => Value::Null,
-    };
+    let group = |group: Group| group.project_id().map_or(Value::Null, |id| json!(id));
     let selection = match model.selection() {
         Selection::Thread(id) => json!({ "thread": id }),
         Selection::Draft(draft) => json!({ "draft_in_project": group(draft) }),

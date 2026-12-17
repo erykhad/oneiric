@@ -10,8 +10,10 @@
 //! project or to none (`project_id: null`). Projects are in creation order
 //! (ascending `project_id`): an upserted project keeps its place, and a new
 //! one goes last. Threads are most recently changed first: a client moves
-//! each upserted thread to the top. A thread's project always reaches the
-//! client before the thread does.
+//! each upserted thread to the top. A client that starts from a snapshot or
+//! resumes gets a thread's project before the thread. A client that asks
+//! for live changes only (`resume_after: null`) gets no row from before it
+//! connected, so a thread may name a project it has not seen.
 //!
 //! Every change carries the sequence number of the event that made it,
 //! within an event log, and every log has an id. A client that reconnects
@@ -52,9 +54,10 @@ pub enum ClientMessage {
     Hello {
         protocol_version: u32,
         client_name: String,
-        /// `None`: live changes only. `Some(0)`: a snapshot, then live
-        /// changes. `Some(n)`: what changed after `n` in the log
-        /// named by `log_id`, then live changes.
+        /// `None`: live changes only, so rows may name projects the client
+        /// has not seen. `Some(0)`: a snapshot, then live changes.
+        /// `Some(n)`: what changed after `n` in the log named by `log_id`,
+        /// then live changes.
         resume_after: Option<u64>,
         /// The log `resume_after` refers to, from an earlier `welcome`.
         log_id: Option<String>,

@@ -165,11 +165,12 @@ now, in the order of the event that last changed it (`project_upserted`,
 resume never costs more than a fresh start. The snapshot also comes when a
 project the client has never seen changed again after it was created: in
 order of last change it would arrive after its threads or after newer
-projects. Then each comes as it changes. Rows never go back in `seq`, so a
-client that keeps the highest `seq` it received can always resume from it. The engine
-subscribes to live changes before it catches a client up, on its own
-thread so the catch-up matches the projection, and skips live changes the
-catch-up covered; a lagging connection catches up the same way. All of
+projects. Then each comes as it changes. Rows never go back in `seq`, so
+a client that keeps the highest `seq` it received can always resume from
+it. The engine subscribes to live changes before it catches a client up,
+on its own thread so the catch-up matches the projection, and skips live
+changes the catch-up covered; a lagging connection catches up the same
+way. All of
 this is the engine's resume stream (`EngineHandle::open_stream`); the
 server only turns what it yields into frames. A server shut down with
 `serve_until` (the test daemon's restart and wipe) closes every
@@ -179,7 +180,9 @@ Threads are most recently changed first, and a client moves each upserted
 thread to the top; projects keep creation order, and a new one goes last.
 Catch-up sends rows oldest change first, so a resumed client ends with
 exactly the order a fresh client gets, and a thread's project always
-arrives before the thread.
+arrives before the thread. A client that asks for live changes only
+(`resume_after: null`) gets no rows from before it connected, so a thread
+may name a project it never got.
 
 The server trusts a resume point only if it names its own log and does not run
 past the end of it. Otherwise (the state directory was wiped, the last commits
