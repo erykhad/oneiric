@@ -97,16 +97,22 @@
   `last-update.json`) and its version pointer, reached for a decision only
   through the updater lock (`oneiric_update::journal::Journal`). It also
   answers whose an update fence is.
-- **Settings**: the user's configuration of the daemon, kept in
-  `settings.json`. Clients read and change it only through the protocol.
-- **Layer**: one source of **settings** (built-in defaults, the user file;
-  later project, command-line or managed). Later layers override earlier
-  ones key by key.
-- **Effective settings**: what all **layers** add up to; what the daemon
-  acts on and sends clients.
-- **Machine setting**: a **setting** that belongs to one daemon's machine
-  (a binary path, environment variables) and never leaves it.
-- **User setting**: a **setting** that is a personal preference and may
-  later sync between daemons.
+- **Settings**: the daemon's configuration: built-in defaults with
+  `settings.json` over them. Clients read and change them only through the
+  protocol.
+- **Layer**: one source of settings, lowest first: built-in defaults, the
+  user file, then overrides from outside the file (`RUST_LOG`); later
+  project, command-line or managed. A higher layer outranks a lower one key
+  by key.
+- **Effective settings**: what all layers add up to; what the daemon acts
+  on. Clients get the settings (defaults and file) and, per setting, what
+  outranks the file.
+- **Scope**: where a setting belongs, `machine` or `user`
+  (`x-oneiric-scope` in the settings schema).
+- **Machine setting**: a setting whose scope is `machine`: it belongs to
+  one daemon's machine (a binary path, environment variables) and never
+  leaves it.
+- **User setting**: a setting whose scope is `user`: a personal preference
+  that may later sync between daemons.
 - **Client preference**: a per-device choice a client keeps itself (window
-  layout, font size, keybindings); not a **setting**.
+  layout, font size, keybindings); not a setting.
