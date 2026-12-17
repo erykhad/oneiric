@@ -114,6 +114,18 @@ command is emitted, and the user's text is never lost: every
 submission gets exactly one outcome, and unless it is `accepted` the title
 goes back into the composer (if the user has not typed since).
 
+A project or thread is renamed in its sidebar row: Rename in the row's
+context menu (gpui-component's `ContextMenuExt`, so Shift+F10 opens it too),
+or F2 (the `Rename` action, in the `Workspace` key context) on what is
+selected: the thread shown, or the project a draft is for. The name, selected,
+is edited in place; Enter sends `rename_project` or `rename_thread`, and
+Esc or leaving the field cancels (so a stray click never sends a half-typed
+name), and a name left as it was sends nothing
+(renaming a thread to its own title would still move it to the top). As with
+new threads, the row keeps its name until the daemon sends it renamed, and a
+rename that does not go through opens again with what was typed, unless
+another rename is open by then.
+
 The sidebar's foot shows who and where the daemon runs: an avatar with the
 user's initial, the user's name and the machine's, as `welcome.machine`
 says (`oneiricd` reads them from the system; it is not an account). It is a
@@ -296,7 +308,7 @@ runs.
 | `click` | Redraws, then mouse move, down and up at the centre of an element's visible part, by selector |
 | `type_text` | One keystroke per character into the focused element (newline = Enter); at most 1000 characters per call |
 | `press_keys` | Keystrokes in GPUI notation (`enter`, `ctrl-a backspace`) |
-| `state` | The workspace's view-model as JSON: connection, status line, projects, threads, selection, sidebar rows, composer |
+| `state` | The workspace's view-model as JSON: connection, status line, projects, threads, selection, sidebar rows, the rename in progress, composer |
 
 Input is real: `oneiric_automation::driver` calls `Window::dispatch_event` and
 `Window::dispatch_keystroke`, the entry points platform input uses, so hit

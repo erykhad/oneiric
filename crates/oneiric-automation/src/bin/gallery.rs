@@ -4,7 +4,7 @@
 //! gallery <component> [--out <file.png>]
 //! components: workspace, workspace-empty, workspace-long,
 //!             workspace-collapsed, sidebar-collapsed, thread-selected,
-//!             composer-in-project,
+//!             project-renaming, thread-renaming, composer-in-project,
 //!             composer-typed, composer-rejected, composer-not-sent,
 //!             settings, settings-modified, settings-overridden, settings-problems,
 //!             settings-disconnected, settings-search,
@@ -27,14 +27,17 @@ use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
 use oneiric_protocol::{ProjectId, ThreadId};
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingsModel};
-use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, Group, WorkspaceModel};
+use oneiric_ui::view_model::{
+    CommandOutcome, ConnectionStatus, Group, RenameTarget, WorkspaceModel,
+};
 use oneiric_ui::views::WorkspaceView;
 use oneiric_ui::views::settings::{SETTINGS_WINDOW, SettingsView};
 use std::path::PathBuf;
 
 const COMPONENTS: &str = "workspace, workspace-empty, workspace-long, workspace-collapsed, \
                           sidebar-collapsed, \
-                          thread-selected, composer-in-project, composer-typed, \
+                          thread-selected, project-renaming, thread-renaming, \
+                          composer-in-project, composer-typed, \
                           composer-rejected, composer-not-sent, \
                           settings, settings-modified, settings-overridden, settings-problems, \
                           settings-disconnected, settings-search, tokens";
@@ -46,6 +49,8 @@ type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
 enum Component {
     /// The workspace over a model, with text already in its composer.
     Workspace(Box<WorkspaceModel>, &'static str),
+    /// The workspace over a model, renaming a row.
+    Renaming(Box<WorkspaceModel>, RenameTarget),
     /// The settings window over a model, with text in its search box.
     Settings(Box<SettingsModel>, &'static str),
     /// A preview function's sheet.
@@ -65,6 +70,18 @@ fn component(name: &str) -> Option<Component> {
         | "settings-problems"
         | "settings-disconnected" => {
             settings_fixture(name).map(|model| Component::Settings(Box::new(model), ""))
+        }
+        "project-renaming" => Some(Component::Renaming(
+            Box::new(WorkspaceModel::fixture_with_projects()),
+            RenameTarget::Project(ProjectId::new(2)),
+        )),
+        "thread-renaming" => {
+            let mut model = WorkspaceModel::fixture_with_projects();
+            model.select_thread(ThreadId::new(4));
+            Some(Component::Renaming(
+                Box::new(model),
+                RenameTarget::Thread(ThreadId::new(4)),
+            ))
         }
         _ => fixture(name).map(|(model, text)| Component::Workspace(Box::new(model), text)),
     }
@@ -189,7 +206,7 @@ fn main() {
                 exit_with(&format!("cannot start the UI: {err}"));
             }
             let window_size = match component {
-                Component::Workspace(..) => size(px(1200.0), px(720.0)),
+                Component::Workspace(..) | Component::Renaming(..) => size(px(1200.0), px(720.0)),
                 Component::Settings(..) => SETTINGS_WINDOW,
                 Component::Preview(_) => size(px(1280.0), px(980.0)),
             };
@@ -214,6 +231,14 @@ fn main() {
                             let view = cx.new(|cx| {
                                 let mut view = WorkspaceView::new(*model, window, cx);
                                 view.set_composer_text(composer_text, window, cx);
+                                view
+                            });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::Renaming(model, target) => {
+                            let view = cx.new(|cx| {
+                                let mut view = WorkspaceView::new(*model, window, cx);
+                                view.start_rename(target, window, cx);
                                 view
                             });
                             cx.new(|cx| Root::new(view, window, cx))

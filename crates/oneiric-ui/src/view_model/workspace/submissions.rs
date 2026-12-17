@@ -1,6 +1,7 @@
 //! [`Submissions`]: the commands this window sent whose outcome has not
 //! arrived yet, each under the [`SubmissionId`] its outcome comes back with.
 
+use super::RenameTarget;
 use crate::view_model::SubmissionId;
 
 /// What a submission was, for when its outcome arrives.
@@ -10,6 +11,8 @@ pub(super) enum Pending {
     Thread(String),
     /// A new project.
     Project,
+    /// A rename: the name goes back into its row if it fails.
+    Rename { target: RenameTarget, name: String },
 }
 
 /// Submissions in flight, and the id the next one gets. Ids start at 1 and

@@ -8,14 +8,14 @@ use std::collections::{HashMap, HashSet};
 
 use oneiric_protocol::ThreadId;
 
-use super::{Group, NO_PROJECT, ProjectRow, Selection, ThreadRow};
+use super::{Group, NO_PROJECT, ProjectRow, RenameTarget, Selection, ThreadRow};
 
 /// One row of the left sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarEntry {
     /// A group's header: its name, how many threads it has, whether they
-    /// are hidden, whether the draft being written is for it, and what its
-    /// new-thread button is called.
+    /// are hidden, whether the draft being written is for it, what its
+    /// new-thread button is called, and whether its name is being edited.
     Group {
         group: Group,
         name: String,
@@ -23,12 +23,15 @@ pub enum SidebarEntry {
         new_thread_label: String,
         collapsed: bool,
         drafting: bool,
+        renaming: bool,
     },
-    /// A thread in the group above it.
+    /// A thread in the group above it, and whether its title is being
+    /// edited.
     Thread {
         id: ThreadId,
         title: String,
         selected: bool,
+        renaming: bool,
     },
 }
 
@@ -40,6 +43,7 @@ pub(super) fn entries(
     threads: &[ThreadRow],
     collapsed: &HashSet<Group>,
     selection: Selection,
+    renaming: Option<RenameTarget>,
 ) -> Vec<SidebarEntry> {
     let mut by_group: HashMap<Group, Vec<&ThreadRow>> = HashMap::new();
     for thread in threads {
@@ -64,6 +68,10 @@ pub(super) fn entries(
             thread_count: threads.len(),
             collapsed,
             drafting: selection == Selection::Draft(group),
+            renaming: matches!(
+                (group, renaming),
+                (Group::Project(id), Some(RenameTarget::Project(renamed))) if id == renamed
+            ),
         });
         if collapsed {
             continue;
@@ -73,6 +81,7 @@ pub(super) fn entries(
                 id: thread.id,
                 title: thread.title.clone(),
                 selected: selection == Selection::Thread(thread.id),
+                renaming: renaming == Some(RenameTarget::Thread(thread.id)),
             });
         }
     }

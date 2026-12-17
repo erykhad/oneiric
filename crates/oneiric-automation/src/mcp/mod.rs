@@ -29,7 +29,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use gpui::{AnyWindowHandle, App, AppContext as _, AsyncApp, WeakEntity};
-use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, Group, Selection, SidebarEntry};
+use oneiric_ui::view_model::{
+    CommandOutcome, ConnectionStatus, Group, RenameTarget, Selection, SidebarEntry,
+};
 use oneiric_ui::views::WorkspaceView;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -348,6 +350,12 @@ fn state_json(view: &WorkspaceView, cx: &App) -> Value {
         Selection::Thread(id) => json!({ "thread": id }),
         Selection::Draft(draft) => json!({ "draft_in_project": group(draft) }),
     };
+    // What is being renamed, and the name in its field so far.
+    let renaming = match model.renaming() {
+        None => Value::Null,
+        Some(RenameTarget::Project(id)) => json!({ "project": id, "text": view.rename_text(cx) }),
+        Some(RenameTarget::Thread(id)) => json!({ "thread": id, "text": view.rename_text(cx) }),
+    };
     let sidebar: Vec<Value> = model
         .entries()
         .iter()
@@ -370,6 +378,7 @@ fn state_json(view: &WorkspaceView, cx: &App) -> Value {
         "selection": selection,
         "sidebar_open": model.sidebar_open(),
         "sidebar": sidebar,
+        "renaming": renaming,
         "composer": view.composer_text(cx),
     })
 }
