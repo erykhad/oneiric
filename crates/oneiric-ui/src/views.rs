@@ -1,5 +1,7 @@
 //! GPUI views. Keep logic out of here; put it in the view-model.
 
+pub mod settings;
+
 use gpui::{
     Context, Entity, EventEmitter, IntoElement, ParentElement, Render, Role, Styled, Subscription,
     Window, div, prelude::*, uniform_list,
@@ -10,6 +12,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use oneiric_protocol::{WireCommand, WireThread};
 
 use crate::elements::{Accessible as _, Tag, selector};
+use crate::theme::{ControlSize, ControlSized as _};
 use crate::view_model::{CommandOutcome, ConnectionStatus, SubmissionId, ThreadListModel};
 
 /// What the thread list asks of its owner. Views never talk to the daemon:
@@ -25,10 +28,13 @@ pub enum ThreadListEvent {
         id: SubmissionId,
         command: WireCommand,
     },
+    /// Open the settings window.
+    OpenSettings,
 }
 
 const COMPOSER_PLACEHOLDER: &str = "New thread title";
 const NEW_THREAD_LABEL: &str = "New thread";
+const SETTINGS_LABEL: &str = "Settings";
 
 /// The list of threads with a status header and a composer for new threads.
 /// Virtualized with `uniform_list`.
@@ -130,13 +136,10 @@ impl Render for ThreadListView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let status = self.model.status_label();
-        let header = div()
+        let title = div()
+            .flex_1()
             .flex()
             .flex_col()
-            .px_3()
-            .py_2()
-            .border_b_1()
-            .border_color(theme.border)
             .child(div().text_lg().child("Threads"))
             .child(
                 div()
@@ -144,6 +147,28 @@ impl Render for ThreadListView {
                     .text_color(theme.muted_foreground)
                     .child(status.clone())
                     .tagged(Tag::new(selector::STATUS_LINE, Role::Status, status)),
+            );
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(title)
+            .child(
+                Button::new(selector::SETTINGS_BUTTON)
+                    .ghost()
+                    .control_size(ControlSize::Medium)
+                    .label(SETTINGS_LABEL)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ThreadListEvent::OpenSettings)))
+                    .tagged(Tag::new(
+                        selector::SETTINGS_BUTTON,
+                        Role::Button,
+                        SETTINGS_LABEL,
+                    )),
             );
 
         let composer = div()

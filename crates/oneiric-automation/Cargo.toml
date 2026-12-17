@@ -25,6 +25,7 @@ gpui_platform = { workspace = true, features = ["test-support"] }
 image.workspace = true
 oneiric.workspace = true
 oneiric-loopback.workspace = true
+oneiric-protocol.workspace = true
 oneiric-ui.workspace = true
 rmcp = { version = "=3.15.0", default-features = false, features = ["macros", "server", "transport-streamable-http-server", "base64"] }
 serde.workspace = true
@@ -35,7 +36,6 @@ tracing.workspace = true
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 oneiric = { workspace = true, features = ["test-support"] }
-oneiric-protocol.workspace = true
 oneiric-ui = { workspace = true, features = ["test-support"] }
 
 [lints]

@@ -25,10 +25,15 @@ impl TaggedElement {
     }
 }
 
-/// Tagged elements of the last frame, in paint order. One window per app.
+/// Tagged elements of the last frame of the main window (the one whose root
+/// is built with `frame_root`), in paint order. Elements of other windows
+/// (the settings window) are laid out outside its frames and not recorded,
+/// so their bounds are never taken for the main window's.
 #[derive(Default)]
 pub struct ElementRegistry {
     elements: Vec<TaggedElement>,
+    /// Between the main window's `frame_started` and `frame_complete`.
+    in_frame: bool,
     /// Frames completed so far.
     frames: u64,
     waiters: Vec<FrameWaiter>,
@@ -78,19 +83,24 @@ struct Recorder;
 
 impl LayoutObserver for Recorder {
     fn frame_started(&self, cx: &mut App) {
-        cx.default_global::<ElementRegistry>().elements.clear();
+        let registry = cx.default_global::<ElementRegistry>();
+        registry.elements.clear();
+        registry.in_frame = true;
     }
 
     fn element_laid_out(&self, tag: &Tag, visible: Bounds<Pixels>, cx: &mut App) {
-        cx.default_global::<ElementRegistry>()
-            .record(TaggedElement {
+        let registry = cx.default_global::<ElementRegistry>();
+        if registry.in_frame {
+            registry.record(TaggedElement {
                 tag: tag.clone(),
                 bounds: visible,
             });
+        }
     }
 
     fn frame_complete(&self, window: &Window, cx: &mut App) {
         let registry = cx.default_global::<ElementRegistry>();
+        registry.in_frame = false;
         registry.frames += 1;
         let waiters = std::mem::take(&mut registry.waiters);
         let registry = cx.global::<ElementRegistry>();

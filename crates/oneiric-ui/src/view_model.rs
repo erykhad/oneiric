@@ -2,6 +2,8 @@
 
 use oneiric_protocol::{WireCommand, WireThread};
 
+pub mod settings;
+
 /// What a state means, as a colour role: the hue a view gives it. A
 /// view-model maps a daemon status to a `Tone` (it never works out the status
 /// itself) and the view turns it into a colour with

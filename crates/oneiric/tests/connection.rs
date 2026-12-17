@@ -10,8 +10,10 @@ use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use oneiric::connection::{self, Update};
+use oneiric_protocol::settings::LogLevel;
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireCommand, WireThread};
 use oneiric_server::test_support::TestDaemon;
+use oneiric_ui::view_model::settings::SettingWrite;
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_tungstenite::tungstenite::Message;
@@ -117,6 +119,8 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
             // A fresh connection starts with the list; a command committed
             // before it was read is in it.
             Update::ThreadList(threads) => created |= !threads.is_empty(),
+            // Every connection watches the daemon's settings.
+            Update::Settings { .. } => {}
             other => panic!("unexpected update {other:?}"),
         }
     }
@@ -222,11 +226,15 @@ async fn welcomed(updates: &mut UnboundedReceiver<Update>) -> bool {
     }
 }
 
-/// The thread list that must come next.
+/// The thread list that must come next (the settings, which every
+/// connection watches, may come before it).
 async fn thread_list(updates: &mut UnboundedReceiver<Update>) -> Vec<WireThread> {
-    match next(updates).await {
-        Update::ThreadList(threads) => threads,
-        other => panic!("expected the thread list, got {other:?}"),
+    loop {
+        match next(updates).await {
+            Update::ThreadList(threads) => return threads,
+            Update::Settings { .. } => {}
+            other => panic!("expected the thread list, got {other:?}"),
+        }
     }
 }
 
@@ -244,6 +252,9 @@ async fn create_and_collect(connection: &mut connection::Connection, id: u64) ->
                 accepted = true;
             }
             Update::ThreadUpserted(thread) => ids.push(thread.thread_id),
+            // Every connection watches the daemon's settings, again after
+            // each reconnect.
+            Update::Settings { .. } => {}
             other => panic!("unexpected update {other:?}"),
         }
     }
@@ -275,4 +286,43 @@ async fn the_app_resumes_after_a_restart_and_resets_after_a_wipe() {
     );
     assert!(thread_list(&mut connection.updates).await.is_empty());
     assert_eq!(create_and_collect(&mut connection, 3).await, [1]);
+}
+
+#[tokio::test]
+async fn settings_arrive_and_a_write_is_answered_under_its_own_id() {
+    let daemon = TestDaemon::start().await;
+    let mut connection = connection::start(daemon.url()).unwrap();
+    let version = loop {
+        if let Update::Settings { version, .. } = next(&mut connection.updates).await {
+            break version;
+        }
+    };
+
+    // Ids are the settings window's own: one equal to a command's is no
+    // clash.
+    connection
+        .commands
+        .send(SubmissionId(1), create("a thread"))
+        .unwrap();
+    let write = SettingWrite {
+        key: "log.level".into(),
+        value: "trace".into(),
+        expected_version: Some(version),
+    };
+    connection
+        .commands
+        .send_setting(SubmissionId(1), write)
+        .unwrap();
+
+    let (mut command, mut setting, mut traced) = (None, None, false);
+    while command.is_none() || setting.is_none() || !traced {
+        match next(&mut connection.updates).await {
+            Update::Outcome(id, outcome) => command = Some((id, outcome)),
+            Update::SettingOutcome(id, outcome) => setting = Some((id, outcome)),
+            Update::Settings { settings, .. } => traced = settings.log.level == LogLevel::Trace,
+            _ => {}
+        }
+    }
+    assert_eq!(command, Some((SubmissionId(1), CommandOutcome::Accepted)));
+    assert_eq!(setting, Some((SubmissionId(1), CommandOutcome::Accepted)));
 }

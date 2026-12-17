@@ -34,14 +34,25 @@ use gpui::{
 use gpui_component::button::Button;
 use gpui_component::input::Input;
 
-/// Selectors of the thread list's elements. Rows are `thread-row-<id>`.
+/// Selectors of the thread list's and the settings window's elements.
+/// Rows are `thread-row-<id>`; log level options `log-level-<level>`.
 pub mod selector {
     pub const COMPOSER_INPUT: &str = "composer-input";
     pub const NEW_THREAD_BUTTON: &str = "new-thread-button";
     pub const STATUS_LINE: &str = "status-line";
+    pub const SETTINGS_BUTTON: &str = "settings-button";
+    pub const SETTINGS_CLOSE: &str = "settings-close";
+    pub const SETTINGS_STATUS: &str = "settings-status";
+    pub const SETTINGS_PROBLEMS: &str = "settings-problems";
+    pub const SETTINGS_NOTICE: &str = "settings-notice";
 
     pub fn thread_row(id: u64) -> String {
         format!("thread-row-{id}")
+    }
+
+    /// The log level option for `level`, as the settings file spells it.
+    pub fn log_level_option(level: &str) -> String {
+        format!("log-level-{level}")
     }
 }
 
@@ -91,6 +102,18 @@ impl Accessible for Div {
     fn accessible(self, tag: &Tag) -> Stateful<Div> {
         self.id(tag.selector.clone())
             .role(tag.role)
+            .accessibility_id(tag.selector.clone())
+            .aria_label(tag.label.clone())
+    }
+}
+
+/// A div that already has an id, because it handles clicks: give it the
+/// tag's selector as its id, so GPUI exposes it as the plain-`Div` case does.
+impl Accessible for Stateful<Div> {
+    type Output = Stateful<Div>;
+
+    fn accessible(self, tag: &Tag) -> Stateful<Div> {
+        self.role(tag.role)
             .accessibility_id(tag.selector.clone())
             .aria_label(tag.label.clone())
     }

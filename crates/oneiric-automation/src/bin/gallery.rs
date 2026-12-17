@@ -4,6 +4,7 @@
 //! gallery <component> [--out <file.png>]
 //! components: thread-list, thread-list-empty, thread-list-long,
 //!             composer-typed, composer-rejected, composer-not-sent,
+//!             settings, settings-problems, settings-disconnected,
 //!             tokens
 //! ```
 //!
@@ -17,12 +18,16 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Bounds, Context, Window, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
+use oneiric_protocol::settings::{LogLevel, SettingsProblem};
+use oneiric_ui::view_model::settings::SettingsModel;
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, ThreadListModel};
 use oneiric_ui::views::ThreadListView;
+use oneiric_ui::views::settings::{SETTINGS_WINDOW, SettingsView};
 use std::path::PathBuf;
 
 const COMPONENTS: &str = "thread-list, thread-list-empty, thread-list-long, \
-                          composer-typed, composer-rejected, composer-not-sent, tokens";
+                          composer-typed, composer-rejected, composer-not-sent, \
+                          settings, settings-problems, settings-disconnected, tokens";
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
@@ -31,6 +36,8 @@ type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
 enum Component {
     /// The thread list over a model, with text already in its composer.
     ThreadList(ThreadListModel, &'static str),
+    /// The settings window's content over a model.
+    Settings(SettingsModel),
     /// A preview function's sheet.
     Preview(PreviewFn),
 }
@@ -38,6 +45,9 @@ enum Component {
 fn component(name: &str) -> Option<Component> {
     match name {
         "tokens" => Some(Component::Preview(oneiric_ui::theme::preview::tokens)),
+        "settings" | "settings-problems" | "settings-disconnected" => {
+            settings_fixture(name).map(Component::Settings)
+        }
         _ => fixture(name).map(|(model, text)| Component::ThreadList(model, text)),
     }
 }
@@ -48,6 +58,35 @@ struct Preview(PreviewFn);
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         (self.0)(window, cx)
+    }
+}
+
+/// A settings window model.
+fn settings_fixture(component: &str) -> Option<SettingsModel> {
+    match component {
+        "settings" => Some(SettingsModel::fixture(LogLevel::Info, Vec::new())),
+        "settings-problems" => {
+            let problems = vec![SettingsProblem {
+                key: Some("log.level".into()),
+                message: "`log.level`: unknown variant `loud`, expected one of `error`, \
+                          `warn`, `info`, `debug`, `trace`; using its default"
+                    .into(),
+            }];
+            let mut model = SettingsModel::fixture(LogLevel::Info, problems);
+            if let Some((id, _)) = model.choose_log_level(LogLevel::Debug) {
+                let rejected = CommandOutcome::Rejected(
+                    "the settings file changed since it was read; read it again and retry".into(),
+                );
+                model.write_outcome(id, rejected);
+            }
+            Some(model)
+        }
+        "settings-disconnected" => {
+            let mut model = SettingsModel::default();
+            model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
+            Some(model)
+        }
+        _ => None,
     }
 }
 
@@ -103,6 +142,7 @@ fn main() {
             }
             let window_size = match component {
                 Component::ThreadList(..) => size(px(480.0), px(360.0)),
+                Component::Settings(_) => SETTINGS_WINDOW,
                 Component::Preview(_) => size(px(1280.0), px(980.0)),
             };
             let bounds = Bounds::centered(None, window_size, cx);
@@ -122,6 +162,10 @@ fn main() {
                                 view.set_composer_text(composer_text, window, cx);
                                 view
                             });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::Settings(model) => {
+                            let view = cx.new(|cx| SettingsView::new(model, cx));
                             cx.new(|cx| Root::new(view, window, cx))
                         }
                         Component::Preview(preview) => {

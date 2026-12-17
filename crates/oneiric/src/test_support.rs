@@ -48,6 +48,11 @@ impl Daemon {
         self.daemon.url()
     }
 
+    /// The daemon's `settings.json`, which it follows as `oneiricd` does.
+    pub fn settings_file(&self) -> std::path::PathBuf {
+        self.daemon.settings_file()
+    }
+
     /// The daemon's thread list, read by a separate client.
     pub fn threads(&self) -> Vec<WireThread> {
         self.runtime.block_on(async {
@@ -66,27 +71,58 @@ impl Daemon {
 }
 
 /// A 960×640 test window with the app's root view ([`AppView`], as
-/// `oneiric::run` builds it) connected to `daemon`, once it is connected.
+/// `oneiric::run` builds it, keys bound) connected to `daemon`, once it is
+/// connected; and its thread list.
 pub fn open_app<'a>(
     cx: &'a mut TestAppContext,
     daemon: &Daemon,
 ) -> (Entity<ThreadListView>, &'a mut VisualTestContext) {
+    let (app, cx) = open_root(cx, daemon);
+    let view = cx.update(|_, cx| app.read(cx).thread_list().clone());
+    (view, cx)
+}
+
+/// [`open_app`], returning the root view itself.
+pub fn open_root<'a>(
+    cx: &'a mut TestAppContext,
+    daemon: &Daemon,
+) -> (Entity<AppView>, &'a mut VisualTestContext) {
     // The connection thread wakes GPUI tasks from outside the test scheduler.
     cx.executor().allow_parking();
     cx.update(oneiric_ui::init).unwrap();
+    cx.update(crate::app::bind_keys);
     let connection = crate::connection::start(daemon.url()).unwrap();
-    let mut view = None;
+    let mut root = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
         let app = cx.new(|cx| AppView::new(connection, window, cx));
-        view = Some(app.read(cx).thread_list().clone());
+        root = Some(app.clone());
         Root::new(app, window, cx)
     });
     cx.simulate_resize(size(px(960.0), px(640.0)));
-    let view = view.unwrap();
+    let root = root.unwrap();
+    let view = cx.update(|_, cx| root.read(cx).thread_list().clone());
     wait_until(cx, &view, "the connection", |view| {
         view.model().status() == &ConnectionStatus::Connected
     });
-    (view, cx)
+    (root, cx)
+}
+
+/// Run the windows until `done` holds for the app; panics after 10 s.
+pub fn wait_for_app(
+    cx: &mut VisualTestContext,
+    app: &Entity<AppView>,
+    what: &str,
+    done: impl Fn(&AppView, &gpui::App) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if cx.update(|_, cx| done(app.read(cx), cx)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Run the window until `done` holds for the thread list; panics after 10 s.

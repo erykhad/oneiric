@@ -192,15 +192,22 @@ pub enum BarHeight {
     Toolbar,
     /// 30: the composer bar, panel footers.
     Status,
+    /// 44: a dialog's header, with its title.
+    DialogHeader,
 }
 
 impl BarHeight {
-    pub const ALL: [BarHeight; 2] = [BarHeight::Toolbar, BarHeight::Status];
+    pub const ALL: [BarHeight; 3] = [
+        BarHeight::Toolbar,
+        BarHeight::Status,
+        BarHeight::DialogHeader,
+    ];
 
     pub fn height(self) -> Pixels {
         match self {
             BarHeight::Toolbar => px(36.),
             BarHeight::Status => px(30.),
+            BarHeight::DialogHeader => px(44.),
         }
     }
 }
@@ -310,7 +317,7 @@ mod tests {
         let rows = RowHeight::ALL.map(|size| size.height());
         assert_eq!(rows, [px(26.), px(28.), px(44.), px(34.)]);
         let bars = BarHeight::ALL.map(|size| size.height());
-        assert_eq!(bars, [px(36.), px(30.)]);
+        assert_eq!(bars, [px(36.), px(30.), px(44.)]);
     }
 
     /// gpui-component's Button and Input, sized with [`ControlSized`] and

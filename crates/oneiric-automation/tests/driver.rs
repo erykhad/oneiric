@@ -103,6 +103,7 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
         summary,
         [
             (selector::STATUS_LINE, Role::Status),
+            (selector::SETTINGS_BUTTON, Role::Button),
             (selector::COMPOSER_INPUT, Role::TextInput),
             (selector::NEW_THREAD_BUTTON, Role::Button),
             (selector::thread_row(1).as_str(), Role::ListItem),

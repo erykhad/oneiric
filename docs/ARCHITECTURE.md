@@ -103,6 +103,17 @@ command is emitted, and the user's text is never lost: every
 submission gets exactly one outcome, and unless it is `accepted` the title
 goes back into the composer (if the user has not typed since).
 
+The settings window is a second OS window (`oneiric_ui::views::settings`,
+over `view_model::settings::SettingsModel`), opened from the thread list's
+Settings button or `Ctrl+,` (`Cmd+,` on macOS); opening it again brings it
+forward. `AppView` owns its view, so it stays up to date while closed.
+The connection thread sends `watch_settings` on every connection and
+forwards `Update::Settings`; a choice in the window is a `write_setting`
+whose reply comes back as `Update::SettingOutcome`, numbered apart from
+commands. As with rows, the selection moves only when the daemon's
+settings arrive. The dev automation surface records the main window's
+elements only, so it cannot drive the settings window yet.
+
 Nothing is queued while disconnected. If the view-model knows it is not
 connected, it does not send and the composer keeps the text; the status line
 says "command not sent: not connected to oneiricd". If the connection drops

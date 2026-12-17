@@ -61,6 +61,7 @@ pub fn run(
                 cx.quit();
                 return;
             }
+            app::bind_keys(cx);
             let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
             cx.open_window(
                 WindowOptions {
