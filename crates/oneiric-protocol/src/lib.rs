@@ -17,8 +17,11 @@
 //! within an event log, and every log has an id. A client that reconnects
 //! sends the log id and the last sequence it saw in [`ClientMessage::Hello`];
 //! the daemon sends each project and thread that changed since, once, as it
-//! is now, oldest change first (or a snapshot, when that is no larger), so
-//! a resumed client ends with the order a fresh one gets.
+//! is now, oldest change first, so a resumed client ends with the order a
+//! fresh one gets. A snapshot comes instead when that would be no larger,
+//! or when rows in that order would break the promises above (a project
+//! new to the client that changed again after it was created could arrive
+//! after its threads, or after newer projects).
 //! A client that starts fresh gets a snapshot. If the resume point does
 //! not belong to the daemon's log (another log, or a sequence the log no
 //! longer reaches, e.g. after the state was wiped), the daemon answers

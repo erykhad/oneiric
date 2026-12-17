@@ -2,9 +2,8 @@
 //!
 //! It tells the UI what happens as [`Update`]s (connection status, the
 //! project and thread rows the daemon sends, and what became of each
-//! command) and sends
-//! the commands the UI hands to [`CommandSender`], selecting over both. It
-//! reconnects every second, resuming from the last change it saw. A daemon
+//! command) and sends the commands the UI hands to [`CommandSender`],
+//! selecting over both. It reconnects every second, resuming from the last change it saw. A daemon
 //! that does not complete the handshake within [`CONNECT_TIMEOUT`] counts
 //! as a failed connection attempt.
 //!

@@ -47,13 +47,13 @@ impl Recorder {
 
 /// The window's root view in tests: the workspace, its events recorded.
 struct TestRoot {
-    list: Entity<WorkspaceView>,
+    workspace: Entity<WorkspaceView>,
     _subscription: Subscription,
 }
 
 impl Render for TestRoot {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        frame_root(cx).size_full().child(self.list.clone())
+        frame_root(cx).size_full().child(self.workspace.clone())
     }
 }
 
@@ -68,11 +68,11 @@ pub fn open(
     let sink = recorder.clone();
     let mut view = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let list = cx.new(|cx| WorkspaceView::new(model, window, cx));
-        view = Some(list.clone());
+        let workspace = cx.new(|cx| WorkspaceView::new(model, window, cx));
+        view = Some(workspace.clone());
         let root = cx.new(|cx| TestRoot {
-            _subscription: cx.subscribe(&list, move |_, _, event, _| sink.record(event)),
-            list,
+            _subscription: cx.subscribe(&workspace, move |_, _, event, _| sink.record(event)),
+            workspace,
         });
         Root::new(root, window, cx)
     });

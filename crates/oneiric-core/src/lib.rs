@@ -13,6 +13,7 @@ mod ids;
 mod root;
 
 pub use ids::{ProjectId, ThreadId, Timestamp};
+pub use root::ProjectRoot;
 
 use std::collections::BTreeMap;
 
@@ -49,8 +50,7 @@ pub enum Event {
     ProjectCreated {
         project_id: ProjectId,
         name: String,
-        /// Normalized: absolute, without trailing separators.
-        root: String,
+        root: ProjectRoot,
         created_at: Timestamp,
     },
     ProjectRenamed {
@@ -102,7 +102,7 @@ pub struct DecideContext {
 pub enum DecideError {
     #[error("thread title must not be empty")]
     EmptyTitle,
-    #[error("thread {0} does not exist")]
+    #[error("{0} does not exist")]
     UnknownThread(ThreadId),
     #[error("project name must not be empty")]
     EmptyProjectName,
@@ -110,9 +110,9 @@ pub enum DecideError {
     EmptyRoot,
     #[error("project folder must be an absolute path, not {0:?}")]
     RelativeRoot(String),
-    #[error("{root} is already project {project}")]
-    DuplicateRoot { root: String, project: ProjectId },
-    #[error("project {0} does not exist")]
+    #[error("{root} is already the project {name:?}")]
+    DuplicateRoot { root: ProjectRoot, name: String },
+    #[error("{0} does not exist")]
     UnknownProject(ProjectId),
 }
 
@@ -127,8 +127,7 @@ pub struct State {
 pub struct Project {
     pub id: ProjectId,
     pub name: String,
-    /// The folder, absolute, without trailing separators.
-    pub root: String,
+    pub root: ProjectRoot,
     pub created_at: Timestamp,
 }
 
@@ -189,12 +188,11 @@ impl State {
         }
     }
 
-    /// The project whose folder is `root` (normalized), if any.
-    fn project_at(&self, root: &str) -> Option<&Project> {
-        let key = root::key(root);
+    /// The project whose folder is `root`, if any.
+    fn project_at(&self, root: &ProjectRoot) -> Option<&Project> {
         self.projects
             .values()
-            .find(|project| root::key(&project.root) == key)
+            .find(|project| project.root.same_folder(root))
     }
 }
 
@@ -206,16 +204,16 @@ pub fn decide(
 ) -> Result<Vec<Event>, DecideError> {
     match command {
         Command::CreateProject { root, name } => {
-            let root = root::normalized(root)?;
+            let root = ProjectRoot::parse(root)?;
             if let Some(existing) = state.project_at(&root) {
                 return Err(DecideError::DuplicateRoot {
                     root: existing.root.clone(),
-                    project: existing.id,
+                    name: existing.name.clone(),
                 });
             }
             let name = match name {
                 Some(name) => validated_project_name(name)?,
-                None => root::default_name(&root),
+                None => root.default_name(),
             };
             Ok(vec![Event::ProjectCreated {
                 project_id: ctx.next_project_id,
@@ -277,21 +275,13 @@ fn non_empty(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::root::abs;
 
     fn ctx(id: u64) -> DecideContext {
         DecideContext {
             now: Timestamp::from_millis(1_000),
             next_thread_id: ThreadId::new(id),
             next_project_id: ProjectId::new(id),
-        }
-    }
-
-    /// An absolute path on the platform the tests run on.
-    fn abs(rest: &str) -> String {
-        if cfg!(windows) {
-            format!("C:\\{}", rest.replace('/', "\\"))
-        } else {
-            format!("/{rest}")
         }
     }
 
@@ -390,7 +380,7 @@ mod tests {
             vec![Event::ProjectCreated {
                 project_id: ProjectId::new(3),
                 name: "oneiric".into(),
-                root: abs("work/oneiric"),
+                root: ProjectRoot::from_stored(abs("work/oneiric")),
                 created_at: Timestamp::from_millis(1_000),
             }]
         );
@@ -428,12 +418,18 @@ mod tests {
     fn a_folder_is_one_project() {
         let state = after(&[create_project(&abs("work/oneiric"))]);
         let again = format!("{}/", abs("work/oneiric"));
+        let refused = decide(&state, &create_project(&again), ctx(2));
         assert_eq!(
-            decide(&state, &create_project(&again), ctx(2)),
+            refused,
             Err(DecideError::DuplicateRoot {
-                root: abs("work/oneiric"),
-                project: ProjectId::new(1),
+                root: ProjectRoot::from_stored(abs("work/oneiric")),
+                name: "oneiric".into(),
             })
+        );
+        // The reason a client shows names the folder and its project.
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            format!("{} is already the project \"oneiric\"", abs("work/oneiric"))
         );
         assert!(decide(&state, &create_project(&abs("work/other")), ctx(2)).is_ok());
     }

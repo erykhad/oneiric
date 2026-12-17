@@ -259,14 +259,14 @@ async fn daemon_keeps_projects_and_their_threads() {
     let Reply::Rejected(reason) = send(&daemon, create_project()).await else {
         panic!("a second project on the same folder was not rejected");
     };
-    assert_eq!(reason, format!("{root} is already project project-1"));
+    assert_eq!(reason, format!("{root} is already the project \"oneiric\""));
     let orphan = WireCommand::CreateThread {
         title: "x".into(),
         project_id: Some(9),
     };
     assert_eq!(
         send(&daemon, orphan).await,
-        Reply::Rejected("project project-9 does not exist".into())
+        Reply::Rejected("project-9 does not exist".into())
     );
 
     let (mut client, _) = Client::connect(&daemon.url(), "fresh", Resume::FromStart)

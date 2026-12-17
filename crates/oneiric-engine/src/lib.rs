@@ -150,7 +150,7 @@ fn spawn_with_capacity(
     clock: impl Clock,
     live_capacity: usize,
 ) -> Result<EngineHandle, EngineError> {
-    let (state, last_change) = load(&store)?;
+    let (state, history) = load(&store)?;
     let log_id: std::sync::Arc<str> = store.log_id().into();
     let (requests, mut rx) = mpsc::channel::<Request>(256);
     let (changes, _) = broadcast::channel(live_capacity);
@@ -162,7 +162,7 @@ fn spawn_with_capacity(
             let mut actor = Actor {
                 store,
                 state,
-                last_change,
+                history,
                 clock,
                 changes: publisher,
             };
@@ -180,31 +180,68 @@ fn spawn_with_capacity(
     })
 }
 
-/// Fold the whole log into the projection, noting the event that last
-/// changed each project and thread.
-fn load(store: &Store) -> Result<(State, HashMap<Subject, u64>), EngineError> {
+/// Fold the whole log into the projection and its [`History`].
+fn load(store: &Store) -> Result<(State, History), EngineError> {
     let mut state = State::default();
-    let mut last_change = HashMap::new();
+    let mut history = History::default();
     let mut after = 0;
     loop {
         let batch = store.read_after(after, LOAD_BATCH)?;
         let Some(last) = batch.last() else {
-            return Ok((state, last_change));
+            return Ok((state, history));
         };
         after = last.seq;
         for stored in &batch {
             state.apply(&stored.event);
-            last_change.insert(stored.event.subject(), stored.seq);
+            history.record(stored.event.subject(), stored.seq);
         }
     }
+}
+
+/// Where in the log each project and thread changed: the thread order (most
+/// recent first) and what a resuming client missed.
+#[derive(Debug, Default)]
+struct History {
+    /// The event that last changed each project and thread.
+    last: HashMap<Subject, u64>,
+    /// The event that created each project.
+    created: HashMap<ProjectId, u64>,
+}
+
+impl History {
+    fn record(&mut self, subject: Subject, seq: u64) {
+        self.last.insert(subject, seq);
+        if let Subject::Project(id) = subject {
+            self.created.entry(id).or_insert(seq);
+        }
+    }
+
+    fn last(&self, subject: Subject) -> Option<u64> {
+        self.last.get(&subject).copied()
+    }
+
+    /// Whether rows sent in the order of their last change would mislead a
+    /// client that last saw `after`. They would if a project the client has
+    /// never seen changed again after it was created: it would then arrive
+    /// after threads in it, or after projects created later, which a client
+    /// adds after it. Otherwise each new project arrives in creation order
+    /// and before its threads, and known projects keep their place.
+    fn reorders_after(&self, after: u64) -> bool {
+        self.created.iter().any(|(id, created)| {
+            *created > after && self.last(Subject::Project(*id)) > Some(*created)
+        })
+    }
+}
+
+/// The id after the highest one in use (ids start at 1).
+fn next_id(highest: Option<u64>) -> u64 {
+    highest.map_or(1, |id| id + 1)
 }
 
 struct Actor<C> {
     store: Store,
     state: State,
-    /// The event that last changed each project and thread: the thread
-    /// order (most recent first) and what a resuming client missed.
-    last_change: HashMap<Subject, u64>,
+    history: History,
     clock: C,
     changes: broadcast::Sender<Change>,
 }
@@ -242,7 +279,7 @@ impl<C: Clock> Actor<C> {
         for item in &committed {
             self.state.apply(&item.event);
             let subject = item.event.subject();
-            self.last_change.insert(subject, item.seq);
+            self.history.record(subject, item.seq);
             if let Some(change) = self.upserted(item.seq, subject) {
                 // No subscribers is fine; they catch up when they connect.
                 let _ = self.changes.send(change);
@@ -268,17 +305,21 @@ impl<C: Clock> Actor<C> {
     /// What a client that last saw `after` needs: from the start (`0`), a
     /// snapshot; otherwise each project and thread changed since, once, as
     /// it is now, oldest change first, unless that would be as many as the
-    /// snapshot holds.
+    /// snapshot holds or would arrive in an order that misleads the client
+    /// ([`History::reorders_after`]). Rows never go back in `seq`, so a
+    /// client that resumes from the highest it saw misses nothing.
     fn catch_up(&self, after: u64) -> Result<CaughtUp, EngineError> {
         let latest = self.store.latest_seq()?;
         let mut changed: Vec<(u64, Subject)> = self
-            .last_change
+            .history
+            .last
             .iter()
             .filter(|(_, seq)| **seq > after)
             .map(|(subject, seq)| (*seq, *subject))
             .collect();
         let total = self.state.projects.len() + self.state.threads.len();
-        let changes = if after == 0 || changed.len() >= total {
+        let changes = if after == 0 || changed.len() >= total || self.history.reorders_after(after)
+        {
             vec![self.snapshot(latest)]
         } else {
             changed.sort_unstable();
@@ -294,10 +335,8 @@ impl<C: Clock> Actor<C> {
     /// changed first, as of the event at `seq`.
     fn snapshot(&self, seq: u64) -> Change {
         let mut threads: Vec<&Thread> = self.state.threads.values().collect();
-        threads.sort_by_key(|thread| {
-            let last = self.last_change.get(&Subject::Thread(thread.id));
-            std::cmp::Reverse(last.copied().unwrap_or(0))
-        });
+        threads
+            .sort_by_key(|thread| std::cmp::Reverse(self.history.last(Subject::Thread(thread.id))));
         Change::Snapshot {
             seq,
             projects: self
@@ -311,23 +350,13 @@ impl<C: Clock> Actor<C> {
     }
 
     fn next_thread_id(&self) -> ThreadId {
-        let max = self
-            .state
-            .threads
-            .keys()
-            .next_back()
-            .map_or(0, |id| id.get());
-        ThreadId::new(max + 1)
+        let highest = self.state.threads.keys().next_back();
+        ThreadId::new(next_id(highest.map(|id| id.get())))
     }
 
     fn next_project_id(&self) -> ProjectId {
-        let max = self
-            .state
-            .projects
-            .keys()
-            .next_back()
-            .map_or(0, |id| id.get());
-        ProjectId::new(max + 1)
+        let highest = self.state.projects.keys().next_back();
+        ProjectId::new(next_id(highest.map(|id| id.get())))
     }
 }
 

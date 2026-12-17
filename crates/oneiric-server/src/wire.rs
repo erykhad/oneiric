@@ -29,7 +29,7 @@ pub(crate) fn project(project: &Project) -> WireProject {
     WireProject {
         project_id: project.id.get(),
         name: project.name.clone(),
-        root: project.root.clone(),
+        root: project.root.as_str().to_owned(),
         created_at_ms: project.created_at.as_millis(),
     }
 }
@@ -67,7 +67,7 @@ pub(crate) fn change(change: &Change) -> ServerMessage {
 
 #[cfg(test)]
 mod tests {
-    use oneiric_core::Timestamp;
+    use oneiric_core::{ProjectRoot, Timestamp};
 
     use super::*;
 
@@ -101,7 +101,7 @@ mod tests {
         let row = Project {
             id: ProjectId::new(4),
             name: "oneiric".into(),
-            root: "/work/oneiric".into(),
+            root: ProjectRoot::from_stored("/work/oneiric".into()),
             created_at: Timestamp::from_millis(5),
         };
         assert_eq!(

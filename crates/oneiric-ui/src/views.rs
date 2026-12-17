@@ -17,9 +17,9 @@
 //!   (the design puts a thread's changes, files and pull request there).
 
 use gpui::{
-    AppContext as _, Context, Entity, EventEmitter, FontWeight, IntoElement, ParentElement,
-    PathPromptOptions, Pixels, Render, Role, Styled, Subscription, Window, div,
-    prelude::FluentBuilder as _, px, uniform_list,
+    AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement, PathPromptOptions,
+    Pixels, Render, Role, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    uniform_list,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::resizable::{h_resizable, resizable_panel};
@@ -29,7 +29,8 @@ use oneiric_protocol::{WireCommand, WireProject, WireThread};
 use crate::components::{Bar, IconButton, ListRow, Logo, Pane, SectionHeader, StatusBanner};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
-    ActiveColors as _, BarHeight, Color, ControlSize, IconSize, StyledTypography as _, TextSize,
+    ActiveColors as _, BarHeight, Color, ControlSize, HEADING_WEIGHT, IconSize,
+    StyledTypography as _, TextSize,
 };
 use crate::view_model::{
     Center, CommandOutcome, ConnectionStatus, Group, NO_PROJECT, SidebarEntry, SubmissionId,
@@ -279,8 +280,11 @@ impl WorkspaceView {
                 Bar::toolbar()
                     .child(Logo::new(IconSize::Medium))
                     .child(
+                        // The canvas sets the name at 600, a weight the
+                        // bundled fonts do not have; the heading weight is
+                        // the heaviest they do.
                         div()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(HEADING_WEIGHT)
                             .text_color(cx.colors().text_secondary)
                             .child(APP_NAME),
                     )
@@ -416,6 +420,7 @@ fn sidebar_row(entry: SidebarEntry, cx: &mut Context<WorkspaceView>) -> ListRow 
             group,
             name,
             thread_count,
+            new_thread_label,
             drafting,
             ..
         } => {
@@ -423,7 +428,7 @@ fn sidebar_row(entry: SidebarEntry, cx: &mut Context<WorkspaceView>) -> ListRow 
                 Tag::new(
                     selector::new_thread_in(group),
                     Role::Button,
-                    format!("New thread in {name}"),
+                    new_thread_label,
                 ),
                 IconName::Plus,
             )

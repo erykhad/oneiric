@@ -162,8 +162,11 @@ thread (`snapshot`, stamped with the latest `seq`). A client that resumes
 gets each project and thread that changed after its `seq`, once, as it is
 now, in the order of the event that last changed it (`project_upserted`,
 `thread_upserted`), or the snapshot when as many changed as there are, so a
-resume never costs more than a fresh start. Then each comes as it changes. A client that
-keeps the highest `seq` it received can always resume from it. The engine
+resume never costs more than a fresh start. The snapshot also comes when a
+project the client has never seen changed again after it was created: in
+order of last change it would arrive after its threads or after newer
+projects. Then each comes as it changes. Rows never go back in `seq`, so a
+client that keeps the highest `seq` it received can always resume from it. The engine
 subscribes to live changes before it catches a client up, on its own
 thread so the catch-up matches the projection, and skips live changes the
 catch-up covered; a lagging connection catches up the same way. All of

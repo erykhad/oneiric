@@ -212,12 +212,40 @@ mod tests {
             .unwrap();
     }
 
+    async fn rename_project(engine: &EngineHandle, id: u64, name: &str) {
+        engine
+            .execute(Command::RenameProject {
+                project_id: ProjectId::new(id),
+                name: name.into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn create_in(engine: &EngineHandle, project: u64, title: &str) {
+        engine
+            .execute(Command::CreateThread {
+                title: title.into(),
+                project_id: Some(ProjectId::new(project)),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Whether the next change is a snapshot as of `seq`.
+    async fn snapshot_at(stream: &mut ResumeStream, seq: u64) -> bool {
+        matches!(
+            stream.next().await.unwrap().unwrap(),
+            Change::Snapshot { seq: at, .. } if at == seq
+        )
+    }
+
     /// `(seq, thread id, title)` of each thread change, `(seq, project id,
     /// name)` of each project change, or a snapshot's threads (which these
     /// tests check when they have no projects).
     #[derive(Debug, PartialEq, Eq)]
     enum Seen {
-        List(u64, Vec<(u64, String)>),
+        Snapshot(u64, Vec<(u64, String)>),
         Upserted(u64, u64, String),
         Project(u64, u64, String),
     }
@@ -226,7 +254,7 @@ mod tests {
         let mut seen = Vec::new();
         for _ in 0..n {
             seen.push(match stream.next().await.unwrap().unwrap() {
-                Change::Snapshot { seq, threads, .. } => Seen::List(
+                Change::Snapshot { seq, threads, .. } => Seen::Snapshot(
                     seq,
                     threads.into_iter().map(|t| (t.id.get(), t.title)).collect(),
                 ),
@@ -275,7 +303,7 @@ mod tests {
         assert_eq!((opened.latest_seq, opened.reset), (2, false));
         assert_eq!(
             seen(&mut stream, 1).await,
-            [Seen::List(2, vec![(2, "t1".into()), (1, "t0".into())])]
+            [Seen::Snapshot(2, vec![(2, "t1".into()), (1, "t0".into())])]
         );
         rename(&engine, 1, "renamed").await;
         assert_eq!(seen(&mut stream, 1).await, [up(3, 1, "renamed")]);
@@ -321,7 +349,7 @@ mod tests {
             order.insert(0, *id);
         }
         let (_, mut fresh) = engine.open_stream(Some(0), None).await.unwrap();
-        let Seen::List(7, list) = &seen(&mut fresh, 1).await[0] else {
+        let Seen::Snapshot(7, list) = &seen(&mut fresh, 1).await[0] else {
             panic!("expected the list at seq 7");
         };
         let fresh_order: Vec<u64> = list.iter().map(|(id, _)| *id).collect();
@@ -341,7 +369,7 @@ mod tests {
         let (_, mut stream) = engine.open_stream(Some(2), Some(&log_id)).await.unwrap();
         assert_eq!(
             seen(&mut stream, 1).await,
-            [Seen::List(4, vec![(2, "y".into()), (1, "x".into())])]
+            [Seen::Snapshot(4, vec![(2, "y".into()), (1, "x".into())])]
         );
     }
 
@@ -355,7 +383,7 @@ mod tests {
             assert!(opened.reset, "{seq} in {log}");
             assert!(matches!(
                 seen(&mut stream, 1).await.as_slice(),
-                [Seen::List(2, threads)] if threads.len() == 2
+                [Seen::Snapshot(2, threads)] if threads.len() == 2
             ));
         }
     }
@@ -379,7 +407,7 @@ mod tests {
         let (_, mut stream) = engine.open_stream(Some(0), None).await.unwrap();
         assert!(matches!(
             seen(&mut stream, 1).await.as_slice(),
-            [Seen::List(3, _)]
+            [Seen::Snapshot(3, _)]
         ));
         // Ten changes to thread 1 overflow the live channel.
         for i in 0..10 {
@@ -439,6 +467,62 @@ mod tests {
         assert_eq!(
             seen(&mut stream, 1).await,
             [Seen::Project(6, 3, "c".into())]
+        );
+    }
+
+    /// The review's first case: a project created while the client was away
+    /// and renamed after a thread was started in it would, in order of last
+    /// change, arrive after its thread. A snapshot comes instead.
+    #[tokio::test]
+    async fn a_resume_never_sends_a_thread_before_its_new_project() {
+        let engine = engine_with_capacity(16);
+        create(&engine, 2).await; // seq 1-2: threads 1, 2
+        let log_id = engine.log_id().to_owned();
+        create_project(&engine, "a").await; // seq 3: project 1
+        create_in(&engine, 1, "in a").await; // seq 4: thread 3
+        rename_project(&engine, 1, "renamed").await; // seq 5
+        let (_, mut stream) = engine.open_stream(Some(2), Some(&log_id)).await.unwrap();
+        assert!(snapshot_at(&mut stream, 5).await);
+    }
+
+    /// The review's second case: two projects new to the client, the older
+    /// one renamed last, would arrive newest first, and a client adds a new
+    /// project after the ones it shows. A snapshot comes instead.
+    #[tokio::test]
+    async fn a_resume_never_sends_new_projects_out_of_creation_order() {
+        let engine = engine_with_capacity(16);
+        create(&engine, 2).await; // seq 1-2
+        let log_id = engine.log_id().to_owned();
+        create_project(&engine, "a").await; // seq 3: project 1
+        create_project(&engine, "b").await; // seq 4: project 2
+        rename_project(&engine, 1, "renamed").await; // seq 5
+        let (_, mut stream) = engine.open_stream(Some(2), Some(&log_id)).await.unwrap();
+        assert!(snapshot_at(&mut stream, 5).await);
+    }
+
+    /// Without such a project, catch-up stays a row per change: a new
+    /// project comes before the threads in it, and a project the client
+    /// already has may change after its threads.
+    #[tokio::test]
+    async fn a_resume_stays_incremental_when_the_order_is_safe() {
+        let engine = engine_with_capacity(16);
+        create_project(&engine, "old").await; // seq 1: project 1
+        create(&engine, 2).await; // seq 2-3: threads 1, 2
+        let log_id = engine.log_id().to_owned();
+        create_project(&engine, "new").await; // seq 4: project 2
+        create_in(&engine, 2, "in new").await; // seq 5: thread 3
+        create_in(&engine, 1, "in old").await; // seq 6: thread 4
+        rename_project(&engine, 1, "old, renamed").await; // seq 7
+        rename(&engine, 3, "in new, renamed").await; // seq 8
+        let (_, mut stream) = engine.open_stream(Some(3), Some(&log_id)).await.unwrap();
+        assert_eq!(
+            seen(&mut stream, 4).await,
+            [
+                Seen::Project(4, 2, "new".into()),
+                up(6, 4, "in old"),
+                Seen::Project(7, 1, "old, renamed".into()),
+                up(8, 3, "in new, renamed"),
+            ]
         );
     }
 }

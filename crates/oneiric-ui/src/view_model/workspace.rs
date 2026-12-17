@@ -42,6 +42,13 @@ pub struct ThreadRow {
     pub title: String,
 }
 
+impl ThreadRow {
+    /// The sidebar group the thread is listed in.
+    pub fn group(&self) -> Group {
+        Group::of(self.project_id)
+    }
+}
+
 /// A group of threads in the sidebar: one project's, or those in none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Group {
@@ -50,6 +57,11 @@ pub enum Group {
 }
 
 impl Group {
+    /// The group of a thread whose `project_id` this is.
+    pub fn of(project_id: Option<u64>) -> Self {
+        project_id.map_or(Group::NoProject, Group::Project)
+    }
+
     /// The `project_id` a thread created in this group is sent with.
     pub fn project_id(self) -> Option<u64> {
         match self {
@@ -72,11 +84,13 @@ pub enum Selection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarEntry {
     /// A group's header: its name, how many threads it has, whether they
-    /// are hidden, and whether the draft being written is for it.
+    /// are hidden, whether the draft being written is for it, and what its
+    /// new-thread button is called.
     Group {
         group: Group,
         name: String,
         thread_count: usize,
+        new_thread_label: String,
         collapsed: bool,
         drafting: bool,
     },
@@ -275,7 +289,7 @@ impl WorkspaceModel {
                 let thread = self.threads.iter().find(|thread| thread.id == id);
                 Center::Thread {
                     title: thread.map(|t| t.title.clone()).unwrap_or_default(),
-                    project: self.group_name(thread.map_or(Group::NoProject, group_of)),
+                    project: self.group_name(thread.map_or(Group::NoProject, ThreadRow::group)),
                 }
             }
             Selection::Draft(group) => Center::Draft {
@@ -427,12 +441,12 @@ impl WorkspaceModel {
     }
 
     fn group_name(&self, group: Group) -> String {
-        match group {
-            Group::Project(id) => self
+        match group.project_id() {
+            Some(id) => self
                 .project(id)
                 .map(|project| project.name.clone())
                 .unwrap_or_default(),
-            Group::NoProject => NO_PROJECT.to_owned(),
+            None => NO_PROJECT.to_owned(),
         }
     }
 
@@ -441,8 +455,9 @@ impl WorkspaceModel {
     fn rebuild(&mut self) {
         let selection_exists = match self.selection {
             Selection::Thread(id) => self.threads.iter().any(|thread| thread.id == id),
-            Selection::Draft(Group::Project(id)) => self.project(id).is_some(),
-            Selection::Draft(Group::NoProject) => true,
+            Selection::Draft(group) => group
+                .project_id()
+                .is_none_or(|id| self.project(id).is_some()),
         };
         if !selection_exists {
             self.selection = Selection::Draft(Group::NoProject);
@@ -450,7 +465,7 @@ impl WorkspaceModel {
 
         let mut by_group: HashMap<Group, Vec<&ThreadRow>> = HashMap::new();
         for thread in &self.threads {
-            by_group.entry(group_of(thread)).or_default().push(thread);
+            by_group.entry(thread.group()).or_default().push(thread);
         }
         let groups = self
             .projects
@@ -467,6 +482,7 @@ impl WorkspaceModel {
             let threads = by_group.get(&group).map_or(&[][..], Vec::as_slice);
             entries.push(SidebarEntry::Group {
                 group,
+                new_thread_label: format!("New thread in {name}"),
                 name,
                 thread_count: threads.len(),
                 collapsed,
@@ -535,10 +551,6 @@ impl WorkspaceModel {
         );
         model
     }
-}
-
-fn group_of(thread: &ThreadRow) -> Group {
-    thread.project_id.map_or(Group::NoProject, Group::Project)
 }
 
 fn project_row(project: &WireProject) -> ProjectRow {
@@ -767,11 +779,11 @@ mod tests {
     fn a_rejected_project_is_shown_and_restores_nothing() {
         let mut model = WorkspaceModel::fixture(0);
         let (id, _) = model.submit_create_project("C:\\work").unwrap();
-        let rejected = CommandOutcome::Rejected("C:\\work is already project project-1".into());
+        let rejected = CommandOutcome::Rejected("C:\\work is already the project \"work\"".into());
         assert_eq!(model.command_outcome(id, rejected, ""), None);
         assert_eq!(
             model.status_label(),
-            "0 threads · last command rejected: C:\\work is already project project-1"
+            "0 threads · last command rejected: C:\\work is already the project \"work\""
         );
     }
 

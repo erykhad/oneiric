@@ -62,10 +62,9 @@ pub mod selector {
     }
 
     fn group_id(group: Group) -> String {
-        match group {
-            Group::Project(id) => id.to_string(),
-            Group::NoProject => "none".to_owned(),
-        }
+        group
+            .project_id()
+            .map_or_else(|| "none".to_owned(), |id| id.to_string())
     }
 }
 

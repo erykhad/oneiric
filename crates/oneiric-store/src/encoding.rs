@@ -7,7 +7,7 @@
 //! still read (or the schema version is bumped and the update path
 //! restores the snapshot instead of migrating down).
 
-use oneiric_core::{Event, ProjectId, ThreadId, Timestamp};
+use oneiric_core::{Event, ProjectId, ProjectRoot, ThreadId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// An event as stored in the `payload` column.
@@ -51,7 +51,7 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
         } => Stored::ProjectCreated {
             project_id: project_id.get(),
             name: name.clone(),
-            root: root.clone(),
+            root: root.as_str().to_owned(),
             created_at: created_at.as_millis(),
         },
         Event::ProjectRenamed { project_id, name } => Stored::ProjectRenamed {
@@ -87,7 +87,7 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
         } => Event::ProjectCreated {
             project_id: ProjectId::new(project_id),
             name,
-            root,
+            root: ProjectRoot::from_stored(root),
             created_at: Timestamp::from_millis(created_at),
         },
         Stored::ProjectRenamed { project_id, name } => Event::ProjectRenamed {
@@ -124,7 +124,7 @@ mod tests {
                 Event::ProjectCreated {
                     project_id: ProjectId::new(2),
                     name: "oneiric".into(),
-                    root: "C:\\work\\oneiric".into(),
+                    root: ProjectRoot::from_stored("C:\\work\\oneiric".into()),
                     created_at: Timestamp::from_millis(1_000),
                 },
                 r#"{"type":"project_created","project_id":2,"name":"oneiric","root":"C:\\work\\oneiric","created_at":1000}"#,

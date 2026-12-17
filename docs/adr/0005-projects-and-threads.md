@@ -42,7 +42,13 @@ How other agent and editor apps model this:
   activity" order was considered and rejected for moving rows on their own.
 - Grouping threads under projects, collapsing groups and what is selected
   are the desktop view-model's (as in Zed's sidebar), computed from the
-  rows.
+  rows. This is decided against AGENTS.md's "behaviour belongs in the
+  daemon" on purpose: grouping is a filter on the `project_id` every
+  thread row already carries, collapsing and selection are one window's
+  state that the daemon must not know, and a phone may lay the same rows
+  out differently (one project per screen). Anything a client could get
+  wrong about the data itself, such as order and which project a thread
+  is in, stays the daemon's and arrives as data.
 
 ## Consequences
 
