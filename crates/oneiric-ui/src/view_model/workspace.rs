@@ -381,20 +381,22 @@ impl WorkspaceModel {
         self.rebuild();
     }
 
-    /// The command that archives `target` (or, with `archive` false,
-    /// unarchives it), with the id its outcome will be reported under.
-    /// Nothing moves here: the row moves when the daemon sends it changed.
-    /// `None` while not connected.
-    pub fn submit_archive(
-        &mut self,
-        target: Target,
-        archive: bool,
-    ) -> Option<(SubmissionId, WireCommand)> {
-        let command = match (target, archive) {
-            (Target::Project(project_id), true) => WireCommand::ArchiveProject { project_id },
-            (Target::Project(project_id), false) => WireCommand::UnarchiveProject { project_id },
-            (Target::Thread(thread_id), true) => WireCommand::ArchiveThread { thread_id },
-            (Target::Thread(thread_id), false) => WireCommand::UnarchiveThread { thread_id },
+    /// The command that archives `target`, with the id its outcome will be
+    /// reported under. Nothing moves here: the row moves when the daemon
+    /// sends it archived. `None` while not connected.
+    pub fn submit_archive(&mut self, target: Target) -> Option<(SubmissionId, WireCommand)> {
+        let command = match target {
+            Target::Project(project_id) => WireCommand::ArchiveProject { project_id },
+            Target::Thread(thread_id) => WireCommand::ArchiveThread { thread_id },
+        };
+        self.submit(Pending::Archive, command)
+    }
+
+    /// The command that unarchives `target`, as [`Self::submit_archive`].
+    pub fn submit_unarchive(&mut self, target: Target) -> Option<(SubmissionId, WireCommand)> {
+        let command = match target {
+            Target::Project(project_id) => WireCommand::UnarchiveProject { project_id },
+            Target::Thread(thread_id) => WireCommand::UnarchiveThread { thread_id },
         };
         self.submit(Pending::Archive, command)
     }
@@ -540,13 +542,7 @@ impl WorkspaceModel {
     }
 
     fn group_name(&self, group: Group) -> String {
-        match group.project_id() {
-            Some(id) => self
-                .project(id)
-                .map(|project| project.name.clone())
-                .unwrap_or_default(),
-            None => NO_PROJECT.to_owned(),
-        }
+        group_name(&self.projects, group)
     }
 
     /// Recompute the sidebar's rows, and let go of a selection or a rename
@@ -578,6 +574,18 @@ impl WorkspaceModel {
                 renaming: self.renaming,
             },
         );
+    }
+}
+
+/// What `group` is called: its project's name, or [`NO_PROJECT`].
+fn group_name(projects: &[ProjectRow], group: Group) -> String {
+    match group.project_id() {
+        Some(id) => projects
+            .iter()
+            .find(|project| project.id == id)
+            .map(|project| project.name.clone())
+            .unwrap_or_default(),
+        None => NO_PROJECT.to_owned(),
     }
 }
 
@@ -1352,7 +1360,7 @@ mod tests {
     fn archiving_and_unarchiving_send_their_commands() {
         let mut model = WorkspaceModel::fixture_with_projects();
         let (_, command) = model
-            .submit_archive(Target::Thread(ThreadId::new(2)), true)
+            .submit_archive(Target::Thread(ThreadId::new(2)))
             .unwrap();
         assert_eq!(
             command,
@@ -1361,7 +1369,7 @@ mod tests {
             }
         );
         let (_, command) = model
-            .submit_archive(Target::Project(ProjectId::new(1)), true)
+            .submit_archive(Target::Project(ProjectId::new(1)))
             .unwrap();
         assert_eq!(
             command,
@@ -1370,7 +1378,7 @@ mod tests {
             }
         );
         let (_, command) = model
-            .submit_archive(Target::Project(ProjectId::new(1)), false)
+            .submit_unarchive(Target::Project(ProjectId::new(1)))
             .unwrap();
         assert_eq!(
             command,
@@ -1379,7 +1387,7 @@ mod tests {
             }
         );
         let (_, command) = model
-            .submit_archive(Target::Thread(ThreadId::new(2)), false)
+            .submit_unarchive(Target::Thread(ThreadId::new(2)))
             .unwrap();
         assert_eq!(
             command,
@@ -1390,10 +1398,7 @@ mod tests {
         assert_eq!(sidebar(&model).len(), 7, "nothing moved yet");
 
         model.set_status(ConnectionStatus::Disconnected("refused".into()));
-        assert_eq!(
-            model.submit_archive(Target::Thread(ThreadId::new(2)), true),
-            None
-        );
+        assert_eq!(model.submit_archive(Target::Thread(ThreadId::new(2))), None);
     }
 
     /// An archived project's header has no new-thread button, and a draft

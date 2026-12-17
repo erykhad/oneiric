@@ -158,7 +158,7 @@ fn archiving_a_thread_moves_it_under_archived(cx: &mut TestAppContext) {
 
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
-            view.archive(Target::Thread(ThreadId::new(1)), true, cx)
+            view.archive(Target::Thread(ThreadId::new(1)), cx)
         })
     });
     wait_until(cx, &view, "the archived row", |view| {
@@ -174,7 +174,7 @@ fn archiving_a_thread_moves_it_under_archived(cx: &mut TestAppContext) {
 
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
-            view.archive(Target::Thread(ThreadId::new(1)), false, cx)
+            view.unarchive(Target::Thread(ThreadId::new(1)), cx)
         })
     });
     wait_until(cx, &view, "the unarchived row", |view| {

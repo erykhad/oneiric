@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use oneiric_protocol::ThreadId;
 
-use super::{Group, NO_PROJECT, ProjectRow, Selection, Target, ThreadRow};
+use super::{Group, ProjectRow, Selection, Target, ThreadRow, group_name};
 
 /// One row of the left sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +32,7 @@ pub enum SidebarEntry {
     /// A thread in the group above it, whether its title is being edited,
     /// whether it is archived, and, for an archived thread listed on its
     /// own under [`SidebarEntry::Archived`], its project's name (or
-    /// [`NO_PROJECT`]).
+    /// [`NO_PROJECT`](super::NO_PROJECT)).
     Thread {
         id: ThreadId,
         title: String,
@@ -88,14 +88,7 @@ pub(super) fn entries(
             active.entry(group).or_default().push(thread);
         }
     }
-    let name_of = |group: Group| match group.project_id() {
-        Some(id) => projects
-            .iter()
-            .find(|project| project.id == id)
-            .map(|project| project.name.clone())
-            .unwrap_or_default(),
-        None => NO_PROJECT.to_owned(),
-    };
+    let name_of = |group: Group| group_name(projects, group);
 
     let mut entries = Vec::with_capacity(projects.len() + threads.len() + 2);
     let groups = projects

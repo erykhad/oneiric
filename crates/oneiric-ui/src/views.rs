@@ -302,10 +302,26 @@ impl WorkspaceView {
         }
     }
 
-    /// Ask the daemon to archive `target` (or, with `archive` false, to
-    /// unarchive it). Its row moves when the daemon sends it changed.
-    pub fn archive(&mut self, target: Target, archive: bool, cx: &mut Context<Self>) {
-        if let Some((id, command)) = self.model.submit_archive(target, archive) {
+    /// Ask the daemon to archive `target`. Its row moves when the daemon
+    /// sends it archived.
+    pub fn archive(&mut self, target: Target, cx: &mut Context<Self>) {
+        let submitted = self.model.submit_archive(target);
+        self.emit_submitted(submitted, cx);
+    }
+
+    /// Ask the daemon to unarchive `target`, as [`Self::archive`].
+    pub fn unarchive(&mut self, target: Target, cx: &mut Context<Self>) {
+        let submitted = self.model.submit_unarchive(target);
+        self.emit_submitted(submitted, cx);
+    }
+
+    /// Hand a submitted command (if it may be sent) to whoever subscribes.
+    fn emit_submitted(
+        &mut self,
+        submitted: Option<(SubmissionId, WireCommand)>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((id, command)) = submitted {
             cx.emit(WorkspaceEvent::Submit { id, command });
         }
         cx.notify();
@@ -736,7 +752,13 @@ fn row_menu(
                 ARCHIVE_ITEM
             })
             .on_click(move |_, _, cx| {
-                let _ = archive.update(cx, |this, cx| this.archive(target, !archived, cx));
+                let _ = archive.update(cx, |this, cx| {
+                    if archived {
+                        this.unarchive(target, cx);
+                    } else {
+                        this.archive(target, cx);
+                    }
+                });
             }),
         )
     }
