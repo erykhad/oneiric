@@ -140,11 +140,12 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
 }
 
 /// A daemon that welcomes one client, reads one command and then drops the
-/// connection without replying, as a half-dead socket would look.
-async fn daemon_that_hangs_up_after_a_command() -> String {
+/// connection without replying, as a half-dead socket would look. Await the
+/// handle to learn whether it saw what it expected.
+async fn daemon_that_hangs_up_after_a_command() -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    let daemon = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
         let hello = socket.next().await.unwrap().unwrap();
@@ -164,8 +165,14 @@ async fn daemon_that_hangs_up_after_a_command() -> String {
             .send(Message::text(serde_json::to_string(&welcome).unwrap()))
             .await
             .unwrap();
-        let command = socket.next().await.unwrap().unwrap();
-        let command: ClientMessage = serde_json::from_str(command.to_text().unwrap()).unwrap();
+        // Every connection watches the settings before it sends a command.
+        let command = loop {
+            let message = socket.next().await.unwrap().unwrap();
+            let message: ClientMessage = serde_json::from_str(message.to_text().unwrap()).unwrap();
+            if message != ClientMessage::WatchSettings {
+                break message;
+            }
+        };
         assert!(
             matches!(command, ClientMessage::Command { .. }),
             "{command:?}"
@@ -173,12 +180,12 @@ async fn daemon_that_hangs_up_after_a_command() -> String {
         drop(socket);
         // Keep refusing reconnects quietly: the listener is dropped here.
     });
-    format!("ws://{addr}/ws")
+    (format!("ws://{addr}/ws"), daemon)
 }
 
 #[tokio::test]
 async fn a_command_whose_reply_is_lost_with_the_connection_is_reported_unknown() {
-    let url = daemon_that_hangs_up_after_a_command().await;
+    let (url, daemon) = daemon_that_hangs_up_after_a_command().await;
     let mut connection = connection::start(url).unwrap();
     loop {
         if let Update::Connected { .. } = next(&mut connection.updates).await {
@@ -201,6 +208,7 @@ async fn a_command_whose_reply_is_lost_with_the_connection_is_reported_unknown()
         next(&mut connection.updates).await,
         Update::Disconnected(_)
     ));
+    daemon.await.unwrap();
 }
 
 #[tokio::test]
