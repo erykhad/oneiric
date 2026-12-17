@@ -1,5 +1,5 @@
 //! The daemon's settings, as `settings.json` holds them and clients see
-//! them (see `docs/adr/0005-settings.md`).
+//! them (see `docs/adr/0006-settings.md`).
 //!
 //! Every field has a default, so a file sets only what it changes. Every
 //! setting's schema carries `x-oneiric-scope`: `machine` for a setting that

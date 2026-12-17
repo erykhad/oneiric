@@ -3,7 +3,7 @@
 //! One connection = one client. The first frame must be
 //! [`ClientMessage::Hello`]; the server answers with
 //! [`ServerMessage::Welcome`] and streams what the engine's resume stream
-//! yields (the thread list or what changed since the client's resume point,
+//! yields (a snapshot or what changed since the client's resume point,
 //! then live changes; see [`oneiric_engine::ResumeStream`]) while it
 //! handles commands, until the socket closes. A client that asks to watch
 //! the settings gets them at once and after every change of the settings

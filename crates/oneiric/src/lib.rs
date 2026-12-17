@@ -3,7 +3,7 @@
 //!
 //! - [`connection`]: the connection thread (protocol client, reconnect and
 //!   resume, outgoing commands).
-//! - [`app`]: the root view, [`AppView`]: the thread list wired to a
+//! - [`app`]: the root view, [`AppView`]: the workspace wired to a
 //!   connection.
 //! - [`logging`]: where log records (ours and GPUI's) go.
 //! - [`run`]: open the app. The `oneiric` binary calls it with a no-op hook;
@@ -61,7 +61,9 @@ pub fn run(
                 cx.quit();
                 return;
             }
-            let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
+            // Room for the workspace's three panes: the 272px sidebar and
+            // the 420px right pane leave the centre 588px.
+            let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),

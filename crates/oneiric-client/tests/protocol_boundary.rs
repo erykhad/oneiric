@@ -24,22 +24,24 @@ fn message(incoming: Incoming<()>) -> ServerMessage {
 }
 
 async fn create_thread(daemon: &TestDaemon, title: &str) {
+    let command = WireCommand::CreateThread {
+        title: title.into(),
+        project_id: None,
+    };
+    assert_eq!(send(daemon, command).await, Reply::Accepted);
+}
+
+/// Send `command` from a client of its own and return the daemon's reply.
+async fn send(daemon: &TestDaemon, command: WireCommand) -> Reply {
     let (mut client, _) = Client::connect(&daemon.url(), "writer", Resume::LiveOnly)
         .await
         .unwrap();
-    client
-        .send_command(
-            WireCommand::CreateThread {
-                title: title.into(),
-            },
-            (),
-        )
-        .await
-        .unwrap();
-    while !matches!(
-        client.next_message().await.unwrap(),
-        Incoming::Reply((), Reply::Accepted)
-    ) {}
+    client.send_command(command, ()).await.unwrap();
+    loop {
+        if let Incoming::Reply((), reply) = client.next_message().await.unwrap() {
+            return reply;
+        }
+    }
 }
 
 #[tokio::test]
@@ -55,6 +57,7 @@ async fn daemon_creates_a_thread_and_streams_its_row() {
         .send_command(
             WireCommand::CreateThread {
                 title: "Fix login".into(),
+                project_id: None,
             },
             (),
         )
@@ -83,7 +86,13 @@ async fn daemon_rejects_invalid_commands() {
         .await
         .unwrap();
     client
-        .send_command(WireCommand::CreateThread { title: " ".into() }, ())
+        .send_command(
+            WireCommand::CreateThread {
+                title: " ".into(),
+                project_id: None,
+            },
+            (),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -104,6 +113,7 @@ async fn daemon_sends_what_changed_on_resume() {
         .send_command(
             WireCommand::CreateThread {
                 title: "one".into(),
+                project_id: None,
             },
             (),
         )
@@ -139,7 +149,7 @@ async fn daemon_sends_what_changed_on_resume() {
 }
 
 #[tokio::test]
-async fn daemon_sends_the_whole_list_from_start() {
+async fn daemon_sends_a_snapshot_from_start() {
     let daemon = TestDaemon::start().await;
     create_thread(&daemon, "one").await;
     create_thread(&daemon, "two").await;
@@ -149,13 +159,18 @@ async fn daemon_sends_the_whole_list_from_start() {
         .unwrap();
     assert!(!welcome.reset);
     match message(client.next_message().await.unwrap()) {
-        ServerMessage::ThreadList { seq, threads } => {
+        ServerMessage::Snapshot {
+            seq,
+            projects,
+            threads,
+        } => {
             assert_eq!(seq, 2);
+            assert!(projects.is_empty());
             let titles: Vec<&str> = threads.iter().map(|t| t.title.as_str()).collect();
             // Most recently changed first.
             assert_eq!(titles, ["two", "one"]);
         }
-        other => panic!("expected the thread list, got {other:?}"),
+        other => panic!("expected a snapshot, got {other:?}"),
     }
 }
 
@@ -183,8 +198,12 @@ async fn daemon_resets_a_client_that_resumes_beyond_the_log() {
     assert_eq!(stale.resume_point(), Resume::After { log_id, seq: 0 });
 
     match message(stale.next_message().await.unwrap()) {
-        ServerMessage::ThreadList { seq: 0, threads } => assert!(threads.is_empty()),
-        other => panic!("expected the empty thread list, got {other:?}"),
+        ServerMessage::Snapshot {
+            seq: 0,
+            projects,
+            threads,
+        } => assert!(projects.is_empty() && threads.is_empty()),
+        other => panic!("expected an empty snapshot, got {other:?}"),
     }
     create_thread(&daemon, "after reset").await;
     match message(stale.next_message().await.unwrap()) {
@@ -212,8 +231,82 @@ async fn daemon_resets_a_client_from_another_log() {
     .unwrap();
     assert!(welcome.reset, "a resume point from another log must reset");
     match message(foreign.next_message().await.unwrap()) {
-        ServerMessage::ThreadList { seq, threads } => assert_eq!((seq, threads.len()), (1, 1)),
-        other => panic!("expected the whole thread list, got {other:?}"),
+        ServerMessage::Snapshot { seq, threads, .. } => assert_eq!((seq, threads.len()), (1, 1)),
+        other => panic!("expected a snapshot, got {other:?}"),
+    }
+}
+
+/// A project is a folder on the daemon's machine; threads may belong to it,
+/// and a fresh client sees both, each thread with its project.
+#[tokio::test]
+async fn daemon_keeps_projects_and_their_threads() {
+    let daemon = TestDaemon::start().await;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("oneiric");
+    let root = root.to_str().unwrap().to_owned();
+    let create_project = || WireCommand::CreateProject {
+        root: root.clone(),
+        name: None,
+    };
+    assert_eq!(send(&daemon, create_project()).await, Reply::Accepted);
+    let thread = WireCommand::CreateThread {
+        title: "Fix login".into(),
+        project_id: Some(1),
+    };
+    assert_eq!(send(&daemon, thread).await, Reply::Accepted);
+    create_thread(&daemon, "loose").await;
+
+    // A folder is one project, and a thread needs a project that exists.
+    let Reply::Rejected(reason) = send(&daemon, create_project()).await else {
+        panic!("a second project on the same folder was not rejected");
+    };
+    assert_eq!(reason, format!("{root} is already the project \"oneiric\""));
+    let orphan = WireCommand::CreateThread {
+        title: "x".into(),
+        project_id: Some(9),
+    };
+    assert_eq!(
+        send(&daemon, orphan).await,
+        Reply::Rejected("project-9 does not exist".into())
+    );
+
+    let (mut client, _) = Client::connect(&daemon.url(), "fresh", Resume::FromStart)
+        .await
+        .unwrap();
+    let ServerMessage::Snapshot {
+        seq,
+        projects,
+        threads,
+    } = message(client.next_message().await.unwrap())
+    else {
+        panic!("expected a snapshot");
+    };
+    assert_eq!(seq, 3);
+    let projects: Vec<_> = projects
+        .iter()
+        .map(|p| (p.project_id, p.name.as_str(), p.root.as_str()))
+        .collect();
+    assert_eq!(projects, [(1, "oneiric", root.as_str())]);
+    let threads: Vec<_> = threads
+        .iter()
+        .map(|t| (t.title.as_str(), t.project_id))
+        .collect();
+    assert_eq!(threads, [("loose", None), ("Fix login", Some(1))]);
+
+    // A renamed project keeps its place and comes as a row of its own.
+    let rename = WireCommand::RenameProject {
+        project_id: 1,
+        name: "app".into(),
+    };
+    assert_eq!(send(&daemon, rename).await, Reply::Accepted);
+    match message(client.next_message().await.unwrap()) {
+        ServerMessage::ProjectUpserted { seq, project } => {
+            assert_eq!(
+                (seq, project.project_id, project.name.as_str()),
+                (4, 1, "app")
+            );
+        }
+        other => panic!("expected project 1, got {other:?}"),
     }
 }
 
@@ -233,6 +326,7 @@ async fn daemon_reports_a_write_it_could_not_commit_as_failed() {
         .send_command(
             WireCommand::CreateThread {
                 title: "Fix login".into(),
+                project_id: None,
             },
             (),
         )

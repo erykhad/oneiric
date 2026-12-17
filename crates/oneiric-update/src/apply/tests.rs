@@ -294,6 +294,7 @@ impl Recovered {
 fn created(id: u64) -> Event {
     Event::ThreadCreated {
         thread_id: ThreadId::new(id),
+        project_id: None,
         title: format!("thread {id}"),
         created_at: Timestamp::from_millis(1),
     }
@@ -1724,6 +1725,7 @@ fn grow_log(f: &Fixture, mib: u64) {
     for id in 0..mib {
         let event = Event::ThreadCreated {
             thread_id: ThreadId::new(1000 + id),
+            project_id: None,
             title: "x".repeat(1024 * 1024),
             created_at: Timestamp::from_millis(1),
         };

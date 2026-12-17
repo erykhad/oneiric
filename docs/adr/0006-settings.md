@@ -1,4 +1,4 @@
-# 0005: Settings live in a JSONC file that only the daemon reads and writes
+# 0006: Settings live in a JSONC file that only the daemon reads and writes
 
 Status: accepted (2026-12-17)
 

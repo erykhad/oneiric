@@ -5,12 +5,13 @@
 //! the beginning, with a reset), and the [`ResumeStream`] it returns yields
 //! what the client needs from there, each change once:
 //!
-//! - from the beginning, the whole thread list, most recently changed
-//!   first ([`Change::List`]);
-//! - from a resume point, each thread changed since, once, as it is now, in
-//!   the order of the event that last changed it ([`Change::Upserted`]), or
-//!   the whole list when that would be as large;
-//! - then each thread as it changes, live.
+//! - from the beginning, a snapshot: every project in creation order and
+//!   every thread, most recently changed first ([`Change::Snapshot`]);
+//! - from a resume point, each project and thread changed since, once, as
+//!   it is now, in the order of the event that last changed it
+//!   ([`Change::ProjectUpserted`], [`Change::ThreadUpserted`]), or the
+//!   snapshot when that would be as large;
+//! - then each project and thread as it changes, live.
 //!
 //! It subscribes to live changes before catching up, so nothing falls in
 //! between, and skips live changes the catch-up already covered. A stream
@@ -20,7 +21,7 @@
 
 use std::collections::VecDeque;
 
-use oneiric_core::Thread;
+use oneiric_core::{Project, Thread};
 use tokio::sync::broadcast;
 
 use crate::{CaughtUp, EngineError, EngineHandle};
@@ -33,25 +34,44 @@ pub struct Opened {
     /// The last event committed when the stream opened.
     pub latest_seq: u64,
     /// The client's resume point did not belong to this log: it must
-    /// discard what it had; the whole list follows.
+    /// discard what it had; a snapshot follows.
     pub reset: bool,
 }
 
 /// One thing a client must show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
-    /// Every thread as of the event at `seq`, most recently changed first:
-    /// it replaces what the client shows.
-    List { seq: u64, threads: Vec<Thread> },
+    /// Every project, in creation order, and every thread, most recently
+    /// changed first, as of the event at `seq`: it replaces what the client
+    /// shows.
+    Snapshot {
+        seq: u64,
+        projects: Vec<Project>,
+        threads: Vec<Thread>,
+    },
+    /// One project as it is after the event at `seq`, its latest change.
+    /// Projects keep their creation order.
+    ProjectUpserted { seq: u64, project: Project },
     /// One thread as it is after the event at `seq`, its latest change: it
-    /// moves to the top of the list.
-    Upserted { seq: u64, thread: Thread },
+    /// moves to the top of the threads.
+    ThreadUpserted { seq: u64, thread: Thread },
+}
+
+impl Change {
+    /// The event this change is as of.
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::Snapshot { seq, .. }
+            | Self::ProjectUpserted { seq, .. }
+            | Self::ThreadUpserted { seq, .. } => *seq,
+        }
+    }
 }
 
 /// Where to start for a client, and whether it must reset.
 ///
 /// Returns `(after, reset)`: `None` streams live changes only; `Some(0)`
-/// the whole list first; `Some(n)` what changed after `n`. A resume point
+/// a snapshot first; `Some(n)` what changed after `n`. A resume point
 /// is trusted only if it names this log and does not run past its end;
 /// anything else (wiped state, lost commits, another daemon) resets the
 /// client and starts from the beginning.
@@ -130,8 +150,8 @@ impl ResumeStream {
                 continue;
             }
             match self.live.recv().await {
-                Ok(change @ Change::Upserted { seq, .. }) if seq > self.last_sent => {
-                    self.last_sent = seq;
+                Ok(change) if change.seq() > self.last_sent => {
+                    self.last_sent = change.seq();
                     return Ok(Some(change));
                 }
                 Ok(_) => {}
@@ -148,7 +168,7 @@ impl ResumeStream {
 
 #[cfg(test)]
 mod tests {
-    use oneiric_core::{Command, ThreadId};
+    use oneiric_core::{Command, ProjectId, ThreadId};
     use oneiric_store::Store;
 
     use super::*;
@@ -163,6 +183,7 @@ mod tests {
             engine
                 .execute(Command::CreateThread {
                     title: format!("t{i}"),
+                    project_id: None,
                 })
                 .await
                 .unwrap();
@@ -179,23 +200,69 @@ mod tests {
             .unwrap();
     }
 
-    /// `(seq, thread id, title)` of each change, or the whole list.
+    async fn create_project(engine: &EngineHandle, root: &str) {
+        let root = if cfg!(windows) {
+            format!("C:\\{root}")
+        } else {
+            format!("/{root}")
+        };
+        engine
+            .execute(Command::CreateProject { root, name: None })
+            .await
+            .unwrap();
+    }
+
+    async fn rename_project(engine: &EngineHandle, id: u64, name: &str) {
+        engine
+            .execute(Command::RenameProject {
+                project_id: ProjectId::new(id),
+                name: name.into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn create_in(engine: &EngineHandle, project: u64, title: &str) {
+        engine
+            .execute(Command::CreateThread {
+                title: title.into(),
+                project_id: Some(ProjectId::new(project)),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Whether the next change is a snapshot as of `seq`.
+    async fn snapshot_at(stream: &mut ResumeStream, seq: u64) -> bool {
+        matches!(
+            stream.next().await.unwrap().unwrap(),
+            Change::Snapshot { seq: at, .. } if at == seq
+        )
+    }
+
+    /// `(seq, thread id, title)` of each thread change, `(seq, project id,
+    /// name)` of each project change, or a snapshot's threads (which these
+    /// tests check when they have no projects).
     #[derive(Debug, PartialEq, Eq)]
     enum Seen {
-        List(u64, Vec<(u64, String)>),
+        Snapshot(u64, Vec<(u64, String)>),
         Upserted(u64, u64, String),
+        Project(u64, u64, String),
     }
 
     async fn seen(stream: &mut ResumeStream, n: usize) -> Vec<Seen> {
         let mut seen = Vec::new();
         for _ in 0..n {
             seen.push(match stream.next().await.unwrap().unwrap() {
-                Change::List { seq, threads } => Seen::List(
+                Change::Snapshot { seq, threads, .. } => Seen::Snapshot(
                     seq,
                     threads.into_iter().map(|t| (t.id.get(), t.title)).collect(),
                 ),
-                Change::Upserted { seq, thread } => {
+                Change::ThreadUpserted { seq, thread } => {
                     Seen::Upserted(seq, thread.id.get(), thread.title)
+                }
+                Change::ProjectUpserted { seq, project } => {
+                    Seen::Project(seq, project.id.get(), project.name)
                 }
             });
         }
@@ -236,7 +303,7 @@ mod tests {
         assert_eq!((opened.latest_seq, opened.reset), (2, false));
         assert_eq!(
             seen(&mut stream, 1).await,
-            [Seen::List(2, vec![(2, "t1".into()), (1, "t0".into())])]
+            [Seen::Snapshot(2, vec![(2, "t1".into()), (1, "t0".into())])]
         );
         rename(&engine, 1, "renamed").await;
         assert_eq!(seen(&mut stream, 1).await, [up(3, 1, "renamed")]);
@@ -282,7 +349,7 @@ mod tests {
             order.insert(0, *id);
         }
         let (_, mut fresh) = engine.open_stream(Some(0), None).await.unwrap();
-        let Seen::List(7, list) = &seen(&mut fresh, 1).await[0] else {
+        let Seen::Snapshot(7, list) = &seen(&mut fresh, 1).await[0] else {
             panic!("expected the list at seq 7");
         };
         let fresh_order: Vec<u64> = list.iter().map(|(id, _)| *id).collect();
@@ -302,7 +369,7 @@ mod tests {
         let (_, mut stream) = engine.open_stream(Some(2), Some(&log_id)).await.unwrap();
         assert_eq!(
             seen(&mut stream, 1).await,
-            [Seen::List(4, vec![(2, "y".into()), (1, "x".into())])]
+            [Seen::Snapshot(4, vec![(2, "y".into()), (1, "x".into())])]
         );
     }
 
@@ -316,7 +383,7 @@ mod tests {
             assert!(opened.reset, "{seq} in {log}");
             assert!(matches!(
                 seen(&mut stream, 1).await.as_slice(),
-                [Seen::List(2, threads)] if threads.len() == 2
+                [Seen::Snapshot(2, threads)] if threads.len() == 2
             ));
         }
     }
@@ -340,7 +407,7 @@ mod tests {
         let (_, mut stream) = engine.open_stream(Some(0), None).await.unwrap();
         assert!(matches!(
             seen(&mut stream, 1).await.as_slice(),
-            [Seen::List(3, _)]
+            [Seen::Snapshot(3, _)]
         ));
         // Ten changes to thread 1 overflow the live channel.
         for i in 0..10 {
@@ -349,5 +416,113 @@ mod tests {
         assert_eq!(seen(&mut stream, 1).await, [up(13, 1, "r9")]);
         create(&engine, 1).await;
         assert_eq!(seen(&mut stream, 1).await, [up(14, 4, "t0")]);
+    }
+
+    /// A snapshot lists projects in creation order, whatever changed last,
+    /// and threads most recently changed first.
+    #[tokio::test]
+    async fn a_snapshot_has_projects_in_creation_order() {
+        let engine = engine_with_capacity(16);
+        create_project(&engine, "b").await; // seq 1: project 1
+        create_project(&engine, "a").await; // seq 2: project 2
+        engine
+            .execute(Command::RenameProject {
+                project_id: ProjectId::new(1),
+                name: "renamed".into(),
+            })
+            .await
+            .unwrap(); // seq 3
+        create(&engine, 1).await; // seq 4: thread 1
+        let (_, mut stream) = engine.open_stream(Some(0), None).await.unwrap();
+        let Change::Snapshot {
+            seq,
+            projects,
+            threads,
+        } = stream.next().await.unwrap().unwrap()
+        else {
+            panic!("expected a snapshot");
+        };
+        assert_eq!(seq, 4);
+        let projects: Vec<_> = projects.iter().map(|p| (p.id.get(), &*p.name)).collect();
+        assert_eq!(projects, [(1, "renamed"), (2, "a")]);
+        assert_eq!(threads.len(), 1);
+    }
+
+    /// Projects and threads changed while a client was away arrive in the
+    /// order of their last change, each once.
+    #[tokio::test]
+    async fn a_resume_gets_changed_projects_and_threads_in_order() {
+        let engine = engine_with_capacity(16);
+        create_project(&engine, "a").await; // seq 1: project 1
+        create(&engine, 2).await; // seq 2-3: threads 1, 2
+        let log_id = engine.log_id().to_owned();
+        create_project(&engine, "b").await; // seq 4: project 2
+        rename(&engine, 1, "x").await; // seq 5
+        let (_, mut stream) = engine.open_stream(Some(3), Some(&log_id)).await.unwrap();
+        assert_eq!(
+            seen(&mut stream, 2).await,
+            [Seen::Project(4, 2, "b".into()), up(5, 1, "x")]
+        );
+        create_project(&engine, "c").await;
+        assert_eq!(
+            seen(&mut stream, 1).await,
+            [Seen::Project(6, 3, "c".into())]
+        );
+    }
+
+    /// The review's first case: a project created while the client was away
+    /// and renamed after a thread was started in it would, in order of last
+    /// change, arrive after its thread. A snapshot comes instead.
+    #[tokio::test]
+    async fn a_resume_never_sends_a_thread_before_its_new_project() {
+        let engine = engine_with_capacity(16);
+        create(&engine, 2).await; // seq 1-2: threads 1, 2
+        let log_id = engine.log_id().to_owned();
+        create_project(&engine, "a").await; // seq 3: project 1
+        create_in(&engine, 1, "in a").await; // seq 4: thread 3
+        rename_project(&engine, 1, "renamed").await; // seq 5
+        let (_, mut stream) = engine.open_stream(Some(2), Some(&log_id)).await.unwrap();
+        assert!(snapshot_at(&mut stream, 5).await);
+    }
+
+    /// The review's second case: two projects new to the client, the older
+    /// one renamed last, would arrive newest first, and a client adds a new
+    /// project after the ones it shows. A snapshot comes instead.
+    #[tokio::test]
+    async fn a_resume_never_sends_new_projects_out_of_creation_order() {
+        let engine = engine_with_capacity(16);
+        create(&engine, 2).await; // seq 1-2
+        let log_id = engine.log_id().to_owned();
+        create_project(&engine, "a").await; // seq 3: project 1
+        create_project(&engine, "b").await; // seq 4: project 2
+        rename_project(&engine, 1, "renamed").await; // seq 5
+        let (_, mut stream) = engine.open_stream(Some(2), Some(&log_id)).await.unwrap();
+        assert!(snapshot_at(&mut stream, 5).await);
+    }
+
+    /// Without such a project, catch-up stays a row per change: a new
+    /// project comes before the threads in it, and a project the client
+    /// already has may change after its threads.
+    #[tokio::test]
+    async fn a_resume_stays_incremental_when_the_order_is_safe() {
+        let engine = engine_with_capacity(16);
+        create_project(&engine, "old").await; // seq 1: project 1
+        create(&engine, 2).await; // seq 2-3: threads 1, 2
+        let log_id = engine.log_id().to_owned();
+        create_project(&engine, "new").await; // seq 4: project 2
+        create_in(&engine, 2, "in new").await; // seq 5: thread 3
+        create_in(&engine, 1, "in old").await; // seq 6: thread 4
+        rename_project(&engine, 1, "old, renamed").await; // seq 7
+        rename(&engine, 3, "in new, renamed").await; // seq 8
+        let (_, mut stream) = engine.open_stream(Some(3), Some(&log_id)).await.unwrap();
+        assert_eq!(
+            seen(&mut stream, 4).await,
+            [
+                Seen::Project(4, 2, "new".into()),
+                up(6, 4, "in old"),
+                Seen::Project(7, 1, "old, renamed".into()),
+                up(8, 3, "in new, renamed"),
+            ]
+        );
     }
 }
