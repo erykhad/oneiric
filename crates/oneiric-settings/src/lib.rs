@@ -36,6 +36,28 @@ pub use write::{SettingsWriter, WriteError};
 /// The settings file's name in the daemon's config directory.
 pub const FILE_NAME: &str = "settings.json";
 
+/// The JSON Schema of the settings file, written next to it for editors.
+pub const SCHEMA_FILE_NAME: &str = "settings.schema.json";
+
+/// How a settings file the daemon creates points editors at the schema:
+/// relative to the file, so it is right wherever the folder is.
+pub(crate) const SCHEMA_REFERENCE: &str = "./settings.schema.json";
+
+/// Write the settings file's JSON Schema into `dir`, so editors complete,
+/// check and explain `settings.json`; nothing is written if it is already
+/// there as it should be. `true` if it was written.
+pub fn write_schema(dir: &Path) -> io::Result<bool> {
+    let mut schema = serde_json::to_string_pretty(&oneiric_protocol::settings::json_schema())
+        .map_err(io::Error::other)?;
+    schema.push('\n');
+    let path = dir.join(SCHEMA_FILE_NAME);
+    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == schema) {
+        return Ok(false);
+    }
+    oneiric_install::write_atomic(&path, schema.as_bytes())?;
+    Ok(true)
+}
+
 /// What a settings file amounts to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Loaded {
@@ -398,6 +420,20 @@ mod tests {
         let broken = parse(r#"{ "log": "#);
         assert_eq!(broken.file_problems().len(), 1);
         assert!(broken.setting_states()[0].problems.is_empty());
+    }
+
+    #[test]
+    fn the_schema_is_written_once_for_editors() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(write_schema(dir.path()).unwrap());
+        assert!(!write_schema(dir.path()).unwrap());
+        let text = std::fs::read_to_string(dir.path().join(SCHEMA_FILE_NAME)).unwrap();
+        let schema: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(schema, oneiric_protocol::settings::json_schema());
+        // A file pointing at it is still read as before.
+        let loaded = parse(&format!(r#"{{ "$schema": "{SCHEMA_REFERENCE}" }}"#));
+        assert_eq!(loaded.problems, []);
+        assert_eq!(loaded.set_in_file, Vec::<String>::new());
     }
 
     #[test]

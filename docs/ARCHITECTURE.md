@@ -218,7 +218,10 @@ order and formatting stay as they were, writes it atomically, and replies
 `accepted`, `rejected` (unknown key, a value the setting cannot take, a
 stale version, a file that must be fixed by hand) or `failed` (IO). Writes
 run one at a time (`oneiric_settings::SettingsWriter`). The types live in
-`oneiric_protocol::settings`, and their JSON Schema, with each setting's `x-oneiric-scope` (`machine` or
+`oneiric_protocol::settings`. At start `oneiricd` writes their JSON Schema
+to `settings.schema.json` next to `settings.json`, and a `settings.json`
+the daemon creates begins with `"$schema": "./settings.schema.json"`, so
+editors complete, check and explain the file. The schema, with each setting's `x-oneiric-scope` (`machine` or
 `user`), is snapshot-tested like the protocol's.
 
 ## Local only, for now

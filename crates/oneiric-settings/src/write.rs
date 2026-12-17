@@ -15,7 +15,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::watch::publish;
-use crate::{Loaded, Problem, jsonc, parse, real_file, without_bom};
+use crate::{Loaded, Problem, SCHEMA_REFERENCE, jsonc, parse, real_file, without_bom};
 
 const NOT_AN_OBJECT: &str = "the file must hold one JSON object";
 
@@ -129,6 +129,11 @@ impl SettingsWriter {
         }
         // A byte order mark stays as it was, outside what is edited.
         let (bom, body) = without_bom(&text);
+        // A file this makes points editors at the schema written next to
+        // it; one that exists is left to its author.
+        let new_file = version.is_empty();
+        let start = format!("{{\n  \"$schema\": \"{SCHEMA_REFERENCE}\"\n}}\n");
+        let body = if new_file { start.as_str() } else { body };
         let edited = edit(body)?;
         if edited == body {
             return Ok(());
@@ -319,6 +324,12 @@ pub(crate) mod tests {
         f.writer
             .set("log.level", &json!("debug"), Some(""))
             .unwrap();
+        // It points editors at the schema written next to it.
+        assert!(
+            f.text().contains(r#""$schema": "./settings.schema.json""#),
+            "{}",
+            f.text()
+        );
         assert_eq!(load(&f.path).settings.log.level, LogLevel::Debug);
         assert_eq!(f.current.borrow().settings.log.level, LogLevel::Debug);
     }

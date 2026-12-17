@@ -276,6 +276,8 @@ fn main() -> ExitCode {
     // So it can be watched before there is a file; if this fails, watching
     // fails too and says so.
     let _ = std::fs::create_dir_all(&config_dir);
+    // For editors: logged once logging is up.
+    let schema = oneiric_settings::write_schema(&config_dir);
     let settings_file = config_dir.join(oneiric_settings::FILE_NAME);
     let settings = Watched::start(settings_file.clone());
     let loaded = settings.current();
@@ -287,6 +289,9 @@ fn main() -> ExitCode {
         }
     };
     settings_changed(&loaded, &settings_file, &log);
+    if let Err(err) = schema {
+        tracing::warn!(dir = %config_dir.display(), "cannot write the settings schema: {err}");
+    }
     let mut daemon_settings = oneiric_server::DaemonSettings::of(&settings);
     if let Some(by) = log.log_level_override() {
         daemon_settings = daemon_settings.overridden("log.level", by);
