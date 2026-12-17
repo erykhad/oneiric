@@ -4,7 +4,7 @@
 //! gallery <component> [--out <file.png>]
 //! components: thread-list, thread-list-empty, thread-list-long,
 //!             composer-typed, composer-rejected, composer-not-sent,
-//!             settings, settings-modified, settings-problems,
+//!             settings, settings-modified, settings-overridden, settings-problems,
 //!             settings-disconnected, settings-search,
 //!             tokens
 //! ```
@@ -19,7 +19,7 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Bounds, Context, Window, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
-use oneiric_protocol::settings::{LogLevel, SettingsProblem};
+use oneiric_protocol::settings::{LogLevel, SettingOverride};
 use oneiric_ui::view_model::settings::SettingsModel;
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, ThreadListModel};
 use oneiric_ui::views::ThreadListView;
@@ -28,7 +28,7 @@ use std::path::PathBuf;
 
 const COMPONENTS: &str = "thread-list, thread-list-empty, thread-list-long, \
                           composer-typed, composer-rejected, composer-not-sent, \
-                          settings, settings-modified, settings-problems, \
+                          settings, settings-modified, settings-overridden, settings-problems, \
                           settings-disconnected, settings-search, tokens";
 
 /// A stateless preview function (`preview` in a component's module).
@@ -48,10 +48,14 @@ fn component(name: &str) -> Option<Component> {
     match name {
         "tokens" => Some(Component::Preview(oneiric_ui::theme::preview::tokens)),
         "settings-search" => Some(Component::Settings(
-            SettingsModel::fixture(LogLevel::Info, Vec::new()),
+            SettingsModel::fixture(LogLevel::Info),
             "level",
         )),
-        "settings" | "settings-modified" | "settings-problems" | "settings-disconnected" => {
+        "settings"
+        | "settings-modified"
+        | "settings-overridden"
+        | "settings-problems"
+        | "settings-disconnected" => {
             settings_fixture(name).map(|model| Component::Settings(model, ""))
         }
         _ => fixture(name).map(|(model, text)| Component::ThreadList(model, text)),
@@ -70,16 +74,26 @@ impl Render for Preview {
 /// A settings window model.
 fn settings_fixture(component: &str) -> Option<SettingsModel> {
     match component {
-        "settings" => Some(SettingsModel::fixture(LogLevel::Info, Vec::new())),
-        "settings-modified" => Some(SettingsModel::fixture(LogLevel::Debug, Vec::new())),
+        "settings" => Some(SettingsModel::fixture(LogLevel::Info)),
+        "settings-modified" => Some(SettingsModel::fixture(LogLevel::Debug)),
+        "settings-overridden" => Some(SettingsModel::fixture_with(
+            LogLevel::Warn,
+            |status| {
+                status.overridden_by = Some(SettingOverride {
+                    source: "RUST_LOG".into(),
+                    value: "debug".into(),
+                });
+            },
+            Vec::new(),
+        )),
         "settings-problems" => {
-            let problems = vec![SettingsProblem {
-                key: Some("log.level".into()),
-                message: "`log.level`: unknown variant `loud`, expected one of `error`, \
-                          `warn`, `info`, `debug`, `trace`; using its default"
-                    .into(),
-            }];
-            let mut model = SettingsModel::fixture(LogLevel::Info, problems);
+            let problem = "`log.level`: unknown variant `loud`, expected one of `error`, \
+                           `warn`, `info`, `debug`, `trace`; using its default";
+            let mut model = SettingsModel::fixture_with(
+                LogLevel::Info,
+                |status| status.problems.push(problem.into()),
+                Vec::new(),
+            );
             if let Some((id, _)) = model.choose_log_level(LogLevel::Debug) {
                 let rejected = CommandOutcome::Rejected(
                     "the settings file changed since it was read; read it again and retry".into(),

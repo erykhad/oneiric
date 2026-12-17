@@ -51,14 +51,29 @@ impl LogLevel {
     }
 }
 
-/// Something in the settings file that could not be used.
+/// How one setting stands, beyond its value: what a client shows next to
+/// it. The daemon sends one for every setting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SettingsProblem {
-    /// The setting it concerns, as a dotted path (`log.level`); `None` when
-    /// it concerns the whole file.
-    pub key: Option<String>,
-    /// What is wrong and what the daemon does instead, for people.
-    pub message: String,
+pub struct SettingStatus {
+    /// The setting, as a dotted path (`log.level`).
+    pub key: String,
+    /// The settings file sets it; otherwise it has its default.
+    pub set_in_file: bool,
+    /// What the daemon could not use from the file for this setting, and
+    /// what it does instead, for people.
+    pub problems: Vec<String>,
+    /// Something outranks the file for this setting, so the value the
+    /// settings hold is not the one in effect.
+    pub overridden_by: Option<SettingOverride>,
+}
+
+/// What outranks the settings file for one setting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SettingOverride {
+    /// Where it comes from: an environment variable's name (`RUST_LOG`).
+    pub source: String,
+    /// What it is set to there, as written.
+    pub value: String,
 }
 
 /// JSON Schema of `settings.json`, for editors.

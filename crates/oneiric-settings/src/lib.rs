@@ -50,6 +50,62 @@ pub struct Loaded {
     pub set_in_file: Vec<String>,
 }
 
+/// How one setting stands in the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingState {
+    pub key: String,
+    /// The file sets it; otherwise it has its default.
+    pub set_in_file: bool,
+    /// What could not be used for it.
+    pub problems: Vec<Problem>,
+}
+
+impl Loaded {
+    /// Every setting, in [`setting_keys`] order: whether the file sets it
+    /// and the problems that concern it (its own value, or the group that
+    /// holds it).
+    pub fn setting_states(&self) -> Vec<SettingState> {
+        setting_keys()
+            .into_iter()
+            .map(|key| SettingState {
+                set_in_file: self.set_in_file.contains(&key),
+                problems: self
+                    .problems
+                    .iter()
+                    .filter(|problem| problem.concerns(&key))
+                    .cloned()
+                    .collect(),
+                key,
+            })
+            .collect()
+    }
+
+    /// The problems that concern the whole file rather than one setting.
+    pub fn file_problems(&self) -> Vec<Problem> {
+        self.problems
+            .iter()
+            .filter(|problem| !matches!(problem, Problem::Invalid { .. }))
+            .cloned()
+            .collect()
+    }
+}
+
+impl Problem {
+    /// Whether this is about the setting at dotted `key`: its value, the
+    /// group that holds it, or a part of its value.
+    pub fn concerns(&self, key: &str) -> bool {
+        let Self::Invalid { key: found, .. } = self else {
+            return false;
+        };
+        let within = |inner: &str, outer: &str| {
+            inner.strip_prefix(outer).is_some_and(|rest| {
+                rest.is_empty() || rest.starts_with('.') || rest.starts_with('[')
+            })
+        };
+        within(key, found) || within(found, key)
+    }
+}
+
 /// Every setting's dotted key (`log.level`), sorted: the leaves of
 /// [`Settings`], not the groups that hold them.
 pub fn setting_keys() -> Vec<String> {
@@ -290,6 +346,34 @@ mod tests {
             assert_eq!(loaded.settings, Settings::default(), "{text:?}");
             assert_eq!(loaded.problems, [], "{text:?}");
         }
+    }
+
+    #[test]
+    fn each_setting_gets_the_problems_that_concern_it() {
+        for (text, concerned) in [
+            (r#"{ "log": { "level": "loud" } }"#, true),
+            (r#"{ "log": 3 }"#, true),
+            (r#"{ "log": { "level": "debug" } }"#, false),
+        ] {
+            let loaded = parse(text);
+            let states = loaded.setting_states();
+            assert_eq!(states.len(), setting_keys().len(), "{text}");
+            assert_eq!(states[0].key, "log.level");
+            assert_eq!(!states[0].problems.is_empty(), concerned, "{text}");
+            assert_eq!(loaded.file_problems(), [], "{text}");
+        }
+        let states = parse(r#"{ "log": { "level": "debug" } }"#).setting_states();
+        assert!(states[0].set_in_file);
+        // A key that only starts the same is another setting.
+        let lookalike = Problem::Invalid {
+            key: "lo".into(),
+            message: "no".into(),
+        };
+        assert!(!lookalike.concerns("log.level"));
+        // A file that does not parse concerns the file, not a setting.
+        let broken = parse(r#"{ "log": "#);
+        assert_eq!(broken.file_problems().len(), 1);
+        assert!(broken.setting_states()[0].problems.is_empty());
     }
 
     #[test]

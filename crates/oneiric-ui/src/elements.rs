@@ -61,6 +61,11 @@ pub mod selector {
         format!("settings-section-{id}")
     }
 
+    /// The note that something outranks the setting at dotted `key`.
+    pub fn settings_overridden(key: &str) -> String {
+        format!("settings-overridden-{key}")
+    }
+
     /// The Reset button of the setting at dotted `key`.
     pub fn settings_reset(key: &str) -> String {
         format!("settings-reset-{key}")

@@ -1,6 +1,6 @@
 ---
 source: crates/oneiric-protocol/src/lib.rs
-assertion_line: 171
+assertion_line: 174
 expression: json_schema()
 ---
 {
@@ -216,6 +216,61 @@ expression: json_schema()
         },
         "type": "object"
       },
+      "SettingOverride": {
+        "description": "What outranks the settings file for one setting.",
+        "properties": {
+          "source": {
+            "description": "Where it comes from: an environment variable's name (`RUST_LOG`).",
+            "type": "string"
+          },
+          "value": {
+            "description": "What it is set to there, as written.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "value"
+        ],
+        "type": "object"
+      },
+      "SettingStatus": {
+        "description": "How one setting stands, beyond its value: what a client shows next to\nit. The daemon sends one for every setting.",
+        "properties": {
+          "key": {
+            "description": "The setting, as a dotted path (`log.level`).",
+            "type": "string"
+          },
+          "overridden_by": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SettingOverride"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Something outranks the file for this setting, so the value the\nsettings hold is not the one in effect."
+          },
+          "problems": {
+            "description": "What the daemon could not use from the file for this setting, and\nwhat it does instead, for people.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "set_in_file": {
+            "description": "The settings file sets it; otherwise it has its default.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "set_in_file",
+          "problems"
+        ],
+        "type": "object"
+      },
       "Settings": {
         "description": "Every setting, as all layers add up to.",
         "properties": {
@@ -227,26 +282,6 @@ expression: json_schema()
             "description": "The daemon's log."
           }
         },
-        "type": "object"
-      },
-      "SettingsProblem": {
-        "description": "Something in the settings file that could not be used.",
-        "properties": {
-          "key": {
-            "description": "The setting it concerns, as a dotted path (`log.level`); `None` when\nit concerns the whole file.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "message": {
-            "description": "What is wrong and what the daemon does instead, for people.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "message"
-        ],
         "type": "object"
       },
       "WireThread": {
@@ -426,16 +461,10 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "The daemon's settings as they now are, and what in its settings file\ncould not be used (each such setting has its default, or, when the\nwhole file could not be used, every setting is as it last was).",
+        "description": "The daemon's settings as they now are, how each stands, and what in\nits settings file could not be used (each such setting has its\ndefault, or, when the whole file could not be used, every setting is\nas it last was).",
         "properties": {
           "problems": {
-            "items": {
-              "$ref": "#/$defs/SettingsProblem"
-            },
-            "type": "array"
-          },
-          "set_in_file": {
-            "description": "The settings the file sets, as dotted keys; every other one has\nits default.",
+            "description": "What concerns the whole file rather than one setting (it does\nnot parse, cannot be read, or is not watched), for people.",
             "items": {
               "type": "string"
             },
@@ -443,6 +472,13 @@ expression: json_schema()
           },
           "settings": {
             "$ref": "#/$defs/Settings"
+          },
+          "status": {
+            "description": "Every setting's status: whether the file sets it, what could not\nbe used for it, and what outranks it.",
+            "items": {
+              "$ref": "#/$defs/SettingStatus"
+            },
+            "type": "array"
           },
           "type": {
             "const": "settings",
@@ -456,9 +492,9 @@ expression: json_schema()
         "required": [
           "type",
           "settings",
-          "problems",
           "version",
-          "set_in_file"
+          "status",
+          "problems"
         ],
         "type": "object"
       },

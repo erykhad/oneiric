@@ -180,11 +180,11 @@ impl AppView {
         match update {
             Update::Settings {
                 settings,
-                problems,
                 version,
-                set_in_file,
+                status,
+                problems,
             } => self.settings.update(cx, |model, cx| {
-                model.show(settings, problems, version, set_in_file);
+                model.show(settings, version, status, problems);
                 cx.notify();
             }),
             Update::SettingOutcome(id, outcome) => write_outcome(&self.settings, id, outcome, cx),

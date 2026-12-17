@@ -6,7 +6,7 @@
 //! choice is sent as a write, and the selection moves when the daemon's
 //! settings arrive, never before.
 
-use oneiric_protocol::settings::{LogLevel, Settings, SettingsProblem};
+use oneiric_protocol::settings::{LogLevel, SettingOverride, SettingStatus, Settings};
 
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, Tone};
 
@@ -105,6 +105,9 @@ pub struct Row {
     pub section: Option<&'static str>,
     /// The settings file sets it (it can be reset).
     pub modified: bool,
+    /// What outranks the file for it, said for people; the value shown is
+    /// then not the one in effect.
+    pub overridden: Option<String>,
     pub control: RowControl,
     /// It can be changed now.
     pub enabled: bool,
@@ -121,9 +124,9 @@ pub enum RowControl {
 pub struct Page {
     pub title: String,
     pub intro: String,
-    /// Problems the daemon reported that concern this page (or the whole
-    /// file), shown above the rows.
-    pub problems: Vec<SettingsProblem>,
+    /// Problems the daemon reported about this page's settings and about
+    /// the whole file, shown above the rows.
+    pub problems: Vec<String>,
     pub rows: Vec<Row>,
 }
 
@@ -131,9 +134,10 @@ pub struct Page {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Shown {
     settings: Settings,
-    problems: Vec<SettingsProblem>,
     version: String,
-    set_in_file: Vec<String>,
+    status: Vec<SettingStatus>,
+    /// About the whole file.
+    problems: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,17 +161,6 @@ impl Default for SettingsModel {
     }
 }
 
-/// Whether `problem` concerns the setting at `key`: the setting itself or
-/// the group holding it.
-fn concerns(problem: &SettingsProblem, key: &str) -> bool {
-    problem.key.as_deref().is_some_and(|found| {
-        key == found
-            || key
-                .strip_prefix(found)
-                .is_some_and(|rest| rest.starts_with('.'))
-    })
-}
-
 impl SettingsModel {
     pub fn set_status(&mut self, status: ConnectionStatus) {
         // Settings from an earlier connection may be stale: the daemon sends
@@ -178,20 +171,30 @@ impl SettingsModel {
         self.status = status;
     }
 
-    /// The daemon's settings, as it sent them.
+    /// The daemon's settings, as it sent them: each setting's status, and
+    /// the problems about the whole file.
     pub fn show(
         &mut self,
         settings: Settings,
-        problems: Vec<SettingsProblem>,
         version: String,
-        set_in_file: Vec<String>,
+        status: Vec<SettingStatus>,
+        problems: Vec<String>,
     ) {
         self.shown = Some(Shown {
             settings,
-            problems,
             version,
-            set_in_file,
+            status,
+            problems,
         });
+    }
+
+    /// The daemon's status of the setting at `key`, once it has sent one.
+    fn status_of(&self, key: &str) -> Option<&SettingStatus> {
+        self.shown
+            .as_ref()?
+            .status
+            .iter()
+            .find(|status| status.key == key)
     }
 
     /// Whether a change can be sent now: connected, and the settings are in.
@@ -233,10 +236,10 @@ impl SettingsModel {
                 id: section.id,
                 label: section.label,
                 selected: !searching && section.id == selected,
-                has_problem: section
-                    .settings
-                    .iter()
-                    .any(|def| self.problems().iter().any(|p| concerns(p, def.key))),
+                has_problem: section.settings.iter().any(|def| {
+                    self.status_of(def.key)
+                        .is_some_and(|status| !status.problems.is_empty())
+                }),
             })
             .collect()
     }
@@ -292,21 +295,21 @@ impl SettingsModel {
         }
     }
 
-    fn problems(&self) -> &[SettingsProblem] {
-        self.shown
-            .as_ref()
-            .map_or(&[], |shown| shown.problems.as_slice())
-    }
-
-    /// The problems that concern `rows`, and those about the whole file.
-    fn page_problems(&self, rows: &[Row]) -> Vec<SettingsProblem> {
-        self.problems()
+    /// The problems about the whole file, then those of `rows`' settings,
+    /// each once.
+    fn page_problems(&self, rows: &[Row]) -> Vec<String> {
+        let file = self.shown.iter().flat_map(|shown| shown.problems.iter());
+        let settings = rows
             .iter()
-            .filter(|problem| {
-                problem.key.is_none() || rows.iter().any(|row| concerns(problem, row.def.key))
-            })
-            .cloned()
-            .collect()
+            .filter_map(|row| self.status_of(row.def.key))
+            .flat_map(|status| status.problems.iter());
+        let mut problems: Vec<String> = Vec::new();
+        for problem in file.chain(settings) {
+            if !problems.contains(problem) {
+                problems.push(problem.clone());
+            }
+        }
+        problems
     }
 
     fn row(&self, def: SettingDef, section: Option<&'static str>) -> Row {
@@ -320,13 +323,14 @@ impl SettingsModel {
                 }))
             }
         };
+        let status = self.status_of(def.key);
         Row {
             def,
             section,
-            modified: self
-                .shown
-                .as_ref()
-                .is_some_and(|shown| shown.set_in_file.iter().any(|key| key == def.key)),
+            modified: status.is_some_and(|status| status.set_in_file),
+            overridden: status
+                .and_then(|status| status.overridden_by.as_ref())
+                .map(overridden),
             control,
             enabled: self.can_change(),
         }
@@ -345,10 +349,7 @@ impl SettingsModel {
     /// The write that resets `key` to its default; `None` if the file does
     /// not set it, or nothing can be sent.
     pub fn reset(&mut self, key: &str) -> Option<(SubmissionId, SettingWrite)> {
-        let set = self
-            .shown
-            .as_ref()
-            .is_some_and(|shown| shown.set_in_file.iter().any(|found| found == key));
+        let set = self.status_of(key).is_some_and(|status| status.set_in_file);
         if !set && self.can_change() {
             return None;
         }
@@ -388,20 +389,40 @@ impl SettingsModel {
     }
 
     /// A connected model showing `level`, set in the file unless it is the
-    /// default, with `problems`; for the gallery and tests.
-    pub fn fixture(level: LogLevel, problems: Vec<SettingsProblem>) -> Self {
+    /// default, with no problems or overrides; for the gallery and tests.
+    pub fn fixture(level: LogLevel) -> Self {
+        Self::fixture_with(level, |_| {}, Vec::new())
+    }
+
+    /// [`Self::fixture`], with `log.level`'s status changed by `status`, and
+    /// `file_problems` about the whole file.
+    pub fn fixture_with(
+        level: LogLevel,
+        status: impl FnOnce(&mut SettingStatus),
+        file_problems: Vec<String>,
+    ) -> Self {
         let mut model = Self::default();
         model.set_status(ConnectionStatus::Connected);
         let mut settings = Settings::default();
         settings.log.level = level;
-        let set_in_file = if level == LogLevel::default() {
-            Vec::new()
-        } else {
-            vec!["log.level".to_owned()]
+        let mut level_status = SettingStatus {
+            key: "log.level".to_owned(),
+            set_in_file: level != LogLevel::default(),
+            problems: Vec::new(),
+            overridden_by: None,
         };
-        model.show(settings, problems, "v1".into(), set_in_file);
+        status(&mut level_status);
+        model.show(settings, "v1".into(), vec![level_status], file_problems);
         model
     }
+}
+
+/// What a row says about what outranks the file for its setting.
+fn overridden(by: &SettingOverride) -> String {
+    format!(
+        "{}={} is set, so this applies once oneiricd runs without it.",
+        by.source, by.value
+    )
 }
 
 #[cfg(test)]
@@ -465,13 +486,6 @@ mod tests {
         model.page("logging", "").rows[0].clone()
     }
 
-    fn problem(key: Option<&str>) -> SettingsProblem {
-        SettingsProblem {
-            key: key.map(Into::into),
-            message: "something".into(),
-        }
-    }
-
     #[test]
     fn every_setting_key_is_listed_once() {
         let keys: Vec<_> = SECTIONS
@@ -485,7 +499,7 @@ mod tests {
 
     #[test]
     fn the_daemons_level_is_selected() {
-        let model = SettingsModel::fixture(LogLevel::Debug, Vec::new());
+        let model = SettingsModel::fixture(LogLevel::Debug);
         let row = log_row(&model);
         assert_eq!(selected(&row), [LogLevel::Debug]);
         let labels: Vec<_> = options(&row).iter().map(|option| option.label).collect();
@@ -497,7 +511,7 @@ mod tests {
 
     #[test]
     fn a_setting_the_file_does_not_set_is_not_modified() {
-        let model = SettingsModel::fixture(LogLevel::Info, Vec::new());
+        let model = SettingsModel::fixture(LogLevel::Info);
         assert!(!log_row(&model).modified);
     }
 
@@ -515,7 +529,7 @@ mod tests {
 
     #[test]
     fn choosing_a_level_writes_it_against_the_shown_version() {
-        let mut model = SettingsModel::fixture(LogLevel::Info, Vec::new());
+        let mut model = SettingsModel::fixture(LogLevel::Info);
         let (_, write) = model.choose_log_level(LogLevel::Trace).unwrap();
         assert_eq!(
             write,
@@ -531,24 +545,24 @@ mod tests {
 
     #[test]
     fn choosing_the_current_level_sends_nothing() {
-        let mut model = SettingsModel::fixture(LogLevel::Warn, Vec::new());
+        let mut model = SettingsModel::fixture(LogLevel::Warn);
         assert_eq!(model.choose_log_level(LogLevel::Warn), None);
         assert_eq!(model.notice(), None);
     }
 
     #[test]
     fn a_reset_removes_what_the_file_sets() {
-        let mut model = SettingsModel::fixture(LogLevel::Debug, Vec::new());
+        let mut model = SettingsModel::fixture(LogLevel::Debug);
         let (_, write) = model.reset("log.level").unwrap();
         assert_eq!(write.value, None);
         assert_eq!(write.expected_version.as_deref(), Some("v1"));
-        let mut model = SettingsModel::fixture(LogLevel::Info, Vec::new());
+        let mut model = SettingsModel::fixture(LogLevel::Info);
         assert_eq!(model.reset("log.level"), None);
     }
 
     #[test]
     fn each_write_gets_its_own_id() {
-        let mut model = SettingsModel::fixture(LogLevel::Info, Vec::new());
+        let mut model = SettingsModel::fixture(LogLevel::Info);
         let (first, _) = model.choose_log_level(LogLevel::Debug).unwrap();
         let (second, _) = model.choose_log_level(LogLevel::Trace).unwrap();
         assert_ne!(first, second);
@@ -556,7 +570,7 @@ mod tests {
 
     #[test]
     fn a_write_that_did_not_go_through_says_why_until_the_next() {
-        let mut model = SettingsModel::fixture(LogLevel::Info, Vec::new());
+        let mut model = SettingsModel::fixture(LogLevel::Info);
         let (id, _) = model.choose_log_level(LogLevel::Debug).unwrap();
         model.write_outcome(id, CommandOutcome::Rejected("the file changed".into()));
         assert_eq!(model.notice(), Some("Not changed: the file changed"));
@@ -568,7 +582,7 @@ mod tests {
 
     #[test]
     fn losing_the_connection_forgets_the_settings() {
-        let mut model = SettingsModel::fixture(LogLevel::Debug, Vec::new());
+        let mut model = SettingsModel::fixture(LogLevel::Debug);
         model.set_status(ConnectionStatus::Disconnected("refused".into()));
         assert_eq!(selected(&log_row(&model)), []);
         assert_eq!(
@@ -580,23 +594,47 @@ mod tests {
 
     #[test]
     fn a_problem_shows_on_its_section_and_page() {
-        for key in ["log.level", "log"] {
-            let model = SettingsModel::fixture(LogLevel::Info, vec![problem(Some(key))]);
-            assert!(model.sections("logging", "")[0].has_problem, "{key}");
-            assert_eq!(model.page("logging", "").problems.len(), 1, "{key}");
-        }
-        // A key that merely starts the same is another setting.
-        let model = SettingsModel::fixture(LogLevel::Info, vec![problem(Some("lo"))]);
-        assert!(!model.sections("logging", "")[0].has_problem);
+        let model = SettingsModel::fixture_with(
+            LogLevel::Info,
+            |status| status.problems.push("`log.level`: loud".into()),
+            Vec::new(),
+        );
+        assert!(model.sections("logging", "")[0].has_problem);
+        assert_eq!(model.page("logging", "").problems, ["`log.level`: loud"]);
         // One about the whole file shows on every page, without a dot.
-        let model = SettingsModel::fixture(LogLevel::Info, vec![problem(None)]);
+        let model = SettingsModel::fixture_with(LogLevel::Info, |_| {}, vec!["broken".into()]);
         assert!(!model.sections("logging", "")[0].has_problem);
-        assert_eq!(model.page("logging", "").problems.len(), 1);
+        assert_eq!(model.page("logging", "").problems, ["broken"]);
+    }
+
+    #[test]
+    fn an_overridden_setting_says_what_outranks_it() {
+        let model = SettingsModel::fixture_with(
+            LogLevel::Warn,
+            |status| {
+                status.overridden_by = Some(SettingOverride {
+                    source: "RUST_LOG".into(),
+                    value: "debug".into(),
+                });
+            },
+            Vec::new(),
+        );
+        let row = log_row(&model);
+        assert_eq!(
+            row.overridden.as_deref(),
+            Some("RUST_LOG=debug is set, so this applies once oneiricd runs without it.")
+        );
+        // The file's value can still be chosen, for when it applies again.
+        assert!(row.enabled);
+        assert_eq!(
+            log_row(&SettingsModel::fixture(LogLevel::Warn)).overridden,
+            None
+        );
     }
 
     #[test]
     fn a_search_matches_name_description_and_key_across_sections() {
-        let model = SettingsModel::fixture(LogLevel::Info, Vec::new());
+        let model = SettingsModel::fixture(LogLevel::Info);
         for query in ["level", "RUST_LOG", "log.lev", "  LOG LEVEL "] {
             let page = model.page("logging", query);
             assert_eq!(page.title, "Search", "{query}");
@@ -613,7 +651,7 @@ mod tests {
 
     #[test]
     fn an_unknown_section_shows_the_first() {
-        let model = SettingsModel::fixture(LogLevel::Info, Vec::new());
+        let model = SettingsModel::fixture(LogLevel::Info);
         assert_eq!(model.page("nope", "").title, SECTIONS[0].label);
     }
 }

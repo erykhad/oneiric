@@ -25,7 +25,7 @@
 use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
-use oneiric_protocol::settings::{Settings, SettingsProblem};
+use oneiric_protocol::settings::{SettingStatus, Settings};
 use oneiric_protocol::{ServerMessage, WireCommand, WireThread};
 use oneiric_ui::view_model::settings::SettingWrite;
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
@@ -59,10 +59,12 @@ pub enum Update {
     /// The daemon's settings, as they now are.
     Settings {
         settings: Settings,
-        problems: Vec<SettingsProblem>,
         version: String,
-        /// The settings the daemon's file sets; the rest have defaults.
-        set_in_file: Vec<String>,
+        /// Each setting's status: set in the file, its problems, what
+        /// outranks it.
+        status: Vec<SettingStatus>,
+        /// What concerns the whole file.
+        problems: Vec<String>,
     },
     /// What became of a setting write the UI handed over.
     SettingOutcome(SubmissionId, CommandOutcome),
@@ -244,10 +246,10 @@ async fn serve(
                     }
                     Ok(Incoming::Message(ServerMessage::Settings {
                         settings,
-                        problems,
                         version,
-                        set_in_file,
-                    })) => Update::Settings { settings, problems, version, set_in_file },
+                        status,
+                        problems,
+                    })) => Update::Settings { settings, version, status, problems },
                     // The daemon is about to close the connection.
                     Ok(Incoming::Message(ServerMessage::Error { message })) => break Stop::Lost(message),
                     // Nothing else is sent once connected.

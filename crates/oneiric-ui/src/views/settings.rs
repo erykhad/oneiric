@@ -13,7 +13,7 @@ use gpui::{
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
-use oneiric_protocol::settings::{LogLevel, SettingsProblem};
+use oneiric_protocol::settings::LogLevel;
 
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
@@ -401,6 +401,19 @@ impl SettingsView {
                     .text_color(colors.text_muted)
                     .child(row.def.description),
             )
+            .when_some(row.overridden.clone(), |about, overridden| {
+                about.child(
+                    div()
+                        .typography(TextSize::Ui, cx)
+                        .text_color(colors.warning)
+                        .child(overridden.clone())
+                        .tagged(Tag::new(
+                            selector::settings_overridden(key),
+                            Role::Status,
+                            overridden,
+                        )),
+                )
+            })
             .child(
                 div()
                     .typography(TextSize::CodeSmall, cx)
@@ -567,12 +580,8 @@ fn key_cap(label: &'static str, colors: &OneiricColors, cx: &App) -> impl IntoEl
         .child(label)
 }
 
-fn problem_banner(problems: &[SettingsProblem], colors: &OneiricColors, cx: &App) -> AnyElement {
-    let summary = problems
-        .iter()
-        .map(|problem| problem.message.clone())
-        .collect::<Vec<_>>()
-        .join("\n");
+fn problem_banner(problems: &[String], colors: &OneiricColors, cx: &App) -> AnyElement {
+    let summary = problems.join("\n");
     div()
         .mb_2()
         .flex()
@@ -591,7 +600,7 @@ fn problem_banner(problems: &[SettingsProblem], colors: &OneiricColors, cx: &App
         .children(problems.iter().map(|problem| {
             div()
                 .text_color(colors.text_secondary)
-                .child(problem.message.clone())
+                .child(problem.clone())
         }))
         .tagged(Tag::new(selector::SETTINGS_PROBLEMS, Role::Status, summary))
         .into_any_element()

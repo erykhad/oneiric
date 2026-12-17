@@ -51,7 +51,7 @@ use oneiric_install::custody::{self, CustodyError, DbLock, Fence, RealTime, Role
 use oneiric_install::launch::{self, TrialLaunch, flag};
 use oneiric_install::run::RunToken;
 use oneiric_install::trial::{Ready, TRIAL_COMMIT_TIMEOUT, TrialDir};
-use oneiric_protocol::settings::LogLevel;
+use oneiric_protocol::settings::{LogLevel, SettingOverride};
 use oneiric_settings::{Loaded, Watched};
 use oneiric_store::Store;
 use tokio::net::TcpListener;
@@ -148,9 +148,19 @@ fn default_config_dir() -> PathBuf {
 struct LogLevelControl {
     /// `None` when `RUST_LOG` chose the filter.
     handle: Option<reload::Handle<EnvFilter, Registry>>,
+    /// `RUST_LOG`, when it chose the filter.
+    rust_log: Option<String>,
 }
 
 impl LogLevelControl {
+    /// What outranks `log.level`: `RUST_LOG`, when it chose the filter.
+    fn log_level_override(&self) -> Option<SettingOverride> {
+        self.rust_log.clone().map(|value| SettingOverride {
+            source: "RUST_LOG".to_owned(),
+            value,
+        })
+    }
+
     fn set(&self, level: LogLevel) {
         if let Some(handle) = &self.handle
             && let Err(err) = handle.reload(EnvFilter::new(level.as_str()))
@@ -193,6 +203,7 @@ fn init_logging(log_file: Option<&Path>, level: LogLevel) -> anyhow::Result<LogL
     }));
     Ok(LogLevelControl {
         handle: (!env_chose).then_some(handle),
+        rust_log: env_chose.then(|| std::env::var("RUST_LOG").ok()).flatten(),
     })
 }
 
@@ -276,6 +287,10 @@ fn main() -> ExitCode {
         }
     };
     settings_changed(&loaded, &settings_file, &log);
+    let mut daemon_settings = oneiric_server::DaemonSettings::of(&settings);
+    if let Some(by) = log.log_level_override() {
+        daemon_settings = daemon_settings.overridden("log.level", by);
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -288,7 +303,7 @@ fn main() -> ExitCode {
     };
     let daemon = async {
         follow_settings(&settings, settings_file, log);
-        run(args, oneiric_server::DaemonSettings::of(&settings)).await
+        run(args, daemon_settings).await
     };
     match runtime.block_on(daemon) {
         Ok(()) => ExitCode::SUCCESS,

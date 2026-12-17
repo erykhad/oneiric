@@ -118,18 +118,21 @@ pub enum ServerMessage {
     /// One thread as it is after the event at `seq`, its latest change: its
     /// row, new or not, moves to the top of the list.
     ThreadUpserted { seq: u64, thread: WireThread },
-    /// The daemon's settings as they now are, and what in its settings file
-    /// could not be used (each such setting has its default, or, when the
-    /// whole file could not be used, every setting is as it last was).
+    /// The daemon's settings as they now are, how each stands, and what in
+    /// its settings file could not be used (each such setting has its
+    /// default, or, when the whole file could not be used, every setting is
+    /// as it last was).
     Settings {
         settings: settings::Settings,
-        problems: Vec<settings::SettingsProblem>,
         /// Which contents of the settings file these are; a write names it
         /// as its `expected_version`. Empty when there is no file.
         version: String,
-        /// The settings the file sets, as dotted keys; every other one has
-        /// its default.
-        set_in_file: Vec<String>,
+        /// Every setting's status: whether the file sets it, what could not
+        /// be used for it, and what outranks it.
+        status: Vec<settings::SettingStatus>,
+        /// What concerns the whole file rather than one setting (it does
+        /// not parse, cannot be read, or is not watched), for people.
+        problems: Vec<String>,
     },
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },
