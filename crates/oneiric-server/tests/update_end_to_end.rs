@@ -31,8 +31,25 @@ const DAEMON_BIN: &str = env!("CARGO_BIN_EXE_oneiricd");
 
 /// The real host, except that processes it would leave running are handed
 /// to the test (which started them through it) and stopped at the end.
+#[derive(Default)]
 struct KeepingHost {
     kept: Vec<Child>,
+    /// Where trials report ready instead of their trial directory, if set.
+    trial_reports_to: Option<PathBuf>,
+}
+
+impl KeepingHost {
+    /// A host whose trials never report ready where the updater looks, so
+    /// every trial fails, however fast the machine. A short `ready_timeout`
+    /// alone does not do that: a trial can get ready before the updater's
+    /// first look (about 100 ms after it is started here), and a ready
+    /// trial is committed.
+    fn with_trials_never_ready(decoy: PathBuf) -> Self {
+        Self {
+            kept: Vec::new(),
+            trial_reports_to: Some(decoy),
+        }
+    }
 }
 
 impl Host for KeepingHost {
@@ -43,7 +60,12 @@ impl Host for KeepingHost {
     }
 
     fn spawn_daemon(&mut self, program: &Path, launch: &DaemonLaunch) -> std::io::Result<Child> {
-        SystemHost.spawn_daemon(program, launch)
+        let mut launch = launch.clone();
+        if let (Some(decoy), Some(trial)) = (&self.trial_reports_to, &mut launch.trial) {
+            std::fs::create_dir_all(decoy)?;
+            trial.dir.clone_from(decoy);
+        }
+        SystemHost.spawn_daemon(program, &launch)
     }
 
     fn pid(&self, child: &Child) -> u32 {
@@ -137,7 +159,7 @@ fn answers(addr: &str) -> bool {
 }
 
 struct Setup {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     root: InstallRoot,
     state_dir: PathBuf,
     listen: String,
@@ -165,7 +187,7 @@ fn setup() -> Setup {
         .unwrap();
     assert!(answers(&listen), "the old daemon never came up");
     Setup {
-        _dir: dir,
+        dir,
         root,
         state_dir,
         listen,
@@ -174,6 +196,12 @@ fn setup() -> Setup {
 }
 
 impl Setup {
+    /// A host whose trials never report ready (see
+    /// [`KeepingHost::with_trials_never_ready`]).
+    fn host_with_trials_never_ready(&self) -> KeepingHost {
+        KeepingHost::with_trials_never_ready(self.dir.path().join("unwatched-trial"))
+    }
+
     fn request(&self, old_pid: u32) -> ApplyRequest {
         ApplyRequest {
             update_id: "e2e".into(),
@@ -211,7 +239,7 @@ impl Drop for Setup {
 fn an_update_switches_to_the_new_daemon_on_the_same_port() {
     let mut setup = setup();
     let (old_pid, stopper) = setup.stop_old_daemon_soon();
-    let mut host = KeepingHost { kept: Vec::new() };
+    let mut host = KeepingHost::default();
 
     let outcome = apply::apply(&setup.root, &mut host, &setup.request(old_pid)).unwrap();
     stopper.join().unwrap();
@@ -239,8 +267,9 @@ fn an_update_switches_to_the_new_daemon_on_the_same_port() {
 fn a_failed_trial_restarts_the_old_version() {
     let mut setup = setup();
     let (old_pid, stopper) = setup.stop_old_daemon_soon();
-    let mut host = KeepingHost { kept: Vec::new() };
-    // No real daemon is ready this fast, so the trial times out and is killed.
+    // The trial never reports ready where the updater looks, so it times
+    // out and is killed.
+    let mut host = setup.host_with_trials_never_ready();
     let mut request = setup.request(old_pid);
     request.ready_timeout = Some(Duration::ZERO);
 
@@ -300,7 +329,7 @@ fn a_failed_snapshot_keeps_the_database_and_restarts_the_old_version() {
     }
     // A file SQLite cannot copy, standing in for any snapshot failure.
     std::fs::write(&db, b"the user's data, unreadable today").unwrap();
-    let mut host = KeepingHost { kept: Vec::new() };
+    let mut host = KeepingHost::default();
 
     let outcome = apply::apply(&setup.root, &mut host, &setup.request(old_pid)).unwrap();
 
@@ -324,13 +353,15 @@ fn a_failed_snapshot_keeps_the_database_and_restarts_the_old_version() {
 fn retrying_after_a_rollback_keeps_work_done_in_between() {
     let mut setup = setup();
     let old_pid = stop_old_daemon_now(&mut setup);
-    let mut host = KeepingHost { kept: Vec::new() };
+    // Both runs' trials time out and are killed.
+    let mut host = setup.host_with_trials_never_ready();
     let mut request = setup.request(old_pid);
     request.ready_timeout = Some(Duration::ZERO);
-    assert!(matches!(
-        apply::apply(&setup.root, &mut host, &request).unwrap(),
-        ApplyOutcome::RolledBack { .. }
-    ));
+    let outcome = apply::apply(&setup.root, &mut host, &request).unwrap();
+    assert!(
+        matches!(outcome, ApplyOutcome::RolledBack { .. }),
+        "the first run: expected a rollback, got {outcome:?}"
+    );
     // The restarted old version runs; the user works; it stops again.
     for child in host.kept.drain(..) {
         child.kill().unwrap();
@@ -342,10 +373,11 @@ fn retrying_after_a_rollback_keeps_work_done_in_between() {
         .unwrap();
 
     request.old_daemon_pid = None;
-    assert!(matches!(
-        apply::apply(&setup.root, &mut host, &request).unwrap(),
-        ApplyOutcome::RolledBack { .. }
-    ));
+    let outcome = apply::apply(&setup.root, &mut host, &request).unwrap();
+    assert!(
+        matches!(outcome, ApplyOutcome::RolledBack { .. }),
+        "the retry: expected a rollback, got {outcome:?}"
+    );
     assert_eq!(events(&setup.state_dir), before + 1, "the work was lost");
 }
 
@@ -354,7 +386,7 @@ fn retrying_after_a_rollback_keeps_work_done_in_between() {
 #[test]
 fn a_relative_state_dir_is_refused() {
     let setup = setup();
-    let mut host = KeepingHost { kept: Vec::new() };
+    let mut host = KeepingHost::default();
     let mut request = setup.request(0);
     request.old_daemon_pid = None;
     request.state_dir = PathBuf::from("state");
@@ -370,7 +402,7 @@ fn a_relative_state_dir_is_refused() {
 #[test]
 fn an_update_without_a_pid_aborts_while_the_daemon_runs() {
     let setup = setup();
-    let mut host = KeepingHost { kept: Vec::new() };
+    let mut host = KeepingHost::default();
     let mut request = setup.request(0);
     request.old_daemon_pid = None;
     request.exit_timeout = Duration::from_secs(1);
@@ -396,7 +428,7 @@ fn a_version_that_cannot_replay_the_log_is_rolled_back() {
     let old_pid = stop_old_daemon_now(&mut setup);
     oneiric_store::testing::append_undecodable_event(&setup.state_dir.join("state.sqlite"))
         .unwrap();
-    let mut host = KeepingHost { kept: Vec::new() };
+    let mut host = KeepingHost::default();
 
     let outcome = apply::apply(&setup.root, &mut host, &setup.request(old_pid)).unwrap();
 
@@ -418,7 +450,7 @@ fn a_version_that_cannot_append_is_rolled_back() {
     let mut setup = setup();
     let old_pid = stop_old_daemon_now(&mut setup);
     oneiric_store::testing::refuse_appends(&setup.state_dir.join("state.sqlite")).unwrap();
-    let mut host = KeepingHost { kept: Vec::new() };
+    let mut host = KeepingHost::default();
 
     let outcome = apply::apply(&setup.root, &mut host, &setup.request(old_pid)).unwrap();
 
@@ -510,7 +542,7 @@ fn work_done_after_a_crash_before_the_fence_survives_recovery() {
 fn the_id_of_a_committed_update_cannot_be_used_again() {
     let mut setup = setup();
     let old_pid = stop_old_daemon_now(&mut setup);
-    let mut host = KeepingHost { kept: Vec::new() };
+    let mut host = KeepingHost::default();
     let outcome = apply::apply(&setup.root, &mut host, &setup.request(old_pid)).unwrap();
     assert!(matches!(outcome, ApplyOutcome::Committed { .. }));
     install(&setup.root, "0.3.0");
