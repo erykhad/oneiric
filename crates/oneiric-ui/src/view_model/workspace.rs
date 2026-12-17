@@ -12,7 +12,8 @@
 //!   thread in a project, whose composer sends `create_thread`;
 //! - a rename of a project or thread, edited in its sidebar row, which
 //!   sends `rename_project` or `rename_thread`, and archiving or
-//!   unarchiving one;
+//!   unarchiving one, or deleting it once its [`DeletePrompt`] is
+//!   confirmed;
 //! - the status banner over the centre pane, while the daemon is out of
 //!   reach or the last command did not go through.
 //!
@@ -108,6 +109,20 @@ pub enum Restore {
     Composer(String),
     /// A name, into the rename that opened again.
     Rename(String),
+}
+
+/// What deleting a project or thread asks before it is sent: what goes
+/// and what stays, and what the button that deletes says. A project's
+/// prompt keeps the threads it named, so the daemon can refuse the delete
+/// if the project has others by the time it arrives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletePrompt {
+    pub target: Target,
+    pub title: String,
+    pub body: String,
+    pub confirm: String,
+    /// The project's threads, archived ones too; empty for a thread.
+    pub thread_ids: Vec<ThreadId>,
 }
 
 /// What the centre pane shows.
@@ -401,6 +416,67 @@ impl WorkspaceModel {
         self.submit(Pending::Archive, command)
     }
 
+    /// What deleting `target` asks first, or `None` if the daemon has sent
+    /// no such row. Nothing is sent until it is confirmed
+    /// ([`Self::submit_delete`]).
+    pub fn delete_prompt(&self, target: Target) -> Option<DeletePrompt> {
+        const FINAL: &str = "This cannot be undone.";
+        match target {
+            Target::Thread(id) => {
+                let thread = self.threads.iter().find(|thread| thread.id == id)?;
+                Some(DeletePrompt {
+                    target,
+                    title: "Delete this thread?".into(),
+                    body: format!(
+                        "\u{201c}{}\u{201d} and its history will be deleted. {FINAL}",
+                        thread.title
+                    ),
+                    confirm: "Delete thread".into(),
+                    thread_ids: Vec::new(),
+                })
+            }
+            Target::Project(id) => {
+                let project = self.project(id)?;
+                let thread_ids: Vec<ThreadId> = self
+                    .threads
+                    .iter()
+                    .filter(|thread| thread.project_id == Some(id))
+                    .map(|thread| thread.id)
+                    .collect();
+                let threads = match thread_ids.len() {
+                    0 => "has no threads; it".to_owned(),
+                    1 => "and its thread".to_owned(),
+                    n => format!("and its {n} threads"),
+                };
+                Some(DeletePrompt {
+                    target,
+                    title: "Delete this project?".into(),
+                    body: format!(
+                        "\u{201c}{}\u{201d} {threads} will be deleted. The folder {} stays as \
+                         it is. {FINAL}",
+                        project.name, project.root
+                    ),
+                    confirm: "Delete project".into(),
+                    thread_ids,
+                })
+            }
+        }
+    }
+
+    /// The command that deletes what `prompt` asked about, once confirmed,
+    /// with the id its outcome will be reported under. Rows go when the
+    /// daemon sends them removed. `None` while not connected.
+    pub fn submit_delete(&mut self, prompt: &DeletePrompt) -> Option<(SubmissionId, WireCommand)> {
+        let command = match prompt.target {
+            Target::Project(project_id) => WireCommand::DeleteProject {
+                project_id,
+                thread_ids: prompt.thread_ids.clone(),
+            },
+            Target::Thread(thread_id) => WireCommand::DeleteThread { thread_id },
+        };
+        self.submit(Pending::Delete, command)
+    }
+
     /// The command that adds the folder `root` as a project, named by the
     /// daemon after the folder. `None` while not connected.
     pub fn submit_create_project(&mut self, root: &str) -> Option<(SubmissionId, WireCommand)> {
@@ -522,6 +598,19 @@ impl WorkspaceModel {
     pub fn upsert_thread(&mut self, thread: &WireThread) {
         self.threads.retain(|known| known.id != thread.thread_id);
         self.threads.insert(0, thread_row(thread));
+        self.rebuild();
+    }
+
+    /// The daemon deleted the project `id`: its row goes (its threads were
+    /// removed before it).
+    pub fn remove_project(&mut self, id: ProjectId) {
+        self.projects.retain(|project| project.id != id);
+        self.rebuild();
+    }
+
+    /// The daemon deleted the thread `id`: its row goes.
+    pub fn remove_thread(&mut self, id: ThreadId) {
+        self.threads.retain(|thread| thread.id != id);
         self.rebuild();
     }
 
@@ -1428,5 +1517,98 @@ mod tests {
         assert_eq!(model.selection(), Selection::Thread(ThreadId::new(3)));
         model.toggle_archived();
         assert!(sidebar(&model).contains(&"- Draft release notes · No project *".to_owned()));
+    }
+
+    /// Deleting asks first, saying what goes and what stays; the project's
+    /// prompt lists the threads it deletes, archived ones too.
+    #[test]
+    fn a_delete_says_what_goes_and_what_stays() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.upsert_thread(&archived_thread(5, Some(1), "old"));
+        assert_eq!(
+            model.delete_prompt(Target::Thread(ThreadId::new(3))),
+            Some(DeletePrompt {
+                target: Target::Thread(ThreadId::new(3)),
+                title: "Delete this thread?".into(),
+                body: "\u{201c}Draft release notes\u{201d} and its history will be deleted. \
+                       This cannot be undone."
+                    .into(),
+                confirm: "Delete thread".into(),
+                thread_ids: vec![],
+            })
+        );
+        let prompt = model
+            .delete_prompt(Target::Project(ProjectId::new(1)))
+            .unwrap();
+        assert_eq!(prompt.title, "Delete this project?");
+        assert_eq!(
+            prompt.body,
+            "\u{201c}oneiric\u{201d} and its 3 threads will be deleted. The folder \
+             C:\\work\\oneiric stays as it is. This cannot be undone."
+        );
+        assert_eq!(prompt.confirm, "Delete project");
+        assert_eq!(prompt.thread_ids, [5, 4, 1].map(ThreadId::new));
+        assert_eq!(
+            model
+                .delete_prompt(Target::Project(ProjectId::new(2)))
+                .unwrap()
+                .body,
+            "\u{201c}the-zed\u{201d} and its thread will be deleted. The folder \
+             C:\\work\\the-zed stays as it is. This cannot be undone."
+        );
+        assert_eq!(model.delete_prompt(Target::Thread(ThreadId::new(9))), None);
+    }
+
+    #[test]
+    fn a_confirmed_delete_sends_what_the_prompt_showed() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        let prompt = model
+            .delete_prompt(Target::Project(ProjectId::new(1)))
+            .unwrap();
+        let (_, command) = model.submit_delete(&prompt).unwrap();
+        assert_eq!(
+            command,
+            WireCommand::DeleteProject {
+                project_id: ProjectId::new(1),
+                thread_ids: vec![ThreadId::new(4), ThreadId::new(1)],
+            }
+        );
+        let prompt = model
+            .delete_prompt(Target::Thread(ThreadId::new(2)))
+            .unwrap();
+        let (_, command) = model.submit_delete(&prompt).unwrap();
+        assert_eq!(
+            command,
+            WireCommand::DeleteThread {
+                thread_id: ThreadId::new(2)
+            }
+        );
+        // Nothing goes before the daemon says so.
+        assert_eq!(model.threads().len(), 4);
+    }
+
+    /// A removed row goes; what was selected in it, or renamed, lets go.
+    #[test]
+    fn removed_rows_go() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.select_thread(ThreadId::new(4));
+        model.remove_thread(ThreadId::new(4));
+        model.remove_thread(ThreadId::new(1));
+        assert_eq!(model.selection(), Selection::Draft(Group::NoProject));
+        model.start_draft(Group::Project(ProjectId::new(1)));
+        model.remove_project(ProjectId::new(1));
+        assert_eq!(model.selection(), Selection::Draft(Group::NoProject));
+        assert_eq!(
+            sidebar(&model),
+            [
+                "# the-zed (1)",
+                "- Read how the sidebar groups threads",
+                "# No project (1) *",
+                "- Draft release notes",
+            ]
+        );
+        // Removing what is not there is nothing.
+        model.remove_thread(ThreadId::new(42));
+        model.remove_project(ProjectId::new(42));
     }
 }

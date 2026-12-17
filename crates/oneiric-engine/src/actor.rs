@@ -3,7 +3,7 @@
 //! command, and catching a client up, all happen here, so what a client is
 //! sent always matches the projection.
 
-use oneiric_core::{Command, DecideContext, Project, ProjectId, State, Subject, Thread, ThreadId};
+use oneiric_core::{Command, DecideContext, Project, State, Subject, Thread};
 use oneiric_store::Store;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -54,11 +54,6 @@ fn load(store: &Store) -> Result<(State, History), EngineError> {
             history.record(stored.event.subject(), stored.seq);
         }
     }
-}
-
-/// The id after the highest one in use (ids start at 1).
-fn next_id(highest: Option<u64>) -> u64 {
-    highest.map_or(1, |id| id + 1)
 }
 
 pub(crate) struct Actor<C> {
@@ -114,8 +109,8 @@ impl<C: Clock> Actor<C> {
         let now = self.clock.now();
         let ctx = DecideContext {
             now,
-            next_thread_id: self.next_thread_id(),
-            next_project_id: self.next_project_id(),
+            next_thread_id: self.state.next_thread_id(),
+            next_project_id: self.state.next_project_id(),
         };
         let events = oneiric_core::decide(&self.state, command, ctx)?;
         let seqs = self.store.append(now, &events)?;
@@ -128,25 +123,33 @@ impl<C: Clock> Actor<C> {
             self.state.apply(&item.event);
             let subject = item.event.subject();
             self.history.record(subject, item.seq);
-            if let Some(change) = self.upserted(item.seq, subject) {
-                // No subscribers is fine; they catch up when they connect.
-                let _ = self.changes.send(change);
-            }
+            // No subscribers is fine; they catch up when they connect.
+            let _ = self.changes.send(self.changed(item.seq, subject));
         }
         Ok(committed)
     }
 
-    /// `subject` as it is now, as the change made by the event at `seq`.
-    fn upserted(&self, seq: u64, subject: Subject) -> Option<Change> {
+    /// `subject` as it is now, as the change made by the event at `seq`:
+    /// its row, or that it is gone.
+    fn changed(&self, seq: u64, subject: Subject) -> Change {
         match subject {
-            Subject::Project(id) => {
-                let project = self.state.projects.get(&id)?.clone();
-                Some(Change::ProjectUpserted { seq, project })
-            }
-            Subject::Thread(id) => {
-                let thread = self.state.threads.get(&id)?.clone();
-                Some(Change::ThreadUpserted { seq, thread })
-            }
+            Subject::Project(id) => match self.state.projects.get(&id) {
+                Some(project) => Change::ProjectUpserted {
+                    seq,
+                    project: project.clone(),
+                },
+                None => Change::ProjectRemoved {
+                    seq,
+                    project_id: id,
+                },
+            },
+            Subject::Thread(id) => match self.state.threads.get(&id) {
+                Some(thread) => Change::ThreadUpserted {
+                    seq,
+                    thread: thread.clone(),
+                },
+                None => Change::ThreadRemoved { seq, thread_id: id },
+            },
         }
     }
 
@@ -167,7 +170,7 @@ impl<C: Clock> Actor<C> {
             changed.sort_unstable();
             changed
                 .into_iter()
-                .filter_map(|(seq, subject)| self.upserted(seq, subject))
+                .map(|(seq, subject)| self.changed(seq, subject))
                 .collect()
         };
         Ok(CaughtUp { latest, changes })
@@ -189,15 +192,5 @@ impl<C: Clock> Actor<C> {
                 .collect::<Vec<Project>>(),
             threads: threads.into_iter().cloned().collect(),
         }
-    }
-
-    fn next_thread_id(&self) -> ThreadId {
-        let highest = self.state.threads.keys().next_back();
-        ThreadId::new(next_id(highest.map(|id| id.get())))
-    }
-
-    fn next_project_id(&self) -> ProjectId {
-        let highest = self.state.projects.keys().next_back();
-        ProjectId::new(next_id(highest.map(|id| id.get())))
     }
 }

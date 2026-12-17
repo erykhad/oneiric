@@ -5,6 +5,7 @@
 //! components: workspace, workspace-empty, workspace-long,
 //!             workspace-collapsed, sidebar-collapsed, thread-selected,
 //!             project-renaming, thread-renaming, sidebar-archived,
+//!             delete-project, delete-thread,
 //!             composer-in-project,
 //!             composer-typed, composer-rejected, composer-not-sent,
 //!             settings, settings-modified, settings-overridden, settings-problems,
@@ -36,7 +37,7 @@ use std::path::PathBuf;
 const COMPONENTS: &str = "workspace, workspace-empty, workspace-long, workspace-collapsed, \
                           sidebar-collapsed, \
                           thread-selected, project-renaming, thread-renaming, \
-                          sidebar-archived, \
+                          sidebar-archived, delete-project, delete-thread, \
                           composer-in-project, composer-typed, \
                           composer-rejected, composer-not-sent, \
                           settings, settings-modified, settings-overridden, settings-problems, \
@@ -51,6 +52,8 @@ enum Component {
     Workspace(Box<WorkspaceModel>, &'static str),
     /// The workspace over a model, renaming a row.
     Renaming(Box<WorkspaceModel>, Target),
+    /// The workspace over a model, asking whether to delete a row.
+    Deleting(Box<WorkspaceModel>, Target),
     /// The settings window over a model, with text in its search box.
     Settings(Box<SettingsModel>, &'static str),
     /// A preview function's sheet.
@@ -83,6 +86,14 @@ fn component(name: &str) -> Option<Component> {
                 Target::Thread(ThreadId::new(4)),
             ))
         }
+        "delete-project" => Some(Component::Deleting(
+            Box::new(WorkspaceModel::fixture_with_projects()),
+            Target::Project(ProjectId::new(1)),
+        )),
+        "delete-thread" => Some(Component::Deleting(
+            Box::new(WorkspaceModel::fixture_with_projects()),
+            Target::Thread(ThreadId::new(3)),
+        )),
         _ => fixture(name).map(|(model, text)| Component::Workspace(Box::new(model), text)),
     }
 }
@@ -207,7 +218,9 @@ fn main() {
                 exit_with(&format!("cannot start the UI: {err}"));
             }
             let window_size = match component {
-                Component::Workspace(..) | Component::Renaming(..) => size(px(1200.0), px(720.0)),
+                Component::Workspace(..) | Component::Renaming(..) | Component::Deleting(..) => {
+                    size(px(1200.0), px(720.0))
+                }
                 Component::Settings(..) => SETTINGS_WINDOW,
                 Component::Preview(_) => size(px(1280.0), px(980.0)),
             };
@@ -224,8 +237,22 @@ fn main() {
                     ..Default::default()
                 },
                 move |window, cx| {
+                    // A dialog slides in: capture it once it is still.
+                    let settle = matches!(component, Component::Deleting(..));
                     if let Some(path) = out {
-                        schedule_capture(window, path);
+                        if settle {
+                            window
+                                .spawn(cx, async move |cx| {
+                                    cx.background_executor().timer(DIALOG_SETTLE).await;
+                                    let _ = cx.update(|window, _| {
+                                        schedule_capture(window, path);
+                                        window.refresh();
+                                    });
+                                })
+                                .detach();
+                        } else {
+                            schedule_capture(window, path);
+                        }
                     }
                     match component {
                         Component::Workspace(model, composer_text) => {
@@ -241,6 +268,18 @@ fn main() {
                                 let mut view = WorkspaceView::new(*model, window, cx);
                                 view.start_rename(target, window, cx);
                                 view
+                            });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::Deleting(model, target) => {
+                            let view = cx.new(|cx| WorkspaceView::new(*model, window, cx));
+                            let asking = view.clone();
+                            // The dialog opens in the window's root, once
+                            // there is one.
+                            window.defer(cx, move |window, cx| {
+                                asking.update(cx, |view, cx| {
+                                    view.confirm_delete(target, window, cx);
+                                });
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }
@@ -264,6 +303,9 @@ fn main() {
             cx.activate(true);
         });
 }
+
+/// How long a dialog takes to slide in, and then some.
+const DIALOG_SETTLE: std::time::Duration = std::time::Duration::from_millis(600);
 
 /// Capture two frames from now, so layout and text have settled.
 fn schedule_capture(window: &mut gpui::Window, path: PathBuf) {

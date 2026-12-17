@@ -9,6 +9,9 @@
   belongs to one project or to none.
 - **Archived**: a project or thread hidden until it is unarchived; nothing
   else about it changes. An archived project hides its threads with it.
+- **Deleted**: a project or thread that is gone for good: no client shows
+  it and its id is never used again. Deleting a project deletes its threads;
+  its folder stays.
 - **Turn**: one prompt to a provider and everything it produces until it ends.
 - **Provider**: a coding agent backend (Claude Code, Codex, an ACP agent).
 - **Adapter**: code that maps one provider's protocol onto canonical provider events.

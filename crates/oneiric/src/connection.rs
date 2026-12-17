@@ -26,7 +26,9 @@ use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_protocol::settings::{SettingStatus, Settings};
-use oneiric_protocol::{ServerMessage, WireCommand, WireMachine, WireProject, WireThread};
+use oneiric_protocol::{
+    ProjectId, ServerMessage, ThreadId, WireCommand, WireMachine, WireProject, WireThread,
+};
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingWrite};
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -61,6 +63,10 @@ pub enum Update {
     /// One thread as it is after its latest change: its row moves to the
     /// top.
     ThreadUpserted(WireThread),
+    /// The project with this id was deleted (its threads before it).
+    ProjectRemoved(ProjectId),
+    /// The thread with this id was deleted.
+    ThreadRemoved(ThreadId),
     /// What became of a command the UI handed over.
     Outcome(SubmissionId, CommandOutcome),
     /// The daemon's settings, as they now are.
@@ -254,6 +260,12 @@ async fn serve(
                     }
                     Ok(Incoming::Message(ServerMessage::ThreadUpserted { thread, .. })) => {
                         Update::ThreadUpserted(thread)
+                    }
+                    Ok(Incoming::Message(ServerMessage::ProjectRemoved { project_id, .. })) => {
+                        Update::ProjectRemoved(project_id)
+                    }
+                    Ok(Incoming::Message(ServerMessage::ThreadRemoved { thread_id, .. })) => {
+                        Update::ThreadRemoved(thread_id)
                     }
                     Ok(Incoming::Message(ServerMessage::Settings {
                         settings,

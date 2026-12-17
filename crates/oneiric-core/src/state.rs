@@ -11,6 +11,10 @@ use crate::{Event, ProjectId, ProjectRoot, ThreadId, Timestamp};
 pub struct State {
     pub projects: BTreeMap<ProjectId, Project>,
     pub threads: BTreeMap<ThreadId, Thread>,
+    /// The newest project and thread ever created, deleted or not: ids are
+    /// handed out in order and never again.
+    newest_project: Option<ProjectId>,
+    newest_thread: Option<ThreadId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +48,7 @@ impl State {
                 root,
                 created_at,
             } => {
+                self.newest_project = self.newest_project.max(Some(*project_id));
                 self.projects.insert(
                     *project_id,
                     Project {
@@ -66,6 +71,7 @@ impl State {
                 title,
                 created_at,
             } => {
+                self.newest_thread = self.newest_thread.max(Some(*thread_id));
                 self.threads.insert(
                     *thread_id,
                     Thread {
@@ -108,7 +114,36 @@ impl State {
                     thread.archived_at = None;
                 }
             }
+            Event::ProjectDeleted { project_id } => {
+                self.projects.remove(project_id);
+            }
+            Event::ThreadDeleted { thread_id } => {
+                self.threads.remove(thread_id);
+            }
         }
+    }
+
+    /// The id the next project gets: after every project ever created, so
+    /// a deleted project's id never comes back.
+    pub fn next_project_id(&self) -> ProjectId {
+        ProjectId::new(self.newest_project.map_or(1, |id| id.get() + 1))
+    }
+
+    /// The id the next thread gets, as [`Self::next_project_id`].
+    pub fn next_thread_id(&self) -> ThreadId {
+        ThreadId::new(self.newest_thread.map_or(1, |id| id.get() + 1))
+    }
+
+    /// Whether `id` was a project that has been deleted: ids are handed out
+    /// in order, so one up to the newest that is not here was.
+    pub(crate) fn project_deleted(&self, id: ProjectId) -> bool {
+        Some(id) <= self.newest_project && !self.projects.contains_key(&id)
+    }
+
+    /// Whether `id` was a thread that has been deleted, as
+    /// [`Self::project_deleted`].
+    pub(crate) fn thread_deleted(&self, id: ThreadId) -> bool {
+        Some(id) <= self.newest_thread && !self.threads.contains_key(&id)
     }
 
     /// The project whose folder is `root`, if any.

@@ -56,7 +56,8 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
 4. The store appends the events in one transaction and returns their `seq`s.
 5. The engine applies them to its projection and broadcasts them.
 6. Every connection sends each changed project or thread as a row
-   (`project_upserted`, `thread_upserted`, with the event's `seq`); the requesting client also gets `accepted`,
+   (`project_upserted`, `thread_upserted`, with the event's `seq`), or
+   says it was deleted (`project_removed`, `thread_removed`); the requesting client also gets `accepted`,
    `rejected` or `failed`. Clients render rows; they never interpret events.
 
 ## Projects and threads
@@ -66,7 +67,9 @@ path; no two projects share a folder (compared with separators unified, and
 case folded on Windows and macOS). A thread belongs to one project or to
 none. Both are events in the one log and rows on the wire. Either can be archived:
 hidden until unarchived, with nothing else changed; an archived project
-hides its threads with it and takes no new ones
+hides its threads with it and takes no new ones. Either can be deleted:
+gone from the projection and every client, its id never used again; a
+project takes its threads with it, and its folder is never touched
 (`docs/adr/0007-archiving-and-deleting.md`). Projects are
 listed in creation order, threads most recently changed first; the
 desktop sidebar groups threads under their project, threads in no project
@@ -129,7 +132,11 @@ new threads, the row keeps its name until the daemon sends it renamed, and a
 rename that does not go through opens again with what was typed, unless
 another rename is open by then. The same menu archives or unarchives the row;
 archived projects (with their threads) and threads are listed under one
-"Archived" row at the bottom of the sidebar, closed until clicked.
+"Archived" row at the bottom of the sidebar, closed until clicked. Its
+last item, or Del on what is selected, deletes the row after a dialog that
+says what goes and what stays (focus starts on Cancel, so Enter never
+deletes); a project's delete names the threads the dialog counted, and
+the daemon refuses it if the project has others by then.
 
 The sidebar's foot shows who and where the daemon runs: an avatar with the
 user's initial, the user's name and the machine's, as `welcome.machine`
@@ -162,7 +169,9 @@ back as `Update::SettingOutcome`, numbered apart from commands. As with
 rows, the selection moves only when the daemon's settings arrive, and one
 write is in flight at a time. Closing the main window closes it too. The dev
 automation surface records the main window's elements only, so it cannot
-drive the settings window yet.
+drive the settings window yet; nor does it see what gpui-component draws in
+its dialog layer (the delete dialog's buttons), which it reaches with the
+keyboard instead.
 
 Nothing is queued while disconnected. If the view-model knows it is not
 connected, it does not send and the composer keeps the text; the status line
@@ -212,7 +221,8 @@ that starts fresh (`resume_after: 0`) gets a snapshot of every project and
 thread (`snapshot`, stamped with the latest `seq`). A client that resumes
 gets each project and thread that changed after its `seq`, once, as it is
 now, in the order of the event that last changed it (`project_upserted`,
-`thread_upserted`), or the snapshot when as many changed as there are, so a
+`thread_upserted`, or `project_removed`, `thread_removed` for one deleted
+since), or the snapshot when as many changed as there are, so a
 resume never costs more than a fresh start. The snapshot also comes when a
 project the client has never seen changed again after it was created: in
 order of last change it would arrive after its threads or after newer

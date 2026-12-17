@@ -229,6 +229,12 @@ impl AppView {
             Update::ThreadUpserted(thread) => self
                 .workspace
                 .update(cx, |view, cx| view.upsert_thread(&thread, cx)),
+            Update::ProjectRemoved(id) => self
+                .workspace
+                .update(cx, |view, cx| view.remove_project(id, cx)),
+            Update::ThreadRemoved(id) => self
+                .workspace
+                .update(cx, |view, cx| view.remove_thread(id, cx)),
             Update::Outcome(id, outcome) => self.workspace.update(cx, |view, cx| {
                 view.command_outcome(id, outcome, window, cx);
             }),

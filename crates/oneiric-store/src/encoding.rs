@@ -55,6 +55,12 @@ enum Stored {
     ThreadUnarchived {
         thread_id: u64,
     },
+    ProjectDeleted {
+        project_id: u64,
+    },
+    ThreadDeleted {
+        thread_id: u64,
+    },
 }
 
 pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
@@ -107,6 +113,12 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             archived_at: archived_at.as_millis(),
         },
         Event::ThreadUnarchived { thread_id } => Stored::ThreadUnarchived {
+            thread_id: thread_id.get(),
+        },
+        Event::ProjectDeleted { project_id } => Stored::ProjectDeleted {
+            project_id: project_id.get(),
+        },
+        Event::ThreadDeleted { thread_id } => Stored::ThreadDeleted {
             thread_id: thread_id.get(),
         },
     };
@@ -163,6 +175,12 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             archived_at: Timestamp::from_millis(archived_at),
         },
         Stored::ThreadUnarchived { thread_id } => Event::ThreadUnarchived {
+            thread_id: ThreadId::new(thread_id),
+        },
+        Stored::ProjectDeleted { project_id } => Event::ProjectDeleted {
+            project_id: ProjectId::new(project_id),
+        },
+        Stored::ThreadDeleted { thread_id } => Event::ThreadDeleted {
             thread_id: ThreadId::new(thread_id),
         },
     })
@@ -243,6 +261,18 @@ mod tests {
                 },
                 r#"{"type":"thread_unarchived","thread_id":3}"#,
             ),
+            (
+                Event::ProjectDeleted {
+                    project_id: ProjectId::new(2),
+                },
+                r#"{"type":"project_deleted","project_id":2}"#,
+            ),
+            (
+                Event::ThreadDeleted {
+                    thread_id: ThreadId::new(3),
+                },
+                r#"{"type":"thread_deleted","thread_id":3}"#,
+            ),
         ]
     }
 
@@ -267,9 +297,11 @@ mod tests {
                 | Event::ProjectArchived { .. }
                 | Event::ProjectUnarchived { .. }
                 | Event::ThreadArchived { .. }
-                | Event::ThreadUnarchived { .. } => {}
+                | Event::ThreadUnarchived { .. }
+                | Event::ProjectDeleted { .. }
+                | Event::ThreadDeleted { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 9);
+        assert_eq!(pinned().len(), 11);
     }
 }
