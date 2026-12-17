@@ -119,13 +119,21 @@ impl Problem {
         let Self::Invalid { key: found, .. } = self else {
             return false;
         };
-        let within = |inner: &str, outer: &str| {
-            inner.strip_prefix(outer).is_some_and(|rest| {
-                rest.is_empty() || rest.starts_with('.') || rest.starts_with('[')
-            })
-        };
         within(key, found) || within(found, key)
     }
+}
+
+/// Whether the dotted path `inner` is `outer` or lies inside it.
+fn within(inner: &str, outer: &str) -> bool {
+    inner
+        .strip_prefix(outer)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
+}
+
+/// The setting the value at dotted `path` belongs to: the setting itself,
+/// or one whose value (a map, say) holds it.
+fn setting_holding(path: &str, keys: &[String]) -> Option<String> {
+    keys.iter().find(|key| within(path, key)).cloned()
 }
 
 /// Every setting's dotted key (`log.level`), sorted: the settings the
@@ -138,7 +146,7 @@ pub fn setting_keys() -> Vec<String> {
 }
 
 /// The value at dotted `key` in `value`, if there is one.
-fn lookup<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+pub(crate) fn lookup<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     key.split('.')
         .try_fold(value, |node, name| node.as_object()?.get(name))
 }
@@ -278,11 +286,26 @@ fn interpret(text: &str) -> Loaded {
                 };
             }
             Err(err) => {
-                let dropped = remove(&mut value, err.path());
-                problems.push(Problem::Invalid {
-                    key: err.path().to_string(),
-                    message: err.inner().to_string(),
-                });
+                let found = err.path().to_string();
+                // A bad part of a setting's value (an entry of a map) costs
+                // the whole setting: it has its default, never a part.
+                let (dropped, problem) = match setting_holding(&found, &setting_keys()) {
+                    Some(setting) if setting != found => (
+                        remove_key(&mut value, &setting),
+                        Problem::Invalid {
+                            message: format!("at `{found}`: {}", err.inner()),
+                            key: setting,
+                        },
+                    ),
+                    _ => (
+                        remove(&mut value, err.path()),
+                        Problem::Invalid {
+                            key: found,
+                            message: err.inner().to_string(),
+                        },
+                    ),
+                };
+                problems.push(problem);
                 if !dropped {
                     return Loaded {
                         problems,
@@ -318,6 +341,24 @@ fn syntax(message: String) -> Loaded {
     }
 }
 
+/// Remove the value at dotted `key` from `value`; false if there is none.
+fn remove_key(value: &mut Value, key: &str) -> bool {
+    let names: Vec<&str> = key.split('.').collect();
+    let Some((last, parents)) = names.split_last() else {
+        return false;
+    };
+    let mut current = value;
+    for name in parents {
+        match current.as_object_mut().and_then(|map| map.get_mut(*name)) {
+            Some(next) => current = next,
+            None => return false,
+        }
+    }
+    current
+        .as_object_mut()
+        .is_some_and(|map| map.remove(*last).is_some())
+}
+
 /// Remove the value at `path` from `value`; false if there is none.
 fn remove(value: &mut Value, path: &serde_path_to_error::Path) -> bool {
     let segments: Vec<&Segment> = path.iter().collect();
@@ -349,11 +390,34 @@ fn remove(value: &mut Value, path: &serde_path_to_error::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use oneiric_protocol::settings::LogLevel;
+    use serde_json::json;
 
     use super::*;
 
     fn level(loaded: &Loaded) -> LogLevel {
         loaded.settings.log.level
+    }
+
+    #[test]
+    fn a_bad_part_of_a_value_is_charged_to_its_setting() {
+        let keys = ["env".to_owned(), "log.level".to_owned()];
+        assert_eq!(setting_holding("env.A", &keys).as_deref(), Some("env"));
+        assert_eq!(setting_holding("env[0]", &keys).as_deref(), Some("env"));
+        assert_eq!(
+            setting_holding("log.level", &keys).as_deref(),
+            Some("log.level")
+        );
+        assert_eq!(setting_holding("envy", &keys), None);
+        assert_eq!(setting_holding("log", &keys), None);
+    }
+
+    #[test]
+    fn a_whole_setting_can_be_removed_by_key() {
+        let mut value = json!({ "env": { "A": 3, "B": "b" }, "log": { "level": "x" } });
+        assert!(remove_key(&mut value, "env"));
+        assert!(remove_key(&mut value, "log.level"));
+        assert!(!remove_key(&mut value, "log.level"));
+        assert_eq!(value, json!({ "log": {} }));
     }
 
     #[test]

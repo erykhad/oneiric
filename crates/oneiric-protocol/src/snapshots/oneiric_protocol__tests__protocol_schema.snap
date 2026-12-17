@@ -1,6 +1,5 @@
 ---
 source: crates/oneiric-protocol/src/lib.rs
-assertion_line: 235
 expression: json_schema()
 ---
 {

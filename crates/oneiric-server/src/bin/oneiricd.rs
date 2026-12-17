@@ -229,11 +229,13 @@ fn settings_changed(loaded: &Loaded, file: &Path, log: &LogLevelControl) {
     tracing::debug!(file = %file.display(), "settings loaded");
 }
 
-/// Follow the settings file for as long as the daemon runs.
-fn follow_settings(settings: &Watched, file: PathBuf, log: LogLevelControl) {
-    let mut changes = settings.subscribe();
-    // What there is now was acted on at start.
-    changes.mark_unchanged();
+/// Follow the settings file for as long as the daemon runs, from what
+/// `changes` last saw (what was acted on at start).
+fn follow_settings(
+    mut changes: tokio::sync::watch::Receiver<Loaded>,
+    file: PathBuf,
+    log: LogLevelControl,
+) {
     tokio::spawn(async move {
         while changes.changed().await.is_ok() {
             let loaded = changes.borrow_and_update().clone();
@@ -292,7 +294,9 @@ fn main() -> ExitCode {
     let schema = oneiric_settings::write_schema(&config_dir);
     let settings_file = config_dir.join(oneiric_settings::FILE_NAME);
     let settings = Watched::start(settings_file.clone());
-    let loaded = settings.current();
+    // Taken together, so a change after this read is still followed.
+    let mut changes = settings.subscribe();
+    let loaded = changes.borrow_and_update().clone();
     let log = match init_logging(args.log_file.as_deref(), loaded.settings.log.level) {
         Ok(log) => log,
         Err(err) => {
@@ -319,7 +323,7 @@ fn main() -> ExitCode {
         }
     };
     let daemon = async {
-        follow_settings(&settings, settings_file, log);
+        follow_settings(changes, settings_file, log);
         run(args, daemon_settings).await
     };
     match runtime.block_on(daemon) {

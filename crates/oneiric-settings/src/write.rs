@@ -15,7 +15,7 @@ use tokio::sync::watch;
 
 use crate::watch::publish;
 use crate::{
-    Loaded, Problem, SCHEMA_REFERENCE, jsonc, parse, real_file, setting_keys, without_bom,
+    Loaded, Problem, SCHEMA_REFERENCE, jsonc, lookup, parse, real_file, setting_keys, without_bom,
 };
 
 const NOT_AN_OBJECT: &str = "the file must hold one JSON object";
@@ -172,7 +172,10 @@ fn edit(text: &str, key: &str, value: &Value) -> Result<String, WriteError> {
         return Err(WriteError::Unusable(NOT_AN_OBJECT.to_owned()));
     };
     for group in groups {
-        object = object.object_value_or_set(group);
+        // Likewise a group: `"log": "debug"` is reported, never replaced.
+        object = object.object_value_or_create(group).ok_or_else(|| {
+            WriteError::Unusable(format!("`{group}` must be an object to hold settings"))
+        })?;
     }
     match object.get(name) {
         Some(prop) => prop.set_value(input(value)),
@@ -181,11 +184,13 @@ fn edit(text: &str, key: &str, value: &Value) -> Result<String, WriteError> {
         }
     }
     let edited = root.to_string();
+    let read_back = parse(&edited);
     // The value must be one the setting takes; other problems the file
     // already had are not this write's to fix.
-    let refused = parse(&edited)
+    let refused = read_back
         .problems
-        .into_iter()
+        .iter()
+        .cloned()
         .find_map(|problem| match problem {
             Problem::Invalid {
                 key: found,
@@ -198,8 +203,24 @@ fn edit(text: &str, key: &str, value: &Value) -> Result<String, WriteError> {
             key: key.to_owned(),
             message,
         }),
+        // A file that names a group or setting twice is read by its last
+        // one, while the edit changed the first: refuse rather than report
+        // a write that changed nothing.
+        None if serde_json::to_value(&read_back.settings)
+            .ok()
+            .as_ref()
+            .and_then(|settings| lookup(settings, key))
+            != Some(value) =>
+        {
+            Err(WriteError::Unusable(twice(key)))
+        }
         None => Ok(edited),
     }
+}
+
+/// Why a setting the file holds twice is not changed.
+fn twice(key: &str) -> String {
+    format!("`{key}` (or a group holding it) appears more than once; keep one")
 }
 
 /// The file's text without the setting at `key`, and without the groups
@@ -242,7 +263,11 @@ fn remove_setting(text: &str, key: &str) -> Result<String, WriteError> {
         }
         prop.remove();
     }
-    Ok(root.to_string())
+    let edited = root.to_string();
+    if parse(&edited).set_in_file.iter().any(|set| set == key) {
+        return Err(WriteError::Unusable(twice(key)));
+    }
+    Ok(edited)
 }
 
 /// Whether `path` names a setting, not a group of them.
@@ -416,6 +441,38 @@ pub(crate) mod tests {
             Err(WriteError::Unusable(_))
         ));
         assert_eq!(f.text(), text);
+    }
+
+    #[test]
+    fn a_group_that_is_not_an_object_is_left_alone() {
+        let text = r#"{ "log": "debug" }"#;
+        let f = fixture(Some(text));
+        assert!(matches!(
+            f.writer.set("log.level", &json!("trace"), &f.version()),
+            Err(WriteError::Unusable(_))
+        ));
+        assert_eq!(f.text(), text);
+    }
+
+    #[test]
+    fn a_setting_named_twice_is_not_changed() {
+        for text in [
+            r#"{ "log": { "level": "debug" }, "log": { "level": "warn" } }"#,
+            r#"{ "log": { "level": "debug", "level": "warn" } }"#,
+        ] {
+            let f = fixture(Some(text));
+            assert_eq!(
+                f.writer.set("log.level", &json!("trace"), &f.version()),
+                Err(WriteError::Unusable(twice("log.level"))),
+                "{text}"
+            );
+            assert_eq!(
+                f.writer.reset("log.level", &f.version()),
+                Err(WriteError::Unusable(twice("log.level"))),
+                "{text}"
+            );
+            assert_eq!(f.text(), text);
+        }
     }
 
     #[test]

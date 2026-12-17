@@ -11,7 +11,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::time::Duration;
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
@@ -185,7 +185,9 @@ fn watch_file(
     };
     followed.include_settings(&path)?;
     let followed = Arc::new(Mutex::new(followed));
-    let in_thread = Arc::clone(&followed);
+    // Only `Watched` owns the watcher: once it is dropped, the watcher and
+    // the sender in its callback go, and the thread's `recv` ends.
+    let in_thread = Arc::downgrade(&followed);
     std::thread::Builder::new()
         .name("settings-watch".into())
         .spawn(move || follow(&path, &events, &tx, &lock, &in_thread))
@@ -201,19 +203,45 @@ fn follow(
     events: &mpsc::Receiver<()>,
     tx: &watch::Sender<Loaded>,
     lock: &Mutex<()>,
-    followed: &Mutex<Followed>,
+    followed: &Weak<Mutex<Followed>>,
 ) {
     while events.recv().is_ok() {
         while events.recv_timeout(SETTLE).is_ok() {}
         // The link may point elsewhere now. If its new folder cannot be
         // watched, the link's own folder still is.
+        let Some(followed) = followed.upgrade() else {
+            return;
+        };
         let _ = followed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .include_settings(path);
+        drop(followed);
         let _no_write_meanwhile = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        publish(tx, load(path));
+        publish(tx, load_retrying(path));
     }
+}
+
+/// How often, and how far apart, a file that cannot be read is read again
+/// before that is reported: another program (an editor saving, a virus
+/// scanner) may hold it for a moment.
+const READ_TRIES: u32 = 3;
+const READ_RETRY: Duration = Duration::from_millis(50);
+
+fn load_retrying(path: &Path) -> Loaded {
+    let mut loaded = load(path);
+    for _ in 1..READ_TRIES {
+        if !loaded
+            .problems
+            .iter()
+            .any(|problem| matches!(problem, Problem::Unreadable(_)))
+        {
+            break;
+        }
+        std::thread::sleep(READ_RETRY);
+        loaded = load(path);
+    }
+    loaded
 }
 
 /// Tell watchers the file now reads as `fresh`, if that changes what they
@@ -363,6 +391,22 @@ mod tests {
         assert_eq!(followed.dirs, [dir.path().to_owned(), new]);
         let names = followed.names.lock().unwrap().clone();
         assert_eq!(names, [OsString::from(FILE_NAME), OsString::from("b.json")]);
+    }
+
+    #[test]
+    fn dropping_it_stops_watching() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let watched = Watched::start(path.clone());
+        let followed = Arc::downgrade(watched._watcher.as_ref().unwrap());
+        // A change in flight while it goes away.
+        std::fs::write(&path, "{}").unwrap();
+        drop(watched);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while followed.upgrade().is_some() {
+            assert!(Instant::now() < deadline, "the watcher outlived `Watched`");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
