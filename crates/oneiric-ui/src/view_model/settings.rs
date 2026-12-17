@@ -20,6 +20,9 @@ use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, Tone}
 
 pub use oneiric_protocol::settings::Scope;
 
+/// What a write is called in the page's notice.
+const SUBJECT: &str = "Setting";
+
 /// What a write that met a `conflict` says: the daemon sent the file as it
 /// now is just before.
 pub const SETTINGS_CHANGED: &str =
@@ -434,7 +437,7 @@ impl SettingsModel {
 /// through, else what became of it and why.
 fn notice(outcome: &CommandOutcome) -> Option<String> {
     outcome
-        .problem("Setting")
+        .problem(SUBJECT)
         .map(|problem| format!("{}: {}", problem.headline, problem.reason))
 }
 
