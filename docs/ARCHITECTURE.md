@@ -103,16 +103,21 @@ command is emitted, and the user's text is never lost: every
 submission gets exactly one outcome, and unless it is `accepted` the title
 goes back into the composer (if the user has not typed since).
 
-The settings window is a second OS window (`oneiric_ui::views::settings`,
-over `view_model::settings::SettingsModel`), opened from the thread list's
-Settings button or `Ctrl+,` (`Cmd+,` on macOS); opening it again brings it
-forward. `AppView` owns its view, so it stays up to date while closed.
-The connection thread sends `watch_settings` on every connection and
-forwards `Update::Settings`; a choice in the window is a `write_setting`
-whose reply comes back as `Update::SettingOutcome`, numbered apart from
-commands. As with rows, the selection moves only when the daemon's
-settings arrive. The dev automation surface records the main window's
-elements only, so it cannot drive the settings window yet.
+The settings window is a second OS window (`oneiric_ui::views::settings`),
+opened from the thread list's Settings button or `Ctrl+,` (`Cmd+,` on
+macOS); opening it again brings it forward. It draws its own title bar
+(caption buttons through GPUI's window control areas on Windows; macOS
+keeps its own), a sidebar with search and the sections, and one row per
+setting: name, scope, a dot and Reset when the file sets it, description,
+key and control. `AppView` owns the daemon's settings as an
+`Entity<SettingsModel>`, so the window opens up to date; the view keeps
+only its search text and section. The connection thread sends
+`watch_settings` on every connection and forwards `Update::Settings`; a
+choice is a `write_setting` and Reset a `reset_setting`, whose replies come
+back as `Update::SettingOutcome`, numbered apart from commands. As with
+rows, the selection moves only when the daemon's settings arrive. The dev
+automation surface records the main window's elements only, so it cannot
+drive the settings window yet.
 
 Nothing is queued while disconnected. If the view-model knows it is not
 connected, it does not send and the composer keeps the text; the status line

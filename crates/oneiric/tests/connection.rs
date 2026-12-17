@@ -306,7 +306,7 @@ async fn settings_arrive_and_a_write_is_answered_under_its_own_id() {
         .unwrap();
     let write = SettingWrite {
         key: "log.level".into(),
-        value: "trace".into(),
+        value: Some("trace".into()),
         expected_version: Some(version),
     };
     connection

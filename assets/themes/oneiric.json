@@ -171,6 +171,7 @@
         "scrim": "#0a0a0c80",
         "shadow_overlay": "#00000073",
         "shadow_dialog": "#00000080",
+        "caption_close_hover": "#c42b1c",
 
         "agent": {
           "claude_code": "#d97757"

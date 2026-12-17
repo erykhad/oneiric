@@ -1,7 +1,8 @@
 //! The settings window, through the desktop app's real wiring against a
 //! real in-process daemon (see `click_through.rs`): it opens from the
 //! thread list and from `Ctrl+,`, shows the daemon's settings, writes a
-//! change into the daemon's `settings.json`, and closes with Esc.
+//! change into the daemon's `settings.json`, resets one, and closes with
+//! Esc.
 
 // Integration tests may start a real daemon (clippy.toml, disallowed-types).
 #![allow(clippy::disallowed_types)]
@@ -19,13 +20,12 @@ use oneiric_ui::elements::selector;
 
 /// The level the settings window shows as selected, if any.
 fn shown_level(app: &AppView, cx: &gpui::App) -> Option<LogLevel> {
-    app.settings()
-        .read(cx)
-        .model()
-        .log_levels()
-        .into_iter()
-        .find(|option| option.selected)
-        .map(|option| option.level)
+    app.settings().read(cx).log_level()
+}
+
+/// A selector built at run time, as `click` needs a `'static` one.
+fn leak(selector: String) -> &'static str {
+    Box::leak(selector.into_boxed_str())
 }
 
 /// A test context for the open settings window.
@@ -64,9 +64,7 @@ fn choosing_a_level_writes_it_to_the_daemon(cx: &mut TestAppContext) {
 
     click(cx, selector::SETTINGS_BUTTON);
     let mut settings = settings_window(cx, &app);
-    // `click` needs a `'static` selector.
-    let debug: &'static str = Box::leak(selector::log_level_option("debug").into_boxed_str());
-    click(&mut settings, debug);
+    click(&mut settings, leak(selector::log_level_option("debug")));
 
     let file = wait_for_file(&daemon, "\"debug\"");
     assert!(file.contains("// mine"), "{file}");
@@ -96,9 +94,41 @@ fn the_shortcut_opens_the_window_once(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(cx.windows().len(), windows + 1);
 
-    click(&mut settings, selector::SETTINGS_CLOSE);
+    settings.simulate_keystrokes("escape");
     wait_for_app(cx, &app, "the window to close", |app, _| {
         app.settings_window().is_none()
     });
     assert_eq!(cx.windows().len(), windows);
+}
+
+#[gpui::test]
+fn reset_removes_the_setting_from_the_file(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    std::fs::write(
+        daemon.settings_file(),
+        "{\n  // mine\n  \"log\": { \"level\": \"trace\" }\n}\n",
+    )
+    .unwrap();
+    let (app, cx) = open_root(cx, &daemon);
+    wait_for_app(cx, &app, "the settings", |app, cx| {
+        shown_level(app, cx) == Some(LogLevel::Trace)
+    });
+
+    cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
+    let mut settings = settings_window(cx, &app);
+    click(&mut settings, leak(selector::settings_reset("log.level")));
+
+    wait_for_app(cx, &app, "the default level", |app, cx| {
+        shown_level(app, cx) == Some(LogLevel::Info)
+    });
+    let file = std::fs::read_to_string(daemon.settings_file()).unwrap();
+    assert!(file.contains("// mine"), "{file}");
+    assert!(!file.contains("level"), "{file}");
+    // Nothing is left to reset.
+    settings.run_until_parked();
+    assert!(
+        settings
+            .debug_bounds(leak(selector::settings_reset("log.level")))
+            .is_none()
+    );
 }

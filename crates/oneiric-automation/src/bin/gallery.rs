@@ -4,7 +4,8 @@
 //! gallery <component> [--out <file.png>]
 //! components: thread-list, thread-list-empty, thread-list-long,
 //!             composer-typed, composer-rejected, composer-not-sent,
-//!             settings, settings-problems, settings-disconnected,
+//!             settings, settings-modified, settings-problems,
+//!             settings-disconnected, settings-search,
 //!             tokens
 //! ```
 //!
@@ -27,7 +28,8 @@ use std::path::PathBuf;
 
 const COMPONENTS: &str = "thread-list, thread-list-empty, thread-list-long, \
                           composer-typed, composer-rejected, composer-not-sent, \
-                          settings, settings-problems, settings-disconnected, tokens";
+                          settings, settings-modified, settings-problems, \
+                          settings-disconnected, settings-search, tokens";
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
@@ -36,8 +38,8 @@ type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
 enum Component {
     /// The thread list over a model, with text already in its composer.
     ThreadList(ThreadListModel, &'static str),
-    /// The settings window's content over a model.
-    Settings(SettingsModel),
+    /// The settings window over a model, with text in its search box.
+    Settings(SettingsModel, &'static str),
     /// A preview function's sheet.
     Preview(PreviewFn),
 }
@@ -45,8 +47,12 @@ enum Component {
 fn component(name: &str) -> Option<Component> {
     match name {
         "tokens" => Some(Component::Preview(oneiric_ui::theme::preview::tokens)),
-        "settings" | "settings-problems" | "settings-disconnected" => {
-            settings_fixture(name).map(Component::Settings)
+        "settings-search" => Some(Component::Settings(
+            SettingsModel::fixture(LogLevel::Info, Vec::new()),
+            "level",
+        )),
+        "settings" | "settings-modified" | "settings-problems" | "settings-disconnected" => {
+            settings_fixture(name).map(|model| Component::Settings(model, ""))
         }
         _ => fixture(name).map(|(model, text)| Component::ThreadList(model, text)),
     }
@@ -65,6 +71,7 @@ impl Render for Preview {
 fn settings_fixture(component: &str) -> Option<SettingsModel> {
     match component {
         "settings" => Some(SettingsModel::fixture(LogLevel::Info, Vec::new())),
+        "settings-modified" => Some(SettingsModel::fixture(LogLevel::Debug, Vec::new())),
         "settings-problems" => {
             let problems = vec![SettingsProblem {
                 key: Some("log.level".into()),
@@ -142,7 +149,7 @@ fn main() {
             }
             let window_size = match component {
                 Component::ThreadList(..) => size(px(480.0), px(360.0)),
-                Component::Settings(_) => SETTINGS_WINDOW,
+                Component::Settings(..) => SETTINGS_WINDOW,
                 Component::Preview(_) => size(px(1280.0), px(980.0)),
             };
             let bounds = Bounds::centered(None, window_size, cx);
@@ -164,8 +171,13 @@ fn main() {
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }
-                        Component::Settings(model) => {
-                            let view = cx.new(|cx| SettingsView::new(model, cx));
+                        Component::Settings(model, query) => {
+                            let model = cx.new(|_| model);
+                            let view = cx.new(|cx| {
+                                let mut view = SettingsView::new(model, window, cx);
+                                view.set_query(query, window, cx);
+                                view
+                            });
                             cx.new(|cx| Root::new(view, window, cx))
                         }
                         Component::Preview(preview) => {

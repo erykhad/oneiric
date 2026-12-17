@@ -35,13 +35,14 @@ use gpui_component::button::Button;
 use gpui_component::input::Input;
 
 /// Selectors of the thread list's and the settings window's elements.
-/// Rows are `thread-row-<id>`; log level options `log-level-<level>`.
+/// Rows are `thread-row-<id>`; log level options `log-level-<level>`;
+/// settings sections `settings-section-<id>`; Reset `settings-reset-<key>`.
 pub mod selector {
     pub const COMPOSER_INPUT: &str = "composer-input";
     pub const NEW_THREAD_BUTTON: &str = "new-thread-button";
     pub const STATUS_LINE: &str = "status-line";
     pub const SETTINGS_BUTTON: &str = "settings-button";
-    pub const SETTINGS_CLOSE: &str = "settings-close";
+    pub const SETTINGS_SEARCH: &str = "settings-search";
     pub const SETTINGS_STATUS: &str = "settings-status";
     pub const SETTINGS_PROBLEMS: &str = "settings-problems";
     pub const SETTINGS_NOTICE: &str = "settings-notice";
@@ -53,6 +54,16 @@ pub mod selector {
     /// The log level option for `level`, as the settings file spells it.
     pub fn log_level_option(level: &str) -> String {
         format!("log-level-{level}")
+    }
+
+    /// A section in the settings window's sidebar.
+    pub fn settings_section(id: &str) -> String {
+        format!("settings-section-{id}")
+    }
+
+    /// The Reset button of the setting at dotted `key`.
+    pub fn settings_reset(key: &str) -> String {
+        format!("settings-reset-{key}")
     }
 }
 

@@ -268,11 +268,18 @@ async fn serve(
                 let origin = submission.origin();
                 let sent = match submission {
                     Submission::Command(_, command) => client.send_command(command, origin).await,
-                    Submission::Setting(_, write) => {
-                        client
-                            .send_setting(&write.key, write.value, write.expected_version, origin)
-                            .await
-                    }
+                    Submission::Setting(_, write) => match write.value {
+                        Some(value) => {
+                            client
+                                .send_setting(&write.key, value, write.expected_version, origin)
+                                .await
+                        }
+                        None => {
+                            client
+                                .reset_setting(&write.key, write.expected_version, origin)
+                                .await
+                        }
+                    },
                 };
                 if let Err(err) = sent {
                     // The frame may have gone out before the send failed:
