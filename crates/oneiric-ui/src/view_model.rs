@@ -6,7 +6,6 @@
 
 mod workspace;
 
-pub use oneiric_protocol::{ProjectId, ThreadId};
 pub use workspace::{
     Banner, Center, Group, NO_PROJECT, ProjectRow, Selection, SidebarEntry, SidebarFooter,
     ThreadRow, WorkspaceModel,

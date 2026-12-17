@@ -42,7 +42,9 @@ use gpui_component::input::Input;
 /// its override note `settings-overridden-<key>`; sections are
 /// `settings-section-<id>`.
 pub mod selector {
-    use crate::view_model::{Group, ThreadId};
+    use oneiric_protocol::ThreadId;
+
+    use crate::view_model::Group;
 
     pub const COMPOSER_INPUT: &str = "composer-input";
     pub const NEW_THREAD_BUTTON: &str = "new-thread-button";

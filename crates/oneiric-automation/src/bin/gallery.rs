@@ -25,10 +25,9 @@ use gpui::{
 };
 use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
+use oneiric_protocol::{ProjectId, ThreadId};
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingsModel};
-use oneiric_ui::view_model::{
-    CommandOutcome, ConnectionStatus, Group, ProjectId, ThreadId, WorkspaceModel,
-};
+use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, Group, WorkspaceModel};
 use oneiric_ui::views::WorkspaceView;
 use oneiric_ui::views::settings::{SETTINGS_WINDOW, SettingsView};
 use std::path::PathBuf;

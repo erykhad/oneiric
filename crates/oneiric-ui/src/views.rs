@@ -34,7 +34,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::DropdownMenu as _;
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::{Icon, IconName};
-use oneiric_protocol::{WireCommand, WireMachine, WireProject, WireThread};
+use oneiric_protocol::{ThreadId, WireCommand, WireMachine, WireProject, WireThread};
 
 use self::settings::OpenSettings;
 use crate::components::{
@@ -47,7 +47,7 @@ use crate::theme::{
 };
 use crate::view_model::{
     Center, CommandOutcome, ConnectionStatus, Group, NO_PROJECT, SidebarEntry, SubmissionId,
-    ThreadId, WorkspaceModel,
+    WorkspaceModel,
 };
 
 /// What the workspace asks of its owner. Views never talk to the daemon:
