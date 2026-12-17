@@ -423,12 +423,18 @@ impl WorkspaceModel {
         const FINAL: &str = "This cannot be undone.";
         match target {
             Target::Thread(id) => {
-                let thread = self.threads.iter().find(|thread| thread.id == id)?;
+                let thread = self.thread(id)?;
+                // What stays: the project it is in, if any.
+                let stays = thread
+                    .project_id
+                    .and_then(|project| self.project(project))
+                    .map(|project| format!("; the project \u{201c}{}\u{201d} stays", project.name))
+                    .unwrap_or_default();
                 Some(DeletePrompt {
                     target,
                     title: "Delete this thread?".into(),
                     body: format!(
-                        "\u{201c}{}\u{201d} and its history will be deleted. {FINAL}",
+                        "\u{201c}{}\u{201d} and its history will be deleted{stays}. {FINAL}",
                         thread.title
                     ),
                     confirm: "Delete thread".into(),
@@ -1536,6 +1542,15 @@ mod tests {
                 confirm: "Delete thread".into(),
                 thread_ids: vec![],
             })
+        );
+        // A thread in a project says its project stays.
+        assert_eq!(
+            model
+                .delete_prompt(Target::Thread(ThreadId::new(2)))
+                .unwrap()
+                .body,
+            "\u{201c}Read how the sidebar groups threads\u{201d} and its history will be \
+             deleted; the project \u{201c}the-zed\u{201d} stays. This cannot be undone."
         );
         let prompt = model
             .delete_prompt(Target::Project(ProjectId::new(1)))

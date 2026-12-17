@@ -16,7 +16,7 @@
 //!   listed under one "Archived" row at the bottom, closed until clicked.
 //!   Its last item deletes it, after a dialog that says what goes and what
 //!   stays ([`crate::view_model::DeletePrompt`]), as Del ([`Delete`]) does
-//!   for what is selected.
+//!   for the selected thread.
 //!   While it is collapsed, the centre's toolbar starts with the button
 //!   that expands it.
 //! - Centre: the selected thread, or a draft of a new thread with the
@@ -56,7 +56,7 @@ use crate::theme::{
     StyledTypography as _, TextSize,
 };
 use crate::view_model::{
-    Center, CommandOutcome, ConnectionStatus, DeletePrompt, Group, NO_PROJECT, Restore,
+    Center, CommandOutcome, ConnectionStatus, DeletePrompt, Group, NO_PROJECT, Restore, Selection,
     SidebarEntry, SubmissionId, Target, WorkspaceModel,
 };
 
@@ -443,11 +443,12 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Del: delete what is selected, if anything that can be is, after
-    /// asking.
+    /// Del: delete the selected thread, after asking. A project is
+    /// deleted only from its menu: Del while writing a new thread in it
+    /// does nothing.
     fn delete_selected(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(target) = self.model.selected_target() {
-            self.confirm_delete(target, window, cx);
+        if let Selection::Thread(id) = self.model.selection() {
+            self.confirm_delete(Target::Thread(id), window, cx);
         }
     }
 
@@ -906,7 +907,10 @@ fn row_menu(
         .separator()
         .item(
             PopupMenuItem::new(delete_item)
-                .action(Box::new(Delete))
+                // Del deletes the selected thread, so it shows only there.
+                .when(selected && matches!(target, Target::Thread(_)), |item| {
+                    item.action(Box::new(Delete))
+                })
                 .danger()
                 .on_click(move |_, window, cx| {
                     let _ = delete.update(cx, |this, cx| this.confirm_delete(target, window, cx));

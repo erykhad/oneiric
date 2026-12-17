@@ -133,7 +133,7 @@ rename that does not go through opens again with what was typed, unless
 another rename is open by then. The same menu archives or unarchives the row;
 archived projects (with their threads) and threads are listed under one
 "Archived" row at the bottom of the sidebar, closed until clicked. Its
-last item, or Del on what is selected, deletes the row after a dialog that
+last item, or Del on the selected thread, deletes the row after a dialog that
 says what goes and what stays (focus starts on Cancel, so Enter never
 deletes); a project's delete names the threads the dialog counted, and
 the daemon refuses it if the project has others by then.

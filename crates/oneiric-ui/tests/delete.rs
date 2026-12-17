@@ -153,3 +153,33 @@ fn tab_then_enter_deletes(cx: &mut TestAppContext) {
     );
     assert!(!dialog_open(cx));
 }
+
+/// Del deletes the selected thread only: with a new thread being written
+/// in a project, it does nothing (the project's menu still deletes it).
+#[gpui::test]
+fn del_on_a_draft_deletes_nothing(cx: &mut TestAppContext) {
+    let (_view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_projects());
+    click(
+        cx,
+        named(selector::new_thread_in(
+            oneiric_ui::view_model::Group::Project(ProjectId::new(1)),
+        )),
+    );
+    // The composer has focus and takes Del itself; give the workspace focus.
+    click(
+        cx,
+        named(selector::group_row(oneiric_ui::view_model::Group::Project(
+            ProjectId::new(2),
+        ))),
+    );
+    click(
+        cx,
+        named(selector::group_row(oneiric_ui::view_model::Group::Project(
+            ProjectId::new(2),
+        ))),
+    );
+    cx.simulate_keystrokes("delete");
+    cx.run_until_parked();
+    assert!(!dialog_open(cx));
+    assert!(recorder.sent().is_empty());
+}
