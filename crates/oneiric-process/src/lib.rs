@@ -638,9 +638,9 @@ mod tests {
 
     #[test]
     fn a_daemon_takes_no_environment_changes() {
-        let err = sleeper(1).env("A", "B").start();
-        assert!(err.is_ok(), "a background process takes them");
-        err.unwrap().kill().unwrap();
+        let started = sleeper(1).env("A", "B").start();
+        assert!(started.is_ok(), "a background process takes them");
+        started.unwrap().kill().unwrap();
         let program = if cfg!(windows) { "ping" } else { "sleep" };
         let err = Spawn::daemon(program).env_remove("A").start().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);

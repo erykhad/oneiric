@@ -16,7 +16,7 @@ use oneiric_ui::elements::frame_root;
 use oneiric_ui::view_model::settings::SettingsModel;
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, ThreadListModel};
 use oneiric_ui::views::settings::{
-    SETTINGS_WINDOW, SETTINGS_WINDOW_MIN, SettingsEvent, SettingsView, TITLE, write_outcome,
+    self, SETTINGS_WINDOW, SETTINGS_WINDOW_MIN, SettingsEvent, SettingsView, TITLE, write_outcome,
 };
 use oneiric_ui::views::{ThreadListEvent, ThreadListView};
 
@@ -31,9 +31,11 @@ pub const OPEN_SETTINGS_KEY: &str = if cfg!(target_os = "macos") {
     "ctrl-,"
 };
 
-/// Bind the app's keys: [`OPEN_SETTINGS_KEY`] opens the settings.
+/// Bind the app's keys: [`OPEN_SETTINGS_KEY`] opens the settings, and the
+/// settings window's own ([`settings::key_bindings`]).
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(OPEN_SETTINGS_KEY, OpenSettings, None)]);
+    cx.bind_keys(settings::key_bindings());
 }
 
 /// The open settings window.

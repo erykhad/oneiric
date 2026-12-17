@@ -95,13 +95,26 @@ pub enum Problem {
     Invalid { key: String, message: String },
     /// The file is read once and changes need a restart.
     NotWatched(String),
+    /// A change left the file unusable (the problem inside, `Unreadable`
+    /// or `Syntax`): the settings it last had are kept, not the defaults.
+    KeptLastGood(Box<Problem>),
 }
 
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unreadable(message) => write!(f, "cannot read the file: {message}"),
+            Self::Unreadable(message) => {
+                write!(f, "cannot read the file: {message}; using every default")
+            }
             Self::Syntax(message) => write!(f, "{message}; using every default"),
+            Self::KeptLastGood(inner) => {
+                let what = match &**inner {
+                    Self::Unreadable(message) => format!("cannot read the file: {message}"),
+                    Self::Syntax(message) => message.clone(),
+                    other => other.to_string(),
+                };
+                write!(f, "{what}; keeping the settings it last had")
+            }
             Self::Invalid { key, message } => write!(f, "`{key}`: {message}; using its default"),
             Self::NotWatched(message) => {
                 write!(f, "{message}; changes take effect at the next start")
@@ -123,11 +136,22 @@ pub fn load(path: &Path) -> Loaded {
     }
 }
 
-/// Turn the text of a settings file into settings and problems.
+/// Turn the text of a settings file into settings and problems. A leading
+/// byte order mark (Notepad's "UTF-8 with BOM") is not part of the JSON; the
+/// version is of the text as it is.
 pub fn parse(text: &str) -> Loaded {
     Loaded {
         version: version(text),
-        ..interpret(text)
+        ..interpret(without_bom(text).1)
+    }
+}
+
+/// `text` split into its byte order mark, if it starts with one, and the
+/// rest.
+pub(crate) fn without_bom(text: &str) -> (&str, &str) {
+    match text.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", text),
     }
 }
 
@@ -266,6 +290,13 @@ mod tests {
             assert_eq!(loaded.settings, Settings::default(), "{text:?}");
             assert_eq!(loaded.problems, [], "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_part_of_the_json() {
+        let loaded = parse("\u{feff}{ \"log\": { \"level\": \"debug\" } }");
+        assert_eq!(loaded.problems, []);
+        assert_eq!(level(&loaded), LogLevel::Debug);
     }
 
     #[test]

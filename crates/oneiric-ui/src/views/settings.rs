@@ -8,8 +8,8 @@
 
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
-    KeyDownEvent, ParentElement, Pixels, Render, Role, SharedString, Size, Styled, Subscription,
-    Window, WindowControlArea, div, prelude::*, px,
+    KeyBinding, ParentElement, Pixels, Render, Role, SharedString, Size, Styled, Subscription,
+    Window, WindowControlArea, actions, div, prelude::*, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -21,7 +21,7 @@ use crate::theme::{
     StyledTypography as _, TextSize,
 };
 use crate::view_model::settings::{
-    Control, LevelOption, Page, Row, SECTIONS, Scope, SectionItem, SettingWrite, SettingsModel,
+    LevelOption, Page, Row, RowControl, SECTIONS, Scope, SectionItem, SettingWrite, SettingsModel,
 };
 use crate::view_model::{CommandOutcome, SubmissionId};
 
@@ -40,6 +40,25 @@ pub enum SettingsEvent {
 }
 
 pub const TITLE: &str = "Settings";
+
+actions!(settings, [CloseSettings, FocusSearch]);
+
+/// The key context of the settings window, for its bindings.
+pub const KEY_CONTEXT: &str = "SettingsWindow";
+
+/// The settings window's keys: Esc closes it, `Ctrl+F` (`Cmd+F` on macOS)
+/// goes to the search box.
+pub fn key_bindings() -> Vec<KeyBinding> {
+    let find = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    };
+    vec![
+        KeyBinding::new("escape", CloseSettings, Some(KEY_CONTEXT)),
+        KeyBinding::new(find, FocusSearch, Some(KEY_CONTEXT)),
+    ]
+}
 
 /// The window's size when it opens, and the smallest it can be made.
 pub const SETTINGS_WINDOW: Size<Pixels> = Size {
@@ -134,15 +153,9 @@ impl SettingsView {
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let keystroke = &event.keystroke;
-        let command = keystroke.modifiers.control || keystroke.modifiers.platform;
-        if keystroke.key == "escape" {
-            cx.emit(SettingsEvent::Close);
-        } else if command && keystroke.key == "f" {
-            let focus = self.search.read(cx).focus_handle(cx);
-            window.focus(&focus, cx);
-        }
+    fn focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.search.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
     }
 
     fn title_bar(&self, colors: &OneiricColors, cx: &App) -> impl IntoElement {
@@ -394,8 +407,8 @@ impl SettingsView {
                     .text_color(colors.text_gutter)
                     .child(key),
             );
-        let control = match row.def.control {
-            Control::LogLevel => self.segmented(&row.options, row.enabled, colors, cx),
+        let control = match &row.control {
+            RowControl::LogLevel(options) => self.segmented(options, row.enabled, colors, cx),
         };
         let reset_selector = selector::settings_reset(key);
         let controls = div()
@@ -593,7 +606,9 @@ impl Render for SettingsView {
         let content = self.content(&colors, &query, cx);
         div()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key_down))
+            .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(|_, _: &CloseSettings, _, cx| cx.emit(SettingsEvent::Close)))
+            .on_action(cx.listener(Self::focus_search))
             .size_full()
             .flex()
             .flex_col()

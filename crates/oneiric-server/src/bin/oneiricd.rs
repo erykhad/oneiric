@@ -34,7 +34,7 @@
 //! logged as a warning.
 //!
 //! With `--log-file` the daemon writes its log there (appending) instead of
-//! to stderr; the updater starts daemons that way, with no inherited
+//! to stdout; the updater starts daemons that way, with no inherited
 //! handles at all.
 
 use std::fs::OpenOptions;
@@ -73,7 +73,7 @@ struct Args {
     /// directory for an installed build, `.dev` for a development build]
     #[arg(long = flag::CONFIG_DIR, value_name = "DIR")]
     config_dir: Option<PathBuf>,
-    /// Append the log to this file instead of writing it to stderr.
+    /// Append the log to this file instead of writing it to stdout.
     #[arg(long = flag::LOG_FILE, value_name = "FILE")]
     log_file: Option<PathBuf>,
     /// Run as the trial of an update, reporting readiness in this directory.
@@ -209,6 +209,8 @@ fn settings_changed(loaded: &Loaded, file: &Path, log: &LogLevelControl) {
 /// Follow the settings file for as long as the daemon runs.
 fn follow_settings(settings: &Watched, file: PathBuf, log: LogLevelControl) {
     let mut changes = settings.subscribe();
+    // What there is now was acted on at start.
+    changes.mark_unchanged();
     tokio::spawn(async move {
         while changes.changed().await.is_ok() {
             let loaded = changes.borrow_and_update().clone();

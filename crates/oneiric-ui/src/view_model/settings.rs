@@ -105,9 +105,15 @@ pub struct Row {
     pub section: Option<&'static str>,
     /// The settings file sets it (it can be reset).
     pub modified: bool,
-    pub options: [LevelOption; 5],
+    pub control: RowControl,
     /// It can be changed now.
     pub enabled: bool,
+}
+
+/// A row's control with what it shows, by [`Control`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowControl {
+    LogLevel([LevelOption; 5]),
 }
 
 /// What the window's content shows.
@@ -304,8 +310,15 @@ impl SettingsModel {
     }
 
     fn row(&self, def: SettingDef, section: Option<&'static str>) -> Row {
-        let current = match def.control {
-            Control::LogLevel => self.log_level(),
+        let control = match def.control {
+            Control::LogLevel => {
+                let current = self.log_level();
+                RowControl::LogLevel(LOG_LEVELS.map(|(level, label)| LevelOption {
+                    level,
+                    label,
+                    selected: current == Some(level),
+                }))
+            }
         };
         Row {
             def,
@@ -314,11 +327,7 @@ impl SettingsModel {
                 .shown
                 .as_ref()
                 .is_some_and(|shown| shown.set_in_file.iter().any(|key| key == def.key)),
-            options: LOG_LEVELS.map(|(level, label)| LevelOption {
-                level,
-                label,
-                selected: current == Some(level),
-            }),
+            control,
             enabled: self.can_change(),
         }
     }
@@ -399,12 +408,57 @@ impl SettingsModel {
 mod tests {
     use super::*;
 
+    fn options(row: &Row) -> [LevelOption; 5] {
+        let RowControl::LogLevel(options) = row.control.clone();
+        options
+    }
+
     fn selected(row: &Row) -> Vec<LogLevel> {
-        row.options
+        options(row)
             .iter()
             .filter(|option| option.selected)
             .map(|option| option.level)
             .collect()
+    }
+
+    /// The `x-oneiric-scope` the protocol's schema gives the setting at
+    /// dotted `key`, following `$ref`s into `$defs`.
+    fn schema_scope(key: &str) -> Option<String> {
+        let schema = oneiric_protocol::settings::json_schema();
+        let resolve = |node: &serde_json::Value| -> serde_json::Value {
+            match node.get("$ref").and_then(|r| r.as_str()) {
+                Some(reference) => {
+                    let name = reference.trim_start_matches("#/$defs/");
+                    schema["$defs"][name].clone()
+                }
+                None => node.clone(),
+            }
+        };
+        let mut node = schema.clone();
+        let mut leaf = serde_json::Value::Null;
+        for name in key.split('.') {
+            leaf = resolve(&node)["properties"][name].clone();
+            node = leaf.clone();
+        }
+        leaf.get("x-oneiric-scope")
+            .and_then(|scope| scope.as_str())
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn every_setting_has_the_scope_its_schema_gives_it() {
+        for def in SECTIONS.iter().flat_map(|section| section.settings) {
+            let expected = match def.scope {
+                Scope::Machine => "machine",
+                Scope::User => "user",
+            };
+            assert_eq!(
+                schema_scope(def.key).as_deref(),
+                Some(expected),
+                "{}",
+                def.key
+            );
+        }
     }
 
     fn log_row(model: &SettingsModel) -> Row {
@@ -434,7 +488,7 @@ mod tests {
         let model = SettingsModel::fixture(LogLevel::Debug, Vec::new());
         let row = log_row(&model);
         assert_eq!(selected(&row), [LogLevel::Debug]);
-        let labels: Vec<_> = row.options.iter().map(|option| option.label).collect();
+        let labels: Vec<_> = options(&row).iter().map(|option| option.label).collect();
         assert_eq!(labels, ["Error", "Warn", "Info", "Debug", "Trace"]);
         assert!(row.modified);
         assert!(row.enabled);

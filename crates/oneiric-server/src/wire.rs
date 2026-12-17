@@ -53,7 +53,10 @@ pub(crate) fn settings(loaded: &Loaded) -> ServerMessage {
 fn problem(problem: &Problem) -> SettingsProblem {
     let key = match problem {
         Problem::Invalid { key, .. } => Some(key.clone()),
-        Problem::Unreadable(_) | Problem::Syntax(_) | Problem::NotWatched(_) => None,
+        Problem::Unreadable(_)
+        | Problem::Syntax(_)
+        | Problem::NotWatched(_)
+        | Problem::KeptLastGood(_) => None,
     };
     SettingsProblem {
         key,

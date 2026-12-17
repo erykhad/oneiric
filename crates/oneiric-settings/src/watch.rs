@@ -6,7 +6,7 @@
 //! several events; they are taken as one change.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
@@ -33,7 +33,7 @@ impl Watched {
         let (tx, current) = watch::channel(load(&path));
         let tx = Arc::new(tx);
         let writer = SettingsWriter::new(path.clone(), Arc::clone(&tx));
-        let watcher = match watch_file(path, Arc::clone(&tx)) {
+        let watcher = match watch_file(path, Arc::clone(&tx), writer.lock()) {
             Ok(watcher) => Some(watcher),
             Err(err) => {
                 tx.send_modify(|loaded| loaded.problems.push(Problem::NotWatched(err)));
@@ -76,6 +76,11 @@ pub fn reload(previous: &Loaded, fresh: Loaded) -> Loaded {
         Loaded {
             settings: previous.settings.clone(),
             set_in_file: previous.set_in_file.clone(),
+            problems: fresh
+                .problems
+                .into_iter()
+                .map(|problem| Problem::KeptLastGood(Box::new(problem)))
+                .collect(),
             ..fresh
         }
     } else {
@@ -91,7 +96,11 @@ pub fn reload(previous: &Loaded, fresh: Loaded) -> Loaded {
     next
 }
 
-fn watch_file(path: PathBuf, tx: Arc<watch::Sender<Loaded>>) -> Result<RecommendedWatcher, String> {
+fn watch_file(
+    path: PathBuf,
+    tx: Arc<watch::Sender<Loaded>>,
+    lock: Arc<Mutex<()>>,
+) -> Result<RecommendedWatcher, String> {
     let dir = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
         _ => PathBuf::from("."),
@@ -119,24 +128,31 @@ fn watch_file(path: PathBuf, tx: Arc<watch::Sender<Loaded>>) -> Result<Recommend
         .map_err(|err| format!("cannot watch {}: {err}", dir.display()))?;
     std::thread::Builder::new()
         .name("settings-watch".into())
-        .spawn(move || follow(&path, &events, &tx))
+        .spawn(move || follow(&path, &events, &tx, &lock))
         .map_err(|err| format!("cannot start watching: {err}"))?;
     Ok(watcher)
 }
 
 /// Read the file again after each burst of events, until the watcher is
-/// dropped.
-fn follow(path: &Path, events: &mpsc::Receiver<()>, tx: &watch::Sender<Loaded>) {
+/// dropped. It reads and publishes under the writer's `lock`, so a read
+/// taken before a write is never published after it.
+fn follow(path: &Path, events: &mpsc::Receiver<()>, tx: &watch::Sender<Loaded>, lock: &Mutex<()>) {
     while events.recv().is_ok() {
         while events.recv_timeout(SETTLE).is_ok() {}
-        let fresh = load(path);
-        tx.send_if_modified(|current| {
-            let next = reload(current, fresh);
-            let changed = *current != next;
-            *current = next;
-            changed
-        });
+        let _no_write_meanwhile = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        publish(tx, load(path));
     }
+}
+
+/// Tell watchers the file now reads as `fresh`, if that changes what they
+/// see.
+pub(crate) fn publish(tx: &watch::Sender<Loaded>, fresh: Loaded) {
+    tx.send_if_modified(|current| {
+        let next = reload(current, fresh);
+        let changed = *current != next;
+        *current = next;
+        changed
+    });
 }
 
 #[cfg(test)]
@@ -160,7 +176,14 @@ mod tests {
         let broken = reload(&good, parse(r#"{ "log": "#));
         assert_eq!(broken.settings, debug());
         assert_eq!(broken.set_in_file, ["log.level"]);
-        assert!(matches!(&broken.problems[..], [Problem::Syntax(_)]));
+        let [problem @ Problem::KeptLastGood(inner)] = &broken.problems[..] else {
+            panic!("{:?}", broken.problems);
+        };
+        assert!(matches!(**inner, Problem::Syntax(_)));
+        // Says what the daemon does: not "using every default".
+        let said = problem.to_string();
+        assert!(said.contains("keeping the settings it last had"), "{said}");
+        assert!(!said.contains("every default"), "{said}");
 
         let unreadable = Loaded {
             problems: vec![Problem::Unreadable("denied".into())],

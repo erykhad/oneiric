@@ -14,7 +14,10 @@ use oneiric_protocol::settings::Settings;
 use serde_json::Value;
 use tokio::sync::watch;
 
-use crate::{Loaded, Problem, jsonc, parse, reload};
+use crate::watch::publish;
+use crate::{Loaded, Problem, jsonc, parse, without_bom};
+
+const NOT_AN_OBJECT: &str = "the file must hold one JSON object";
 
 /// Why a setting was not written. The file is unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +64,11 @@ pub struct SettingsWriter {
 }
 
 impl SettingsWriter {
+    /// The lock writes take, which the file watcher takes too.
+    pub(crate) fn lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.lock)
+    }
+
     pub(crate) fn new(path: PathBuf, current: Arc<watch::Sender<Loaded>>) -> Self {
         Self {
             path,
@@ -109,12 +117,23 @@ impl SettingsWriter {
             Err(err) => return Err(WriteError::Io(format!("reading the settings file: {err}"))),
         };
         if expected_version.is_some_and(|expected| expected != version) {
+            // Make sure watchers have the file as it is, so reading again
+            // and retrying works even if the watcher missed the change.
+            let fresh = if version.is_empty() {
+                Loaded::default()
+            } else {
+                parse(&text)
+            };
+            publish(&self.current, fresh);
             return Err(WriteError::Conflict);
         }
-        let edited = edit(&text)?;
-        if edited == text {
+        // A byte order mark stays as it was, outside what is edited.
+        let (bom, body) = without_bom(&text);
+        let edited = edit(body)?;
+        if edited == body {
             return Ok(());
         }
+        let edited = format!("{bom}{edited}");
         if let Some(dir) = self.path.parent()
             && !dir.as_os_str().is_empty()
         {
@@ -125,13 +144,7 @@ impl SettingsWriter {
             .map_err(|err| WriteError::Io(format!("writing the settings file: {err}")))?;
         // Tell watchers now rather than when the file watcher notices; it
         // will then find nothing new.
-        let fresh = parse(&edited);
-        self.current.send_if_modified(|current| {
-            let next = reload(current, fresh);
-            let changed = *current != next;
-            *current = next;
-            changed
-        });
+        publish(&self.current, parse(&edited));
         Ok(())
     }
 }
@@ -148,7 +161,11 @@ fn edit(text: &str, key: &str, value: &Value) -> Result<String, WriteError> {
     let Some((name, groups)) = path.split_last() else {
         return Err(WriteError::UnknownKey(key.to_owned()));
     };
-    let mut object = root.object_value_or_set();
+    // Never replace what the file holds when it is not an object: reading
+    // it reports it, and it must be fixed by hand.
+    let Some(mut object) = root.object_value_or_create() else {
+        return Err(WriteError::Unusable(NOT_AN_OBJECT.to_owned()));
+    };
     for group in groups {
         object = object.object_value_or_set(group);
     }
@@ -193,7 +210,10 @@ fn remove_setting(text: &str, key: &str) -> Result<String, WriteError> {
         return Err(WriteError::UnknownKey(key.to_owned()));
     };
     let Some(mut object) = root.object_value() else {
-        return Ok(text.to_owned());
+        return match root.value() {
+            None => Ok(text.to_owned()),
+            Some(_) => Err(WriteError::Unusable(NOT_AN_OBJECT.to_owned())),
+        };
     };
     // Each group's property, outermost first, to drop the ones left empty.
     let mut group_props = Vec::new();
@@ -377,6 +397,49 @@ mod tests {
             Err(WriteError::Unusable(_))
         ));
         assert_eq!(f.text(), r#"{ "log": "#);
+    }
+
+    #[test]
+    fn a_file_that_is_not_an_object_is_left_alone() {
+        let text = r#"[ { "log": { "level": "debug" } } ]"#;
+        let f = fixture(Some(text));
+        assert!(matches!(
+            f.writer.set("log.level", &json!("trace"), None),
+            Err(WriteError::Unusable(_))
+        ));
+        assert!(matches!(
+            f.writer.reset("log.level", None),
+            Err(WriteError::Unusable(_))
+        ));
+        assert_eq!(f.text(), text);
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_kept() {
+        let f = fixture(Some("\u{feff}{ \"log\": { \"level\": \"debug\" } }"));
+        f.writer.set("log.level", &json!("trace"), None).unwrap();
+        let text = f.text();
+        assert!(text.starts_with('\u{feff}'), "{text:?}");
+        assert_eq!(parse(&text).settings.log.level, LogLevel::Trace);
+        f.writer.reset("log.level", None).unwrap();
+        assert!(f.text().starts_with('\u{feff}'));
+    }
+
+    #[test]
+    fn a_conflict_brings_watchers_up_to_date() {
+        let f = fixture(Some(r#"{ "log": { "level": "debug" } }"#));
+        // Changed behind the watcher's back (none runs in this fixture).
+        std::fs::write(&f.path, r#"{ "log": { "level": "error" } }"#).unwrap();
+        let seen = f.current.borrow().version.clone();
+        assert_eq!(
+            f.writer.set("log.level", &json!("trace"), Some(&seen)),
+            Err(WriteError::Conflict)
+        );
+        let now = f.current.borrow().clone();
+        assert_eq!(now.settings.log.level, LogLevel::Error);
+        f.writer
+            .set("log.level", &json!("trace"), Some(&now.version))
+            .unwrap();
     }
 
     #[test]
