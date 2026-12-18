@@ -57,6 +57,10 @@ fn enter_in_the_composer_creates_the_thread(cx: &mut TestAppContext) {
 
     wait_until(cx, &view, "the new row", |view| has_row(view, "Ship it"));
     assert_eq!(daemon.threads().len(), 1);
+    // The draft turns into the thread it created.
+    wait_until(cx, &view, "the new thread selected", |view| {
+        view.model().selected_thread() == Some(ThreadId::new(1))
+    });
 }
 
 #[gpui::test]
@@ -145,10 +149,12 @@ fn renaming_a_project_in_its_row_renames_it_in_the_daemon(cx: &mut TestAppContex
     assert_eq!(cx.update(|_, cx| view.read(cx).model().renaming()), None);
 }
 
-/// Archiving a thread from its menu moves it under "Archived" once the
-/// daemon has archived it; unarchiving brings it back to its group.
+/// Archiving a thread from its menu moves it into the archive the
+/// sidebar footer's clock shows, once the daemon has archived it;
+/// unarchiving brings it back to its group, and the emptied archive
+/// gives way to the projects.
 #[gpui::test]
-fn archiving_a_thread_moves_it_under_archived(cx: &mut TestAppContext) {
+fn archiving_a_thread_moves_it_into_the_archive(cx: &mut TestAppContext) {
     let daemon = Daemon::start();
     let (view, cx) = open_app(cx, &daemon);
     click(cx, selector::COMPOSER_INPUT);
@@ -166,9 +172,9 @@ fn archiving_a_thread_moves_it_under_archived(cx: &mut TestAppContext) {
     });
     assert!(
         cx.debug_bounds("thread-row-1").is_none(),
-        "hidden until opened"
+        "hidden until the archive is shown"
     );
-    click(cx, selector::ARCHIVED_ROW);
+    click(cx, selector::ARCHIVED_BUTTON);
     assert!(cx.debug_bounds("thread-row-1").is_some());
     assert!(daemon.threads()[0].archived_at_ms.is_some());
 
@@ -180,7 +186,42 @@ fn archiving_a_thread_moves_it_under_archived(cx: &mut TestAppContext) {
     wait_until(cx, &view, "the unarchived row", |view| {
         !view.model().threads()[0].archived
     });
-    assert!(cx.debug_bounds(selector::ARCHIVED_ROW).is_none());
+    assert!(cx.debug_bounds("thread-row-1").is_some());
+    assert!(!cx.update(|_, cx| view.read(cx).model().archived_open()));
+}
+
+/// Clicking an archived thread in the archive unarchives it in the daemon
+/// and opens it in the projects, selected.
+#[gpui::test]
+fn clicking_an_archived_thread_unarchives_and_opens_it(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let (view, cx) = open_app(cx, &daemon);
+    click(cx, selector::COMPOSER_INPUT);
+    cx.simulate_input("Old idea");
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &view, "the new row", |view| has_row(view, "Old idea"));
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.archive(Target::Thread(ThreadId::new(1)), cx)
+        })
+    });
+    wait_until(cx, &view, "the archived row", |view| {
+        view.model().threads()[0].archived
+    });
+    click(cx, selector::ARCHIVED_BUTTON);
+
+    click(cx, "thread-row-1");
+
+    wait_until(cx, &view, "the unarchived row", |view| {
+        !view.model().threads()[0].archived
+    });
+    assert!(daemon.threads()[0].archived_at_ms.is_none());
+    assert!(!cx.update(|_, cx| view.read(cx).model().archived_open()));
+    assert!(cx.debug_bounds("thread-row-1").is_some());
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).model().selected_thread()),
+        Some(ThreadId::new(1))
+    );
 }
 
 /// Deleting a project, once confirmed, deletes it and its threads in the

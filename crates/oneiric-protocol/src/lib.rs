@@ -126,8 +126,14 @@ pub enum ServerMessage {
         /// connected to.
         machine: WireMachine,
     },
-    /// The command was committed (or the setting written).
-    Accepted { request_id: u64 },
+    /// The command was committed (or the setting written). A
+    /// `create_thread` names the thread it created, so the client that
+    /// asked can open it.
+    Accepted {
+        request_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created_thread: Option<ThreadId>,
+    },
     /// The command broke a rule (an empty title, an unknown thread, a
     /// folder that is already a project) and nothing was committed, or the
     /// setting was refused and the file left as it was. `reason` is the

@@ -23,12 +23,16 @@ fn message(incoming: Incoming<()>) -> ServerMessage {
     }
 }
 
-async fn create_thread(daemon: &TestDaemon, title: &str) {
+/// Create a thread in no project; the reply names it.
+async fn create_thread(daemon: &TestDaemon, title: &str) -> ThreadId {
     let command = WireCommand::CreateThread {
         title: title.into(),
         project_id: None,
     };
-    assert_eq!(send(daemon, command).await, Reply::Accepted);
+    match send(daemon, command).await {
+        Reply::Created(id) => id,
+        reply => panic!("expected the created thread, got {reply:?}"),
+    }
 }
 
 /// Send `command` from a client of its own and return the daemon's reply.
@@ -72,8 +76,10 @@ async fn daemon_creates_a_thread_and_streams_its_row() {
     let mut accepted = false;
     while event.is_none() || !accepted {
         match client.next_message().await.unwrap() {
+            // The reply names the thread it created, so the client that
+            // asked can open it.
             Incoming::Reply((), reply) => {
-                assert_eq!(reply, Reply::Accepted);
+                assert_eq!(reply, Reply::Created(ThreadId::new(1)));
                 accepted = true;
             }
             Incoming::Message(message) => event = Some(message),
@@ -256,8 +262,11 @@ async fn daemon_keeps_projects_and_their_threads() {
         title: "Fix login".into(),
         project_id: Some(ProjectId::new(1)),
     };
-    assert_eq!(send(&daemon, thread).await, Reply::Accepted);
-    create_thread(&daemon, "loose").await;
+    assert_eq!(
+        send(&daemon, thread).await,
+        Reply::Created(ThreadId::new(1))
+    );
+    assert_eq!(create_thread(&daemon, "loose").await, ThreadId::new(2));
 
     // A folder is one project, and a thread needs a project that exists.
     let Reply::Rejected(reason) = send(&daemon, create_project()).await else {
@@ -398,7 +407,10 @@ async fn daemon_deletes_rows() {
         title: "in it".into(),
         project_id: Some(ProjectId::new(1)),
     };
-    assert_eq!(send(&daemon, in_project).await, Reply::Accepted);
+    assert_eq!(
+        send(&daemon, in_project).await,
+        Reply::Created(ThreadId::new(1))
+    );
     create_thread(&daemon, "loose").await;
     let (mut client, _) = Client::connect(&daemon.url(), "watcher", Resume::LiveOnly)
         .await

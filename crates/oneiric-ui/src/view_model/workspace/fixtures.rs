@@ -75,7 +75,7 @@ impl WorkspaceModel {
 
 impl WorkspaceModel {
     /// [`Self::fixture_with_projects`] with an archived project and an
-    /// archived thread, the "Archived" group open, for the gallery and
+    /// archived thread, the archive open, for the gallery and
     /// tests.
     pub fn fixture_with_archived() -> Self {
         let mut model = Self::fixture_with_projects();

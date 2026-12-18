@@ -228,15 +228,15 @@ impl AppView {
             Update::Disconnected(reason) => {
                 self.set_status(ConnectionStatus::Disconnected(reason), cx);
             }
-            Update::Snapshot { projects, threads } => self
-                .workspace
-                .update(cx, |view, cx| view.show_snapshot(&projects, &threads, cx)),
+            Update::Snapshot { projects, threads } => self.workspace.update(cx, |view, cx| {
+                view.show_snapshot(&projects, &threads, window, cx)
+            }),
             Update::ProjectUpserted(project) => self
                 .workspace
                 .update(cx, |view, cx| view.upsert_project(&project, cx)),
             Update::ThreadUpserted(thread) => self
                 .workspace
-                .update(cx, |view, cx| view.upsert_thread(&thread, cx)),
+                .update(cx, |view, cx| view.upsert_thread(&thread, window, cx)),
             Update::ProjectRemoved(id) => self
                 .workspace
                 .update(cx, |view, cx| view.remove_project(id, cx)),

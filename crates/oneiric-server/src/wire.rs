@@ -3,8 +3,8 @@
 //! [`WireThread`] rows and settings with their problems. The protocol crate
 //! knows nothing of the domain, and the domain nothing of the protocol.
 
-use oneiric_core::{Command, Project, ProjectId, Thread, ThreadId};
-use oneiric_engine::Change;
+use oneiric_core::{Command, Event, Project, ProjectId, Thread, ThreadId};
+use oneiric_engine::{Change, CommittedEvent};
 use oneiric_protocol::settings::{SettingOverride, SettingStatus};
 use oneiric_protocol::{
     self as protocol, ServerMessage, WireCommand, WireMachine, WireProject, WireThread,
@@ -88,6 +88,14 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
         created_at_ms: thread.created_at.as_millis(),
         archived_at_ms: thread.archived_at.map(|at| at.as_millis()),
     }
+}
+
+/// The thread a command's `events` created, if any, for its reply.
+pub(crate) fn created_thread(events: &[CommittedEvent]) -> Option<protocol::ThreadId> {
+    events.iter().find_map(|committed| match committed.event {
+        Event::ThreadCreated { thread_id, .. } => Some(thread_id_to_wire(thread_id)),
+        _ => None,
+    })
 }
 
 pub(crate) fn change(change: &Change) -> ServerMessage {

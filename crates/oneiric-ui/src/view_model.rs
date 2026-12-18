@@ -9,10 +9,12 @@ mod workspace;
 pub use workspace::{
     Account, Banner, Center, DELETE_THREAD_LABEL, DeletePrompt, FullScreenToggle, Group,
     NO_PROJECT, PaletteThread, ProjectRow, Restore, RightTab, RowMenu, Selection, SidebarBody,
-    SidebarEntry, Target, ThreadRow, WorkspaceModel,
+    SidebarEntry, SidebarHeader, Target, ThreadRow, WorkspaceModel,
 };
 
 pub mod settings;
+
+use oneiric_protocol::ThreadId;
 
 /// What a state means, as a colour role: the hue a view gives it. A
 /// view-model maps a daemon status to a `Tone` (it never works out the status
@@ -152,6 +154,9 @@ pub struct SubmissionId(pub u64);
 pub enum CommandOutcome {
     /// The daemon answered `accepted`.
     Accepted,
+    /// The daemon answered `accepted`, naming the thread the command
+    /// created.
+    Created(ThreadId),
     /// The daemon answered `rejected`, with its reason.
     Rejected(String),
     /// The daemon answered `failed`: nothing was committed.
@@ -183,7 +188,7 @@ impl CommandOutcome {
     /// command, which is nothing to report.
     pub(crate) fn problem(&self, subject: &str) -> Option<Problem<'_>> {
         let (tone, phrase, reason) = match self {
-            CommandOutcome::Accepted => return None,
+            CommandOutcome::Accepted | CommandOutcome::Created(_) => return None,
             CommandOutcome::Rejected(reason) => (Tone::Error, "rejected", reason),
             CommandOutcome::Failed(reason) => (Tone::Error, "failed", reason),
             CommandOutcome::NotSent(reason) => (Tone::Warning, "not sent", reason),

@@ -130,7 +130,7 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
     assert_eq!(
         outcomes,
         [
-            (SubmissionId(1), CommandOutcome::Accepted),
+            (SubmissionId(1), CommandOutcome::Created(ThreadId::new(1))),
             (
                 SubmissionId(2),
                 CommandOutcome::Rejected("thread title must not be empty".into())
@@ -263,7 +263,7 @@ async fn create_and_collect(connection: &mut connection::Connection, id: u64) ->
     let (mut accepted, mut ids) = (false, Vec::new());
     while !(accepted && !ids.is_empty()) {
         match next(&mut connection.updates).await {
-            Update::Outcome(SubmissionId(got), CommandOutcome::Accepted) if got == id => {
+            Update::Outcome(SubmissionId(got), CommandOutcome::Created(_)) if got == id => {
                 accepted = true;
             }
             Update::ThreadUpserted(thread) => ids.push(thread.thread_id),
@@ -347,6 +347,9 @@ async fn settings_arrive_and_a_write_is_answered_under_its_own_id() {
             _ => {}
         }
     }
-    assert_eq!(command, Some((SubmissionId(1), CommandOutcome::Accepted)));
+    assert_eq!(
+        command,
+        Some((SubmissionId(1), CommandOutcome::Created(ThreadId::new(1))))
+    );
     assert_eq!(setting, Some((SubmissionId(1), CommandOutcome::Accepted)));
 }

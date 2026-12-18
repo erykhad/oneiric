@@ -245,7 +245,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "The workspace's view-model as JSON: connection, status line, notice about the last command that did not go through, projects, threads (project_id null for none; each says whether it is archived), selection, whether the sidebar and the right pane are open, the sidebar's rows top to bottom (\"no_threads_in\" under a project without threads, the archived group as an \"archived\" count and \"collapsed\"), the rename in progress (the project or thread and the text in its field, null for none), and composer text. Current even while the window is minimised."
+        description = "The workspace's view-model as JSON: connection, status line, notice about the last command that did not go through, projects, threads (project_id null for none; each says whether it is archived), selection, whether the sidebar and the right pane are open, whether the sidebar shows the archive in place of the projects (\"archived_open\"), the sidebar's rows top to bottom (\"no_threads_in\" under a project without threads; while the archive is open, only what is archived), the rename in progress (the project or thread and the text in its field, null for none), and composer text. Current even while the window is minimised."
     )]
     async fn state(&self) -> Result<CallToolResult, ErrorData> {
         Ok(json_result(self.ask(Request::State).await))

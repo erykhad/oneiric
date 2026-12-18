@@ -46,8 +46,11 @@ other agent apps do it:
   brings back exactly the threads it hid. No thread can be started in an
   archived project.
 - Where archived rows are shown is the client's, as grouping is (ADR
-  0005): the desktop sidebar lists them under one "Archived" group at the
-  bottom, closed until opened.
+  0005): the desktop sidebar leaves them out of its list and shows them
+  in the projects' place while the clock in its footer is on, as Zed's
+  sidebar shows its thread history. Opening a thread from there unarchives
+  it, and its project first if that is archived (the thread cannot be
+  listed without it), as two commands the client sends in order.
 - Deleting is not reversible. `DeleteThread` and `DeleteProject` commit
   `ThreadDeleted` and `ProjectDeleted`, which take the row out of the
   projection; clients get `thread_removed` and `project_removed`, and a

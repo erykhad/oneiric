@@ -261,7 +261,10 @@ impl Connection {
                 command,
             }) => {
                 let reply = match self.engine.execute(wire::command(command)).await {
-                    Ok(_) => ServerMessage::Accepted { request_id },
+                    Ok(events) => ServerMessage::Accepted {
+                        request_id,
+                        created_thread: wire::created_thread(&events),
+                    },
                     Err(EngineError::Rejected(rule)) => ServerMessage::Rejected {
                         request_id,
                         reason: rule.to_string(),
@@ -357,7 +360,10 @@ fn write_reply(
     written: Result<Result<(), WriteError>, tokio::task::JoinError>,
 ) -> ServerMessage {
     match written {
-        Ok(Ok(())) => ServerMessage::Accepted { request_id },
+        Ok(Ok(())) => ServerMessage::Accepted {
+            request_id,
+            created_thread: None,
+        },
         Ok(Err(WriteError::Conflict)) => ServerMessage::Conflict { request_id },
         Ok(Err(err @ WriteError::Io(_))) => ServerMessage::Failed {
             request_id,

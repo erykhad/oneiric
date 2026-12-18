@@ -1,9 +1,11 @@
 //! The left sidebar's rows: a flat list (so it can be virtualized) of each
 //! project's header followed by its threads, then the threads in no project
 //! under a header of their own (Zed's sidebar flattens its project groups
-//! the same way), then what is archived under one "Archived" header.
-//! [`entries`] works them out from the rows the daemon sent and this
-//! window's own state ([`Shown`]); it keeps nothing.
+//! the same way). What is archived is not among them: the sidebar footer's
+//! clock swaps them for the archive's rows, as Zed's swaps its thread list
+//! for its history. [`entries`] and [`archived_entries`] work them out from
+//! the rows the daemon sent and this window's own state ([`Shown`]); they
+//! keep nothing.
 
 use std::collections::{HashMap, HashSet};
 
@@ -18,8 +20,8 @@ pub enum SidebarEntry {
     /// A group's header: its name, how many threads it has, whether they
     /// are hidden, whether the draft being written is for it, what its
     /// new-thread button is called, whether its name is being edited, and
-    /// whether the project is archived (it is then listed under
-    /// [`SidebarEntry::Archived`] and takes no new threads).
+    /// whether the project is archived (it is then listed in the archive
+    /// and takes no new threads).
     Group {
         group: Group,
         name: String,
@@ -31,10 +33,11 @@ pub enum SidebarEntry {
         archived: bool,
     },
     /// A thread in the group above it, whether its title is being edited,
-    /// whether it is archived, and, for an archived thread listed on its
-    /// own under [`SidebarEntry::Archived`], its project's name (or
-    /// [`NO_PROJECT`](super::NO_PROJECT)). Its row shows the agent that
-    /// runs it and when it was created ([`age`](crate::view_model::age)).
+    /// whether it is in the archive (archived, or in an archived project),
+    /// and, for an archived thread listed on its own there, its project's
+    /// name (or [`NO_PROJECT`](super::NO_PROJECT)). Its row shows the agent
+    /// that runs it and when it was created
+    /// ([`age`](crate::view_model::age)).
     ///
     /// Threads have no runs yet, so no agent: every thread shows Claude
     /// Code's mark, a placeholder until the daemon says which agent runs
@@ -53,10 +56,6 @@ pub enum SidebarEntry {
     /// Under an open project that has no threads (and is not archived):
     /// a quiet line that says so, as Zed's threads sidebar has it.
     NoThreads { group: Group },
-    /// The header of what is archived: how many projects and threads it
-    /// lists (a project counts once, with its threads), and whether they
-    /// are hidden. There is none while nothing is archived.
-    Archived { count: usize, collapsed: bool },
 }
 
 impl SidebarEntry {
@@ -72,7 +71,6 @@ impl SidebarEntry {
 pub(super) struct Shown<'a> {
     pub now_ms: u64,
     pub collapsed: &'a HashSet<Group>,
-    pub archived_open: bool,
     pub selection: Selection,
     pub renaming: Option<Target>,
 }
@@ -81,38 +79,18 @@ pub(super) struct Shown<'a> {
 ///
 /// - every project not archived (in the order given), with its threads
 ///   that are not archived (in the order given) unless it is collapsed;
-/// - the threads in no project that are not archived, if there are any;
-/// - if anything is archived, the "Archived" header and, while it is open,
-///   each archived project with all its threads, then each archived
-///   thread of a project that is not, with that project's name.
+/// - the threads in no project that are not archived, if there are any.
 pub(super) fn entries(
     projects: &[ProjectRow],
     threads: &[ThreadRow],
     shown: &Shown<'_>,
 ) -> Vec<SidebarEntry> {
-    let archived_project = |group: Group| {
-        group.project_id().is_some_and(|id| {
-            projects
-                .iter()
-                .any(|project| project.id == id && project.archived)
-        })
-    };
     let mut active: HashMap<Group, Vec<&ThreadRow>> = HashMap::new();
-    let mut in_archived_project: HashMap<Group, Vec<&ThreadRow>> = HashMap::new();
-    let mut archived_threads = Vec::new();
     for thread in threads {
-        let group = thread.group();
-        if archived_project(group) {
-            in_archived_project.entry(group).or_default().push(thread);
-        } else if thread.archived {
-            archived_threads.push(thread);
-        } else {
-            active.entry(group).or_default().push(thread);
+        if !thread.archived && !in_archived_project(projects, thread) {
+            active.entry(thread.group()).or_default().push(thread);
         }
     }
-    let name_of = |group: Group| group_name(projects, group);
-
-    let mut entries = Vec::with_capacity(projects.len() + threads.len() + 2);
     let groups = projects
         .iter()
         .filter(|project| !project.archived)
@@ -122,29 +100,38 @@ pub(super) fn entries(
                 .contains_key(&Group::NoProject)
                 .then_some(Group::NoProject),
         );
+    let mut entries = Vec::with_capacity(projects.len() + threads.len());
     for group in groups {
         let threads = active.get(&group).map_or(&[][..], Vec::as_slice);
-        push_group(&mut entries, group, name_of(group), threads, false, shown);
+        let name = group_name(projects, group);
+        push_group(&mut entries, group, name, threads, false, shown);
     }
+    entries
+}
 
-    let archived_projects: Vec<&ProjectRow> =
-        projects.iter().filter(|project| project.archived).collect();
-    let count = archived_projects.len() + archived_threads.len();
-    if count == 0 {
-        return entries;
+/// The archive's rows, shown in the sidebar in place of [`entries`]:
+///
+/// - each archived project with all its threads;
+/// - each archived thread of a project that is not, with that project's
+///   name.
+pub(super) fn archived_entries(
+    projects: &[ProjectRow],
+    threads: &[ThreadRow],
+    shown: &Shown<'_>,
+) -> Vec<SidebarEntry> {
+    let mut in_archived: HashMap<Group, Vec<&ThreadRow>> = HashMap::new();
+    let mut archived_threads = Vec::new();
+    for thread in threads {
+        if in_archived_project(projects, thread) {
+            in_archived.entry(thread.group()).or_default().push(thread);
+        } else if thread.archived {
+            archived_threads.push(thread);
+        }
     }
-    entries.push(SidebarEntry::Archived {
-        count,
-        collapsed: !shown.archived_open,
-    });
-    if !shown.archived_open {
-        return entries;
-    }
-    for project in archived_projects {
+    let mut entries = Vec::new();
+    for project in projects.iter().filter(|project| project.archived) {
         let group = Group::Project(project.id);
-        let threads = in_archived_project
-            .get(&group)
-            .map_or(&[][..], Vec::as_slice);
+        let threads = in_archived.get(&group).map_or(&[][..], Vec::as_slice);
         push_group(
             &mut entries,
             group,
@@ -155,9 +142,20 @@ pub(super) fn entries(
         );
     }
     for thread in archived_threads {
-        entries.push(thread_entry(thread, Some(name_of(thread.group())), shown));
+        let project = group_name(projects, thread.group());
+        entries.push(thread_entry(thread, Some(project), true, shown));
     }
     entries
+}
+
+/// Whether `thread` is in a project that is archived (it is then listed
+/// with that project, whether or not it is archived itself).
+pub(super) fn in_archived_project(projects: &[ProjectRow], thread: &ThreadRow) -> bool {
+    thread.project_id.is_some_and(|id| {
+        projects
+            .iter()
+            .any(|project| project.id == id && project.archived)
+    })
 }
 
 /// `group`'s header, then its `threads` unless it is collapsed.
@@ -192,11 +190,17 @@ fn push_group(
     entries.extend(
         threads
             .iter()
-            .map(|thread| thread_entry(thread, None, shown)),
+            .map(|thread| thread_entry(thread, None, archived, shown)),
     );
 }
 
-fn thread_entry(thread: &ThreadRow, meta: Option<String>, shown: &Shown<'_>) -> SidebarEntry {
+/// `thread`'s row; `archived` if it is listed in the archive.
+fn thread_entry(
+    thread: &ThreadRow,
+    meta: Option<String>,
+    archived: bool,
+    shown: &Shown<'_>,
+) -> SidebarEntry {
     SidebarEntry::Thread {
         id: thread.id,
         title: thread.title.clone(),
@@ -204,7 +208,43 @@ fn thread_entry(thread: &ThreadRow, meta: Option<String>, shown: &Shown<'_>) -> 
         age: age(thread.created_at_ms, shown.now_ms),
         selected: shown.selection == Selection::Thread(thread.id),
         renaming: shown.renaming == Some(Target::Thread(thread.id)),
-        archived: thread.archived,
+        archived,
         meta,
     }
+}
+
+/// The thread to select when `id` leaves the list, as Zed's sidebar picks
+/// it: in `entries` (the list as it was, every group open), the next thread
+/// in its group, else the one before it; failing that, the next or the one
+/// before anywhere in the list. Only threads that `stays` keeps are picked
+/// (others may be leaving with it, as a project's do).
+pub(super) fn neighbour(
+    entries: &[SidebarEntry],
+    id: ThreadId,
+    stays: impl Fn(ThreadId) -> bool,
+) -> Option<ThreadId> {
+    let position = entries
+        .iter()
+        .position(|entry| matches!(entry, SidebarEntry::Thread { id: at, .. } if *at == id))?;
+    let header = |entry: &SidebarEntry| matches!(entry, SidebarEntry::Group { .. });
+    let start = entries[..position]
+        .iter()
+        .rposition(header)
+        .map_or(0, |header| header + 1);
+    let end = entries[position + 1..]
+        .iter()
+        .position(header)
+        .map_or(entries.len(), |offset| position + 1 + offset);
+    let thread = |entry: &SidebarEntry| match entry {
+        SidebarEntry::Thread { id, .. } if stays(*id) => Some(*id),
+        _ => None,
+    };
+    [(start, end), (0, entries.len())]
+        .into_iter()
+        .find_map(|(start, end)| {
+            entries[position + 1..end]
+                .iter()
+                .chain(entries[start..position].iter().rev())
+                .find_map(thread)
+        })
 }

@@ -44,11 +44,12 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, ElementId, Hsla, IntoElement, ParentElement, Pixels,
-    RenderOnce, SharedString, Stateful, Styled, Window, WindowControlArea, div, prelude::*, px,
-    relative, svg,
+    Action, AnyElement, App, ClickEvent, Context, Div, ElementId, Hsla, IntoElement, ParentElement,
+    Pixels, RenderOnce, SharedString, Stateful, Styled, Window, WindowControlArea, div, prelude::*,
+    px, relative, svg,
 };
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu, PopupMenu};
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, Selectable};
 
 use crate::elements::{Accessible as _, Tag};
@@ -677,7 +678,6 @@ pub struct ListRow {
     detail: Option<AnyElement>,
     label: SharedString,
     emphasis: bool,
-    muted: bool,
     editor: Option<AnyElement>,
     meta: Option<SharedString>,
     end_on_hover: Vec<AnyElement>,
@@ -702,7 +702,6 @@ impl ListRow {
             marker: None,
             detail: None,
             emphasis: false,
-            muted: false,
             editor: None,
             meta: None,
             end_on_hover: Vec::new(),
@@ -723,13 +722,6 @@ impl ListRow {
     /// The label at the heading weight, as a project's name is set.
     pub fn emphasis(mut self) -> Self {
         self.emphasis = true;
-        self
-    }
-
-    /// The label in [`Color::Muted`], as a section's name (the sidebar's
-    /// "Archived") is set.
-    pub fn muted(mut self) -> Self {
-        self.muted = true;
         self
     }
 
@@ -828,7 +820,6 @@ impl RenderOnce for ListRow {
                 .min_w_0()
                 .truncate()
                 .when(self.emphasis, |label| label.font_weight(HEADING_WEIGHT))
-                .when(self.muted, |label| label.text_color(muted))
                 .child(self.label),
         };
         let two_lines = self.detail.is_some();
@@ -961,7 +952,7 @@ impl RenderOnce for ListRow {
 /// on nothing, filled and brighter under the pointer. A button that shows
 /// or hides a panel ([`IconButton::toggle_state`]) stays filled while the
 /// panel is shown, as Zed's dock buttons do; a disabled one is dim and
-/// takes no clicks.
+/// takes no clicks. It may have a tooltip naming what it does and its key.
 #[derive(IntoElement)]
 pub struct IconButton {
     tag: Tag,
@@ -970,6 +961,7 @@ pub struct IconButton {
     size: ControlSize,
     toggled: bool,
     disabled: bool,
+    tooltip: Option<(SharedString, Rc<dyn Action>, &'static str)>,
     on_click: Option<ClickHandler>,
 }
 
@@ -982,8 +974,21 @@ impl IconButton {
             size: ControlSize::Small,
             toggled: false,
             disabled: false,
+            tooltip: None,
             on_click: None,
         }
+    }
+
+    /// A tooltip under the pointer saying `text`, with the key bound to
+    /// `action` in the key context `context`, as Zed's buttons show theirs.
+    pub fn tooltip_with_action(
+        mut self,
+        text: impl Into<SharedString>,
+        action: &dyn Action,
+        context: &'static str,
+    ) -> Self {
+        self.tooltip = Some((text.into(), action.boxed_clone().into(), context));
+        self
     }
 
     /// How big the icon is: [`IconSize::Small`] (14) unless told, as Zed's
@@ -1053,6 +1058,13 @@ impl RenderOnce for IconButton {
                 .cursor_pointer()
                 .hover(move |style| style.bg(fill).text_color(text))
                 .on_click(button_click(handler))
+        })
+        .when_some(self.tooltip, |button, (text, action, context)| {
+            button.tooltip(move |window, cx| {
+                Tooltip::new(text.clone())
+                    .action(action.as_ref(), Some(context))
+                    .build(window, cx)
+            })
         })
         .tagged(self.tag)
     }

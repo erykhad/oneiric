@@ -329,7 +329,7 @@ fn state_json(view: &WorkspaceView, cx: &App) -> Value {
         }
     };
     let notice = match model.notice() {
-        None | Some(CommandOutcome::Accepted) => Value::Null,
+        None | Some(CommandOutcome::Accepted | CommandOutcome::Created(_)) => Value::Null,
         Some(CommandOutcome::Rejected(reason)) => json!({ "rejected": reason }),
         Some(CommandOutcome::Failed(reason)) => json!({ "failed": reason }),
         Some(CommandOutcome::NotSent(reason)) => json!({ "not_sent": reason }),
@@ -377,9 +377,6 @@ fn state_json(view: &WorkspaceView, cx: &App) -> Value {
             } => json!({ "project": group(*id), "name": name, "collapsed": collapsed }),
             SidebarEntry::Thread { id, title, .. } => json!({ "thread": id, "title": title }),
             SidebarEntry::NoThreads { group: id } => json!({ "no_threads_in": group(*id) }),
-            SidebarEntry::Archived { count, collapsed } => {
-                json!({ "archived": count, "collapsed": collapsed })
-            }
         })
         .collect();
     json!({
@@ -390,6 +387,7 @@ fn state_json(view: &WorkspaceView, cx: &App) -> Value {
         "threads": threads,
         "selection": selection,
         "sidebar_open": model.sidebar_open(),
+        "archived_open": model.archived_open(),
         "right_panel_open": model.right_panel_open(),
         "sidebar": sidebar,
         "renaming": renaming,

@@ -7,7 +7,9 @@
 //! - the left sidebar's [`SidebarEntry`]s, a flat list (so it can be
 //!   virtualized) of each project's header followed by its threads, then
 //!   the threads in no project under a header of their own (Zed's sidebar
-//!   flattens its project groups the same way);
+//!   flattens its project groups the same way), or, while the archive is
+//!   open, what is archived in their place (as Zed's sidebar swaps its
+//!   thread list for its history);
 //! - the centre pane ([`Center`]): the selected thread, or a draft of a new
 //!   thread in a project, whose composer sends `create_thread`;
 //! - a rename of a project or thread, edited in its sidebar row, which
@@ -51,7 +53,7 @@ pub struct ProjectRow {
     pub name: String,
     /// Its folder, an absolute path on the daemon's machine.
     pub root: String,
-    /// Archived: listed under "Archived" with all its threads.
+    /// Archived: listed in the archive with all its threads.
     pub archived: bool,
 }
 
@@ -63,7 +65,7 @@ pub struct ThreadRow {
     pub title: String,
     /// When the daemon created it, in milliseconds since the Unix epoch.
     pub created_at_ms: u64,
-    /// Archived: listed under "Archived".
+    /// Archived: listed in the archive.
     pub archived: bool,
 }
 
@@ -204,14 +206,26 @@ impl FullScreenToggle {
 /// What fills the sidebar between its header and its footer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarBody {
-    /// The first run ([`WorkspaceModel::first_run`]): a placeholder that
-    /// adds a project, with no header over it.
-    FirstRun,
-    /// Nothing to list though it is not the first run: the daemon has not
-    /// sent anything (it is out of reach).
+    /// Connected, with no project or thread to list: a placeholder that
+    /// adds a project, with no header over it. It is the first run, or
+    /// everything is archived (the footer's clock still shows that).
+    Placeholder,
+    /// Nothing to list: the daemon has not sent anything (it is out of
+    /// reach).
     Empty,
-    /// The projects and threads ([`WorkspaceModel::entries`]).
+    /// The projects and threads, or what is archived
+    /// ([`WorkspaceModel::entries`]).
     List,
+}
+
+/// The sidebar's header: what it is titled, and so whether it adds
+/// projects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarHeader {
+    /// "Projects", with a button that adds one.
+    Projects,
+    /// "Archived": what is archived takes no new projects.
+    Archived,
 }
 
 /// A project's or thread's context menu: Rename, then Archive (or
@@ -303,11 +317,20 @@ pub struct WorkspaceModel {
     /// Most recently changed first.
     threads: Vec<ThreadRow>,
     collapsed: HashSet<Group>,
-    /// Whether the "Archived" group is open; it starts closed.
+    /// Whether the sidebar shows the archive instead of the projects; it
+    /// starts closed.
     archived_open: bool,
     selection: Selection,
     /// The row whose name is being edited, if any: one at a time.
     renaming: Option<Target>,
+    /// A thread this window created, and the group of the draft it was
+    /// written in: it is selected when its row arrives, if that draft is
+    /// still the selection (the daemon names the thread before its row
+    /// comes).
+    opening: Option<(ThreadId, Group)>,
+    /// That thread, once it has been selected, until the view takes it
+    /// ([`Self::take_opened`]) to give it focus.
+    opened: Option<ThreadId>,
     sidebar_open: bool,
     /// Whether the right pane is shown.
     right_panel_open: bool,
@@ -336,6 +359,8 @@ impl Default for WorkspaceModel {
             archived_open: false,
             selection: Selection::Draft(Group::NoProject),
             renaming: None,
+            opening: None,
+            opened: None,
             sidebar_open: true,
             right_panel_open: true,
             right_tab: RightTab::Changes,
@@ -404,21 +429,29 @@ impl WorkspaceModel {
         status::banner(&self.status, self.notice.as_ref())
     }
 
-    /// The first run: connected to a daemon that has no projects and no
-    /// threads, archived or not. The sidebar then says how to start.
-    pub fn first_run(&self) -> bool {
-        self.status == ConnectionStatus::Connected && self.entries.is_empty()
+    /// What the sidebar shows: the list, or, with nothing in it, the
+    /// placeholder that adds a project once connected, and a line saying
+    /// there is nothing before. The archive is never open empty
+    /// ([`Self::archived_open`]).
+    pub fn sidebar_body(&self) -> SidebarBody {
+        if !self.entries.is_empty() {
+            SidebarBody::List
+        } else if self.status == ConnectionStatus::Connected {
+            SidebarBody::Placeholder
+        } else {
+            SidebarBody::Empty
+        }
     }
 
-    /// What the sidebar shows: the first-run placeholder, a line saying
-    /// there is nothing yet, or the list.
-    pub fn sidebar_body(&self) -> SidebarBody {
-        if self.first_run() {
-            SidebarBody::FirstRun
-        } else if self.entries.is_empty() {
-            SidebarBody::Empty
+    /// The sidebar's header: the archive's while it is open, none over
+    /// the placeholder, else the projects'.
+    pub fn sidebar_header(&self) -> Option<SidebarHeader> {
+        if self.archived_open {
+            Some(SidebarHeader::Archived)
+        } else if self.sidebar_body() == SidebarBody::Placeholder {
+            None
         } else {
-            SidebarBody::List
+            Some(SidebarHeader::Projects)
         }
     }
 
@@ -494,6 +527,61 @@ impl WorkspaceModel {
         }
     }
 
+    /// Open thread `id`, as a click on its row or the palette does: one in
+    /// the archive is unarchived ([`Self::submit_restore`]), and the sidebar
+    /// shows the projects with it selected, as Zed's history restores a
+    /// thread it opens. Returns the commands that unarchive it; its row
+    /// moves when the daemon sends it unarchived.
+    ///
+    /// While not connected, one in the archive is left as it is (the
+    /// status line says why).
+    pub fn open_thread(&mut self, id: ThreadId) -> Vec<(SubmissionId, WireCommand)> {
+        let restored = self.submit_restore(id);
+        if restored.is_empty() && self.in_archive(id) {
+            return restored;
+        }
+        self.archived_open = false;
+        self.select_thread(id);
+        restored
+    }
+
+    /// The commands that bring thread `id` out of the archive, each with
+    /// the id its outcome will be reported under: its project's unarchive,
+    /// if the project is archived (a thread is listed only with its
+    /// project), then its own, if it is archived. None for a thread not in
+    /// the archive, or while not connected.
+    pub fn submit_restore(&mut self, id: ThreadId) -> Vec<(SubmissionId, WireCommand)> {
+        let Some(thread) = self.thread(id) else {
+            return Vec::new();
+        };
+        let mut targets = Vec::new();
+        if let Some(project) = thread
+            .project_id
+            .and_then(|project| self.project(project))
+            .filter(|project| project.archived)
+        {
+            targets.push(Target::Project(project.id));
+        }
+        if thread.archived {
+            targets.push(Target::Thread(id));
+        }
+        let mut submitted = Vec::new();
+        for target in targets {
+            // While not connected the first is refused, and so is the rest.
+            match self.submit_unarchive(target) {
+                Some(command) => submitted.push(command),
+                None => break,
+            }
+        }
+        submitted
+    }
+
+    /// The thread this window created that has just taken its draft's
+    /// place as the selection, once: the view focuses it.
+    pub fn take_opened(&mut self) -> Option<ThreadId> {
+        self.opened.take()
+    }
+
     /// Show `thread` in the centre pane.
     pub fn select_thread(&mut self, id: ThreadId) {
         if self.threads.iter().any(|thread| thread.id == id) {
@@ -523,12 +611,12 @@ impl WorkspaceModel {
     }
 
     /// The threads the command palette searches, most recently changed
-    /// first (the order they are kept in): each one not archived, with its
-    /// project's name.
+    /// first (the order they are kept in): each one not in the archive,
+    /// with its project's name.
     pub fn palette_threads(&self) -> Vec<PaletteThread> {
         self.threads
             .iter()
-            .filter(|thread| !thread.archived)
+            .filter(|thread| !self.thread_in_archive(thread))
             .map(|thread| PaletteThread {
                 id: thread.id,
                 title: thread.title.clone(),
@@ -546,9 +634,12 @@ impl WorkspaceModel {
     }
 
     /// Start writing a new thread in `group`: the centre pane shows the
-    /// composer, and what is sent goes to that group's project.
+    /// composer, and what is sent goes to that group's project. The
+    /// sidebar goes back from the archive to the projects, where the new
+    /// thread will be.
     pub fn start_draft(&mut self, group: Group) {
         self.selection = Selection::Draft(group);
+        self.archived_open = false;
         self.rebuild();
     }
 
@@ -569,6 +660,9 @@ impl WorkspaceModel {
     /// [`CommandOutcome::Rejected`]. Nothing is added to the rows here; the
     /// row appears when the daemon sends it. While disconnected nothing is
     /// queued: the status line says the command was not sent.
+    ///
+    /// Once sent, the sidebar goes back from the archive to the projects,
+    /// where the new thread will be.
     pub fn submit_create_thread(&mut self, title: &str) -> Option<(SubmissionId, WireCommand)> {
         let Selection::Draft(group) = self.selection else {
             return None;
@@ -577,7 +671,16 @@ impl WorkspaceModel {
             title: title.to_owned(),
             project_id: group.project_id(),
         };
-        self.submit(Pending::Thread(title.to_owned()), command)
+        let pending = Pending::Thread {
+            title: title.to_owned(),
+            draft: group,
+        };
+        let submitted = self.submit(pending, command);
+        if submitted.is_some() && self.archived_open {
+            self.archived_open = false;
+            self.rebuild();
+        }
+        submitted
     }
 
     /// What is selected, as a project or thread a command can act on (F2
@@ -649,20 +752,22 @@ impl WorkspaceModel {
         submitted
     }
 
-    /// Whether anything is archived: the sidebar then lists it under one
-    /// "Archived" row.
+    /// Whether anything is archived, for the archive to list.
     pub fn has_archived(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| matches!(entry, SidebarEntry::Archived { .. }))
+        self.projects.iter().any(|project| project.archived)
+            || self.threads.iter().any(|thread| thread.archived)
     }
 
-    /// Whether what is archived is listed (it starts hidden).
+    /// Whether the sidebar shows the archive instead of the projects. It
+    /// starts showing the projects, and goes back to them when a new
+    /// thread is started or sent, or the archive's last row leaves it (as Zed's
+    /// sidebar leaves its history for a new thread); with nothing archived
+    /// it stays on them.
     pub fn archived_open(&self) -> bool {
         self.archived_open
     }
 
-    /// Show or hide what is archived.
+    /// Show the archive in the sidebar, or the projects again.
     pub fn toggle_archived(&mut self) {
         self.archived_open = !self.archived_open;
         self.rebuild();
@@ -677,6 +782,14 @@ impl WorkspaceModel {
             Target::Thread(thread_id) => WireCommand::ArchiveThread { thread_id },
         };
         self.submit(Pending::Archive, command)
+    }
+
+    /// The command that archives the selected thread, as
+    /// [`Self::submit_archive`]; `None` while a draft is selected or the
+    /// thread is in the archive already.
+    pub fn submit_archive_selected(&mut self) -> Option<(SubmissionId, WireCommand)> {
+        let id = self.selected_thread().filter(|&id| self.listed(id))?;
+        self.submit_archive(Target::Thread(id))
     }
 
     /// The command that unarchives `target`, as [`Self::submit_archive`].
@@ -786,6 +899,11 @@ impl WorkspaceModel {
     /// - a new thread's title, into the composer, if it is empty;
     /// - a name, into its row's rename, which opens again, unless another
     ///   rename is open or the row is gone.
+    ///
+    /// A new thread that went through ([`CommandOutcome::Created`]) is
+    /// selected in place of its draft once its row is here, as Zed's
+    /// sidebar turns a draft into its thread; if the draft was left by
+    /// then, nothing changes.
     pub fn command_outcome(
         &mut self,
         id: SubmissionId,
@@ -793,13 +911,24 @@ impl WorkspaceModel {
         composer: &str,
     ) -> Option<Restore> {
         let pending = self.submissions.finish(id);
-        if outcome == CommandOutcome::Accepted {
-            self.notice = None;
-            return None;
+        match outcome {
+            CommandOutcome::Accepted => {
+                self.notice = None;
+                return None;
+            }
+            CommandOutcome::Created(thread) => {
+                self.notice = None;
+                if let Some(Pending::Thread { draft, .. }) = pending {
+                    self.opening = Some((thread, draft));
+                    self.rebuild();
+                }
+                return None;
+            }
+            _ => {}
         }
         self.notice = Some(outcome);
         match pending? {
-            Pending::Thread(title) if composer.is_empty() && !title.is_empty() => {
+            Pending::Thread { title, .. } if composer.is_empty() && !title.is_empty() => {
                 Some(Restore::Composer(title))
             }
             Pending::Rename { target, name } if self.renaming.is_none() => {
@@ -857,39 +986,109 @@ impl WorkspaceModel {
     /// Show `projects` and `threads`, in the daemon's order, replacing
     /// every row.
     pub fn show_snapshot(&mut self, projects: &[WireProject], threads: &[WireThread]) {
-        self.projects = projects.iter().map(project_row).collect();
-        self.threads = threads.iter().map(thread_row).collect();
-        self.rebuild();
+        self.change_rows(|model| {
+            model.projects = projects.iter().map(project_row).collect();
+            model.threads = threads.iter().map(thread_row).collect();
+        });
     }
 
     /// `project` changed: a known one keeps its place, a new one goes last.
     pub fn upsert_project(&mut self, project: &WireProject) {
         let row = project_row(project);
-        match self.projects.iter_mut().find(|known| known.id == row.id) {
-            Some(known) => *known = row,
-            None => self.projects.push(row),
-        }
-        self.rebuild();
+        self.change_rows(|model| {
+            match model.projects.iter_mut().find(|known| known.id == row.id) {
+                Some(known) => *known = row,
+                None => model.projects.push(row),
+            }
+        });
     }
 
-    /// `thread` just changed: its row, new or not, moves to the top.
+    /// `thread` just changed: its row, new or not, moves to the top. If it
+    /// was selected and is now archived, its neighbour is selected
+    /// ([`Self::change_rows`]).
     pub fn upsert_thread(&mut self, thread: &WireThread) {
-        self.threads.retain(|known| known.id != thread.thread_id);
-        self.threads.insert(0, thread_row(thread));
-        self.rebuild();
+        self.change_rows(|model| {
+            model.threads.retain(|known| known.id != thread.thread_id);
+            model.threads.insert(0, thread_row(thread));
+        });
     }
 
     /// The daemon deleted the project `id`: its row goes (its threads were
     /// removed before it).
     pub fn remove_project(&mut self, id: ProjectId) {
-        self.projects.retain(|project| project.id != id);
+        self.change_rows(|model| model.projects.retain(|project| project.id != id));
+    }
+
+    /// The daemon deleted the thread `id`: its row goes. If it was
+    /// selected, its neighbour is selected ([`Self::change_rows`]).
+    pub fn remove_thread(&mut self, id: ThreadId) {
+        self.change_rows(|model| model.threads.retain(|thread| thread.id != id));
+    }
+
+    /// Whether thread `id` is listed in the archive: archived itself, or
+    /// in an archived project.
+    pub fn in_archive(&self, id: ThreadId) -> bool {
+        self.thread(id)
+            .is_some_and(|thread| self.thread_in_archive(thread))
+    }
+
+    fn thread_in_archive(&self, thread: &ThreadRow) -> bool {
+        thread.archived || sidebar::in_archived_project(&self.projects, thread)
+    }
+
+    /// Apply `change` to the rows the daemon sent, then rebuild. If it took
+    /// the selected thread out of the projects (it, or its project, was
+    /// archived, or it was deleted), the selection moves to its neighbour,
+    /// as Zed's sidebar does when it archives or deletes the active thread
+    /// ([`sidebar::neighbour`]), among the threads shown (none in a
+    /// collapsed group); with none left, to a draft in its group (in no
+    /// project, if that project is gone or archived).
+    fn change_rows(&mut self, change: impl FnOnce(&mut Self)) {
+        let leaving = self
+            .selected_thread()
+            .filter(|&id| self.listed(id))
+            .and_then(|id| {
+                let group = self.thread(id)?.group();
+                Some((id, group, self.listed_entries(group)))
+            });
+        change(self);
+        if let Some((id, group, listed)) = leaving
+            && !self.listed(id)
+        {
+            let shown = |other: ThreadId| {
+                self.thread(other).is_some_and(|thread| {
+                    !self.thread_in_archive(thread) && !self.collapsed.contains(&thread.group())
+                })
+            };
+            self.selection = sidebar::neighbour(&listed, id, shown)
+                .map_or(Selection::Draft(group), Selection::Thread);
+        }
         self.rebuild();
     }
 
-    /// The daemon deleted the thread `id`: its row goes.
-    pub fn remove_thread(&mut self, id: ThreadId) {
-        self.threads.retain(|thread| thread.id != id);
-        self.rebuild();
+    /// Whether thread `id` is listed in the projects: it exists and is not
+    /// in the archive.
+    fn listed(&self, id: ThreadId) -> bool {
+        self.thread(id)
+            .is_some_and(|thread| !self.thread_in_archive(thread))
+    }
+
+    /// The projects' rows as listed now, for [`sidebar::neighbour`], with
+    /// `open` listed even if it is collapsed, so the selected thread in it
+    /// has a place to count from.
+    fn listed_entries(&self, open: Group) -> Vec<SidebarEntry> {
+        let mut collapsed = self.collapsed.clone();
+        collapsed.remove(&open);
+        sidebar::entries(
+            &self.projects,
+            &self.threads,
+            &sidebar::Shown {
+                now_ms: self.now_ms,
+                collapsed: &collapsed,
+                selection: self.selection,
+                renaming: self.renaming,
+            },
+        )
     }
 
     fn project(&self, id: ProjectId) -> Option<&ProjectRow> {
@@ -912,10 +1111,26 @@ impl WorkspaceModel {
         group_name(&self.projects, group)
     }
 
-    /// Recompute the sidebar's rows, and let go of a selection or a rename
-    /// whose thread or project is gone, and of a draft in a project that is
-    /// archived (it takes no new threads).
+    /// Recompute the sidebar's rows: select a thread this window created
+    /// once its row is here ([`Self::command_outcome`]), and let go of a
+    /// selection or a rename whose thread or project is gone, of a draft in
+    /// a project that is archived (it takes no new threads), and of the
+    /// archive once nothing is in it.
     fn rebuild(&mut self) {
+        if !self.has_archived() {
+            self.archived_open = false;
+        }
+        // The draft turns into the thread it created, once its row is
+        // here; a draft left by then stays left.
+        if let Some((id, draft)) = self.opening
+            && (self.selection != Selection::Draft(draft) || self.thread(id).is_some())
+        {
+            if self.selection == Selection::Draft(draft) {
+                self.selection = Selection::Thread(id);
+                self.opened = Some(id);
+            }
+            self.opening = None;
+        }
         let selection_exists = match self.selection {
             Selection::Thread(id) => self.threads.iter().any(|thread| thread.id == id),
             Selection::Draft(group) => group
@@ -931,17 +1146,17 @@ impl WorkspaceModel {
             self.renaming = None;
         }
 
-        self.entries = sidebar::entries(
-            &self.projects,
-            &self.threads,
-            &sidebar::Shown {
-                now_ms: self.now_ms,
-                collapsed: &self.collapsed,
-                archived_open: self.archived_open,
-                selection: self.selection,
-                renaming: self.renaming,
-            },
-        );
+        let shown = sidebar::Shown {
+            now_ms: self.now_ms,
+            collapsed: &self.collapsed,
+            selection: self.selection,
+            renaming: self.renaming,
+        };
+        self.entries = if self.archived_open {
+            sidebar::archived_entries(&self.projects, &self.threads, &shown)
+        } else {
+            sidebar::entries(&self.projects, &self.threads, &shown)
+        };
     }
 }
 
@@ -1101,12 +1316,6 @@ mod tests {
                     };
                     let meta = meta.as_ref().map(|m| format!(" · {m}")).unwrap_or_default();
                     format!("- {title}{meta}{}", if *selected { " *" } else { "" })
-                }
-                SidebarEntry::Archived { count, collapsed } => {
-                    format!(
-                        "{} Archived ({count})",
-                        if *collapsed { ">>" } else { "##" }
-                    )
                 }
             })
             .collect()
@@ -1474,22 +1683,6 @@ mod tests {
         assert_eq!(model.status_label(), "1 threads");
     }
 
-    /// Only a daemon that has said it has nothing is a first run; while
-    /// connecting, nothing is known yet.
-    #[test]
-    fn the_first_run_is_a_connected_daemon_with_nothing() {
-        let mut model = WorkspaceModel::default();
-        assert!(!model.first_run());
-        model.connected(false);
-        assert!(model.first_run());
-        model.show_snapshot(&[], &[archived_thread(1, None, "old")]);
-        assert!(!model.first_run());
-        assert!(!WorkspaceModel::fixture_with_projects().first_run());
-        let mut disconnected = WorkspaceModel::default();
-        disconnected.set_status(ConnectionStatus::Disconnected("refused".into()));
-        assert!(!disconnected.first_run());
-    }
-
     /// A thread's row says how long ago it was created, as of the time the
     /// view last gave; only threads are two lines.
     #[test]
@@ -1546,15 +1739,18 @@ mod tests {
         assert_eq!(model.current_group(), Group::Project(ProjectId::new(1)));
     }
 
-    /// The palette lists the threads not archived, with their project.
+    /// The palette lists the threads not in the archive (archived, or in
+    /// an archived project), with their project: opening one never
+    /// unarchives anything.
     #[test]
     fn the_palette_lists_threads_not_archived() {
         let mut model = WorkspaceModel::default();
         model.show_snapshot(
-            &[project(1, "oneiric")],
+            &[project(1, "oneiric"), archived_project(3, "old")],
             &[
                 thread(5, Some(1), "active"),
                 archived_thread(4, Some(1), "done"),
+                thread(3, Some(3), "in an archived project"),
                 thread(2, None, "loose"),
             ],
         );
@@ -1603,18 +1799,31 @@ mod tests {
         assert_eq!(FullScreenToggle::Exit.label(), "Exit full screen");
     }
 
-    /// The sidebar shows the first-run placeholder, says there is nothing
-    /// while the daemon has sent nothing, and otherwise lists.
+    /// The sidebar lists what there is. With nothing to list it shows the
+    /// placeholder that adds a project once the daemon has said so, on the
+    /// first run or with everything archived (only the archive lists that);
+    /// before that, while connecting or out of reach, a line says there is
+    /// nothing. The placeholder has no header over it.
     #[test]
     fn the_sidebar_body_follows_what_there_is() {
         let mut model = WorkspaceModel::default();
         assert_eq!(model.sidebar_body(), SidebarBody::Empty);
+        assert_eq!(model.sidebar_header(), Some(SidebarHeader::Projects));
         model.connected(false);
-        assert_eq!(model.sidebar_body(), SidebarBody::FirstRun);
+        assert_eq!(model.sidebar_body(), SidebarBody::Placeholder);
+        assert_eq!(model.sidebar_header(), None);
+        model.show_snapshot(&[], &[archived_thread(1, None, "old")]);
+        assert_eq!(model.sidebar_body(), SidebarBody::Placeholder);
+        model.toggle_archived();
+        assert_eq!(model.sidebar_body(), SidebarBody::List);
+        assert_eq!(model.sidebar_header(), Some(SidebarHeader::Archived));
         assert_eq!(
             WorkspaceModel::fixture_with_projects().sidebar_body(),
             SidebarBody::List
         );
+        let mut disconnected = WorkspaceModel::default();
+        disconnected.set_status(ConnectionStatus::Disconnected("refused".into()));
+        assert_eq!(disconnected.sidebar_body(), SidebarBody::Empty);
     }
 
     /// Only a thread is the selected thread: a new thread being written,
@@ -1901,12 +2110,12 @@ mod tests {
         assert_eq!(model.renaming(), None);
     }
 
-    /// Archived rows leave their groups for one "Archived" group at the
-    /// bottom, collapsed until opened: archived projects with all their
-    /// threads, then archived threads of other groups, named with their
-    /// project.
+    /// Archived rows leave the sidebar, which lists them only while the
+    /// archive is open, in place of the projects: archived projects with
+    /// all their threads, then archived threads of other groups, named
+    /// with their project.
     #[test]
-    fn archived_rows_are_grouped_at_the_bottom_and_hidden_until_opened() {
+    fn archived_rows_are_listed_only_in_the_archive() {
         let mut model = WorkspaceModel::default();
         model.show_snapshot(
             &[project(1, "oneiric"), archived_project(2, "old")],
@@ -1917,10 +2126,7 @@ mod tests {
                 archived_thread(2, None, "loose"),
             ],
         );
-        assert_eq!(
-            sidebar(&model),
-            ["# oneiric (1)", "- active", ">> Archived (3)"]
-        );
+        assert_eq!(sidebar(&model), ["# oneiric (1)", "- active"]);
         assert!(model.has_archived());
         assert!(!model.archived_open());
         model.toggle_archived();
@@ -1928,27 +2134,189 @@ mod tests {
         assert_eq!(
             sidebar(&model),
             [
-                "# oneiric (1)",
-                "- active",
-                "## Archived (3)",
                 "# old (1)",
                 "- in old",
                 "- done · oneiric",
                 "- loose · No project",
             ]
         );
+        model.toggle_archived();
+        assert_eq!(sidebar(&model), ["# oneiric (1)", "- active"]);
     }
 
+    /// The archive is never open empty: with nothing archived it does not
+    /// open, and its last row leaving it, unarchived or deleted, brings the
+    /// projects back.
     #[test]
-    fn with_nothing_archived_there_is_no_archived_group() {
-        let model = WorkspaceModel::fixture_with_projects();
-        assert!(
-            !model
-                .entries()
-                .iter()
-                .any(|entry| matches!(entry, SidebarEntry::Archived { .. }))
-        );
+    fn the_archive_closes_when_nothing_is_left_in_it() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        let projects = sidebar(&model);
         assert!(!model.has_archived());
+        model.toggle_archived();
+        assert!(!model.archived_open());
+
+        model.upsert_thread(&archived_thread(3, None, "Draft release notes"));
+        model.toggle_archived();
+        assert_eq!(sidebar(&model), ["- Draft release notes · No project"]);
+        model.upsert_thread(&thread(3, None, "Draft release notes"));
+        assert!(!model.archived_open());
+        assert_eq!(sidebar(&model), projects, "the projects again");
+
+        model.upsert_thread(&archived_thread(3, None, "Draft release notes"));
+        model.toggle_archived();
+        model.remove_thread(ThreadId::new(3));
+        assert!(!model.archived_open());
+    }
+
+    /// Starting a new thread leaves the archive for the projects, where
+    /// the draft is.
+    #[test]
+    fn a_new_thread_leaves_the_archive() {
+        let mut model = WorkspaceModel::fixture_with_archived();
+        assert!(model.archived_open());
+        model.start_draft(Group::Project(ProjectId::new(1)));
+        assert!(!model.archived_open());
+        assert_eq!(sidebar(&model)[0], "# oneiric (2) *");
+    }
+
+    /// A draft can stay open while the archive is shown; sending it brings
+    /// the projects back, so the new thread is not hidden when it arrives.
+    /// Unsent, it leaves the archive as it is.
+    #[test]
+    fn sending_a_new_thread_leaves_the_archive() {
+        let mut model = WorkspaceModel::fixture_with_archived();
+        model.start_draft(Group::Project(ProjectId::new(1)));
+        model.toggle_archived();
+        assert!(model.archived_open());
+
+        model.set_status(ConnectionStatus::Disconnected("refused".into()));
+        assert_eq!(model.submit_create_thread("New idea"), None);
+        assert!(model.archived_open());
+
+        model.set_status(ConnectionStatus::Connected);
+        assert!(model.submit_create_thread("New idea").is_some());
+        assert!(!model.archived_open());
+        assert_eq!(sidebar(&model)[0], "# oneiric (2) *");
+    }
+
+    /// A thread this window created takes its draft's place as the
+    /// selection, whether its row comes after the daemon names it (as the
+    /// daemon sends them) or before.
+    #[test]
+    fn a_created_thread_is_selected_when_its_row_arrives() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.start_draft(Group::Project(ProjectId::new(1)));
+        let (id, _) = model.submit_create_thread("New idea").unwrap();
+        assert_eq!(
+            model.command_outcome(id, CommandOutcome::Created(ThreadId::new(9)), ""),
+            None
+        );
+        assert_eq!(
+            model.selection(),
+            Selection::Draft(Group::Project(ProjectId::new(1))),
+            "not before its row is here"
+        );
+        model.upsert_thread(&thread(9, Some(1), "New idea"));
+        assert_eq!(model.selection(), Selection::Thread(ThreadId::new(9)));
+        // The view takes it once, to focus it.
+        assert_eq!(model.take_opened(), Some(ThreadId::new(9)));
+        assert_eq!(model.take_opened(), None);
+
+        // The row first.
+        model.start_draft(Group::NoProject);
+        let (id, _) = model.submit_create_thread("Another").unwrap();
+        model.upsert_thread(&thread(10, None, "Another"));
+        assert_eq!(model.selection(), Selection::Draft(Group::NoProject));
+        model.command_outcome(id, CommandOutcome::Created(ThreadId::new(10)), "");
+        assert_eq!(model.selection(), Selection::Thread(ThreadId::new(10)));
+    }
+
+    /// Leaving the draft before the thread arrives keeps what was chosen
+    /// instead; a later row of that thread does not take the selection.
+    #[test]
+    fn a_created_thread_does_not_take_a_selection_made_since() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        let (id, _) = model.submit_create_thread("New idea").unwrap();
+        model.command_outcome(id, CommandOutcome::Created(ThreadId::new(9)), "");
+        model.select_thread(ThreadId::new(2));
+        model.upsert_thread(&thread(9, None, "New idea"));
+        assert_eq!(model.selection(), Selection::Thread(ThreadId::new(2)));
+
+        model.start_draft(Group::NoProject);
+        model.upsert_thread(&thread(9, None, "Renamed"));
+        assert_eq!(model.selection(), Selection::Draft(Group::NoProject));
+    }
+
+    /// Opening a thread from the archive unarchives it, with its project if
+    /// that is archived, and shows the projects with it selected; its row
+    /// moves when the daemon sends it unarchived. A thread not archived is
+    /// only selected.
+    #[test]
+    fn opening_an_archived_thread_unarchives_and_selects_it() {
+        let mut model = WorkspaceModel::default();
+        model.connected(false);
+        model.show_snapshot(
+            &[project(1, "oneiric"), archived_project(2, "old")],
+            &[
+                archived_thread(4, Some(1), "done"),
+                thread(3, Some(2), "in old"),
+                archived_thread(2, Some(2), "done in old"),
+                thread(1, Some(1), "active"),
+            ],
+        );
+        model.toggle_archived();
+
+        let commands = |sent: Vec<(SubmissionId, WireCommand)>| {
+            sent.into_iter()
+                .map(|(_, command)| command)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            commands(model.open_thread(ThreadId::new(4))),
+            [WireCommand::UnarchiveThread {
+                thread_id: ThreadId::new(4)
+            }]
+        );
+        assert!(!model.archived_open());
+        assert_eq!(model.selection(), Selection::Thread(ThreadId::new(4)));
+
+        model.toggle_archived();
+        assert_eq!(
+            commands(model.open_thread(ThreadId::new(3))),
+            [WireCommand::UnarchiveProject {
+                project_id: ProjectId::new(2)
+            }]
+        );
+        model.toggle_archived();
+        assert_eq!(
+            commands(model.open_thread(ThreadId::new(2))),
+            [
+                WireCommand::UnarchiveProject {
+                    project_id: ProjectId::new(2)
+                },
+                WireCommand::UnarchiveThread {
+                    thread_id: ThreadId::new(2)
+                },
+            ]
+        );
+
+        // One not archived, as the palette opens it, shows the projects.
+        model.toggle_archived();
+        assert_eq!(model.open_thread(ThreadId::new(1)), []);
+        assert_eq!(model.selection(), Selection::Thread(ThreadId::new(1)));
+        assert!(!model.archived_open());
+    }
+
+    /// While not connected, opening an archived thread sends nothing and
+    /// changes nothing; the status line says why.
+    #[test]
+    fn opening_an_archived_thread_while_disconnected_changes_nothing() {
+        let mut model = WorkspaceModel::fixture_with_archived();
+        model.set_status(ConnectionStatus::Disconnected("refused".into()));
+        assert_eq!(model.open_thread(ThreadId::new(3)), []);
+        assert!(model.archived_open());
+        assert_eq!(model.selection(), Selection::Draft(Group::NoProject));
+        assert!(matches!(model.notice(), Some(CommandOutcome::NotSent(_))));
     }
 
     /// Archiving sends the command; the row moves only when the daemon
@@ -2015,16 +2383,115 @@ mod tests {
         assert!(matches!(header, SidebarEntry::Group { archived: true, .. }));
     }
 
-    /// A selected thread stays selected when it is archived; it is shown
-    /// under "Archived" once that is open.
+    /// When the selected thread is archived the selection moves on, as
+    /// Zed's sidebar does: to the next thread in its group, else the one
+    /// before it, else the next or the one before anywhere in the list. The
+    /// list is oneiric (4, 1), the-zed (2), No project (3).
     #[test]
-    fn an_archived_thread_stays_selected() {
+    fn archiving_the_selected_thread_selects_its_neighbour() {
+        let archive = |selected: u64| {
+            let mut model = WorkspaceModel::fixture_with_projects();
+            model.select_thread(ThreadId::new(selected));
+            let row = model.thread(ThreadId::new(selected)).unwrap().clone();
+            model.upsert_thread(&archived_thread(
+                selected,
+                row.project_id.map(ProjectId::get),
+                &row.title,
+            ));
+            model.selection()
+        };
+        // The next in its group, else the one before.
+        assert_eq!(archive(4), Selection::Thread(ThreadId::new(1)));
+        assert_eq!(archive(1), Selection::Thread(ThreadId::new(4)));
+        // Alone in its group: the next in the list, else the one before.
+        assert_eq!(archive(2), Selection::Thread(ThreadId::new(3)));
+        assert_eq!(archive(3), Selection::Thread(ThreadId::new(2)));
+    }
+
+    /// The neighbour is picked among the threads shown, as Zed's is: none
+    /// in a collapsed group, its own included. Archiving another thread
+    /// moves nothing.
+    #[test]
+    fn the_neighbour_is_never_in_a_collapsed_group() {
         let mut model = WorkspaceModel::fixture_with_projects();
-        model.select_thread(ThreadId::new(3));
-        model.upsert_thread(&archived_thread(3, None, "Draft release notes"));
+        model.select_thread(ThreadId::new(4));
+        model.toggle_group(Group::Project(ProjectId::new(1)));
+        model.upsert_thread(&archived_thread(
+            2,
+            Some(2),
+            "Read how the sidebar groups threads",
+        ));
+        assert_eq!(model.selection(), Selection::Thread(ThreadId::new(4)));
+        model.upsert_thread(&archived_thread(
+            4,
+            Some(1),
+            "Projects and threads in the sidebar",
+        ));
+        // Not 1, hidden in the collapsed oneiric; the-zed's 2 is archived.
         assert_eq!(model.selection(), Selection::Thread(ThreadId::new(3)));
-        model.toggle_archived();
-        assert!(sidebar(&model).contains(&"- Draft release notes · No project *".to_owned()));
+
+        // Past a collapsed group after it, to the thread before.
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.select_thread(ThreadId::new(2));
+        model.toggle_group(Group::NoProject);
+        model.upsert_thread(&archived_thread(
+            2,
+            Some(2),
+            "Read how the sidebar groups threads",
+        ));
+        assert_eq!(model.selection(), Selection::Thread(ThreadId::new(1)));
+    }
+
+    /// Shift+Backspace archives the selected thread, if it is listed in
+    /// the projects: a draft, or a thread in the archive, sends nothing.
+    #[test]
+    fn archiving_the_selection_needs_a_listed_thread() {
+        let mut model = WorkspaceModel::fixture_with_archived();
+        assert_eq!(model.submit_archive_selected(), None);
+        model.select_thread(ThreadId::new(5));
+        assert_eq!(model.submit_archive_selected(), None, "in the archive");
+        model.select_thread(ThreadId::new(2));
+        assert_eq!(
+            model.submit_archive_selected().map(|(_, command)| command),
+            Some(WireCommand::ArchiveThread {
+                thread_id: ThreadId::new(2)
+            })
+        );
+    }
+
+    /// Deleting the last thread there is leaves a draft in its project.
+    #[test]
+    fn deleting_the_last_thread_leaves_a_draft_in_its_project() {
+        let mut model = WorkspaceModel::default();
+        model.connected(false);
+        model.show_snapshot(&[project(1, "only")], &[thread(1, Some(1), "alone")]);
+        model.select_thread(ThreadId::new(1));
+        model.remove_thread(ThreadId::new(1));
+        assert_eq!(
+            model.selection(),
+            Selection::Draft(Group::Project(ProjectId::new(1)))
+        );
+    }
+
+    /// Archiving the selected thread's project moves the selection past
+    /// all of the project's threads; with no thread left to pick, it goes to
+    /// a draft in the thread's group (no project, once that is archived).
+    #[test]
+    fn archiving_the_selected_threads_project_skips_its_threads() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.select_thread(ThreadId::new(4));
+        model.upsert_project(&archived_project(1, "oneiric"));
+        assert_eq!(model.selection(), Selection::Thread(ThreadId::new(2)));
+
+        let mut model = WorkspaceModel::default();
+        model.connected(false);
+        model.show_snapshot(&[project(1, "only")], &[thread(1, Some(1), "alone")]);
+        model.select_thread(ThreadId::new(1));
+        model.upsert_thread(&archived_thread(1, Some(1), "alone"));
+        assert_eq!(
+            model.selection(),
+            Selection::Draft(Group::Project(ProjectId::new(1)))
+        );
     }
 
     /// Deleting asks first, saying what goes and what stays; the project's
@@ -2104,14 +2571,18 @@ mod tests {
         assert_eq!(model.threads().len(), 4);
     }
 
-    /// A removed row goes; what was selected in it, or renamed, lets go.
+    /// A removed row goes; a deleted selected thread gives way to its
+    /// neighbour, as an archived one does (the list is oneiric (4, 1),
+    /// the-zed (2), No project (3)), and a draft in a deleted project goes
+    /// to no project.
     #[test]
     fn removed_rows_go() {
         let mut model = WorkspaceModel::fixture_with_projects();
         model.select_thread(ThreadId::new(4));
         model.remove_thread(ThreadId::new(4));
+        assert_eq!(model.selection(), Selection::Thread(ThreadId::new(1)));
         model.remove_thread(ThreadId::new(1));
-        assert_eq!(model.selection(), Selection::Draft(Group::NoProject));
+        assert_eq!(model.selection(), Selection::Thread(ThreadId::new(2)));
         model.start_draft(Group::Project(ProjectId::new(1)));
         model.remove_project(ProjectId::new(1));
         assert_eq!(model.selection(), Selection::Draft(Group::NoProject));

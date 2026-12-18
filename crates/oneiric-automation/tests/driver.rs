@@ -152,7 +152,7 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
 async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppContext) {
     let (view, _recorder, cx) = open(cx, WorkspaceModel::fixture(1));
     // A row arrives and nothing has painted it yet.
-    cx.update(|_, cx| {
+    cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             let thread = oneiric_protocol::WireThread {
                 thread_id: ThreadId::new(2),
@@ -161,7 +161,7 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
                 created_at_ms: 0,
                 archived_at_ms: None,
             };
-            view.upsert_thread(&thread, cx);
+            view.upsert_thread(&thread, window, cx);
         });
     });
 

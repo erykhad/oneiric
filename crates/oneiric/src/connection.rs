@@ -334,6 +334,7 @@ async fn serve(
 fn outcome(reply: Reply) -> CommandOutcome {
     match reply {
         Reply::Accepted => CommandOutcome::Accepted,
+        Reply::Created(thread) => CommandOutcome::Created(thread),
         Reply::Rejected(reason) => CommandOutcome::Rejected(reason),
         Reply::Failed(reason) => CommandOutcome::Failed(reason),
         // Only a settings write gets this, and the settings as the file now

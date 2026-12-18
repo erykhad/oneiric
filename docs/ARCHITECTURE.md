@@ -58,7 +58,9 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
 6. Every connection sends each changed project or thread as a row
    (`project_upserted`, `thread_upserted`, with the event's `seq`), or
    says it was deleted (`project_removed`, `thread_removed`); the requesting client also gets `accepted`,
-   `rejected` or `failed`. Clients render rows; they never interpret events.
+   `rejected` or `failed`. A `create_thread`'s `accepted` names the thread
+   (`created_thread`), usually before its row arrives, so the client that
+   asked can open it. Clients render rows; they never interpret events.
 
 ## Projects and threads
 
@@ -118,7 +120,10 @@ does not validate titles: it sends what was typed and shows the daemon's
 event arrives, never optimistically. The composer is cleared once the
 command is emitted, and the user's text is never lost: every
 submission gets exactly one outcome, and unless it is `accepted` the title
-goes back into the composer (if the user has not typed since).
+goes back into the composer (if the user has not typed since). Once it is
+accepted, the new thread takes its draft's place as the selection, with
+focus, when its row arrives (unless the user left the draft by then), as
+Zed's sidebar turns a draft into its thread.
 
 A project or thread is renamed in its sidebar row: Rename in the row's
 context menu (gpui-component's `ContextMenuExt`, so Shift+F10 opens it too),
@@ -131,13 +136,24 @@ name), and a name left as it was sends nothing
 new threads, the row keeps its name until the daemon sends it renamed, and a
 rename that does not go through opens again with what was typed, unless
 another rename is open by then. The same menu archives or unarchives the row;
-archived projects (with their threads) and threads are listed under one
-"Archived" row at the bottom of the sidebar, closed until clicked (the
-clock in the sidebar's footer opens and closes it too). A thread's row
-also shows rename and archive buttons on hover. The menu's last item, or
-Del on the selected thread, deletes the row after a dialog that says what
-goes and what stays (focus starts on Cancel, so Enter never
-deletes); a project's delete names the threads the dialog counted, and
+archived projects (with their threads) and threads leave the sidebar's list,
+and the clock in its footer shows them in the projects' place, under an
+"Archived" header, until clicked again, a new thread is started or sent, or
+nothing is left in it (as Zed's sidebar swaps its thread list for its
+history); with everything archived, the list gives way to the first run's
+placeholder. Clicking a thread in the archive unarchives it (with its
+project, if that is archived) and shows the projects with it selected, as
+Zed's history restores a thread it opens; Unarchive in a thread's menu
+there brings its project out with it. Archiving or deleting the selected
+thread (or archiving its project) selects its neighbour, as Zed's sidebar
+does: the next thread in its project, else the one before, else the next or
+previous anywhere, else a draft. A thread's row also shows rename and archive buttons on hover, or,
+in the archive, a delete button. Zed's sidebar keys work too: Ctrl+G (Cmd+G)
+shows or hides the archive, Shift+Backspace archives the selected thread,
+and Ctrl+Backspace (Cmd+Shift+Backspace) deletes it, as Del does. The
+menu's last item, or Del on the selected thread, deletes the row after a
+dialog that says what goes and what stays (focus starts on Cancel, so Enter
+never deletes); a project's delete names the threads the dialog counted, and
 the daemon refuses it if the project has others by then.
 
 Both windows draw their own title bars (`TitlebarOptions::appears_transparent`).

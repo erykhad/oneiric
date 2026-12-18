@@ -13,7 +13,9 @@
 //! those commands were committed shows in what the daemon sends on resume.
 
 use futures_util::{SinkExt, StreamExt};
-use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, WireCommand, WireMachine};
+use oneiric_protocol::{
+    ClientMessage, PROTOCOL_VERSION, ServerMessage, ThreadId, WireCommand, WireMachine,
+};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -73,6 +75,8 @@ pub struct Welcome {
 pub enum Reply {
     /// Committed.
     Accepted,
+    /// Committed, and the command created this thread.
+    Created(ThreadId),
     /// A rule refused it, with the rule's message; nothing was committed.
     Rejected(String),
     /// The daemon could not commit it; nothing was committed.
@@ -267,7 +271,13 @@ impl<K> Client<K> {
                 self.last_seq = self.last_seq.max(seq);
                 return Incoming::Message(message);
             }
-            ServerMessage::Accepted { request_id } => (request_id, Reply::Accepted),
+            ServerMessage::Accepted {
+                request_id,
+                created_thread,
+            } => (
+                request_id,
+                created_thread.map_or(Reply::Accepted, Reply::Created),
+            ),
             ServerMessage::Rejected {
                 request_id,
                 ref reason,
