@@ -13,9 +13,16 @@ pub enum Stopped {
     /// Every process of the tree exited within the grace period.
     Exited(ExitStatus),
     /// Something was still running when the grace period ended, and the
-    /// whole tree was killed. The status is the root's: how it exited on
-    /// its own if it had, or its being killed.
-    Killed(ExitStatus),
+    /// whole tree was killed.
+    Killed {
+        /// The root's status: how it exited on its own if it had, or its
+        /// being killed.
+        status: ExitStatus,
+        /// Whether the root had exited on its own before the kill (only
+        /// what it left behind was killed). On Windows a killed root exits
+        /// with code 1, so the status alone cannot tell the two apart.
+        root_exited_first: bool,
+    },
 }
 
 /// A process started by [`crate::Spawn::start_tree`], with every process it
@@ -113,11 +120,18 @@ impl ProcessTree {
         // On Windows the job's own try_wait also waits for the job to be
         // empty, so ask the process itself, at the bottom of the wrappers.
         #[cfg(windows)]
-        return root(self.child.as_mut()).try_wait();
-        // On Unix the group's try_wait reaps the root on its own and keeps
-        // its status.
+        return native_child(self.child.as_mut(), MAX_WRAPPERS)?.try_wait();
+        // On Unix the group's try_wait reaps the root and keeps its status.
+        // If the root left its group (`setpgid`), the group wait never sees
+        // it, so ask the process itself; std keeps the status it reaps, so
+        // the group's later `wait` gets it too.
         #[cfg(unix)]
-        return self.child.try_wait();
+        {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(Some(status));
+            }
+            native_child(self.child.as_mut(), MAX_WRAPPERS)?.try_wait()
+        }
     }
 
     /// Whether every process of the tree has exited: the one started and
@@ -126,12 +140,13 @@ impl ProcessTree {
         if self.gone {
             return Ok(true);
         }
-        // On Windows this also needs the job to be empty.
+        // On Windows the job's try_wait also needs the job to be empty.
+        #[cfg(windows)]
         if self.child.try_wait()?.is_none() {
             return Ok(false);
         }
         #[cfg(unix)]
-        if group_has_members(self.pid())? {
+        if self.try_wait()?.is_none() || group_has_members(self.pid())? {
             return Ok(false);
         }
         self.gone = true;
@@ -141,14 +156,19 @@ impl ProcessTree {
     /// Stop the tree gracefully: close stdin (if it was not taken), give
     /// the tree `grace` to exit on its own, then kill whatever still runs.
     ///
-    /// Stdout and stderr ends that were never taken are closed first, so a
-    /// process writing as it shuts down gets an error instead of blocking
-    /// on a full pipe. A caller holding those ends must keep reading them
-    /// until this returns, or the process may block and be killed.
+    /// Stdout and stderr ends that were never taken are drained on threads
+    /// of their own until the tree closes them, so a process writing as it
+    /// shuts down neither blocks on a full pipe nor dies of a broken one. A
+    /// caller holding those ends must keep reading them until this returns,
+    /// or the process may block and be killed.
     pub fn stop(mut self, grace: Duration) -> io::Result<Stopped> {
         drop(self.take_stdin());
-        drop(self.take_stdout());
-        drop(self.take_stderr());
+        if let Some(stdout) = self.take_stdout() {
+            drain(stdout);
+        }
+        if let Some(stderr) = self.take_stderr() {
+            drain(stderr);
+        }
         let deadline = Instant::now() + grace;
         loop {
             if self.has_exited()? {
@@ -160,11 +180,17 @@ impl ProcessTree {
             }
             std::thread::sleep(left.min(POLL));
         }
-        Ok(Stopped::Killed(self.kill_tree()?))
+        let root_exited_first = self.try_wait()?.is_some();
+        Ok(Stopped::Killed {
+            status: self.kill_tree()?,
+            root_exited_first,
+        })
     }
 
     /// Kill every process of the tree now, and reap the one started.
-    /// Returns its exit status.
+    /// Returns its exit status (on Windows, code 1 for a killed root; call
+    /// [`ProcessTree::try_wait`] first to know whether it exited on its
+    /// own).
     pub fn kill(mut self) -> io::Result<ExitStatus> {
         self.kill_tree()
     }
@@ -174,8 +200,20 @@ impl ProcessTree {
         // group's ID reserved. If none is left, the ID may already belong
         // to another group, so do not signal it.
         #[cfg(unix)]
-        if !self.gone && self.child.try_wait()?.is_some() && !group_has_members(self.pid())? {
-            self.gone = true;
+        if !self.gone {
+            if self.try_wait()?.is_some() {
+                if !group_has_members(self.pid())? {
+                    self.gone = true;
+                }
+            } else {
+                // The root is unreaped, so its PID is still its own: kill it
+                // directly too, in case it left its group.
+                match native_child(self.child.as_mut(), MAX_WRAPPERS)?.kill() {
+                    Ok(()) => {}
+                    Err(err) if crate::is_no_such_process(&err) => {}
+                    Err(err) => return Err(err),
+                }
+            }
         }
         if !self.gone {
             match self.child.start_kill() {
@@ -199,20 +237,32 @@ impl Drop for ProcessTree {
     }
 }
 
-/// The process that was started, under the wrappers around it (job object,
-/// kill on drop): the innermost child, which is its own inner one.
-#[cfg(windows)]
-fn root(child: &mut dyn ChildWrapper) -> &mut dyn ChildWrapper {
-    let outer = std::ptr::from_ref::<dyn ChildWrapper>(child).cast::<()>();
-    let inner = child.inner_mut();
-    if std::ptr::eq(
-        std::ptr::from_ref::<dyn ChildWrapper>(inner).cast::<()>(),
-        outer,
-    ) {
-        inner
-    } else {
-        root(inner)
+/// How many wrappers [`native_child`] looks through (`start` adds at most
+/// three: kill on drop, job object or process group).
+const MAX_WRAPPERS: u8 = 8;
+
+/// The process that was started, under the wrappers around it: the std
+/// child at the bottom of the chain, found by type.
+fn native_child(child: &mut dyn ChildWrapper, depth: u8) -> io::Result<&mut std::process::Child> {
+    use std::any::Any;
+    if (&*child as &dyn Any).is::<std::process::Child>() {
+        return (child as &mut dyn Any)
+            .downcast_mut()
+            .ok_or_else(|| io::Error::other("the native child changed type"));
     }
+    if depth == 0 {
+        return Err(io::Error::other(
+            "no native child under the process wrappers",
+        ));
+    }
+    native_child(child.inner_mut(), depth - 1)
+}
+
+/// Read `pipe` to its end on a thread of its own, discarding what it says.
+fn drain(mut pipe: impl io::Read + Send + 'static) {
+    std::thread::spawn(move || {
+        let _ = io::copy(&mut pipe, &mut io::sink());
+    });
 }
 
 /// Whether the process group `pgid` still has a member: signal 0 reaches
@@ -295,6 +345,19 @@ mod tests {
         }
     }
 
+    /// Helper process: once stdin closes, writes a megabyte to stdout and
+    /// to stderr (more than a pipe holds) and exits successfully.
+    #[test]
+    #[ignore = "helper process for the process tree tests"]
+    fn helper_writes_on_shutdown() {
+        let _ = io::stdin().read_to_end(&mut Vec::new());
+        let chunk = "x".repeat(1024);
+        for _ in 0..1024 {
+            println!("{chunk}");
+            eprintln!("{chunk}");
+        }
+    }
+
     /// Read lines until one starts with `prefix`, and return the rest of it.
     fn read_until(reader: &mut impl BufRead, prefix: &str) -> String {
         let mut line = String::new();
@@ -348,11 +411,30 @@ mod tests {
     }
 
     #[test]
+    fn stopping_drains_output_nobody_took() {
+        let tree = helper("helper_writes_on_shutdown").start_tree().unwrap();
+        let stopped = tree.stop(Duration::from_secs(10)).unwrap();
+        assert!(
+            matches!(stopped, Stopped::Exited(status) if status.success()),
+            "writing on shutdown neither blocks nor fails: {stopped:?}"
+        );
+    }
+
+    #[test]
     fn stopping_kills_what_outlives_the_grace_period() {
         let (tree, grandchild) = tree_with_a_grandchild("helper_leaves_a_grandchild");
         let pid = tree.pid();
         let stopped = tree.stop(Duration::from_millis(500)).unwrap();
-        assert!(matches!(stopped, Stopped::Killed(_)), "{stopped:?}");
+        assert!(
+            matches!(
+                stopped,
+                Stopped::Killed {
+                    root_exited_first: true,
+                    ..
+                }
+            ),
+            "the child exits on EOF; only the grandchild is killed: {stopped:?}"
+        );
         assert_gone(pid, "child");
         assert_gone(grandchild, "grandchild");
     }
@@ -362,7 +444,16 @@ mod tests {
         let (tree, grandchild) = tree_with_a_grandchild("helper_ignores_stdin");
         let pid = tree.pid();
         let stopped = tree.stop(Duration::from_millis(300)).unwrap();
-        assert!(matches!(stopped, Stopped::Killed(_)), "{stopped:?}");
+        assert!(
+            matches!(
+                stopped,
+                Stopped::Killed {
+                    root_exited_first: false,
+                    ..
+                }
+            ),
+            "{stopped:?}"
+        );
         assert_gone(pid, "child");
         assert_gone(grandchild, "grandchild");
     }
@@ -409,7 +500,10 @@ mod tests {
         let stopped = tree.stop(Duration::from_millis(300)).unwrap();
         assert_eq!(
             stopped,
-            Stopped::Killed(status),
+            Stopped::Killed {
+                status,
+                root_exited_first: true
+            },
             "the root's own status is kept"
         );
         assert_gone(grandchild, "grandchild");
