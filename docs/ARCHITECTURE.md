@@ -32,11 +32,11 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
-| `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging | Hold logic a view-model could, or anything dev-only |
+| `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's own preferences (`desktop.json`) | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries | Be depended on by anything that ships |
 | `oneiric-process` | Spawning, waiting for and killing processes | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
-| `oneiric-install` | What the daemon shares with the updater: the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
+| `oneiric-install` | What the daemon shares with the updater (and the desktop app, for its config directory): the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
 
 Planned next, each arriving with the slice that needs it: `oneiric-provider`
 (the provider trait, canonical provider events and capabilities, shaped by
@@ -312,6 +312,17 @@ the daemon creates begins with `"$schema": "./settings.schema.json"`, so
 editors complete, check and explain the file. The schema, with each
 setting's `x-oneiric-scope` (`machine` or `user`), is snapshot-tested like
 the protocol's.
+
+The desktop app's own preferences are not daemon settings (ADR 0006:
+appearance belongs to the client). Today that is the theme: the settings
+window's Appearance section chooses one of the bundled themes (the design
+canvas's palettes, all in `assets/themes/oneiric.json`), which
+`oneiric_ui::theme::set_theme` applies to every window at once. The app
+keeps it in `desktop.json` in its own config directory, which follows the
+daemon's rule (`--config-dir`: `%APPDATA%\oneiric` when installed, `.dev`
+in a development build), so it sits next to `settings.json`. Only the app
+reads and writes that file; a key it does not know is kept, and a file
+that does not parse is left for the person to fix, never overwritten.
 
 ## Local only, for now
 

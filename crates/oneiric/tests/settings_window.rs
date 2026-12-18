@@ -2,7 +2,9 @@
 //! real in-process daemon (see `click_through.rs`): it opens from the
 //! account menu and from `Ctrl+,`, shows the daemon's
 //! settings, writes a change into the daemon's `settings.json`, resets one,
-//! and closes with Esc, or with the main window.
+//! and closes with Esc, or with the main window. Its theme is the app's
+//! own: chosen there, it applies to every window and is kept in the app's
+//! preferences for the next start.
 
 // Integration tests may start a real daemon (clippy.toml, disallowed-types).
 #![allow(clippy::disallowed_types)]
@@ -14,9 +16,13 @@ use std::time::{Duration, Instant};
 use gpui::{TestAppContext, VisualTestContext};
 use oneiric::AppView;
 use oneiric::app::OPEN_SETTINGS_KEY;
+use oneiric::preferences::FILE_NAME;
 use oneiric::test_support::{Daemon, click, open_root, wait_for_app};
 use oneiric_protocol::settings::LogLevel;
 use oneiric_ui::elements::selector;
+use oneiric_ui::theme::{self, ActiveColors as _};
+use oneiric_ui::view_model::ThemeId;
+use oneiric_ui::view_model::settings::THEME_KEY;
 
 /// The level the settings window shows as selected, if any.
 fn shown_level(app: &AppView, cx: &gpui::App) -> Option<LogLevel> {
@@ -155,4 +161,60 @@ fn closing_the_main_window_closes_settings_too(cx: &mut TestAppContext) {
     cx.update(|window, _| window.remove_window());
     cx.run_until_parked();
     assert!(!cx.windows().contains(&settings));
+}
+
+/// The app's preferences file, next to the daemon's settings.
+fn preferences_file(daemon: &Daemon) -> std::path::PathBuf {
+    daemon.settings_file().with_file_name(FILE_NAME)
+}
+
+#[gpui::test]
+fn choosing_a_theme_applies_it_and_keeps_it(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let (app, cx) = open_root(cx, &daemon);
+    cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
+    let mut settings = settings_window(cx, &app);
+    click(
+        &mut settings,
+        leak(selector::settings_section("appearance")),
+    );
+    click(
+        &mut settings,
+        leak(selector::settings_choice(
+            THEME_KEY,
+            ThemeId::TokyoNight.id(),
+        )),
+    );
+
+    wait_for_app(cx, &app, "the theme", |app, cx| {
+        theme::active_theme(cx) == ThemeId::TokyoNight
+            && app.settings().read(cx).theme() == ThemeId::TokyoNight
+    });
+    cx.update(|_, cx| {
+        let tokyo = theme::colors_of(ThemeId::TokyoNight, cx).background;
+        assert_eq!(cx.colors().background, tokyo);
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let file = std::fs::read_to_string(preferences_file(&daemon)).unwrap_or_default();
+        if file.contains("\"tokyo-night\"") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not kept: {file:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[gpui::test]
+fn the_app_starts_in_the_theme_it_kept(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    std::fs::write(preferences_file(&daemon), r#"{ "theme": "everforest" }"#).unwrap();
+    let (app, cx) = open_root(cx, &daemon);
+    cx.update(|_, cx| {
+        assert_eq!(theme::active_theme(cx), ThemeId::Everforest);
+        assert_eq!(
+            app.read(cx).settings().read(cx).theme(),
+            ThemeId::Everforest
+        );
+    });
 }

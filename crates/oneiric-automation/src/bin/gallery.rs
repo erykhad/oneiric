@@ -1,7 +1,7 @@
 //! Renders one UI component from fixture data, for humans and agents.
 //!
 //! ```text
-//! gallery <component> [--out <file.png>]
+//! gallery <component> [--out <file.png>] [--theme <id>]
 //! components: workspace, workspace-empty, workspace-long,
 //!             workspace-collapsed, sidebar-collapsed, thread-selected,
 //!             project-renaming, thread-renaming, sidebar-archived,
@@ -9,11 +9,13 @@
 //!             composer-in-project,
 //!             composer-typed, composer-rejected, composer-not-sent,
 //!             settings, settings-modified, settings-overridden, settings-problems,
-//!             settings-disconnected, settings-search,
+//!             settings-disconnected, settings-search, settings-appearance,
 //!             tokens
 //! ```
 //!
 //! `tokens` is the theme's token sheet (`oneiric_ui::theme::preview`).
+//! `--theme` renders in another bundled theme than the default, by its id
+//! (`ThemeId::id`: `catppuccin-mocha`, `tokyo-night`, …).
 //!
 //! With `--out` the window is captured after it has rendered, saved as
 //! PNG, and the process exits. Capturing needs GPUI's `test-support`
@@ -29,7 +31,9 @@ use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
 use oneiric_protocol::{ProjectId, ThreadId, WireProject};
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingsModel};
-use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, Group, Target, WorkspaceModel};
+use oneiric_ui::view_model::{
+    CommandOutcome, ConnectionStatus, Group, Target, ThemeId, WorkspaceModel,
+};
 use oneiric_ui::views::WorkspaceView;
 use oneiric_ui::views::settings::{SETTINGS_WINDOW, SettingsView};
 use std::path::PathBuf;
@@ -41,7 +45,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           composer-in-project, composer-typed, \
                           composer-rejected, composer-not-sent, \
                           settings, settings-modified, settings-overridden, settings-problems, \
-                          settings-disconnected, settings-search, tokens";
+                          settings-disconnected, settings-search, settings-appearance, tokens";
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
@@ -56,8 +60,9 @@ enum Component {
     Deleting(Box<WorkspaceModel>, Target),
     /// The workspace over a model, with the command palette open.
     Palette(Box<WorkspaceModel>),
-    /// The settings window over a model, with text in its search box.
-    Settings(Box<SettingsModel>, &'static str),
+    /// The settings window over a model, with text in its search box, on
+    /// a section (`None`: the one it opens on).
+    Settings(Box<SettingsModel>, &'static str, Option<&'static str>),
     /// A preview function's sheet.
     Preview(PreviewFn),
 }
@@ -68,13 +73,19 @@ fn component(name: &str) -> Option<Component> {
         "settings-search" => Some(Component::Settings(
             Box::new(SettingsModel::fixture(LogLevel::Info)),
             "level",
+            None,
+        )),
+        "settings-appearance" => Some(Component::Settings(
+            Box::new(SettingsModel::fixture(LogLevel::Info)),
+            "",
+            Some("appearance"),
         )),
         "settings"
         | "settings-modified"
         | "settings-overridden"
         | "settings-problems"
         | "settings-disconnected" => {
-            settings_fixture(name).map(|model| Component::Settings(Box::new(model), ""))
+            settings_fixture(name).map(|model| Component::Settings(Box::new(model), "", None))
         }
         "project-renaming" => Some(Component::Renaming(
             Box::new(WorkspaceModel::fixture_with_projects()),
@@ -217,15 +228,23 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let name = args.next().unwrap_or_default();
     let mut out: Option<PathBuf> = None;
+    let mut theme = ThemeId::default();
     while let Some(arg) = args.next() {
         match (arg.as_str(), args.next()) {
             ("--out", Some(path)) => out = Some(path.into()),
+            ("--theme", Some(id)) => match ThemeId::from_id(&id) {
+                Some(id) => theme = id,
+                None => {
+                    let ids: Vec<_> = ThemeId::ALL.map(ThemeId::id).into();
+                    exit_with(&format!("unknown theme {id:?}; themes: {}", ids.join(", ")));
+                }
+            },
             _ => exit_with(&format!("unknown argument: {arg}")),
         }
     }
     let Some(component) = self::component(&name) else {
         exit_with(&format!(
-            "usage: gallery <component> [--out file.png]; components: {COMPONENTS}"
+            "usage: gallery <component> [--out file.png] [--theme id]; components: {COMPONENTS}"
         ));
     };
     gpui_platform::application()
@@ -234,6 +253,7 @@ fn main() {
             if let Err(err) = oneiric_ui::init(cx) {
                 exit_with(&format!("cannot start the UI: {err}"));
             }
+            oneiric_ui::theme::set_theme(theme, cx);
             // As the app sets them, so the title bar shows its menus.
             cx.set_menus(oneiric_ui::views::app_menus());
             let window_size = match component {
@@ -313,10 +333,14 @@ fn main() {
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }
-                        Component::Settings(model, query) => {
+                        Component::Settings(mut model, query, section) => {
+                            model.set_theme(theme);
                             let model = cx.new(|_| *model);
                             let view = cx.new(|cx| {
                                 let mut view = SettingsView::new(model, window, cx);
+                                if let Some(section) = section {
+                                    view.select(section, window, cx);
+                                }
                                 view.set_query(query, window, cx);
                                 view
                             });

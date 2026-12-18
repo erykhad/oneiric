@@ -4,26 +4,29 @@
 //!
 //! The view holds what is local to the window (the search text and the
 //! selected section); the daemon's settings live in a [`SettingsModel`]
-//! entity its owner keeps, so the window opens up to date.
+//! entity its owner keeps, so the window opens up to date. The owner also
+//! applies and keeps this app's own settings (the theme), as the window
+//! asks.
 
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
     KeyBinding, ParentElement, Pixels, Render, Role, SharedString, Size, Styled, Subscription,
     Window, WindowControlArea, actions, div, prelude::*, px,
 };
-use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::{Icon, Sizable as _};
 
 use crate::components::{TRAFFIC_LIGHTS, WindowCaptions};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
-    ActiveColors as _, BarHeight, ControlSize, HEADING_WEIGHT, OneiricColors, Radius, RowHeight,
-    StyledTypography as _, TextSize,
+    ActiveColors as _, BarHeight, ControlSize, HEADING_WEIGHT, IconSize, OneiricColors, Radius,
+    RowHeight, StyledTypography as _, TextSize, colors_of,
 };
 use crate::view_model::settings::{
-    ChoiceOption, Page, Row, RowControl, SECTIONS, Scope, SectionItem, SettingWrite, SettingsModel,
+    ChoiceOption, Page, Row, RowControl, RowScope, SECTIONS, SectionItem, SettingWrite,
+    SettingsModel, ThemeOption,
 };
-use crate::view_model::{CommandOutcome, SubmissionId};
+use crate::view_model::{CommandOutcome, SubmissionId, ThemeId};
 
 /// What the settings window asks of its owner, which sends changes to the
 /// daemon and closes the window.
@@ -35,6 +38,9 @@ pub enum SettingsEvent {
         id: SubmissionId,
         write: SettingWrite,
     },
+    /// Apply the theme `ThemeId` and keep it for the next start; tell the
+    /// model ([`SettingsModel::set_theme`]).
+    ChooseTheme(ThemeId),
     /// Close the window.
     Close,
 }
@@ -76,6 +82,10 @@ pub const SETTINGS_WINDOW_MIN: Size<Pixels> = Size {
 };
 
 const SEARCH_PLACEHOLDER: &str = "Search settings";
+const CHECK_ICON: &str = "icons/check.svg";
+/// The theme cards' columns, and the height of the window each draws.
+const THEME_COLUMNS: u16 = 3;
+const THEME_PREVIEW_HEIGHT: Pixels = px(72.);
 const SIDEBAR_WIDTH: Pixels = px(232.);
 const CONTENT_WIDTH: Pixels = px(720.);
 
@@ -131,8 +141,9 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn select(&mut self, section: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        self.section = section;
+    /// Show the section `id` (a [`SECTIONS`] id), clearing the search.
+    pub fn select(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.section = id;
         self.set_query("", window, cx);
     }
 
@@ -143,6 +154,12 @@ impl SettingsView {
         });
         if let Some((id, write)) = write {
             cx.emit(SettingsEvent::Write { id, write });
+        }
+    }
+
+    fn choose_theme(&mut self, theme: ThemeId, cx: &mut Context<Self>) {
+        if self.model.read(cx).theme() != theme {
+            cx.emit(SettingsEvent::ChooseTheme(theme));
         }
     }
 
@@ -353,19 +370,20 @@ impl SettingsView {
     }
 
     fn row(&self, row: Row, colors: &OneiricColors, cx: &mut Context<Self>) -> AnyElement {
-        let key = row.def.key.clone();
+        let key = row.key.clone();
+        let scope_chip = match row.scope {
+            RowScope::Machine => Some("This machine"),
+            RowScope::Device => Some("This device"),
+            RowScope::User => None,
+        };
         let name = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(
-                div()
-                    .typography(TextSize::Ui, cx)
-                    .child(row.def.title.clone()),
-            )
-            .when(row.def.scope == Scope::Machine, |name| {
-                name.child(chip("This machine", colors, cx))
+            .child(div().typography(TextSize::Ui, cx).child(row.title.clone()))
+            .when_some(scope_chip, |name, label| {
+                name.child(chip(label, colors, cx))
             })
             .when(row.modified, |name| name.child(dot(colors.accent)));
         let about = div()
@@ -387,7 +405,7 @@ impl SettingsView {
                 div()
                     .typography(TextSize::Ui, cx)
                     .text_color(colors.text_muted)
-                    .child(row.def.description.clone()),
+                    .child(row.description.clone()),
             )
             .when_some(row.overridden.clone(), |about, overridden| {
                 about.child(
@@ -408,9 +426,16 @@ impl SettingsView {
                     .text_color(colors.text_gutter)
                     .child(key.clone()),
             );
-        let control = match &row.control {
-            RowControl::Choice(options) => self.segmented(&key, options, row.enabled, colors, cx),
+        // A choice sits beside the row's text; the themes take the row's
+        // width, under it.
+        let (control, below) = match &row.control {
+            RowControl::Choice(options) => (
+                Some(self.segmented(&key, options, row.enabled, colors, cx)),
+                None,
+            ),
+            RowControl::Theme(options) => (None, Some(self.themes(&key, options, colors, cx))),
         };
+        let is_theme = matches!(row.control, RowControl::Theme(_));
         let reset_selector = selector::settings_reset(&key);
         let controls = div()
             .flex()
@@ -440,13 +465,19 @@ impl SettingsView {
                                 .hover(|style| {
                                     style.bg(colors.element_selected).text_color(colors.text)
                                 })
-                                .on_click(cx.listener(move |this, _, _, cx| this.reset(&key, cx)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_theme {
+                                        this.choose_theme(ThemeId::default(), cx);
+                                    } else {
+                                        this.reset(&key, cx);
+                                    }
+                                }))
                         })
                         .child("Reset")
                         .tagged(Tag::new(reset_selector, Role::Button, "Reset")),
                 )
             })
-            .child(control);
+            .children(control);
         div()
             .flex()
             .flex_wrap()
@@ -458,6 +489,79 @@ impl SettingsView {
             .border_color(colors.border)
             .child(about)
             .child(controls)
+            .when_some(below, |row, below| row.child(div().w_full().child(below)))
+            .into_any_element()
+    }
+
+    /// A card per theme, each drawing a small window in its own colours.
+    fn themes(
+        &self,
+        key: &str,
+        options: &[ThemeOption],
+        colors: &OneiricColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cards: Vec<AnyElement> = options
+            .iter()
+            .map(|option| {
+                let selector = selector::settings_choice(key, option.theme.id());
+                let theme = option.theme;
+                let preview = theme_preview(colors_of(theme, cx));
+                let label = div()
+                    .h(RowHeight::Menu.height())
+                    .px_2p5()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .typography(TextSize::Ui, cx)
+                    .text_color(if option.selected {
+                        colors.text
+                    } else {
+                        colors.text_secondary
+                    })
+                    .child(div().flex_1().truncate().child(option.label))
+                    .when(option.selected, |label| {
+                        label.child(
+                            Icon::empty()
+                                .path(CHECK_ICON)
+                                .size(IconSize::XSmall.px())
+                                .text_color(colors.accent),
+                        )
+                    });
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .rounded(Radius::Block.px())
+                    .border_1()
+                    .map(|card| {
+                        if option.selected {
+                            card.border_color(colors.accent).bg(colors.element_selected)
+                        } else {
+                            card.border_color(colors.border_variant)
+                                .cursor_pointer()
+                                .hover(|style| {
+                                    style
+                                        .border_color(colors.border_strong)
+                                        .bg(colors.ghost_element_hover)
+                                })
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.choose_theme(theme, cx)),
+                                )
+                        }
+                    })
+                    .child(preview)
+                    .child(label)
+                    .tagged(Tag::new(selector, Role::RadioButton, option.label))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .grid()
+            .grid_cols(THEME_COLUMNS)
+            .gap_3()
+            .children(cards)
             .into_any_element()
     }
 
@@ -514,6 +618,80 @@ impl SettingsView {
             .children(items)
             .into_any_element()
     }
+}
+
+/// A window drawn small in the tokens `t`: a title bar, a sidebar with a
+/// selected row, and a pane with text, a raised box and the state colours.
+fn theme_preview(t: &OneiricColors) -> impl IntoElement {
+    let line = |color: Hsla, width: f32| {
+        div()
+            .h(px(4.))
+            .w(gpui::relative(width))
+            .rounded(Radius::Full.px())
+            .bg(color)
+    };
+    let sidebar = div()
+        .w(px(52.))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .p(px(6.))
+        .bg(t.background)
+        .border_r_1()
+        .border_color(t.border)
+        .child(
+            div()
+                .h(px(10.))
+                .px(px(3.))
+                .flex()
+                .items_center()
+                .rounded(Radius::Control.px())
+                .bg(t.element_selected)
+                .child(line(t.text, 0.8)),
+        )
+        .child(div().px(px(3.)).child(line(t.text_muted, 0.6)))
+        .child(div().px(px(3.)).child(line(t.text_muted, 0.7)));
+    let states = div().flex().gap(px(4.)).children(
+        [t.accent, t.success, t.warning, t.error, t.merged]
+            .map(|color| div().size(px(6.)).rounded(Radius::Full.px()).bg(color)),
+    );
+    let pane = div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .p(px(6.))
+        .bg(t.background)
+        .child(line(t.text, 0.7))
+        .child(line(t.text_muted, 0.5))
+        .child(
+            div()
+                .h(px(14.))
+                .px(px(4.))
+                .flex()
+                .items_center()
+                .rounded(Radius::Control.px())
+                .bg(t.surface_raised)
+                .border_1()
+                .border_color(t.border_variant)
+                .child(line(t.text_placeholder, 0.4)),
+        )
+        .child(states);
+    div()
+        .h(THEME_PREVIEW_HEIGHT)
+        .flex()
+        .flex_col()
+        .bg(t.window_background)
+        .child(
+            div()
+                .h(px(8.))
+                .flex_none()
+                .bg(t.window_background)
+                .border_b_1()
+                .border_color(t.border),
+        )
+        .child(div().flex_1().min_h_0().flex().child(sidebar).child(pane))
 }
 
 fn dot(color: Hsla) -> impl IntoElement {

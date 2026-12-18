@@ -5,7 +5,8 @@
 //! the only difference is the hook that starts the MCP server once the
 //! window exists.
 //!
-//! Usage: `oneiric-dev [--daemon ws://127.0.0.1:7878/ws] [--automation-port 7879]`
+//! Usage: `oneiric-dev [--daemon ws://127.0.0.1:7878/ws] [--automation-port 7879]
+//! [--config-dir .dev]`
 
 #[cfg(debug_assertions)]
 fn main() {
@@ -15,10 +16,12 @@ fn main() {
     oneiric::logging::init("info,rmcp=warn");
     let mut daemon = oneiric::DEFAULT_DAEMON.to_owned();
     let mut port = mcp::DEFAULT_PORT;
+    let mut config_dir = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match (arg.as_str(), args.next()) {
             ("--daemon", Some(value)) => daemon = value,
+            ("--config-dir", Some(value)) => config_dir = Some(value.into()),
             ("--automation-port", Some(value)) => match value.parse() {
                 Ok(value) => port = value,
                 Err(_) => usage(),
@@ -31,8 +34,9 @@ fn main() {
         .join(".dev")
         .join("shots");
 
-    tracing::info!(daemon, "starting");
-    let result = oneiric::run(daemon, move |window, app, cx| {
+    let config_dir = config_dir.unwrap_or_else(oneiric::preferences::default_config_dir);
+    tracing::info!(daemon, config_dir = %config_dir.display(), "starting");
+    let result = oneiric::run(daemon, config_dir, move |window, app, cx| {
         let options = mcp::Options { port, shots_dir };
         let workspace = app.read(cx).workspace().downgrade();
         match mcp::start(options, window.window_handle(), workspace, cx) {
@@ -51,7 +55,7 @@ fn main() {
 #[cfg(debug_assertions)]
 fn usage() -> ! {
     tracing::error!(
-        "usage: oneiric-dev [--daemon {}] [--automation-port <port>]",
+        "usage: oneiric-dev [--daemon {}] [--automation-port <port>] [--config-dir <dir>]",
         oneiric::DEFAULT_DAEMON
     );
     std::process::exit(2);

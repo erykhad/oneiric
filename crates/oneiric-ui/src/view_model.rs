@@ -73,6 +73,69 @@ impl AgentKind {
     pub const ALL: [AgentKind; 1] = [AgentKind::ClaudeCode];
 }
 
+/// One of the bundled themes: the design system's tokens in one palette.
+/// Adding one: a variant here, its entry in [`ThemeId::ALL`], and a theme
+/// of that [`name`](ThemeId::name) in the theme file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ThemeId {
+    /// The design system's own palette.
+    #[default]
+    CatppuccinFrappe,
+    CatppuccinMocha,
+    Graphite,
+    RosePine,
+    Everforest,
+    TokyoNight,
+    /// Delta's look, from the canvas's first design system (Page 1).
+    Delta,
+}
+
+impl ThemeId {
+    /// Every theme, in the order the settings list them (so `theme as
+    /// usize` indexes it).
+    pub const ALL: [ThemeId; 7] = [
+        ThemeId::CatppuccinFrappe,
+        ThemeId::CatppuccinMocha,
+        ThemeId::Graphite,
+        ThemeId::RosePine,
+        ThemeId::Everforest,
+        ThemeId::TokyoNight,
+        ThemeId::Delta,
+    ];
+
+    /// Its name, as people and the theme file call it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CatppuccinFrappe => "Catppuccin Frappé",
+            Self::CatppuccinMocha => "Catppuccin Mocha",
+            Self::Graphite => "Graphite",
+            Self::RosePine => "Rosé Pine",
+            Self::Everforest => "Everforest",
+            Self::TokyoNight => "Tokyo Night",
+            Self::Delta => "Delta",
+        }
+    }
+
+    /// Its id, as files spell it: ASCII, so it never depends on how a name
+    /// is accented.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::CatppuccinFrappe => "catppuccin-frappe",
+            Self::CatppuccinMocha => "catppuccin-mocha",
+            Self::Graphite => "graphite",
+            Self::RosePine => "rose-pine",
+            Self::Everforest => "everforest",
+            Self::TokyoNight => "tokyo-night",
+            Self::Delta => "delta",
+        }
+    }
+
+    /// The theme whose [`id`](ThemeId::id) is `id`.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|theme| theme.id() == id)
+    }
+}
+
 /// Whether the composer holds something to send. Only how the send button
 /// looks depends on it: an empty title is still sent, for the daemon to
 /// judge.
@@ -210,6 +273,17 @@ mod tests {
         assert!(!composer_ready(""));
         assert!(!composer_ready("  \n"));
         assert!(composer_ready(" fix the bug "));
+    }
+
+    #[test]
+    fn theme_ids_round_trip_and_are_unique() {
+        for (index, theme) in ThemeId::ALL.into_iter().enumerate() {
+            assert_eq!(theme as usize, index, "{theme:?} is out of order");
+            assert_eq!(ThemeId::from_id(theme.id()), Some(theme));
+            assert!(theme.id().is_ascii(), "{}", theme.id());
+        }
+        assert_eq!(ThemeId::from_id("Catppuccin Frappé"), None);
+        assert_eq!(ThemeId::default(), ThemeId::CatppuccinFrappe);
     }
 
     /// The palette lists each menu item once, but not Edit's or its own.

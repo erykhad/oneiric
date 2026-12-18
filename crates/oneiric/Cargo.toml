@@ -22,9 +22,12 @@ gpui.workspace = true
 gpui-component.workspace = true
 gpui_platform.workspace = true
 oneiric-client.workspace = true
+oneiric-install.workspace = true
 oneiric-protocol.workspace = true
 oneiric-server = { workspace = true, optional = true }
 oneiric-ui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -38,7 +41,7 @@ futures-util.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 oneiric = { workspace = true, features = ["test-support"] }
 oneiric-server = { workspace = true, features = ["test-support"] }
-serde_json.workspace = true
+tempfile.workspace = true
 tokio-tungstenite.workspace = true
 
 [build-dependencies]
