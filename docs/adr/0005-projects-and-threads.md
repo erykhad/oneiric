@@ -54,7 +54,7 @@ How other agent and editor apps model this:
 
 - A thread's working folder is its project's root; a thread in no project
   will need a working directory decided when agents run (a scratch folder,
-  or asking for one).
+  or asking for one). ADR 0008 decides it: the user's home folder.
 - Removing or archiving projects and threads, worktrees per thread (T3
   Code's `worktree_path`, Orca's tasks) and per-project settings come as
   new events and row fields, additively.

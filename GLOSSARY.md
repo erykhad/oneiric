@@ -31,10 +31,12 @@
 - **Approval**: a pending request to allow one tool call (an edit, a
   command), answered allow or deny.
 - **Permission mode**: a thread's rule for which tool calls need an
-  approval. New threads start supervised (every edit and command asks);
+  approval. New threads start supervised (edits and commands that are not
+  read-only ask);
   each provider declares the modes it has.
-- **Tested range**: the provider versions an adapter has golden transcripts
-  for. Below it the provider is refused; above it, it runs with a warning.
+- **Tested range**: from the oldest to the newest provider version an adapter
+  has golden transcripts for. Below it the provider is refused; above it, it
+  runs with a warning.
 - **Command**: a request to change state; may be rejected.
 - **Event**: a committed fact; never rejected once stored.
 - **Decide**: the pure function from state and command to events.

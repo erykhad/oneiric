@@ -42,7 +42,7 @@ has no answer. How other apps drive it:
   ([claude.rs](https://github.com/BloopAI/vibe-kanban/blob/09576b3e6589abe3ee11d090fc1abd506bc39272/crates/executors/src/executors/claude.rs#L165)).
   Sculptor (Python) and Jean (Go) also speak the wire directly; opcode
   (Tauri) skips approvals with `--dangerously-skip-permissions`.
-- **cmux** and **Emdash** also run the interactive TUI in a terminal and
+- **cmux** and **Emdash** run the interactive TUI in a terminal and
   learn its state from hooks or by tailing Claude's transcript files;
   approvals stay in the terminal
   ([agent-chat/README.md](https://github.com/manaflow-ai/cmux/blob/d83937d73ff0e9c7e57507fcc00d483e42b3b343/agent-chat/README.md)).
@@ -64,19 +64,24 @@ worktree. Zed falls back to the home folder when a thread has no project
   (the prompt cache stays warm, and messages can be queued mid-turn),
   stopped when the thread has been idle for a while or the daemon shuts
   down, and reopened with `--resume <session id>`, Claude's provider
-  session. The effect worker (the outbox, ADR 0003) owns the process. Each
+  session. Idle means Claude reports `session_state_changed: idle` and no
+  background task is running: a `result` alone is not enough, because a
+  background subagent that finishes later starts a turn of its own. A
+  long-lived effect, run by the provider's executor, owns the process
+  (the outbox and effect worker of ADR 0003). Each
   message from it becomes a command the engine decides and commits; an
   approval is committed as a pending request and answered by a later
   effect that writes the `control_response`.
 - **The working folder is the thread's project root.** A thread in no
-  project runs in the user's home folder, as Zed does. Until trust for
-  unseen folders exists, such threads load only user-level Claude settings.
-  A worktree per thread will be a later opt-in field on the thread.
-- **New threads start supervised.** That is Claude's `default` mode: every
-  edit and command needs approval. Permission modes map onto Claude's
-  `default`, `acceptEdits`, `plan`, `auto`, `dontAsk` and
-  `bypassPermissions`, and the adapter declares only the ones the CLI
-  reports available (`auto` and `bypassPermissions` can be turned off).
+  project runs in the user's home folder, as Zed does. A worktree per thread will be a later opt-in field on the thread.
+- **New threads start supervised.** That is Claude's `default` mode:
+  edits, and any command Claude does not treat as read-only, need
+  approval; reads and read-only commands do not. Permission modes map onto
+  Claude's `default`, `acceptEdits`, `plan`, `auto`, `dontAsk` and
+  `bypassPermissions`. Neither the `initialize` response nor `system/init`
+  lists which modes are available, only the current one, and `auto` and
+  `bypassPermissions` can be turned off; how the adapter learns what to
+  declare is left to the adapter's slice.
 - **Sign-in stays Anthropic's.** oneiric never offers its own Claude
   sign-in, never reads or stores `~/.claude` credentials, `~/.claude.json`
   or keychain entries, and never modifies or redistributes the binary. The
@@ -93,13 +98,13 @@ worktree. Zed falls back to the home folder when a thread has no project
   same page forbids ("you can't use the Claude Code or Anthropic names or
   logos as part of your own product, feature, or company name").
 - **Drift is expected and contained.** The adapter accepts a tested version
-  range: it refuses `claude` below a floor and warns above the newest
-  version it has transcripts for. The floor is set when the first
-  transcripts are recorded; 2.1.327, the oldest external `claude` that
-  `claude-agent-acp` accepts
-  ([README](https://github.com/agentclientprotocol/claude-agent-acp/blob/37be4f3713172c663ab048485f34e683e117bdc7/README.md)),
-  is the candidate. It detects features from
-  `system/init.capabilities`, not from version numbers. It decodes
+  range, from the oldest to the newest version it has golden transcripts
+  for: it refuses `claude` below it and warns above it. The first
+  recordings are of 2.1.352, so that is the whole range for now; the
+  native install updates itself, so users are rarely behind. It detects
+  features from the `capabilities` list of the `initialize` response at
+  spawn, updated by the one in each turn's `system/init` (which arrives
+  only after the first user message), not from version numbers. It decodes
   tolerantly: an unknown message type or field is kept and never fails a
   turn. Golden transcripts recorded per CLI version in
   `fixtures/claude-code/<version>/` are replayed by
@@ -107,15 +112,18 @@ worktree. Zed falls back to the home folder when a thread has no project
 - **Each `claude` is its own process tree.** On Windows it runs in its own
   Job Object (kill on close), on macOS in its own process group, both
   through `oneiric-process`. Shutdown is interrupt, close stdin, a grace
-  period, then kill the tree. A `.cmd` or `.bat` launcher is refused, since
-  arguments reach `cmd.exe` unescaped (CVE-2024-27980, "BatBadBut"; the
-  Python SDK refuses them for the same reason,
-  [subprocess_cli.py](https://github.com/anthropics/claude-agent-sdk-python/blob/1988d83c66b805b6cb46e9745731fe487549d2a5/src/claude_agent_sdk/_internal/transport/subprocess_cli.py#L501)).
+  period, then kill the tree (the grace period is ADR 0003's effect
+  worker's). A `.cmd` or `.bat` launcher is refused, since arguments
+  cannot be escaped reliably for `cmd.exe` (`%VAR%` expands even inside
+  quotes; CVE-2024-27980 "BatBadBut", and CVE-2024-24576 for Rust's std);
+  the Python SDK refuses them too
+  ([subprocess_cli.py](https://github.com/anthropics/claude-agent-sdk-python/blob/1988d83c66b805b6cb46e9745731fe487549d2a5/src/claude_agent_sdk/_internal/transport/subprocess_cli.py#L623)).
 - **Capabilities are Claude's own.** The adapter declares: interrupt (with
   a receipt), approvals per tool call (with "always allow" suggestions),
   questions (`AskUserQuestion`), plan mode, the permission modes above,
   model switch mid-session, queueing and steering mid-turn, resume by id,
-  fork (`--fork-session`), rewind (`--resume-session-at`, `rewind_files`),
+  fork (`--fork-session`), rewind (`--resume-session-at`, and `rewind_files` with file
+  checkpointing enabled),
   images in prompts, host-served MCP tools (`mcp_message`), hook callbacks,
   subagents with nested transcripts, todo lists (where the model has them),
   compaction events, rate-limit and usage reports, a context-usage query
@@ -163,13 +171,15 @@ worktree. Zed falls back to the home folder when a thread has no project
 - Claude prunes its transcripts after 30 days by default
   ([sessions](https://code.claude.com/docs/en/sessions#where-transcripts-are-stored)),
   so resuming an old thread can fail; the thread's own history stays in
-  oneiric's log, and what to do then is decided with resume.
+  oneiric's log, and what to do then is decided when resuming provider
+  sessions is built.
 - A pending request cannot outlive its process: if `claude` withdraws it
   (`control_cancel_request`) or exits, it ends unanswered.
 - Without `--bare`, `claude` runs a project's hooks and `.mcp.json` servers
   "even in a folder you've never trusted"
   ([headless](https://code.claude.com/docs/en/headless#start-faster-with-bare-mode)).
-  Until folder trust exists (ADR 0006), adding a project is what lets them
-  run.
+  Until folder trust exists (ADR 0006), adding a project, or starting a
+  thread in no project in the home folder, lets them run. Folder trust is
+  an open question for the user.
 - Nothing needs Node: the native installer ships `claude.exe`, and the
   daemon spawns nothing else for Claude.
