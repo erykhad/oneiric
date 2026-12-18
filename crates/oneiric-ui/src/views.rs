@@ -55,7 +55,6 @@ use gpui_component::dialog::DialogFooter;
 use gpui_component::input::{
     Copy, Cut, Escape, Input, InputEvent, InputState, Paste, Redo, SelectAll, Undo,
 };
-use gpui_component::kbd::Kbd;
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::{
@@ -67,7 +66,7 @@ use self::settings::OpenSettings;
 use crate::clock::unix_now_ms;
 use crate::components::{
     ActionButton, AgentMark, Bar, Dot, EmptyState, IconButton, ListRow, MenuTrigger, Notice, Pane,
-    PanelTabs, PlaceholderRow, SearchBox, SendButton, StatusBar, TitleBar, TriggerFace,
+    PanelTabs, PlaceholderRow, SearchBox, SendButton, StatusBar, TitleBar, TriggerFace, key_text,
 };
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
@@ -168,14 +167,9 @@ const DELETE_THREAD_KEY: &str = if cfg!(target_os = "macos") {
     "ctrl-backspace"
 };
 
-/// How a key cap shows `keys`: the platform's own spelling
-/// (gpui-component's, "Ctrl K" or "⌘K"), with a space between keys as the
-/// design draws them.
+/// How a key cap shows `keys` ([`crate::components::key_text`]).
 fn key_label(keys: &'static str) -> SharedString {
-    Keystroke::parse(keys).map_or_else(
-        |_| keys.into(),
-        |keystroke| Kbd::format(&keystroke).replace('+', " ").into(),
-    )
+    Keystroke::parse(keys).map_or_else(|_| keys.into(), |keystroke| key_text(&keystroke))
 }
 
 /// The workspace's keys: F2 renames what is selected, Del or

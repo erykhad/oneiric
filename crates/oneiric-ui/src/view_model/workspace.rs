@@ -115,6 +115,15 @@ pub enum Restore {
     Rename(String),
 }
 
+/// A thread this window created ([`CommandOutcome::Created`]) and the
+/// group of the draft it was written in: it takes the draft's place when
+/// its row arrives, if that draft is still the selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Opening {
+    thread: ThreadId,
+    draft: Group,
+}
+
 /// What deleting a project or thread asks before it is sent: what goes
 /// and what stays, and what the button that deletes says. A project's
 /// prompt keeps the threads it named, so the daemon can refuse the delete
@@ -323,11 +332,9 @@ pub struct WorkspaceModel {
     selection: Selection,
     /// The row whose name is being edited, if any: one at a time.
     renaming: Option<Target>,
-    /// A thread this window created, and the group of the draft it was
-    /// written in: it is selected when its row arrives, if that draft is
-    /// still the selection (the daemon names the thread before its row
-    /// comes).
-    opening: Option<(ThreadId, Group)>,
+    /// A thread this window created, to select when its row arrives (the
+    /// daemon names the thread before its row comes).
+    opening: Option<Opening>,
     /// That thread, once it has been selected, until the view takes it
     /// ([`Self::take_opened`]) to give it focus.
     opened: Option<ThreadId>,
@@ -890,7 +897,7 @@ impl WorkspaceModel {
             CommandOutcome::Created(thread) => {
                 self.notice = None;
                 if let Some(Pending::Thread { draft, .. }) = pending {
-                    self.opening = Some((thread, draft));
+                    self.opening = Some(Opening { thread, draft });
                     self.rebuild();
                 }
                 return None;
@@ -1014,14 +1021,22 @@ impl WorkspaceModel {
     /// ([`sidebar::neighbour`]), among the threads shown (none in a
     /// collapsed group); with none left, to a draft in its group (in no
     /// project, if that project is gone or archived).
+    ///
+    /// The neighbour is counted in the rows as they were. Those are
+    /// [`Self::entries`] themselves until the rebuild at the end, so they
+    /// are worked out again only when the sidebar does not show the thread
+    /// (the archive is open, or its group is collapsed).
     fn change_rows(&mut self, change: impl FnOnce(&mut Self)) {
-        let leaving = self
-            .selected_thread()
-            .filter(|&id| self.listed(id))
-            .and_then(|id| {
-                let group = self.thread(id)?.group();
-                Some((id, group, self.listed_entries(group)))
-            });
+        let leaving =
+            self.selected_thread()
+                .filter(|&id| self.listed(id))
+                .and_then(|id| {
+                    let group = self.thread(id)?.group();
+                    let shown = self.entries.iter().any(
+                        |entry| matches!(entry, SidebarEntry::Thread { id: at, .. } if *at == id),
+                    );
+                    Some((id, group, (!shown).then(|| self.listed_entries(group))))
+                });
         change(self);
         if let Some((id, group, listed)) = leaving
             && !self.listed(id)
@@ -1031,8 +1046,9 @@ impl WorkspaceModel {
                     !self.thread_in_archive(thread) && !self.collapsed.contains(&thread.group())
                 })
             };
-            self.selection = sidebar::neighbour(&listed, id, shown)
-                .map_or(Selection::Draft(group), Selection::Thread);
+            let before = listed.as_deref().unwrap_or(&self.entries);
+            let next = sidebar::neighbour(before, id, shown);
+            self.selection = next.map_or(Selection::Draft(group), Selection::Thread);
         }
         self.rebuild();
     }
@@ -1093,12 +1109,12 @@ impl WorkspaceModel {
         }
         // The draft turns into the thread it created, once its row is
         // here; a draft left by then stays left.
-        if let Some((id, draft)) = self.opening
-            && (self.selection != Selection::Draft(draft) || self.thread(id).is_some())
+        if let Some(Opening { thread, draft }) = self.opening
+            && (self.selection != Selection::Draft(draft) || self.thread(thread).is_some())
         {
             if self.selection == Selection::Draft(draft) {
-                self.selection = Selection::Thread(id);
-                self.opened = Some(id);
+                self.selection = Selection::Thread(thread);
+                self.opened = Some(thread);
             }
             self.opening = None;
         }
@@ -2391,6 +2407,22 @@ mod tests {
             2,
             Some(2),
             "Read how the sidebar groups threads",
+        ));
+        assert_eq!(model.selection(), Selection::Thread(ThreadId::new(1)));
+    }
+
+    /// With the archive open the sidebar does not show the projects; the
+    /// neighbour of a selected thread archived then (from another window)
+    /// is still picked from the projects' rows.
+    #[test]
+    fn the_neighbour_is_found_while_the_archive_is_open() {
+        let mut model = WorkspaceModel::fixture_with_archived();
+        model.select_thread(ThreadId::new(4));
+        assert!(model.archived_open());
+        model.upsert_thread(&archived_thread(
+            4,
+            Some(1),
+            "Projects and threads in the sidebar",
         ));
         assert_eq!(model.selection(), Selection::Thread(ThreadId::new(1)));
     }

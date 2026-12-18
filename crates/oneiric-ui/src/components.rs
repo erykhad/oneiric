@@ -44,10 +44,11 @@
 use std::rc::Rc;
 
 use gpui::{
-    Action, AnyElement, App, ClickEvent, Context, Div, ElementId, Hsla, IntoElement, ParentElement,
-    Pixels, RenderOnce, SharedString, Stateful, Styled, Window, WindowControlArea, div, prelude::*,
-    px, relative, svg,
+    Action, AnyElement, App, ClickEvent, Context, Div, ElementId, Hsla, IntoElement, KeyContext,
+    Keystroke, ParentElement, Pixels, RenderOnce, SharedString, Stateful, Styled, Window,
+    WindowControlArea, div, prelude::*, px, relative, svg,
 };
+use gpui_component::kbd::Kbd;
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu, PopupMenu};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, Selectable};
@@ -60,6 +61,28 @@ use crate::theme::{
 use crate::view_model::{AgentKind, Tone};
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// How a key cap shows `keystroke`: the platform's own spelling
+/// (gpui-component's, "Ctrl K" or "⌘K"), with a space between keys as the
+/// design draws them, wherever a key is shown (the search box, the add
+/// button, tooltips).
+pub fn key_text(keystroke: &Keystroke) -> SharedString {
+    Kbd::format(keystroke).replace('+', " ").into()
+}
+
+/// The key bound to `action` in the key context `context`, as
+/// [`key_text`] shows it; the first keystroke of the binding that takes
+/// precedence, as gpui-component's tooltips pick it.
+fn bound_key(action: &dyn Action, context: &str, window: &Window) -> Option<SharedString> {
+    let context = KeyContext::parse(context).ok()?;
+    let binding = window.highest_precedence_binding_for_action_in_context(action, context)?;
+    let key = binding.keystrokes().first()?;
+    Some(key_text(&Keystroke {
+        modifiers: *key.modifiers(),
+        key: key.key().into(),
+        key_char: None,
+    }))
+}
 
 /// A button's click: it goes no further (a row the button sits in does
 /// not see it), then `handler`, if any, runs.
@@ -947,6 +970,14 @@ impl RenderOnce for ListRow {
     }
 }
 
+/// An [`IconButton`]'s tooltip: what it says, and the action whose key it
+/// shows, as bound in the key context `context`.
+struct ButtonTooltip {
+    text: SharedString,
+    action: Rc<dyn Action>,
+    context: &'static str,
+}
+
 /// A ghost square button with an icon, named by its [`Tag`] (whose label is
 /// what assistive technology announces): the icon in [`Color::Secondary`]
 /// on nothing, filled and brighter under the pointer. A button that shows
@@ -961,7 +992,7 @@ pub struct IconButton {
     size: ControlSize,
     toggled: bool,
     disabled: bool,
-    tooltip: Option<(SharedString, Rc<dyn Action>, &'static str)>,
+    tooltip: Option<ButtonTooltip>,
     on_click: Option<ClickHandler>,
 }
 
@@ -987,7 +1018,11 @@ impl IconButton {
         action: &dyn Action,
         context: &'static str,
     ) -> Self {
-        self.tooltip = Some((text.into(), action.boxed_clone().into(), context));
+        self.tooltip = Some(ButtonTooltip {
+            text: text.into(),
+            action: action.boxed_clone().into(),
+            context,
+        });
         self
     }
 
@@ -1059,10 +1094,11 @@ impl RenderOnce for IconButton {
                 .hover(move |style| style.bg(fill).text_color(text))
                 .on_click(button_click(handler))
         })
-        .when_some(self.tooltip, |button, (text, action, context)| {
+        .when_some(self.tooltip, |button, tooltip| {
             button.tooltip(move |window, cx| {
-                Tooltip::new(text.clone())
-                    .action(action.as_ref(), Some(context))
+                let key = bound_key(tooltip.action.as_ref(), tooltip.context, window);
+                Tooltip::new(tooltip.text.clone())
+                    .key_binding(key.map(Kbd::label))
                     .build(window, cx)
             })
         })
@@ -1722,5 +1758,53 @@ impl RenderOnce for MenuTrigger {
                 ),
         };
         button.tagged(self.tag)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{KeyBinding, TestAppContext, actions};
+
+    use super::*;
+
+    actions!(components_test, [Probe]);
+
+    /// Keys read as the design draws them, "Ctrl K" (not "Ctrl+K"), in
+    /// tooltips as on the search box.
+    #[test]
+    fn a_key_reads_with_a_space_between_keys() {
+        let key = Keystroke::parse("ctrl-shift-g").unwrap();
+        let expected = if cfg!(target_os = "macos") {
+            "⌃⇧G"
+        } else {
+            "Ctrl Shift G"
+        };
+        assert_eq!(key_text(&key), expected);
+    }
+
+    /// A tooltip finds the key bound to its action in the workspace, also
+    /// one bound only while no text field has focus.
+    #[gpui::test]
+    fn a_tooltip_finds_its_actions_key(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.bind_keys([KeyBinding::new(
+                "ctrl-backspace",
+                Probe,
+                Some("Workspace && !Input"),
+            )])
+        });
+        let cx = cx.add_empty_window();
+        let expected = if cfg!(target_os = "macos") {
+            "⌃⌫"
+        } else {
+            "Ctrl Backspace"
+        };
+        cx.update(|window, _| {
+            assert_eq!(
+                bound_key(&Probe, "Workspace", window).as_deref(),
+                Some(expected)
+            );
+            assert_eq!(bound_key(&Probe, "Elsewhere", window), None);
+        });
     }
 }
