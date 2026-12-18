@@ -30,7 +30,7 @@ pub struct UsageMeter {
     /// which draws it muted (no state's hue).
     pub tone: Option<Tone>,
     /// What follows the meter: `38%`, or `Limited · 2h 14m` while the
-    /// headline is limited until a reset ahead.
+    /// headline is limited until a reset ahead (`Limited` with none ahead).
     pub label: String,
     pub tooltip_title: &'static str,
     /// One line per window, then when the values were read.
@@ -47,11 +47,15 @@ impl UsageMeter {
         let usage = usage.filter(|usage| usage.available)?;
         let headline = usage.windows.first()?;
         let percent = headline.used_percent.clamp(0., 100.);
+        // The tone follows the share as the label shows it, so `75%` is
+        // never drawn in the normal colour.
+        let shown = shown_percent(percent);
+        let limited = headline.status == WireUsageStatus::Limited;
         let tone = if usage.stale {
             None
-        } else if headline.status == WireUsageStatus::Limited || percent >= ERROR_PERCENT {
+        } else if limited || shown >= ERROR_PERCENT {
             Some(Tone::Error)
-        } else if headline.status == WireUsageStatus::Warning || percent >= WARNING_PERCENT {
+        } else if headline.status == WireUsageStatus::Warning || shown >= WARNING_PERCENT {
             Some(Tone::Warning)
         } else {
             Some(Tone::Info)
@@ -60,9 +64,11 @@ impl UsageMeter {
             .resets_at_ms
             .filter(|resets_at| *resets_at > now_ms);
         let label = match reset_ahead {
-            Some(resets_at) if headline.status == WireUsageStatus::Limited => {
+            Some(resets_at) if limited => {
                 format!("Limited · {}", format_duration(resets_at - now_ms))
             }
+            // Passed (waiting for new data) or unknown: still limited.
+            None if limited => "Limited".to_owned(),
             _ => percent_text(percent),
         };
         let mut tooltip_lines: Vec<String> = usage
@@ -86,9 +92,14 @@ impl UsageMeter {
     }
 }
 
+/// A share of a limit to the whole percent, halves up, as it is shown.
+fn shown_percent(percent: f32) -> f32 {
+    percent.clamp(0., 100.).round()
+}
+
 /// `38%`: a share of a limit, to the whole percent.
 fn percent_text(percent: f32) -> String {
-    format!("{:.0}%", percent.clamp(0., 100.))
+    format!("{:.0}%", shown_percent(percent))
 }
 
 /// The tooltip's line for one window: `Session · 38% used · resets in 2h
@@ -233,19 +244,24 @@ mod tests {
         assert_eq!(meter.tooltip_title, "Claude usage");
     }
 
-    /// The share used sets the tone: info, warning from 75, error from 90.
+    /// The share used, as the label shows it (to the whole percent), sets
+    /// the tone: info, warning from 75, error from 90. So a label never
+    /// says 75% in the normal colour.
     #[test]
-    fn the_tone_follows_the_share_used() {
+    fn the_tone_follows_the_share_shown() {
         let cases = [
-            (0., Tone::Info),
-            (74.9, Tone::Info),
-            (75., Tone::Warning),
-            (89.9, Tone::Warning),
-            (90., Tone::Error),
-            (100., Tone::Error),
+            (0., "0%", Tone::Info),
+            (74.4, "74%", Tone::Info),
+            (74.5, "75%", Tone::Warning),
+            (75., "75%", Tone::Warning),
+            (89.4, "89%", Tone::Warning),
+            (89.5, "90%", Tone::Error),
+            (100., "100%", Tone::Error),
         ];
-        for (percent, tone) in cases {
-            assert_eq!(meter(&allowed(percent)).tone, Some(tone), "{percent}%");
+        for (percent, label, tone) in cases {
+            let meter = meter(&allowed(percent));
+            assert_eq!(meter.label, label, "{percent}%");
+            assert_eq!(meter.tone, Some(tone), "{percent}%");
         }
     }
 
@@ -278,15 +294,16 @@ mod tests {
     }
 
     /// A limited headline says how long until it resets, while that is
-    /// ahead; otherwise its share.
+    /// ahead; with no reset ahead (passed, waiting for new data, or
+    /// unknown) it still says it is limited, not its share.
     #[test]
     fn a_limited_headline_counts_down_to_its_reset() {
         let mut usage = fixture(100., WireUsageStatus::Limited, NOW);
         assert_eq!(meter(&usage).label, "Limited · 2h 14m");
         usage.windows[0].resets_at_ms = Some(NOW);
-        assert_eq!(meter(&usage).label, "100%");
+        assert_eq!(meter(&usage).label, "Limited");
         usage.windows[0].resets_at_ms = None;
-        assert_eq!(meter(&usage).label, "100%");
+        assert_eq!(meter(&usage).label, "Limited");
     }
 
     /// One line per window, then the plan and when it was checked.
