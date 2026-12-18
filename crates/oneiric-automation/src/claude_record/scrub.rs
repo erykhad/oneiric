@@ -6,11 +6,13 @@
 //! - Fields whose value is always replaced: the login's
 //!   `credential_expires_at`, and the account's usage numbers in
 //!   `rate_limit_event` (`utilization`, `resetsAt`, `resets_at`).
-//! - Literal secrets known up front (the sample project's folder, the home
-//!   folder, the username, real name and host name, the account's email
-//!   and organization): replaced, ignoring ASCII case and only at word
-//!   boundaries, in every form they take in JSON text (escaped once, and
-//!   escaped twice for JSON inside a JSON string), by fixed placeholders.
+//! - Literal secrets known up front (the sample project's folder, the
+//!   recorder's identity: see [`Identity`](super::Identity), the account's email and
+//!   organization): replaced, ignoring ASCII case and only at word
+//!   boundaries (digits may follow: `max2`, not `max_tokens`), in every
+//!   form they take in JSON text (escaped once, and escaped twice for JSON
+//!   inside a JSON string), by fixed placeholders. Never inside a
+//!   placeholder, so a user named `user` leaves `<user>` alone.
 //! - Identifiers found by shape (UUIDs, `toolu_`/`msg_`/`req_`/`srvtoolu_`
 //!   ids, hex tokens of 12 or more characters such as usage-scope keys and
 //!   pipe names, email addresses other than a few public ones): each
@@ -24,6 +26,9 @@
 //! path or a name is often split across two deltas. The scrubbed text is
 //! then cut back into the same number of deltas; a cut that would fall
 //! inside a placeholder moves to its end, which can leave a delta empty.
+//!
+//! [`Scrubber::leaks_in`] is the final check before a recording is
+//! written: nothing [`leaks`] finds, and no literal secret left.
 
 use std::collections::HashMap;
 
@@ -261,6 +266,54 @@ impl Scrubber {
         ))
     }
 
+    /// The final check before a scrubbed recording is written, given as
+    /// its record lines: what [`leaks`] finds, and the placeholder of each
+    /// literal secret still found (never the secret itself), on each line
+    /// and in each streamed block's joined text.
+    pub fn leaks_in(&self, lines: &[&str]) -> Vec<String> {
+        let mut found = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            for kind in self.literals_found(line).into_iter().chain(leaks(line)) {
+                found.push(format!("line {}: {kind}", i + 1));
+            }
+        }
+        for block in streamed_blocks(lines) {
+            let joined = block.joined();
+            let at = block.lines[0] + 1;
+            let kinds = self.literals_found(&escape(&joined));
+            for kind in kinds.into_iter().chain(leaks(&joined)) {
+                found.push(format!("the block streamed at line {at}: {kind}"));
+            }
+        }
+        found
+    }
+
+    /// The placeholders of the literal secrets found in `text`, each once.
+    fn literals_found(&self, text: &str) -> Vec<String> {
+        let protected = self.placeholders();
+        let mut kinds: Vec<String> = self
+            .literals
+            .iter()
+            .filter(|(needle, _)| !literal_matches(text, needle, &protected).is_empty())
+            .map(|(_, placeholder)| placeholder.clone())
+            .collect();
+        kinds.sort();
+        kinds.dedup();
+        kinds
+    }
+
+    /// Every placeholder a literal secret or an email address becomes:
+    /// text no literal is matched inside, so a secret that is also a
+    /// placeholder's word (a user named `user`, a host named `home`) never
+    /// scrubs a placeholder again.
+    fn placeholders(&self) -> Vec<&str> {
+        let mut found: Vec<&str> = self.literals.iter().map(|(_, p)| p.as_str()).collect();
+        found.push(EMAIL);
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
     /// Every replacement, in order, on `text`; `cuts` move with it.
     fn scrub(&mut self, text: &str, cuts: &mut [usize]) -> String {
         let mut text = text.to_owned();
@@ -270,8 +323,10 @@ impl Scrubber {
         for (key, value) in SECRET_NUMBERS {
             text = apply(&text, &number_edits(&text, key, value), cuts);
         }
+        let protected = self.placeholders();
         for (needle, placeholder) in &self.literals {
-            text = apply(&text, &literal_edits(&text, needle, placeholder), cuts);
+            let edits = literal_edits(&text, needle, placeholder, &protected);
+            text = apply(&text, &edits, cuts);
         }
         let edits = self.uuid_edits(&text);
         text = apply(&text, &edits, cuts);
@@ -417,14 +472,20 @@ impl StreamedBlock {
     }
 }
 
+/// The delta types whose deltas join into one text per block, with the
+/// field holding the text: (delta type, field).
+pub const JOINED_DELTAS: [(&str, &str); 3] = [
+    ("input_json_delta", "partial_json"),
+    ("text_delta", "text"),
+    ("thinking_delta", "thinking"),
+];
+
 /// The text field of a delta type whose deltas join into one text.
 fn delta_field(delta_type: &str) -> Option<&'static str> {
-    match delta_type {
-        "input_json_delta" => Some("partial_json"),
-        "text_delta" => Some("text"),
-        "thinking_delta" => Some("thinking"),
-        _ => None,
-    }
+    JOINED_DELTAS
+        .iter()
+        .find(|(kind, _)| *kind == delta_type)
+        .map(|(_, field)| *field)
 }
 
 /// The streamed blocks of a recording file, given as its record lines. A
@@ -610,10 +671,12 @@ fn escape_ascii(text: &str) -> String {
     out
 }
 
-/// Where `needle` occurs in `text`, ignoring ASCII case, as a whole word:
-/// an end of the needle that is a word character must not touch another
-/// (`max` is found in `C:\Users\Max\` but not in `max_tokens`).
-fn literal_matches(text: &str, needle: &str) -> Vec<usize> {
+/// Where `needle` occurs in `text`, ignoring ASCII case, as a whole word,
+/// and not inside any of the `protected` texts (placeholders): an end of
+/// the needle that is a word character must not touch another, except
+/// that digits may follow it (`max` is found in `C:\Users\Max\` and in
+/// `max2`, but not in `max_tokens`, `max3d` or `maximum`).
+fn literal_matches(text: &str, needle: &str, protected: &[&str]) -> Vec<usize> {
     if needle.is_empty() {
         return Vec::new();
     }
@@ -629,17 +692,33 @@ fn literal_matches(text: &str, needle: &str) -> Vec<usize> {
     for (at, _) in lower_text.match_indices(&lower_needle) {
         let end = at + needle.len();
         let starts = !first_is_word || boundary_before(bytes, at, |b| is_word_or_wide(*b));
-        let ends = !last_is_word || !bytes.get(end).is_some_and(|b| is_word_or_wide(*b));
+        let digits = bytes[end..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let ends = !last_is_word || !bytes.get(end + digits).is_some_and(|b| is_word_or_wide(*b));
         if at >= after_last && starts && ends {
             found.push(at);
             after_last = end;
         }
     }
+    if !found.is_empty() {
+        let inside: Vec<(usize, usize)> = protected
+            .iter()
+            .flat_map(|p| text.match_indices(p).map(|(at, _)| (at, at + p.len())))
+            .collect();
+        found.retain(|at| {
+            let end = at + needle.len();
+            !inside
+                .iter()
+                .any(|(start, stop)| *at < *stop && end > *start)
+        });
+    }
     found
 }
 
-fn literal_edits(text: &str, needle: &str, placeholder: &str) -> Vec<Edit> {
-    literal_matches(text, needle)
+fn literal_edits(text: &str, needle: &str, placeholder: &str, protected: &[&str]) -> Vec<Edit> {
+    literal_matches(text, needle, protected)
         .into_iter()
         .map(|at| Edit {
             start: at,
@@ -1051,6 +1130,70 @@ mod tests {
         assert_eq!(
             s.line(r#"{"max_tokens":1,"p":"C:\\Users\\Max\\x","t":"hi max.","u":"maximum"}"#),
             r#"{"max_tokens":1,"p":"C:\\Users\\<user>\\x","t":"hi <user>.","u":"maximum"}"#
+        );
+    }
+
+    #[test]
+    fn a_username_followed_by_digits_is_found_but_not_one_followed_by_an_underscore() {
+        let mut s = Scrubber::new();
+        s.literal("max", "<user>");
+        assert_eq!(
+            s.line(
+                r#"{"p":"C:\\Users\\Max2\\x","a":"max123","b":"max_tokens","c":"max3d","d":"2max"}"#
+            ),
+            r#"{"p":"C:\\Users\\<user>2\\x","a":"<user>123","b":"max_tokens","c":"max3d","d":"2max"}"#
+        );
+    }
+
+    #[test]
+    fn placeholders_are_never_scrubbed_again() {
+        // Made-up identity whose names are words the placeholders use.
+        let mut s = Scrubber::new();
+        s.literal(r"C:\Users\user", "<home>");
+        s.literal("user", "<user>");
+        s.literal("home", "<host>");
+        s.literal("example", "<real-name>");
+        let line = r#"{"p":"C:\\Users\\user\\x","h":"home","e":"a@b.co"}"#;
+        let once = s.line(line);
+        assert_eq!(
+            once,
+            r#"{"p":"<home>\\x","h":"<host>","e":"user@example.com"}"#
+        );
+        assert_eq!(s.line(&once), once);
+        assert!(
+            s.leaks_in(&[&once]).is_empty(),
+            "{:?}",
+            s.leaks_in(&[&once])
+        );
+    }
+
+    #[test]
+    fn leaks_in_finds_what_the_literals_name_on_lines_and_in_joined_blocks() {
+        let mut s = scrubber();
+        // A name split across two deltas: in neither line alone.
+        let lines = [
+            r#"{"dir":"out","line":{"cwd":"C:\\Users\\Ada\\x"}}"#.to_owned(),
+            r#"{"dir":"out","line":{"t":"by ada"}}"#.to_owned(),
+            delta(0, "text_delta", "text", "hello A"),
+            delta(0, "text_delta", "text", "da"),
+        ];
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert_eq!(
+            s.leaks_in(&refs),
+            [
+                "line 1: <home>",
+                "line 1: <user>",
+                "line 1: a user folder: Ada",
+                "line 2: <user>",
+                "the block streamed at line 3: <user>",
+            ]
+        );
+        let scrubbed = s.file(&refs).unwrap();
+        let scrubbed: Vec<&str> = scrubbed.iter().map(String::as_str).collect();
+        assert!(
+            s.leaks_in(&scrubbed).is_empty(),
+            "{:?}",
+            s.leaks_in(&scrubbed)
         );
     }
 

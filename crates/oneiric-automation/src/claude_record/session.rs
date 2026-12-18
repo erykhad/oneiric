@@ -42,6 +42,10 @@ pub const EMPTY_MCP_CONFIG: &str = r#"{"mcpServers":{}}"#;
 const REMOVED_ENV_PREFIXES: [&str; 2] = ["CLAUDE", "T3CODE_"];
 const KEPT_ENV: [&str; 2] = ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH"];
 
+/// How long the recorder waits for the last lines of a process that has
+/// exited or been killed.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How long a turn may take before the scenario fails.
 pub const TURN_TIMEOUT: Duration = Duration::from_secs(240);
 
@@ -71,7 +75,8 @@ impl Clock {
 }
 
 /// Every line of one scenario as record lines (`{"dir":…,"t_ms":…,…}`),
-/// not yet scrubbed. Lines are kept in the order they happened: an `out`
+/// not yet scrubbed. Lines are kept in the order they were received or
+/// sent: an `out`
 /// line is stamped when its reader thread received it, an `in` line just
 /// before it is written, so a line the process wrote before the recorder
 /// wrote its next one comes first even if the recorder read it later.
@@ -313,25 +318,53 @@ impl<'r> Process<'r> {
             }
             let wait = deadline.saturating_duration_since(Instant::now());
             match self.events.recv_timeout(wait) {
-                Ok(Event::Out(stamp, line)) => {
-                    self.rec.out(stamp, &line);
-                    let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                        continue;
-                    };
-                    if let Some(id) = value["session_id"].as_str().filter(|id| !id.is_empty()) {
-                        self.session_id = Some(id.to_owned());
+                Ok(event) => {
+                    if let Some(value) = self.record(event) {
+                        return Ok(Some(value));
                     }
-                    return Ok(Some(value));
                 }
-                Ok(Event::Err(stamp, text)) => {
-                    let text = Value::String(text).to_string();
-                    self.rec.push_at(stamp, "stderr", "text", &text);
-                }
-                Ok(Event::StdoutClosed) | Err(RecvTimeoutError::Disconnected) => {
+                Err(RecvTimeoutError::Disconnected) => {
                     self.stdout_closed = true;
                     return Ok(None);
                 }
                 Err(RecvTimeoutError::Timeout) => bail!("timed out waiting for the process"),
+            }
+        }
+    }
+
+    /// Record `event`; a JSON line from stdout is also returned.
+    fn record(&mut self, event: Event) -> Option<Value> {
+        match event {
+            Event::Out(stamp, line) => {
+                self.rec.out(stamp, &line);
+                let value = serde_json::from_str::<Value>(&line).ok()?;
+                if let Some(id) = value["session_id"].as_str().filter(|id| !id.is_empty()) {
+                    self.session_id = Some(id.to_owned());
+                }
+                Some(value)
+            }
+            Event::Err(stamp, text) => {
+                let text = Value::String(text).to_string();
+                self.rec.push_at(stamp, "stderr", "text", &text);
+                None
+            }
+            Event::StdoutClosed => {
+                self.stdout_closed = true;
+                None
+            }
+        }
+    }
+
+    /// Record every line still to come from both pipes, until both reader
+    /// threads have ended (the process's pipes closed) or `deadline`.
+    fn drain(&mut self, deadline: Instant) {
+        loop {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            match self.events.recv_timeout(wait) {
+                Ok(event) => {
+                    self.record(event);
+                }
+                Err(_) => return,
             }
         }
     }
@@ -400,8 +433,9 @@ impl<'r> Process<'r> {
     }
 
     /// End the process the way a host would: wait briefly for stragglers,
-    /// close stdin, record everything up to the end of stdout, and reap the
-    /// process (killing it, only it, if it does not exit).
+    /// close stdin, record everything up to the end of stdout, reap the
+    /// process (killing it, only it, if it does not exit), and record what
+    /// stderr still had.
     pub fn finish(mut self) -> Result<()> {
         // Nothing should ask now; a request that does is recorded unanswered.
         self.idle(Duration::from_secs(2), |_, _| Ok(()))?;
@@ -409,7 +443,9 @@ impl<'r> Process<'r> {
         self.stdin = None;
         let deadline = Instant::now() + Duration::from_secs(30);
         while self.next(deadline)?.is_some() {}
-        self.reap()
+        self.reap()?;
+        self.drain(Instant::now() + DRAIN_TIMEOUT);
+        Ok(())
     }
 
     fn reap(&mut self) -> Result<()> {
@@ -436,10 +472,12 @@ impl<'r> Process<'r> {
 
 impl Drop for Process<'_> {
     fn drop(&mut self) {
-        // A scenario that failed midway: never leave our child running.
+        // A scenario that failed midway: never leave our child running,
+        // and keep the lines it had sent that were not read yet.
         if let Some(child) = self.child.take() {
             let _ = child.kill();
         }
+        self.drain(Instant::now() + DRAIN_TIMEOUT);
     }
 }
 
@@ -487,5 +525,60 @@ mod tests {
         assert!(lines[0].ends_with(r#""line":{"n":1}}"#), "{lines:?}");
         assert!(lines[1].contains(r#""dir":"in""#), "{lines:?}");
         assert!(lines[2].contains(r#""dir":"note""#), "{lines:?}");
+    }
+
+    /// A process with no child, fed `events` (then disconnected).
+    fn process(rec: &mut Recording, events: Vec<Event>) -> Process<'_> {
+        let (tx, rx) = mpsc::channel();
+        for event in events {
+            tx.send(event).unwrap();
+        }
+        Process {
+            rec,
+            child: None,
+            stdin: None,
+            events: rx,
+            stdout_closed: false,
+            next_request: 0,
+            session_id: None,
+        }
+    }
+
+    #[test]
+    fn stderr_after_stdout_closed_is_kept_on_finish() {
+        let mut rec = Recording::default();
+        let clock = Arc::clone(&rec.clock);
+        let p = process(
+            &mut rec,
+            vec![
+                Event::Out(clock.stamp(), r#"{"type":"result"}"#.to_owned()),
+                Event::StdoutClosed,
+                Event::Err(clock.stamp(), "late".to_owned()),
+            ],
+        );
+        p.finish().unwrap();
+        let lines = rec.lines();
+        assert!(
+            lines.iter().any(|l| l.contains(r#""dir":"stderr""#)),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn lines_not_yet_read_are_kept_when_a_scenario_fails() {
+        let mut rec = Recording::default();
+        let clock = Arc::clone(&rec.clock);
+        let p = process(
+            &mut rec,
+            vec![
+                Event::Out(clock.stamp(), r#"{"n":1}"#.to_owned()),
+                Event::Err(clock.stamp(), "oops".to_owned()),
+            ],
+        );
+        drop(p);
+        let lines = rec.lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].ends_with(r#""line":{"n":1}}"#), "{lines:?}");
+        assert!(lines[1].contains(r#""dir":"stderr""#), "{lines:?}");
     }
 }

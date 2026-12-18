@@ -4,35 +4,52 @@
 //! so every run spends a little of their usage.
 //!
 //! ```text
-//! record-claude [--claude <path>] [--out <dir>] [scenario ...]
-//! record-claude --rescrub <file.jsonl or folder> ...
+//! record-claude [--claude <path>] [--out <dir>] [--hide <word>]... [scenario ...]
+//! record-claude --rescrub <file.jsonl or folder> ... [--hide <word>]...
 //! record-claude --joined <file.jsonl or folder> ...
 //! ```
 //!
 //! `--claude` defaults to the native `claude` on `PATH` (never a `.cmd` or
 //! `.bat`); `--out` to `fixtures/claude-code`; no scenario means all of
-//! them. `--rescrub` scrubs committed recordings again in place, after a
-//! scrubbing rule was added. `--joined` prints each streamed content
+//! them. `--hide` adds a word to hide besides this machine's identity
+//! (repeatable). `--rescrub` scrubs committed recordings again in place,
+//! after a scrubbing rule was added. `--joined` prints each streamed content
 //! block's joined text, one per line as `<file name>:<line>: <JSON
 //! string>`, for grepping (a name split across deltas is in no one
 //! line). See `fixtures/claude-code/README.md`.
 
 #[cfg(debug_assertions)]
 fn main() {
-    use oneiric_automation::claude_record::{self, scenarios};
+    use oneiric_automation::claude_record::{self, Identity, scenarios};
     use std::path::PathBuf;
 
     let mut claude = None;
     let mut out = PathBuf::from("fixtures").join("claude-code");
     let mut names = Vec::new();
-    let mut args = std::env::args().skip(1).peekable();
-    let mode = args
-        .peek()
-        .filter(|a| *a == "--rescrub" || *a == "--joined")
-        .cloned();
+    let mut hidden = Vec::new();
+    let mut mode = None;
+    let mut paths = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--hide" => hidden.push(args.next().unwrap_or_else(|| usage())),
+            "--rescrub" | "--joined" if mode.is_none() && names.is_empty() => mode = Some(arg),
+            "--claude" if mode.is_none() => {
+                claude = Some(PathBuf::from(args.next().unwrap_or_else(|| usage())));
+            }
+            "--out" if mode.is_none() => {
+                out = PathBuf::from(args.next().unwrap_or_else(|| usage()))
+            }
+            "-h" | "--help" => usage(),
+            _ if arg.starts_with("--") => usage(),
+            _ if mode.is_some() => paths.push(PathBuf::from(arg)),
+            name if scenarios::ALL.iter().any(|s| s.name == name) => names.push(name.to_owned()),
+            _ => usage(),
+        }
+    }
     if let Some(mode) = mode {
         let mut files = Vec::new();
-        for path in args.skip(1).map(PathBuf::from) {
+        for path in paths {
             if path.is_dir() {
                 let entries = std::fs::read_dir(&path).unwrap_or_else(|err| fail(&err.into()));
                 let mut found: Vec<PathBuf> = entries
@@ -48,9 +65,10 @@ fn main() {
         if files.is_empty() {
             usage();
         }
+        let identity = Identity::of_this_machine(hidden);
         for file in &files {
             if mode == "--rescrub" {
-                claude_record::rescrub(file).unwrap_or_else(|err| fail(&err));
+                claude_record::rescrub(file, &identity).unwrap_or_else(|err| fail(&err));
                 eprintln!("rescrubbed {}", file.display());
             } else {
                 print_joined(file);
@@ -58,15 +76,7 @@ fn main() {
         }
         return;
     }
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--claude" => claude = Some(PathBuf::from(args.next().unwrap_or_else(|| usage()))),
-            "--out" => out = PathBuf::from(args.next().unwrap_or_else(|| usage())),
-            "-h" | "--help" => usage(),
-            name if scenarios::ALL.iter().any(|s| s.name == name) => names.push(name.to_owned()),
-            _ => usage(),
-        }
-    }
+    let identity = Identity::of_this_machine(hidden);
     let claude = claude_record::find_claude(claude).unwrap_or_else(|err| fail(&err));
     let version = claude_record::claude_version(&claude).unwrap_or_else(|err| fail(&err));
     let dir = out.join(&version);
@@ -77,7 +87,7 @@ fn main() {
         .filter(|s| names.is_empty() || names.iter().any(|n| n == s.name))
     {
         eprintln!("{}: recording", scenario.name);
-        match claude_record::record(&claude, scenario, &dir) {
+        match claude_record::record(&claude, scenario, &dir, &identity) {
             Ok(path) => eprintln!("{}: wrote {}", scenario.name, path.display()),
             Err(err) => {
                 eprintln!("{}: did not complete: {err:#}", scenario.name);
@@ -86,7 +96,10 @@ fn main() {
         }
     }
     if !failed.is_empty() {
-        eprintln!("incomplete (their files say why): {}", failed.join(", "));
+        eprintln!(
+            "incomplete (their files, if written, say why): {}",
+            failed.join(", ")
+        );
         std::process::exit(1);
     }
 }
@@ -113,7 +126,7 @@ fn usage() -> ! {
         .map(|s| s.name)
         .collect();
     eprintln!(
-        "usage: record-claude [--claude <path>] [--out <dir>] [scenario ...]\n       record-claude --rescrub <file.jsonl or folder> ...\n       record-claude --joined <file.jsonl or folder> ...\nscenarios: {}",
+        "usage: record-claude [--claude <path>] [--out <dir>] [--hide <word>]... [scenario ...]\n       record-claude --rescrub <file.jsonl or folder> ... [--hide <word>]...\n       record-claude --joined <file.jsonl or folder> ...\nscenarios: {}",
         names.join(", ")
     );
     std::process::exit(2);

@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use oneiric_automation::claude_record::scenarios;
-use oneiric_automation::claude_record::scrub::{Scrubber, leaks, streamed_blocks};
+use oneiric_automation::claude_record::scrub::{JOINED_DELTAS, Scrubber, leaks, streamed_blocks};
 use serde_json::Value;
 
 fn fixtures() -> PathBuf {
@@ -171,19 +171,43 @@ fn streamed_tool_inputs_match_the_inputs_reported_whole() {
     assert!(checked > 0, "no streamed tool input in any recording");
 }
 
-/// Scrubbing again, with whoever runs this test as the identity to hide,
-/// changes nothing: no placeholder is renumbered (ids were scrubbed
-/// consistently) and this machine's home folder and names are absent.
+/// Scrubbing again changes nothing: no placeholder is renumbered (ids
+/// were scrubbed consistently). The identity to hide is left empty, so the
+/// test does not depend on who runs it; the recorder checks the recording
+/// machine's identity before it writes a file.
 #[test]
 fn scrubbing_a_recording_again_changes_nothing() {
     for (path, text) in recordings() {
         let mut scrubber = Scrubber::new();
-        oneiric_automation::claude_record::add_identity(&mut scrubber);
         scrubber.seed(&text);
         let lines: Vec<&str> = text.lines().collect();
         let again = scrubber.file(&lines).unwrap();
         for (i, (before, after)) in lines.iter().zip(&again).enumerate() {
             assert_eq!(after, before, "{}:{}", path.display(), i + 1);
+        }
+    }
+}
+
+/// Every delta type is one the scrubber joins per block, or
+/// `signature_delta` (opaque, no text): a new text-bearing delta type
+/// would otherwise be scrubbed one line at a time, where a name split
+/// across two deltas gets through.
+#[test]
+fn every_delta_type_is_joined_or_a_signature() {
+    for (path, text) in recordings() {
+        for (i, line) in text.lines().enumerate() {
+            let record: Value = serde_json::from_str(line).unwrap();
+            let event = &record["line"]["event"];
+            if record["dir"] != "out" || event["type"] != "content_block_delta" {
+                continue;
+            }
+            let kind = event["delta"]["type"].as_str().unwrap_or_default();
+            assert!(
+                kind == "signature_delta" || JOINED_DELTAS.iter().any(|(k, _)| *k == kind),
+                "{}:{}: delta type {kind:?}",
+                path.display(),
+                i + 1
+            );
         }
     }
 }
