@@ -78,12 +78,10 @@ mod tests {
         }
     }
 
-    /// The logo's two layers (see `components::Logo`).
+    /// The logo (see `components::Logo`).
     #[test]
     fn the_logo_is_bundled() {
-        for path in ["brand/mark-moon.svg", "brand/mark-spark.svg"] {
-            assert!(!Assets.load(path).unwrap().unwrap().is_empty(), "{path}");
-        }
+        assert!(!Assets.load("brand/mark.svg").unwrap().unwrap().is_empty());
     }
 
     #[test]

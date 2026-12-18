@@ -7,8 +7,8 @@
 mod workspace;
 
 pub use workspace::{
-    Banner, Center, DeletePrompt, Group, NO_PROJECT, ProjectRow, Restore, Selection, SidebarEntry,
-    SidebarFooter, Target, ThreadRow, WorkspaceModel,
+    Account, Banner, Center, DeletePrompt, Group, NO_PROJECT, PaletteThread, ProjectRow, Restore,
+    RightTab, Selection, SidebarEntry, Target, ThreadRow, WorkspaceModel,
 };
 
 pub mod settings;
@@ -70,6 +70,36 @@ pub enum AgentKind {
 impl AgentKind {
     /// Every agent, in declaration order (so `agent as usize` indexes it).
     pub const ALL: [AgentKind; 1] = [AgentKind::ClaudeCode];
+}
+
+/// Now, in milliseconds since the Unix epoch: what the view hands
+/// [`WorkspaceModel::set_now`] (the model itself never reads the clock).
+pub fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// How long ago `then` was at `now` (both in milliseconds since the Unix
+/// epoch), as the sidebar says it: `now` under a minute, then whole
+/// minutes, hours, days, weeks, months (30 days) and years (365 days):
+/// `4m`, `3h`, `2d`, `1w`, `5mo`, `2y`. A time in the future (a clock
+/// that disagrees with the daemon's) is `now`.
+pub fn age(then: u64, now: u64) -> String {
+    const MINUTE: u64 = 60_000;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    let elapsed = now.saturating_sub(then);
+    let (count, unit) = match elapsed {
+        e if e < MINUTE => return "now".to_owned(),
+        e if e < HOUR => (e / MINUTE, "m"),
+        e if e < DAY => (e / HOUR, "h"),
+        e if e < 7 * DAY => (e / DAY, "d"),
+        e if e < 30 * DAY => (e / (7 * DAY), "w"),
+        e if e < 365 * DAY => (e / (30 * DAY), "mo"),
+        e => (e / (365 * DAY), "y"),
+    };
+    format!("{count}{unit}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +170,33 @@ pub const NOT_CONNECTED: &str = "not connected to oneiricd";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_age_is_said_in_its_largest_whole_unit() {
+        const MINUTE: u64 = 60_000;
+        const DAY: u64 = 24 * 60 * MINUTE;
+        let now = 1_000 * DAY;
+        let cases = [
+            (now, "now"),
+            (now + MINUTE, "now"),
+            (now - 59_999, "now"),
+            (now - MINUTE, "1m"),
+            (now - 59 * MINUTE, "59m"),
+            (now - 60 * MINUTE, "1h"),
+            (now - DAY + 1, "23h"),
+            (now - DAY, "1d"),
+            (now - 6 * DAY, "6d"),
+            (now - 7 * DAY, "1w"),
+            (now - 29 * DAY, "4w"),
+            (now - 30 * DAY, "1mo"),
+            (now - 364 * DAY, "12mo"),
+            (now - 365 * DAY, "1y"),
+            (0, "2y"),
+        ];
+        for (then, said) in cases {
+            assert_eq!(age(then, now), said, "{} ms ago", now as i64 - then as i64);
+        }
+    }
 
     #[test]
     fn agent_kinds_are_listed_in_declaration_order() {

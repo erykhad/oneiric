@@ -100,7 +100,7 @@ fn stack(sections: impl IntoIterator<Item = Div>) -> Div {
 
 fn heading(title: &'static str, cx: &App) -> Div {
     div()
-        .typography(TextSize::Title, cx)
+        .typography(TextSize::Ui, cx)
         .font_weight(HEADING_WEIGHT)
         .text_color(cx.colors().text)
         .child(title)
@@ -133,7 +133,7 @@ fn swatch(name: SharedString, color: Hsla, cx: &App) -> Div {
             div()
                 .w(px(32.))
                 .h(px(16.))
-                .rounded(Radius::Xs.px())
+                .rounded(Radius::Control.px())
                 .border_1()
                 .border_color(cx.colors().border_strong)
                 .bg(color),
@@ -215,11 +215,11 @@ fn type_scale(cx: &App) -> Div {
         .flex_row()
         .items_center()
         .gap_4()
-        .child(label("Title heading 500", TextSize::CodeSmall, Color::Muted, cx).w(px(160.)))
+        .child(label("Ui heading 500", TextSize::CodeSmall, Color::Muted, cx).w(px(160.)))
         .child(
             label(
-                "Panel title, set as a heading",
-                TextSize::Title,
+                "Project names and dialog titles",
+                TextSize::Ui,
                 Color::Default,
                 cx,
             )
@@ -265,7 +265,7 @@ fn elevations(cx: &App) -> Div {
             .w(px(120.))
             .h(px(52.))
             .p_2()
-            .rounded(Radius::Lg.px())
+            .rounded(Radius::Surface.px())
             .bg(level.background(colors))
             .shadow(level.shadow(colors))
             .when_some(level.border(colors), |this, border| {

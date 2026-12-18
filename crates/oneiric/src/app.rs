@@ -38,6 +38,14 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(settings::key_bindings());
 }
 
+/// Set the app's menus ([`views::app_menus`]: the title bar draws them on
+/// Windows, macOS's menu bar shows them) and handle their Exit
+/// ([`views::Quit`]), which needs no window.
+pub fn set_menus(cx: &mut App) {
+    cx.set_menus(views::app_menus());
+    cx.on_action(|_: &views::Quit, cx| cx.quit());
+}
+
 /// The open settings window.
 struct SettingsWindow {
     handle: WindowHandle<Root>,

@@ -61,6 +61,8 @@ pub struct ThreadRow {
     pub id: ThreadId,
     pub project_id: Option<ProjectId>,
     pub title: String,
+    /// When the daemon created it, in milliseconds since the Unix epoch.
+    pub created_at_ms: u64,
     /// Archived: listed under "Archived".
     pub archived: bool,
 }
@@ -148,15 +150,71 @@ pub enum Center {
     },
 }
 
-/// The sidebar's footer: who the daemon runs as and where, as an avatar's
-/// initial, a name and a machine.
+/// The right pane's tabs: a thread's changes, and its history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RightTab {
+    Changes,
+    History,
+}
+
+impl RightTab {
+    pub const ALL: [RightTab; 2] = [RightTab::Changes, RightTab::History];
+
+    /// The tab's name.
+    pub fn label(self) -> &'static str {
+        match self {
+            RightTab::Changes => "Changes",
+            RightTab::History => "History",
+        }
+    }
+
+    /// What the tab shows while it has nothing to show, worded as Zed
+    /// words its own empty panels.
+    pub fn placeholder(self) -> &'static str {
+        match self {
+            RightTab::Changes => "No changes yet",
+            RightTab::History => "No history yet",
+        }
+    }
+}
+
+/// The account the title bar's avatar stands for: who the daemon runs as
+/// and where, as an avatar's initial, a name and a machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SidebarFooter {
+pub struct Account {
     /// One letter for the avatar; empty before the daemon has said who.
     pub initial: String,
     pub name: String,
     /// The daemon's machine, once known.
     pub host: Option<String>,
+}
+
+impl Account {
+    /// What assistive technology announces for the avatar: `name | host`.
+    pub fn label(&self) -> String {
+        self.joined(" | ")
+    }
+
+    /// The account menu's heading: `name · host`.
+    pub fn heading(&self) -> String {
+        self.joined(" · ")
+    }
+
+    fn joined(&self, separator: &str) -> String {
+        match &self.host {
+            Some(host) => format!("{}{separator}{host}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// A thread the command palette searches: its title, with its project's
+/// name to search by too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteThread {
+    pub id: ThreadId,
+    pub title: String,
+    pub project: String,
 }
 
 /// State of the window: the connection's status, the rows the daemon
@@ -175,6 +233,12 @@ pub struct WorkspaceModel {
     /// The row whose name is being edited, if any: one at a time.
     renaming: Option<Target>,
     sidebar_open: bool,
+    /// Whether the right pane is shown.
+    right_panel_open: bool,
+    /// The right pane's open tab.
+    right_tab: RightTab,
+    /// The right pane fills the window, the sidebar and centre hidden.
+    right_panel_full_screen: bool,
     /// The sidebar's rows, rebuilt whenever what they show changes.
     entries: Vec<SidebarEntry>,
     status: ConnectionStatus,
@@ -182,6 +246,9 @@ pub struct WorkspaceModel {
     submissions: Submissions,
     /// Where the daemon runs, as it last said.
     machine: Option<WireMachine>,
+    /// The time the sidebar's ages are worked out at, in milliseconds since
+    /// the Unix epoch, as the view last said ([`Self::set_now`]).
+    now_ms: u64,
 }
 
 impl Default for WorkspaceModel {
@@ -194,11 +261,15 @@ impl Default for WorkspaceModel {
             selection: Selection::Draft(Group::NoProject),
             renaming: None,
             sidebar_open: true,
+            right_panel_open: true,
+            right_tab: RightTab::Changes,
+            right_panel_full_screen: false,
             entries: Vec::new(),
             status: ConnectionStatus::Connecting,
             notice: None,
             submissions: Submissions::default(),
             machine: None,
+            now_ms: 0,
         }
     }
 }
@@ -248,6 +319,12 @@ impl WorkspaceModel {
         status::banner(&self.status, self.notice.as_ref())
     }
 
+    /// The first run: connected to a daemon that has no projects and no
+    /// threads, archived or not. The sidebar then says how to start.
+    pub fn first_run(&self) -> bool {
+        self.status == ConnectionStatus::Connected && self.entries.is_empty()
+    }
+
     /// Whether the left sidebar is shown.
     pub fn sidebar_open(&self) -> bool {
         self.sidebar_open
@@ -256,6 +333,39 @@ impl WorkspaceModel {
     /// Collapse the left sidebar, or expand it again.
     pub fn toggle_sidebar(&mut self) {
         self.sidebar_open = !self.sidebar_open;
+    }
+
+    /// Whether the right pane is shown.
+    pub fn right_panel_open(&self) -> bool {
+        self.right_panel_open
+    }
+
+    /// Hide the right pane, or show it again. A pane hidden in full screen
+    /// comes back in its place.
+    pub fn toggle_right_panel(&mut self) {
+        self.right_panel_open = !self.right_panel_open;
+        self.right_panel_full_screen = false;
+    }
+
+    /// Whether the right pane fills the window (the sidebar and centre
+    /// hidden); only while it is shown.
+    pub fn right_panel_full_screen(&self) -> bool {
+        self.right_panel_open && self.right_panel_full_screen
+    }
+
+    /// Let the right pane fill the window, or put it back in its place.
+    pub fn toggle_right_panel_full_screen(&mut self) {
+        self.right_panel_full_screen = !self.right_panel_full_screen();
+        self.right_panel_open = true;
+    }
+
+    /// The right pane's open tab; it starts on Changes.
+    pub fn right_tab(&self) -> RightTab {
+        self.right_tab
+    }
+
+    pub fn select_right_tab(&mut self, tab: RightTab) {
+        self.right_tab = tab;
     }
 
     /// What the centre pane shows.
@@ -284,6 +394,49 @@ impl WorkspaceModel {
             self.selection = Selection::Thread(id);
             self.rebuild();
         }
+    }
+
+    /// Where a new thread started from a menu or the palette goes: the
+    /// group being drafted in, or the selected thread's, unless that
+    /// project is archived (it takes no new threads); then no project.
+    pub fn current_group(&self) -> Group {
+        let group = match self.selection {
+            Selection::Draft(group) => group,
+            Selection::Thread(id) => self
+                .threads
+                .iter()
+                .find(|thread| thread.id == id)
+                .map_or(Group::NoProject, ThreadRow::group),
+        };
+        let archived = group.project_id().is_some_and(|id| {
+            self.projects
+                .iter()
+                .any(|project| project.id == id && project.archived)
+        });
+        if archived { Group::NoProject } else { group }
+    }
+
+    /// The threads the command palette searches, most recently changed
+    /// first (the order they are kept in): each one not archived, with its
+    /// project's name.
+    pub fn palette_threads(&self) -> Vec<PaletteThread> {
+        self.threads
+            .iter()
+            .filter(|thread| !thread.archived)
+            .map(|thread| PaletteThread {
+                id: thread.id,
+                title: thread.title.clone(),
+                project: group_name(&self.projects, thread.group()),
+            })
+            .collect()
+    }
+
+    /// The time it is, in milliseconds since the Unix epoch: the sidebar's
+    /// ages are worked out against it. The model never reads the clock; the
+    /// view tells it now and then.
+    pub fn set_now(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        self.rebuild();
     }
 
     /// Start writing a new thread in `group`: the centre pane shows the
@@ -388,6 +541,19 @@ impl WorkspaceModel {
             self.cancel_rename();
         }
         submitted
+    }
+
+    /// Whether anything is archived: the sidebar then lists it under one
+    /// "Archived" row.
+    pub fn has_archived(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| matches!(entry, SidebarEntry::Archived { .. }))
+    }
+
+    /// Whether what is archived is listed (it starts hidden).
+    pub fn archived_open(&self) -> bool {
+        self.archived_open
     }
 
     /// Show or hide what is archived.
@@ -543,12 +709,12 @@ impl WorkspaceModel {
         self.machine = Some(machine);
     }
 
-    /// What the sidebar's footer shows: the daemon's user and machine, kept
+    /// The account the title bar shows: the daemon's user and machine, kept
     /// while the connection is down (the next daemon may say otherwise);
     /// before any daemon has said, the connection's state.
-    pub fn footer(&self) -> SidebarFooter {
+    pub fn account(&self) -> Account {
         match &self.machine {
-            Some(machine) => SidebarFooter {
+            Some(machine) => Account {
                 initial: machine
                     .user
                     .chars()
@@ -558,7 +724,7 @@ impl WorkspaceModel {
                 name: machine.user.clone(),
                 host: Some(machine.host.clone()),
             },
-            None => SidebarFooter {
+            None => Account {
                 initial: String::new(),
                 name: match self.status {
                     ConnectionStatus::Disconnected(_) => "Not connected".to_owned(),
@@ -663,6 +829,7 @@ impl WorkspaceModel {
             &self.projects,
             &self.threads,
             &sidebar::Shown {
+                now_ms: self.now_ms,
                 collapsed: &self.collapsed,
                 archived_open: self.archived_open,
                 selection: self.selection,
@@ -698,6 +865,7 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         id: thread.thread_id,
         project_id: thread.project_id,
         title: thread.title.clone(),
+        created_at_ms: thread.created_at_ms,
         archived: thread.archived_at_ms.is_some(),
     }
 }
@@ -708,25 +876,25 @@ mod tests {
     use crate::view_model::Tone;
 
     #[test]
-    fn the_footer_names_the_daemons_user_and_machine() {
+    fn the_account_is_the_daemons_user_and_machine() {
         let mut model = WorkspaceModel::default();
         assert_eq!(
-            model.footer(),
-            SidebarFooter {
+            model.account(),
+            Account {
                 initial: String::new(),
                 name: "Connecting…".into(),
                 host: None,
             }
         );
         model.set_status(ConnectionStatus::Disconnected("refused".into()));
-        assert_eq!(model.footer().name, "Not connected");
+        assert_eq!(model.account().name, "Not connected");
         model.set_machine(WireMachine {
             user: "eryk hadała".into(),
             host: "DESKTOP-1".into(),
         });
         assert_eq!(
-            model.footer(),
-            SidebarFooter {
+            model.account(),
+            Account {
                 initial: "E".into(),
                 name: "eryk hadała".into(),
                 host: Some("DESKTOP-1".into()),
@@ -734,7 +902,7 @@ mod tests {
         );
         // Kept while the connection is down.
         model.set_status(ConnectionStatus::Disconnected("lost".into()));
-        assert_eq!(model.footer().host.as_deref(), Some("DESKTOP-1"));
+        assert_eq!(model.account().host.as_deref(), Some("DESKTOP-1"));
     }
 
     #[test]
@@ -744,12 +912,12 @@ mod tests {
             user: " _łukasz".into(),
             host: "h".into(),
         });
-        assert_eq!(model.footer().initial, "Ł");
+        assert_eq!(model.account().initial, "Ł");
         model.set_machine(WireMachine {
             user: "--".into(),
             host: "h".into(),
         });
-        assert_eq!(model.footer().initial, "");
+        assert_eq!(model.account().initial, "");
     }
 
     fn thread(id: u64, project_id: Option<u64>, title: &str) -> WireThread {
@@ -812,6 +980,7 @@ mod tests {
                     if *renaming { "]" } else { "" },
                     if *drafting { " *" } else { "" }
                 ),
+                SidebarEntry::NoThreads { .. } => "- (no threads)".to_owned(),
                 SidebarEntry::Thread {
                     title,
                     selected,
@@ -869,11 +1038,16 @@ mod tests {
         );
     }
 
+    /// An open project without threads says so under its header, as Zed's
+    /// threads sidebar does; collapsed, it is a header alone. "No project"
+    /// is listed only with threads.
     #[test]
-    fn a_project_without_threads_is_a_header_alone_and_no_project_needs_threads() {
+    fn a_project_without_threads_says_so_and_no_project_needs_threads() {
         let mut model = WorkspaceModel::default();
         model.show_snapshot(&[project(1, "empty")], &[]);
-        assert_eq!(sidebar(&model), ["# empty (0)"]);
+        assert_eq!(sidebar(&model), ["# empty (0)", "- (no threads)"]);
+        model.toggle_group(Group::Project(ProjectId::new(1)));
+        assert_eq!(sidebar(&model), ["> empty (0)"]);
     }
 
     /// A renamed project keeps its place; a new one goes last.
@@ -883,7 +1057,17 @@ mod tests {
         model.show_snapshot(&[project(1, "a"), project(2, "b")], &[]);
         model.upsert_project(&project(1, "renamed"));
         model.upsert_project(&project(3, "c"));
-        assert_eq!(sidebar(&model), ["# renamed (0)", "# b (0)", "# c (0)"]);
+        assert_eq!(
+            sidebar(&model),
+            [
+                "# renamed (0)",
+                "- (no threads)",
+                "# b (0)",
+                "- (no threads)",
+                "# c (0)",
+                "- (no threads)",
+            ]
+        );
     }
 
     #[test]
@@ -1184,6 +1368,148 @@ mod tests {
         assert_eq!(model.status_label(), "1 threads");
     }
 
+    /// Only a daemon that has said it has nothing is a first run; while
+    /// connecting, nothing is known yet.
+    #[test]
+    fn the_first_run_is_a_connected_daemon_with_nothing() {
+        let mut model = WorkspaceModel::default();
+        assert!(!model.first_run());
+        model.connected(false);
+        assert!(model.first_run());
+        model.show_snapshot(&[], &[archived_thread(1, None, "old")]);
+        assert!(!model.first_run());
+        assert!(!WorkspaceModel::fixture_with_projects().first_run());
+        let mut disconnected = WorkspaceModel::default();
+        disconnected.set_status(ConnectionStatus::Disconnected("refused".into()));
+        assert!(!disconnected.first_run());
+    }
+
+    /// A thread's row says how long ago it was created, as of the time the
+    /// view last gave; only threads are two lines.
+    #[test]
+    fn a_thread_row_says_its_age_as_of_now() {
+        let mut model = WorkspaceModel::default();
+        let mut created = thread(1, None, "t");
+        created.created_at_ms = 1_000;
+        model.show_snapshot(&[], &[created]);
+        let age = |model: &WorkspaceModel| {
+            model.entries().iter().find_map(|entry| match entry {
+                SidebarEntry::Thread { age, .. } => Some(age.clone()),
+                _ => None,
+            })
+        };
+        model.set_now(1_000 + 30_000);
+        assert_eq!(age(&model).as_deref(), Some("now"));
+        model.set_now(1_000 + 3 * 60 * 60_000);
+        assert_eq!(age(&model).as_deref(), Some("3h"));
+        let two_line: Vec<bool> = model
+            .entries()
+            .iter()
+            .map(SidebarEntry::is_two_line)
+            .collect();
+        assert_eq!(two_line, [false, true]);
+    }
+
+    #[test]
+    fn the_account_names_who_and_where() {
+        let mut model = WorkspaceModel::default();
+        assert_eq!(model.account().label(), "Connecting…");
+        model.set_machine(WireMachine {
+            user: "Ada".into(),
+            host: "DESK".into(),
+        });
+        assert_eq!(model.account().label(), "Ada | DESK");
+        assert_eq!(model.account().heading(), "Ada · DESK");
+    }
+
+    /// A new thread goes where the selection is, never into an archived
+    /// project.
+    #[test]
+    fn a_new_thread_goes_where_the_selection_is() {
+        let mut model = WorkspaceModel::default();
+        model.show_snapshot(
+            &[project(1, "oneiric"), archived_project(2, "old")],
+            &[thread(5, Some(1), "active"), thread(3, Some(2), "in old")],
+        );
+        assert_eq!(model.current_group(), Group::NoProject);
+        model.select_thread(ThreadId::new(5));
+        assert_eq!(model.current_group(), Group::Project(ProjectId::new(1)));
+        model.select_thread(ThreadId::new(3));
+        assert_eq!(model.current_group(), Group::NoProject);
+        model.start_draft(Group::Project(ProjectId::new(1)));
+        assert_eq!(model.current_group(), Group::Project(ProjectId::new(1)));
+    }
+
+    /// The palette lists the threads not archived, with their project.
+    #[test]
+    fn the_palette_lists_threads_not_archived() {
+        let mut model = WorkspaceModel::default();
+        model.show_snapshot(
+            &[project(1, "oneiric")],
+            &[
+                thread(5, Some(1), "active"),
+                archived_thread(4, Some(1), "done"),
+                thread(2, None, "loose"),
+            ],
+        );
+        let thread = |id, title: &str, project: &str| PaletteThread {
+            id: ThreadId::new(id),
+            title: title.into(),
+            project: project.into(),
+        };
+        assert_eq!(
+            model.palette_threads(),
+            [
+                thread(5, "active", "oneiric"),
+                thread(2, "loose", NO_PROJECT)
+            ]
+        );
+    }
+
+    /// The right pane goes full screen and back; hiding it ends full
+    /// screen, so it comes back in its place.
+    #[test]
+    fn the_right_pane_goes_full_screen_and_back() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        assert!(!model.right_panel_full_screen());
+        model.toggle_right_panel_full_screen();
+        assert!(model.right_panel_full_screen());
+        model.toggle_right_panel_full_screen();
+        assert!(!model.right_panel_full_screen());
+
+        model.toggle_right_panel_full_screen();
+        model.toggle_right_panel();
+        assert!(!model.right_panel_open());
+        assert!(!model.right_panel_full_screen());
+        model.toggle_right_panel();
+        assert!(model.right_panel_open());
+        assert!(!model.right_panel_full_screen());
+    }
+
+    /// The right pane starts on Changes and keeps the tab picked.
+    #[test]
+    fn the_right_pane_keeps_its_tab() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        assert_eq!(model.right_tab(), RightTab::Changes);
+        model.select_right_tab(RightTab::History);
+        model.toggle_right_panel();
+        model.toggle_right_panel();
+        assert_eq!(model.right_tab(), RightTab::History);
+        assert_eq!(RightTab::ALL.map(RightTab::label), ["Changes", "History"]);
+    }
+
+    /// The right pane starts shown and hides and shows again.
+    #[test]
+    fn the_right_panel_hides_and_shows() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        assert!(model.right_panel_open());
+        model.toggle_right_panel();
+        assert!(!model.right_panel_open());
+        assert!(model.sidebar_open());
+        model.toggle_right_panel();
+        assert!(model.right_panel_open());
+    }
+
     /// Collapsing the sidebar hides it and nothing else: what it lists and
     /// what is selected stay as they were.
     #[test]
@@ -1423,7 +1749,10 @@ mod tests {
             sidebar(&model),
             ["# oneiric (1)", "- active", ">> Archived (3)"]
         );
+        assert!(model.has_archived());
+        assert!(!model.archived_open());
         model.toggle_archived();
+        assert!(model.archived_open());
         assert_eq!(
             sidebar(&model),
             [
@@ -1447,6 +1776,7 @@ mod tests {
                 .iter()
                 .any(|entry| matches!(entry, SidebarEntry::Archived { .. }))
         );
+        assert!(!model.has_archived());
     }
 
     /// Archiving sends the command; the row moves only when the daemon

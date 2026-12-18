@@ -1,30 +1,42 @@
-//! Layer 1 of the design system: the pieces panes are built from, each
-//! drawn one way wherever it appears, as the design canvas ("Spur", the
-//! workspace artboard and "Tokens and components") draws it. Like Zed's
-//! `ui` crate, they are [`RenderOnce`] builders that take theme roles
+//! Layer 1 of the design system: the pieces the window is built from, each
+//! drawn one way wherever it appears, as the design canvas's Page 3
+//! ("Tokens and components" and the conversation artboards) draws it. Like
+//! Zed's `ui` crate, they are [`RenderOnce`] builders that take theme roles
 //! ([`Color`], [`Tone`], the size enums), never raw colours.
 //!
+//! - [`TitleBar`]: the window's top bar across every pane (Zed's 32px on
+//!   Windows), in crust: the logo and the menus ([`MenuTrigger`]), the
+//!   [`SearchBox`] in the middle, then actions and the window's caption
+//!   buttons; its empty space moves the window.
+//! - [`KeyCap`]: keys as a key cap.
 //! - [`Pane`]: a panel's surface: an optional [`Bar`] on top, a body that
 //!   takes the rest, an optional footer.
-//! - [`Bar`]: the 36px strip across the top of a pane: a leading action,
-//!   a title and meta, or children, then actions.
-//!   Top bars can be the window's title bar ([`Bar::title_bar`]).
+//! - [`Bar`]: the 32px header across the top of a pane: a title and meta,
+//!   or children, then actions.
+//! - [`StatusBar`]: a 28px strip along the bottom: the window's status
+//!   bar (crust) or a pane's footer.
 //! - [`WindowCaptions`]: Windows' minimize, maximize and close buttons, as
 //!   a window that draws its own title bar shows them.
-//! - [`SectionHeader`]: a muted 26px label over a list ("Projects"), with
-//!   actions.
-//! - [`ListRow`]: a 28px row: an icon or a nested row's marker column, a
-//!   label (or a field editing it), meta and actions at the end, hover and
-//!   selected states, and a context menu (gpui-component's
-//!   [`ContextMenuExt`]).
-//! - [`IconButton`]: an icon that acts, bare (toolbars, section headers) or
-//!   in a square ghost frame (the composer's send).
-//! - [`StatusBanner`]: the strip under a pane's toolbar that says what is
-//!   wrong (the daemon is out of reach, a command did not go through).
-//! - [`Logo`]: Oneiric's mark, a crescent with a spark in its opening
+//! - [`ListRow`]: a 30px sidebar row: a chevron (a project) or a nested
+//!   row's marker column (a thread), a label (or a field editing it), meta
+//!   and actions shown on hover, hover and selected fills, and a context
+//!   menu (gpui-component's [`ContextMenuExt`]).
+//! - [`IconButton`]: a ghost square button with an icon, on or off when it
+//!   toggles a panel.
+//! - [`SendButton`]: the composer's send button: a dim fill while there is
+//!   nothing to send, the one bright button once there is.
+//! - [`Dot`]: a small round dot in a state's tone.
+//! - [`Notice`]: a bordered block that says what is wrong (the daemon is
+//!   out of reach, a command did not go through).
+//! - [`AgentMark`]: the mark of the agent that runs a thread.
+//! - [`PanelTabs`]: a pane's tabs (the right pane's Changes and History).
+//! - [`EmptyState`]: an empty panel's muted line and next step, as Zed's.
+//! - [`PlaceholderRow`]: a list row that says the list part is empty.
+//! - [`ActionButton`]: a filled button with a label, an icon and keys.
+//! - [`Logo`]: Oneiric's mark, a full moon with a crescent cut out of it
 //!   (the canvas's "Oneiric logo" artboard).
-//! - [`FooterButton`]: the sidebar's foot: an avatar, who and where, and
-//!   a chevron; it opens a menu (gpui-component's [`DropdownMenu`]).
+//! - [`MenuTrigger`]: a button that opens a menu: a title-bar menu's name,
+//!   an icon, or the account's avatar.
 //!
 //! [`DropdownMenu`]: gpui_component::menu::DropdownMenu
 //! [`ContextMenuExt`]: gpui_component::menu::ContextMenuExt
@@ -41,32 +53,51 @@ use gpui_component::{Icon, Selectable};
 
 use crate::elements::{Accessible as _, Tag};
 use crate::theme::{
-    ActiveColors as _, BarHeight, Color, ControlSize, IconSize, Radius, RowHeight,
+    ActiveColors as _, BarHeight, Color, ControlSize, HEADING_WEIGHT, IconSize, Radius, RowHeight,
     StyledTypography as _, TextSize,
 };
-use crate::view_model::Tone;
+use crate::view_model::{AgentKind, Tone};
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
-/// The gap between a row's icon and its label, and between the parts of a
-/// banner (the design's 9 and 10).
-const ROW_GAP: Pixels = px(9.);
-const BANNER_GAP: Pixels = px(10.);
-/// A sidebar bar's insets (a content pane's are 20 and 12).
-const SIDEBAR_BAR_LEFT: Pixels = px(14.);
-const SIDEBAR_BAR_RIGHT: Pixels = px(10.);
-/// A nested row's inset and the width of its marker column (where a
-/// thread's status dot goes).
-const NESTED_INSET: Pixels = px(14.);
-const MARKER_WIDTH: Pixels = px(12.);
 /// Room for macOS's own window buttons, which sit over the top-left of a
 /// window that draws its own title bar.
 pub const TRAFFIC_LIGHTS: Pixels = px(78.);
 /// The width of one of Windows' caption buttons.
 const CAPTION_WIDTH: Pixels = px(46.);
-/// The banner's height and its status dot.
-const BANNER_MIN_HEIGHT: Pixels = px(34.);
-const DOT: Pixels = px(7.);
+/// The title bar's left inset, the slot the logo is centred in, and the
+/// gap between its parts.
+const TITLE_BAR_LEFT: Pixels = px(8.);
+const LOGO_SLOT: Pixels = px(26.);
+const TITLE_BAR_GAP: Pixels = px(4.);
+/// A pane header's insets: a sidebar's 12 and 6, a content pane's 20 and 8.
+const SIDEBAR_HEADER_LEFT: Pixels = px(12.);
+const SIDEBAR_HEADER_RIGHT: Pixels = px(6.);
+const CONTENT_HEADER_LEFT: Pixels = px(20.);
+const CONTENT_HEADER_RIGHT: Pixels = px(8.);
+/// A strip's inset, the same for the window's status bar and a pane's
+/// footer: the sidebar's collapse button and the status bar's button that
+/// brings the sidebar back then sit in the same place.
+const STRIP_INSET: Pixels = px(6.);
+/// The gap between buttons in a bar.
+const BUTTON_GAP: Pixels = px(2.);
+/// A top-level row's insets and the gap after its chevron.
+const ROW_LEFT: Pixels = px(8.);
+const ROW_RIGHT: Pixels = px(6.);
+const ROW_GAP: Pixels = px(7.);
+/// A nested row's inset, the width of its marker column (where a thread's
+/// agent mark goes) and the gap after it: the marker sits under its
+/// project's name.
+const NESTED_LEFT: Pixels = px(26.);
+const NESTED_RIGHT: Pixels = px(10.);
+const MARKER_WIDTH: Pixels = px(15.);
+/// A two-line row's padding over and under its lines (5 + 20 + 18 + 5 =
+/// [`RowHeight::Thread`]).
+const TWO_LINE_Y: Pixels = px(5.);
+const NESTED_GAP: Pixels = px(10.);
+/// A notice's margins, padding and dot.
+const NOTICE_GAP: Pixels = px(10.);
+const DOT: Pixels = px(6.);
 
 /// One of the window's panels: the [`Elevation::Surface`] background, an
 /// optional header [`Bar`] and footer, and a body between them that takes
@@ -97,8 +128,8 @@ impl Pane {
         self
     }
 
-    /// What sits at the bottom, such as the sidebar's [`FooterButton`] or
-    /// the composer.
+    /// What sits at the bottom, such as the sidebar's [`StatusBar`] or the
+    /// composer.
     pub fn footer(mut self, footer: impl IntoElement) -> Self {
         self.footer = Some(footer.into_any_element());
         self
@@ -129,88 +160,263 @@ impl RenderOnce for Pane {
     }
 }
 
-/// What of the window's title bar a [`Bar`] is.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct TitleBarPart {
-    /// It moves the window.
-    drag: bool,
-    /// It starts at the window's left edge.
-    start: bool,
-    /// It ends at the window's right edge.
-    end: bool,
+/// The window's title bar, [`BarHeight::TitleBar`] tall across the whole
+/// window, in crust with a 1px edge under it: the logo, then empty space
+/// that moves the window (a double-click maximizes it), then actions, then
+/// (on Windows) the caption buttons flush with the right edge. On macOS it
+/// leaves room for the traffic lights.
+#[derive(IntoElement, Default)]
+pub struct TitleBar {
+    start: Vec<AnyElement>,
+    center: Option<AnyElement>,
+    end: Vec<AnyElement>,
 }
 
-/// The strip across the top of a pane ([`Bar::toolbar`], 36px), with a
-/// 1px divider under it. It lays out a leading action, a title and meta,
-/// or children, on the left and its end slot on the right. A sidebar's bar
-/// is inset 14px on the left; a content pane's ([`Bar::content`]) 20px, in
-/// line with what it heads.
+impl TitleBar {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Something at the left, after the logo.
+    pub fn start(mut self, element: impl IntoElement) -> Self {
+        self.start.push(element.into_any_element());
+        self
+    }
+
+    /// Something in the middle, such as the [`SearchBox`], with space that
+    /// moves the window on both sides.
+    pub fn center(mut self, element: impl IntoElement) -> Self {
+        self.center = Some(element.into_any_element());
+        self
+    }
+
+    /// Something at the right, before the caption buttons.
+    pub fn end(mut self, element: impl IntoElement) -> Self {
+        self.end.push(element.into_any_element());
+        self
+    }
+}
+
+impl RenderOnce for TitleBar {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.colors();
+        let has_center = self.center.is_some();
+        let drag = |id: &'static str| {
+            div()
+                .id(id)
+                .flex_1()
+                .min_w(TITLE_BAR_GAP * 4.)
+                .h_full()
+                .window_control_area(WindowControlArea::Drag)
+        };
+        let left = if cfg!(target_os = "macos") {
+            TRAFFIC_LIGHTS
+        } else {
+            TITLE_BAR_LEFT
+        };
+        div()
+            .flex_none()
+            .h(BarHeight::TitleBar.height())
+            .pl(left)
+            .flex()
+            .items_center()
+            .gap(TITLE_BAR_GAP)
+            .bg(colors.window_background)
+            .border_b_1()
+            .border_color(colors.border)
+            .child(
+                div()
+                    .flex_none()
+                    .w(LOGO_SLOT)
+                    .flex()
+                    .justify_center()
+                    .child(Logo::new(IconSize::Small)),
+            )
+            .children(self.start)
+            // What moves the window: the empty space between the parts (a
+            // drag area under a button would take its clicks).
+            .child(drag("title-bar-drag-start"))
+            .children(self.center)
+            .when(has_center, |bar| bar.child(drag("title-bar-drag-end")))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(TITLE_BAR_GAP)
+                    .children(self.end),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .h_full()
+                    .ml(TITLE_BAR_GAP)
+                    .child(WindowCaptions::new()),
+            )
+    }
+}
+
+/// The width the title bar's search box grows to, and the narrowest it
+/// gets.
+const SEARCH_BOX_WIDTH: Pixels = px(440.);
+const SEARCH_BOX_MIN_WIDTH: Pixels = px(160.);
+
+/// The horizontal padding of a [`MenuTrigger`] with a label (Zed's button
+/// padding).
+const MENU_LABEL_X: Pixels = px(6.);
+/// The inset of the buttons after a pane's tabs.
+const PANE_FOOTER_X: Pixels = px(4.);
+
+/// The title bar's search box: a well with a search icon, what it searches
+/// and the keys that open it. It opens the command palette when clicked.
+/// Its [`Tag`] names it and its label is what it says.
 #[derive(IntoElement)]
+pub struct SearchBox {
+    tag: Tag,
+    icon: Icon,
+    keys: SharedString,
+    on_click: Option<ClickHandler>,
+}
+
+impl SearchBox {
+    pub fn new(tag: Tag, icon: impl Into<Icon>, keys: impl Into<SharedString>) -> Self {
+        Self {
+            tag,
+            icon: icon.into(),
+            keys: keys.into(),
+            on_click: None,
+        }
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for SearchBox {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.colors();
+        let hover = colors.element_hover;
+        let handler = self.on_click;
+        div()
+            .id(ElementId::Name(self.tag.selector.clone()))
+            .flex_shrink(1.)
+            .w(SEARCH_BOX_WIDTH)
+            .min_w(SEARCH_BOX_MIN_WIDTH)
+            .h(ControlSize::Small.height())
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .overflow_hidden()
+            .rounded(Radius::Control.px())
+            .bg(colors.element_background)
+            .border_1()
+            .border_color(colors.border_variant)
+            .typography(TextSize::Meta, cx)
+            .text_color(colors.color(Color::Muted))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover))
+            .on_click(move |event, window, cx| {
+                if let Some(handler) = &handler {
+                    handler(event, window, cx);
+                }
+            })
+            .child(self.icon.size(IconSize::XSmall.px()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(self.tag.label.clone()),
+            )
+            .child(KeyCap::new(self.keys))
+            .tagged(self.tag)
+    }
+}
+
+/// Keys as a key cap: `Ctrl K`, `Enter`, `Esc`.
+#[derive(IntoElement)]
+pub struct KeyCap {
+    keys: SharedString,
+}
+
+impl KeyCap {
+    pub fn new(keys: impl Into<SharedString>) -> Self {
+        Self { keys: keys.into() }
+    }
+}
+
+impl RenderOnce for KeyCap {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.colors();
+        div()
+            .flex_none()
+            .h(KEY_CAP_HEIGHT)
+            .px(KEY_CAP_X)
+            .flex()
+            .items_center()
+            .rounded(Radius::Control.px())
+            .border_1()
+            .border_color(colors.border_strong)
+            .typography(TextSize::Meta, cx)
+            .text_color(colors.color(Color::Muted))
+            .child(self.keys)
+    }
+}
+
+/// A key cap's height and horizontal padding.
+const KEY_CAP_HEIGHT: Pixels = px(16.);
+const KEY_CAP_X: Pixels = px(5.);
+
+/// The header across the top of a pane, [`BarHeight::Header`] tall, with a
+/// 1px divider under it. It lays out a title and meta, or children, on the
+/// left and its end slot on the right. A sidebar's header is inset 12px on
+/// the left; a content pane's ([`Bar::content`]) 20px, in line with what
+/// it heads.
+#[derive(IntoElement, Default)]
 pub struct Bar {
     content: bool,
-    title_bar: TitleBarPart,
-    start: Option<AnyElement>,
+    chrome: bool,
     title: Option<SharedString>,
     meta: Option<SharedString>,
+    title_color: Color,
     children: Vec<AnyElement>,
     end: Vec<AnyElement>,
 }
 
 impl Bar {
-    /// A pane's top bar.
-    pub fn toolbar() -> Self {
-        Self {
-            content: false,
-            title_bar: TitleBarPart::default(),
-            start: None,
-            title: None,
-            meta: None,
-            children: Vec::new(),
-            end: Vec::new(),
-        }
+    /// A pane's header.
+    pub fn header() -> Self {
+        Self::default()
     }
 
-    /// Inset as a content pane's bar (20px), not a sidebar's (14px).
+    /// Inset as a content pane's header (20px), not a sidebar's (12px).
     pub fn content(mut self) -> Self {
         self.content = true;
         self
     }
 
-    /// Part of the window's title bar (the window draws its own): its
-    /// title, meta, children and empty space move the window, and a
-    /// double-click maximizes it. Its leading action and end slot stay
-    /// buttons; children must not be interactive.
-    pub fn title_bar(mut self) -> Self {
-        self.title_bar.drag = true;
+    /// In crust, as the window's title and status bars are, not the pane's
+    /// surface.
+    pub fn chrome(mut self) -> Self {
+        self.chrome = true;
         self
     }
 
-    /// At the window's left edge, as part of its title bar: on macOS it
-    /// leaves room for the traffic lights.
-    pub fn window_start(mut self) -> Self {
-        self.title_bar.drag = true;
-        self.title_bar.start = true;
-        self
-    }
-
-    /// At the window's right edge, as part of its title bar: on Windows it
-    /// ends with the caption buttons ([`WindowCaptions`]), flush with the
-    /// edge.
-    pub fn window_end(mut self) -> Self {
-        self.title_bar.drag = true;
-        self.title_bar.end = true;
-        self
-    }
-
-    /// An action before the title, such as expanding a collapsed sidebar.
-    pub fn start(mut self, element: impl IntoElement) -> Self {
-        self.start = Some(element.into_any_element());
-        self
-    }
-
-    /// The bar's title, in the default text colour.
+    /// The header's title, in the default text colour.
     pub fn title(mut self, title: impl Into<SharedString>) -> Self {
         self.title = Some(title.into());
+        self
+    }
+
+    /// The title in a quieter tone, as a sidebar names its list.
+    pub fn title_color(mut self, color: Color) -> Self {
+        self.title_color = color;
         self
     }
 
@@ -236,76 +442,115 @@ impl ParentElement for Bar {
 impl RenderOnce for Bar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.colors();
-        let part = self.title_bar;
-        let captions = part.end && cfg!(target_os = "windows");
-        // What moves the window: everything but the leading action and the
-        // end slot (a drag area under a button would take its clicks).
-        let middle = div()
-            .id("title-bar-drag")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .items_center()
-            .gap_2()
-            .when(part.drag, |middle| {
-                middle.window_control_area(WindowControlArea::Drag)
-            })
-            .children(self.title.map(|title| {
-                div()
-                    .flex_shrink_0()
-                    .max_w(relative(0.7))
-                    .truncate()
-                    .child(title)
-            }))
-            .children(self.meta.map(|meta| {
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(colors.color(Color::Muted))
-                    .child(meta)
-            }))
-            .children(self.children);
-        let start = div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .items_center()
-            .gap_2()
-            .children(self.start)
-            .child(middle);
+        let chrome = self.chrome;
+        let (left, right) = if self.content {
+            (CONTENT_HEADER_LEFT, CONTENT_HEADER_RIGHT)
+        } else {
+            (SIDEBAR_HEADER_LEFT, SIDEBAR_HEADER_RIGHT)
+        };
+        let title_color = colors.color(self.title_color);
         div()
             .flex_none()
-            .h(BarHeight::Toolbar.height())
-            .map(|bar| {
-                let (left, right) = if self.content {
-                    (px(20.), px(12.))
-                } else {
-                    (SIDEBAR_BAR_LEFT, SIDEBAR_BAR_RIGHT)
-                };
-                let left = if part.start && cfg!(target_os = "macos") {
-                    TRAFFIC_LIGHTS
-                } else {
-                    left
-                };
-                bar.pl(left).pr(if captions { px(0.) } else { right })
-            })
+            .h(BarHeight::Header.height())
+            .pl(left)
+            .pr(right)
             .flex()
             .items_center()
-            .gap_3()
+            .gap_2()
+            .when(chrome, |bar| bar.bg(colors.window_background))
             .border_color(colors.border)
             .border_b_1()
-            .child(start)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(self.title.map(|title| {
+                        div()
+                            .flex_shrink_0()
+                            .max_w(relative(0.7))
+                            .truncate()
+                            .text_color(title_color)
+                            .child(title)
+                    }))
+                    .children(self.meta.map(|meta| {
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(colors.color(Color::Muted))
+                            .child(meta)
+                    }))
+                    .children(self.children),
+            )
             .child(
                 div()
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap(BUTTON_GAP)
                     .children(self.end),
             )
-            .when(captions, |bar| bar.child(WindowCaptions::new()))
+    }
+}
+
+/// A strip along the bottom, [`BarHeight::Status`] tall with a 1px edge
+/// over it: the window's status bar ([`StatusBar::window`], in crust) or a
+/// pane's footer ([`StatusBar::pane`], on the pane's own surface). Both
+/// have the same inset, so the sidebar's collapse button and the status
+/// bar's button that brings the sidebar back sit in the same place. Things
+/// at its start, then its end.
+#[derive(IntoElement, Default)]
+pub struct StatusBar {
+    window: bool,
+    start: Vec<AnyElement>,
+    end: Vec<AnyElement>,
+}
+
+impl StatusBar {
+    /// The window's status bar, under the centre and right panes.
+    pub fn window() -> Self {
+        Self {
+            window: true,
+            ..Self::default()
+        }
+    }
+
+    /// A pane's footer.
+    pub fn pane() -> Self {
+        Self::default()
+    }
+
+    pub fn start(mut self, element: impl IntoElement) -> Self {
+        self.start.push(element.into_any_element());
+        self
+    }
+
+    pub fn end(mut self, element: impl IntoElement) -> Self {
+        self.end.push(element.into_any_element());
+        self
+    }
+}
+
+impl RenderOnce for StatusBar {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.colors();
+        div()
+            .flex_none()
+            .h(BarHeight::Status.height())
+            .px(STRIP_INSET)
+            .flex()
+            .items_center()
+            .gap(BUTTON_GAP)
+            .when(self.window, |bar| bar.bg(colors.window_background))
+            .border_t_1()
+            .border_color(colors.border)
+            .typography(TextSize::Meta, cx)
+            .children(self.start)
+            .child(div().flex_1())
+            .children(self.end)
     }
 }
 
@@ -331,11 +576,11 @@ impl RenderOnce for WindowCaptions {
                        glyph: &'static str,
                        area: WindowControlArea,
                        hover: Option<Hsla>| {
-            let hover_bg = hover.unwrap_or(colors.element_selected);
+            let hover_bg = hover.unwrap_or(colors.surface_raised);
             let hover_text = if hover.is_some() {
                 colors.text_on_filled
             } else {
-                colors.text_strong
+                colors.text
             };
             div()
                 .id(id)
@@ -379,56 +624,27 @@ impl RenderOnce for WindowCaptions {
     }
 }
 
-/// A muted label over a list, [`RowHeight::Dense`] tall, with actions on
-/// the right: "Projects", with its add button.
-#[derive(IntoElement)]
-pub struct SectionHeader {
-    label: SharedString,
-    end: Vec<AnyElement>,
-}
-
-impl SectionHeader {
-    pub fn new(label: impl Into<SharedString>) -> Self {
-        Self {
-            label: label.into(),
-            end: Vec::new(),
-        }
-    }
-
-    pub fn end(mut self, element: impl IntoElement) -> Self {
-        self.end.push(element.into_any_element());
-        self
-    }
-}
-
-impl RenderOnce for SectionHeader {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        div()
-            .flex_none()
-            .h(RowHeight::Dense.height())
-            .px_2()
-            .flex()
-            .items_center()
-            .text_color(cx.colors().color(Color::Muted))
-            .child(div().flex_1().min_w_0().truncate().child(self.label))
-            .children(self.end)
-    }
-}
-
-/// A row in a list, [`RowHeight::Default`] tall: an icon (or, for a nested
-/// row, an inset and a marker column), its label, then meta and actions.
-/// Highlighted on hover and when selected. Its [`Tag`] names it (the
-/// selector is also its element id) and, with [`ListRow::on_click`], the
-/// whole row is the click target. With [`ListRow::editor`] a field takes
-/// the label's place (a rename) and the row does not take clicks; with
-/// [`ListRow::context_menu`] a right click (or Shift+F10 while focus is in
-/// it) opens a menu.
+/// A sidebar row, [`RowHeight::Row`] tall and as wide as the sidebar: a
+/// leading icon (a project's chevron) or, for a nested row, an inset and a
+/// marker column (a thread's agent mark), its label, then meta and
+/// actions. With [`ListRow::detail`] it is two lines, [`RowHeight::Thread`]
+/// tall: the label over a quieter line (when, and what state). Filled on
+/// hover and
+/// when selected; square, as everything set into a pane is. Its [`Tag`]
+/// names it (the selector is also its element id) and, with
+/// [`ListRow::on_click`], the whole row is the click target. With
+/// [`ListRow::editor`] a field takes the label's place (a rename) and the
+/// row does not take clicks; with [`ListRow::context_menu`] a right click
+/// (or Shift+F10 while focus is in it) opens a menu.
 #[derive(IntoElement)]
 pub struct ListRow {
     tag: Tag,
     icon: Option<Icon>,
     nested: bool,
+    marker: Option<AnyElement>,
+    detail: Option<AnyElement>,
     label: SharedString,
+    emphasis: bool,
     muted: bool,
     editor: Option<AnyElement>,
     meta: Option<SharedString>,
@@ -450,6 +666,9 @@ impl ListRow {
             tag,
             icon: None,
             nested: false,
+            marker: None,
+            detail: None,
+            emphasis: false,
             muted: false,
             editor: None,
             meta: None,
@@ -459,6 +678,12 @@ impl ListRow {
             on_click: None,
             context_menu: None,
         }
+    }
+
+    /// The label at the heading weight, as a project's name is set.
+    pub fn emphasis(mut self) -> Self {
+        self.emphasis = true;
+        self
     }
 
     /// The label in [`Color::Muted`], as a section's name (the sidebar's
@@ -491,20 +716,34 @@ impl ListRow {
         self
     }
 
-    /// The icon before the label, [`IconSize::Medium`].
+    /// The icon before the label: a chevron, [`IconSize::Small`], muted.
     pub fn icon(mut self, icon: impl Into<Icon>) -> Self {
         self.icon = Some(icon.into());
         self
     }
 
-    /// A row under another (a thread under its project): inset, with an
-    /// empty marker column where a status will go.
+    /// A row under another (a thread under its project): inset, with a
+    /// marker column for [`ListRow::marker`].
     pub fn nested(mut self) -> Self {
         self.nested = true;
         self
     }
 
-    /// Muted text at the end: a count.
+    /// What a nested row shows in its marker column, level with its label:
+    /// the agent's mark.
+    pub fn marker(mut self, marker: impl IntoElement) -> Self {
+        self.marker = Some(marker.into_any_element());
+        self
+    }
+
+    /// A second, quieter line under the label, [`TextSize::Meta`] in
+    /// [`Color::Muted`]; the row is then [`RowHeight::Thread`] tall.
+    pub fn detail(mut self, detail: impl IntoElement) -> Self {
+        self.detail = Some(detail.into_any_element());
+        self
+    }
+
+    /// Text at the end, quiet: a count, or where an archived thread was.
     pub fn meta(mut self, meta: impl Into<SharedString>) -> Self {
         self.meta = Some(meta.into());
         self
@@ -534,11 +773,10 @@ impl ListRow {
 impl RenderOnce for ListRow {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.colors();
-        let (hover, selected, muted, icon_color) = (
+        let (hover, selected, muted) = (
             colors.ghost_element_hover,
             colors.element_selected,
             colors.color(Color::Muted),
-            colors.icon,
         );
         let group: SharedString = format!("{}-hover", self.tag.selector).into();
         let menu_id: SharedString = format!("{}-menu", self.tag.selector).into();
@@ -549,55 +787,119 @@ impl RenderOnce for ListRow {
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .when(self.emphasis, |label| label.font_weight(HEADING_WEIGHT))
                 .when(self.muted, |label| label.text_color(muted))
                 .child(self.label),
+        };
+        let two_lines = self.detail.is_some();
+        // The label, with the detail under it on a two-line row.
+        let label = match self.detail {
+            Some(detail) => div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(label.flex_none().w_full())
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .typography(TextSize::Meta, cx)
+                        .text_color(muted)
+                        .child(detail),
+                ),
+            None => label,
         };
         let row = div()
             .id(ElementId::Name(self.tag.selector.clone()))
             .group(group.clone())
             .flex_none()
-            .h(RowHeight::Default.height())
+            .relative()
+            .w_full()
+            .map(|row| {
+                if two_lines {
+                    row.h(RowHeight::Thread.height())
+                        .py(TWO_LINE_Y)
+                        .items_start()
+                } else {
+                    row.h(RowHeight::Row.height()).items_center()
+                }
+            })
             .map(|row| {
                 if self.nested {
-                    row.pl(NESTED_INSET).pr_2()
+                    row.pl(NESTED_LEFT).pr(NESTED_RIGHT).gap(NESTED_GAP)
                 } else {
-                    row.px_2()
+                    row.pl(ROW_LEFT).pr(ROW_RIGHT).gap(ROW_GAP)
                 }
             })
             .flex()
-            .items_center()
-            .gap(ROW_GAP)
-            .rounded(Radius::Md.px())
             .when(self.selected, |row| row.bg(selected))
             .when(!self.selected, |row| row.hover(|style| style.bg(hover)))
             .when(self.nested, |row| {
-                row.child(div().flex_none().w(MARKER_WIDTH))
+                row.child(
+                    div()
+                        .flex_none()
+                        .w(MARKER_WIDTH)
+                        .h(TextSize::Ui.line_height())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .children(self.marker),
+                )
             })
             .children(self.icon.map(|icon| {
                 div()
                     .flex_none()
                     .flex()
-                    .text_color(icon_color)
-                    .child(icon.size(IconSize::Medium.px()))
+                    .text_color(muted)
+                    .child(icon.size(IconSize::Small.px()))
             }))
             .child(label)
-            .children(
-                self.meta
-                    .map(|meta| div().flex_none().text_color(muted).child(meta)),
-            )
+            .children(self.meta.map(|meta| {
+                div()
+                    .flex_none()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.color(Color::Placeholder))
+                    .child(meta)
+            }))
             .when(self.reserve_end && self.end_on_hover.is_empty(), |row| {
-                row.child(div().flex_none().w(IconSize::Small.px()))
+                row.child(div().flex_none().w(ControlSize::Small.height()))
             })
             .when(!self.end_on_hover.is_empty(), |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .opacity(0.)
-                        .group_hover(group, |style| style.opacity(1.))
-                        .children(self.end_on_hover),
-                )
+                let actions = div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(BUTTON_GAP)
+                    .opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.));
+                // A nested row's actions float over its end, on the fill
+                // the row has while they show (hover and selected look
+                // alike), so its title keeps the room until then. A top
+                // row's keep their place, so its count stays put.
+                let actions = if self.nested && two_lines {
+                    // Level with the label, on the first line.
+                    actions
+                        .absolute()
+                        .top(TWO_LINE_Y - BUTTON_GAP)
+                        .h(ControlSize::Chip.height())
+                        .right_0()
+                        .pl_1()
+                        .pr(ROW_RIGHT)
+                        .bg(hover)
+                } else if self.nested {
+                    actions
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .pl_1()
+                        .pr(ROW_RIGHT)
+                        .bg(hover)
+                } else {
+                    actions
+                };
+                row.child(actions.children(self.end_on_hover))
             })
             .when_some(self.on_click.filter(|_| !editing), |row, handler| {
                 row.cursor_pointer().on_click(handler)
@@ -615,17 +917,20 @@ impl RenderOnce for ListRow {
     }
 }
 
-/// An icon that acts, named by its [`Tag`] (whose label is what assistive
-/// technology announces). Bare by default: a muted icon that brightens on
-/// hover, as toolbars and section headers show them. [`IconButton::framed`]
-/// puts it in a square ghost frame that fills on hover, as the composer's
-/// send button is.
+/// A ghost square button with an icon, named by its [`Tag`] (whose label is
+/// what assistive technology announces): the icon in [`Color::Secondary`]
+/// on nothing, filled and brighter under the pointer. A button that shows
+/// or hides a panel ([`IconButton::toggle_state`]) stays filled while the
+/// panel is shown, as Zed's dock buttons do; a disabled one is dim and
+/// takes no clicks.
 #[derive(IntoElement)]
 pub struct IconButton {
     tag: Tag,
     icon: Icon,
-    size: IconSize,
-    frame: Option<ControlSize>,
+    icon_size: IconSize,
+    size: ControlSize,
+    toggled: bool,
+    disabled: bool,
     on_click: Option<ClickHandler>,
 }
 
@@ -634,20 +939,35 @@ impl IconButton {
         Self {
             tag,
             icon: icon.into(),
-            size: IconSize::Medium,
-            frame: None,
+            icon_size: IconSize::Small,
+            size: ControlSize::Small,
+            toggled: false,
+            disabled: false,
             on_click: None,
         }
     }
 
-    pub fn size(mut self, size: IconSize) -> Self {
+    /// How big the icon is: [`IconSize::Small`] (14) unless told, as Zed's
+    /// chrome has them; a row's hover actions are [`IconSize::XSmall`].
+    pub fn icon_size(mut self, size: IconSize) -> Self {
+        self.icon_size = size;
+        self
+    }
+
+    /// How big a square: [`ControlSize::Small`] (24) unless told.
+    pub fn control_size(mut self, size: ControlSize) -> Self {
         self.size = size;
         self
     }
 
-    /// A square frame `size` tall that fills on hover.
-    pub fn framed(mut self, size: ControlSize) -> Self {
-        self.frame = Some(size);
+    /// Whether what it toggles is shown; filled while it is.
+    pub fn toggle_state(mut self, toggled: bool) -> Self {
+        self.toggled = toggled;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
         self
     }
 
@@ -665,54 +985,128 @@ impl IconButton {
 impl RenderOnce for IconButton {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.colors();
-        let (muted, text, fill) = (
-            colors.color(Color::Muted),
-            colors.text,
-            colors.element_selected,
-        );
+        let toggled = self.toggled && !self.disabled;
+        let color = if self.disabled {
+            colors.color(Color::Disabled)
+        } else if toggled {
+            colors.text
+        } else {
+            colors.color(Color::Secondary)
+        };
+        let (text, fill) = if toggled {
+            (colors.text, colors.element_hover)
+        } else {
+            (colors.text, colors.ghost_element_hover)
+        };
+        let handler = self.on_click;
+        let disabled = self.disabled;
+        div()
+            .id(ElementId::Name(self.tag.selector.clone()))
+            .flex_none()
+            .size(self.size.height())
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(Radius::Control.px())
+            .text_color(color)
+            .when(toggled, |button| button.bg(colors.element_selected))
+            .when(!disabled, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(fill).text_color(text))
+                    .on_click(move |event, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(handler) = &handler {
+                            handler(event, window, cx);
+                        }
+                    })
+            })
+            .child(self.icon.size(self.icon_size.px()))
+            .tagged(self.tag)
+    }
+}
+
+/// The composer's send button, [`ControlSize::Send`] square: a surface0
+/// fill and a dim arrow while there is nothing to send, a light fill with a
+/// dark arrow, the only bright button in the window, once there is. It
+/// sends either way, as Enter does: whether a message will do is the
+/// daemon's to judge.
+#[derive(IntoElement)]
+pub struct SendButton {
+    tag: Tag,
+    icon: Icon,
+    ready: bool,
+    on_click: Option<ClickHandler>,
+}
+
+impl SendButton {
+    pub fn new(tag: Tag, icon: impl Into<Icon>) -> Self {
+        Self {
+            tag,
+            icon: icon.into(),
+            ready: false,
+            on_click: None,
+        }
+    }
+
+    /// Whether there is something to send: only how it looks.
+    pub fn ready(mut self, ready: bool) -> Self {
+        self.ready = ready;
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for SendButton {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.colors();
+        let (fill, arrow) = if self.ready {
+            (colors.text, colors.text_on_filled)
+        } else {
+            (colors.element_filled, colors.color(Color::Placeholder))
+        };
         let handler = self.on_click;
         div()
             .id(ElementId::Name(self.tag.selector.clone()))
             .flex_none()
+            .size(ControlSize::Send.height())
             .flex()
             .items_center()
             .justify_center()
-            .text_color(muted)
+            .rounded(Radius::Block.px())
+            .bg(fill)
+            .text_color(arrow)
             .cursor_pointer()
-            .when_some(self.frame, |button, frame| {
-                button.size(frame.height()).rounded(Radius::Sm.px())
-            })
-            .hover(move |style| {
-                let style = style.text_color(text);
-                if self.frame.is_some() {
-                    style.bg(fill)
-                } else {
-                    style
-                }
-            })
             .on_click(move |event, window, cx| {
                 cx.stop_propagation();
                 if let Some(handler) = &handler {
                     handler(event, window, cx);
                 }
             })
-            .child(self.icon.size(self.size.px()))
+            .child(self.icon.size(IconSize::Small.px()))
             .tagged(self.tag)
     }
 }
 
-/// The strip under a pane's toolbar that says what is wrong: a dot in the
-/// state's tone, a headline and what it means, on the element background.
-/// Its [`Tag`] names it (the status line).
+/// A block that says what is wrong, set into a pane with a 1px edge: a dot
+/// in the state's tone, a headline and, under it, what it means. Its
+/// [`Tag`] names it (the status line).
 #[derive(IntoElement)]
-pub struct StatusBanner {
+pub struct Notice {
     tag: Tag,
     tone: Tone,
     title: SharedString,
     detail: SharedString,
 }
 
-impl StatusBanner {
+impl Notice {
     pub fn new(
         tag: Tag,
         tone: Tone,
@@ -728,48 +1122,436 @@ impl StatusBanner {
     }
 }
 
-impl RenderOnce for StatusBanner {
+impl RenderOnce for Notice {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.colors();
+        let detail = (!self.detail.is_empty()).then(|| {
+            div()
+                .typography(TextSize::Meta, cx)
+                .text_color(colors.color(Color::Muted))
+                .child(self.detail)
+        });
         div()
             .flex_none()
-            .min_h(BANNER_MIN_HEIGHT)
-            .pl_5()
-            .pr_3()
-            .py_1()
+            .px_3()
+            .py_2p5()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap(BANNER_GAP)
-            .bg(colors.element_background)
-            .border_b_1()
-            .border_color(colors.border)
+            .gap(NOTICE_GAP)
+            .rounded(Radius::Block.px())
+            .border_1()
+            .border_color(colors.border_variant)
+            .child(Dot::new(self.tone))
             .child(
                 div()
-                    .flex_none()
-                    .size(DOT)
-                    .rounded(Radius::Full.px())
-                    .bg(colors.tone(self.tone)),
-            )
-            .child(div().flex_none().child(self.title))
-            .child(
-                div()
+                    .flex_1()
                     .min_w_0()
-                    .text_color(colors.color(Color::Muted))
-                    .child(self.detail),
+                    .flex()
+                    .flex_col()
+                    .child(div().child(self.title))
+                    .children(detail),
             )
             .tagged(self.tag)
     }
 }
 
-/// The mark's two layers in `assets/brand`: GPUI draws an SVG in one
-/// colour, so the crescent and the spark are drawn one over the other.
-const MARK_MOON: &str = "brand/mark-moon.svg";
-const MARK_SPARK: &str = "brand/mark-spark.svg";
+/// An empty panel, as Zed draws one: a muted line, centred, that says what
+/// will appear there or what to do, then the actions that do it, in a
+/// column [`EmptyState::width`] wide.
+#[derive(IntoElement)]
+pub struct EmptyState {
+    message: SharedString,
+    size: TextSize,
+    width: Option<Pixels>,
+    actions: Vec<AnyElement>,
+}
 
-/// Oneiric's mark: a crescent (the dream) in the text colour with a spark
-/// (the agent at work) in the accent in its opening. Drawn at an
-/// [`IconSize`]; the spark's radius is the one the canvas uses at UI sizes.
+impl EmptyState {
+    pub fn new(message: impl Into<SharedString>) -> Self {
+        Self {
+            message: message.into(),
+            size: TextSize::Ui,
+            width: None,
+            actions: Vec::new(),
+        }
+    }
+
+    /// The message's size: [`TextSize::Ui`] unless told (a sidebar's is
+    /// [`TextSize::Meta`], as Zed's are small).
+    pub fn size(mut self, size: TextSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// How wide the column is (Zed's sidebars use 192); as wide as the
+    /// message otherwise.
+    pub fn width(mut self, width: Pixels) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    /// A next step, under the message, as wide as the column.
+    pub fn action(mut self, action: impl IntoElement) -> Self {
+        self.actions.push(action.into_any_element());
+        self
+    }
+}
+
+impl RenderOnce for EmptyState {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.colors();
+        let has_actions = !self.actions.is_empty();
+        div()
+            .flex_1()
+            .min_h_0()
+            .p_4()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .when_some(self.width, |column, width| column.w(width))
+                    .max_w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_center()
+                            .when(has_actions, |message| message.mb_2())
+                            .typography(self.size, cx)
+                            .text_color(colors.color(Color::Muted))
+                            .child(self.message),
+                    )
+                    .children(self.actions),
+            )
+    }
+}
+
+/// A row that says a list part is empty, as Zed's threads sidebar puts
+/// "No threads yet" under a project: a faint ring in the marker column and
+/// the line in the placeholder colour. It takes no clicks.
+#[derive(IntoElement)]
+pub struct PlaceholderRow {
+    tag: Tag,
+}
+
+impl PlaceholderRow {
+    /// A row that says `tag`'s label.
+    pub fn new(tag: Tag) -> Self {
+        Self { tag }
+    }
+}
+
+impl RenderOnce for PlaceholderRow {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.colors();
+        let placeholder = colors.color(Color::Placeholder);
+        div()
+            .id(ElementId::Name(self.tag.selector.clone()))
+            .flex_none()
+            .w_full()
+            .h(RowHeight::Row.height())
+            .pl(NESTED_LEFT)
+            .pr(NESTED_RIGHT)
+            .flex()
+            .items_center()
+            .gap(NESTED_GAP)
+            .child(
+                div()
+                    .flex_none()
+                    .w(MARKER_WIDTH)
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .size(PLACEHOLDER_RING)
+                            .rounded(Radius::Full.px())
+                            .border_1()
+                            .border_color(colors.border_strong),
+                    ),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(placeholder)
+                    .child(self.tag.label.clone()),
+            )
+            .tagged(self.tag)
+    }
+}
+
+/// The faint ring a [`PlaceholderRow`] leads with.
+const PLACEHOLDER_RING: Pixels = px(10.);
+
+/// A button with a label, a leading icon and the keys that do the same:
+/// filled in neutral surface0 (colour is kept for state), or, with
+/// [`ActionButton::subtle`], Zed's default: nothing behind it until the
+/// pointer is over it. [`ActionButton::full_width`] stretches it across
+/// its parent.
+#[derive(IntoElement)]
+pub struct ActionButton {
+    tag: Tag,
+    subtle: bool,
+    icon: Option<Icon>,
+    keys: Option<SharedString>,
+    size: ControlSize,
+    full_width: bool,
+    on_click: Option<ClickHandler>,
+}
+
+impl ActionButton {
+    /// A button labelled with `tag`'s label.
+    pub fn new(tag: Tag) -> Self {
+        Self {
+            tag,
+            subtle: false,
+            icon: None,
+            keys: None,
+            size: ControlSize::Control,
+            full_width: false,
+            on_click: None,
+        }
+    }
+
+    /// Nothing behind it until the pointer is over it.
+    pub fn subtle(mut self) -> Self {
+        self.subtle = true;
+        self
+    }
+
+    pub fn icon(mut self, icon: impl Into<Icon>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    /// The keys that do the same, as a [`KeyCap`] after the label.
+    pub fn keys(mut self, keys: impl Into<SharedString>) -> Self {
+        self.keys = Some(keys.into());
+        self
+    }
+
+    pub fn control_size(mut self, size: ControlSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    pub fn full_width(mut self) -> Self {
+        self.full_width = true;
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for ActionButton {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.colors();
+        let (fill, hover, text) = if self.subtle {
+            (None, colors.ghost_element_hover, colors.text)
+        } else {
+            (
+                Some(colors.element_filled),
+                colors.element_track,
+                colors.text_strong,
+            )
+        };
+        let handler = self.on_click;
+        div()
+            .id(ElementId::Name(self.tag.selector.clone()))
+            .flex_none()
+            .h(self.size.height())
+            // Otherwise as wide as its label, wherever its parent would
+            // stretch it.
+            .when(!self.full_width, |button| button.self_center())
+            .px_2p5()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_1p5()
+            .rounded(Radius::Control.px())
+            .when_some(fill, |button, fill| button.bg(fill))
+            .text_color(text)
+            .typography(TextSize::Meta, cx)
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover))
+            .on_click(move |event, window, cx| {
+                if let Some(handler) = &handler {
+                    handler(event, window, cx);
+                }
+            })
+            .children(self.icon.map(|icon| icon.size(IconSize::XSmall.px())))
+            .child(self.tag.label.clone())
+            .children(self.keys.map(KeyCap::new))
+            .tagged(self.tag)
+    }
+}
+
+/// A pane's tabs, as the canvas's panel tabs: equal widths across the
+/// pane, [`BarHeight::Header`] tall; the open one takes the pane's
+/// background and joins it, the others sit on
+/// `tab_inactive_background` over a 1px edge. Each [`Tag`] names its tab.
+#[derive(IntoElement, Default)]
+pub struct PanelTabs {
+    tabs: Vec<(Tag, bool, ClickHandler)>,
+    end: Vec<AnyElement>,
+}
+
+impl PanelTabs {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A tab labelled with `tag`'s label, open or not, and what choosing
+    /// it does.
+    pub fn tab(
+        mut self,
+        tag: Tag,
+        open: bool,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.tabs.push((tag, open, Box::new(on_click)));
+        self
+    }
+
+    /// Something after the tabs, usually an [`IconButton`].
+    pub fn end(mut self, element: impl IntoElement) -> Self {
+        self.end.push(element.into_any_element());
+        self
+    }
+}
+
+impl RenderOnce for PanelTabs {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.colors();
+        let (hover, text) = (colors.ghost_element_hover, colors.text);
+        // With buttons after them, every tab has an edge on its right.
+        let last = if self.end.is_empty() {
+            self.tabs.len().saturating_sub(1)
+        } else {
+            self.tabs.len()
+        };
+        let end = (!self.end.is_empty()).then(|| {
+            div()
+                .flex_none()
+                .h_full()
+                .px(PANE_FOOTER_X)
+                .flex()
+                .items_center()
+                .gap(BUTTON_GAP)
+                .bg(colors.tab_inactive_background)
+                .border_b_1()
+                .border_color(colors.border)
+                .children(self.end)
+        });
+        let tabs = self
+            .tabs
+            .into_iter()
+            .enumerate()
+            .map(|(index, (tag, open, on_click))| {
+                div()
+                    .id(ElementId::Name(tag.selector.clone()))
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_color(colors.border)
+                    .when(index < last, |tab| tab.border_r_1())
+                    .map(|tab| {
+                        if open {
+                            tab.bg(colors.background).text_color(colors.text)
+                        } else {
+                            tab.bg(colors.tab_inactive_background)
+                                .border_b_1()
+                                .text_color(colors.color(Color::Muted))
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(hover).text_color(text))
+                                .on_click(on_click)
+                        }
+                    })
+                    .child(div().truncate().child(tag.label.clone()))
+                    .tagged(tag)
+                    // The tag's wrapper is what the bar lays out: it shares
+                    // the width.
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+            });
+        div()
+            .flex_none()
+            .w_full()
+            .h(BarHeight::Header.height())
+            .flex()
+            .children(tabs)
+            .children(end)
+    }
+}
+
+/// A small round dot in a state's tone: "needs you", or what a notice is
+/// about.
+#[derive(IntoElement)]
+pub struct Dot {
+    tone: Tone,
+}
+
+impl Dot {
+    pub fn new(tone: Tone) -> Self {
+        Self { tone }
+    }
+}
+
+impl RenderOnce for Dot {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        div()
+            .flex_none()
+            .size(DOT)
+            .rounded(Radius::Full.px())
+            .bg(cx.colors().tone(self.tone))
+    }
+}
+
+/// An agent's mark, in the agent's own colour, [`IconSize::Small`]: what
+/// a thread's row leads with. Each agent keeps its mark (in
+/// `assets/brand`); Claude Code's is the spark the design canvas draws.
+#[derive(IntoElement)]
+pub struct AgentMark {
+    agent: AgentKind,
+}
+
+impl AgentMark {
+    pub fn new(agent: AgentKind) -> Self {
+        Self { agent }
+    }
+}
+
+impl RenderOnce for AgentMark {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let path = match self.agent {
+            AgentKind::ClaudeCode => "brand/agent-claude-code.svg",
+        };
+        svg()
+            .flex_none()
+            .path(path)
+            .size(IconSize::Small.px())
+            .text_color(cx.colors().color(Color::Tone(Tone::Agent(self.agent))))
+    }
+}
+
+/// The mark in `assets/brand`.
+const MARK: &str = "brand/mark.svg";
+
+/// Oneiric's mark: a full moon with a crescent cut out of it (the canvas's
+/// "Oneiric logo" artboard), solid in the text colour. Drawn at an
+/// [`IconSize`].
 #[derive(IntoElement)]
 pub struct Logo {
     size: IconSize,
@@ -783,67 +1565,54 @@ impl Logo {
 
 impl RenderOnce for Logo {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let colors = cx.colors();
-        let size = self.size.px();
-        let layer = |path: &'static str, color| {
-            svg()
-                .path(path)
-                .absolute()
-                .top_0()
-                .left_0()
-                .size(size)
-                .text_color(color)
-        };
-        div()
+        svg()
             .flex_none()
-            .relative()
-            .size(size)
-            .child(layer(MARK_MOON, colors.text))
-            .child(layer(MARK_SPARK, colors.accent))
+            .path(MARK)
+            .size(self.size.px())
+            .text_color(cx.colors().text)
     }
 }
 
-/// The avatar's diameter, and the footer button's height (the canvas's 20
-/// and 24).
-const AVATAR: Pixels = px(20.);
-const FOOTER_BUTTON_HEIGHT: Pixels = px(24.);
-/// Bundled in `assets/icons`, as gpui-component's own icons are not.
-const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
+/// The avatar's diameter: Zed's `Avatar` default (`rems(1.)`).
+const AVATAR: Pixels = px(16.);
 
-/// The sidebar's foot, as the canvas's workspace artboard draws it: an
-/// avatar with an initial, a name, `|` and where, then a chevron. It is a
-/// trigger for gpui-component's [`DropdownMenu`], which opens the menu and
-/// marks it selected while the menu is open. Its [`Tag`] names it.
+/// What a [`MenuTrigger`] shows.
+pub enum TriggerFace {
+    /// Its tag's label, as a title-bar menu's name: a 22px subtle button
+    /// with a 12px label, as Zed's are.
+    Label,
+    /// An icon on a ghost square, as [`IconButton`] has it. Boxed: an
+    /// [`Icon`] carries a whole style, far bigger than the other faces.
+    Icon(Box<Icon>),
+    /// An avatar with a person's initial, on a round ghost button.
+    Avatar(SharedString),
+}
+
+/// A button that opens a menu (gpui-component's [`DropdownMenu`], which
+/// opens it and marks the trigger selected while it is open): filled under
+/// the pointer and while its menu is open. It shows a [`TriggerFace`]: a
+/// title-bar menu's name, an icon (the right pane's "More") or the
+/// account's avatar. Its [`Tag`] names it.
 #[derive(IntoElement)]
-pub struct FooterButton {
+pub struct MenuTrigger {
     base: Stateful<Div>,
     tag: Tag,
-    initial: SharedString,
-    name: SharedString,
-    place: Option<SharedString>,
+    face: TriggerFace,
     selected: bool,
 }
 
-impl FooterButton {
-    pub fn new(tag: Tag, initial: impl Into<SharedString>, name: impl Into<SharedString>) -> Self {
+impl MenuTrigger {
+    pub fn new(tag: Tag, face: TriggerFace) -> Self {
         Self {
             base: div().id(ElementId::Name(tag.selector.clone())),
             tag,
-            initial: initial.into(),
-            name: name.into(),
-            place: None,
+            face,
             selected: false,
         }
     }
-
-    /// Where, after the name: the machine a daemon runs on.
-    pub fn place(mut self, place: impl Into<SharedString>) -> Self {
-        self.place = Some(place.into());
-        self
-    }
 }
 
-impl Selectable for FooterButton {
+impl Selectable for MenuTrigger {
     fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
         self
@@ -854,84 +1623,66 @@ impl Selectable for FooterButton {
     }
 }
 
-impl Styled for FooterButton {
+impl Styled for MenuTrigger {
     fn style(&mut self) -> &mut gpui::StyleRefinement {
         self.base.style()
     }
 }
 
-impl InteractiveElement for FooterButton {
+impl InteractiveElement for MenuTrigger {
     fn interactivity(&mut self) -> &mut gpui::Interactivity {
         self.base.interactivity()
     }
 }
 
-impl DropdownMenu for FooterButton {}
+impl DropdownMenu for MenuTrigger {}
 
-impl RenderOnce for FooterButton {
+impl RenderOnce for MenuTrigger {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.colors();
-        let hover = colors.ghost_element_hover;
-        let avatar = div()
+        let (hover, text) = (colors.ghost_element_hover, colors.text);
+        let button = self
+            .base
             .flex_none()
-            .size(AVATAR)
-            .rounded_full()
             .flex()
             .items_center()
             .justify_center()
-            .bg(colors.avatar_background)
-            .text_color(colors.text)
-            .child(self.initial);
-        let label = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(colors.text)
-                    .child(self.name),
-            )
-            // Both give way when the sidebar is narrow.
-            .children(self.place.map(|place| {
-                div()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_none().text_color(colors.separator).child("|"))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(colors.color(Color::Muted))
-                            .child(place),
-                    )
-            }));
-        self.base
-            .w_full()
-            .h(FOOTER_BUTTON_HEIGHT)
-            .px_1p5()
-            .flex()
-            .items_center()
-            .gap_2()
-            .rounded(Radius::Sm.px())
-            .typography(TextSize::Ui, cx)
             .cursor_pointer()
-            .hover(move |style| style.bg(hover))
-            .when(self.selected, |button| button.bg(colors.element_selected))
-            .child(avatar)
-            .child(label)
-            .child(
-                Icon::empty()
-                    .path(CHEVRON_DOWN_ICON)
-                    .size(IconSize::Small.px())
-                    .text_color(colors.color(Color::Muted)),
-            )
-            .tagged(self.tag)
-            .w_full()
+            .hover(move |style| style.bg(hover).text_color(text))
+            .when(self.selected, |button| {
+                button.bg(colors.element_selected).text_color(text)
+            });
+        let button = match self.face {
+            TriggerFace::Label => button
+                .h(ControlSize::Chip.height())
+                .px(MENU_LABEL_X)
+                .rounded(Radius::Control.px())
+                .typography(TextSize::Meta, cx)
+                .text_color(text)
+                .child(self.tag.label.clone()),
+            TriggerFace::Icon(icon) => button
+                .size(ControlSize::Small.height())
+                .rounded(Radius::Control.px())
+                .text_color(colors.color(Color::Secondary))
+                .child(icon.size(IconSize::Small.px())),
+            TriggerFace::Avatar(initial) => button
+                .size(ControlSize::Chip.height())
+                .rounded(Radius::Full.px())
+                .child(
+                    div()
+                        .flex_none()
+                        .size(AVATAR)
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(colors.avatar_background)
+                        .text_color(colors.text)
+                        .typography(TextSize::Hint, cx)
+                        .font_weight(HEADING_WEIGHT)
+                        .child(initial),
+                ),
+        };
+        button.tagged(self.tag)
     }
 }

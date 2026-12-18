@@ -53,6 +53,22 @@ fn a_threads_menu_archives_it(cx: &mut TestAppContext) {
     assert!(painted(cx, selector::thread_row(ThreadId::new(2))));
 }
 
+/// A thread's row shows an archive button on hover; it sends the same
+/// command as the menu.
+#[gpui::test]
+fn a_threads_archive_button_archives_it(cx: &mut TestAppContext) {
+    let (_view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_projects());
+
+    click(cx, named(selector::archive_thread(ThreadId::new(2))));
+
+    assert_eq!(
+        recorder.sent(),
+        [WireCommand::ArchiveThread {
+            thread_id: ThreadId::new(2)
+        }]
+    );
+}
+
 #[gpui::test]
 fn the_archived_group_opens_on_click_and_its_rows_unarchive(cx: &mut TestAppContext) {
     let (view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_projects());

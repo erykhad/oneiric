@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use oneiric_protocol::ThreadId;
 
 use super::{Group, ProjectRow, Selection, Target, ThreadRow, group_name};
+use crate::view_model::{AgentKind, age};
 
 /// One row of the left sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,23 +33,44 @@ pub enum SidebarEntry {
     /// A thread in the group above it, whether its title is being edited,
     /// whether it is archived, and, for an archived thread listed on its
     /// own under [`SidebarEntry::Archived`], its project's name (or
-    /// [`NO_PROJECT`](super::NO_PROJECT)).
+    /// [`NO_PROJECT`](super::NO_PROJECT)). Its row shows the agent that
+    /// runs it and when it was created ([`age`](crate::view_model::age)).
+    ///
+    /// Threads have no runs yet, so no agent: every thread shows Claude
+    /// Code's mark, a placeholder until the daemon says which agent runs
+    /// it. `age` is how long ago it was created, as of
+    /// [`WorkspaceModel::set_now`](super::WorkspaceModel::set_now).
     Thread {
         id: ThreadId,
         title: String,
+        agent: AgentKind,
+        age: String,
         selected: bool,
         renaming: bool,
         archived: bool,
         meta: Option<String>,
     },
+    /// Under an open project that has no threads (and is not archived):
+    /// a quiet line that says so, as Zed's threads sidebar has it.
+    NoThreads { group: Group },
     /// The header of what is archived: how many projects and threads it
     /// lists (a project counts once, with its threads), and whether they
     /// are hidden. There is none while nothing is archived.
     Archived { count: usize, collapsed: bool },
 }
 
+impl SidebarEntry {
+    /// Whether the row is two lines (a thread: its title over its age) and
+    /// so [`RowHeight::Thread`](crate::theme::RowHeight::Thread) tall; the
+    /// others are one.
+    pub fn is_two_line(&self) -> bool {
+        matches!(self, SidebarEntry::Thread { .. })
+    }
+}
+
 /// This window's own state that the rows depend on.
 pub(super) struct Shown<'a> {
+    pub now_ms: u64,
     pub collapsed: &'a HashSet<Group>,
     pub archived_open: bool,
     pub selection: Selection,
@@ -161,19 +183,25 @@ fn push_group(
         ),
         archived,
     });
-    if !collapsed {
-        entries.extend(
-            threads
-                .iter()
-                .map(|thread| thread_entry(thread, None, shown)),
-        );
+    if collapsed {
+        return;
     }
+    if threads.is_empty() && !archived {
+        entries.push(SidebarEntry::NoThreads { group });
+    }
+    entries.extend(
+        threads
+            .iter()
+            .map(|thread| thread_entry(thread, None, shown)),
+    );
 }
 
 fn thread_entry(thread: &ThreadRow, meta: Option<String>, shown: &Shown<'_>) -> SidebarEntry {
     SidebarEntry::Thread {
         id: thread.id,
         title: thread.title.clone(),
+        agent: AgentKind::ClaudeCode,
+        age: age(thread.created_at_ms, shown.now_ms),
         selected: shown.selection == Selection::Thread(thread.id),
         renaming: shown.renaming == Some(Target::Thread(thread.id)),
         archived: thread.archived,

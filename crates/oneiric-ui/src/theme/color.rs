@@ -19,8 +19,10 @@ pub enum Color {
     /// the window's caption glyphs.
     Secondary,
     Muted,
-    /// Disabled controls and icons only, never body text (3.3:1).
+    /// Disabled controls and icons only, never body text (3.2:1).
     Disabled,
+    /// Placeholders and hints (4.1:1): never the only place something is
+    /// said.
     Placeholder,
     /// A state's hue.
     Tone(Tone),
@@ -56,7 +58,7 @@ impl OneiricColors {
             Color::Secondary => self.text_secondary,
             Color::Muted => self.text_muted,
             Color::Disabled => self.text_disabled,
-            Color::Placeholder => self.text_muted,
+            Color::Placeholder => self.text_placeholder,
             Color::Tone(tone) => self.tone(tone),
         }
     }
@@ -76,7 +78,7 @@ mod tests {
             colors.text_secondary,
             colors.text_muted,
             colors.text_disabled,
-            colors.text_muted,
+            colors.text_placeholder,
         ];
         assert_eq!(Color::TEXT.map(|color| colors.color(color)), expected);
     }
@@ -97,9 +99,11 @@ mod tests {
     fn state_colours_are_the_values_the_design_system_settled() {
         let colors = bundled_colors();
         let hex_of = |tone: Tone| hex(colors.tone(tone));
-        assert_eq!(hex_of(Tone::Error), "#d97f84");
-        assert_eq!(hex_of(Tone::Accent), "#74ade8");
+        // Frappé's maroon, lighter than its red, so it passes on a selected
+        // row (5.2:1).
+        assert_eq!(hex_of(Tone::Error), "#ea999c");
+        assert_eq!(hex_of(Tone::Accent), "#8caaee");
         assert_eq!(hex_of(Tone::Agent(AgentKind::ClaudeCode)), "#d97757");
-        assert_eq!(hex(colors.danger_filled), "#b84a51");
+        assert_eq!(hex(colors.danger_filled), "#ea999c");
     }
 }

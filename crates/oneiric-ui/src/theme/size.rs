@@ -9,49 +9,62 @@ use gpui_component::{ActiveTheme as _, Sizable};
 
 /// A text style: size, line height, weight and family.
 ///
-/// Chrome is one size (`Ui`, Zed's `Small`); titles, menu items and file
-/// rows are `Title` (Zed's `Default`); thread prose is `Prose`.
+/// The interface is one size (`Ui`); meta lines, counts and buttons are a
+/// step down (`Meta`); thread prose is a step up (`Prose`). Hierarchy comes
+/// from tone and size, not weight: 400 everywhere, [`HEADING_WEIGHT`] only
+/// for project names and dialog titles.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextSize {
-    /// 14/22: messages, plan steps, the composer, PR descriptions and comments.
-    Prose,
-    /// 14/20: panel and dialog titles, tabs, file headers, menu items,
-    /// palette options, form inputs. Headings use [`HEADING_WEIGHT`].
+    /// 20/28: the one heading of an empty screen ("What should Claude work
+    /// on?", "Welcome to Oneiric").
     Title,
-    /// 12/18: sidebar rows, toolbar titles, buttons, the status bar, meta.
+    /// 14/23: messages, plan steps, the composer, dialog bodies.
+    Prose,
+    /// 13/20: titles, sidebar rows, tabs, menu items, form inputs.
     #[default]
     Ui,
+    /// 12/18: meta, counts, captions, paths, buttons, the status bar.
+    Meta,
+    /// 11/16: key hints under the composer.
+    Hint,
     /// 13/22 monospace: diffs and code blocks.
     Code,
-    /// 12/18 monospace: IDs (`ENG-412`), branches, the tool log.
+    /// 12/18 monospace: IDs (`ENG-412`), branches, hashes, paths.
     CodeSmall,
 }
 
-/// The weight of headings set in [`TextSize::Title`]; everything else is 400.
+/// The weight of project names and dialog titles; everything else is 400.
 pub const HEADING_WEIGHT: FontWeight = FontWeight::MEDIUM;
 
 impl TextSize {
-    pub const ALL: [TextSize; 5] = [
-        TextSize::Prose,
+    pub const ALL: [TextSize; 7] = [
         TextSize::Title,
+        TextSize::Prose,
         TextSize::Ui,
+        TextSize::Meta,
+        TextSize::Hint,
         TextSize::Code,
         TextSize::CodeSmall,
     ];
 
     pub fn size(self) -> Pixels {
         match self {
-            TextSize::Prose | TextSize::Title => px(14.),
-            TextSize::Code => px(13.),
-            TextSize::Ui | TextSize::CodeSmall => px(12.),
+            TextSize::Title => px(20.),
+            TextSize::Prose => px(14.),
+            TextSize::Ui | TextSize::Code => px(13.),
+            TextSize::Meta | TextSize::CodeSmall => px(12.),
+            TextSize::Hint => px(11.),
         }
     }
 
     pub fn line_height(self) -> Pixels {
         match self {
-            TextSize::Prose | TextSize::Code => px(22.),
-            TextSize::Title => px(20.),
-            TextSize::Ui | TextSize::CodeSmall => px(18.),
+            TextSize::Title => px(28.),
+            TextSize::Prose => px(23.),
+            TextSize::Code => px(22.),
+            TextSize::Ui => px(20.),
+            TextSize::Meta | TextSize::CodeSmall => px(18.),
+            TextSize::Hint => px(16.),
         }
     }
 
@@ -97,31 +110,35 @@ pub fn tabular_figures() -> FontFeatures {
 /// `.small()`, …) where a primitive takes one.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ControlSize {
-    /// 20: pills, label chips, inline text buttons.
-    XSmall,
-    /// 22: status-strip buttons, compact buttons.
+    /// 22: chips, context tags.
+    Chip,
+    /// 24: icon buttons in pane headers, the sidebar and the status bar.
     Small,
-    /// 24: pill tabs, icon buttons, card and dialog buttons.
+    /// 26: buttons, the title bar's buttons, the composer's controls.
     #[default]
-    Medium,
-    /// 30: form inputs, underline tabs.
-    Large,
+    Control,
+    /// 28: the composer's send button.
+    Send,
+    /// 30: form fields.
+    Field,
 }
 
 impl ControlSize {
-    pub const ALL: [ControlSize; 4] = [
-        ControlSize::XSmall,
+    pub const ALL: [ControlSize; 5] = [
+        ControlSize::Chip,
         ControlSize::Small,
-        ControlSize::Medium,
-        ControlSize::Large,
+        ControlSize::Control,
+        ControlSize::Send,
+        ControlSize::Field,
     ];
 
     pub fn height(self) -> Pixels {
         match self {
-            ControlSize::XSmall => px(20.),
-            ControlSize::Small => px(22.),
-            ControlSize::Medium => px(24.),
-            ControlSize::Large => px(30.),
+            ControlSize::Chip => px(22.),
+            ControlSize::Small => px(24.),
+            ControlSize::Control => px(26.),
+            ControlSize::Send => px(28.),
+            ControlSize::Field => px(30.),
         }
     }
 }
@@ -133,9 +150,11 @@ impl ControlSize {
 impl From<ControlSize> for gpui_component::Size {
     fn from(size: ControlSize) -> Self {
         match size {
-            ControlSize::XSmall => gpui_component::Size::XSmall,
-            ControlSize::Small | ControlSize::Medium => gpui_component::Size::Small,
-            ControlSize::Large => gpui_component::Size::Medium,
+            ControlSize::Chip => gpui_component::Size::XSmall,
+            ControlSize::Small | ControlSize::Control | ControlSize::Send => {
+                gpui_component::Size::Small
+            }
+            ControlSize::Field => gpui_component::Size::Medium,
         }
     }
 }
@@ -156,90 +175,101 @@ impl<T: Sizable + Styled> ControlSized for T {}
 /// The height of a list row.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RowHeight {
-    /// 26: sidebar PR and issue rows, the file tree, checks.
-    Dense,
-    /// 28: project rows, file headers, the search trigger, menu items.
+    /// 26: section headers, file trees, checks.
+    List,
+    /// 28: menu items.
+    Menu,
+    /// 30: project rows, one-line thread rows, settings rows.
     #[default]
-    Default,
-    /// 44: menu items with meta (branches, agents, worktrees).
-    TwoLine,
+    Row,
     /// 34: palette options.
-    Palette,
+    Option,
+    /// 48: two-line thread rows (title, then time and status).
+    Thread,
 }
 
 impl RowHeight {
-    pub const ALL: [RowHeight; 4] = [
-        RowHeight::Dense,
-        RowHeight::Default,
-        RowHeight::TwoLine,
-        RowHeight::Palette,
+    pub const ALL: [RowHeight; 5] = [
+        RowHeight::List,
+        RowHeight::Menu,
+        RowHeight::Row,
+        RowHeight::Option,
+        RowHeight::Thread,
     ];
 
     pub fn height(self) -> Pixels {
         match self {
-            RowHeight::Dense => px(26.),
-            RowHeight::Default => px(28.),
-            RowHeight::TwoLine => px(44.),
-            RowHeight::Palette => px(34.),
+            RowHeight::List => px(26.),
+            RowHeight::Menu => px(28.),
+            RowHeight::Row => px(30.),
+            RowHeight::Option => px(34.),
+            RowHeight::Thread => px(48.),
         }
     }
 }
 
-/// The height of a bar across a pane.
+/// The height of a bar across the window or a pane. The title bar and
+/// pane headers are Zed's: its `platform_title_bar_height` and its tab
+/// bar's `Tab::container_height`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BarHeight {
-    /// 36: every pane's top bar.
-    Toolbar,
-    /// 30: the composer bar, the sidebar's footer.
+    /// 32 on Windows, 34 elsewhere: the window's title bar.
+    TitleBar,
+    /// 32: every pane's header.
+    Header,
+    /// 28: the status bar, the sidebar's footer.
     Status,
 }
 
 impl BarHeight {
-    pub const ALL: [BarHeight; 2] = [BarHeight::Toolbar, BarHeight::Status];
+    pub const ALL: [BarHeight; 3] = [BarHeight::TitleBar, BarHeight::Header, BarHeight::Status];
 
     pub fn height(self) -> Pixels {
         match self {
-            BarHeight::Toolbar => px(36.),
-            BarHeight::Status => px(30.),
+            BarHeight::TitleBar if cfg!(target_os = "windows") => px(32.),
+            BarHeight::TitleBar => px(34.),
+            BarHeight::Header => px(32.),
+            BarHeight::Status => px(28.),
         }
     }
 }
 
-/// A corner radius. gpui-component's own `radius` and `radius_lg` are set to
-/// `Sm` and `Lg` by the theme file.
+/// A corner radius. Panes have square corners; what sits on them is
+/// rounded. gpui-component's own `radius` and `radius_lg` are set to
+/// `Control` and `Surface` by the theme file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Radius {
-    /// 4: code blocks.
-    Xs,
-    /// 5: buttons, pill tabs.
-    Sm,
-    /// 6: rows, inputs, banners.
-    Md,
-    /// 8: cards, run rows.
-    Lg,
-    /// 10: overlays.
-    Xl,
-    /// As round as the shape allows: pills, avatars, dots.
+    /// 3: checkboxes.
+    Check,
+    /// 4: buttons, fields, menu items, chips.
+    Control,
+    /// 6: code blocks, notices, the send button.
+    Block,
+    /// 8: the input box, overlays, dialogs.
+    Surface,
+    /// 10: message bubbles.
+    Bubble,
+    /// As round as the shape allows: avatars, dots, switches.
     Full,
 }
 
 impl Radius {
     pub const ALL: [Radius; 6] = [
-        Radius::Xs,
-        Radius::Sm,
-        Radius::Md,
-        Radius::Lg,
-        Radius::Xl,
+        Radius::Check,
+        Radius::Control,
+        Radius::Block,
+        Radius::Surface,
+        Radius::Bubble,
         Radius::Full,
     ];
 
     pub fn px(self) -> Pixels {
         match self {
-            Radius::Xs => px(4.),
-            Radius::Sm => px(5.),
-            Radius::Md => px(6.),
-            Radius::Lg => px(8.),
-            Radius::Xl => px(10.),
+            Radius::Check => px(3.),
+            Radius::Control => px(4.),
+            Radius::Block => px(6.),
+            Radius::Surface => px(8.),
+            Radius::Bubble => px(10.),
             // Past half the shorter side the renderer clamps, as
             // gpui-component's own `radius_full` relies on.
             Radius::Full => px(9999.),
@@ -247,34 +277,28 @@ impl Radius {
     }
 }
 
-/// The size of an icon (24-unit stroke SVGs).
+/// The size of an icon (24-unit stroke SVGs): Zed's `IconSize` scale, used
+/// where Zed uses each.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IconSize {
-    /// 11: chevrons.
+    /// 12: icons beside meta text, a row's hover actions.
     XSmall,
-    /// 13.
-    Small,
-    /// 14.
+    /// 14: icons on buttons in the title bar, sidebar and status bar,
+    /// chevrons, an agent's mark, the logo.
     #[default]
+    Small,
+    /// 16: Zed's default, for a larger standalone icon.
     Medium,
-    /// 16.
-    Large,
 }
 
 impl IconSize {
-    pub const ALL: [IconSize; 4] = [
-        IconSize::XSmall,
-        IconSize::Small,
-        IconSize::Medium,
-        IconSize::Large,
-    ];
+    pub const ALL: [IconSize; 3] = [IconSize::XSmall, IconSize::Small, IconSize::Medium];
 
     pub fn px(self) -> Pixels {
         match self {
-            IconSize::XSmall => px(11.),
-            IconSize::Small => px(13.),
-            IconSize::Medium => px(14.),
-            IconSize::Large => px(16.),
+            IconSize::XSmall => px(12.),
+            IconSize::Small => px(14.),
+            IconSize::Medium => px(16.),
         }
     }
 }
@@ -288,9 +312,11 @@ mod tests {
     #[test]
     fn text_sizes_match_the_type_scale() {
         let table = [
-            (TextSize::Prose, 14., 22., false),
-            (TextSize::Title, 14., 20., false),
-            (TextSize::Ui, 12., 18., false),
+            (TextSize::Title, 20., 28., false),
+            (TextSize::Prose, 14., 23., false),
+            (TextSize::Ui, 13., 20., false),
+            (TextSize::Meta, 12., 18., false),
+            (TextSize::Hint, 11., 16., false),
             (TextSize::Code, 13., 22., true),
             (TextSize::CodeSmall, 12., 18., true),
         ];
@@ -306,11 +332,18 @@ mod tests {
     #[test]
     fn heights_match_the_named_scale() {
         let controls = ControlSize::ALL.map(|size| size.height());
-        assert_eq!(controls, [px(20.), px(22.), px(24.), px(30.)]);
+        assert_eq!(controls, [px(22.), px(24.), px(26.), px(28.), px(30.)]);
         let rows = RowHeight::ALL.map(|size| size.height());
-        assert_eq!(rows, [px(26.), px(28.), px(44.), px(34.)]);
+        assert_eq!(rows, [px(26.), px(28.), px(30.), px(34.), px(48.)]);
         let bars = BarHeight::ALL.map(|size| size.height());
-        assert_eq!(bars, [px(36.), px(30.)]);
+        let title_bar = if cfg!(target_os = "windows") {
+            32.
+        } else {
+            34.
+        };
+        assert_eq!(bars, [px(title_bar), px(32.), px(28.)]);
+        let radii = Radius::ALL.map(|radius| radius.px());
+        assert_eq!(radii, [px(3.), px(4.), px(6.), px(8.), px(10.), px(9999.)]);
     }
 
     /// gpui-component's Button and Input, sized with [`ControlSized`] and
@@ -326,8 +359,20 @@ mod tests {
 
         use super::*;
 
-        const BUTTONS: [&str; 4] = ["button-xs", "button-sm", "button-md", "button-lg"];
-        const INPUTS: [&str; 4] = ["input-xs", "input-sm", "input-md", "input-lg"];
+        const BUTTONS: [&str; 5] = [
+            "button-chip",
+            "button-small",
+            "button-control",
+            "button-send",
+            "button-field",
+        ];
+        const INPUTS: [&str; 5] = [
+            "input-chip",
+            "input-small",
+            "input-control",
+            "input-send",
+            "input-field",
+        ];
 
         struct Controls {
             inputs: Vec<Entity<InputState>>,

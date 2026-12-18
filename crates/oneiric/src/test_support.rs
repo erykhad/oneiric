@@ -91,6 +91,7 @@ pub fn open_root<'a>(
     cx.executor().allow_parking();
     cx.update(oneiric_ui::init).unwrap();
     cx.update(crate::app::bind_keys);
+    cx.update(crate::app::set_menus);
     let connection = crate::connection::start(daemon.url()).unwrap();
     let mut root = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
