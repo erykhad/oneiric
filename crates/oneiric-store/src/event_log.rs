@@ -177,8 +177,12 @@ impl Store {
         Ok(Committed { seqs, effects })
     }
 
-    /// Every effect committed and not finished, oldest first.
-    pub fn pending_effects(&self) -> Result<Vec<PendingEffect>, StoreError> {
+    /// Every effect committed and not finished, oldest first, each
+    /// decoded on its own: a row this build cannot read is a
+    /// [`StoreError::EffectPayload`] in its place and does not hide the
+    /// others. Only failing to read the table at all is an error for the
+    /// whole call.
+    pub fn pending_effects(&self) -> Result<Vec<Result<PendingEffect, StoreError>>, StoreError> {
         let mut stmt = self
             .conn
             .prepare_cached("SELECT id, payload FROM outbox ORDER BY id")?;
@@ -189,9 +193,11 @@ impl Store {
         for row in rows {
             let (id, payload) = row?;
             let id = EffectId(to_u64(id));
-            let effect = encoding::decode_effect(&payload)
-                .map_err(|source| StoreError::EffectPayload { id, source })?;
-            out.push(PendingEffect { id, effect });
+            out.push(
+                encoding::decode_effect(&payload)
+                    .map(|effect| PendingEffect { id, effect })
+                    .map_err(|source| StoreError::EffectPayload { id, source }),
+            );
         }
         Ok(out)
     }
@@ -304,6 +310,17 @@ pub mod testing {
             [],
         )?;
         Ok(())
+    }
+
+    /// Put an effect whose payload no build can decode in the outbox,
+    /// standing in for a row this build cannot read; returns its id.
+    pub fn append_undecodable_effect(db: &Path) -> Result<EffectId, StoreError> {
+        let store = Store::open(db)?;
+        store.conn.execute(
+            "INSERT INTO outbox (recorded_at, payload) VALUES (1, '{\"not\":\"an effect\"}')",
+            [],
+        )?;
+        Ok(EffectId(to_u64(store.conn.last_insert_rowid())))
     }
 
     /// Make every append fail while reads keep working, standing in for a
@@ -490,6 +507,12 @@ mod tests {
         Timestamp::from_millis(millis)
     }
 
+    /// Every pending effect in `store`, each of which must decode.
+    fn pending(store: &Store) -> Vec<PendingEffect> {
+        let rows = store.pending_effects().unwrap();
+        rows.into_iter().map(Result::unwrap).collect()
+    }
+
     #[test]
     fn effects_are_committed_with_their_events_in_order() {
         let mut store = Store::open_in_memory().unwrap();
@@ -501,7 +524,7 @@ mod tests {
         };
         assert!(first < second);
         assert_eq!(
-            store.pending_effects().unwrap(),
+            pending(&store),
             vec![
                 PendingEffect {
                     id: first,
@@ -526,7 +549,7 @@ mod tests {
             .commit(at(2), &result, Some(asked.effects[0]))
             .unwrap();
         assert_eq!(finished.seqs, vec![1]);
-        assert_eq!(store.pending_effects().unwrap(), vec![]);
+        assert_eq!(pending(&store), vec![]);
     }
 
     #[test]
@@ -543,7 +566,7 @@ mod tests {
             other => panic!("expected EffectNotPending, got {other:?}"),
         }
         assert_eq!(store.latest_seq().unwrap(), 0);
-        assert_eq!(store.pending_effects().unwrap(), vec![]);
+        assert_eq!(pending(&store), vec![]);
     }
 
     #[test]
@@ -552,7 +575,7 @@ mod tests {
         refuse_appends(&store);
         let refused = decision(vec![created(1)], vec![probe(1)]);
         assert!(store.commit(at(1), &refused, None).is_err());
-        assert_eq!(store.pending_effects().unwrap(), vec![]);
+        assert_eq!(pending(&store), vec![]);
     }
 
     #[test]
@@ -576,13 +599,40 @@ mod tests {
             .commit(at(1), &decision(vec![created(1)], vec![probe(1)]), None)
             .unwrap()
             .effects[0];
-        let pending = Store::open(&path).unwrap().pending_effects().unwrap();
         assert_eq!(
-            pending,
+            pending(&Store::open(&path).unwrap()),
             vec![PendingEffect {
                 id,
                 effect: probe(1),
             }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_undecodable_effect_does_not_hide_the_others() {
+        let dir = temp_dir("undecodable-effect");
+        let path = dir.join("state.sqlite");
+        let bad = testing::append_undecodable_effect(&path).unwrap();
+        let good = Store::open(&path)
+            .unwrap()
+            .commit(at(1), &decision(vec![], vec![probe(1)]), None)
+            .unwrap()
+            .effects[0];
+        let rows = Store::open(&path).unwrap().pending_effects().unwrap();
+        let [first, second] = &rows[..] else {
+            panic!("expected two rows, got {rows:?}");
+        };
+        assert!(
+            matches!(first, Err(StoreError::EffectPayload { id, .. }) if *id == bad),
+            "{first:?}"
+        );
+        assert_eq!(
+            second.as_ref().unwrap(),
+            &PendingEffect {
+                id: good,
+                effect: probe(1),
+            }
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -610,7 +660,7 @@ mod tests {
         store
             .commit(at(1), &decision(vec![], vec![probe(1)]), None)
             .unwrap();
-        assert_eq!(store.pending_effects().unwrap().len(), 1);
+        assert_eq!(pending(&store).len(), 1);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

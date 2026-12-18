@@ -62,9 +62,12 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
 6. A running effect reports what it finds out as commands, which take this
    same path from step 3; its result is committed in the transaction that
    takes it out of the outbox. Effects a previous run left unfinished are
-   reported interrupted when the engine starts, and a stopping engine tells
-   running effects and commits what they return for a grace period
-   (`docs/adr/0009-outbox-and-effects.md`). A release build has no effect
+   reported interrupted when the engine starts (an outbox row this build
+   cannot read stays pending, logged), and a stopping engine starts no
+   more effects, tells running ones and commits what they return until
+   they have all ended or a grace period has passed
+   (`docs/adr/0009-outbox-and-effects.md`). `Executor::run` is called with
+   the daemon's runtime entered; one that panics is reported interrupted. A release build has no effect
    yet: the first comes with the provider.
 7. Every connection sends each changed project or thread as a row
    (`project_upserted`, `thread_upserted`, with the event's `seq`), or

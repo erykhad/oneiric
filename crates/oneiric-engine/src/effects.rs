@@ -12,6 +12,7 @@
 //! effect out of the outbox.
 
 use std::collections::HashMap;
+use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -44,6 +45,18 @@ pub trait Executor: Send + Sync + 'static {
     /// the interruption (`effect.interrupted()`, or a command of the
     /// executor's own that says more); the engine waits a grace period for
     /// it and then drops the future.
+    ///
+    /// `run` is called with the daemon's runtime entered (the one that
+    /// started the engine), so `tokio::spawn`, `Handle::current()` and IO
+    /// set up in it (a child process, a socket) belong to that runtime,
+    /// and the returned future runs there too. A `run` that panics is
+    /// caught: the effect is reported interrupted and the engine goes on.
+    /// Once the engine is stopping it starts no effect: one asked for then
+    /// stays pending, and the next start reports it interrupted.
+    ///
+    /// An executor that keeps an [`crate::EngineHandle`] (to submit
+    /// commands of its own) keeps the engine running after every client's
+    /// handle is dropped; stop it with [`crate::EngineHandle::shutdown`].
     fn run(&self, effect: &Effect, ctx: EffectContext) -> EffectFuture;
 }
 
@@ -143,14 +156,32 @@ impl Worker {
         }
     }
 
-    /// Start the committed effect `id`.
+    /// Start the committed effect `id`, unless the engine is stopping: an
+    /// effect asked for then stays pending, and the next start reports it
+    /// interrupted.
     pub(crate) fn start(&mut self, id: EffectId, effect: &Effect) {
+        if self.is_stopping() {
+            tracing::info!(%id, ?effect, "engine stopping; the effect stays pending for the next start to report");
+            return;
+        }
         let ctx = EffectContext {
             internal: self.internal.clone(),
             stopping: self.stopping.subscribe(),
         };
         let interrupted = effect.interrupted();
-        let run = self.executor.run(effect, ctx);
+        let run = {
+            // Inside the daemon's runtime, so what `run` spawns or sets up
+            // (a child process, a socket) lives there, not on the engine
+            // thread's runtime, which has only timers.
+            let _runtime = self.runtime.enter();
+            let executor = &self.executor;
+            panic::catch_unwind(AssertUnwindSafe(|| executor.run(effect, ctx)))
+        };
+        let run = run.unwrap_or_else(|_| {
+            tracing::error!(%id, ?effect, "the executor panicked starting the effect");
+            let interrupted = interrupted.clone();
+            Box::pin(async move { Some(interrupted) })
+        });
         let internal = self.internal.clone();
         let task = self.tasks.spawn_on(
             async move {
@@ -164,25 +195,26 @@ impl Worker {
         self.running.insert(task.id(), (id, interrupted));
     }
 
-    /// The next effect task to end without sending its result; ones that
-    /// sent it are only forgotten. Pending forever while none runs.
-    pub(crate) async fn next_lost(&mut self) -> Lost {
-        loop {
-            let Some(joined) = self.tasks.join_next_with_id().await else {
-                return std::future::pending().await;
-            };
-            let task = match &joined {
-                Ok((task, ())) => *task,
-                Err(error) => error.id(),
-            };
-            let Some((id, interrupted)) = self.running.remove(&task) else {
-                continue;
-            };
-            if let Err(error) = joined {
-                tracing::error!(%id, %error, "effect task ended without a result");
-                return Lost { id, interrupted };
-            }
-        }
+    /// Wait for the next effect task to end. `Some` when it ended without
+    /// sending its result (it panicked or was cancelled); `None` when it
+    /// sent it, so the caller can look at [`Worker::is_idle`] again.
+    /// Pending forever while none runs.
+    pub(crate) async fn next_lost(&mut self) -> Option<Lost> {
+        let Some(joined) = self.tasks.join_next_with_id().await else {
+            return std::future::pending().await;
+        };
+        let task = match &joined {
+            Ok((task, ())) => *task,
+            Err(error) => error.id(),
+        };
+        let (id, interrupted) = self.running.remove(&task)?;
+        let error = joined.err()?;
+        tracing::error!(%id, %error, "effect task ended without a result");
+        Some(Lost { id, interrupted })
+    }
+
+    fn is_stopping(&self) -> bool {
+        *self.stopping.borrow()
     }
 
     pub(crate) fn is_idle(&self) -> bool {
@@ -209,7 +241,7 @@ mod tests {
     use std::time::Duration;
 
     use oneiric_core::{Decision, Event, ThreadId, Timestamp};
-    use oneiric_store::{PendingEffect, Store};
+    use oneiric_store::{PendingEffect, Store, StoreError};
 
     use super::*;
     use crate::tests::FixedClock;
@@ -221,20 +253,59 @@ mod tests {
         effect: Effect,
         ctx: EffectContext,
         finish: oneshot::Sender<Option<Command>>,
+        /// The outbox as `run` found it.
+        outbox: Vec<PendingEffect>,
     }
 
-    /// Hands every effect it runs to the test.
-    struct Fake(mpsc::UnboundedSender<Started>);
+    /// Hands every effect it runs to the test, with the outbox of the
+    /// database at `db` as it was when `run` was called.
+    struct Fake {
+        started: mpsc::UnboundedSender<Started>,
+        db: std::path::PathBuf,
+    }
 
     impl Executor for Fake {
         fn run(&self, effect: &Effect, ctx: EffectContext) -> EffectFuture {
             let (finish, finished) = oneshot::channel();
-            let _ = self.0.send(Started {
+            let _ = self.started.send(Started {
                 effect: effect.clone(),
                 ctx,
                 finish,
+                outbox: pending_in(&self.db),
             });
             Box::pin(async move { finished.await.ok().flatten() })
+        }
+    }
+
+    /// Panics as `run` is called, before any future exists.
+    struct PanicsAtStart;
+
+    impl Executor for PanicsAtStart {
+        fn run(&self, _effect: &Effect, _ctx: EffectContext) -> EffectFuture {
+            panic!("the executor failed to start the effect")
+        }
+    }
+
+    /// What `run` finds about the runtime it is called in.
+    struct Seen {
+        /// The runtime current while `run` runs.
+        run: tokio::runtime::RuntimeFlavor,
+        /// The runtime a task `run` spawned with `tokio::spawn` ran on.
+        spawned: tokio::runtime::RuntimeFlavor,
+    }
+
+    /// Reports the runtime `run` is called in, and spawns a task there.
+    struct Spawns(mpsc::UnboundedSender<Seen>);
+
+    impl Executor for Spawns {
+        fn run(&self, _effect: &Effect, _ctx: EffectContext) -> EffectFuture {
+            let run = Handle::current().runtime_flavor();
+            let seen = self.0.clone();
+            tokio::spawn(async move {
+                let spawned = Handle::current().runtime_flavor();
+                let _ = seen.send(Seen { run, spawned });
+            });
+            Box::pin(async { None })
         }
     }
 
@@ -253,23 +324,45 @@ mod tests {
     /// An engine on the database in `dir` whose effects `executor` runs,
     /// waiting at most 200 ms for them when it stops.
     fn engine_with(dir: &Path, executor: impl Executor) -> EngineHandle {
+        engine_grace(dir, executor, Duration::from_millis(200))
+    }
+
+    /// An engine on the database in `dir` whose effects `executor` runs,
+    /// waiting at most `grace` for them when it stops.
+    fn engine_grace(dir: &Path, executor: impl Executor, grace: Duration) -> EngineHandle {
         let config = Config {
-            grace: Duration::from_millis(200),
+            grace,
             ..Config::default()
         };
         let store = Store::open(&db(dir)).unwrap();
         crate::spawn_with(store, FixedClock, Arc::new(executor), config).unwrap()
     }
 
+    /// The fake executor on `dir`, and the effects it starts.
+    fn fake(dir: &Path) -> (Fake, mpsc::UnboundedReceiver<Started>) {
+        let (started, rx) = mpsc::unbounded_channel();
+        let fake = Fake {
+            started,
+            db: db(dir),
+        };
+        (fake, rx)
+    }
+
     /// An engine on `dir` with the fake executor, and the effects it starts.
     fn engine(dir: &Path) -> (EngineHandle, mpsc::UnboundedReceiver<Started>) {
-        let (started, rx) = mpsc::unbounded_channel();
-        (engine_with(dir, Fake(started)), rx)
+        let (fake, rx) = fake(dir);
+        (engine_with(dir, fake), rx)
     }
 
     /// The effects in `dir`'s outbox, read beside the engine.
     fn pending(dir: &Path) -> Vec<PendingEffect> {
-        Store::open(&db(dir)).unwrap().pending_effects().unwrap()
+        pending_in(&db(dir))
+    }
+
+    /// The effects in the outbox of the database at `db`.
+    fn pending_in(db: &Path) -> Vec<PendingEffect> {
+        let rows = Store::open(db).unwrap().pending_effects().unwrap();
+        rows.into_iter().map(Result::unwrap).collect()
     }
 
     /// Thread 1's title in `dir`'s log, read beside the engine.
@@ -288,6 +381,13 @@ mod tests {
         Command::RenameThread {
             thread_id: ThreadId::new(1),
             title: title.into(),
+        }
+    }
+
+    fn create(title: &str) -> Command {
+        Command::CreateThread {
+            title: title.into(),
+            project_id: None,
         }
     }
 
@@ -319,7 +419,7 @@ mod tests {
                 thread_id: ThreadId::new(1)
             }
         );
-        assert_eq!(pending(dir.path()).len(), 1, "started before its commit");
+        assert_eq!(run.outbox.len(), 1, "started before its commit");
         run.finish.send(Some(rename("probed"))).unwrap();
         let mut renamed = None;
         while renamed.is_none() {
@@ -394,6 +494,41 @@ mod tests {
         assert!(started.try_recv().is_err(), "it was run again");
         assert_eq!(title(dir.path()), "probe interrupted");
         assert_eq!(pending(dir.path()), vec![]);
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_effect_stays_pending_and_the_others_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = oneiric_store::testing::append_undecodable_effect(&db(dir.path())).unwrap();
+        {
+            let mut store = Store::open(&db(dir.path())).unwrap();
+            let asked = Decision {
+                events: vec![Event::ThreadCreated {
+                    thread_id: ThreadId::new(1),
+                    project_id: None,
+                    title: "t".into(),
+                    created_at: Timestamp::from_millis(1),
+                }],
+                effects: vec![Effect::Probe {
+                    thread_id: ThreadId::new(1),
+                }],
+            };
+            store
+                .commit(Timestamp::from_millis(1), &asked, None)
+                .unwrap();
+        }
+        let (engine, mut started) = engine(dir.path());
+        engine.shutdown().await;
+        assert!(started.try_recv().is_err(), "it was run again");
+        assert_eq!(title(dir.path()), "probe interrupted");
+        let left = Store::open(&db(dir.path()))
+            .unwrap()
+            .pending_effects()
+            .unwrap();
+        let [Err(StoreError::EffectPayload { id, .. })] = &left[..] else {
+            panic!("expected only the undecodable effect, got {left:?}");
+        };
+        assert_eq!(*id, bad);
     }
 
     #[tokio::test]
@@ -474,5 +609,149 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), run.ctx.stopping())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stopping_engine_waits_only_until_its_effects_have_finished() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let (fake, mut started) = fake(dir.path());
+            let engine = engine_grace(dir.path(), fake, Duration::from_secs(10));
+            let run = probing(&engine, &mut started).await;
+            tokio::spawn(async move {
+                run.ctx.stopping().await;
+                let _ = run.finish.send(Some(rename("stopped")));
+            });
+            let began = std::time::Instant::now();
+            engine.shutdown().await;
+            let took = began.elapsed();
+            assert_eq!(title(dir.path()), "stopped");
+            assert!(took < Duration::from_secs(2), "shutdown took {took:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_is_called_inside_the_daemon_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let (seen, mut rx) = mpsc::unbounded_channel();
+        let engine = engine_with(dir.path(), Spawns(seen));
+        engine.execute(create("t")).await.unwrap();
+        engine.execute(probe()).await.unwrap();
+        let seen = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // The engine thread's own runtime is a current-thread one.
+        assert_eq!(seen.run, tokio::runtime::RuntimeFlavor::MultiThread);
+        assert_eq!(seen.spawned, tokio::runtime::RuntimeFlavor::MultiThread);
+    }
+
+    #[tokio::test]
+    async fn an_executor_that_panics_in_run_leaves_the_engine_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_with(dir.path(), PanicsAtStart);
+        engine.execute(create("t")).await.unwrap();
+        engine.execute(probe()).await.unwrap();
+        engine.execute(create("after")).await.unwrap();
+        engine.shutdown().await;
+        assert_eq!(title(dir.path()), "probe interrupted");
+        assert_eq!(pending(dir.path()), vec![]);
+    }
+
+    #[tokio::test]
+    async fn an_effect_asked_for_while_stopping_is_committed_not_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, mut started) = engine(dir.path());
+        let run = probing(&engine, &mut started).await;
+        tokio::spawn(async move {
+            run.ctx.stopping().await;
+            run.ctx.report(probe()).await.unwrap();
+            let _ = run.finish.send(None);
+        });
+        engine.shutdown().await;
+        assert!(started.try_recv().is_err(), "started while stopping");
+        assert_eq!(
+            pending(dir.path())
+                .into_iter()
+                .map(|p| p.effect)
+                .collect::<Vec<_>>(),
+            vec![Effect::Probe {
+                thread_id: ThreadId::new(1)
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_result_that_cannot_be_committed_leaves_its_effect_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, mut started) = engine(dir.path());
+        let run = probing(&engine, &mut started).await;
+        oneiric_store::testing::refuse_appends(&db(dir.path())).unwrap();
+        run.finish.send(Some(rename("lost"))).unwrap();
+        engine.shutdown().await;
+        assert_eq!(pending(dir.path()).len(), 1);
+        assert_eq!(title(dir.path()), "t");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_report_changes_nothing_and_the_effect_runs_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, mut started) = engine(dir.path());
+        let run = probing(&engine, &mut started).await;
+        assert!(matches!(
+            run.ctx.report(rename(" ")).await,
+            Err(EngineError::Rejected(_))
+        ));
+        assert_eq!(pending(dir.path()).len(), 1);
+        run.finish.send(Some(rename("done"))).unwrap();
+        engine.shutdown().await;
+        assert_eq!(title(dir.path()), "done");
+        assert_eq!(pending(dir.path()), vec![]);
+    }
+
+    #[tokio::test]
+    async fn effects_start_in_commit_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, mut started) = engine(dir.path());
+        for id in 1..=3 {
+            engine.execute(create("t")).await.unwrap();
+            engine
+                .execute(Command::Probe {
+                    thread_id: ThreadId::new(id),
+                })
+                .await
+                .unwrap();
+        }
+        let mut order = Vec::new();
+        for _ in 1..=3 {
+            order.push(started.recv().await.unwrap().effect);
+        }
+        assert_eq!(
+            order,
+            (1..=3)
+                .map(|id| Effect::Probe {
+                    thread_id: ThreadId::new(id)
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_result_can_ask_for_a_further_effect() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, mut started) = engine(dir.path());
+        let first = probing(&engine, &mut started).await;
+        let first_id = first.outbox[0].id;
+        first.finish.send(Some(probe())).unwrap();
+        let second = started.recv().await.unwrap();
+        assert_eq!(
+            second.effect,
+            Effect::Probe {
+                thread_id: ThreadId::new(1)
+            }
+        );
+        let outbox: Vec<EffectId> = second.outbox.iter().map(|p| p.id).collect();
+        assert_eq!(outbox.len(), 1);
+        assert!(outbox[0] > first_id, "the first is finished");
     }
 }

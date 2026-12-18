@@ -4,7 +4,10 @@
 //! format explicitly, and each variant's JSON is pinned by a test.
 //!
 //! Effects in the outbox are mapped the same way ([`encode_effect`],
-//! [`decode_effect`]).
+//! [`decode_effect`]). Adding an `Effect` variant bumps `SCHEMA_VERSION`:
+//! an older build cannot decode the new variant and would leave such a
+//! pending effect unreported, so it must refuse the database
+//! (`StoreError::NewerSchema`) and let the updater restore its snapshot.
 //!
 //! A change here is a migration: databases written by earlier builds must
 //! still read (or the schema version is bumped and the update path

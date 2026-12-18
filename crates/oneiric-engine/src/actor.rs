@@ -154,14 +154,22 @@ impl<C: Clock> Actor<C> {
         }
     }
 
-    fn lost(&mut self, lost: Lost) {
-        self.finish(lost.id, Some(lost.interrupted));
+    /// An effect task ended: if it ended without sending its result,
+    /// record it interrupted.
+    fn lost(&mut self, lost: Option<Lost>) {
+        if let Some(lost) = lost {
+            self.finish(lost.id, Some(lost.interrupted));
+        }
     }
 
     /// Every effect a previous run committed and did not finish ended
     /// with that run: report each interrupted, in the order they were
     /// committed. None is run again blindly; what the interruption leads
     /// to (asking for the effect again, say) is decided like any command.
+    /// A row this build cannot decode cannot be reported (its
+    /// interruption depends on what it was), so it stays pending and is
+    /// logged, at every start, until a build that can read it reports it
+    /// (ADR 0009); the others are reported all the same.
     fn recover(&mut self) {
         let pending = match self.store.pending_effects() {
             Ok(pending) => pending,
@@ -171,9 +179,16 @@ impl<C: Clock> Actor<C> {
             }
         };
         for pending in pending {
-            tracing::info!(id = %pending.id, effect = ?pending.effect, "effect interrupted by the last stop");
-            let interrupted = pending.effect.interrupted();
-            self.finish(pending.id, Some(interrupted));
+            match pending {
+                Ok(pending) => {
+                    tracing::info!(id = %pending.id, effect = ?pending.effect, "effect interrupted by the last stop");
+                    let interrupted = pending.effect.interrupted();
+                    self.finish(pending.id, Some(interrupted));
+                }
+                Err(error) => {
+                    tracing::error!(%error, "effect this build cannot read; it stays pending, unreported");
+                }
+            }
         }
     }
 
@@ -197,7 +212,15 @@ impl<C: Clock> Actor<C> {
             }
             Err(error) => error,
         };
-        tracing::error!(%id, ?command, %error, "could not finish effect; it stays pending");
+        match error {
+            // Finished already (a stale id): there is nothing left to do.
+            EngineError::Store(StoreError::EffectNotPending(_)) => {
+                tracing::error!(%id, ?command, %error, "effect result for an effect that is not pending; dropped");
+            }
+            _ => {
+                tracing::error!(%id, ?command, %error, "could not finish effect; it stays pending");
+            }
+        }
     }
 
     /// Decide `command` and commit it, as the result of the effect
@@ -252,6 +275,8 @@ impl<C: Clock> Actor<C> {
         self.worker.stop();
         let deadline = tokio::time::sleep(self.grace);
         tokio::pin!(deadline);
+        // `next_lost` resolves each time a task ends, so the loop notices
+        // at once when the last one has.
         while !self.worker.is_idle() {
             tokio::select! {
                 Some(message) = internal.recv() => self.handle_internal(message),
@@ -259,9 +284,15 @@ impl<C: Clock> Actor<C> {
                 () = &mut deadline => break,
             }
         }
+        // A task sends its result before it ends, so every finished
+        // effect's result is queued here. The worker starts nothing now:
+        // an effect these results ask for stays pending.
         while let Ok(message) = internal.try_recv() {
             self.handle_internal(message);
         }
+        // A result sent between that drain and the abort is lost; its
+        // effect stays pending and the next start reports it interrupted
+        // (at most once, never twice).
         let left = self.worker.abort();
         if left > 0 {
             tracing::warn!(left, grace = ?self.grace, "effects still running when the engine stopped; the next start reports them interrupted");

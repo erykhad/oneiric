@@ -35,8 +35,12 @@ purge the transcript) are effects of the same kind.
   (`StoreError::EffectNotPending`). A result that `decide` rejects (its
   thread was deleted meanwhile) still finishes the effect, with nothing
   else committed. A result that cannot be committed leaves the effect
-  pending. A finished row is deleted, not kept: the log already holds the
-  decision that asked for the effect and the result.
+  pending. A finished row is deleted, not kept, so the log alone does not
+  always show that an effect ran: a decision that asked for one without
+  events, a result of nothing, or a rejected result leaves no event. What
+  the state needs to know about an effect, its decision and its result
+  record as events; the outbox only says which effects are still owed a
+  result.
 - **After a restart, nothing is re-run blindly.** At start the engine
   decides `Effect::interrupted()` for every effect a previous run left
   pending, in commit order, and commits each as that effect's result.
@@ -45,16 +49,31 @@ purge the transcript) are effects of the same kind.
   ask for the effect again is up to `decide`, which sees the whole state,
   so a resume is a new effect from a decision, never a retry. Each effect
   is started at most once, and its result (or its interruption) is
-  recorded exactly once. An effect whose task panics is reported
-  interrupted in the same way.
+  recorded exactly once. An effect whose task panics, or whose
+  `Executor::run` panics, is reported interrupted in the same way.
+- **An outbox row this build cannot read stays pending.** Each row is
+  decoded on its own; every row that decodes is reported, and one that
+  does not is logged at every start and left in the outbox. Unlike an
+  undecodable event, which leaves no projection to start from and so
+  stops the daemon, an unreadable effect only cannot be reported (its
+  interruption depends on what it was). Refusing to start would take the
+  whole daemon down for one result it owes, and deleting the row would
+  lose it; kept, it is reported by the first build that can read it. A
+  new `Effect` variant bumps the schema version, so an older build refuses
+  such a database instead of meeting the row; what remains is corruption
+  or a bug, which the log makes visible.
 - **Stopping is a signal, then a grace period.** `EngineHandle::shutdown`,
   or dropping the last handle, tells every effect it is stopping
   (`EffectContext::stopping`). The engine keeps committing what they report
-  and return for up to 10 s (an agent gets 5 s to end its turn and 5 s to
-  exit, as the Agent SDK allows), then drops the rest, which stay pending
-  for the next start to report. So a long-lived effect says "interrupted by
-  shutdown" by returning a command when it sees the signal, and one that
-  cannot is reported at the next start.
+  and return until the last has ended or 10 s have passed (an agent gets
+  5 s to end its turn and 5 s to exit, as the Agent SDK allows), then drops
+  the rest, which stay pending for the next start to report. It starts no
+  effect while stopping: one that a report or result asks for then is
+  committed and stays pending likewise. So a long-lived effect says
+  "interrupted by shutdown" by returning a command when it sees the
+  signal, and one that cannot is reported at the next start. A result sent
+  in the instant between the last commit and the drop is lost the same
+  way: reported interrupted at the next start, never recorded twice.
 - **Ordering.** Effects start in global commit order: the engine thread
   calls `Executor::run` for one effect at a time, so the executor sees them
   in the order they were committed. Once started, effects run concurrently
@@ -93,7 +112,11 @@ purge the transcript) are effects of the same kind.
 ## Consequences
 
 - `Executor::run` runs on the engine thread and must not block; the work
-  goes in the future it returns.
+  goes in the future it returns. The daemon's runtime is entered around
+  the call, so what it spawns or sets up runs there, not on the engine
+  thread's own runtime (which has only timers).
+- An executor that keeps an `EngineHandle` keeps the engine running after
+  the last client handle drops; `EngineHandle::shutdown` still stops it.
 - `oneiricd` has no graceful shutdown yet: it runs until it is killed, so
   its effects are reported at the next start. A signal handler that calls
   `EngineHandle::shutdown` comes with the first effect that needs the
