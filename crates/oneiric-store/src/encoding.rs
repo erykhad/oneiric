@@ -352,6 +352,8 @@ mod tests {
             r#"{"type":"probe","thread_id":3}"#,
         )];
         for (effect, json) in pinned {
+            // A new variant fails to compile here: pin its format, and bump
+            // SCHEMA_VERSION so older builds refuse a log that holds it.
             match effect {
                 Effect::Probe { .. } => {}
             }

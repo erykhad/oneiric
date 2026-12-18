@@ -49,7 +49,8 @@ purge the transcript) are effects of the same kind.
   ask for the effect again is up to `decide`, which sees the whole state,
   so a resume is a new effect from a decision, never a retry. Each effect
   is started at most once, and its result (or its interruption) is
-  recorded exactly once. An effect whose task panics, or whose
+  recorded at most once: exactly once for every row this build can read
+  and commit. An effect whose task panics, or whose
   `Executor::run` panics, is reported interrupted in the same way.
 - **An outbox row this build cannot read stays pending.** Each row is
   decoded on its own; every row that decodes is reported, and one that
@@ -58,10 +59,13 @@ purge the transcript) are effects of the same kind.
   stops the daemon, an unreadable effect only cannot be reported (its
   interruption depends on what it was). Refusing to start would take the
   whole daemon down for one result it owes, and deleting the row would
-  lose it; kept, it is reported by the first build that can read it. A
-  new `Effect` variant bumps the schema version, so an older build refuses
-  such a database instead of meeting the row; what remains is corruption
-  or a bug, which the log makes visible.
+  lose it. A new `Effect` variant bumps the schema version, so an older
+  build refuses such a database instead of meeting the row; what remains
+  is corruption or a bug, which no build will read. The log makes it
+  visible, but the row stays, and the state its interruption would have
+  set (a thread still shown running, say) stays stale until someone
+  removes it by hand. A way to discard such a row comes when a real
+  effect makes one likely.
 - **Stopping is a signal, then a grace period.** `EngineHandle::shutdown`,
   or dropping the last handle, tells every effect it is stopping
   (`EffectContext::stopping`). The engine keeps committing what they report

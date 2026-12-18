@@ -50,7 +50,9 @@ pub trait Executor: Send + Sync + 'static {
     /// started the engine), so `tokio::spawn`, `Handle::current()` and IO
     /// set up in it (a child process, a socket) belong to that runtime,
     /// and the returned future runs there too. A `run` that panics is
-    /// caught: the effect is reported interrupted and the engine goes on.
+    /// caught: the effect is reported interrupted and the engine goes on,
+    /// calling the same executor for later effects, so an executor must
+    /// stay usable after a `run` that panicked part way.
     /// Once the engine is stopping it starts no effect: one asked for then
     /// stays pending, and the next start reports it interrupted.
     ///
@@ -713,14 +715,19 @@ mod tests {
     async fn effects_start_in_commit_order() {
         let dir = tempfile::tempdir().unwrap();
         let (engine, mut started) = engine(dir.path());
-        for id in 1..=3 {
+        for _ in 1..=3 {
             engine.execute(create("t")).await.unwrap();
-            engine
-                .execute(Command::Probe {
-                    thread_id: ThreadId::new(id),
-                })
-                .await
-                .unwrap();
+        }
+        // Sent together, not one after the other's reply: the engine takes
+        // them in arrival order, and must start their effects in that order.
+        let probe = |id| {
+            engine.execute(Command::Probe {
+                thread_id: ThreadId::new(id),
+            })
+        };
+        let (a, b, c) = tokio::join!(probe(1), probe(2), probe(3));
+        for result in [a, b, c] {
+            result.unwrap();
         }
         let mut order = Vec::new();
         for _ in 1..=3 {

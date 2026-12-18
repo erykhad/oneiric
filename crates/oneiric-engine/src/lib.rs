@@ -64,7 +64,8 @@ pub enum SpawnError {
     Load(#[from] StoreError),
     #[error("the engine must be started from inside a Tokio runtime, which runs its effects")]
     NoRuntime,
-    #[error("could not start the engine thread: {0}")]
+    /// The engine thread, or the runtime it runs on, could not be built.
+    #[error("could not start the engine thread or its runtime: {0}")]
     Thread(std::io::Error),
 }
 

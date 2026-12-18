@@ -67,8 +67,8 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
    more effects, tells running ones and commits what they return until
    they have all ended or a grace period has passed
    (`docs/adr/0009-outbox-and-effects.md`). `Executor::run` is called with
-   the daemon's runtime entered; one that panics is reported interrupted. A release build has no effect
-   yet: the first comes with the provider.
+   the daemon's runtime entered; one that panics is reported interrupted.
+   A release build has no effect yet: the first comes with the provider.
 7. Every connection sends each changed project or thread as a row
    (`project_upserted`, `thread_upserted`, with the event's `seq`), or
    says it was deleted (`project_removed`, `thread_removed`); the requesting client also gets `accepted`,
@@ -254,8 +254,8 @@ Test helpers that tests in several crates share live behind a feature named
 idiom; release builds never include them):
 `oneiric_server::test_support::TestDaemon` runs the engine and server
 in-process, wired as `oneiricd` wires them, and can restart or wipe its
-log (shutting its engine down first); `oneiric_ui::test_support` puts a workspace in a GPUI test window and
-records its events; `oneiric::test_support` opens the whole app against an
+log (shutting its engine down first); `oneiric_ui::test_support` puts a
+workspace in a GPUI test window and records its events; `oneiric::test_support` opens the whole app against an
 in-process daemon. A test that starts a daemon still belongs in a crate's
 `tests/` (clippy's `disallowed-types` lists `TestDaemon` and
 `oneiric::test_support::Daemon`). Until the provider brings a real effect,
