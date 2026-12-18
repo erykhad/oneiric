@@ -1,4 +1,4 @@
-# 0008: Effects run from an outbox and report back as commands
+# 0009: Effects run from an outbox and report back as commands
 
 Status: accepted (2026-12-18)
 

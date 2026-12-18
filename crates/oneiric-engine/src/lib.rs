@@ -13,7 +13,7 @@
 //! transaction that takes it out of the outbox. Effects a previous run left
 //! unfinished are reported interrupted when the engine starts, and a
 //! stopping engine tells running effects and waits a grace period for
-//! their results (ADR 0008).
+//! their results (ADR 0009).
 //!
 //! The actor runs on a dedicated OS thread because SQLite calls block; the
 //! effects run on the runtime that started the engine.

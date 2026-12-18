@@ -4,7 +4,7 @@
 //! engine folds into the projection on open, and the outbox: the effects
 //! decisions asked for and nobody has finished yet, committed in the same
 //! transaction as the events they came with and taken out in the one that
-//! commits their result (ADR 0008). Persisted projections and command
+//! commits their result (ADR 0009). Persisted projections and command
 //! receipts join them in the same transaction as they are needed.
 //!
 //! Modules: `event_log` is the event log and the outbox ([`Store`]),

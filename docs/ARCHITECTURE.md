@@ -64,7 +64,7 @@ checkpoints), `oneiric-pty` (PTY, Job Objects, scrollback), `oneiric-term`
    takes it out of the outbox. Effects a previous run left unfinished are
    reported interrupted when the engine starts, and a stopping engine tells
    running effects and commits what they return for a grace period
-   (`docs/adr/0008-outbox-and-effects.md`). A release build has no effect
+   (`docs/adr/0009-outbox-and-effects.md`). A release build has no effect
    yet: the first comes with the provider.
 7. Every connection sends each changed project or thread as a row
    (`project_upserted`, `thread_upserted`, with the event's `seq`), or
@@ -258,7 +258,7 @@ in-process daemon. A test that starts a daemon still belongs in a crate's
 `oneiric::test_support::Daemon`). Until the provider brings a real effect,
 `oneiric-core`'s `test-support` also adds a test-only `Command::Probe` and
 `Effect::Probe`, so the outbox and the effect worker can be tested (ADR
-0008); they are temporary.
+0009); they are temporary.
 
 ## Resume
 
