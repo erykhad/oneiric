@@ -94,7 +94,11 @@ worktree. Zed falls back to the home folder when a thread has no project
   logos as part of your own product, feature, or company name").
 - **Drift is expected and contained.** The adapter accepts a tested version
   range: it refuses `claude` below a floor and warns above the newest
-  version it has transcripts for. It detects features from
+  version it has transcripts for. The floor is set when the first
+  transcripts are recorded; 2.1.327, the oldest external `claude` that
+  `claude-agent-acp` accepts
+  ([README](https://github.com/agentclientprotocol/claude-agent-acp/blob/37be4f3713172c663ab048485f34e683e117bdc7/README.md)),
+  is the candidate. It detects features from
   `system/init.capabilities`, not from version numbers. It decodes
   tolerantly: an unknown message type or field is kept and never fails a
   turn. Golden transcripts recorded per CLI version in
