@@ -11,12 +11,13 @@
 //!
 //! `--claude` defaults to the native `claude` on `PATH` (never a `.cmd` or
 //! `.bat`); `--out` to `fixtures/claude-code`; no scenario means all of
-//! them. `--hide` adds a word to hide besides this machine's identity
-//! (repeatable). `--rescrub` scrubs committed recordings again in place,
-//! after a scrubbing rule was added. `--joined` prints each streamed content
-//! block's joined text, one per line as `<file name>:<line>: <JSON
-//! string>`, for grepping (a name split across deltas is in no one
-//! line). See `fixtures/claude-code/README.md`.
+//! them but those recorded only when named (the usage-limit ones, which
+//! need the login at its usage limit). `--hide` adds a word to hide
+//! besides this machine's identity (repeatable). `--rescrub` scrubs
+//! committed recordings again in place, after a scrubbing rule was added.
+//! `--joined` prints each streamed content block's joined text, one per
+//! line as `<file name>:<line>: <JSON string>`, for grepping (a name split
+//! across deltas is in no one line). See `fixtures/claude-code/README.md`.
 
 #[cfg(debug_assertions)]
 fn main() {
@@ -82,10 +83,13 @@ fn main() {
     let dir = out.join(&version);
     eprintln!("recording Claude Code {version} into {}", dir.display());
     let mut failed = Vec::new();
-    for scenario in scenarios::ALL
-        .iter()
-        .filter(|s| names.is_empty() || names.iter().any(|n| n == s.name))
-    {
+    for scenario in scenarios::ALL.iter().filter(|s| {
+        if names.is_empty() {
+            !s.only_when_named
+        } else {
+            names.iter().any(|n| n == s.name)
+        }
+    }) {
         eprintln!("{}: recording", scenario.name);
         match claude_record::record(&claude, scenario, &dir, &identity) {
             Ok(path) => eprintln!("{}: wrote {}", scenario.name, path.display()),
@@ -121,9 +125,15 @@ fn print_joined(file: &std::path::Path) {
 
 #[cfg(debug_assertions)]
 fn usage() -> ! {
-    let names: Vec<&str> = oneiric_automation::claude_record::scenarios::ALL
+    let names: Vec<String> = oneiric_automation::claude_record::scenarios::ALL
         .iter()
-        .map(|s| s.name)
+        .map(|s| {
+            if s.only_when_named {
+                format!("{} (only when named)", s.name)
+            } else {
+                s.name.to_owned()
+            }
+        })
         .collect();
     eprintln!(
         "usage: record-claude [--claude <path>] [--out <dir>] [--hide <word>]... [scenario ...]\n       record-claude --rescrub <file.jsonl or folder> ... [--hide <word>]...\n       record-claude --joined <file.jsonl or folder> ...\nscenarios: {}",

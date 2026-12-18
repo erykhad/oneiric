@@ -4,8 +4,13 @@
 //!
 //! Replacements, in this order:
 //! - Fields whose value is always replaced: the login's
-//!   `credential_expires_at`, and the account's usage numbers in
-//!   `rate_limit_event` (`utilization`, `resetsAt`, `resets_at`).
+//!   `credential_expires_at`; the account's usage and when its windows
+//!   reset, in `rate_limit_event`, in `api_retry`'s `usage_limit` and in a
+//!   `get_usage` response (`utilization`, `utilization_precise`,
+//!   `resetsAt`, `resets_at` as a number or an ISO time,
+//!   `overageResetsAt`, and the extra usage's `monthly_limit` and
+//!   `used_credits`); and a `get_usage` response's `behaviors`, which
+//!   names the user's own skills, plugins and MCP servers (`null`).
 //! - Literal secrets known up front (the sample project's folder, the
 //!   recorder's identity: see [`Identity`](super::Identity), the account's email and
 //!   organization): replaced, ignoring ASCII case and only at word
@@ -13,6 +18,8 @@
 //!   form they take in JSON text (escaped once, and escaped twice for JSON
 //!   inside a JSON string), by fixed placeholders. Never inside a
 //!   placeholder, so a user named `user` leaves `<user>` alone.
+//! - IANA time zone names (`Europe/Warsaw`, as a usage-limit message
+//!   gives the reset time in): `<timezone>`.
 //! - Identifiers found by shape (UUIDs, `toolu_`/`msg_`/`req_`/`srvtoolu_`
 //!   ids, hex tokens of 12 or more characters such as usage-scope keys and
 //!   pipe names, email addresses other than a few public ones): each
@@ -45,17 +52,55 @@ const PUBLIC_EMAILS: [&str; 3] = [EMAIL, "noreply@anthropic.com", "noreply@githu
 /// ASCII letters and digits).
 const ID_PREFIXES: [&str; 4] = ["srvtoolu_", "toolu_", "msg_", "req_"];
 
+/// The fixed time every replaced timestamp becomes, as an ISO time and in
+/// unix seconds.
+const FIXED_TIME: &str = "2000-01-01T00:00:00.000Z";
+const FIXED_UNIX: &str = "946684800";
+
 /// String fields whose value is replaced whatever it is: (key, fixed
 /// value). `credential_expires_at` (on `result`) is when the login's
-/// credential expires.
-const SECRET_FIELDS: [(&str, &str); 1] = [("credential_expires_at", "2000-01-01T00:00:00.000Z")];
+/// credential expires; `resets_at` (in a `get_usage` response) when a
+/// usage window resets.
+const SECRET_FIELDS: [(&str, &str); 2] = [
+    ("credential_expires_at", FIXED_TIME),
+    ("resets_at", FIXED_TIME),
+];
 
 /// Number fields whose value is replaced whatever it is: the account's
-/// usage and when its windows reset (`rate_limit_event`).
-const SECRET_NUMBERS: [(&str, &str); 3] = [
+/// usage and when its windows reset (`rate_limit_event`, `api_retry`'s
+/// `usage_limit`, a `get_usage` response). `null` is left alone.
+const SECRET_NUMBERS: [(&str, &str); 7] = [
     ("utilization", "0"),
-    ("resetsAt", "946684800"),
-    ("resets_at", "946684800"),
+    ("utilization_precise", "0"),
+    ("resetsAt", FIXED_UNIX),
+    ("resets_at", FIXED_UNIX),
+    ("overageResetsAt", FIXED_UNIX),
+    ("monthly_limit", "0"),
+    ("used_credits", "0"),
+];
+
+/// Object fields replaced by `null` whatever they hold: a `get_usage`
+/// response's `behaviors`, a scan of the user's local transcripts that
+/// names their skills, plugins and MCP servers (`skip_behaviors` should
+/// already leave it `null`).
+const SECRET_OBJECTS: [&str; 1] = ["behaviors"];
+
+/// What an IANA time zone name becomes.
+pub const TIME_ZONE: &str = "<timezone>";
+
+/// The areas IANA time zone names start with (`Europe/Warsaw`); `Etc/`
+/// names (`Etc/UTC`) name no place.
+const TIME_ZONE_AREAS: [&str; 10] = [
+    "Africa",
+    "America",
+    "Antarctica",
+    "Arctic",
+    "Asia",
+    "Atlantic",
+    "Australia",
+    "Europe",
+    "Indian",
+    "Pacific",
 ];
 
 /// What every UUID placeholder starts with.
@@ -309,6 +354,7 @@ impl Scrubber {
     fn placeholders(&self) -> Vec<&str> {
         let mut found: Vec<&str> = self.literals.iter().map(|(_, p)| p.as_str()).collect();
         found.push(EMAIL);
+        found.push(TIME_ZONE);
         found.sort_unstable();
         found.dedup();
         found
@@ -323,11 +369,23 @@ impl Scrubber {
         for (key, value) in SECRET_NUMBERS {
             text = apply(&text, &number_edits(&text, key, value), cuts);
         }
+        for key in SECRET_OBJECTS {
+            text = apply(&text, &object_edits(&text, key), cuts);
+        }
         let protected = self.placeholders();
         for (needle, placeholder) in &self.literals {
             let edits = literal_edits(&text, needle, placeholder, &protected);
             text = apply(&text, &edits, cuts);
         }
+        let edits: Vec<Edit> = time_zones(&text)
+            .into_iter()
+            .map(|(start, end)| Edit {
+                start,
+                end,
+                with: TIME_ZONE.to_owned(),
+            })
+            .collect();
+        text = apply(&text, &edits, cuts);
         let edits = self.uuid_edits(&text);
         text = apply(&text, &edits, cuts);
         let edits = self.id_edits(&text);
@@ -610,6 +668,76 @@ fn number_edits(text: &str, key: &str, value: &str) -> Vec<Edit> {
         .collect()
 }
 
+/// Replace the value of every `"key":{…}` object field with `null`.
+fn object_edits(text: &str, key: &str) -> Vec<Edit> {
+    let opening = format!("\"{key}\":");
+    let bytes = text.as_bytes();
+    let mut edits: Vec<Edit> = Vec::new();
+    for (at, _) in text.match_indices(&opening) {
+        let start = at + opening.len();
+        if bytes.get(start) != Some(&b'{') || edits.last().is_some_and(|e| start < e.end) {
+            continue;
+        }
+        if let Some(end) = object_end(bytes, start) {
+            edits.push(Edit {
+                start,
+                end,
+                with: "null".to_owned(),
+            });
+        }
+    }
+    edits
+}
+
+/// Where the JSON object starting at `start` (its `{`) ends, just past its
+/// `}`, skipping strings; `None` if it never closes.
+fn object_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => i = string_end(bytes, i + 1),
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// IANA time zone names (`Europe/Warsaw`, `America/Argentina/Buenos_Aires`,
+/// `America/Port-au-Prince`), as byte ranges: an area of
+/// [`TIME_ZONE_AREAS`] at a word boundary, then `/` and a capital letter.
+fn time_zones(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    for area in TIME_ZONE_AREAS {
+        let needle = format!("{area}/");
+        for (at, _) in text.match_indices(&needle) {
+            let rest = at + needle.len();
+            if !boundary_before(bytes, at, |b| is_word(*b))
+                || !bytes.get(rest).is_some_and(u8::is_ascii_uppercase)
+            {
+                continue;
+            }
+            let len = bytes[rest..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'-' | b'/'))
+                .count();
+            let name = text[rest..rest + len].trim_end_matches(['/', '-']);
+            found.push((at, rest + name.len()));
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
 /// Runs of ASCII letters and digits, as byte ranges; a JSON escape letter
 /// before a run (`\b` in `\bdeadbeef`) is left out of it.
 fn alphanumeric_runs(text: &str) -> Vec<(usize, usize)> {
@@ -879,7 +1007,7 @@ fn ipv4_addresses(text: &str) -> Vec<&str> {
 /// (`C:\Users\<name>`, `/home/<name>`; a placeholder such as `<home>` or
 /// `<user>` is fine), a Windows default host name (`DESKTOP-XXXXXXX`), a
 /// Windows SID, an API key, a JWT, an IPv4 address other than loopback,
-/// or the name of a recording's temporary folder. Feed it each line and
+/// an IANA time zone name, or the name of a recording's temporary folder. Feed it each line and
 /// each streamed block's joined text ([`streamed_blocks`]). Returns a
 /// description of each find.
 pub fn leaks(text: &str) -> Vec<String> {
@@ -927,6 +1055,9 @@ pub fn leaks(text: &str) -> Vec<String> {
     }
     for address in ipv4_addresses(text) {
         found.push(format!("an IPv4 address: {address}"));
+    }
+    for (start, end) in time_zones(text) {
+        found.push(format!("a time zone: {}", &text[start..end]));
     }
     found.sort();
     found.dedup();
@@ -1212,6 +1343,62 @@ mod tests {
             s.line(r#"{"resetsAt":1797633600,"x":{"utilization":0.35,"resets_at":1798034400,"at_limit":false}}"#),
             r#"{"resetsAt":946684800,"x":{"utilization":0,"resets_at":946684800,"at_limit":false}}"#
         );
+    }
+
+    #[test]
+    fn plan_usage_in_a_get_usage_response_is_fixed() {
+        let mut s = Scrubber::new();
+        let line = r#"{"session":{"total_cost_usd":0.12,"total_duration_ms":5300},"subscription_type":"pro","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":42,"utilization_precise":41.7,"resets_at":"2026-12-19T02:00:00.123456+00:00"},"seven_day":{"utilization":null,"utilization_precise":null,"resets_at":null},"model_scoped":[{"display_name":"Fable","utilization":3,"resets_at":"2026-12-24T09:00:00Z"}],"extra_usage":{"is_enabled":true,"monthly_limit":5000,"used_credits":1234.5,"utilization":24.7,"currency":"USD"}},"behaviors":null}"#;
+        let once = s.line(line);
+        assert_eq!(
+            once,
+            r#"{"session":{"total_cost_usd":0.12,"total_duration_ms":5300},"subscription_type":"pro","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":0,"utilization_precise":0,"resets_at":"2000-01-01T00:00:00.000Z"},"seven_day":{"utilization":null,"utilization_precise":null,"resets_at":null},"model_scoped":[{"display_name":"Fable","utilization":0,"resets_at":"2000-01-01T00:00:00.000Z"}],"extra_usage":{"is_enabled":true,"monthly_limit":0,"used_credits":0,"utilization":0,"currency":"USD"}},"behaviors":null}"#
+        );
+        assert_eq!(Scrubber::new().line(&once), once);
+    }
+
+    #[test]
+    fn local_usage_behaviors_are_dropped_whole() {
+        // Named skills, plugins and MCP servers from the user's own
+        // transcripts; `skip_behaviors` should keep them out, this makes
+        // sure.
+        let mut s = Scrubber::new();
+        let line = r#"{"rate_limits":null,"behaviors":{"day":{"request_count":3,"behaviors":[{"key":"cron","pct":10,"count":1}],"sources":[{"name":"my-secret-mcp","pct":5}]},"note":"a } in \"text\""},"after":1,"text":"behaviors: not a field"}"#;
+        let once = s.line(line);
+        assert_eq!(
+            once,
+            r#"{"rate_limits":null,"behaviors":null,"after":1,"text":"behaviors: not a field"}"#
+        );
+        assert_eq!(Scrubber::new().line(&once), once);
+    }
+
+    #[test]
+    fn an_api_retry_waiting_for_a_usage_limit_has_a_fixed_reset() {
+        let mut s = Scrubber::new();
+        assert_eq!(
+            s.line(r#"{"type":"system","subtype":"api_retry","attempt":1,"retry_delay_ms":1800000,"error_status":429,"error":"rate_limit","usage_limit":{"rate_limit_type":"five_hour","resets_at":1797652800}}"#),
+            r#"{"type":"system","subtype":"api_retry","attempt":1,"retry_delay_ms":1800000,"error_status":429,"error":"rate_limit","usage_limit":{"rate_limit_type":"five_hour","resets_at":946684800}}"#
+        );
+        assert_eq!(
+            s.line(r#"{"overageStatus":"rejected","overageResetsAt":1798761600}"#),
+            r#"{"overageStatus":"rejected","overageResetsAt":946684800}"#
+        );
+    }
+
+    #[test]
+    fn time_zone_names_are_replaced_and_are_leaks() {
+        // A usage-limit message can say when the limit resets in the
+        // user's own time zone.
+        let mut s = Scrubber::new();
+        let line = r#"{"text":"You've hit your limit · resets 3am (Europe/Warsaw)","b":"\nAmerica/Argentina/Buenos_Aires, America/Port-au-Prince.","c":"Europe/x europe/Paris Etc/UTC src/Asia/"}"#;
+        assert_eq!(leaks(line).len(), 3, "{:?}", leaks(line));
+        let once = s.line(line);
+        assert_eq!(
+            once,
+            r#"{"text":"You've hit your limit · resets 3am (<timezone>)","b":"\n<timezone>, <timezone>.","c":"Europe/x europe/Paris Etc/UTC src/Asia/"}"#
+        );
+        assert!(leaks(&once).is_empty(), "{:?}", leaks(&once));
+        assert_eq!(Scrubber::new().line(&once), once);
     }
 
     #[test]
