@@ -1,6 +1,7 @@
-//! The app's root view: the workspace wired to a connection, and the
-//! settings window. The shipped binary, `oneiric-dev` and the click-through
-//! tests all build it with [`AppView::new`].
+//! The app's root view: the workspace wired to a connection, the settings
+//! window, and this app's own preferences (the theme). The shipped binary,
+//! `oneiric-dev` and the click-through tests all build it with
+//! [`AppView::new`].
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -12,8 +13,9 @@ use gpui::{
 };
 use gpui_component::Root;
 use oneiric_ui::elements::frame_root;
-use oneiric_ui::view_model::settings::SettingsModel;
-use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, WorkspaceModel};
+use oneiric_ui::theme;
+use oneiric_ui::view_model::settings::{SettingsChange, SettingsModel};
+use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, ThemeId, WorkspaceModel};
 use oneiric_ui::views::settings::{
     self, OpenSettings, SETTINGS_WINDOW, SETTINGS_WINDOW_MIN, SettingsEvent, SettingsView, TITLE,
     write_outcome,
@@ -21,6 +23,7 @@ use oneiric_ui::views::settings::{
 use oneiric_ui::views::{self, WorkspaceEvent, WorkspaceView};
 
 use crate::connection::{CommandSender, Connection, Update};
+use crate::preferences::{Preferences, SaveError};
 
 /// The keystroke that opens the settings, as platforms have it.
 pub const OPEN_SETTINGS_KEY: &str = if cfg!(target_os = "macos") {
@@ -52,9 +55,11 @@ struct SettingsWindow {
     _events: Subscription,
 }
 
-/// Owns the workspace, the daemon's settings, the settings window and the
-/// connection: it forwards what the views ask for to the connection thread
-/// and applies the connection's updates as they arrive. Dropping it drops
+/// Owns the workspace, the daemon's settings, the settings window, this
+/// app's preferences and the connection: it forwards what the views ask
+/// for to the connection thread, applies the connection's updates as they
+/// arrive, and applies and keeps the theme the settings window chooses.
+/// Dropping it drops
 /// the subscriptions and cancels the update task, which drops the
 /// connection's ends, so the connection thread stops too.
 pub struct AppView {
@@ -65,6 +70,10 @@ pub struct AppView {
     settings_window: Option<SettingsWindow>,
     /// The settings window is being opened.
     opening_settings: bool,
+    preferences: Preferences,
+    /// The last write of the preferences, which the next one waits for, so
+    /// the file ends with the last choice.
+    saving: Option<Task<()>>,
     commands: CommandSender,
     /// Focused when the window opens, so the app's keys work before
     /// anything is clicked.
@@ -74,14 +83,27 @@ pub struct AppView {
 }
 
 impl AppView {
-    pub fn new(connection: Connection, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// The app over `connection`, in the theme `preferences` name (applied
+    /// here, before the first frame).
+    pub fn new(
+        connection: Connection,
+        preferences: Preferences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let Connection {
             commands,
             mut updates,
         } = connection;
+        theme::set_theme(preferences.theme(), cx);
         let workspace = cx.new(|cx| WorkspaceView::new(WorkspaceModel::default(), window, cx));
         let settings = cx.new(|_| SettingsModel::default());
-        let subscriptions = vec![cx.subscribe_in(&workspace, window, Self::on_workspace_event)];
+        let subscriptions = vec![
+            cx.subscribe_in(&workspace, window, Self::on_workspace_event),
+            // Quitting waits for the last save (within GPUI's shutdown
+            // timeout), so a theme chosen just before is kept.
+            cx.on_app_quit(|this: &mut Self, _| finish(this.saving.take())),
+        ];
         let updates = cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = updates.recv().await {
                 let applied = this.update_in(cx, |this, window, cx| this.apply(update, window, cx));
@@ -99,6 +121,12 @@ impl AppView {
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
                 });
             }
+            // The window closed before the app quit: a save still running
+            // outlives this view, and quitting waits for it.
+            if let Some(saving) = this.saving.take() {
+                let mut saving = Some(saving);
+                cx.on_app_quit(move |_| finish(saving.take())).detach();
+            }
         })
         .detach();
         let focus = cx.focus_handle();
@@ -108,6 +136,8 @@ impl AppView {
             settings,
             settings_window: None,
             opening_settings: false,
+            preferences,
+            saving: None,
             commands,
             focus,
             _subscriptions: subscriptions,
@@ -199,6 +229,36 @@ impl AppView {
         .detach();
     }
 
+    /// Apply `theme` to every window and keep it for the next start. It
+    /// applies even when it cannot be kept; the settings window says why
+    /// until a theme is kept. Saves run in order, so the last one's result
+    /// is the one shown.
+    fn choose_theme(&mut self, theme: ThemeId, cx: &mut Context<Self>) {
+        theme::set_theme(theme, cx);
+        let save = match self.preferences.set_theme(theme) {
+            Ok(save) => save,
+            Err(err) => return self.theme_saved(Err(err), cx),
+        };
+        let previous = self.saving.take();
+        self.saving = Some(cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let result = cx.background_spawn(async move { save.run() }).await;
+            let _ = this.update(cx, |this, cx| this.theme_saved(result, cx));
+        }));
+    }
+
+    fn theme_saved(&mut self, result: Result<(), SaveError>, cx: &mut Context<Self>) {
+        if let Err(err) = &result {
+            tracing::warn!("theme not saved: {err}");
+        }
+        self.settings.update(cx, |model, cx| {
+            model.theme_saved(result.map_err(|err| err.to_string()));
+            cx.notify();
+        });
+    }
+
     fn close_settings(&mut self, cx: &mut Context<Self>) {
         if let Some(open) = self.settings_window.take() {
             let _ = open
@@ -287,13 +347,21 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            SettingsEvent::Write { id, write } => {
+            SettingsEvent::Change(SettingsChange::Write { id, write }) => {
                 if let Err(reason) = self.commands.send_setting(*id, write.clone()) {
                     write_outcome(&self.settings, *id, CommandOutcome::NotSent(reason), cx);
                 }
             }
+            SettingsEvent::Change(SettingsChange::Theme(theme)) => self.choose_theme(*theme, cx),
             SettingsEvent::Close => self.close_settings(cx),
         }
+    }
+}
+
+/// A future that ends when `saving` has, for a quit handler.
+async fn finish(saving: Option<Task<()>>) {
+    if let Some(saving) = saving {
+        saving.await;
     }
 }
 

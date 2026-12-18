@@ -26,6 +26,7 @@ use oneiric_ui::views::WorkspaceView;
 pub use oneiric_ui::test_support::{click, composer_text, status_label};
 
 use crate::AppView;
+use crate::preferences::Preferences;
 
 /// A real daemon (server, engine, SQLite store) on its own runtime.
 pub struct Daemon {
@@ -82,11 +83,14 @@ pub fn open_app<'a>(
     (view, cx)
 }
 
-/// [`open_app`], returning the root view itself.
+/// [`open_app`], returning the root view itself. The app keeps its client
+/// preferences in the daemon's temporary config directory, so a test never
+/// touches a real one.
 pub fn open_root<'a>(
     cx: &'a mut TestAppContext,
     daemon: &Daemon,
 ) -> (Entity<AppView>, &'a mut VisualTestContext) {
+    let config_dir = daemon.settings_file().parent().unwrap().to_path_buf();
     // The connection thread wakes GPUI tasks from outside the test scheduler.
     cx.executor().allow_parking();
     cx.update(oneiric_ui::init).unwrap();
@@ -95,7 +99,8 @@ pub fn open_root<'a>(
     let connection = crate::connection::start(daemon.url()).unwrap();
     let mut root = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let app = cx.new(|cx| AppView::new(connection, window, cx));
+        let preferences = Preferences::load(&config_dir);
+        let app = cx.new(|cx| AppView::new(connection, preferences, window, cx));
         root = Some(app.clone());
         Root::new(app, window, cx)
     });

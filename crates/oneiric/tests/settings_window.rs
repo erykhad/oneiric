@@ -2,7 +2,9 @@
 //! real in-process daemon (see `click_through.rs`): it opens from the
 //! account menu and from `Ctrl+,`, shows the daemon's
 //! settings, writes a change into the daemon's `settings.json`, resets one,
-//! and closes with Esc, or with the main window.
+//! and closes with Esc, or with the main window. Its theme is the app's
+//! own: chosen there, it applies to every window and is kept in the app's
+//! preferences for the next start.
 
 // Integration tests may start a real daemon (clippy.toml, disallowed-types).
 #![allow(clippy::disallowed_types)]
@@ -14,9 +16,14 @@ use std::time::{Duration, Instant};
 use gpui::{TestAppContext, VisualTestContext};
 use oneiric::AppView;
 use oneiric::app::OPEN_SETTINGS_KEY;
+use oneiric::preferences::FILE_NAME;
 use oneiric::test_support::{Daemon, click, open_root, wait_for_app};
 use oneiric_protocol::settings::LogLevel;
 use oneiric_ui::elements::selector;
+use oneiric_ui::theme::{self, ActiveColors as _};
+use oneiric_ui::view_model::ThemeId;
+use oneiric_ui::view_model::settings::{SectionId, SettingsChange, THEME_KEY};
+use oneiric_ui::views::settings::{SettingsEvent, SettingsView};
 
 /// The level the settings window shows as selected, if any.
 fn shown_level(app: &AppView, cx: &gpui::App) -> Option<LogLevel> {
@@ -155,4 +162,114 @@ fn closing_the_main_window_closes_settings_too(cx: &mut TestAppContext) {
     cx.update(|window, _| window.remove_window());
     cx.run_until_parked();
     assert!(!cx.windows().contains(&settings));
+}
+
+/// The app's client preferences file, in the daemon's temporary config
+/// directory (see `open_root`).
+fn preferences_file(daemon: &Daemon) -> std::path::PathBuf {
+    daemon.settings_file().with_file_name(FILE_NAME)
+}
+
+/// Open the settings on Appearance and choose `theme` there.
+fn choose_theme(cx: &mut VisualTestContext, app: &gpui::Entity<AppView>, theme: ThemeId) {
+    cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
+    let mut settings = settings_window(cx, app);
+    click(
+        &mut settings,
+        leak(selector::settings_section(SectionId::Appearance.as_str())),
+    );
+    click(
+        &mut settings,
+        leak(selector::settings_choice(THEME_KEY, theme.id())),
+    );
+}
+
+#[gpui::test]
+fn choosing_a_theme_applies_it_and_keeps_it(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let (app, cx) = open_root(cx, &daemon);
+    choose_theme(cx, &app, ThemeId::TokyoNight);
+
+    wait_for_app(cx, &app, "the theme", |_, cx| {
+        theme::active_theme(cx) == ThemeId::TokyoNight
+    });
+    cx.update(|_, cx| {
+        let tokyo = theme::colors_of(ThemeId::TokyoNight, cx).background;
+        assert_eq!(cx.colors().background, tokyo);
+    });
+    // The save runs on the app's executor: wait while it runs.
+    let file = preferences_file(&daemon);
+    wait_for_app(cx, &app, "the theme to be kept", |_, _| {
+        std::fs::read_to_string(&file).is_ok_and(|text| text.contains("\"tokyo-night\""))
+    });
+    cx.update(|_, cx| assert_eq!(app.read(cx).settings().read(cx).theme_notice(), None));
+}
+
+/// A preferences file the app cannot read is the person's to fix: the
+/// theme still applies, the window says why it was not kept, and the file
+/// is left as it was.
+#[gpui::test]
+fn a_theme_that_cannot_be_kept_still_applies_and_says_why(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let file = preferences_file(&daemon);
+    std::fs::write(&file, "{ broken").unwrap();
+    let (app, cx) = open_root(cx, &daemon);
+    choose_theme(cx, &app, ThemeId::Graphite);
+
+    wait_for_app(cx, &app, "the notice", |app, cx| {
+        theme::active_theme(cx) == ThemeId::Graphite
+            && app
+                .settings()
+                .read(cx)
+                .theme_notice()
+                .is_some_and(|notice| notice.contains("not valid JSON"))
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ broken");
+}
+
+#[gpui::test]
+fn the_app_starts_in_the_theme_it_kept(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    std::fs::write(preferences_file(&daemon), r#"{ "theme": "everforest" }"#).unwrap();
+    let (_, cx) = open_root(cx, &daemon);
+    cx.update(|_, cx| assert_eq!(theme::active_theme(cx), ThemeId::Everforest));
+}
+
+/// Closing the main window drops the app's view; a save it started just
+/// before still runs, and quitting waits for it.
+#[gpui::test]
+fn a_theme_chosen_just_before_closing_is_kept(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let (app, cx) = open_root(cx, &daemon);
+    cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
+    settings_window(cx, &app);
+    let handle = cx.update(|_, cx| app.read(cx).settings_window()).unwrap();
+    let view = cx.update(|_, cx| {
+        handle
+            .update(cx, |root, _, _| root.view().clone())
+            .unwrap()
+            .downcast::<SettingsView>()
+            .unwrap()
+    });
+    // Ask for the theme, then close the main window before anything else
+    // runs: a click would let the save finish first.
+    cx.update(|_, cx| {
+        view.update(cx, |_, cx| {
+            cx.emit(SettingsEvent::Change(SettingsChange::Theme(ThemeId::Delta)));
+        });
+    });
+    drop(app);
+    cx.update(|window, _| window.remove_window());
+
+    let file = preferences_file(&daemon);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        if text.contains("\"delta\"") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not kept: {text:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

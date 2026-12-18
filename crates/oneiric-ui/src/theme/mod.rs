@@ -4,21 +4,25 @@
 //!
 //! - gpui-component's [`Theme`] (read with `cx.theme()`) holds the base
 //!   colours its primitives draw with, and the UI and code font families.
-//!   It loads from the `colors`, `highlight` and `font` keys of
+//!   It loads from the `colors`, `highlight` and `font` keys of a theme in
 //!   `assets/themes/oneiric.json`, in gpui-component's own theme format.
 //! - [`OneiricColors`] (read with [`ActiveColors::colors`], `cx.colors()`)
 //!   holds the rest of the design system's tokens, by the design system's
 //!   names: surfaces, text tones, state and diff colours, agent colours. It
 //!   loads from the `oneiric` section of the same theme in the same file.
 //!
-//! [`init`] registers the bundled fonts and sets both token sources from one
-//! parse of the file. Components take a [`Color`] and the size enums, never
-//! an `Hsla` or pixels; nothing outside this module writes a colour literal
-//! (a test in `tests/` enforces it).
+//! The file holds one theme per [`ThemeId`]: the same tokens in each of the
+//! design canvas's palettes. [`init`] registers the bundled fonts, parses
+//! every theme once and applies the default; [`set_theme`] applies another,
+//! to both token sources at once, and redraws every window. Components take
+//! a [`Color`] and the size enums, never an `Hsla` or pixels, and read the
+//! tokens as they render, so nothing holds a colour across a switch;
+//! nothing outside this module writes a colour literal (a test in `tests/`
+//! enforces it).
 //!
-//! oneiric is dark-only: there is one theme. gpui-component keeps a light
+//! oneiric is dark-only: every theme is dark. gpui-component keeps a light
 //! and a dark slot and switches between them on [`Theme::change`]; both
-//! slots hold the oneiric theme, so no switch can bring in another palette.
+//! slots hold the active theme, so no switch can bring in another palette.
 
 mod color;
 mod elevation;
@@ -40,14 +44,11 @@ use gpui_component::{Theme, ThemeConfig};
 use serde::Deserialize;
 
 use crate::assets::Assets;
-use crate::view_model::{AgentKind, Tone};
+use crate::view_model::{AgentKind, ThemeId, Tone};
 
 /// The bundled theme file, in [`Assets`]: a gpui-component theme set whose
-/// theme also carries an `oneiric` section.
+/// themes also carry an `oneiric` section, one theme per [`ThemeId`].
 const THEME_PATH: &str = "themes/oneiric.json";
-
-/// The name of the one theme in [`THEME_PATH`].
-const THEME_NAME: &str = "Oneiric";
 
 /// Why the theme could not be loaded. Each is a bug in what is bundled.
 #[derive(Debug, thiserror::Error)]
@@ -56,8 +57,8 @@ pub enum ThemeError {
     Unreadable(#[source] anyhow::Error),
     #[error("the bundled theme file is invalid")]
     Invalid(#[from] serde_json::Error),
-    #[error("the bundled theme file has no theme named {THEME_NAME:?}")]
-    Missing,
+    #[error("the bundled theme file has no theme named {0:?}")]
+    Missing(&'static str),
     #[error("the bundled fonts could not be registered")]
     Fonts(#[source] anyhow::Error),
 }
@@ -289,14 +290,40 @@ struct ThemeEntry {
     oneiric: OneiricColors,
 }
 
-/// The bundled theme, parsed once: gpui-component's part and ours.
-fn bundled() -> Result<(ThemeConfig, OneiricColors), ThemeError> {
+/// One bundled theme, parsed: gpui-component's part and ours.
+struct Bundled {
+    config: Rc<ThemeConfig>,
+    colors: OneiricColors,
+}
+
+/// Every bundled theme, indexed by [`ThemeId`], and the one applied.
+struct Themes {
+    themes: Vec<Bundled>,
+    active: ThemeId,
+}
+
+impl Global for Themes {}
+
+/// Every bundled theme, parsed once, in [`ThemeId::ALL`] order. A theme in
+/// the file that is no [`ThemeId`] is ignored (a test keeps there being
+/// none).
+fn bundled() -> Result<Vec<Bundled>, ThemeError> {
     let file: ThemeFile = serde_json::from_slice(&theme_file()?)?;
-    file.themes
+    let mut entries = file.themes;
+    ThemeId::ALL
         .into_iter()
-        .find(|theme| theme.config.name == THEME_NAME)
-        .map(|theme| (theme.config, theme.oneiric))
-        .ok_or(ThemeError::Missing)
+        .map(|id| {
+            let at = entries
+                .iter()
+                .position(|theme| theme.config.name == id.name())
+                .ok_or(ThemeError::Missing(id.name()))?;
+            let entry = entries.swap_remove(at);
+            Ok(Bundled {
+                config: Rc::new(entry.config),
+                colors: entry.oneiric,
+            })
+        })
+        .collect()
 }
 
 /// The bundled theme file's bytes.
@@ -307,19 +334,50 @@ fn theme_file() -> Result<std::borrow::Cow<'static, [u8]>, ThemeError> {
         .map_err(ThemeError::Unreadable)
 }
 
-/// Register the bundled fonts and load the oneiric theme into both token
-/// sources. Call once, after `gpui_component::init`.
+/// Register the bundled fonts, parse every bundled theme and apply the
+/// default ([`ThemeId::default`]) to both token sources. Call once, after
+/// `gpui_component::init`.
 pub fn init(cx: &mut App) -> Result<(), ThemeError> {
     Assets.load_fonts(cx).map_err(ThemeError::Fonts)?;
-    let (config, colors) = bundled()?;
-    let config = Rc::new(config);
+    let themes = bundled()?;
+    let active = ThemeId::default();
+    cx.set_global(Themes { themes, active });
+    apply(active, cx);
+    Ok(())
+}
+
+/// Apply the theme `id` to both token sources and redraw every window;
+/// nothing happens if it is already applied. Call after [`init`].
+pub fn set_theme(id: ThemeId, cx: &mut App) {
+    if active_theme(cx) == id {
+        return;
+    }
+    cx.global_mut::<Themes>().active = id;
+    apply(id, cx);
+}
+
+/// The theme applied now.
+pub fn active_theme(cx: &App) -> ThemeId {
+    cx.global::<Themes>().active
+}
+
+/// The design system's tokens in the theme `id`, applied or not: what a
+/// preview of it draws with.
+pub fn colors_of(id: ThemeId, cx: &App) -> &OneiricColors {
+    &cx.global::<Themes>().themes[id as usize].colors
+}
+
+/// Put the theme `id` into both token sources. `Theme::update` redraws
+/// every window, after ours are in place.
+fn apply(id: ThemeId, cx: &mut App) {
+    let Bundled { config, colors } = &cx.global::<Themes>().themes[id as usize];
+    let (config, colors) = (config.clone(), colors.clone());
     cx.set_global(colors);
     Theme::update(cx, |theme| {
         // Dark only: the light slot holds the same theme (see the module docs).
         theme.light_theme = config.clone();
         theme.apply_config(&config);
     });
-    Ok(())
 }
 
 /// `color` as `#rrggbb`, or `#rrggbbaa` when it is not opaque.
@@ -334,10 +392,16 @@ pub(crate) fn hex(color: Hsla) -> String {
     }
 }
 
-/// The bundled oneiric tokens, for tests.
+/// The default theme's tokens, for tests.
 #[cfg(test)]
 pub(crate) fn bundled_colors() -> OneiricColors {
-    bundled().unwrap().1
+    bundled_colors_of(ThemeId::default())
+}
+
+/// The tokens of the bundled theme `id`, for tests.
+#[cfg(test)]
+pub(crate) fn bundled_colors_of(id: ThemeId) -> OneiricColors {
+    bundled().unwrap().swap_remove(id as usize).colors
 }
 
 #[cfg(test)]
@@ -347,12 +411,57 @@ mod tests {
 
     use super::*;
 
+    /// Run `check` with each bundled theme applied in turn, after `init`.
+    fn with_every_theme(cx: &mut TestAppContext, check: impl Fn(ThemeId, &mut App)) {
+        cx.update(|cx| {
+            crate::init(cx).unwrap();
+            for id in ThemeId::ALL {
+                set_theme(id, cx);
+                check(id, cx);
+            }
+        });
+    }
+
     #[test]
     fn the_bundled_theme_has_every_token() {
         // Deserialising fails on a missing or unknown token.
         let colors = bundled_colors();
         assert_eq!(hex(colors.background), "#292c3c");
         assert_eq!(hex(colors.scrim), "#11111b9e");
+    }
+
+    /// The file holds a theme for every [`ThemeId`] and nothing else.
+    #[test]
+    fn the_theme_file_holds_exactly_the_theme_ids() {
+        let file: serde_json::Value = serde_json::from_slice(&theme_file().unwrap()).unwrap();
+        let mut names: Vec<&str> = file["themes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|theme| theme["name"].as_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        let mut expected = ThemeId::ALL.map(ThemeId::name);
+        expected.sort_unstable();
+        assert_eq!(names, expected);
+    }
+
+    /// A value from each of the canvas's palette boards (Delta's from its
+    /// Page 1 token sheet), so a mix-up of themes shows.
+    #[test]
+    fn each_theme_has_its_canvas_palette() {
+        let mantle = [
+            (ThemeId::CatppuccinFrappe, "#292c3c"),
+            (ThemeId::CatppuccinMocha, "#181825"),
+            (ThemeId::Graphite, "#1b1b1e"),
+            (ThemeId::RosePine, "#191724"),
+            (ThemeId::Everforest, "#232a2e"),
+            (ThemeId::TokyoNight, "#1a1b26"),
+            (ThemeId::Delta, "#1f2023"),
+        ];
+        for (id, background) in mantle {
+            assert_eq!(hex(bundled_colors_of(id).background), background, "{id:?}");
+        }
     }
 
     /// Hover is two tokens, as the design canvas draws it: rows, ghost
@@ -362,9 +471,16 @@ mod tests {
     fn hover_tokens_are_the_canvas_values() {
         let colors = bundled_colors();
         assert_eq!(hex(colors.element_selected), "#35394b");
-        assert_eq!(colors.ghost_element_hover, colors.element_selected);
-        assert_eq!(colors.option_highlighted, colors.element_selected);
         assert_eq!(hex(colors.element_hover), "#383c52");
+        for id in ThemeId::ALL {
+            let colors = bundled_colors_of(id);
+            assert_eq!(
+                colors.ghost_element_hover, colors.element_selected,
+                "{id:?}"
+            );
+            assert_eq!(colors.option_highlighted, colors.element_selected, "{id:?}");
+            assert_ne!(colors.element_hover, colors.element_selected, "{id:?}");
+        }
     }
 
     #[test]
@@ -410,25 +526,42 @@ mod tests {
             crate::init(cx).unwrap();
             let theme = cx.theme();
             assert!(theme.is_dark());
-            assert_eq!(theme.theme_name().as_ref(), THEME_NAME);
+            assert_eq!(theme.theme_name().as_ref(), ThemeId::default().name());
             assert_eq!(theme.font_family.as_ref(), "IBM Plex Sans");
             assert_eq!(theme.mono_font_family.as_ref(), "Lilex");
             assert_eq!(cx.colors(), &bundled_colors());
+            assert_eq!(active_theme(cx), ThemeId::default());
+        });
+    }
+
+    /// Switching applies the theme to both token sources, and changes
+    /// nothing but colours.
+    #[gpui::test]
+    fn set_theme_applies_both_token_sources(cx: &mut TestAppContext) {
+        with_every_theme(cx, |id, cx| {
+            let theme = cx.theme();
+            assert!(theme.is_dark(), "{id:?}");
+            assert_eq!(theme.theme_name().as_ref(), id.name());
+            assert_eq!(theme.font_family.as_ref(), "IBM Plex Sans", "{id:?}");
+            assert_eq!(theme.mono_font_family.as_ref(), "Lilex", "{id:?}");
+            assert_eq!(hex(theme.background), hex(cx.colors().background), "{id:?}");
+            assert_eq!(cx.colors(), &bundled_colors_of(id), "{id:?}");
+            assert_eq!(cx.colors(), colors_of(id, cx), "{id:?}");
+            assert_eq!(active_theme(cx), id);
         });
     }
 
     /// Asking gpui-component for light mode (as `Theme::change` and
-    /// `Theme::sync_system_appearance` do) still yields the oneiric theme.
+    /// `Theme::sync_system_appearance` do) still yields the theme applied.
     #[gpui::test]
     fn the_app_stays_dark_when_asked_for_light_mode(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            crate::init(cx).unwrap();
+        with_every_theme(cx, |id, cx| {
             let background = cx.theme().background;
             Theme::change(ThemeMode::Light, None, cx);
             let theme = cx.theme();
-            assert!(theme.is_dark());
-            assert_eq!(theme.theme_name().as_ref(), THEME_NAME);
-            assert_eq!(theme.background, background);
+            assert!(theme.is_dark(), "{id:?}");
+            assert_eq!(theme.theme_name().as_ref(), id.name());
+            assert_eq!(theme.background, background, "{id:?}");
         });
     }
 
@@ -437,8 +570,7 @@ mod tests {
     /// slots. So `primary` is `switch_on` and the button slots stay neutral.
     #[gpui::test]
     fn switches_are_on_in_switch_on_and_filled_buttons_stay_neutral(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            crate::init(cx).unwrap();
+        with_every_theme(cx, |id, cx| {
             let (theme, colors) = (cx.theme(), cx.colors());
             assert_eq!(hex(theme.tokens.primary.color), hex(colors.switch_on));
             let button = [
@@ -464,7 +596,7 @@ mod tests {
                 ),
             ];
             for (name, theirs, ours) in button {
-                assert_eq!(hex(theirs), hex(ours), "{name}");
+                assert_eq!(hex(theirs), hex(ours), "{id:?} {name}");
             }
         });
     }
@@ -473,8 +605,7 @@ mod tests {
     /// must say what the `oneiric` section says.
     #[gpui::test]
     fn gpui_components_colours_agree_with_the_oneiric_tokens(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            crate::init(cx).unwrap();
+        with_every_theme(cx, |id, cx| {
             let (theme, colors) = (cx.theme(), cx.colors());
             let pairs = [
                 ("background", theme.background, colors.background),
@@ -552,7 +683,7 @@ mod tests {
                 .filter(|(_, theirs, ours)| theirs != ours)
                 .map(|(name, theirs, ours)| format!("{name}: {} != {}", hex(*theirs), hex(*ours)))
                 .collect();
-            assert!(mismatches.is_empty(), "{mismatches:#?}");
+            assert!(mismatches.is_empty(), "{id:?}: {mismatches:#?}");
         });
     }
 
@@ -563,8 +694,20 @@ mod tests {
     #[test]
     fn the_highlight_section_agrees_with_the_oneiric_tokens() {
         let file: serde_json::Value = serde_json::from_slice(&theme_file().unwrap()).unwrap();
-        let highlight = &file["themes"][0]["highlight"];
-        let c = bundled_colors();
+        for id in ThemeId::ALL {
+            let theme = file["themes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|theme| theme["name"] == id.name())
+                .unwrap();
+            let wrong = highlight_mismatches(&theme["highlight"], &bundled_colors_of(id));
+            assert!(wrong.is_empty(), "{id:?}: {wrong:#?}");
+        }
+    }
+
+    /// Where `highlight` says other than the tokens `c`.
+    fn highlight_mismatches(highlight: &serde_json::Value, c: &OneiricColors) -> Vec<String> {
         let pairs = [
             ("created", c.added),
             ("deleted", c.deleted),
@@ -581,12 +724,11 @@ mod tests {
             ("editor.foreground", c.text_code),
             ("editor.line_number", c.text_gutter),
         ];
-        let wrong: Vec<_> = pairs
+        pairs
             .iter()
             .filter(|(key, ours)| highlight[key].as_str() != Some(hex(*ours).as_str()))
             .map(|(key, ours)| format!("{key}: {} != {}", highlight[key], hex(*ours)))
-            .collect();
-        assert!(wrong.is_empty(), "{wrong:#?}");
+            .collect()
     }
 
     /// gpui-component caps the fill of a selected list or table row at 20%
@@ -595,16 +737,23 @@ mod tests {
     /// its List, Tree, Command and Table look like ours.
     #[gpui::test]
     fn capped_selection_fills_blend_to_element_selected(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            crate::init(cx).unwrap();
+        with_every_theme(cx, |id, cx| {
             let (theme, colors) = (cx.theme(), cx.colors());
             for (name, fill) in [
                 ("list.active", theme.list_active),
                 ("table.active", theme.table_active),
             ] {
-                assert!(fill.a <= 0.2, "{name} is {}, past the cap", hex(fill));
+                assert!(
+                    fill.a <= 0.2,
+                    "{id:?} {name} is {}, past the cap",
+                    hex(fill)
+                );
                 let seen = Rgba::from(theme.background).blend(Rgba::from(fill));
-                assert_eq!(hex(seen.into()), hex(colors.element_selected), "{name}");
+                assert_eq!(
+                    hex(seen.into()),
+                    hex(colors.element_selected),
+                    "{id:?} {name}"
+                );
             }
         });
     }
@@ -677,12 +826,21 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// Text that must be read passes WCAG AA (4.5:1) where it is drawn.
-    /// Placeholders, hints and line numbers (overlay1) do not, by design:
-    /// they never say something nothing else says.
+    /// Text that must be read passes WCAG AA (4.5:1) where it is drawn, in
+    /// every theme. Placeholders, hints and line numbers (overlay1) do not,
+    /// by design: they never say something nothing else says.
     #[test]
     fn readable_text_passes_aa_on_its_surface() {
-        let c = bundled_colors();
+        for id in ThemeId::ALL {
+            for (name, ratio) in readable_text_contrast(&bundled_colors_of(id)) {
+                assert!(ratio >= 4.5, "{id:?} {name}: {ratio:.2}");
+            }
+        }
+    }
+
+    /// Each pair of text that must be read and its surface, with its
+    /// contrast ratio in the tokens `c`.
+    fn readable_text_contrast(c: &OneiricColors) -> Vec<(&'static str, f32)> {
         let pairs = [
             (
                 "text_on_filled on danger_filled",
@@ -709,9 +867,9 @@ mod tests {
             ),
             ("text_muted on background", c.text_muted, c.background),
         ];
-        for (name, text, surface) in pairs {
-            let ratio = contrast(text, surface);
-            assert!(ratio >= 4.5, "{name}: {ratio:.2}");
-        }
+        pairs
+            .into_iter()
+            .map(|(name, text, surface)| (name, contrast(text, surface)))
+            .collect()
     }
 }

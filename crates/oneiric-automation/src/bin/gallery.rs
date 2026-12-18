@@ -9,7 +9,7 @@
 //!             composer-in-project,
 //!             composer-typed, composer-rejected, composer-not-sent,
 //!             settings, settings-modified, settings-overridden, settings-problems,
-//!             settings-disconnected, settings-search,
+//!             settings-disconnected, settings-search, settings-appearance,
 //!             tokens
 //! ```
 //!
@@ -28,7 +28,9 @@ use gpui::{
 use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
 use oneiric_protocol::{ProjectId, ThreadId, WireProject};
-use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingsModel};
+use oneiric_ui::view_model::settings::{
+    ClientPreferences, SETTINGS_CHANGED, SectionId, SettingsChange, SettingsModel,
+};
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, Group, Target, WorkspaceModel};
 use oneiric_ui::views::WorkspaceView;
 use oneiric_ui::views::settings::{SETTINGS_WINDOW, SettingsView};
@@ -41,7 +43,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           composer-in-project, composer-typed, \
                           composer-rejected, composer-not-sent, \
                           settings, settings-modified, settings-overridden, settings-problems, \
-                          settings-disconnected, settings-search, tokens";
+                          settings-disconnected, settings-search, settings-appearance, tokens";
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
@@ -56,8 +58,9 @@ enum Component {
     Deleting(Box<WorkspaceModel>, Target),
     /// The workspace over a model, with the command palette open.
     Palette(Box<WorkspaceModel>),
-    /// The settings window over a model, with text in its search box.
-    Settings(Box<SettingsModel>, &'static str),
+    /// The settings window over a model, with text in its search box, on
+    /// a section (`None`: the one it opens on).
+    Settings(Box<SettingsModel>, &'static str, Option<SectionId>),
     /// A preview function's sheet.
     Preview(PreviewFn),
 }
@@ -68,13 +71,19 @@ fn component(name: &str) -> Option<Component> {
         "settings-search" => Some(Component::Settings(
             Box::new(SettingsModel::fixture(LogLevel::Info)),
             "level",
+            None,
+        )),
+        "settings-appearance" => Some(Component::Settings(
+            Box::new(SettingsModel::fixture(LogLevel::Info)),
+            "",
+            Some(SectionId::Appearance),
         )),
         "settings"
         | "settings-modified"
         | "settings-overridden"
         | "settings-problems"
         | "settings-disconnected" => {
-            settings_fixture(name).map(|model| Component::Settings(Box::new(model), ""))
+            settings_fixture(name).map(|model| Component::Settings(Box::new(model), "", None))
         }
         "project-renaming" => Some(Component::Renaming(
             Box::new(WorkspaceModel::fixture_with_projects()),
@@ -135,7 +144,9 @@ fn settings_fixture(component: &str) -> Option<SettingsModel> {
                 |status| status.problems.push(problem.into()),
                 Vec::new(),
             );
-            if let Some((id, _)) = model.choose("log.level", "debug") {
+            if let Some(SettingsChange::Write { id, .. }) =
+                model.choose("log.level", "debug", ClientPreferences::default())
+            {
                 let rejected = CommandOutcome::Rejected(SETTINGS_CHANGED.into());
                 model.write_outcome(id, rejected);
             }
@@ -313,10 +324,13 @@ fn main() {
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }
-                        Component::Settings(model, query) => {
+                        Component::Settings(model, query, section) => {
                             let model = cx.new(|_| *model);
                             let view = cx.new(|cx| {
                                 let mut view = SettingsView::new(model, window, cx);
+                                if let Some(section) = section {
+                                    view.select(section, window, cx);
+                                }
                                 view.set_query(query, window, cx);
                                 view
                             });

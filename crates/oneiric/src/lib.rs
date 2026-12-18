@@ -6,6 +6,8 @@
 //! - [`app`]: the root view, [`AppView`]: the workspace wired to a
 //!   connection.
 //! - [`logging`]: where log records (ours and GPUI's) go.
+//! - [`preferences`]: what the app keeps on this device itself (the theme),
+//!   apart from the daemon's settings.
 //! - [`run`]: open the app. The `oneiric` binary calls it with a no-op hook;
 //!   the dev-only `oneiric-dev` (crate `oneiric-automation`) passes a hook that
 //!   starts its MCP control surface. Nothing dev-only lives in this crate.
@@ -23,6 +25,7 @@ use gpui_component::Root;
 pub mod app;
 pub mod connection;
 pub mod logging;
+pub mod preferences;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
@@ -44,15 +47,18 @@ pub enum RunError {
 }
 
 /// Run the desktop app until its window closes: start the connection thread
-/// to `daemon`, open the window with an [`AppView`] at its root, and call
-/// `on_window_open` once with the window and that view. Fails if the
-/// connection thread cannot start or the UI cannot initialise (then no
-/// window opens).
+/// to `daemon`, read this app's preferences from the local config directory
+/// (`oneiric_install::default_local_config_dir`: the per-user one when installed,
+/// `.dev` in a development build), open the window with an [`AppView`] at
+/// its root, and call `on_window_open` once with the window and that view.
+/// Fails if the connection thread cannot start or the UI cannot initialise
+/// (then no window opens).
 pub fn run(
     daemon: String,
     on_window_open: impl FnOnce(&mut Window, Entity<AppView>, &mut App) + 'static,
 ) -> Result<(), RunError> {
     let connection = connection::start(daemon)?;
+    let preferences = preferences::Preferences::load(&oneiric_install::default_local_config_dir());
     // The UI's init runs inside GPUI's event loop; its error comes out here.
     let init_error = Rc::new(RefCell::new(None));
     let init_error_in_loop = init_error.clone();
@@ -81,7 +87,7 @@ pub fn run(
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let app = cx.new(|cx| AppView::new(connection, window, cx));
+                    let app = cx.new(|cx| AppView::new(connection, preferences, window, cx));
                     on_window_open(window, app.clone(), cx);
                     cx.new(|cx| Root::new(app, window, cx))
                 },

@@ -119,5 +119,7 @@
   leaves it.
 - **User setting**: a setting whose scope is `user`: a personal preference
   that may later sync between daemons.
-- **Client preference**: a per-device choice a client keeps itself (window
-  layout, font size, keybindings); not a setting.
+- **Client preference**: a per-device choice a client keeps itself (the
+  theme, window layout, font size, keybindings); not a setting. The desktop
+  app keeps its own in `desktop.json`, in the per-user config directory
+  that stays on the machine.

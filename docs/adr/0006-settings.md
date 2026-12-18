@@ -75,7 +75,11 @@ edit. Warp went the other way and moved to a file as the source of truth.
   setting is a personal preference that may later sync between daemons.
 - **Client preferences stay on the client.** Window layout, per-device font
   size and appearance, and keybindings (a separate desktop `keymap.json`) are
-  not daemon settings.
+  not daemon settings. The desktop app keeps its own in `desktop.json` in the
+  per-user config directory that stays on the machine
+  (`%LOCALAPPDATA%\oneiric` on Windows, which a roaming profile does not
+  carry; `.dev` in a development build). Only the app reads and writes it.
+  (Added 2026-12-18, when the theme became the first client preference.)
 - **No secrets in the file.** The daemon keeps credentials in the OS
   credential store.
 

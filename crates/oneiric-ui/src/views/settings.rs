@@ -4,37 +4,37 @@
 //!
 //! The view holds what is local to the window (the search text and the
 //! selected section); the daemon's settings live in a [`SettingsModel`]
-//! entity its owner keeps, so the window opens up to date.
+//! entity its owner keeps, so the window opens up to date. The owner also
+//! applies and keeps this app's client preferences (the theme), as the
+//! window asks. What a click asks for comes from the model
+//! ([`SettingsChange`]); the view only passes it on.
 
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
     KeyBinding, ParentElement, Pixels, Render, Role, SharedString, Size, Styled, Subscription,
     Window, WindowControlArea, actions, div, prelude::*, px,
 };
-use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::{Icon, Sizable as _};
 
 use crate::components::{TRAFFIC_LIGHTS, WindowCaptions};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
-    ActiveColors as _, BarHeight, ControlSize, HEADING_WEIGHT, OneiricColors, Radius, RowHeight,
-    StyledTypography as _, TextSize,
+    ActiveColors as _, BarHeight, ControlSize, HEADING_WEIGHT, IconSize, OneiricColors, Radius,
+    RowHeight, StyledTypography as _, TextSize, active_theme, colors_of,
 };
 use crate::view_model::settings::{
-    ChoiceOption, Page, Row, RowControl, SECTIONS, Scope, SectionItem, SettingWrite, SettingsModel,
+    ChoiceOption, ClientPreferences, Page, Row, RowControl, SectionId, SectionItem, SettingsChange,
+    SettingsModel, ThemeOption,
 };
 use crate::view_model::{CommandOutcome, SubmissionId};
 
 /// What the settings window asks of its owner, which sends changes to the
-/// daemon and closes the window.
+/// daemon, applies and keeps the theme, and closes the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsEvent {
-    /// Send `write`; report what became of it under `id` to the model
-    /// ([`SettingsModel::write_outcome`]).
-    Write {
-        id: SubmissionId,
-        write: SettingWrite,
-    },
+    /// Carry out a change the model made of a click.
+    Change(SettingsChange),
     /// Close the window.
     Close,
 }
@@ -76,13 +76,17 @@ pub const SETTINGS_WINDOW_MIN: Size<Pixels> = Size {
 };
 
 const SEARCH_PLACEHOLDER: &str = "Search settings";
+const CHECK_ICON: &str = "icons/check.svg";
+/// The theme cards' columns, and the height of the window each draws.
+const THEME_COLUMNS: u16 = 3;
+const THEME_PREVIEW_HEIGHT: Pixels = px(72.);
 const SIDEBAR_WIDTH: Pixels = px(232.);
 const CONTENT_WIDTH: Pixels = px(720.);
 
 pub struct SettingsView {
     model: Entity<SettingsModel>,
     search: Entity<InputState>,
-    section: &'static str,
+    section: SectionId,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -109,7 +113,7 @@ impl SettingsView {
         Self {
             model,
             search,
-            section: SECTIONS.first().map_or("", |section| section.id),
+            section: SectionId::default(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
@@ -131,28 +135,32 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn select(&mut self, section: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        self.section = section;
+    /// Show the section `id`, clearing the search, as clicking it in the
+    /// sidebar does (for gallery fixtures, like [`Self::set_query`]).
+    pub fn select(&mut self, id: SectionId, window: &mut Window, cx: &mut Context<Self>) {
+        self.section = id;
         self.set_query("", window, cx);
     }
 
     fn choose(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
-        let write = self.model.update(cx, |model, cx| {
+        let current = client_preferences(cx);
+        let change = self.model.update(cx, |model, cx| {
             cx.notify();
-            model.choose(key, value)
+            model.choose(key, value, current)
         });
-        if let Some((id, write)) = write {
-            cx.emit(SettingsEvent::Write { id, write });
+        if let Some(change) = change {
+            cx.emit(SettingsEvent::Change(change));
         }
     }
 
     fn reset(&mut self, key: &str, cx: &mut Context<Self>) {
-        let write = self.model.update(cx, |model, cx| {
+        let current = client_preferences(cx);
+        let change = self.model.update(cx, |model, cx| {
             cx.notify();
-            model.reset(key)
+            model.reset(key, current)
         });
-        if let Some((id, write)) = write {
-            cx.emit(SettingsEvent::Write { id, write });
+        if let Some(change) = change {
+            cx.emit(SettingsEvent::Change(change));
         }
     }
 
@@ -264,7 +272,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = item.id;
-        let selector = selector::settings_section(id);
+        let selector = selector::settings_section(id.as_str());
         div()
             .id(SharedString::from(selector.clone()))
             .h(RowHeight::Menu.height())
@@ -296,9 +304,9 @@ impl SettingsView {
             title,
             intro,
             problems,
+            notice,
             rows,
-        } = model.page(self.section, query);
-        let notice = model.notice().map(str::to_owned);
+        } = model.page(self.section, query, client_preferences(cx));
         let header = div()
             .flex()
             .flex_col()
@@ -352,101 +360,27 @@ impl SettingsView {
             .into_any_element()
     }
 
+    /// A row: its text and Reset, and its control: a choice beside them,
+    /// or the theme cards under them, across the row.
     fn row(&self, row: Row, colors: &OneiricColors, cx: &mut Context<Self>) -> AnyElement {
-        let key = row.def.key.clone();
-        let name = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .typography(TextSize::Ui, cx)
-                    .child(row.def.title.clone()),
-            )
-            .when(row.def.scope == Scope::Machine, |name| {
-                name.child(chip("This machine", colors, cx))
-            })
-            .when(row.modified, |name| name.child(dot(colors.accent)));
-        let about = div()
-            .flex_1()
-            .min_w(px(260.))
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .when_some(row.section, |about, section| {
-                about.child(
-                    div()
-                        .typography(TextSize::Meta, cx)
-                        .text_color(colors.text_muted)
-                        .child(section),
-                )
-            })
-            .child(name)
-            .child(
-                div()
-                    .typography(TextSize::Ui, cx)
-                    .text_color(colors.text_muted)
-                    .child(row.def.description.clone()),
-            )
-            .when_some(row.overridden.clone(), |about, overridden| {
-                about.child(
-                    div()
-                        .typography(TextSize::Meta, cx)
-                        .text_color(colors.warning)
-                        .child(overridden.clone())
-                        .tagged(Tag::new(
-                            selector::settings_overridden(&key),
-                            Role::Status,
-                            overridden,
-                        )),
-                )
-            })
-            .child(
-                div()
-                    .typography(TextSize::CodeSmall, cx)
-                    .text_color(colors.text_gutter)
-                    .child(key.clone()),
-            );
-        let control = match &row.control {
-            RowControl::Choice(options) => self.segmented(&key, options, row.enabled, colors, cx),
+        let (beside, below) = match &row.control {
+            RowControl::Choice(options) => (
+                Some(self.segmented(&row.key, options, row.enabled, colors, cx)),
+                None,
+            ),
+            RowControl::Theme(options) => (None, Some(self.themes(&row.key, options, colors, cx))),
         };
-        let reset_selector = selector::settings_reset(&key);
         let controls = div()
             .flex()
             .items_center()
             .gap_2()
-            // Shown while the file sets it, so the row does not jump while a
-            // write is on its way; it acts only when a change can be sent.
+            // Shown while it is not at its default, so the row does not jump
+            // while a write is on its way; it acts only when a change can be
+            // sent.
             .when(row.modified, |controls| {
-                let enabled = row.enabled;
-                controls.child(
-                    div()
-                        .id(SharedString::from(reset_selector.clone()))
-                        .h(ControlSize::Control.height())
-                        .px_2p5()
-                        .flex()
-                        .items_center()
-                        .rounded(Radius::Control.px())
-                        .typography(TextSize::Meta, cx)
-                        .text_color(if enabled {
-                            colors.text_muted
-                        } else {
-                            colors.text_disabled
-                        })
-                        .when(enabled, |reset| {
-                            reset
-                                .cursor_pointer()
-                                .hover(|style| {
-                                    style.bg(colors.element_selected).text_color(colors.text)
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| this.reset(&key, cx)))
-                        })
-                        .child("Reset")
-                        .tagged(Tag::new(reset_selector, Role::Button, "Reset")),
-                )
+                controls.child(self.reset_button(&row.key, row.enabled, colors, cx))
             })
-            .child(control);
+            .children(beside);
         div()
             .flex()
             .flex_wrap()
@@ -456,8 +390,114 @@ impl SettingsView {
             .py_3p5()
             .border_t_1()
             .border_color(colors.border)
-            .child(about)
+            .child(about(&row, colors, cx))
             .child(controls)
+            .when_some(below, |line, below| line.child(div().w_full().child(below)))
+            .into_any_element()
+    }
+
+    fn reset_button(
+        &self,
+        key: &str,
+        enabled: bool,
+        colors: &OneiricColors,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selector = selector::settings_reset(key);
+        let key = key.to_owned();
+        div()
+            .id(SharedString::from(selector.clone()))
+            .h(ControlSize::Control.height())
+            .px_2p5()
+            .flex()
+            .items_center()
+            .rounded(Radius::Control.px())
+            .typography(TextSize::Meta, cx)
+            .text_color(if enabled {
+                colors.text_muted
+            } else {
+                colors.text_disabled
+            })
+            .when(enabled, |reset| {
+                reset
+                    .cursor_pointer()
+                    .hover(|style| style.bg(colors.element_selected).text_color(colors.text))
+                    .on_click(cx.listener(move |this, _, _, cx| this.reset(&key, cx)))
+            })
+            .child("Reset")
+            .tagged(Tag::new(selector, Role::Button, "Reset"))
+    }
+
+    /// A card per theme, each drawing a small window in its own colours.
+    fn themes(
+        &self,
+        key: &str,
+        options: &[ThemeOption],
+        colors: &OneiricColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cards: Vec<AnyElement> = options
+            .iter()
+            .map(|option| {
+                let value = option.theme.id();
+                let selector = selector::settings_choice(key, value);
+                let key = key.to_owned();
+                let preview = theme_preview(colors_of(option.theme, cx));
+                let label = div()
+                    .h(RowHeight::Menu.height())
+                    .px_2p5()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .typography(TextSize::Ui, cx)
+                    .text_color(if option.selected {
+                        colors.text
+                    } else {
+                        colors.text_secondary
+                    })
+                    .child(div().flex_1().truncate().child(option.label))
+                    .when(option.selected, |label| {
+                        label.child(
+                            Icon::empty()
+                                .path(CHECK_ICON)
+                                .size(IconSize::XSmall.px())
+                                .text_color(colors.accent),
+                        )
+                    });
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .rounded(Radius::Block.px())
+                    .border_1()
+                    .map(|card| {
+                        if option.selected {
+                            card.border_color(colors.accent).bg(colors.element_selected)
+                        } else {
+                            card.border_color(colors.border_variant)
+                                .cursor_pointer()
+                                .hover(|style| {
+                                    style
+                                        .border_color(colors.border_strong)
+                                        .bg(colors.ghost_element_hover)
+                                })
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.choose(&key, value, cx)),
+                                )
+                        }
+                    })
+                    .child(preview)
+                    .child(label)
+                    .tagged(Tag::new(selector, Role::RadioButton, option.label))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .grid()
+            .grid_cols(THEME_COLUMNS)
+            .gap_3()
+            .children(cards)
             .into_any_element()
     }
 
@@ -513,6 +553,188 @@ impl SettingsView {
             .bg(colors.window_background)
             .children(items)
             .into_any_element()
+    }
+}
+
+/// A row's text: its section (in search results), its title with where it
+/// applies and whether it is modified, what it does, what outranks it, and
+/// its key.
+fn about(row: &Row, colors: &OneiricColors, cx: &App) -> impl IntoElement {
+    let name = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(div().typography(TextSize::Ui, cx).child(row.title.clone()))
+        .when_some(row.scope.label(), |name, label| {
+            name.child(chip(label, colors, cx))
+        })
+        .when(row.modified, |name| name.child(dot(colors.accent)));
+    div()
+        .flex_1()
+        .min_w(px(260.))
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .when_some(row.section, |about, section| {
+            about.child(
+                div()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.text_muted)
+                    .child(section),
+            )
+        })
+        .child(name)
+        .child(
+            div()
+                .typography(TextSize::Ui, cx)
+                .text_color(colors.text_muted)
+                .child(row.description.clone()),
+        )
+        .when_some(row.overridden.clone(), |about, overridden| {
+            about.child(
+                div()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.warning)
+                    .child(overridden.clone())
+                    .tagged(Tag::new(
+                        selector::settings_overridden(&row.key),
+                        Role::Status,
+                        overridden,
+                    )),
+            )
+        })
+        .child(
+            div()
+                .typography(TextSize::CodeSmall, cx)
+                .text_color(colors.text_gutter)
+                .child(row.key.clone()),
+        )
+}
+
+/// The drawing inside a theme card: the app's window at a small scale, so
+/// its sizes are its own, not the design system's.
+mod preview {
+    use gpui::{Pixels, px};
+
+    /// The title bar's height.
+    pub(super) const TITLE_BAR: Pixels = px(8.);
+    pub(super) const SIDEBAR_WIDTH: Pixels = px(52.);
+    /// Space around and between the lines in a pane.
+    pub(super) const PADDING: Pixels = px(6.);
+    pub(super) const GAP: Pixels = px(5.);
+    /// A line of text, drawn as a bar.
+    pub(super) const LINE: Pixels = px(4.);
+    /// The selected row around a sidebar line, and the padding inside it.
+    pub(super) const ROW: Pixels = px(10.);
+    pub(super) const ROW_INSET: Pixels = px(3.);
+    /// The raised input box in the pane.
+    pub(super) const INPUT: Pixels = px(14.);
+    pub(super) const INPUT_INSET: Pixels = px(4.);
+    /// A dot of a state colour, and the space between dots.
+    pub(super) const DOT: Pixels = px(6.);
+    pub(super) const DOT_GAP: Pixels = px(4.);
+}
+
+/// A window drawn small in the tokens `theme`: a title bar, a sidebar with
+/// a selected row, and a pane with text, a raised box and the state
+/// colours. It draws another theme than the one applied, so it takes that
+/// theme's colours as they are rather than as [`crate::theme::Color`] roles,
+/// which resolve against the applied one.
+fn theme_preview(theme: &OneiricColors) -> impl IntoElement {
+    let line = |color: Hsla, width: f32| {
+        div()
+            .h(preview::LINE)
+            .w(gpui::relative(width))
+            .rounded(Radius::Full.px())
+            .bg(color)
+    };
+    let sidebar = div()
+        .w(preview::SIDEBAR_WIDTH)
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(preview::GAP)
+        .p(preview::PADDING)
+        .bg(theme.background)
+        .border_r_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .h(preview::ROW)
+                .px(preview::ROW_INSET)
+                .flex()
+                .items_center()
+                .rounded(Radius::Control.px())
+                .bg(theme.element_selected)
+                .child(line(theme.text, 0.8)),
+        )
+        .child(
+            div()
+                .px(preview::ROW_INSET)
+                .child(line(theme.text_muted, 0.6)),
+        )
+        .child(
+            div()
+                .px(preview::ROW_INSET)
+                .child(line(theme.text_muted, 0.7)),
+        );
+    let states = div().flex().gap(preview::DOT_GAP).children(
+        [
+            theme.accent,
+            theme.success,
+            theme.warning,
+            theme.error,
+            theme.merged,
+        ]
+        .map(|color| {
+            div()
+                .size(preview::DOT)
+                .rounded(Radius::Full.px())
+                .bg(color)
+        }),
+    );
+    let pane = div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap(preview::GAP)
+        .p(preview::PADDING)
+        .bg(theme.background)
+        .child(line(theme.text, 0.7))
+        .child(line(theme.text_muted, 0.5))
+        .child(
+            div()
+                .h(preview::INPUT)
+                .px(preview::INPUT_INSET)
+                .flex()
+                .items_center()
+                .rounded(Radius::Control.px())
+                .bg(theme.surface_raised)
+                .border_1()
+                .border_color(theme.border_variant)
+                .child(line(theme.text_placeholder, 0.4)),
+        )
+        .child(states);
+    div()
+        .h(THEME_PREVIEW_HEIGHT)
+        .flex()
+        .flex_col()
+        .bg(theme.window_background)
+        .child(
+            div()
+                .h(preview::TITLE_BAR)
+                .flex_none()
+                .border_b_1()
+                .border_color(theme.border),
+        )
+        .child(div().flex_1().min_h_0().flex().child(sidebar).child(pane))
+}
+
+/// The client preferences in effect: the app holds them, not the model.
+fn client_preferences(cx: &App) -> ClientPreferences {
+    ClientPreferences {
+        theme: active_theme(cx),
     }
 }
 
