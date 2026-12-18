@@ -66,22 +66,30 @@ worktree. Zed falls back to the home folder when a thread has no project
   down, and reopened with `--resume <session id>`, Claude's provider
   session. Idle means Claude reports `session_state_changed: idle` and no
   background task is running: a `result` alone is not enough, because a
-  background subagent that finishes later starts a turn of its own. A
-  long-lived effect, run by the provider's executor, owns the process
-  (the outbox and effect worker of ADR 0003). Each
-  message from it becomes a command the engine decides and commits; an
-  approval is committed as a pending request and answered by a later
-  effect that writes the `control_response`.
+  background subagent that finishes later starts a turn of its own. Claude
+  sends `session_state_changed` only when
+  `CLAUDE_CODE_SDK_READS_SESSION_STATE=1` is set, so the adapter sets it,
+  as the Agent SDKs do. A long-lived effect, run by the provider's
+  executor, owns the process (ADR 0009). Each message from it becomes a
+  command the engine decides and commits; an approval is committed as a
+  pending request and answered by a later effect that writes the
+  `control_response`.
 - **The working folder is the thread's project root.** A thread in no
-  project runs in the user's home folder, as Zed does. A worktree per thread will be a later opt-in field on the thread.
+  project runs in the user's home folder, as Zed does. A worktree per
+  thread will be a later opt-in field on the thread.
 - **New threads start supervised.** That is Claude's `default` mode:
   edits, and any command Claude does not treat as read-only, need
-  approval; reads and read-only commands do not. Permission modes map onto
-  Claude's `default`, `acceptEdits`, `plan`, `auto`, `dontAsk` and
-  `bypassPermissions`. Neither the `initialize` response nor `system/init`
-  lists which modes are available, only the current one, and `auto` and
-  `bypassPermissions` can be turned off; how the adapter learns what to
-  declare is left to the adapter's slice.
+  approval; reads and read-only commands do not. The user's own Claude
+  settings can choose another starting mode (`defaultMode`), so the
+  adapter sets the thread's mode at spawn (`set_permission_mode`, answered
+  before the first turn) and reads `current_permission_mode` back.
+  Permission modes map onto Claude's `default`, `acceptEdits`, `plan`,
+  `auto`, `dontAsk` and `bypassPermissions`. Neither the `initialize`
+  response nor `system/init` lists which modes are available, only the
+  current one, and `auto` and `bypassPermissions` can be turned off; the
+  only hint seen so far is `auto_mode_offered` on ExitPlanMode's approval
+  request. How the adapter learns what to declare is left to the
+  adapter's slice.
 - **Sign-in stays Anthropic's.** oneiric never offers its own Claude
   sign-in, never reads or stores `~/.claude` credentials, `~/.claude.json`
   or keychain entries, and never modifies or redistributes the binary. The
@@ -102,9 +110,10 @@ worktree. Zed falls back to the home folder when a thread has no project
   for: it refuses `claude` below it and warns above it. The first
   recordings are of 2.1.352, so that is the whole range for now; the
   native install updates itself, so users are rarely behind. It detects
-  features from the `capabilities` list of the `initialize` response at
-  spawn, updated by the one in each turn's `system/init` (which arrives
-  only after the first user message), not from version numbers. It decodes
+  features from capability lists, not from version numbers: the
+  `initialize` response's at spawn, plus each turn's `system/init` list,
+  which differs (it alone has the interrupt receipt, idle and question
+  entries) and arrives only after the first user message. It decodes
   tolerantly: an unknown message type or field is kept and never fails a
   turn. Golden transcripts recorded per CLI version in
   `fixtures/claude-code/<version>/` are replayed by
@@ -112,8 +121,8 @@ worktree. Zed falls back to the home folder when a thread has no project
 - **Each `claude` is its own process tree.** On Windows it runs in its own
   Job Object (kill on close), on macOS in its own process group, both
   through `oneiric-process`. Shutdown is interrupt, close stdin, a grace
-  period, then kill the tree (the grace period is ADR 0003's effect
-  worker's). A `.cmd` or `.bat` launcher is refused, since arguments
+  period, then kill the tree (ADR 0009's grace period: 5 s to end the
+  turn, 5 s to exit). A `.cmd` or `.bat` launcher is refused, since arguments
   cannot be escaped reliably for `cmd.exe` (`%VAR%` expands even inside
   quotes; CVE-2024-27980 "BatBadBut", and CVE-2024-24576 for Rust's std);
   the Python SDK refuses them too
@@ -122,9 +131,9 @@ worktree. Zed falls back to the home folder when a thread has no project
   a receipt), approvals per tool call (with "always allow" suggestions),
   questions (`AskUserQuestion`), plan mode, the permission modes above,
   model switch mid-session, queueing and steering mid-turn, resume by id,
-  fork (`--fork-session`), rewind (`--resume-session-at`, and `rewind_files` with file
-  checkpointing enabled),
-  images in prompts, host-served MCP tools (`mcp_message`), hook callbacks,
+  fork (`--fork-session`), rewind (`--resume-session-at`, and
+  `rewind_files` with file checkpointing enabled), images in prompts,
+  host-served MCP tools (`mcp_message`), hook callbacks,
   subagents with nested transcripts, todo lists (where the model has them),
   compaction events, rate-limit and usage reports, a context-usage query
   and the thinking stream. Nothing else is emulated.
@@ -179,7 +188,7 @@ worktree. Zed falls back to the home folder when a thread has no project
   "even in a folder you've never trusted"
   ([headless](https://code.claude.com/docs/en/headless#start-faster-with-bare-mode)).
   Until folder trust exists (ADR 0006), adding a project, or starting a
-  thread in no project in the home folder, lets them run. Folder trust is
-  an open question for the user.
+  thread in no project in the home folder, lets them run. That stays open
+  until ADR 0006's folder trust is decided.
 - Nothing needs Node: the native installer ships `claude.exe`, and the
   daemon spawns nothing else for Claude.
