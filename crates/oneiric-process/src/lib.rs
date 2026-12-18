@@ -150,17 +150,11 @@ impl Spawn {
     }
 
     /// Start the process.
-    #[allow(clippy::disallowed_methods)] // this crate is the sanctioned place
     pub fn start(self) -> io::Result<Child> {
         if self.kind == Kind::Daemon {
             return self.start_daemon();
         }
-        let mut command = std::process::Command::new(&self.program);
-        command.args(&self.args).stdin(Stdio::null());
-        if let Some(dir) = &self.current_dir {
-            command.current_dir(dir);
-        }
-        self.apply_env(&mut command);
+        let mut command = self.command();
         match &self.output {
             Output::Null => {
                 command.stdout(Stdio::null()).stderr(Stdio::null());
@@ -170,6 +164,61 @@ impl Spawn {
                 command.stdout(file.try_clone()?).stderr(file);
             }
         }
+        Ok(Child {
+            inner: Inner::Std(command.spawn()?),
+        })
+    }
+
+    /// Start the process with its stdin, stdout and stderr connected to
+    /// pipes the caller holds (the configured [`Output`] is ignored), for a
+    /// program driven over its standard streams, such as an agent CLI
+    /// speaking JSON lines. Closing [`Piped::stdin`] is how the caller says
+    /// it has nothing more to send. Not for [`Spawn::daemon`], which
+    /// inherits no handles.
+    pub fn start_piped(self) -> io::Result<Piped> {
+        if self.kind == Kind::Daemon {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a daemon inherits no handles, so it cannot be piped",
+            ));
+        }
+        let mut command = self.command();
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn()?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            // Unreachable: all three were asked for as pipes. Do not leave
+            // the process running without a way to reach it.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other(
+                "the child's standard streams were not piped",
+            ));
+        };
+        Ok(Piped {
+            child: Child {
+                inner: Inner::Std(child),
+            },
+            stdin,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// The command for a background or GUI process, with null stdin and no
+    /// output set yet.
+    #[allow(clippy::disallowed_methods)] // this crate is the sanctioned place
+    fn command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.program);
+        command.args(&self.args).stdin(Stdio::null());
+        if let Some(dir) = &self.current_dir {
+            command.current_dir(dir);
+        }
+        self.apply_env(&mut command);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -181,11 +230,7 @@ impl Spawn {
             };
             command.creation_flags(flags);
         }
-        #[cfg(not(windows))]
-        let _ = self.kind;
-        Ok(Child {
-            inner: Inner::Std(command.spawn()?),
-        })
+        command
     }
 
     fn start_daemon(self) -> io::Result<Child> {
@@ -271,6 +316,23 @@ impl Spawn {
     }
 }
 
+/// A process started with [`Spawn::start_piped`], and the caller's ends of
+/// its standard streams.
+#[derive(Debug)]
+pub struct Piped {
+    pub child: Child,
+    pub stdin: std::process::ChildStdin,
+    pub stdout: std::process::ChildStdout,
+    pub stderr: std::process::ChildStderr,
+}
+
+/// How a process ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Exited {
+    /// The exit code, or `None` if it was ended by a signal.
+    pub code: Option<i32>,
+}
+
 /// A process spawned by this crate. Dropping it leaves the process running;
 /// call [`Child::kill`] to stop it.
 #[derive(Debug)]
@@ -300,6 +362,17 @@ impl Child {
             Inner::Std(child) => Ok(child.try_wait()?.is_some()),
             #[cfg(windows)]
             Inner::Win(process) => process.has_exited(),
+        }
+    }
+
+    /// How the process ended, or `None` while it runs. Never blocks.
+    pub fn try_wait(&mut self) -> io::Result<Option<Exited>> {
+        match &mut self.inner {
+            Inner::Std(child) => Ok(child.try_wait()?.map(|status| Exited {
+                code: status.code(),
+            })),
+            #[cfg(windows)]
+            Inner::Win(process) => process.try_wait(),
         }
     }
 
@@ -497,6 +570,16 @@ mod windows {
             Ok(state == co::WAIT::OBJECT_0)
         }
 
+        pub(crate) fn try_wait(&self) -> io::Result<Option<super::Exited>> {
+            if !self.has_exited()? {
+                return Ok(None);
+            }
+            let code = self.info.hProcess.GetExitCodeProcess().map_err(os_error)?;
+            Ok(Some(super::Exited {
+                code: Some(code as i32),
+            }))
+        }
+
         pub(crate) fn kill(self) -> io::Result<()> {
             if self.has_exited()? {
                 return Ok(());
@@ -643,6 +726,53 @@ mod tests {
         started.unwrap().kill().unwrap();
         let program = if cfg!(windows) { "ping" } else { "sleep" };
         let err = Spawn::daemon(program).env_remove("A").start().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// Helper process: echoes each stdin line as `echo: <line>` until stdin
+    /// closes. (The harness prints its own lines around them.)
+    #[test]
+    #[ignore = "helper process for a_piped_child_talks_over_its_standard_streams"]
+    fn helper_echoes_lines() {
+        for line in io::stdin().lines() {
+            println!("echo: {}", line.unwrap());
+        }
+    }
+
+    #[test]
+    fn a_piped_child_talks_over_its_standard_streams() {
+        use std::io::{BufRead, BufReader, Write};
+        let exe = std::env::current_exe().unwrap();
+        let Piped {
+            mut child,
+            mut stdin,
+            stdout,
+            stderr: _,
+        } = Spawn::background(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "tests::helper_echoes_lines",
+                "--nocapture",
+            ])
+            .start_piped()
+            .unwrap();
+        let mut lines = BufReader::new(stdout).lines().map(|line| line.unwrap());
+        writeln!(stdin, "first").unwrap();
+        stdin.flush().unwrap();
+        assert!(lines.any(|line| line == "echo: first"));
+        assert_eq!(child.try_wait().unwrap(), None, "still waiting for input");
+        writeln!(stdin, "second").unwrap();
+        drop(stdin);
+        let rest: Vec<String> = lines.collect();
+        assert!(rest.contains(&"echo: second".to_owned()), "{rest:?}");
+        wait_until_exited(&mut child);
+        assert_eq!(child.try_wait().unwrap(), Some(Exited { code: Some(0) }));
+    }
+
+    #[test]
+    fn a_daemon_cannot_be_piped() {
+        let err = Spawn::daemon("anything").start_piped().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 

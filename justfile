@@ -53,6 +53,11 @@ dev:
     cargo build -p oneiric-server -p oneiric-automation
     ./target/debug/oneiricd --state-dir .dev/state & daemon=$!; trap "kill $daemon" EXIT; ./target/debug/oneiric-dev
 
+# Record the real Claude Code CLI's protocol into fixtures/claude-code/<version>/
+# (runs your own `claude` on your own login; pass scenario names to record only those).
+record-claude *args:
+    cargo run -p oneiric-automation --bin record-claude -- {{ args }}
+
 # Supply-chain checks: licenses, advisories, bans (crate boundaries), sources.
 deny:
     cargo deny check

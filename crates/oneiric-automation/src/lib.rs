@@ -9,6 +9,8 @@
 //! - [`registry`]: where each tagged element was laid out, which the driver
 //!   reads; the driver installs it as `oneiric-ui`'s layout observer.
 //! - [`brand`]: the Windows app icon, rendered from the logo's SVG.
+//! - [`claude_record`]: records the real Claude Code CLI's stream-json and
+//!   control protocol as golden transcripts (`record-claude`, binary).
 //! - `oneiric-dev` (binary): the desktop app with the control surface
 //!   started. `just dev` runs it. `brand-icon` (binary) writes the icon.
 //!
@@ -18,6 +20,8 @@
 
 #[cfg(debug_assertions)]
 pub mod brand;
+#[cfg(debug_assertions)]
+pub mod claude_record;
 #[cfg(debug_assertions)]
 pub mod driver;
 #[cfg(debug_assertions)]
