@@ -110,70 +110,79 @@ macro_rules! colour_tokens {
 
 colour_tokens! {
     "Surfaces and borders" {
-        /// Behind the app: the window border, the scrim's base.
+        /// Crust: the window frame, the title bar, the status bar, wells.
         window_background,
-        /// Every pane.
+        /// Mantle: every pane.
         background,
-        /// Cards and overlays.
+        /// Base: what floats or takes input: the input box, bubbles,
+        /// cards, overlays.
         surface_raised,
-        /// Inputs, the search trigger, banners, label chips, the selected run.
+        /// Crust again, as a well: form fields, banners, label chips.
         element_background,
-        /// A selected row, an active pill tab, a secondary button.
+        /// A selected row, an active tab.
         element_selected,
-        /// Hover on a tinted control (a secondary button), never on a row.
+        /// Hover on a tinted control, never on a row.
         element_hover,
-        /// Hover on a transparent element: a list row, a palette option, an
-        /// inactive tab (Zed's name). The same value as
-        /// `element_background`, a step below `element_selected`.
+        /// Hover on a transparent element: a list row, a ghost button, a
+        /// menu item (Zed's name). The same fill as `element_selected`:
+        /// selected and hover look alike.
         ghost_element_hover,
-        /// The palette option the keyboard has highlighted, on the
-        /// palette's raised surface.
+        /// The menu or palette option the keyboard has highlighted.
         option_highlighted,
-        /// A primary (filled) button.
+        /// A panel tab that is not open (Zed's name); the open one takes
+        /// the pane's own background.
+        tab_inactive_background,
+        /// Surface0: a filled (primary) button, an empty send button.
         element_filled,
-        /// A switch that is off, a quote rule.
+        /// Surface1: a filled button under the pointer, a switch that is
+        /// off.
         element_track,
-        /// Pane dividers, toolbar bottoms.
+        /// Surface0: pane dividers, bar edges.
         border,
-        /// Card borders.
+        /// Surface0: the edge of cards, fields and overlays.
         border_variant,
-        /// Chips, the overlay border, menu separators.
+        /// Surface1: strong edges, chips.
         border_strong,
         /// Behind a person's initial in an avatar.
         avatar_background,
     }
     "Text" {
-        /// Text on a destructive (`danger_filled`) button: white, 5.1:1.
+        /// Crust: text on a light fill (the red danger button, the ready
+        /// send button).
         text_on_filled,
         /// Text on filled neutral buttons.
         text_strong,
-        /// Default text.
+        /// Titles, prose, values.
         text,
         /// Code in diffs.
         text_code,
-        /// Secondary rows, plan steps still to do.
+        /// Subtext1: icons, secondary buttons, code in prose.
         text_secondary,
-        /// Folder icons, key hints on buttons.
+        /// Icons on buttons and in rows.
         icon,
-        /// Meta, counts, captions, placeholders.
+        /// Subtext0: meta, captions, paths, counts.
         text_muted,
-        /// Line numbers, hunk markers.
+        /// Overlay1: placeholders and hints. Under 4.5:1, so never the only
+        /// place something is said.
+        text_placeholder,
+        /// Overlay1: line numbers, hunk markers, timestamps.
         text_gutter,
-        /// Disabled controls, idle rings, file icons. Never body text.
+        /// Overlay0: disabled controls only, never reading text.
         text_disabled,
-        /// The `·` in meta lines.
+        /// Surface2: the `·` in meta lines.
         separator,
     }
     "State" {
-        /// Links, running, focus, the selected diff line.
+        /// Links, running, focus, mentions.
         accent,
+        /// Links under the pointer (lavender).
         accent_hover,
         accent_background,
         info,
         info_background,
         /// A switch's track when on.
         switch_on,
-        /// Passed, an open PR.
+        /// Passed, an open PR, done steps.
         success,
         /// Behind a success pill.
         success_background,
@@ -191,20 +200,20 @@ colour_tokens! {
         deleted_background,
         /// Gutter numbers on deleted lines.
         deleted_gutter,
-        /// A destructive dialog button.
+        /// The one button that destroys work.
         danger_filled,
-        /// Needs you, in progress.
+        /// Needs you, supervised mode.
         warning,
-        /// Modified, local commits.
+        /// Modified files, local commits.
         modified,
         /// A merged PR.
         merged,
-        /// Behind modal overlays.
+        /// Behind dialogs.
         scrim,
-        /// The shadow an overlay casts.
+        /// The wide shadow an overlay casts.
         shadow_overlay,
-        /// The shadow a dialog casts.
-        shadow_dialog,
+        /// The near shadow an overlay casts, under the wide one.
+        shadow_overlay_near,
         /// Behind a window's close button under the pointer (Windows).
         caption_close_hover,
     }
@@ -342,20 +351,20 @@ mod tests {
     fn the_bundled_theme_has_every_token() {
         // Deserialising fails on a missing or unknown token.
         let colors = bundled_colors();
-        assert_eq!(hex(colors.background), "#1f2023");
-        assert_eq!(hex(colors.scrim), "#0a0a0c80");
+        assert_eq!(hex(colors.background), "#292c3c");
+        assert_eq!(hex(colors.scrim), "#11111b9e");
     }
 
-    /// Hover is two tokens, as the design canvas draws it: rows and palette
-    /// options a step below the selected fill, tinted controls a step above.
+    /// Hover is two tokens, as the design canvas draws it: rows, ghost
+    /// buttons and menu options share the selected fill; tinted controls
+    /// take a step of their own.
     #[test]
     fn hover_tokens_are_the_canvas_values() {
         let colors = bundled_colors();
-        assert_eq!(hex(colors.ghost_element_hover), "#26272a");
-        assert_eq!(colors.ghost_element_hover, colors.element_background);
-        assert_eq!(hex(colors.element_selected), "#2a2b2f");
-        assert_eq!(hex(colors.option_highlighted), "#2d2e32");
-        assert_eq!(hex(colors.element_hover), "#303135");
+        assert_eq!(hex(colors.element_selected), "#35394b");
+        assert_eq!(colors.ghost_element_hover, colors.element_selected);
+        assert_eq!(colors.option_highlighted, colors.element_selected);
+        assert_eq!(hex(colors.element_hover), "#383c52");
     }
 
     #[test]
@@ -476,7 +485,7 @@ mod tests {
                     theme.window_border,
                     colors.window_background,
                 ),
-                ("input.border", theme.input, colors.border_strong),
+                ("input.border", theme.input, colors.border_variant),
                 ("ring", theme.ring, colors.accent),
                 ("muted", theme.muted, colors.element_background),
                 (
@@ -484,12 +493,12 @@ mod tests {
                     theme.muted_foreground,
                     colors.text_muted,
                 ),
-                ("accent", theme.accent, colors.element_hover),
+                ("accent", theme.accent, colors.ghost_element_hover),
                 ("primary", theme.primary, colors.switch_on),
                 (
                     "primary.foreground",
                     theme.primary_foreground,
-                    colors.text_strong,
+                    colors.text_on_filled,
                 ),
                 ("secondary", theme.secondary, colors.element_selected),
                 ("popover", theme.popover, colors.surface_raised),
@@ -567,7 +576,8 @@ mod tests {
             ("info.background", c.info_background),
             ("success", c.success),
             ("success.background", c.success_background),
-            ("editor.background", c.background),
+            // Code sits in a crust well.
+            ("editor.background", c.window_background),
             ("editor.foreground", c.text_code),
             ("editor.line_number", c.text_gutter),
         ];
@@ -616,41 +626,43 @@ mod tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
-    /// The contrast ratios the design promises, to one decimal.
+    /// The contrast ratios the design promises, to one decimal, against
+    /// mantle (`background`), where most text sits.
     #[test]
     fn contrast_ratios_are_what_the_design_system_states() {
         let c = bundled_colors();
         let stated = [
-            ("text", c.text, c.background, 12.0),
-            ("text_code", c.text_code, c.background, 9.9),
-            ("text_secondary", c.text_secondary, c.background, 9.1),
-            ("icon", c.icon, c.background, 6.6),
-            ("text_muted", c.text_muted, c.background, 5.6),
-            ("text_gutter", c.text_gutter, c.background, 4.5),
-            ("text_disabled", c.text_disabled, c.background, 3.3),
+            ("text", c.text, c.background, 9.0),
+            ("text_code", c.text_code, c.background, 9.0),
+            ("text_secondary", c.text_secondary, c.background, 7.6),
+            ("icon", c.icon, c.background, 7.6),
+            ("text_muted", c.text_muted, c.background, 6.2),
+            ("text_placeholder", c.text_placeholder, c.background, 4.1),
+            ("text_gutter", c.text_gutter, c.background, 4.1),
+            ("text_disabled", c.text_disabled, c.background, 3.2),
             (
                 "text_strong on element_filled",
                 c.text_strong,
                 c.element_filled,
-                10.5,
+                6.2,
             ),
             (
                 "text_on_filled on danger_filled",
                 c.text_on_filled,
                 c.danger_filled,
-                5.1,
+                6.8,
             ),
             (
                 "error on element_selected",
                 c.error,
                 c.element_selected,
-                4.9,
+                5.2,
             ),
             (
                 "text_muted on element_hover",
                 c.text_muted,
                 c.element_hover,
-                4.5,
+                4.9,
             ),
         ];
         let wrong: Vec<_> = stated
@@ -666,6 +678,8 @@ mod tests {
     }
 
     /// Text that must be read passes WCAG AA (4.5:1) where it is drawn.
+    /// Placeholders, hints and line numbers (overlay1) do not, by design:
+    /// they never say something nothing else says.
     #[test]
     fn readable_text_passes_aa_on_its_surface() {
         let c = bundled_colors();
@@ -680,9 +694,20 @@ mod tests {
                 c.text_strong,
                 c.element_filled,
             ),
-            ("error on element_selected", c.error, c.element_selected),
             ("text_muted on element_hover", c.text_muted, c.element_hover),
-            ("text_gutter on background", c.text_gutter, c.background),
+            ("error on element_selected", c.error, c.element_selected),
+            ("error on element_hover", c.error, c.element_hover),
+            (
+                "text_muted on element_selected",
+                c.text_muted,
+                c.element_selected,
+            ),
+            (
+                "text_muted on surface_raised",
+                c.text_muted,
+                c.surface_raised,
+            ),
+            ("text_muted on background", c.text_muted, c.background),
         ];
         for (name, text, surface) in pairs {
             let ratio = contrast(text, surface);

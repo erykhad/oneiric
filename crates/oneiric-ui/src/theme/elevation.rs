@@ -1,19 +1,20 @@
-//! [`Elevation`]: the four surface levels, as in Zed's `ElevationIndex`.
+//! [`Elevation`]: the surface levels, as in Zed's `ElevationIndex`: crust
+//! outside, mantle for panes, base for what floats or takes input.
 
 use gpui::{BoxShadow, Hsla, px};
 
 use super::OneiricColors;
 
 /// How high a surface sits. There are four levels and nothing in between.
-/// Panes are `Surface`, separated by 1px dividers; only cards and overlays
-/// are raised.
+/// Panes are `Surface`, separated by 1px dividers; only what floats or takes
+/// input is raised.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Elevation {
-    /// Behind the app: the window border, the scrim's base.
+    /// Crust: the window frame, the title and status bars, wells.
     Background,
-    /// Every pane.
+    /// Mantle: every pane.
     Surface,
-    /// Cards: the user message, an approval, an inline comment.
+    /// Base: the input box, the user's message, an approval.
     Raised,
     /// Menus, popovers, dialogs, toasts.
     Overlay,
@@ -40,18 +41,19 @@ impl Elevation {
     pub fn border(self, colors: &OneiricColors) -> Option<Hsla> {
         match self {
             Elevation::Background | Elevation::Surface => None,
-            Elevation::Raised => Some(colors.border_variant),
-            Elevation::Overlay => Some(colors.border_strong),
+            Elevation::Raised | Elevation::Overlay => Some(colors.border_variant),
         }
     }
 
-    /// The drop shadow: only overlays cast one (`0 12 32` in
-    /// `shadow_overlay`; dialogs use `shadow_dialog`).
+    /// The drop shadow: only overlays cast one, a wide shadow (`0 10 28`
+    /// in `shadow_overlay`) over a near one (`0 2 6` in
+    /// `shadow_overlay_near`).
     pub fn shadow(self, colors: &OneiricColors) -> Vec<BoxShadow> {
         match self {
-            Elevation::Overlay => {
-                vec![BoxShadow::new(px(0.), px(12.), colors.shadow_overlay).blur_radius(px(32.))]
-            }
+            Elevation::Overlay => vec![
+                BoxShadow::new(px(0.), px(10.), colors.shadow_overlay).blur_radius(px(28.)),
+                BoxShadow::new(px(0.), px(2.), colors.shadow_overlay_near).blur_radius(px(6.)),
+            ],
             _ => Vec::new(),
         }
     }
@@ -72,11 +74,11 @@ mod tests {
                 None,
                 None,
                 Some(colors.border_variant),
-                Some(colors.border_strong)
+                Some(colors.border_variant)
             ]
         );
         let shadows = Elevation::ALL.map(|level| level.shadow(&colors).len());
-        assert_eq!(shadows, [0, 0, 0, 1]);
+        assert_eq!(shadows, [0, 0, 0, 2]);
     }
 
     #[test]

@@ -50,10 +50,28 @@ pub mod selector {
     pub const NEW_THREAD_BUTTON: &str = "new-thread-button";
     pub const STATUS_LINE: &str = "status-line";
     pub const ADD_PROJECT_BUTTON: &str = "add-project-button";
-    /// Collapses the left sidebar (in its toolbar) or expands it again (at
-    /// the start of the centre's toolbar, while it is collapsed).
+    /// The sidebar's empty state's button, on the first run: the same
+    /// action as [`ADD_PROJECT_BUTTON`].
+    pub const EMPTY_ADD_PROJECT_BUTTON: &str = "empty-add-project-button";
+    /// The sidebar's foot: the same action as [`ADD_PROJECT_BUTTON`].
+    pub const ADD_PROJECT_FOOTER_BUTTON: &str = "add-project-footer-button";
+    /// Brings the collapsed sidebar back, at the start of the status bar.
     pub const SIDEBAR_TOGGLE: &str = "sidebar-toggle";
-    pub const SIDEBAR_FOOTER: &str = "sidebar-footer";
+    /// Collapses the left sidebar, from its footer.
+    pub const SIDEBAR_COLLAPSE: &str = "sidebar-collapse";
+    /// Shows or hides what is archived, from the sidebar's footer.
+    pub const ARCHIVED_BUTTON: &str = "archived-button";
+    /// Shows or hides the right pane, at the end of the status bar.
+    pub const RIGHT_PANEL_TOGGLE: &str = "right-panel-toggle";
+    /// The right pane's full-screen button and its "More" menu, after its
+    /// tabs.
+    pub const RIGHT_PANEL_FULL_SCREEN: &str = "right-panel-full-screen";
+    pub const RIGHT_PANEL_MORE: &str = "right-panel-more";
+    /// The title bar's search box, which opens the command palette.
+    pub const SEARCH_BOX: &str = "search-box";
+    /// The title bar's avatar, whose menu names the account and opens the
+    /// settings.
+    pub const ACCOUNT_BUTTON: &str = "account-button";
     /// The header of what is archived, at the bottom of the sidebar.
     pub const ARCHIVED_ROW: &str = "archived-row";
     /// The delete dialog's buttons.
@@ -72,6 +90,30 @@ pub mod selector {
 
     pub fn group_row(group: Group) -> String {
         format!("project-row-{}", group_id(group))
+    }
+
+    /// One of the right pane's tabs, by its name: `right-tab-changes`.
+    pub fn right_tab(name: &str) -> String {
+        format!("right-tab-{}", name.to_lowercase())
+    }
+
+    /// One of the title bar's menus, by its name: `menu-file`.
+    pub fn menu(name: &str) -> String {
+        format!("menu-{}", name.to_lowercase())
+    }
+
+    /// The rename and archive buttons a thread's row shows on hover.
+    pub fn rename_thread(id: ThreadId) -> String {
+        format!("rename-thread-{}", id.get())
+    }
+
+    pub fn archive_thread(id: ThreadId) -> String {
+        format!("archive-thread-{}", id.get())
+    }
+
+    /// "No threads yet", under a project that has none.
+    pub fn no_threads(group: Group) -> String {
+        format!("no-threads-in-project-{}", group_id(group))
     }
 
     pub fn new_thread_in(group: Group) -> String {

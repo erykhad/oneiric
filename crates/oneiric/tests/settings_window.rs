@@ -1,6 +1,6 @@
 //! The settings window, through the desktop app's real wiring against a
 //! real in-process daemon (see `click_through.rs`): it opens from the
-//! sidebar footer's menu and from `Ctrl+,`, shows the daemon's
+//! account menu and from `Ctrl+,`, shows the daemon's
 //! settings, writes a change into the daemon's `settings.json`, resets one,
 //! and closes with Esc, or with the main window.
 
@@ -62,8 +62,8 @@ fn choosing_a_level_writes_it_to_the_daemon(cx: &mut TestAppContext) {
         shown_level(app, cx) == Some(LogLevel::Warn)
     });
 
-    // From the sidebar footer's menu: open it, pick its first item.
-    click(cx, selector::SIDEBAR_FOOTER);
+    // From the account menu: open it, pick its first item.
+    click(cx, selector::ACCOUNT_BUTTON);
     cx.run_until_parked();
     cx.simulate_keystrokes("down enter");
     let mut settings = settings_window(cx, &app);

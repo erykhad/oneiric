@@ -35,6 +35,22 @@ fn field_shown(cx: &mut VisualTestContext) -> bool {
     cx.debug_bounds(selector::RENAME_INPUT).is_some()
 }
 
+/// A thread's row shows a rename button on hover; it opens the name in
+/// the row, as F2 does.
+#[gpui::test]
+fn a_threads_rename_button_opens_its_name(cx: &mut TestAppContext) {
+    let (view, _recorder, cx) = open(cx, WorkspaceModel::fixture_with_projects());
+
+    click(cx, named(selector::rename_thread(ThreadId::new(2))));
+
+    assert_eq!(renaming(&view, cx), Some(Target::Thread(ThreadId::new(2))));
+    assert!(field_shown(cx));
+    assert_eq!(
+        rename_text(&view, cx),
+        "Read how the sidebar groups threads"
+    );
+}
+
 #[gpui::test]
 fn f2_renames_the_selected_thread_and_enter_sends_it(cx: &mut TestAppContext) {
     let (view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_projects());

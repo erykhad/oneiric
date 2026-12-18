@@ -376,6 +376,7 @@ fn state_json(view: &WorkspaceView, cx: &App) -> Value {
                 ..
             } => json!({ "project": group(*id), "name": name, "collapsed": collapsed }),
             SidebarEntry::Thread { id, title, .. } => json!({ "thread": id, "title": title }),
+            SidebarEntry::NoThreads { group: id } => json!({ "no_threads_in": group(*id) }),
             SidebarEntry::Archived { count, collapsed } => {
                 json!({ "archived": count, "collapsed": collapsed })
             }
@@ -389,6 +390,7 @@ fn state_json(view: &WorkspaceView, cx: &App) -> Value {
         "threads": threads,
         "selection": selection,
         "sidebar_open": model.sidebar_open(),
+        "right_panel_open": model.right_panel_open(),
         "sidebar": sidebar,
         "renaming": renaming,
         "composer": view.composer_text(cx),

@@ -1,63 +1,80 @@
 //! GPUI views. Keep logic out of here; put it in the view-model.
 //!
-//! [`WorkspaceView`] is the window, laid out as the design canvas's
-//! workspace artboard: three panes side by side, built from
-//! [`crate::components`] and sized with gpui-component's resizable panel
-//! group. The sidebars keep the width they are given when the window
-//! resizes; the centre takes the rest.
+//! [`WorkspaceView`] is the window, laid out as the design canvas's Page 3
+//! conversation artboards: a title bar across the top, then three panes
+//! side by side, built from [`crate::components`] and sized with
+//! gpui-component's resizable panel groups, with the status bar under the
+//! centre and right panes. The sidebars keep the width they are given when
+//! the window resizes; the centre takes the rest.
 //!
-//! - Left: the logo, the app's name and the button that collapses the
-//!   sidebar, then the projects with their threads ([`SidebarEntry`]),
-//!   virtualized, and at its foot who and where the daemon runs
-//!   ([`crate::view_model::SidebarFooter`]), whose menu opens the settings.
-//!   A project's or thread's row renames it from its context menu, or F2
-//!   ([`Rename`]) renames what is selected; the name is edited in the row.
-//!   The same menu archives it, or unarchives it; what is archived is
-//!   listed under one "Archived" row at the bottom, closed until clicked.
-//!   Its last item deletes it, after a dialog that says what goes and what
-//!   stays ([`crate::view_model::DeletePrompt`]), as Del ([`Delete`]) does
-//!   for the selected thread.
-//!   While it is collapsed, the centre's toolbar starts with the button
-//!   that expands it.
+//! - Title bar: the logo, the app's menus ([`app_menus`], drawn from
+//!   `cx.get_menus()` except on macOS, whose menu bar shows them), the
+//!   search box that opens the command palette ([`CommandPalette`]), the
+//!   account ([`crate::view_model::Account`]: who and where the daemon runs,
+//!   whose menu opens the settings), and Windows' caption buttons
+//!   ([`crate::components::WindowCaptions`]); its empty space moves the
+//!   window, and on macOS it leaves room for the traffic lights. The
+//!   canvas's Git and Help menus and its panel buttons are left out.
+//! - Left: "Projects" and its add button, then the projects with their
+//!   threads ([`SidebarEntry`]), virtualized, and a footer that collapses
+//!   the sidebar, shows what is archived and adds a project. On the first
+//!   run a placeholder that adds a project takes the header's and list's
+//!   place (the canvas's "or Clone a repository" is left out). A project's
+//!   or thread's row renames it from its context menu, or F2 ([`Rename`])
+//!   renames what is selected; the name is edited in the row. A thread's
+//!   row also renames and archives from buttons it shows on hover. The
+//!   menu archives it, or unarchives it; what is archived is listed under
+//!   one "Archived" row at the bottom, closed until clicked. Its last item
+//!   deletes it, after a dialog that says what goes and what stays
+//!   ([`crate::view_model::DeletePrompt`]), as Del ([`Delete`]) does for
+//!   the selected thread.
 //! - Centre: the selected thread, or a draft of a new thread with the
-//!   composer that creates it; a banner under its toolbar while the daemon
+//!   composer that creates it; a notice under its header while the daemon
 //!   is out of reach or a command did not go through.
-//! - Right: an empty toolbar. Nothing the daemon sends belongs there yet
-//!   (the design puts a thread's changes, files and pull request there).
-//!
-//! The three toolbars are the window's title bar, as in the settings
-//! window: the window draws its own (the app opens it with a transparent
-//! title bar), their empty space moves it, and the right one ends with
-//! Windows' caption buttons ([`crate::components::WindowCaptions`]); on
-//! macOS the leftmost leaves room for the traffic lights.
+//! - Right: Changes and History tabs ([`crate::view_model::RightTab`]),
+//!   each saying it has nothing yet, as Zed's empty panels do; after them,
+//!   a button that lets the pane fill the window and a "More" menu.
+//! - Status bar: while the sidebar is collapsed, the button that brings it
+//!   back; the problem the notice names, in its tone; and the button that
+//!   shows or hides the right pane.
 
 pub mod settings;
 use gpui::{
-    Anchor, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement, PathPromptOptions, Pixels,
-    Render, Role, Styled, Subscription, WeakEntity, Window, actions, div,
-    prelude::FluentBuilder as _, px, uniform_list,
+    Action, Anchor, AnyElement, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, KeyBinding, Keystroke, Menu, MenuItem,
+    OsAction, OwnedMenu, OwnedMenuItem, ParentElement, PathPromptOptions, Pixels, Render, Role,
+    SharedString, Size, Styled, Subscription, Task, WeakEntity, Window, actions, div,
+    prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_component::dialog::DialogFooter;
-use gpui_component::input::{Escape, Input, InputEvent, InputState};
+use gpui_component::input::{
+    Copy, Cut, Escape, Input, InputEvent, InputState, Paste, Redo, SelectAll, Undo,
+};
+use gpui_component::kbd::Kbd;
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::resizable::{h_resizable, resizable_panel};
-use gpui_component::{Icon, IconName, Sizable as _, WindowExt as _};
+use gpui_component::{
+    Icon, IconName, Sizable as _, VirtualListScrollHandle, WindowExt as _, v_virtual_list,
+};
 use oneiric_protocol::{ProjectId, ThreadId, WireCommand, WireMachine, WireProject, WireThread};
 
 use self::settings::OpenSettings;
+use crate::clock::unix_now_ms;
 use crate::components::{
-    Bar, FooterButton, IconButton, ListRow, Logo, Pane, SectionHeader, StatusBanner,
+    ActionButton, AgentMark, Bar, Dot, EmptyState, IconButton, ListRow, MenuTrigger, Notice, Pane,
+    PanelTabs, PlaceholderRow, SearchBox, SendButton, StatusBar, TitleBar, TriggerFace,
 };
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
-    ActiveColors as _, BarHeight, Color, ControlSize, HEADING_WEIGHT, IconSize,
+    ActiveColors as _, Color, ControlSize, HEADING_WEIGHT, IconSize, Radius, RowHeight,
     StyledTypography as _, TextSize,
 };
 use crate::view_model::{
-    Center, CommandOutcome, ConnectionStatus, DeletePrompt, Group, NO_PROJECT, Restore, Selection,
-    SidebarEntry, SubmissionId, Target, WorkspaceModel,
+    Center, CommandOutcome, ConnectionStatus, DELETE_THREAD_LABEL, DeletePrompt, EDIT_MENU,
+    FullScreenToggle, Group, Restore, RightTab, RowMenu, SidebarBody, SidebarEntry, SubmissionId,
+    Target, WorkspaceModel, composer_ready,
 };
 
 /// What the workspace asks of its owner. Views never talk to the daemon:
@@ -81,64 +98,260 @@ actions!(
         /// Rename what is selected: the thread shown, or the project a new
         /// thread is being written in. Bound to F2.
         Rename,
-        /// Delete what is selected, as [`Rename`] picks it, after asking.
+        /// Rename the thread shown (Thread › Rename); available only while
+        /// a thread is selected.
+        RenameThread,
+        /// Delete the thread shown, after asking; available only while a
+        /// thread is selected (a project is deleted from its row's menu).
         /// Bound to Del.
-        Delete
+        Delete,
+        /// Start a new thread where the selection is
+        /// ([`WorkspaceModel::current_group`]).
+        NewThread,
+        /// Pick a folder and add it as a project.
+        AddProject,
+        /// Show or hide the left sidebar.
+        ToggleSidebar,
+        /// Show or hide the right pane.
+        ToggleRightPanel,
+        /// Open the command palette. Bound to Ctrl+K (Cmd+K on macOS).
+        CommandPalette,
+        /// Quit the app; the app handles it.
+        Quit
     ]
 );
 
 /// The key context of the workspace, for its bindings.
 pub const KEY_CONTEXT: &str = "Workspace";
 
+/// A keystroke with the platform's main modifier: Cmd on macOS, Ctrl
+/// elsewhere.
+macro_rules! secondary {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $key)
+        } else {
+            concat!("ctrl-", $key)
+        }
+    };
+}
+
+/// The keystroke that opens the command palette (Ctrl+K, Cmd+K on macOS).
+const COMMAND_PALETTE_KEY: &str = secondary!("k");
+/// The keystroke that adds a project (Ctrl+O, Cmd+O on macOS).
+const ADD_PROJECT_KEY: &str = secondary!("o");
+
+/// How a key cap shows `keys`: the platform's own spelling
+/// (gpui-component's, "Ctrl K" or "⌘K"), with a space between keys as the
+/// design draws them.
+fn key_label(keys: &'static str) -> SharedString {
+    Keystroke::parse(keys).map_or_else(
+        |_| keys.into(),
+        |keystroke| Kbd::format(&keystroke).replace('+', " ").into(),
+    )
+}
+
 /// The workspace's keys: F2 renames what is selected, Del deletes it
-/// (after asking). A field that has focus takes Del first.
+/// (after asking), Ctrl+K opens the command palette, Ctrl+O adds a
+/// project. A field that has focus takes Del first.
 pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("f2", Rename, Some(KEY_CONTEXT)),
         KeyBinding::new("delete", Delete, Some(KEY_CONTEXT)),
+        KeyBinding::new(COMMAND_PALETTE_KEY, CommandPalette, Some(KEY_CONTEXT)),
+        KeyBinding::new(ADD_PROJECT_KEY, AddProject, Some(KEY_CONTEXT)),
     ]
 }
 
-const APP_NAME: &str = "Oneiric";
-/// The context menu's items that rename, archive and unarchive a project
-/// or thread.
+/// The app's menus, for `cx.set_menus`: the title bar draws them on
+/// Windows (as Zed's does), macOS shows them in its menu bar. Each item is
+/// an action the app or the workspace handles; menus with nothing behind
+/// them yet (Git, Help) are left out.
+pub fn app_menus() -> Vec<Menu> {
+    let mut menus = Vec::new();
+    let mut file = vec![
+        MenuItem::action(NEW_THREAD_LABEL, NewThread),
+        MenuItem::action(ADD_PROJECT_ITEM, AddProject),
+    ];
+    // Settings and quitting: macOS's app menu has them; elsewhere, File.
+    let settings_and_quit = |quit: &'static str| {
+        [
+            MenuItem::action(SETTINGS_ITEM, OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action(quit, Quit),
+        ]
+    };
+    if cfg!(target_os = "macos") {
+        menus.push(Menu {
+            name: "Oneiric".into(),
+            items: settings_and_quit("Quit Oneiric").into(),
+            disabled: false,
+        });
+    } else {
+        file.push(MenuItem::separator());
+        file.extend(settings_and_quit("Exit"));
+    }
+    menus.extend([
+        Menu {
+            name: "File".into(),
+            items: file,
+            disabled: false,
+        },
+        Menu {
+            name: EDIT_MENU.into(),
+            items: vec![
+                MenuItem::os_action("Undo", Undo, OsAction::Undo),
+                MenuItem::os_action("Redo", Redo, OsAction::Redo),
+                MenuItem::separator(),
+                MenuItem::os_action("Cut", Cut, OsAction::Cut),
+                MenuItem::os_action("Copy", Copy, OsAction::Copy),
+                MenuItem::os_action("Paste", Paste, OsAction::Paste),
+                MenuItem::separator(),
+                MenuItem::os_action("Select all", SelectAll, OsAction::SelectAll),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action(COMMAND_PALETTE_LABEL, CommandPalette),
+                MenuItem::separator(),
+                MenuItem::action(TOGGLE_SIDEBAR_LABEL, ToggleSidebar),
+                MenuItem::action(TOGGLE_RIGHT_PANEL_LABEL, ToggleRightPanel),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "Thread".into(),
+            items: vec![
+                MenuItem::action(NEW_THREAD_LABEL, NewThread),
+                MenuItem::separator(),
+                MenuItem::action(RENAME_ITEM, RenameThread),
+                MenuItem::separator(),
+                MenuItem::action(DELETE_THREAD_LABEL, Delete),
+            ],
+            disabled: false,
+        },
+    ]);
+    menus
+}
+
+/// The commands the palette offers after the threads, as
+/// [`crate::view_model::palette_commands`] picks them from the menus.
+fn palette_commands() -> Vec<(SharedString, Box<dyn Action>)> {
+    let menus = app_menus().into_iter().map(|menu| {
+        let items = menu
+            .items
+            .into_iter()
+            .filter_map(|item| match item {
+                MenuItem::Action { name, action, .. } => Some((name, action)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        (menu.name, items)
+    });
+    crate::view_model::palette_commands(menus, |action| action.partial_eq(&CommandPalette))
+}
+
+/// What a row of the command palette stands for: a thread to show, or a
+/// command to dispatch from the workspace.
+enum PaletteChoice {
+    Thread(ThreadId),
+    Command(Box<dyn Action>),
+}
+
+/// The item that renames a project or thread, in its menu and the
+/// Thread menu.
 const RENAME_ITEM: &str = "Rename";
-const ARCHIVE_ITEM: &str = "Archive";
-const UNARCHIVE_ITEM: &str = "Unarchive";
-const DELETE_THREAD_ITEM: &str = "Delete thread…";
-const DELETE_PROJECT_ITEM: &str = "Delete project…";
 const CANCEL_LABEL: &str = "Cancel";
 /// The delete dialog's width.
 const DELETE_DIALOG_WIDTH: Pixels = px(420.);
 /// The header of what is archived, at the bottom of the sidebar.
 const ARCHIVED_LABEL: &str = "Archived";
-/// The footer menu's item that opens the settings window.
+/// The account menu's item that opens the settings window.
 const SETTINGS_ITEM: &str = "Settings…";
 const COMPOSER_PLACEHOLDER: &str = "New thread title";
 const NEW_THREAD_LABEL: &str = "New thread";
 const ADD_PROJECT_LABEL: &str = "Add project";
 const PROJECTS_LABEL: &str = "Projects";
 const SIDEBAR_EMPTY: &str = "No projects or threads yet";
+/// The menu item and palette command that add a project (they ask for a
+/// folder, hence the ellipsis).
+const ADD_PROJECT_ITEM: &str = "Add project…";
+const RENAME_THREAD_LABEL: &str = "Rename thread";
+const ARCHIVE_THREAD_LABEL: &str = "Archive thread";
+const TOGGLE_SIDEBAR_LABEL: &str = "Toggle sidebar";
+const EXPAND_SIDEBAR_LABEL: &str = "Show sidebar";
+const COLLAPSE_SIDEBAR_LABEL: &str = "Collapse sidebar";
+const ARCHIVED_THREADS_LABEL: &str = "Archived threads";
+const TOGGLE_RIGHT_PANEL_LABEL: &str = "Toggle right panel";
+const COMMAND_PALETTE_LABEL: &str = "Command palette";
+/// What the title bar's search box says, and the palette's placeholder.
+const SEARCH_LABEL: &str = "Search or run a command";
+const PALETTE_THREADS: &str = "Threads";
+const PALETTE_COMMANDS: &str = "Commands";
+/// The palette's width and its distance from the window's top.
+const PALETTE_WIDTH: Pixels = px(560.);
+const PALETTE_TOP: Pixels = px(48.);
+/// The keys that send, as the hint under the composer names them.
+const SEND_KEY: &str = "Enter";
+const SEND_HINT: &str = " send";
 /// Icons bundled in `assets/icons` that gpui-component's own names do not
 /// cover.
-const FOLDER_ICON: &str = "icons/folder.svg";
+const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
+const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
 const ARCHIVE_ICON: &str = "icons/archive.svg";
-const SIDEBAR_ICON: &str = "icons/panel-left.svg";
-const COLLAPSE_SIDEBAR_LABEL: &str = "Collapse sidebar";
-const EXPAND_SIDEBAR_LABEL: &str = "Expand sidebar";
-const SEND_ICON: &str = "icons/send-horizontal.svg";
+const PENCIL_ICON: &str = "icons/pencil.svg";
+const CLOCK_ICON: &str = "icons/clock.svg";
+const FOLDER_PLUS_ICON: &str = "icons/folder-plus.svg";
+const PANEL_LEFT_ICON: &str = "icons/panel-left.svg";
+const PANEL_RIGHT_ICON: &str = "icons/panel-right.svg";
+const SEARCH_ICON: &str = "icons/search.svg";
+const MAXIMIZE_ICON: &str = "icons/maximize-2.svg";
+const MINIMIZE_ICON: &str = "icons/minimize-2.svg";
+const ELLIPSIS_ICON: &str = "icons/ellipsis.svg";
+/// The right pane's "More" button and its menu's item.
+const MORE_LABEL: &str = "More";
+const HIDE_PANEL_LABEL: &str = "Hide panel";
+const FOLDER_ICON: &str = "icons/folder.svg";
+/// The empty states, worded as Zed words its own.
+const NO_PROJECTS_MESSAGE: &str = "Add a project to start threads in it";
+const NO_THREADS_MESSAGE: &str = "No threads yet";
+/// The new thread's heading.
+const DRAFT_HEADING: &str = "What should Claude work on?";
+/// The new thread's room under it (it sits a little above the middle) and
+/// between its heading and the composer.
+const DRAFT_BOTTOM: Pixels = px(48.);
+const DRAFT_HEADING_GAP: Pixels = px(22.);
+/// The width of the sidebar's empty state's column (Zed's `w_48`).
+const SIDEBAR_EMPTY_WIDTH: Pixels = px(192.);
+const SEND_ICON: &str = "icons/arrow-up.svg";
 
-/// The design's widths: the sidebar 272px, the right pane 420px and no
+/// The design's widths: the sidebar 264px, the right pane 400px and no
 /// wider than 540; the centre takes the rest. The sidebar may be dragged
 /// between Zed's threads-sidebar limits (200 to 800).
-const LEFT_WIDTH: Pixels = px(272.);
+const LEFT_WIDTH: Pixels = px(264.);
 const LEFT_MIN_WIDTH: Pixels = px(200.);
 const LEFT_MAX_WIDTH: Pixels = px(800.);
-const RIGHT_WIDTH: Pixels = px(420.);
+const RIGHT_WIDTH: Pixels = px(400.);
 const RIGHT_MIN_WIDTH: Pixels = px(280.);
 const RIGHT_MAX_WIDTH: Pixels = px(540.);
-/// The sidebar list's inset from the pane's edges.
-const SIDEBAR_LIST_INSET: Pixels = px(6.);
+/// The space over the sidebar's first row.
+const SIDEBAR_LIST_TOP: Pixels = px(2.);
+/// The composer's widest, and its insets: the field's 14 at the sides,
+/// 10 over it and 4 under; the toolbar's 6.
+const COMPOSER_MAX_WIDTH: Pixels = px(760.);
+const COMPOSER_FIELD_X: Pixels = px(14.);
+const COMPOSER_FIELD_TOP: Pixels = px(10.);
+const COMPOSER_FIELD_BOTTOM: Pixels = px(4.);
+const COMPOSER_TOOLBAR_X: Pixels = px(6.);
+/// The composer's toolbar, as the design's input box has it.
+const COMPOSER_TOOLBAR_HEIGHT: Pixels = px(40.);
+/// How often the sidebar's ages are worked out again: often enough that
+/// "now" turns into "1m" on time.
+const AGE_TICK: std::time::Duration = std::time::Duration::from_secs(30);
+/// The hint line under the composer.
+const COMPOSER_HINT_HEIGHT: Pixels = px(20.);
 
 /// The window's three panes over a [`WorkspaceModel`].
 pub struct WorkspaceView {
@@ -149,6 +362,10 @@ pub struct WorkspaceView {
     /// Focused when a sidebar row is clicked, so F2 reaches the workspace.
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
+    /// Where the sidebar's list is scrolled to, kept across renders.
+    sidebar_scroll: VirtualListScrollHandle,
+    /// Redraws now and then, so the sidebar's ages stay true.
+    _ticks: Task<()>,
 }
 
 impl EventEmitter<WorkspaceEvent> for WorkspaceView {}
@@ -160,17 +377,19 @@ impl Focusable for WorkspaceView {
 }
 
 impl WorkspaceView {
-    pub fn new(model: WorkspaceModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(mut model: WorkspaceModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        model.set_now(unix_now_ms());
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder(COMPOSER_PLACEHOLDER));
         let rename = cx.new(|cx| InputState::new(window, cx));
         let subscriptions = vec![
             cx.subscribe_in(
                 &composer,
                 window,
-                |this, _, event: &InputEvent, window, cx| {
-                    if let InputEvent::PressEnter { .. } = event {
-                        this.submit(window, cx);
-                    }
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.submit(window, cx),
+                    // The send button lights up with text to send, and the
+                    // box's edge with focus.
+                    InputEvent::Change | InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 },
             ),
             // Enter renames; Esc, or leaving the field, cancels, so only
@@ -193,6 +412,19 @@ impl WorkspaceView {
             rename,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
+            sidebar_scroll: VirtualListScrollHandle::new(),
+            _ticks: cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(AGE_TICK).await;
+                    let ticked = this.update(cx, |this, cx| {
+                        this.model.set_now(unix_now_ms());
+                        cx.notify();
+                    });
+                    if ticked.is_err() {
+                        break;
+                    }
+                }
+            }),
         }
     }
 
@@ -387,7 +619,7 @@ impl WorkspaceView {
             dialog
                 .title(
                     div()
-                        .typography(TextSize::Title, cx)
+                        .typography(TextSize::Ui, cx)
                         .font_weight(HEADING_WEIGHT)
                         .child(prompt.title.clone()),
                 )
@@ -395,8 +627,8 @@ impl WorkspaceView {
                 .w(DELETE_DIALOG_WIDTH)
                 .child(
                     div()
-                        .typography(TextSize::Prose, cx)
-                        .text_color(colors.text_secondary)
+                        .typography(TextSize::Ui, cx)
+                        .text_color(colors.text_muted)
                         .child(prompt.body.clone()),
                 )
                 .footer(
@@ -444,11 +676,24 @@ impl WorkspaceView {
     }
 
     /// Del: delete the selected thread, after asking. A project is
-    /// deleted only from its menu: Del while writing a new thread in it
-    /// does nothing.
+    /// deleted only from its menu: while a new thread is being written the
+    /// action is not available (see [`Self::render`]).
     fn delete_selected(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
-        if let Selection::Thread(id) = self.model.selection() {
+        if let Some(id) = self.model.selected_thread() {
             self.confirm_delete(Target::Thread(id), window, cx);
+        }
+    }
+
+    /// Thread › Rename: rename the selected thread, never the project a new
+    /// thread is being written in (F2 does that).
+    fn rename_selected_thread(
+        &mut self,
+        _: &RenameThread,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.model.selected_thread() {
+            self.start_rename(Target::Thread(id), window, cx);
         }
     }
 
@@ -538,107 +783,177 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> Pane {
-        let collapse = self.sidebar_toggle(COLLAPSE_SIDEBAR_LABEL, cx);
-        let add_project = IconButton::new(
-            Tag::new(
-                selector::ADD_PROJECT_BUTTON,
-                Role::Button,
-                ADD_PROJECT_LABEL,
-            ),
-            IconName::Plus,
+    /// The window's title bar: the logo and the app's menus (on macOS the
+    /// system's menu bar has them), the search box that opens the command
+    /// palette, and the account.
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> TitleBar {
+        let menus = if cfg!(target_os = "macos") {
+            Vec::new()
+        } else {
+            cx.get_menus().unwrap_or_default()
+        };
+        let search = SearchBox::new(
+            Tag::new(selector::SEARCH_BOX, Role::Button, SEARCH_LABEL),
+            Icon::empty().path(SEARCH_ICON),
+            key_label(COMMAND_PALETTE_KEY),
         )
-        .size(IconSize::Small)
-        .on_click(cx.listener(|this, _, window, cx| this.pick_project_folder(window, cx)));
+        .on_click(cx.listener(|this, _, window, cx| this.open_command_palette(window, cx)));
+        menus
+            .into_iter()
+            .fold(TitleBar::new(), |bar, menu| {
+                bar.start(menu_button(menu, self.focus.clone()))
+            })
+            .center(search)
+            .end(self.render_account())
+    }
 
-        let list = if self.model.entries().is_empty() {
-            div()
-                .px_2()
-                .py_1()
+    /// The account: an avatar whose menu says who and where the daemon
+    /// runs and opens the settings ([`OpenSettings`], which the app
+    /// handles).
+    fn render_account(&self) -> impl IntoElement {
+        let account = self.model.account();
+        let (label, heading) = (account.label(), account.heading());
+        MenuTrigger::new(
+            Tag::new(selector::ACCOUNT_BUTTON, Role::Button, label),
+            TriggerFace::Avatar(account.initial.into()),
+        )
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            menu.label(heading.clone())
+                .separator()
+                .menu(SETTINGS_ITEM, Box::new(OpenSettings))
+        })
+    }
+
+    /// The status bar's button that shows or hides the right pane.
+    fn right_panel_toggle(&self, cx: &mut Context<Self>) -> IconButton {
+        IconButton::new(
+            Tag::new(
+                selector::RIGHT_PANEL_TOGGLE,
+                Role::Button,
+                TOGGLE_RIGHT_PANEL_LABEL,
+            ),
+            Icon::empty().path(PANEL_RIGHT_ICON),
+        )
+        .toggle_state(self.model.right_panel_open())
+        .on_click(cx.listener(|this, _, _window, cx| this.toggle_right_panel(cx)))
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> Pane {
+        let add_project = |id: &'static str, cx: &mut Context<Self>| {
+            IconButton::new(
+                Tag::new(id, Role::Button, ADD_PROJECT_LABEL),
+                Icon::empty().path(FOLDER_PLUS_ICON),
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.pick_project_folder(window, cx)))
+        };
+
+        let body = self.model.sidebar_body();
+        let list = match body {
+            // As the design's first-run screen has it: the placeholder
+            // alone, with no header over it.
+            SidebarBody::FirstRun => EmptyState::new(NO_PROJECTS_MESSAGE)
+                .size(TextSize::Meta)
+                .width(SIDEBAR_EMPTY_WIDTH)
+                .action(
+                    ActionButton::new(Tag::new(
+                        selector::EMPTY_ADD_PROJECT_BUTTON,
+                        Role::Button,
+                        ADD_PROJECT_LABEL,
+                    ))
+                    .subtle()
+                    .keys(key_label(ADD_PROJECT_KEY))
+                    .full_width()
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.pick_project_folder(window, cx)),
+                    ),
+                )
+                .into_any_element(),
+            SidebarBody::Empty => div()
+                .px_3()
+                .py_1p5()
                 .text_color(cx.colors().color(Color::Muted))
                 .child(SIDEBAR_EMPTY)
+                .into_any_element(),
+            SidebarBody::List => {
+                // Virtualized, with each row's own height (the one the row is
+                // drawn at): one line for a project, two for a thread.
+                let sizes = self
+                    .model
+                    .entries()
+                    .iter()
+                    .map(|entry| size(px(0.), entry_height(entry).height()))
+                    .collect::<Vec<Size<Pixels>>>();
+                v_virtual_list(
+                    cx.entity(),
+                    "sidebar-entries",
+                    std::rc::Rc::new(sizes),
+                    move |this, range: std::ops::Range<usize>, _window, cx| {
+                        range
+                            .filter_map(|index| {
+                                let entry = this.model.entries().get(index)?.clone();
+                                Some(sidebar_row(entry, &this.rename, cx))
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                )
+                .track_scroll(&self.sidebar_scroll)
+                .flex_1()
                 .into_any_element()
-        } else {
-            uniform_list(
-                "sidebar-entries",
-                self.model.entries().len(),
-                cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
-                    range
-                        .filter_map(|index| {
-                            let entry = this.model.entries().get(index)?.clone();
-                            Some(sidebar_row(entry, &this.rename, cx))
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .flex_1()
-            .into_any_element()
+            }
         };
 
-        Pane::new()
-            .header(
-                Bar::toolbar()
-                    .window_start()
-                    .child(Logo::new(IconSize::Medium))
-                    .child(
-                        // The canvas sets the name at 600, a weight the
-                        // bundled fonts do not have; the heading weight is
-                        // the heaviest they do.
-                        div()
-                            .font_weight(HEADING_WEIGHT)
-                            .text_color(cx.colors().text_secondary)
-                            .child(APP_NAME),
-                    )
-                    .end(collapse),
-            )
-            .body(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .px(SIDEBAR_LIST_INSET)
-                    .py_0p5()
-                    .child(SectionHeader::new(PROJECTS_LABEL).end(add_project))
-                    .child(list),
-            )
-            .footer(self.render_footer(cx))
-    }
-
-    /// The sidebar's foot: who and where the daemon runs; its menu opens
-    /// the settings ([`OpenSettings`], which the app handles).
-    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let footer = self.model.footer();
-        let label = match &footer.host {
-            Some(host) => format!("{} | {host}", footer.name),
-            None => footer.name.clone(),
-        };
-        let button = FooterButton::new(
-            Tag::new(selector::SIDEBAR_FOOTER, Role::Button, label),
-            footer.initial,
-            footer.name,
+        let collapse = IconButton::new(
+            Tag::new(
+                selector::SIDEBAR_COLLAPSE,
+                Role::Button,
+                COLLAPSE_SIDEBAR_LABEL,
+            ),
+            Icon::empty().path(PANEL_LEFT_ICON),
         )
-        .when_some(footer.host, |button, host| button.place(host))
-        .dropdown_menu_with_anchor(Anchor::BottomLeft, |menu, _, _| {
-            menu.menu(SETTINGS_ITEM, Box::new(OpenSettings))
-        });
-        // One grid column: it stretches the menu's trigger wrapper, which
-        // gpui-component sizes to its content, across the sidebar.
-        div()
-            .flex_none()
-            .h(BarHeight::Status.height())
-            .px(SIDEBAR_LIST_INSET)
-            .grid()
-            .grid_cols(1)
-            .items_center()
-            .border_t_1()
-            .border_color(cx.colors().border)
-            .child(button)
+        .on_click(cx.listener(|this, _, _window, cx| this.toggle_sidebar(cx)));
+        let archived = IconButton::new(
+            Tag::new(
+                selector::ARCHIVED_BUTTON,
+                Role::Button,
+                ARCHIVED_THREADS_LABEL,
+            ),
+            Icon::empty().path(CLOCK_ICON),
+        )
+        // Nothing to show while nothing is archived.
+        .disabled(!self.model.has_archived())
+        .toggle_state(self.model.archived_open())
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_archived(window, cx)));
+
+        let pane = if body == SidebarBody::FirstRun {
+            Pane::new()
+        } else {
+            Pane::new().header(
+                Bar::header()
+                    .title(PROJECTS_LABEL)
+                    .title_color(Color::Secondary)
+                    .end(add_project(selector::ADD_PROJECT_BUTTON, cx)),
+            )
+        };
+        pane.body(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .pt(SIDEBAR_LIST_TOP)
+                .child(list),
+        )
+        .footer(
+            StatusBar::pane()
+                .start(collapse)
+                .start(archived)
+                .end(add_project(selector::ADD_PROJECT_FOOTER_BUTTON, cx)),
+        )
     }
 
-    fn render_center(&self, cx: &mut Context<Self>) -> Pane {
-        let banner = self.model.banner().map(|banner| {
-            StatusBanner::new(
+    fn render_center(&self, window: &Window, cx: &mut Context<Self>) -> Pane {
+        let notice = self.model.banner().map(|banner| {
+            div().flex_none().px_5().pt_3().child(Notice::new(
                 Tag::new(
                     selector::STATUS_LINE,
                     Role::Status,
@@ -647,37 +962,265 @@ impl WorkspaceView {
                 banner.tone,
                 banner.title,
                 banner.detail,
-            )
+            ))
         });
-        // Part of the window's title bar; at its left edge while the
-        // sidebar is collapsed.
-        let toolbar = Bar::toolbar().content().title_bar().map(|bar| {
-            if self.model.sidebar_open() {
-                bar
-            } else {
-                bar.window_start()
-                    .start(self.sidebar_toggle(EXPAND_SIDEBAR_LABEL, cx))
-            }
-        });
-        let pane = match self.model.center() {
-            Center::Thread { title, project } => {
-                Pane::new().header(toolbar.title(title).meta(project))
-            }
+        // In crust, as the title and status bars are.
+        let header = Bar::header().content().chrome();
+        match self.model.center() {
+            Center::Thread { title, project } => Pane::new()
+                .header(header.title(title).meta(project))
+                .body(div().children(notice))
+                .body(div().flex_1()),
             Center::Draft { project, root } => Pane::new()
-                .header(toolbar.title(NEW_THREAD_LABEL).meta(project))
-                .footer(self.render_composer(root, cx)),
-        };
-        pane.body(div().children(banner)).body(div().flex_1())
+                .header(header.title(NEW_THREAD_LABEL))
+                .body(div().children(notice))
+                .body(self.render_draft(project, root, window, cx)),
+        }
     }
 
-    /// The button that collapses the sidebar or expands it again; `label`
-    /// says which.
-    fn sidebar_toggle(&self, label: &'static str, cx: &mut Context<Self>) -> IconButton {
-        IconButton::new(
-            Tag::new(selector::SIDEBAR_TOGGLE, Role::Button, label),
-            Icon::empty().path(SIDEBAR_ICON),
+    /// A new thread, as the canvas's "new thread" screen has it: a heading
+    /// and where the thread will be, then the composer, together a little
+    /// above the middle of the pane.
+    fn render_draft(
+        &self,
+        project: String,
+        root: Option<String>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = cx.colors();
+        let place = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .typography(TextSize::Meta, cx)
+            .text_color(colors.color(Color::Muted))
+            .child(Icon::empty().path(FOLDER_ICON).size(IconSize::XSmall.px()))
+            .child(project)
+            .when_some(root, |place, root| {
+                place
+                    .child(div().text_color(colors.separator).child("·"))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .typography(TextSize::CodeSmall, cx)
+                            .text_color(colors.color(Color::Secondary))
+                            .child(root),
+                    )
+            });
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .pb(DRAFT_BOTTOM)
+            .child(
+                div().flex().justify_center().px_6().child(
+                    div()
+                        .flex_1()
+                        // A narrow pane squeezes it: the heading wraps.
+                        .min_w_0()
+                        .max_w(COMPOSER_MAX_WIDTH)
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .text_center()
+                                .gap_2p5()
+                                .mb(DRAFT_HEADING_GAP)
+                                .child(div().typography(TextSize::Title, cx).child(DRAFT_HEADING))
+                                .child(place),
+                        )
+                        .child(self.render_composer(window, cx)),
+                ),
+            )
+    }
+
+    /// The right pane: its tabs, Changes and History, each saying it has
+    /// nothing yet, as Zed's empty panels do, until the daemon sends what
+    /// belongs there.
+    fn render_right(&self, cx: &mut Context<Self>) -> Pane {
+        let open = self.model.right_tab();
+        let tabs = RightTab::ALL
+            .into_iter()
+            .fold(PanelTabs::new(), |tabs, tab| {
+                tabs.tab(
+                    Tag::new(selector::right_tab(tab.label()), Role::Tab, tab.label()),
+                    tab == open,
+                    cx.listener(move |this, _, _window, cx| this.select_right_tab(tab, cx)),
+                )
+            });
+        let full_screen = self.model.full_screen_toggle();
+        let full_screen_icon = match full_screen {
+            FullScreenToggle::Enter => MAXIMIZE_ICON,
+            FullScreenToggle::Exit => MINIMIZE_ICON,
+        };
+        let toggle = IconButton::new(
+            Tag::new(
+                selector::RIGHT_PANEL_FULL_SCREEN,
+                Role::Button,
+                full_screen.label(),
+            ),
+            Icon::empty().path(full_screen_icon),
         )
-        .on_click(cx.listener(|this, _, _window, cx| this.toggle_sidebar(cx)))
+        .on_click(cx.listener(|this, _, _window, cx| this.toggle_right_panel_full_screen(cx)));
+        let view = cx.entity().downgrade();
+        let more = MenuTrigger::new(
+            Tag::new(selector::RIGHT_PANEL_MORE, Role::Button, MORE_LABEL),
+            TriggerFace::Icon(Box::new(Icon::empty().path(ELLIPSIS_ICON))),
+        )
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            let view = view.clone();
+            menu.item(
+                PopupMenuItem::new(HIDE_PANEL_LABEL).on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| this.toggle_right_panel(cx));
+                }),
+            )
+        });
+        Pane::new()
+            .body(tabs.end(toggle).end(more))
+            .body(EmptyState::new(open.placeholder()))
+    }
+
+    fn toggle_right_panel_full_screen(&mut self, cx: &mut Context<Self>) {
+        self.model.toggle_right_panel_full_screen();
+        cx.notify();
+    }
+
+    fn select_right_tab(&mut self, tab: RightTab, cx: &mut Context<Self>) {
+        self.model.select_right_tab(tab);
+        cx.notify();
+    }
+
+    /// The window's status bar: while the sidebar is collapsed, the button
+    /// that brings it back; what is wrong, in its tone, when anything is;
+    /// the button that shows or hides the right pane at its end.
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> StatusBar {
+        let expand = (!self.model.sidebar_open()).then(|| {
+            IconButton::new(
+                Tag::new(selector::SIDEBAR_TOGGLE, Role::Button, EXPAND_SIDEBAR_LABEL),
+                Icon::empty().path(PANEL_LEFT_ICON),
+            )
+            .on_click(cx.listener(|this, _, _window, cx| this.toggle_sidebar(cx)))
+        });
+        let problem = self.model.banner().map(|banner| {
+            div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_color(cx.colors().tone(banner.tone))
+                .child(Dot::new(banner.tone))
+                .child(div().min_w_0().truncate().child(banner.title))
+        });
+        StatusBar::window()
+            .start(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(expand)
+                    .children(problem),
+            )
+            .end(self.right_panel_toggle(cx))
+    }
+
+    /// Open the command palette over the window: the threads not archived
+    /// (choosing one shows it), then the commands the menus have (choosing
+    /// one closes the palette and dispatches its action from the
+    /// workspace, as a menu would).
+    pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let threads = self.model.palette_threads();
+        // Only what the workspace, which a command is dispatched from,
+        // would handle now (no Delete without a thread selected).
+        let commands = palette_commands()
+            .into_iter()
+            .filter(|(_, action)| window.is_action_available_in(action.as_ref(), &self.focus, cx))
+            .collect::<Vec<_>>();
+        let state = cx.new(|cx| CommandState::new(window, cx));
+        state.update(cx, |state, cx| state.focus(window, cx));
+        let view = cx.entity().downgrade();
+        let focus = self.focus.clone();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let thread_items = threads.iter().map(|thread| {
+                CommandItem::new()
+                    .label(thread.title.clone())
+                    .keywords([thread.project.clone()])
+            });
+            let command_items = commands
+                .iter()
+                .map(|(label, _)| CommandItem::new().label(label.clone()));
+            // What each row stands for, by the palette's section and row.
+            let choices: Vec<Vec<PaletteChoice>> = vec![
+                threads
+                    .iter()
+                    .map(|thread| PaletteChoice::Thread(thread.id))
+                    .collect(),
+                commands
+                    .iter()
+                    .map(|(_, action)| PaletteChoice::Command(action.boxed_clone()))
+                    .collect(),
+            ];
+            let on_confirm = {
+                let view = view.clone();
+                let focus = focus.clone();
+                move |path: gpui_component::IndexPath, window: &mut Window, cx: &mut gpui::App| {
+                    window.close_dialog(cx);
+                    match choices
+                        .get(path.section)
+                        .and_then(|rows| rows.get(path.row))
+                    {
+                        Some(PaletteChoice::Thread(id)) => {
+                            let id = *id;
+                            let _ = view.update(cx, |this, cx| this.select_thread(id, window, cx));
+                        }
+                        Some(PaletteChoice::Command(action)) => {
+                            window.focus(&focus, cx);
+                            window.dispatch_action(action.boxed_clone(), cx);
+                        }
+                        None => {}
+                    }
+                }
+            };
+            dialog
+                .w(PALETTE_WIDTH)
+                .margin_top(PALETTE_TOP)
+                .close_button(false)
+                .p_0()
+                .child(
+                    Command::new(&state)
+                        .group(
+                            CommandGroup::new()
+                                .label(PALETTE_THREADS)
+                                .items(thread_items),
+                        )
+                        .group(
+                            CommandGroup::new()
+                                .label(PALETTE_COMMANDS)
+                                .items(command_items),
+                        )
+                        .placeholder(SEARCH_LABEL)
+                        .bordered(false)
+                        .on_confirm(on_confirm)
+                        .on_cancel(|window, cx| window.close_dialog(cx)),
+                )
+        });
+    }
+
+    /// Ctrl+K, or View › Command palette.
+    fn command_palette(&mut self, _: &CommandPalette, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_command_palette(window, cx);
+    }
+
+    /// Start a new thread where the selection is.
+    fn new_thread(&mut self, _: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
+        let group = self.model.current_group();
+        self.start_draft(group, window, cx);
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -685,91 +1228,128 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// The composer: a borderless field over a bar that says where the
-    /// thread will run (the project's folder) and sends it.
-    fn render_composer(&self, root: Option<String>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn toggle_right_panel(&mut self, cx: &mut Context<Self>) {
+        self.model.toggle_right_panel();
+        cx.notify();
+    }
+
+    /// The composer: a raised box with the field over a toolbar that sends
+    /// it, its edge in the accent while it has focus; under it, which key
+    /// sends.
+    fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.colors();
-        let place = match root {
-            Some(root) => div()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .child(Icon::empty().path(FOLDER_ICON).size(IconSize::Small.px()))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .typography(TextSize::CodeSmall, cx)
-                        .text_color(colors.text_secondary)
-                        .child(root),
-                ),
-            None => div().child(NO_PROJECT),
-        };
-        let send = IconButton::new(
+        let composer = self.composer.read(cx);
+        let ready = composer_ready(&composer.value());
+        let focused = composer.focus_handle(cx).is_focused(window);
+        let send = SendButton::new(
             Tag::new(selector::NEW_THREAD_BUTTON, Role::Button, NEW_THREAD_LABEL),
             Icon::empty().path(SEND_ICON),
         )
-        .framed(ControlSize::Medium)
+        .ready(ready)
         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
+        let field = div()
+            .px(COMPOSER_FIELD_X)
+            .pt(COMPOSER_FIELD_TOP)
+            .pb(COMPOSER_FIELD_BOTTOM)
+            .child(
+                Input::new(&self.composer)
+                    .appearance(false)
+                    // Its text lines up with the box's inset.
+                    .px_0()
+                    .typography(TextSize::Prose, cx)
+                    .tagged(Tag::new(
+                        selector::COMPOSER_INPUT,
+                        Role::TextInput,
+                        COMPOSER_PLACEHOLDER,
+                    )),
+            );
+        let toolbar = div()
+            .h(COMPOSER_TOOLBAR_HEIGHT)
+            .px(COMPOSER_TOOLBAR_X)
+            .flex()
+            .items_center()
+            .child(div().flex_1())
+            .child(send);
+        let hint = div()
+            .h(COMPOSER_HINT_HEIGHT)
+            .px_1()
+            .flex()
+            .items_end()
+            .justify_between()
+            .gap_4()
+            .typography(TextSize::Hint, cx)
+            .text_color(colors.color(Color::Placeholder))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .child(div().text_color(colors.color(Color::Muted)).child(SEND_KEY))
+                    .child(SEND_HINT),
+            );
         div()
-            .flex_none()
             .flex()
             .flex_col()
             .child(
-                div().px_5().py_1p5().child(
-                    Input::new(&self.composer)
-                        .appearance(false)
-                        // Its text lines up with the bar below.
-                        .px_0()
-                        .typography(TextSize::Prose, cx)
-                        .tagged(Tag::new(
-                            selector::COMPOSER_INPUT,
-                            Role::TextInput,
-                            COMPOSER_PLACEHOLDER,
-                        )),
-                ),
-            )
-            .child(
                 div()
-                    .h(BarHeight::Status.height())
-                    .pl_5()
-                    .pr_2()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .border_t_1()
-                    .border_color(colors.border)
-                    .text_color(colors.color(Color::Muted))
-                    .child(place)
-                    .child(div().flex_1())
-                    .child(send),
+                    .rounded(Radius::Surface.px())
+                    .bg(colors.surface_raised)
+                    .border_1()
+                    .border_color(if focused {
+                        colors.accent
+                    } else {
+                        colors.border_variant
+                    })
+                    .overflow_hidden()
+                    .child(field)
+                    .child(toolbar),
             )
+            .child(hint)
     }
 }
 
-/// One sidebar row: a project (click to show or hide its threads; `+`, on
-/// hover, to start a thread in it unless it is archived), a thread (click
-/// to show it), or the "Archived" header (click to show or hide what is
-/// archived). A project or thread renames and archives (or unarchives)
-/// from its context menu, and while it is being renamed shows the `rename`
-/// field in its label's place.
+/// How tall a sidebar row is drawn, and measured by the virtual list: two
+/// lines for a thread ([`SidebarEntry::is_two_line`]), one otherwise.
+fn entry_height(entry: &SidebarEntry) -> RowHeight {
+    if entry.is_two_line() {
+        RowHeight::Thread
+    } else {
+        RowHeight::Row
+    }
+}
+
+/// One sidebar row: "No threads yet" under a project with none, a project
+/// (click to show or hide its threads; `+`, on hover, to start a thread in
+/// it unless it is archived), a thread (click to show it; on hover,
+/// buttons that rename and archive it unless it is archived), or the
+/// "Archived" header (click to show or hide what is archived). A project
+/// or thread renames and archives (or unarchives) from its context menu,
+/// and while it is being renamed shows the `rename` field in its label's
+/// place.
 fn sidebar_row(
     entry: SidebarEntry,
     rename: &Entity<InputState>,
     cx: &mut Context<WorkspaceView>,
-) -> ListRow {
+) -> AnyElement {
     let view = cx.entity().downgrade();
-    match entry {
+    let height = entry_height(&entry);
+    let row = match entry {
+        SidebarEntry::NoThreads { group } => {
+            return PlaceholderRow::new(Tag::new(
+                selector::no_threads(group),
+                Role::ListItem,
+                NO_THREADS_MESSAGE,
+            ))
+            .into_any_element();
+        }
         SidebarEntry::Group {
             group,
             name,
             thread_count,
             new_thread_label,
+            collapsed,
             drafting,
             renaming,
             archived,
-            ..
         } => {
             let new_thread = IconButton::new(
                 Tag::new(
@@ -779,10 +1359,11 @@ fn sidebar_row(
                 ),
                 IconName::Plus,
             )
-            .size(IconSize::Small)
             .on_click(cx.listener(move |this, _, window, cx| this.start_draft(group, window, cx)));
             let row = ListRow::new(Tag::new(selector::group_row(group), Role::ListItem, &name))
-                .icon(Icon::empty().path(FOLDER_ICON))
+                .height(height)
+                .icon(chevron(collapsed))
+                .emphasis()
                 .meta(thread_count.to_string())
                 // An archived project takes no new threads.
                 .map(|row| {
@@ -801,8 +1382,8 @@ fn sidebar_row(
             match group.project_id() {
                 Some(id) => row.context_menu(row_menu(
                     view,
-                    Target::Project(id),
-                    RowState {
+                    RowMenu {
+                        target: Target::Project(id),
                         selected: drafting,
                         archived,
                     },
@@ -813,32 +1394,128 @@ fn sidebar_row(
         SidebarEntry::Thread {
             id,
             title,
+            agent,
+            age,
             selected,
             renaming,
             archived,
             meta,
-        } => ListRow::new(Tag::new(selector::thread_row(id), Role::ListItem, &title))
-            .nested()
-            .selected(selected)
-            .when_some(meta, |row, meta| row.meta(meta).reserve_end())
-            .when(renaming, |row| row.editor(rename_field(rename, &title, cx)))
-            .on_click(cx.listener(move |this, _, window, cx| this.select_thread(id, window, cx)))
-            .context_menu(row_menu(
-                view,
-                Target::Thread(id),
-                RowState { selected, archived },
-            )),
-        SidebarEntry::Archived { count, .. } => ListRow::new(Tag::new(
+        } => {
+            // When it was created, then, for an archived thread listed on
+            // its own, where it was.
+            let detail = div()
+                .flex()
+                .gap_1p5()
+                .child(age)
+                .when_some(meta, |detail, meta| {
+                    detail
+                        .child(div().text_color(cx.colors().separator).child("·"))
+                        .child(meta)
+                });
+            let target = Target::Thread(id);
+            let actions = (!archived && !renaming).then(|| {
+                let rename_button = IconButton::new(
+                    Tag::new(
+                        selector::rename_thread(id),
+                        Role::Button,
+                        RENAME_THREAD_LABEL,
+                    ),
+                    Icon::empty().path(PENCIL_ICON),
+                )
+                .control_size(ControlSize::Chip)
+                .icon_size(IconSize::XSmall)
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.start_rename(target, window, cx)),
+                );
+                let archive_button = IconButton::new(
+                    Tag::new(
+                        selector::archive_thread(id),
+                        Role::Button,
+                        ARCHIVE_THREAD_LABEL,
+                    ),
+                    Icon::empty().path(ARCHIVE_ICON),
+                )
+                .control_size(ControlSize::Chip)
+                .icon_size(IconSize::XSmall)
+                .on_click(cx.listener(move |this, _, _window, cx| this.archive(target, cx)));
+                (rename_button, archive_button)
+            });
+            ListRow::new(Tag::new(selector::thread_row(id), Role::ListItem, &title))
+                .height(height)
+                .nested()
+                .marker(AgentMark::new(agent))
+                .detail(detail)
+                .selected(selected)
+                .when_some(actions, |row, (rename_button, archive_button)| {
+                    row.end_on_hover(rename_button).end_on_hover(archive_button)
+                })
+                .when(renaming, |row| row.editor(rename_field(rename, &title, cx)))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.select_thread(id, window, cx)),
+                )
+                .context_menu(row_menu(
+                    view,
+                    RowMenu {
+                        target,
+                        selected,
+                        archived,
+                    },
+                ))
+        }
+        SidebarEntry::Archived { count, collapsed } => ListRow::new(Tag::new(
             selector::ARCHIVED_ROW,
             Role::ListItem,
             ARCHIVED_LABEL,
         ))
-        .icon(Icon::empty().path(ARCHIVE_ICON))
+        .height(height)
+        .icon(chevron(collapsed))
         .muted()
         .meta(count.to_string())
         .reserve_end()
         .on_click(cx.listener(|this, _, window, cx| this.toggle_archived(window, cx))),
-    }
+    };
+    row.into_any_element()
+}
+
+/// One of the app's menus as a title-bar button that opens it. Its items
+/// act where focus is in the workspace (so Edit's reach the field being
+/// typed in), or else on the `workspace` itself, and are greyed out where
+/// nothing would handle them there (Thread › Delete thread… while a new
+/// thread is being written), as macOS's menu bar does by itself.
+fn menu_button(menu: OwnedMenu, workspace: FocusHandle) -> impl IntoElement {
+    let tag = Tag::new(selector::menu(&menu.name), Role::Button, menu.name.clone());
+    let items = menu.items;
+    MenuTrigger::new(tag, TriggerFace::Label).dropdown_menu_with_anchor(
+        Anchor::TopLeft,
+        move |popup, window, cx| {
+            let target = match window.focused(cx) {
+                Some(focus) if workspace.contains_focused(window, cx) => focus,
+                _ => workspace.clone(),
+            };
+            items.iter().fold(
+                popup.action_context(target.clone()),
+                |popup, item| match item {
+                    OwnedMenuItem::Separator => popup.separator(),
+                    OwnedMenuItem::Action { name, action, .. } => popup.menu_with_disabled(
+                        name.clone(),
+                        action.boxed_clone(),
+                        !window.is_action_available_in(action.as_ref(), &target, cx),
+                    ),
+                    OwnedMenuItem::Submenu(_) | OwnedMenuItem::SystemMenu(_) => popup,
+                },
+            )
+        },
+    )
+}
+
+/// A collapsible row's chevron: right while what it heads is hidden, down
+/// while it is shown.
+fn chevron(collapsed: bool) -> Icon {
+    Icon::empty().path(if collapsed {
+        CHEVRON_RIGHT_ICON
+    } else {
+        CHEVRON_DOWN_ICON
+    })
 }
 
 /// The field that edits `name` in its row: borderless, in the row's own
@@ -855,46 +1532,30 @@ fn rename_field(rename: &Entity<InputState>, name: &str, cx: &gpui::App) -> impl
         ))
 }
 
-/// What a row's context menu depends on: whether the row is the
-/// selection (the one F2 acts on, so the menu shows F2 only there) and
-/// whether it is archived (Unarchive instead of Archive).
-#[derive(Clone, Copy)]
-struct RowState {
-    selected: bool,
-    archived: bool,
-}
-
-/// A project's or thread's context menu: Rename, then Archive, or
-/// Unarchive for what is archived, then, last and in the error colour,
-/// Delete…, which asks first. The view may be gone by the time the menu is
-/// used, so each item checks.
+/// A project's or thread's context menu ([`RowMenu`]): Rename, then
+/// Archive or Unarchive, then, last and in the error colour, Delete…,
+/// which asks first. The view may be gone by the time the menu is used, so
+/// each item checks.
 fn row_menu(
     view: WeakEntity<WorkspaceView>,
-    target: Target,
-    RowState { selected, archived }: RowState,
+    row: RowMenu,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _, _| {
+        let RowMenu {
+            target, archived, ..
+        } = row;
         let rename = view.clone();
         let archive = view.clone();
         let delete = view.clone();
-        let delete_item = match target {
-            Target::Project(_) => DELETE_PROJECT_ITEM,
-            Target::Thread(_) => DELETE_THREAD_ITEM,
-        };
         menu.item(
             PopupMenuItem::new(RENAME_ITEM)
-                .when(selected, |item| item.action(Box::new(Rename)))
+                .when(row.shows_rename_key(), |item| item.action(Box::new(Rename)))
                 .on_click(move |_, window, cx| {
                     let _ = rename.update(cx, |this, cx| this.start_rename(target, window, cx));
                 }),
         )
         .item(
-            PopupMenuItem::new(if archived {
-                UNARCHIVE_ITEM
-            } else {
-                ARCHIVE_ITEM
-            })
-            .on_click(move |_, _, cx| {
+            PopupMenuItem::new(row.archive_label()).on_click(move |_, _, cx| {
                 let _ = archive.update(cx, |this, cx| {
                     if archived {
                         this.unarchive(target, cx);
@@ -906,11 +1567,8 @@ fn row_menu(
         )
         .separator()
         .item(
-            PopupMenuItem::new(delete_item)
-                // Del deletes the selected thread, so it shows only there.
-                .when(selected && matches!(target, Target::Thread(_)), |item| {
-                    item.action(Box::new(Delete))
-                })
+            PopupMenuItem::new(row.delete_label())
+                .when(row.shows_delete_key(), |item| item.action(Box::new(Delete)))
                 .danger()
                 .on_click(move |_, window, cx| {
                     let _ = delete.update(cx, |this, cx| this.confirm_delete(target, window, cx));
@@ -920,30 +1578,66 @@ fn row_menu(
 }
 
 impl Render for WorkspaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The centre and the right pane, over the status bar; in full
+        // screen, the right pane alone.
+        let full_screen = self.model.right_panel_full_screen();
+        let main = if full_screen {
+            self.render_right(cx).into_any_element()
+        } else {
+            h_resizable("workspace-main")
+                .child(resizable_panel().child(self.render_center(window, cx)))
+                .child(
+                    resizable_panel()
+                        .size(RIGHT_WIDTH)
+                        .size_range(RIGHT_MIN_WIDTH..RIGHT_MAX_WIDTH)
+                        .fixed()
+                        .visible(self.model.right_panel_open())
+                        .child(self.render_right(cx)),
+                )
+                .into_any_element()
+        };
+        let main = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(div().flex_1().min_h_0().child(main))
+            .child(self.render_status_bar(cx));
         let panes = h_resizable("workspace")
             .child(
                 resizable_panel()
                     .size(LEFT_WIDTH)
                     .size_range(LEFT_MIN_WIDTH..LEFT_MAX_WIDTH)
                     .fixed()
-                    .visible(self.model.sidebar_open())
+                    .visible(self.model.sidebar_open() && !full_screen)
                     .child(self.render_sidebar(cx)),
             )
-            .child(resizable_panel().child(self.render_center(cx)))
-            .child(
-                resizable_panel()
-                    .size(RIGHT_WIDTH)
-                    .size_range(RIGHT_MIN_WIDTH..RIGHT_MAX_WIDTH)
-                    .fixed()
-                    .child(Pane::new().header(Bar::toolbar().window_end())),
-            );
+            .child(resizable_panel().child(main));
         div()
             .size_full()
+            .flex()
+            .flex_col()
+            .bg(cx.colors().window_background)
             .track_focus(&self.focus)
             .key_context(KEY_CONTEXT)
             .on_action(cx.listener(Self::rename_selected))
-            .on_action(cx.listener(Self::delete_selected))
+            // Thread › Rename and Delete act on a thread alone, so they are
+            // available (and the menus enable them) only while one is
+            // selected.
+            .when(self.model.selected_thread().is_some(), |workspace| {
+                workspace
+                    .on_action(cx.listener(Self::rename_selected_thread))
+                    .on_action(cx.listener(Self::delete_selected))
+            })
+            .on_action(cx.listener(Self::new_thread))
+            .on_action(cx.listener(Self::command_palette))
+            .on_action(
+                cx.listener(|this, _: &AddProject, window, cx| {
+                    this.pick_project_folder(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &ToggleRightPanel, _, cx| this.toggle_right_panel(cx)))
             // Esc in the rename field (which lets it through) cancels.
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
                 if this.model.renaming().is_some() {
@@ -952,6 +1646,7 @@ impl Render for WorkspaceView {
                     cx.propagate();
                 }
             }))
-            .child(panes)
+            .child(self.render_title_bar(cx))
+            .child(div().flex_1().min_h_0().child(panes))
     }
 }

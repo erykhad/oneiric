@@ -65,15 +65,16 @@ pub fn run(
                 return;
             }
             app::bind_keys(cx);
-            // Room for the workspace's three panes: the 272px sidebar and
-            // the 420px right pane leave the centre 588px.
+            app::set_menus(cx);
+            // Room for the workspace's three panes: the 264px sidebar and
+            // the 400px right pane leave the centre 616px.
             let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
                         title: Some(APP_TITLE.into()),
-                        // The workspace's toolbars are the title bar.
+                        // The workspace draws its own title bar.
                         appears_transparent: true,
                         ..Default::default()
                     }),

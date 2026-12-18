@@ -100,12 +100,15 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
         .iter()
         .map(|e| (e.selector(), e.tag.role))
         .collect();
-    // Sidebar first (its foot last), then the centre; the status line is painted only when
-    // there is something wrong to say (not here: connected, no notice).
+    // The title bar first, then the sidebar (its foot last), the centre, the right pane's
+    // tabs and the status bar;
+    // the status line is painted only when there is something wrong to say (not here:
+    // connected, no notice).
     assert_eq!(
         summary,
         [
-            (selector::SIDEBAR_TOGGLE, Role::Button),
+            (selector::SEARCH_BOX, Role::Button),
+            (selector::ACCOUNT_BUTTON, Role::Button),
             (selector::ADD_PROJECT_BUTTON, Role::Button),
             (
                 selector::new_thread_in(Group::NoProject).as_str(),
@@ -116,12 +119,27 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
                 Role::ListItem
             ),
             (
+                selector::rename_thread(ThreadId::new(1)).as_str(),
+                Role::Button
+            ),
+            (
+                selector::archive_thread(ThreadId::new(1)).as_str(),
+                Role::Button
+            ),
+            (
                 selector::thread_row(ThreadId::new(1)).as_str(),
                 Role::ListItem
             ),
-            (selector::SIDEBAR_FOOTER, Role::Button),
+            (selector::SIDEBAR_COLLAPSE, Role::Button),
+            (selector::ARCHIVED_BUTTON, Role::Button),
+            (selector::ADD_PROJECT_FOOTER_BUTTON, Role::Button),
             (selector::COMPOSER_INPUT, Role::TextInput),
             (selector::NEW_THREAD_BUTTON, Role::Button),
+            (selector::right_tab("Changes").as_str(), Role::Tab),
+            (selector::right_tab("History").as_str(), Role::Tab),
+            (selector::RIGHT_PANEL_FULL_SCREEN, Role::Button),
+            (selector::RIGHT_PANEL_MORE, Role::Button),
+            (selector::RIGHT_PANEL_TOGGLE, Role::Button),
         ]
     );
     assert_eq!(

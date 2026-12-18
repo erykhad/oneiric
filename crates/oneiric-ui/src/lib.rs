@@ -5,6 +5,7 @@
 //! Long lists are always virtualized.
 
 pub mod assets;
+pub mod clock;
 pub mod components;
 pub mod elements;
 #[cfg(feature = "test-support")]

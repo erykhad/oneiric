@@ -3,6 +3,13 @@
 use oneiric_protocol::{ProjectId, ThreadId, WireMachine, WireProject, WireThread};
 
 use super::WorkspaceModel;
+use crate::clock::unix_now_ms;
+
+/// `minutes` before now, in milliseconds since the Unix epoch, so the
+/// gallery shows threads of a realistic age ("4m", "3h", "2d").
+fn minutes_ago(minutes: u64) -> u64 {
+    unix_now_ms().saturating_sub(minutes * 60_000)
+}
 
 impl WorkspaceModel {
     /// A model with `count` threads in no project, for the gallery and
@@ -17,7 +24,7 @@ impl WorkspaceModel {
                 thread_id: ThreadId::new(id),
                 project_id: None,
                 title: format!("Thread {id}: refactor the session state machine"),
-                created_at_ms: 0,
+                created_at_ms: minutes_ago(id * 7),
                 archived_at_ms: None,
             })
             .collect();
@@ -38,11 +45,11 @@ impl WorkspaceModel {
             created_at_ms: 0,
             archived_at_ms: None,
         };
-        let thread = |thread_id: u64, project_id: Option<u64>, title: &str| WireThread {
+        let thread = |thread_id: u64, project_id: Option<u64>, title: &str, minutes| WireThread {
             thread_id: ThreadId::new(thread_id),
             project_id: project_id.map(ProjectId::new),
             title: title.into(),
-            created_at_ms: 0,
+            created_at_ms: minutes_ago(minutes),
             archived_at_ms: None,
         };
         model.show_snapshot(
@@ -51,10 +58,15 @@ impl WorkspaceModel {
                 project(2, "the-zed", "C:\\work\\the-zed"),
             ],
             &[
-                thread(4, Some(1), "Projects and threads in the sidebar"),
-                thread(3, None, "Draft release notes"),
-                thread(2, Some(2), "Read how the sidebar groups threads"),
-                thread(1, Some(1), "Refactor the session state machine"),
+                thread(4, Some(1), "Projects and threads in the sidebar", 0),
+                thread(3, None, "Draft release notes", 4),
+                thread(2, Some(2), "Read how the sidebar groups threads", 3 * 60),
+                thread(
+                    1,
+                    Some(1),
+                    "Refactor the session state machine",
+                    2 * 24 * 60,
+                ),
             ],
         );
         model
@@ -78,14 +90,14 @@ impl WorkspaceModel {
             thread_id: ThreadId::new(5),
             project_id: Some(ProjectId::new(3)),
             title: "Try a webview shell".into(),
-            created_at_ms: 0,
+            created_at_ms: minutes_ago(12 * 24 * 60),
             archived_at_ms: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(3),
             project_id: None,
             title: "Draft release notes".into(),
-            created_at_ms: 0,
+            created_at_ms: minutes_ago(4),
             archived_at_ms: Some(1),
         });
         model.toggle_archived();

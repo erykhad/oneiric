@@ -132,30 +132,46 @@ new threads, the row keeps its name until the daemon sends it renamed, and a
 rename that does not go through opens again with what was typed, unless
 another rename is open by then. The same menu archives or unarchives the row;
 archived projects (with their threads) and threads are listed under one
-"Archived" row at the bottom of the sidebar, closed until clicked. Its
-last item, or Del on the selected thread, deletes the row after a dialog that
-says what goes and what stays (focus starts on Cancel, so Enter never
+"Archived" row at the bottom of the sidebar, closed until clicked (the
+clock in the sidebar's footer opens and closes it too). A thread's row
+also shows rename and archive buttons on hover. The menu's last item, or
+Del on the selected thread, deletes the row after a dialog that says what
+goes and what stays (focus starts on Cancel, so Enter never
 deletes); a project's delete names the threads the dialog counted, and
 the daemon refuses it if the project has others by then.
 
-The sidebar's foot shows who and where the daemon runs: an avatar with the
-user's initial, the user's name and the machine's, as `welcome.machine`
-says (`oneiricd` reads them from the system; it is not an account). It is a
-gpui-component dropdown menu whose item dispatches `OpenSettings`, which
-`AppView` handles.
-
 Both windows draw their own title bars (`TitlebarOptions::appears_transparent`).
-In the main window the three panes' toolbars are the title bar
-(`Bar::title_bar`, `window_start`, `window_end`): their empty space,
-titles and the logo move the window and a double-click maximizes it,
-through GPUI's window control areas; buttons stay outside those areas,
-since on Windows a drag area under a button would take its clicks. On
-Windows the rightmost toolbar ends with the caption buttons
-(`WindowCaptions`, shared with the settings window); on macOS the leftmost
-leaves room for the traffic lights.
+The main window's (`TitleBar`) runs across all three panes, as tall as
+Zed's (32px on Windows): the logo, the app's menus, the search box, then
+the account. Its empty space moves the window (a double-click maximizes
+it) through GPUI's window control areas; buttons stay outside the drag
+area, since on Windows a drag area under a button would take its clicks.
+On Windows it ends with the caption buttons (`WindowCaptions`, shared with
+the settings window); on macOS it leaves room for the traffic lights.
+
+The menus (File, Edit, View, Thread) are set once with `cx.set_menus`
+(`views::app_menus`), as Zed does: the title bar draws them from
+`cx.get_menus()` on Windows, and macOS's menu bar would show them. Every
+item is an action: the workspace's (`NewThread`, `ToggleSidebar`, …,
+handled on its root), the app's (`OpenSettings`, `Quit`), or a text
+field's (Edit's Undo, Copy, …, sent to where focus was when the menu
+opened). Git and Help are left out until there is something behind them.
+The search box, or Ctrl+K, opens a command palette (gpui-component's
+`Command` in a dialog) over the threads not archived and the same
+commands; a command chosen there is dispatched from the workspace, as a
+menu item is.
+
+The account is an avatar with the initial of the user the daemon runs as;
+its gpui-component dropdown menu names that user and the machine, as
+`welcome.machine` says (`oneiricd` reads them from the system; it is not an
+account), and its item dispatches `OpenSettings`, which `AppView` handles.
+Under the centre and right panes, the status bar starts, while the sidebar
+is collapsed, with the button that brings it back, repeats the problem the
+centre's notice names, in its tone, and ends with the button that shows or
+hides the right pane.
 
 The settings window is a second OS window (`oneiric_ui::views::settings`),
-opened from the sidebar footer's menu or `Ctrl+,` (`Cmd+,` on macOS);
+opened from the account menu or `Ctrl+,` (`Cmd+,` on macOS);
 opening it again brings it forward. It shows its title bar, a sidebar with search and the sections, and one row per
 setting: title, scope, a dot and Reset when the file sets it, description,
 key and control. The title, description, scope and choices come from the

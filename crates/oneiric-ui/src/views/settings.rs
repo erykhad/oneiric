@@ -180,8 +180,9 @@ impl SettingsView {
             .child(TITLE);
         div()
             .flex_none()
-            .h(BarHeight::Toolbar.height())
+            .h(BarHeight::TitleBar.height())
             .flex()
+            .bg(colors.window_background)
             .border_b_1()
             .border_color(colors.border)
             .child(title)
@@ -193,15 +194,17 @@ impl SettingsView {
         let sections = model.sections(self.section, query);
         let (status, tone) = model.status();
         let search = div()
-            .h(RowHeight::Default.height())
+            .h(ControlSize::Field.height())
             .flex()
             .items_center()
             .gap_2()
             .pl_1()
             .pr_2()
             .mb(px(6.))
-            .rounded(Radius::Md.px())
+            .rounded(Radius::Control.px())
             .bg(colors.element_background)
+            .border_1()
+            .border_color(colors.border_variant)
             .child(
                 Input::new(&self.search)
                     .appearance(false)
@@ -245,7 +248,7 @@ impl SettingsView {
                     .gap_2()
                     .px_2()
                     .py_1()
-                    .typography(TextSize::Ui, cx)
+                    .typography(TextSize::Meta, cx)
                     .text_color(colors.text_muted)
                     .child(dot(colors.tone(tone)))
                     .child(div().child(status.clone()))
@@ -264,12 +267,12 @@ impl SettingsView {
         let selector = selector::settings_section(id);
         div()
             .id(SharedString::from(selector.clone()))
-            .h(RowHeight::Default.height())
+            .h(RowHeight::Menu.height())
             .flex()
             .items_center()
             .gap_2()
             .px_2()
-            .rounded(Radius::Md.px())
+            .rounded(Radius::Control.px())
             .typography(TextSize::Ui, cx)
             .map(|row| {
                 if item.selected {
@@ -277,7 +280,7 @@ impl SettingsView {
                 } else {
                     row.text_color(colors.text_secondary)
                         .cursor_pointer()
-                        .hover(|style| style.bg(colors.element_background))
+                        .hover(|style| style.bg(colors.ghost_element_hover))
                 }
             })
             .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
@@ -303,7 +306,7 @@ impl SettingsView {
             .pb_3()
             .child(
                 div()
-                    .typography(TextSize::Title, cx)
+                    .typography(TextSize::Ui, cx)
                     .font_weight(HEADING_WEIGHT)
                     .child(title),
             )
@@ -358,7 +361,7 @@ impl SettingsView {
             .gap_2()
             .child(
                 div()
-                    .typography(TextSize::Title, cx)
+                    .typography(TextSize::Ui, cx)
                     .child(row.def.title.clone()),
             )
             .when(row.def.scope == Scope::Machine, |name| {
@@ -374,7 +377,7 @@ impl SettingsView {
             .when_some(row.section, |about, section| {
                 about.child(
                     div()
-                        .typography(TextSize::Ui, cx)
+                        .typography(TextSize::Meta, cx)
                         .text_color(colors.text_muted)
                         .child(section),
                 )
@@ -389,7 +392,7 @@ impl SettingsView {
             .when_some(row.overridden.clone(), |about, overridden| {
                 about.child(
                     div()
-                        .typography(TextSize::Ui, cx)
+                        .typography(TextSize::Meta, cx)
                         .text_color(colors.warning)
                         .child(overridden.clone())
                         .tagged(Tag::new(
@@ -420,12 +423,12 @@ impl SettingsView {
                 controls.child(
                     div()
                         .id(SharedString::from(reset_selector.clone()))
-                        .h(ControlSize::Medium.height())
-                        .px_2()
+                        .h(ControlSize::Control.height())
+                        .px_2p5()
                         .flex()
                         .items_center()
-                        .rounded(Radius::Sm.px())
-                        .typography(TextSize::Ui, cx)
+                        .rounded(Radius::Control.px())
+                        .typography(TextSize::Meta, cx)
                         .text_color(if enabled {
                             colors.text_muted
                         } else {
@@ -484,10 +487,10 @@ impl SettingsView {
                     .px_2p5()
                     .flex()
                     .items_center()
-                    .rounded(Radius::Xs.px())
-                    .typography(TextSize::Ui, cx)
+                    .rounded(Radius::Control.px())
+                    .typography(TextSize::Meta, cx)
                     .text_color(text)
-                    .when(option.selected, |item| item.bg(colors.element_hover))
+                    .when(option.selected, |item| item.bg(colors.element_filled))
                     .when(enabled && !option.selected, |item| {
                         item.cursor_pointer()
                             .hover(|style| {
@@ -506,7 +509,7 @@ impl SettingsView {
             .flex()
             .gap(px(2.))
             .p(px(2.))
-            .rounded(Radius::Md.px())
+            .rounded(Radius::Block.px())
             .bg(colors.window_background)
             .children(items)
             .into_any_element()
@@ -527,9 +530,9 @@ fn chip(label: &'static str, colors: &OneiricColors, cx: &App) -> impl IntoEleme
         .px_1p5()
         .flex()
         .items_center()
-        .rounded(Radius::Sm.px())
+        .rounded(Radius::Control.px())
         .bg(colors.element_background)
-        .typography(TextSize::Ui, cx)
+        .typography(TextSize::Meta, cx)
         .text_color(colors.text_muted)
         .child(label)
 }
@@ -541,11 +544,11 @@ fn key_cap(label: &'static str, colors: &OneiricColors, cx: &App) -> impl IntoEl
         .px(px(5.))
         .flex()
         .items_center()
-        .rounded(Radius::Xs.px())
+        .rounded(Radius::Control.px())
         .border_1()
         .border_color(colors.border_strong)
-        .typography(TextSize::Ui, cx)
-        .text_color(colors.icon)
+        .typography(TextSize::Meta, cx)
+        .text_color(colors.text_muted)
         .child(label)
 }
 
@@ -558,7 +561,7 @@ fn problem_banner(problems: &[String], colors: &OneiricColors, cx: &App) -> AnyE
         .gap(px(2.))
         .px_3()
         .py_2()
-        .rounded(Radius::Md.px())
+        .rounded(Radius::Block.px())
         .bg(colors.error_background)
         .typography(TextSize::Ui, cx)
         .child(

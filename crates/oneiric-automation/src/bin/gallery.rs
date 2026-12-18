@@ -27,17 +27,17 @@ use gpui::{
 };
 use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
-use oneiric_protocol::{ProjectId, ThreadId};
+use oneiric_protocol::{ProjectId, ThreadId, WireProject};
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingsModel};
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, Group, Target, WorkspaceModel};
 use oneiric_ui::views::WorkspaceView;
 use oneiric_ui::views::settings::{SETTINGS_WINDOW, SettingsView};
 use std::path::PathBuf;
 
-const COMPONENTS: &str = "workspace, workspace-empty, workspace-long, workspace-collapsed, \
+const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without-threads, workspace-long, workspace-collapsed, \
                           sidebar-collapsed, \
                           thread-selected, project-renaming, thread-renaming, \
-                          sidebar-archived, delete-project, delete-thread, \
+                          sidebar-archived, delete-project, delete-thread, command-palette, \
                           composer-in-project, composer-typed, \
                           composer-rejected, composer-not-sent, \
                           settings, settings-modified, settings-overridden, settings-problems, \
@@ -54,6 +54,8 @@ enum Component {
     Renaming(Box<WorkspaceModel>, Target),
     /// The workspace over a model, asking whether to delete a row.
     Deleting(Box<WorkspaceModel>, Target),
+    /// The workspace over a model, with the command palette open.
+    Palette(Box<WorkspaceModel>),
     /// The settings window over a model, with text in its search box.
     Settings(Box<SettingsModel>, &'static str),
     /// A preview function's sheet.
@@ -90,6 +92,9 @@ fn component(name: &str) -> Option<Component> {
             Box::new(WorkspaceModel::fixture_with_projects()),
             Target::Project(ProjectId::new(1)),
         )),
+        "command-palette" => Some(Component::Palette(Box::new(
+            WorkspaceModel::fixture_with_projects(),
+        ))),
         "delete-thread" => Some(Component::Deleting(
             Box::new(WorkspaceModel::fixture_with_projects()),
             Target::Thread(ThreadId::new(3)),
@@ -156,6 +161,18 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
         "workspace" => Some((WorkspaceModel::fixture_with_projects(), "")),
         "workspace-long" => Some((WorkspaceModel::fixture(10_000), "")),
         "workspace-empty" => Some((disconnected(), "")),
+        "first-run" => Some((WorkspaceModel::fixture(0), "")),
+        "project-without-threads" => {
+            let mut model = WorkspaceModel::fixture_with_projects();
+            model.upsert_project(&WireProject {
+                project_id: ProjectId::new(9),
+                name: "billing-service".into(),
+                root: "C:\\work\\billing-service".into(),
+                created_at_ms: 0,
+                archived_at_ms: None,
+            });
+            Some((model, ""))
+        }
         "workspace-collapsed" => {
             let mut model = WorkspaceModel::fixture_with_projects();
             model.toggle_group(Group::Project(ProjectId::new(1)));
@@ -217,10 +234,13 @@ fn main() {
             if let Err(err) = oneiric_ui::init(cx) {
                 exit_with(&format!("cannot start the UI: {err}"));
             }
+            // As the app sets them, so the title bar shows its menus.
+            cx.set_menus(oneiric_ui::views::app_menus());
             let window_size = match component {
-                Component::Workspace(..) | Component::Renaming(..) | Component::Deleting(..) => {
-                    size(px(1200.0), px(720.0))
-                }
+                Component::Workspace(..)
+                | Component::Renaming(..)
+                | Component::Deleting(..)
+                | Component::Palette(..) => size(px(1200.0), px(720.0)),
                 Component::Settings(..) => SETTINGS_WINDOW,
                 Component::Preview(_) => size(px(1280.0), px(980.0)),
             };
@@ -238,7 +258,8 @@ fn main() {
                 },
                 move |window, cx| {
                     // A dialog slides in: capture it once it is still.
-                    let settle = matches!(component, Component::Deleting(..));
+                    let settle =
+                        matches!(component, Component::Deleting(..) | Component::Palette(..));
                     if let Some(path) = out {
                         if settle {
                             window
@@ -280,6 +301,15 @@ fn main() {
                                 asking.update(cx, |view, cx| {
                                     view.confirm_delete(target, window, cx);
                                 });
+                            });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::Palette(model) => {
+                            let view = cx.new(|cx| WorkspaceView::new(*model, window, cx));
+                            let opening = view.clone();
+                            window.defer(cx, move |window, cx| {
+                                opening
+                                    .update(cx, |view, cx| view.open_command_palette(window, cx));
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }
