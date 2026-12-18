@@ -178,6 +178,82 @@ impl RightTab {
     }
 }
 
+/// The item that deletes a thread (it asks first): in a thread's menu
+/// and the Thread menu.
+pub const DELETE_THREAD_LABEL: &str = "Delete thread…";
+
+/// What the right pane's full-screen button does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullScreenToggle {
+    /// Let the pane fill the window.
+    Enter,
+    /// Put it back in its place.
+    Exit,
+}
+
+impl FullScreenToggle {
+    /// The button's name.
+    pub fn label(self) -> &'static str {
+        match self {
+            FullScreenToggle::Enter => "Full screen",
+            FullScreenToggle::Exit => "Exit full screen",
+        }
+    }
+}
+
+/// What fills the sidebar between its header and its footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarBody {
+    /// The first run ([`WorkspaceModel::first_run`]): a placeholder that
+    /// adds a project, with no header over it.
+    FirstRun,
+    /// Nothing to list though it is not the first run: the daemon has not
+    /// sent anything (it is out of reach).
+    Empty,
+    /// The projects and threads ([`WorkspaceModel::entries`]).
+    List,
+}
+
+/// A project's or thread's context menu: Rename, then Archive (or
+/// Unarchive for what is archived), then Delete…, which asks first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowMenu {
+    pub target: Target,
+    /// The row is the selection, the one F2 and Del act on.
+    pub selected: bool,
+    pub archived: bool,
+}
+
+impl RowMenu {
+    /// The item that archives the row, or unarchives it.
+    pub fn archive_label(self) -> &'static str {
+        if self.archived {
+            "Unarchive"
+        } else {
+            "Archive"
+        }
+    }
+
+    /// The item that deletes it, naming what goes (it asks first).
+    pub fn delete_label(self) -> &'static str {
+        match self.target {
+            Target::Project(_) => "Delete project…",
+            Target::Thread(_) => DELETE_THREAD_LABEL,
+        }
+    }
+
+    /// Whether Rename shows F2: only on the selection, which F2 renames.
+    pub fn shows_rename_key(self) -> bool {
+        self.selected
+    }
+
+    /// Whether Delete… shows Del: only on a selected thread, the one thing
+    /// Del deletes.
+    pub fn shows_delete_key(self) -> bool {
+        self.selected && matches!(self.target, Target::Thread(_))
+    }
+}
+
 /// The account the title bar's avatar stands for: who the daemon runs as
 /// and where, as an avatar's initial, a name and a machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +369,15 @@ impl WorkspaceModel {
         self.selection
     }
 
+    /// The selected thread; `None` while a new thread is being written.
+    /// Thread › Rename and Delete act on it alone.
+    pub fn selected_thread(&self) -> Option<ThreadId> {
+        match self.selection {
+            Selection::Thread(id) => Some(id),
+            Selection::Draft(_) => None,
+        }
+    }
+
     pub fn status(&self) -> &ConnectionStatus {
         &self.status
     }
@@ -325,6 +410,18 @@ impl WorkspaceModel {
         self.status == ConnectionStatus::Connected && self.entries.is_empty()
     }
 
+    /// What the sidebar shows: the first-run placeholder, a line saying
+    /// there is nothing yet, or the list.
+    pub fn sidebar_body(&self) -> SidebarBody {
+        if self.first_run() {
+            SidebarBody::FirstRun
+        } else if self.entries.is_empty() {
+            SidebarBody::Empty
+        } else {
+            SidebarBody::List
+        }
+    }
+
     /// Whether the left sidebar is shown.
     pub fn sidebar_open(&self) -> bool {
         self.sidebar_open
@@ -351,6 +448,15 @@ impl WorkspaceModel {
     /// hidden); only while it is shown.
     pub fn right_panel_full_screen(&self) -> bool {
         self.right_panel_open && self.right_panel_full_screen
+    }
+
+    /// What the full-screen button does next.
+    pub fn full_screen_toggle(&self) -> FullScreenToggle {
+        if self.right_panel_full_screen() {
+            FullScreenToggle::Exit
+        } else {
+            FullScreenToggle::Enter
+        }
     }
 
     /// Let the right pane fill the window, or put it back in its place.
@@ -1484,6 +1590,72 @@ mod tests {
         model.toggle_right_panel();
         assert!(model.right_panel_open());
         assert!(!model.right_panel_full_screen());
+    }
+
+    /// The full-screen button says what it will do next.
+    #[test]
+    fn the_full_screen_button_names_what_it_does_next() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        assert_eq!(model.full_screen_toggle(), FullScreenToggle::Enter);
+        assert_eq!(FullScreenToggle::Enter.label(), "Full screen");
+        model.toggle_right_panel_full_screen();
+        assert_eq!(model.full_screen_toggle(), FullScreenToggle::Exit);
+        assert_eq!(FullScreenToggle::Exit.label(), "Exit full screen");
+    }
+
+    /// The sidebar shows the first-run placeholder, says there is nothing
+    /// while the daemon has sent nothing, and otherwise lists.
+    #[test]
+    fn the_sidebar_body_follows_what_there_is() {
+        let mut model = WorkspaceModel::default();
+        assert_eq!(model.sidebar_body(), SidebarBody::Empty);
+        model.connected(false);
+        assert_eq!(model.sidebar_body(), SidebarBody::FirstRun);
+        assert_eq!(
+            WorkspaceModel::fixture_with_projects().sidebar_body(),
+            SidebarBody::List
+        );
+    }
+
+    /// Only a thread is the selected thread: a new thread being written,
+    /// even in a project, is not.
+    #[test]
+    fn only_a_thread_is_the_selected_thread() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.select_thread(ThreadId::new(4));
+        assert_eq!(model.selected_thread(), Some(ThreadId::new(4)));
+        model.start_draft(Group::Project(ProjectId::new(1)));
+        assert_eq!(model.selected_thread(), None);
+    }
+
+    /// A row's menu archives or unarchives it, names what Delete… deletes,
+    /// and shows F2 and Del only where they act.
+    #[test]
+    fn a_row_menu_fits_its_row() {
+        let thread = RowMenu {
+            target: Target::Thread(ThreadId::new(4)),
+            selected: true,
+            archived: false,
+        };
+        assert_eq!(thread.archive_label(), "Archive");
+        assert_eq!(thread.delete_label(), "Delete thread…");
+        assert!(thread.shows_rename_key() && thread.shows_delete_key());
+
+        let project = RowMenu {
+            target: Target::Project(ProjectId::new(1)),
+            selected: true,
+            archived: true,
+        };
+        assert_eq!(project.archive_label(), "Unarchive");
+        assert_eq!(project.delete_label(), "Delete project…");
+        // Del deletes only threads.
+        assert!(project.shows_rename_key() && !project.shows_delete_key());
+
+        let other = RowMenu {
+            selected: false,
+            ..thread
+        };
+        assert!(!other.shows_rename_key() && !other.shows_delete_key());
     }
 
     /// The right pane starts on Changes and keeps the tab picked.

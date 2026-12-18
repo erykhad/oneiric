@@ -60,6 +60,38 @@ use crate::view_model::{AgentKind, Tone};
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
+/// A button's click: it goes no further (a row the button sits in does
+/// not see it), then `handler`, if any, runs.
+fn button_click(
+    handler: Option<ClickHandler>,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    move |event, window, cx| {
+        cx.stop_propagation();
+        if let Some(handler) = &handler {
+            handler(event, window, cx);
+        }
+    }
+}
+
+/// The square an icon-only button is drawn in ([`IconButton`], and the
+/// icon face of a [`MenuTrigger`]): `size` square, the icon `icon_size` in
+/// the middle, with the control radius.
+fn icon_square<E: Styled + ParentElement>(
+    element: E,
+    size: ControlSize,
+    icon: Icon,
+    icon_size: IconSize,
+) -> E {
+    element
+        .flex_none()
+        .size(size.height())
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(Radius::Control.px())
+        .child(icon.size(icon_size.px()))
+}
+
 /// Room for macOS's own window buttons, which sit over the top-left of a
 /// window that draws its own title bar.
 pub const TRAFFIC_LIGHTS: Pixels = px(78.);
@@ -624,13 +656,12 @@ impl RenderOnce for WindowCaptions {
     }
 }
 
-/// A sidebar row, [`RowHeight::Row`] tall and as wide as the sidebar: a
+/// A sidebar row, [`ListRow::height`] tall and as wide as the sidebar: a
 /// leading icon (a project's chevron) or, for a nested row, an inset and a
 /// marker column (a thread's agent mark), its label, then meta and
-/// actions. With [`ListRow::detail`] it is two lines, [`RowHeight::Thread`]
-/// tall: the label over a quieter line (when, and what state). Filled on
-/// hover and
-/// when selected; square, as everything set into a pane is. Its [`Tag`]
+/// actions. With [`ListRow::detail`] it is two lines (give it
+/// [`RowHeight::Thread`]): the label over a quieter line (when, and what
+/// state). Filled on hover and when selected; square, as everything set into a pane is. Its [`Tag`]
 /// names it (the selector is also its element id) and, with
 /// [`ListRow::on_click`], the whole row is the click target. With
 /// [`ListRow::editor`] a field takes the label's place (a rename) and the
@@ -639,6 +670,7 @@ impl RenderOnce for WindowCaptions {
 #[derive(IntoElement)]
 pub struct ListRow {
     tag: Tag,
+    height: RowHeight,
     icon: Option<Icon>,
     nested: bool,
     marker: Option<AnyElement>,
@@ -664,6 +696,7 @@ impl ListRow {
         Self {
             label: tag.label.clone(),
             tag,
+            height: RowHeight::Row,
             icon: None,
             nested: false,
             marker: None,
@@ -678,6 +711,13 @@ impl ListRow {
             on_click: None,
             context_menu: None,
         }
+    }
+
+    /// How tall it is: [`RowHeight::Row`] unless told. A virtual list
+    /// measures its rows with the same height it gives them.
+    pub fn height(mut self, height: RowHeight) -> Self {
+        self.height = height;
+        self
     }
 
     /// The label at the heading weight, as a project's name is set.
@@ -737,7 +777,7 @@ impl ListRow {
     }
 
     /// A second, quieter line under the label, [`TextSize::Meta`] in
-    /// [`Color::Muted`]; the row is then [`RowHeight::Thread`] tall.
+    /// [`Color::Muted`], for a row [`RowHeight::Thread`] tall.
     pub fn detail(mut self, detail: impl IntoElement) -> Self {
         self.detail = Some(detail.into_any_element());
         self
@@ -816,13 +856,12 @@ impl RenderOnce for ListRow {
             .flex_none()
             .relative()
             .w_full()
+            .h(self.height.height())
             .map(|row| {
                 if two_lines {
-                    row.h(RowHeight::Thread.height())
-                        .py(TWO_LINE_Y)
-                        .items_start()
+                    row.py(TWO_LINE_Y).items_start()
                 } else {
-                    row.h(RowHeight::Row.height()).items_center()
+                    row.items_center()
                 }
             })
             .map(|row| {
@@ -993,36 +1032,29 @@ impl RenderOnce for IconButton {
         } else {
             colors.color(Color::Secondary)
         };
-        let (text, fill) = if toggled {
-            (colors.text, colors.element_hover)
+        let text = colors.text;
+        let fill = if toggled {
+            colors.element_hover
         } else {
-            (colors.text, colors.ghost_element_hover)
+            colors.ghost_element_hover
         };
         let handler = self.on_click;
         let disabled = self.disabled;
-        div()
-            .id(ElementId::Name(self.tag.selector.clone()))
-            .flex_none()
-            .size(self.size.height())
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(Radius::Control.px())
-            .text_color(color)
-            .when(toggled, |button| button.bg(colors.element_selected))
-            .when(!disabled, |button| {
-                button
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(fill).text_color(text))
-                    .on_click(move |event, window, cx| {
-                        cx.stop_propagation();
-                        if let Some(handler) = &handler {
-                            handler(event, window, cx);
-                        }
-                    })
-            })
-            .child(self.icon.size(self.icon_size.px()))
-            .tagged(self.tag)
+        icon_square(
+            div().id(ElementId::Name(self.tag.selector.clone())),
+            self.size,
+            self.icon,
+            self.icon_size,
+        )
+        .text_color(color)
+        .when(toggled, |button| button.bg(colors.element_selected))
+        .when(!disabled, |button| {
+            button
+                .cursor_pointer()
+                .hover(move |style| style.bg(fill).text_color(text))
+                .on_click(button_click(handler))
+        })
+        .tagged(self.tag)
     }
 }
 
@@ -1084,12 +1116,7 @@ impl RenderOnce for SendButton {
             .bg(fill)
             .text_color(arrow)
             .cursor_pointer()
-            .on_click(move |event, window, cx| {
-                cx.stop_propagation();
-                if let Some(handler) = &handler {
-                    handler(event, window, cx);
-                }
-            })
+            .on_click(button_click(handler))
             .child(self.icon.size(IconSize::Small.px()))
             .tagged(self.tag)
     }
@@ -1660,11 +1687,10 @@ impl RenderOnce for MenuTrigger {
                 .typography(TextSize::Meta, cx)
                 .text_color(text)
                 .child(self.tag.label.clone()),
-            TriggerFace::Icon(icon) => button
-                .size(ControlSize::Small.height())
-                .rounded(Radius::Control.px())
-                .text_color(colors.color(Color::Secondary))
-                .child(icon.size(IconSize::Small.px())),
+            TriggerFace::Icon(icon) => {
+                icon_square(button, ControlSize::Small, *icon, IconSize::Small)
+                    .text_color(colors.color(Color::Secondary))
+            }
             TriggerFace::Avatar(initial) => button
                 .size(ControlSize::Chip.height())
                 .rounded(Radius::Full.px())

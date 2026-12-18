@@ -7,8 +7,9 @@
 mod workspace;
 
 pub use workspace::{
-    Account, Banner, Center, DeletePrompt, Group, NO_PROJECT, PaletteThread, ProjectRow, Restore,
-    RightTab, Selection, SidebarEntry, Target, ThreadRow, WorkspaceModel,
+    Account, Banner, Center, DELETE_THREAD_LABEL, DeletePrompt, FullScreenToggle, Group,
+    NO_PROJECT, PaletteThread, ProjectRow, Restore, RightTab, RowMenu, Selection, SidebarBody,
+    SidebarEntry, Target, ThreadRow, WorkspaceModel,
 };
 
 pub mod settings;
@@ -72,12 +73,44 @@ impl AgentKind {
     pub const ALL: [AgentKind; 1] = [AgentKind::ClaudeCode];
 }
 
-/// Now, in milliseconds since the Unix epoch: what the view hands
-/// [`WorkspaceModel::set_now`] (the model itself never reads the clock).
-pub fn unix_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as u64)
+/// Whether the composer holds something to send. Only how the send button
+/// looks depends on it: an empty title is still sent, for the daemon to
+/// judge.
+pub fn composer_ready(text: &str) -> bool {
+    !text.trim().is_empty()
+}
+
+/// The Edit menu's name. Its items act on a text field, so the command
+/// palette (which has taken the focus from it) leaves them out.
+pub const EDIT_MENU: &str = "Edit";
+
+/// The commands the palette offers after the threads, from the app's menus
+/// (each menu's name, then its items' names and what they do): every item
+/// once (the first of a name wins), except the Edit menu's and the
+/// palette's own (`is_palette`).
+pub fn palette_commands<M, N, A>(
+    menus: impl IntoIterator<Item = (M, Vec<(N, A)>)>,
+    is_palette: impl Fn(&A) -> bool,
+) -> Vec<(N, A)>
+where
+    M: AsRef<str>,
+    N: AsRef<str>,
+{
+    let mut commands: Vec<(N, A)> = Vec::new();
+    for (menu, items) in menus {
+        if menu.as_ref() == EDIT_MENU {
+            continue;
+        }
+        for (name, action) in items {
+            let listed = commands
+                .iter()
+                .any(|(listed, _)| listed.as_ref() == name.as_ref());
+            if !listed && !is_palette(&action) {
+                commands.push((name, action));
+            }
+        }
+    }
+    commands
 }
 
 /// How long ago `then` was at `now` (both in milliseconds since the Unix
@@ -170,6 +203,35 @@ pub const NOT_CONNECTED: &str = "not connected to oneiricd";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only text other than spaces makes the send button bright.
+    #[test]
+    fn the_composer_is_ready_with_text() {
+        assert!(!composer_ready(""));
+        assert!(!composer_ready("  \n"));
+        assert!(composer_ready(" fix the bug "));
+    }
+
+    /// The palette lists each menu item once, but not Edit's or its own.
+    #[test]
+    fn the_palette_offers_each_menu_item_once() {
+        let menus = [
+            ("File", vec![("New thread", 1), ("Add project…", 2)]),
+            (EDIT_MENU, vec![("Copy", 3)]),
+            ("View", vec![("Command palette", 0), ("Toggle sidebar", 4)]),
+            ("Thread", vec![("New thread", 1), ("Rename", 5)]),
+        ];
+        let commands = palette_commands(menus, |action| *action == 0);
+        assert_eq!(
+            commands,
+            [
+                ("New thread", 1),
+                ("Add project…", 2),
+                ("Toggle sidebar", 4),
+                ("Rename", 5)
+            ]
+        );
+    }
 
     #[test]
     fn an_age_is_said_in_its_largest_whole_unit() {

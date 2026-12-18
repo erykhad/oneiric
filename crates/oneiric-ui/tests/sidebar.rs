@@ -207,9 +207,9 @@ fn the_right_pane_goes_full_screen_and_hides_from_its_menu(cx: &mut TestAppConte
     assert!(!model(cx).right_panel_full_screen());
     assert!(painted(cx, selector::thread_row(ThreadId::new(4))));
 
-    // Full screen, then Hide panel.
+    // Its one item: Hide panel.
     click(cx, selector::RIGHT_PANEL_MORE);
-    cx.simulate_keystrokes("down down enter");
+    cx.simulate_keystrokes("down enter");
     cx.run_until_parked();
     assert!(!model(cx).right_panel_open());
 }

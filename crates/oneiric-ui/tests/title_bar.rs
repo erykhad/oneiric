@@ -8,12 +8,12 @@
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use gpui::{Entity, TestAppContext, VisualTestContext};
-use oneiric_protocol::ThreadId;
+use gpui::{Action, Entity, Focusable as _, TestAppContext, VisualTestContext};
+use oneiric_protocol::{ProjectId, ThreadId};
 use oneiric_ui::elements::selector;
 use oneiric_ui::test_support::{click, open};
-use oneiric_ui::view_model::{Selection, WorkspaceModel};
-use oneiric_ui::views::{WorkspaceView, app_menus};
+use oneiric_ui::view_model::{Group, Selection, Target, WorkspaceModel};
+use oneiric_ui::views::{Delete, RenameThread, WorkspaceView, app_menus};
 
 fn named(selector: String) -> &'static str {
     selector.leak()
@@ -21,6 +21,19 @@ fn named(selector: String) -> &'static str {
 
 fn selection(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) -> Selection {
     cx.update(|_, cx| view.read(cx).model().selection())
+}
+
+/// Whether the workspace would handle `action` now: what the title-bar
+/// menus grey out by, and the palette lists by.
+fn available(
+    view: &Entity<WorkspaceView>,
+    action: &dyn Action,
+    cx: &mut VisualTestContext,
+) -> bool {
+    cx.update(|window, cx| {
+        let focus = view.read(cx).focus_handle(cx);
+        window.is_action_available_in(action, &focus, cx)
+    })
 }
 
 /// The menus the app sets are the ones the title bar shows, and their
@@ -72,4 +85,34 @@ fn the_palette_runs_a_command(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     assert!(!cx.update(|_, cx| view.read(cx).model().right_panel_open()));
+}
+
+/// Thread › Rename and Delete thread… act on a thread alone: while a new
+/// thread is being written (even in a project, which F2 renames) neither is
+/// available, so the menu greys them out; with a thread shown, Rename
+/// edits its name.
+#[gpui::test]
+fn the_thread_menu_acts_on_a_thread_alone(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_menus(app_menus()));
+    let (view, _recorder, cx) = open(cx, WorkspaceModel::fixture_with_projects());
+
+    click(
+        cx,
+        named(selector::new_thread_in(Group::Project(ProjectId::new(2)))),
+    );
+    assert!(!available(&view, &RenameThread, cx));
+    assert!(!available(&view, &Delete, cx));
+
+    click(cx, named(selector::thread_row(ThreadId::new(2))));
+    assert!(available(&view, &RenameThread, cx));
+    assert!(available(&view, &Delete, cx));
+
+    // New thread, then Rename.
+    click(cx, named(selector::menu("Thread")));
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).model().renaming()),
+        Some(Target::Thread(ThreadId::new(2)))
+    );
 }

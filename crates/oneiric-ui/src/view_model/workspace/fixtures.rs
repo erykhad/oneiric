@@ -3,7 +3,7 @@
 use oneiric_protocol::{ProjectId, ThreadId, WireMachine, WireProject, WireThread};
 
 use super::WorkspaceModel;
-use crate::view_model::unix_now_ms;
+use crate::clock::unix_now_ms;
 
 /// `minutes` before now, in milliseconds since the Unix epoch, so the
 /// gallery shows threads of a realistic age ("4m", "3h", "2d").
