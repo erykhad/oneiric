@@ -826,31 +826,14 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// Pairs under AA that the design canvas draws that way, kept until
-    /// the design changes them. A test fails once one passes, so the list
-    /// stays true.
-    const BELOW_AA: [(ThemeId, &str); 2] = [
-        // Everforest's red on a selected or hovered row.
-        (ThemeId::Everforest, "error on element_selected"),
-        (ThemeId::Everforest, "error on element_hover"),
-    ];
-
     /// Text that must be read passes WCAG AA (4.5:1) where it is drawn, in
-    /// every theme but for [`BELOW_AA`]. Placeholders, hints and line
-    /// numbers (overlay1) do not, by design: they never say something
-    /// nothing else says.
+    /// every theme. Placeholders, hints and line numbers (overlay1) do not,
+    /// by design: they never say something nothing else says.
     #[test]
     fn readable_text_passes_aa_on_its_surface() {
         for id in ThemeId::ALL {
             for (name, ratio) in readable_text_contrast(&bundled_colors_of(id)) {
-                if BELOW_AA.contains(&(id, name)) {
-                    assert!(
-                        ratio < 4.5,
-                        "{id:?} {name} passes now: drop it from BELOW_AA"
-                    );
-                } else {
-                    assert!(ratio >= 4.5, "{id:?} {name}: {ratio:.2}");
-                }
+                assert!(ratio >= 4.5, "{id:?} {name}: {ratio:.2}");
             }
         }
     }
