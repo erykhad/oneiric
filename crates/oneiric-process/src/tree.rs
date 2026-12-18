@@ -1,19 +1,21 @@
 //! A long-lived child talking over pipes, contained with everything it starts.
 
 use std::io;
-use std::process::{ChildStderr, ChildStdin, ChildStdout, Stdio};
+use std::process::{ChildStderr, ChildStdin, ChildStdout, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use process_wrap::std::{ChildWrapper, CommandWrap};
 
-/// How a [`ProcessTree::stop`] ended.
+/// How a [`ProcessTree::stop`] ended, with the exit status of the process
+/// that was started (the root of the tree).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stopped {
     /// Every process of the tree exited within the grace period.
-    Exited,
+    Exited(ExitStatus),
     /// Something was still running when the grace period ended, and the
-    /// whole tree was killed.
-    Killed,
+    /// whole tree was killed. The status is the root's: how it exited on
+    /// its own if it had, or its being killed.
+    Killed(ExitStatus),
 }
 
 /// A process started by [`crate::Spawn::start_tree`], with every process it
@@ -35,10 +37,12 @@ pub struct ProcessTree {
     child: Box<dyn ChildWrapper>,
     /// Every process of the tree is known to have exited. Once set, the
     /// tree is never signalled again: on Unix an empty group's ID is free
-    /// for reuse. (Between the last member exiting and this being set, a
-    /// kill could in principle reach a new group that took the ID, the
-    /// window every `killpg`-based supervisor has; it needs the PID space
-    /// to wrap around in that moment.)
+    /// for reuse. Before killing, a tree whose root was already reaped is
+    /// checked for members, so a group emptied long ago is never signalled.
+    /// (Between that check and the kill, a kill could in principle reach a
+    /// new group that took the ID, the window every `killpg`-based
+    /// supervisor has; it needs the PID space to wrap around in that
+    /// moment.)
     gone: bool,
 }
 
@@ -102,6 +106,20 @@ impl ProcessTree {
         self.child.stderr().take()
     }
 
+    /// The exit status of the process that was started, once it has
+    /// exited, whether or not what it started still runs (for that, see
+    /// [`ProcessTree::has_exited`]). Never blocks.
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        // On Windows the job's own try_wait also waits for the job to be
+        // empty, so ask the process itself, at the bottom of the wrappers.
+        #[cfg(windows)]
+        return root(self.child.as_mut()).try_wait();
+        // On Unix the group's try_wait reaps the root on its own and keeps
+        // its status.
+        #[cfg(unix)]
+        return self.child.try_wait();
+    }
+
     /// Whether every process of the tree has exited: the one started and
     /// everything it left behind. Never blocks.
     pub fn has_exited(&mut self) -> io::Result<bool> {
@@ -122,12 +140,19 @@ impl ProcessTree {
 
     /// Stop the tree gracefully: close stdin (if it was not taken), give
     /// the tree `grace` to exit on its own, then kill whatever still runs.
+    ///
+    /// Stdout and stderr ends that were never taken are closed first, so a
+    /// process writing as it shuts down gets an error instead of blocking
+    /// on a full pipe. A caller holding those ends must keep reading them
+    /// until this returns, or the process may block and be killed.
     pub fn stop(mut self, grace: Duration) -> io::Result<Stopped> {
         drop(self.take_stdin());
+        drop(self.take_stdout());
+        drop(self.take_stderr());
         let deadline = Instant::now() + grace;
         loop {
             if self.has_exited()? {
-                return Ok(Stopped::Exited);
+                return Ok(Stopped::Exited(self.child.wait()?));
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -135,34 +160,58 @@ impl ProcessTree {
             }
             std::thread::sleep(left.min(POLL));
         }
-        self.kill_tree()?;
-        Ok(Stopped::Killed)
+        Ok(Stopped::Killed(self.kill_tree()?))
     }
 
     /// Kill every process of the tree now, and reap the one started.
-    pub fn kill(mut self) -> io::Result<()> {
+    /// Returns its exit status.
+    pub fn kill(mut self) -> io::Result<ExitStatus> {
         self.kill_tree()
     }
 
-    fn kill_tree(&mut self) -> io::Result<()> {
-        if self.gone {
-            return Ok(());
+    fn kill_tree(&mut self) -> io::Result<ExitStatus> {
+        // Unix: once the root is reaped, only the other members keep the
+        // group's ID reserved. If none is left, the ID may already belong
+        // to another group, so do not signal it.
+        #[cfg(unix)]
+        if !self.gone && self.child.try_wait()?.is_some() && !group_has_members(self.pid())? {
+            self.gone = true;
         }
-        match self.child.start_kill() {
-            Ok(()) => {}
-            // Unix: the group has no members left.
-            Err(err) if crate::is_no_such_process(&err) => {}
-            Err(err) => return Err(err),
+        if !self.gone {
+            match self.child.start_kill() {
+                Ok(()) => {}
+                // Unix: the group has no members left.
+                Err(err) if crate::is_no_such_process(&err) => {}
+                Err(err) => return Err(err),
+            }
         }
-        self.child.wait()?;
+        // The wrappers keep the root's status, so once the tree is gone
+        // this returns it without waiting again.
+        let status = self.child.wait()?;
         self.gone = true;
-        Ok(())
+        Ok(status)
     }
 }
 
 impl Drop for ProcessTree {
     fn drop(&mut self) {
         let _ = self.kill_tree();
+    }
+}
+
+/// The process that was started, under the wrappers around it (job object,
+/// kill on drop): the innermost child, which is its own inner one.
+#[cfg(windows)]
+fn root(child: &mut dyn ChildWrapper) -> &mut dyn ChildWrapper {
+    let outer = std::ptr::from_ref::<dyn ChildWrapper>(child).cast::<()>();
+    let inner = child.inner_mut();
+    if std::ptr::eq(
+        std::ptr::from_ref::<dyn ChildWrapper>(inner).cast::<()>(),
+        outer,
+    ) {
+        inner
+    } else {
+        root(inner)
     }
 }
 
@@ -291,17 +340,19 @@ mod tests {
         assert_eq!(read_until(&mut stdout, "out:"), "hello");
         assert_eq!(read_until(&mut stderr, "err:"), "hello");
         drop(stdin);
-        assert_eq!(tree.stop(Duration::from_secs(10)).unwrap(), Stopped::Exited);
+        let stopped = tree.stop(Duration::from_secs(10)).unwrap();
+        assert!(
+            matches!(stopped, Stopped::Exited(status) if status.success()),
+            "{stopped:?}"
+        );
     }
 
     #[test]
     fn stopping_kills_what_outlives_the_grace_period() {
         let (tree, grandchild) = tree_with_a_grandchild("helper_leaves_a_grandchild");
         let pid = tree.pid();
-        assert_eq!(
-            tree.stop(Duration::from_millis(500)).unwrap(),
-            Stopped::Killed
-        );
+        let stopped = tree.stop(Duration::from_millis(500)).unwrap();
+        assert!(matches!(stopped, Stopped::Killed(_)), "{stopped:?}");
         assert_gone(pid, "child");
         assert_gone(grandchild, "grandchild");
     }
@@ -310,10 +361,8 @@ mod tests {
     fn stopping_kills_a_child_that_ignores_stdin() {
         let (tree, grandchild) = tree_with_a_grandchild("helper_ignores_stdin");
         let pid = tree.pid();
-        assert_eq!(
-            tree.stop(Duration::from_millis(300)).unwrap(),
-            Stopped::Killed
-        );
+        let stopped = tree.stop(Duration::from_millis(300)).unwrap();
+        assert!(matches!(stopped, Stopped::Killed(_)), "{stopped:?}");
         assert_gone(pid, "child");
         assert_gone(grandchild, "grandchild");
     }
@@ -322,7 +371,8 @@ mod tests {
     fn killing_a_tree_kills_the_grandchild() {
         let (tree, grandchild) = tree_with_a_grandchild("helper_ignores_stdin");
         let pid = tree.pid();
-        tree.kill().unwrap();
+        let status = tree.kill().unwrap();
+        assert!(!status.success(), "a killed process does not succeed");
         assert_gone(pid, "child");
         assert_gone(grandchild, "grandchild");
     }
@@ -333,6 +383,35 @@ mod tests {
         let pid = tree.pid();
         drop(tree);
         assert_gone(pid, "child");
+        assert_gone(grandchild, "grandchild");
+    }
+
+    #[test]
+    fn the_root_reports_its_exit_while_the_grandchild_runs() {
+        let (mut tree, grandchild) = tree_with_a_grandchild("helper_leaves_a_grandchild");
+        assert_eq!(tree.try_wait().unwrap(), None, "the child still runs");
+        drop(tree.take_stdin());
+        assert_gone(tree.pid(), "child");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = tree.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the child's exit was not reported"
+            );
+            std::thread::sleep(POLL);
+        };
+        // (Not checked for success: the helper's stdout was closed when
+        // its reader was dropped, so its test harness fails to report.)
+        assert!(!tree.has_exited().unwrap(), "the grandchild still runs");
+        let stopped = tree.stop(Duration::from_millis(300)).unwrap();
+        assert_eq!(
+            stopped,
+            Stopped::Killed(status),
+            "the root's own status is kept"
+        );
         assert_gone(grandchild, "grandchild");
     }
 

@@ -44,7 +44,7 @@ use std::time::Duration;
 mod resolve;
 mod tree;
 
-pub use resolve::{ResolveError, resolve_program};
+pub use resolve::{ResolveError, resolve_program, resolve_program_in};
 pub use tree::{ProcessTree, Stopped};
 
 /// Where a background process's stdout and stderr go.

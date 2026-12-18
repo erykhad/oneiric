@@ -67,15 +67,18 @@ impl From<ResolveError> for io::Error {
 pub fn resolve_program(program: impl AsRef<OsStr>) -> Result<PathBuf, ResolveError> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let pathext = std::env::var_os("PATHEXT");
-    resolve_in(program.as_ref(), &path, pathext.as_deref())
+    resolve_program_in(program, &path, pathext.as_deref())
 }
 
-/// [`resolve_program`] with `PATH` and `PATHEXT` passed in.
-fn resolve_in(
-    program: &OsStr,
+/// [`resolve_program`] against a given `PATH` and `PATHEXT`, such as the
+/// ones a [`crate::Spawn`] sets for its child, so the program found is the
+/// one the child's environment would run.
+pub fn resolve_program_in(
+    program: impl AsRef<OsStr>,
     path: &OsStr,
     pathext: Option<&OsStr>,
 ) -> Result<PathBuf, ResolveError> {
+    let program = program.as_ref();
     let given = Path::new(program);
     if given.is_absolute() {
         if is_batch_file(given) {
@@ -139,8 +142,18 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 }
 
 /// Whether `path` names a `.cmd` or `.bat` file, in any letter case.
+/// Trailing dots and spaces are ignored, as Windows ignores them when it
+/// opens the file (`tool.cmd.` runs `tool.cmd`), and as Rust's std does
+/// when it decides whether a program is a batch file.
 pub(crate) fn is_batch_file(path: &Path) -> bool {
-    has_extension(path, &["cmd", "bat"])
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    has_extension(
+        Path::new(name.trim_end_matches(['.', ' '])),
+        &["cmd", "bat"],
+    )
 }
 
 #[cfg(windows)]
@@ -193,7 +206,7 @@ mod tests {
         program(second.path(), &native("tool"));
         let path = path_of(&[first.path(), second.path()]);
         assert_eq!(
-            resolve_in(OsStr::new("tool"), &path, None).unwrap(),
+            resolve_program_in(OsStr::new("tool"), &path, None).unwrap(),
             expected
         );
     }
@@ -206,7 +219,7 @@ mod tests {
         let expected = program(second.path(), &native("tool"));
         let path = path_of(&[first.path(), second.path()]);
         assert_eq!(
-            resolve_in(OsStr::new("tool"), &path, None).unwrap(),
+            resolve_program_in(OsStr::new("tool"), &path, None).unwrap(),
             expected
         );
     }
@@ -217,11 +230,11 @@ mod tests {
         let shim = program(dir.path(), "tool.cmd");
         let path = path_of(&[dir.path()]);
         let err = if cfg!(windows) {
-            resolve_in(OsStr::new("tool"), &path, None).unwrap_err()
+            resolve_program_in(OsStr::new("tool"), &path, None).unwrap_err()
         } else {
             // Unix has no PATHEXT; the name finds it only with the suffix,
             // and a name ending in .cmd is refused before any search.
-            resolve_in(shim.as_os_str(), &path, None).unwrap_err()
+            resolve_program_in(shim.as_os_str(), &path, None).unwrap_err()
         };
         assert_eq!(err, ResolveError::BatchFile(shim));
     }
@@ -232,13 +245,23 @@ mod tests {
         let shim = program(dir.path(), "tool.Bat");
         let path = path_of(&[dir.path()]);
         assert_eq!(
-            resolve_in(OsStr::new("tool.Bat"), &path, None).unwrap_err(),
+            resolve_program_in(OsStr::new("tool.Bat"), &path, None).unwrap_err(),
             ResolveError::BatchFile(PathBuf::from("tool.Bat"))
         );
         assert_eq!(
-            resolve_in(shim.as_os_str(), &path, None).unwrap_err(),
+            resolve_program_in(shim.as_os_str(), &path, None).unwrap_err(),
             ResolveError::BatchFile(shim)
         );
+    }
+
+    #[test]
+    fn trailing_dots_and_spaces_do_not_hide_a_batch_file() {
+        for name in ["tool.cmd.", "tool.cmd ", "tool.BAT. .", "tool.cmd"] {
+            assert!(is_batch_file(Path::new(name)), "{name:?}");
+        }
+        for name in ["tool.exe.", "tool", "cmd", "tool.cmdx"] {
+            assert!(!is_batch_file(Path::new(name)), "{name:?}");
+        }
     }
 
     #[test]
@@ -250,7 +273,7 @@ mod tests {
         let relative = pathdiff(dir.path());
         let path = path_of(&[relative.as_path(), Path::new("")]);
         assert_eq!(
-            resolve_in(OsStr::new("tool"), &path, None).unwrap_err(),
+            resolve_program_in(OsStr::new("tool"), &path, None).unwrap_err(),
             ResolveError::NotFound("tool".into())
         );
     }
@@ -274,7 +297,7 @@ mod tests {
     fn a_relative_path_with_directories_is_refused() {
         let name = Path::new("bin").join("tool");
         assert_eq!(
-            resolve_in(name.as_os_str(), OsStr::new(""), None).unwrap_err(),
+            resolve_program_in(name.as_os_str(), OsStr::new(""), None).unwrap_err(),
             ResolveError::RelativePath(name)
         );
     }
@@ -284,12 +307,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tool = program(dir.path(), &native("tool"));
         assert_eq!(
-            resolve_in(tool.as_os_str(), OsStr::new(""), None).unwrap(),
+            resolve_program_in(tool.as_os_str(), OsStr::new(""), None).unwrap(),
             tool
         );
         let missing = dir.path().join(native("missing"));
         assert!(matches!(
-            resolve_in(missing.as_os_str(), OsStr::new(""), None),
+            resolve_program_in(missing.as_os_str(), OsStr::new(""), None),
             Err(ResolveError::NotFound(_))
         ));
     }
@@ -298,7 +321,7 @@ mod tests {
     fn a_missing_program_is_not_found() {
         let dir = tempfile::tempdir().unwrap();
         let path = path_of(&[dir.path()]);
-        let err = resolve_in(OsStr::new("tool"), &path, None).unwrap_err();
+        let err = resolve_program_in(OsStr::new("tool"), &path, None).unwrap_err();
         assert_eq!(err, ResolveError::NotFound("tool".into()));
         assert_eq!(io::Error::from(err).kind(), io::ErrorKind::NotFound);
     }
@@ -312,8 +335,9 @@ mod tests {
         program(dir.path(), "tool");
         program(dir.path(), "tool.js");
         let path = path_of(&[dir.path()]);
-        let resolve =
-            |pathext: &str| resolve_in(OsStr::new("tool"), &path, Some(OsStr::new(pathext)));
+        let resolve = |pathext: &str| {
+            resolve_program_in(OsStr::new("tool"), &path, Some(OsStr::new(pathext)))
+        };
         assert_eq!(resolve(".COM;.EXE").unwrap(), com);
         assert_eq!(resolve(".EXE;.COM").unwrap(), exe);
         assert_eq!(
@@ -332,7 +356,7 @@ mod tests {
         let expected = program(second.path(), "tool");
         let path = path_of(&[first.path(), second.path()]);
         assert_eq!(
-            resolve_in(OsStr::new("tool"), &path, None).unwrap(),
+            resolve_program_in(OsStr::new("tool"), &path, None).unwrap(),
             expected
         );
     }
