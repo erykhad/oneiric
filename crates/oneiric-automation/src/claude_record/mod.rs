@@ -14,8 +14,9 @@
 //! `fixtures/claude-code/README.md` for what that guarantees):
 //! `{"dir":"in","t_ms":…,"line":…}` (sent to `claude`),
 //! `{"dir":"out","t_ms":…,"line":…}` (from its stdout, verbatim), and the
-//! recorder's own `spawn` (arguments), `exit` (code), `stderr` and `note`
-//! lines. `t_ms` is milliseconds since the scenario started.
+//! recorder's own `spawn` (arguments, and any environment it set),
+//! `exit` (code), `stderr` and `note` lines. `t_ms` is milliseconds since
+//! the scenario started.
 
 pub mod scenarios;
 pub mod scrub;
@@ -72,13 +73,15 @@ impl Run {
         })
     }
 
-    /// Start `claude` in the sample project with `extra` flags.
-    pub fn spawn(&mut self, extra: &[&str]) -> Result<Process<'_>> {
+    /// Start `claude` in the sample project with `extra` flags and the
+    /// environment variables `env`.
+    pub fn spawn(&mut self, extra: &[&str], env: &[(&str, &str)]) -> Result<Process<'_>> {
         Process::start(
             &mut self.recording,
             &self.claude,
             self.project.path(),
             extra,
+            env,
         )
     }
 

@@ -35,19 +35,21 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries; `record-claude`, which records the real Claude Code CLI's protocol into `fixtures/claude-code/` | Be depended on by anything that ships |
+| `oneiric-provider-claude` | The Claude adapter's core (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, and the plan-usage probe | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, or be depended on by clients |
 | `oneiric-process` | Spawning, waiting for and killing processes; agent processes as process trees (piped stdio, a Windows job object or a Unix process group, killed whole on stop or drop); resolving a program on `PATH`, refusing `.cmd`/`.bat` | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater (and the desktop app, for its config directory): the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
 
 Planned next, each arriving with the slice that needs it: `oneiric-provider`
 (the provider trait, canonical provider events and capabilities, shaped by
-its first caller, an `Executor` for the engine's effect worker),
-`oneiric-provider-claude` (the first adapter: spawns the user's own
-`claude` and speaks stream-json and its control protocol, one long-lived
-process per active thread; `docs/adr/0008-claude-provider.md`),
+its first caller, an `Executor` for the engine's effect worker; it comes
+with turns, when `oneiric-provider-claude` gets a caller beyond the usage
+probe),
 `oneiric-provider-replay` (a fake provider playing back golden
 transcripts, such as Claude's per CLI version in
-`fixtures/claude-code/<version>/`, for tests), `oneiric-provider-acp` (ACP
+`fixtures/claude-code/<version>/`, for tests; until another crate needs
+it, the replay is private to `oneiric-provider-claude`'s tests),
+`oneiric-provider-acp` (ACP
 client adapter, for other agents), `oneiric-git` (git CLI, worktrees,
 hidden-ref checkpoints), `oneiric-pty` (PTY and scrollback, its processes
 contained by `oneiric-process`), `oneiric-term` (`alacritty_terminal` grid

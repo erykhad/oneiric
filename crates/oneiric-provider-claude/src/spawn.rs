@@ -1,0 +1,193 @@
+//! How a `claude` session is started: its arguments and environment.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use oneiric_process::Spawn;
+
+/// The flags every session gets, before the caller's own: print mode with
+/// stream-json both ways (`--verbose` is required with stream-json
+/// output). Turns will add `--permission-prompt-tool stdio` and
+/// `--include-partial-messages` as their own arguments.
+pub(crate) const BASE_ARGS: [&str; 6] = [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+];
+
+/// Inherited variables starting with this are removed: the daemon may run
+/// inside a Claude Code session (in development) or a shell that set some,
+/// and they would change how `claude` behaves (`CLAUDECODE` makes it think
+/// it is nested, `CLAUDE_CODE_ENTRYPOINT` names another host).
+const REMOVED_ENV_PREFIX: &str = "CLAUDE";
+
+/// Except these, which are the user's own setup: another config folder,
+/// and where Git Bash is on Windows.
+const KEPT_ENV: [&str; 2] = ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH"];
+
+/// What every `claude` the adapter starts gets set.
+///
+/// - `CLAUDE_CODE_SDK_READS_SESSION_STATE=1`: `claude` sends
+///   `system/session_state_changed` only with it, as the Agent SDKs set it.
+/// - `DISABLE_AUTOUPDATER=1`: the daemon starts `claude` often and in the
+///   background (a usage probe every few minutes, a process per thread),
+///   so the updater would check and download again and again, and could
+///   swap the binary under a running session. The user's own `claude`,
+///   run in a terminal, still updates itself, and the version is checked
+///   at every spawn (ADR 0008), so oneiric follows its updates.
+const SET_ENV: [(&str, &str); 2] = [
+    ("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1"),
+    ("DISABLE_AUTOUPDATER", "1"),
+];
+
+/// The environment changes for a `claude` started from a process whose
+/// variables are named `inherited`: a value to set, or `None` to remove.
+/// Removals come first, so a variable set here is never removed.
+pub(crate) fn inherited_env_changes(
+    inherited: impl IntoIterator<Item = OsString>,
+) -> Vec<(OsString, Option<OsString>)> {
+    let mut changes: Vec<(OsString, Option<OsString>)> = inherited
+        .into_iter()
+        .filter(|key| {
+            let name = key.to_string_lossy();
+            // Windows variable names ignore case.
+            let upper = name.to_ascii_uppercase();
+            upper.starts_with(REMOVED_ENV_PREFIX) && !KEPT_ENV.contains(&upper.as_str())
+        })
+        .map(|key| (key, None))
+        .collect();
+    changes.extend(
+        SET_ENV
+            .iter()
+            .map(|(key, value)| (OsString::from(key), Some(OsString::from(value)))),
+    );
+    changes
+}
+
+/// `spawn` with the adapter's environment (inherited `CLAUDE*` variables
+/// removed, its own set), then `extra`.
+pub(crate) fn with_env(mut spawn: Spawn, extra: &[(OsString, OsString)]) -> Spawn {
+    for (key, value) in inherited_env_changes(std::env::vars_os().map(|(key, _)| key)) {
+        spawn = match value {
+            Some(value) => spawn.env(key, value),
+            None => spawn.env_remove(key),
+        };
+    }
+    for (key, value) in extra {
+        spawn = spawn.env(key, value);
+    }
+    spawn
+}
+
+/// How to start a session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionOptions {
+    /// The working folder: the thread's project root, or the home folder
+    /// for a thread in no project (ADR 0008).
+    pub cwd: PathBuf,
+    /// Flags after the base ones (`--model`, `--resume <id>`, …).
+    pub args: Vec<OsString>,
+    /// Variables to set, after the adapter's own (so they win).
+    pub env: Vec<(OsString, OsString)>,
+}
+
+impl SessionOptions {
+    /// Every argument: the base flags, then the caller's.
+    pub(crate) fn command_line(&self) -> Vec<OsString> {
+        BASE_ARGS
+            .iter()
+            .map(OsString::from)
+            .chain(self.args.iter().cloned())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(changes: &[(OsString, Option<OsString>)]) -> Vec<(String, Option<String>)> {
+        changes
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.as_ref().map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn inherited_claude_variables_are_removed_except_the_users_setup() {
+        let inherited = [
+            "PATH",
+            "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "claude_code_sse_port",
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_GIT_BASH_PATH",
+            "ANTHROPIC_API_KEY",
+            "MY_CLAUDE",
+        ]
+        .map(OsString::from);
+        let changes = names(&inherited_env_changes(inherited));
+        let none = |k: &str| (k.to_owned(), None);
+        let set = |k: &str, v: &str| (k.to_owned(), Some(v.to_owned()));
+        assert_eq!(
+            changes,
+            [
+                none("CLAUDECODE"),
+                none("CLAUDE_CODE_ENTRYPOINT"),
+                none("claude_code_sse_port"),
+                set("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1"),
+                set("DISABLE_AUTOUPDATER", "1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_variable_the_adapter_sets_is_not_removed_after() {
+        let changes = names(&inherited_env_changes([OsString::from(
+            "CLAUDE_CODE_SDK_READS_SESSION_STATE",
+        )]));
+        assert_eq!(
+            changes.last(),
+            Some(&("DISABLE_AUTOUPDATER".to_owned(), Some("1".to_owned())))
+        );
+        let position = |value: Option<&str>| {
+            changes
+                .iter()
+                .position(|(k, v)| {
+                    k == "CLAUDE_CODE_SDK_READS_SESSION_STATE" && v.as_deref() == value
+                })
+                .unwrap()
+        };
+        assert!(position(None) < position(Some("1")));
+    }
+
+    #[test]
+    fn the_base_flags_come_before_the_callers() {
+        let options = SessionOptions {
+            args: vec!["--model".into(), "haiku".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            options.command_line(),
+            [
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--model",
+                "haiku"
+            ]
+            .map(OsString::from)
+        );
+    }
+}
