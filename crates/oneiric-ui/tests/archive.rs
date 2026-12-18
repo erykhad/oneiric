@@ -271,16 +271,38 @@ fn a_thread_in_the_archive_deletes_from_its_row(cx: &mut TestAppContext) {
     );
 }
 
-/// Unarchive on a thread in an archived project brings the project out
-/// with it, so the thread is listed again.
+/// Unarchive on a thread in an archived project unarchives that thread;
+/// the daemon brings the project back with it alone.
 #[gpui::test]
-fn unarchiving_a_thread_in_an_archived_project_unarchives_the_project(cx: &mut TestAppContext) {
+fn unarchiving_a_thread_in_an_archived_project_sends_the_thread(cx: &mut TestAppContext) {
     let (_view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_archived());
     choose_from_menu(cx, selector::thread_row(ThreadId::new(5)), 2);
     assert_eq!(
         recorder.sent(),
-        [WireCommand::UnarchiveProject {
-            project_id: ProjectId::new(3)
+        [WireCommand::UnarchiveThread {
+            thread_id: ThreadId::new(5)
         }]
     );
+}
+
+/// The keys that archive and delete never reach the rows while a text
+/// field has focus: there they only edit text, on every platform (on
+/// macOS the field has no binding of its own for Cmd+Shift+Backspace).
+#[gpui::test]
+fn row_keys_do_nothing_to_rows_while_typing(cx: &mut TestAppContext) {
+    let (view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_projects());
+    click(cx, named(selector::thread_row(ThreadId::new(2))));
+    cx.simulate_keystrokes("f2");
+    assert!(cx.update(|_, cx| view.read(cx).model().renaming().is_some()));
+
+    let delete = if cfg!(target_os = "macos") {
+        "cmd-shift-backspace"
+    } else {
+        "ctrl-backspace"
+    };
+    cx.simulate_keystrokes(&format!("shift-backspace {delete}"));
+
+    assert!(recorder.sent().is_empty());
+    assert!(cx.debug_bounds(selector::DELETE_CONFIRM).is_none());
+    assert!(cx.update(|_, cx| view.read(cx).model().renaming().is_some()));
 }

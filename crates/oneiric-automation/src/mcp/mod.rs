@@ -135,7 +135,9 @@ struct Shot {
 enum Request {
     Screenshot(Ticket<Shot>),
     Elements(Ticket<Value>),
-    Click {
+    /// A click on, or a hover over, the element `selector`.
+    Pointer {
+        pointer: Pointer,
         selector: String,
         ticket: Ticket<Value>,
     },
@@ -149,6 +151,36 @@ enum Request {
         ticket: Ticket<Value>,
     },
     State(Ticket<Value>),
+}
+
+/// What a [`Request::Pointer`] does at its element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pointer {
+    /// Move, press and release the primary button.
+    Click,
+    /// Move there and stay, so hover styles and tooltips show.
+    Hover,
+}
+
+impl Pointer {
+    fn gesture(
+        self,
+        frame: &Frame,
+        selector: &str,
+    ) -> Result<(gpui::Point<gpui::Pixels>, Gesture), String> {
+        match self {
+            Pointer::Click => driver::click(frame, selector),
+            Pointer::Hover => driver::hover(frame, selector),
+        }
+    }
+
+    /// The key that names the element in the answer.
+    fn done(self) -> &'static str {
+        match self {
+            Pointer::Click => "clicked",
+            Pointer::Hover => "hovered",
+        }
+    }
 }
 
 /// Start the MCP server for `window`, whose root view shows `view`. Returns
@@ -206,7 +238,11 @@ async fn handle(
                     .map(|frame| elements_json(&frame)),
             );
         }
-        Request::Click { selector, ticket } => {
+        Request::Pointer {
+            pointer,
+            selector,
+            ticket,
+        } => {
             // The target comes from a frame drawn now, before the claim: a
             // caller that gives up while we wait for it gets nothing clicked.
             if ticket.reply.is_closed() {
@@ -214,7 +250,7 @@ async fn handle(
             }
             let target = driver::fresh_frame(window, cx)
                 .await
-                .and_then(|frame| driver::click(&frame, &selector));
+                .and_then(|frame| pointer.gesture(&frame, &selector));
             let (point, gesture) = match target {
                 Ok(target) => target,
                 Err(message) => return ticket.answer(Err(message)),
@@ -223,7 +259,7 @@ async fn handle(
                 return;
             }
             let result = driver::perform(gesture, window, cx).await.map(|()| {
-                json!({ "clicked": selector, "at": { "x": point.x.as_f32(), "y": point.y.as_f32() } })
+                json!({ pointer.done(): selector, "at": { "x": point.x.as_f32(), "y": point.y.as_f32() } })
             });
             ticket.answer(result);
         }
@@ -445,7 +481,8 @@ mod tests {
 
     fn click(selector: &str) -> (Request, Waiter<Value>) {
         let (ticket, waiter) = ticket();
-        let request = Request::Click {
+        let request = Request::Pointer {
+            pointer: Pointer::Click,
             selector: selector.to_owned(),
             ticket,
         };

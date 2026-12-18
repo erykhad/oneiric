@@ -528,52 +528,23 @@ impl WorkspaceModel {
     }
 
     /// Open thread `id`, as a click on its row or the palette does: one in
-    /// the archive is unarchived ([`Self::submit_restore`]), and the sidebar
-    /// shows the projects with it selected, as Zed's history restores a
-    /// thread it opens. Returns the commands that unarchive it; its row
-    /// moves when the daemon sends it unarchived.
+    /// the archive is unarchived (the daemon brings its project back with
+    /// it alone, if the project is archived), and the sidebar shows the
+    /// projects with it selected, as Zed's history restores a thread it
+    /// opens. Returns the command that unarchives it, if it is in the
+    /// archive; its row moves when the daemon sends it unarchived.
     ///
     /// While not connected, one in the archive is left as it is (the
     /// status line says why).
-    pub fn open_thread(&mut self, id: ThreadId) -> Vec<(SubmissionId, WireCommand)> {
-        let restored = self.submit_restore(id);
-        if restored.is_empty() && self.in_archive(id) {
-            return restored;
-        }
+    pub fn open_thread(&mut self, id: ThreadId) -> Option<(SubmissionId, WireCommand)> {
+        let restored = if self.in_archive(id) {
+            Some(self.submit_unarchive(Target::Thread(id))?)
+        } else {
+            None
+        };
         self.archived_open = false;
         self.select_thread(id);
         restored
-    }
-
-    /// The commands that bring thread `id` out of the archive, each with
-    /// the id its outcome will be reported under: its project's unarchive,
-    /// if the project is archived (a thread is listed only with its
-    /// project), then its own, if it is archived. None for a thread not in
-    /// the archive, or while not connected.
-    pub fn submit_restore(&mut self, id: ThreadId) -> Vec<(SubmissionId, WireCommand)> {
-        let Some(thread) = self.thread(id) else {
-            return Vec::new();
-        };
-        let mut targets = Vec::new();
-        if let Some(project) = thread
-            .project_id
-            .and_then(|project| self.project(project))
-            .filter(|project| project.archived)
-        {
-            targets.push(Target::Project(project.id));
-        }
-        if thread.archived {
-            targets.push(Target::Thread(id));
-        }
-        let mut submitted = Vec::new();
-        for target in targets {
-            // While not connected the first is refused, and so is the rest.
-            match self.submit_unarchive(target) {
-                Some(command) => submitted.push(command),
-                None => break,
-            }
-        }
-        submitted
     }
 
     /// The thread this window created that has just taken its draft's
@@ -2247,10 +2218,9 @@ mod tests {
         assert_eq!(model.selection(), Selection::Draft(Group::NoProject));
     }
 
-    /// Opening a thread from the archive unarchives it, with its project if
-    /// that is archived, and shows the projects with it selected; its row
-    /// moves when the daemon sends it unarchived. A thread not archived is
-    /// only selected.
+    /// Opening a thread from the archive unarchives it and shows the
+    /// projects with it selected; its row moves when the daemon sends it
+    /// unarchived. A thread not in the archive is only selected.
     #[test]
     fn opening_an_archived_thread_unarchives_and_selects_it() {
         let mut model = WorkspaceModel::default();
@@ -2266,43 +2236,26 @@ mod tests {
         );
         model.toggle_archived();
 
-        let commands = |sent: Vec<(SubmissionId, WireCommand)>| {
-            sent.into_iter()
-                .map(|(_, command)| command)
-                .collect::<Vec<_>>()
+        let unarchive = |id| {
+            Some(WireCommand::UnarchiveThread {
+                thread_id: ThreadId::new(id),
+            })
         };
-        assert_eq!(
-            commands(model.open_thread(ThreadId::new(4))),
-            [WireCommand::UnarchiveThread {
-                thread_id: ThreadId::new(4)
-            }]
-        );
+        let command = |sent: Option<(SubmissionId, WireCommand)>| sent.map(|(_, command)| command);
+        assert_eq!(command(model.open_thread(ThreadId::new(4))), unarchive(4));
         assert!(!model.archived_open());
         assert_eq!(model.selection(), Selection::Thread(ThreadId::new(4)));
 
+        // In an archived project, archived or not: the daemon brings the
+        // project back with that thread alone.
         model.toggle_archived();
-        assert_eq!(
-            commands(model.open_thread(ThreadId::new(3))),
-            [WireCommand::UnarchiveProject {
-                project_id: ProjectId::new(2)
-            }]
-        );
+        assert_eq!(command(model.open_thread(ThreadId::new(3))), unarchive(3));
         model.toggle_archived();
-        assert_eq!(
-            commands(model.open_thread(ThreadId::new(2))),
-            [
-                WireCommand::UnarchiveProject {
-                    project_id: ProjectId::new(2)
-                },
-                WireCommand::UnarchiveThread {
-                    thread_id: ThreadId::new(2)
-                },
-            ]
-        );
+        assert_eq!(command(model.open_thread(ThreadId::new(2))), unarchive(2));
 
         // One not archived, as the palette opens it, shows the projects.
         model.toggle_archived();
-        assert_eq!(model.open_thread(ThreadId::new(1)), []);
+        assert_eq!(model.open_thread(ThreadId::new(1)), None);
         assert_eq!(model.selection(), Selection::Thread(ThreadId::new(1)));
         assert!(!model.archived_open());
     }
@@ -2313,7 +2266,7 @@ mod tests {
     fn opening_an_archived_thread_while_disconnected_changes_nothing() {
         let mut model = WorkspaceModel::fixture_with_archived();
         model.set_status(ConnectionStatus::Disconnected("refused".into()));
-        assert_eq!(model.open_thread(ThreadId::new(3)), []);
+        assert_eq!(model.open_thread(ThreadId::new(3)), None);
         assert!(model.archived_open());
         assert_eq!(model.selection(), Selection::Draft(Group::NoProject));
         assert!(matches!(model.notice(), Some(CommandOutcome::NotSent(_))));

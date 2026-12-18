@@ -135,6 +135,11 @@ actions!(
 
 /// The key context of the workspace, for its bindings.
 pub const KEY_CONTEXT: &str = "Workspace";
+/// Where the keys that archive or delete a row act: the workspace, but
+/// never while a text field (gpui-component's `Input`, anywhere in the
+/// focus path) has focus, so Backspace with a modifier only ever edits
+/// text there, on every platform.
+const ROW_KEY_CONTEXT: &str = "Workspace && !Input";
 
 /// A keystroke with the platform's main modifier: Cmd on macOS, Ctrl
 /// elsewhere.
@@ -182,8 +187,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("f2", Rename, Some(KEY_CONTEXT)),
         KeyBinding::new("delete", Delete, Some(KEY_CONTEXT)),
-        KeyBinding::new(DELETE_THREAD_KEY, Delete, Some(KEY_CONTEXT)),
-        KeyBinding::new(ARCHIVE_THREAD_KEY, ArchiveThread, Some(KEY_CONTEXT)),
+        KeyBinding::new(DELETE_THREAD_KEY, Delete, Some(ROW_KEY_CONTEXT)),
+        KeyBinding::new(ARCHIVE_THREAD_KEY, ArchiveThread, Some(ROW_KEY_CONTEXT)),
         KeyBinding::new(TOGGLE_ARCHIVE_KEY, ToggleArchive, Some(KEY_CONTEXT)),
         KeyBinding::new(COMMAND_PALETTE_KEY, CommandPalette, Some(KEY_CONTEXT)),
         KeyBinding::new(ADD_PROJECT_KEY, AddProject, Some(KEY_CONTEXT)),
@@ -619,19 +624,10 @@ impl WorkspaceView {
     }
 
     /// Ask the daemon to unarchive `target`, as [`Self::archive`]; a
-    /// thread in an archived project comes out with its project
-    /// ([`WorkspaceModel::submit_restore`]).
+    /// thread in an archived project comes back with its project, alone.
     pub fn unarchive(&mut self, target: Target, cx: &mut Context<Self>) {
-        match target {
-            Target::Thread(id) => {
-                let submitted = self.model.submit_restore(id);
-                self.emit_submitted(submitted, cx);
-            }
-            Target::Project(_) => {
-                let submitted = self.model.submit_unarchive(target);
-                self.emit_submitted(submitted, cx);
-            }
-        }
+        let submitted = self.model.submit_unarchive(target);
+        self.emit_submitted(submitted, cx);
     }
 
     /// Hand submitted commands (none if they may not be sent) to whoever
@@ -1524,6 +1520,9 @@ fn sidebar_row(
                     )
                     .control_size(ControlSize::Chip)
                     .icon_size(IconSize::XSmall)
+                    // Delete's key acts on the selected thread, as Zed's
+                    // tooltip for its trash button says.
+                    .tooltip_with_action(DELETE_THREAD_LABEL, &Delete, KEY_CONTEXT)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.confirm_delete(target, window, cx)
                     })),

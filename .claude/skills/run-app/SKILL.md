@@ -43,7 +43,9 @@ While the app runs (and only then) it serves MCP at
    `Stop-Process` (which needs the Windows PID; `ps -W` shows both).
 2. Drive it with the tools: `state` and `list_elements` to see what is there
    (selectors, AccessKit roles such as `button` or `text_input`, labels,
-   bounds), `click {selector}`, `type_text {text}` (click an
+   bounds), `click {selector}`, `hover {selector}` (leaves the pointer there,
+   so hover buttons and tooltips show; a click hides a tooltip, so hover
+   and screenshot about a second later to see one), `type_text {text}` (click an
    input first; a newline presses Enter; at most 1000 characters per call),
    `press_keys {keys}` (`enter`, `ctrl-a backspace`), then `state` and
    `screenshot {name}` to check the result. Screenshots land in

@@ -325,6 +325,53 @@ async fn daemon_keeps_projects_and_their_threads() {
     }
 }
 
+/// Unarchiving a thread in an archived project brings the project back
+/// with that thread alone: the project's other thread comes archived.
+#[tokio::test]
+async fn daemon_unarchives_one_thread_of_an_archived_project() {
+    let daemon = TestDaemon::start().await;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("oneiric").to_str().unwrap().to_owned();
+    let project = WireCommand::CreateProject { root, name: None };
+    assert_eq!(send(&daemon, project).await, Reply::Accepted);
+    for title in ["opened", "stays hidden"] {
+        let thread = WireCommand::CreateThread {
+            title: title.into(),
+            project_id: Some(ProjectId::new(1)),
+        };
+        send(&daemon, thread).await;
+    }
+    let archive = WireCommand::ArchiveProject {
+        project_id: ProjectId::new(1),
+    };
+    assert_eq!(send(&daemon, archive).await, Reply::Accepted);
+    let (mut client, _) = Client::connect(&daemon.url(), "watcher", Resume::LiveOnly)
+        .await
+        .unwrap();
+
+    let unarchive = WireCommand::UnarchiveThread {
+        thread_id: ThreadId::new(1),
+    };
+    assert_eq!(send(&daemon, unarchive).await, Reply::Accepted);
+    let (mut project, mut hidden) = (None, None);
+    while project.is_none() || hidden.is_none() {
+        match message(client.next_message().await.unwrap()) {
+            ServerMessage::ProjectUpserted { project: row, .. } => project = Some(row),
+            ServerMessage::ThreadUpserted { thread, .. } => {
+                assert_eq!(
+                    thread.thread_id,
+                    ThreadId::new(2),
+                    "only the other thread changes"
+                );
+                hidden = Some(thread);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(project.unwrap().archived_at_ms, None);
+    assert!(hidden.unwrap().archived_at_ms.is_some());
+}
+
 /// Archiving changes a row: it comes again with the time it was archived,
 /// and without it once unarchived. An archived project takes no new thread.
 #[tokio::test]

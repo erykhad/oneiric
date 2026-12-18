@@ -141,10 +141,11 @@ and the clock in its footer shows them in the projects' place, under an
 "Archived" header, until clicked again, a new thread is started or sent, or
 nothing is left in it (as Zed's sidebar swaps its thread list for its
 history); with everything archived, the list gives way to the first run's
-placeholder. Clicking a thread in the archive unarchives it (with its
-project, if that is archived) and shows the projects with it selected, as
-Zed's history restores a thread it opens; Unarchive in a thread's menu
-there brings its project out with it. Archiving or deleting the selected
+placeholder. Clicking a thread in the archive unarchives it and shows the
+projects with it selected, as Zed's history restores a thread it opens; one
+in an archived project brings the project back with that thread alone (the
+daemon archives the project's other threads in the same commit, ADR 0007).
+Archiving or deleting the selected
 thread (or archiving its project) selects its neighbour, as Zed's sidebar
 does: the next thread in its project, else the one before, else the next or
 previous anywhere, else a draft. A thread's row also shows rename and archive buttons on hover, or,
@@ -353,6 +354,7 @@ runs.
 | `screenshot` | `Window::render_to_image` of the live window after two fresh frames; saves `.dev/shots/<name>.png`, returns path, size (device pixels), `scale_factor` and image |
 | `list_elements` | Redraws, then lists the tagged elements of that frame: selector, role (AccessKit's, in snake_case: `button`, `text_input`, `list_item`, `status`), label, visible bounds (logical px), `scale_factor` |
 | `click` | Redraws, then mouse move, down and up at the centre of an element's visible part, by selector |
+| `hover` | Redraws, then a mouse move to the centre of an element's visible part, left there so hover styles and tooltips show (a click hides a tooltip) |
 | `type_text` | One keystroke per character into the focused element (newline = Enter); at most 1000 characters per call |
 | `press_keys` | Keystrokes in GPUI notation (`enter`, `ctrl-a backspace`) |
 | `state` | The workspace's view-model as JSON: connection, status line, projects, threads, selection, sidebar rows, the rename in progress, composer |

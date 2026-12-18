@@ -111,10 +111,9 @@ pub async fn fresh_frame(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<F
     }
 }
 
-/// The gesture that clicks the centre of the visible part of `selector` in
-/// `frame` with the primary button (move, down, up), and that point in
-/// logical window pixels.
-pub fn click(frame: &Frame, selector: &str) -> Result<(Point<Pixels>, Gesture), String> {
+/// The centre of the visible part of `selector` in `frame`, in logical
+/// window pixels.
+fn centre(frame: &Frame, selector: &str) -> Result<Point<Pixels>, String> {
     let element = frame.find(selector).ok_or_else(|| {
         let known: Vec<&str> = frame.elements.iter().map(|e| e.selector()).collect();
         format!(
@@ -122,14 +121,33 @@ pub fn click(frame: &Frame, selector: &str) -> Result<(Point<Pixels>, Gesture), 
             known.join(", ")
         )
     })?;
-    let position = element.bounds.center();
+    Ok(element.bounds.center())
+}
+
+fn mouse_move(position: Point<Pixels>) -> PlatformInput {
+    PlatformInput::MouseMove(MouseMoveEvent {
+        position,
+        pressed_button: None,
+        modifiers: Modifiers::none(),
+    })
+}
+
+/// The gesture that moves the pointer to the centre of the visible part of
+/// `selector` in `frame` and leaves it there (so hover styles and tooltips
+/// show), and that point in logical window pixels.
+pub fn hover(frame: &Frame, selector: &str) -> Result<(Point<Pixels>, Gesture), String> {
+    let position = centre(frame, selector)?;
+    Ok((position, Gesture(vec![Input::Event(mouse_move(position))])))
+}
+
+/// The gesture that clicks the centre of the visible part of `selector` in
+/// `frame` with the primary button (move, down, up), and that point in
+/// logical window pixels.
+pub fn click(frame: &Frame, selector: &str) -> Result<(Point<Pixels>, Gesture), String> {
+    let position = centre(frame, selector)?;
     let modifiers = Modifiers::none();
     let events = [
-        PlatformInput::MouseMove(MouseMoveEvent {
-            position,
-            pressed_button: None,
-            modifiers,
-        }),
+        mouse_move(position),
         PlatformInput::MouseDown(MouseDownEvent {
             button: MouseButton::Left,
             position,
