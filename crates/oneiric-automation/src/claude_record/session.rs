@@ -129,6 +129,20 @@ impl Recording {
         }
     }
 
+    /// A process started with `args` and, on top of what every recorded
+    /// process gets, the environment variables `env` (left out if none).
+    fn spawn(&mut self, args: &[String], env: &[(&str, &str)]) {
+        let mut raw = json!(args).to_string();
+        if !env.is_empty() {
+            let env: serde_json::Map<String, Value> = env
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), Value::String((*v).to_owned())))
+                .collect();
+            raw.push_str(&format!(r#","env":{}"#, Value::Object(env)));
+        }
+        self.push("spawn", "args", &raw);
+    }
+
     /// A note from the recorder, such as how long it waited.
     pub fn note(&mut self, text: &str) {
         self.push("note", "text", &Value::String(text.to_owned()).to_string());
@@ -161,12 +175,14 @@ pub struct Process<'r> {
 }
 
 impl<'r> Process<'r> {
-    /// Start `claude` in `dir` with [`BASE_ARGS`] and then `extra`.
+    /// Start `claude` in `dir` with [`BASE_ARGS`] and then `extra`, and the
+    /// environment variables `env` set (recorded on the `spawn` line).
     pub fn start(
         rec: &'r mut Recording,
         claude: &Path,
         dir: &Path,
         extra: &[&str],
+        env: &[(&str, &str)],
     ) -> Result<Self> {
         let mut args: Vec<String> = BASE_ARGS.iter().map(|a| (*a).to_owned()).collect();
         args.push(EMPTY_MCP_CONFIG.to_owned());
@@ -181,10 +197,13 @@ impl<'r> Process<'r> {
             }
         }
         // As the Agent SDKs do: `system/session_state_changed` frames.
-        let spawn = spawn
+        let mut spawn = spawn
             .env("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1")
             .env("DISABLE_AUTOUPDATER", "1");
-        rec.push("spawn", "args", &json!(args).to_string());
+        for (key, value) in env {
+            spawn = spawn.env(*key, *value);
+        }
+        rec.spawn(&args, env);
         // A process tree: whatever `claude` starts (shells, MCP servers)
         // dies with it.
         let mut child = spawn
@@ -389,6 +408,55 @@ impl<'r> Process<'r> {
         }
     }
 
+    /// Feed each line to `handler` until it says [`Step::Done`] (`true`),
+    /// or until `cap` passes or stdout closes (`false`, with a note saying
+    /// which). For waits that may rightly end either way.
+    pub fn watch(
+        &mut self,
+        cap: Duration,
+        mut handler: impl FnMut(&mut Self, &Value) -> Result<Step>,
+    ) -> Result<bool> {
+        let deadline = Instant::now() + cap;
+        loop {
+            match self.next(deadline) {
+                Ok(Some(line)) => {
+                    if handler(self, &line)? == Step::Done {
+                        return Ok(true);
+                    }
+                }
+                Ok(None) => {
+                    self.rec.note("the process closed stdout");
+                    return Ok(false);
+                }
+                // Its only error is reaching the deadline.
+                Err(_) => {
+                    self.rec.note(&format!(
+                        "recorder stops waiting after {} ms",
+                        cap.as_millis()
+                    ));
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    /// Kill the process tree now, as a host that dies or restarts would,
+    /// saying `why`; record its exit code if it had already exited, else
+    /// `null`, and the lines still to come.
+    pub fn kill(mut self, why: &str) -> Result<()> {
+        self.rec
+            .note(&format!("recorder kills the process tree: {why}"));
+        self.stdin = None;
+        if let Some(mut child) = self.child.take() {
+            let code = child.try_wait()?.map(|exited| exited.code());
+            child.kill()?;
+            self.rec
+                .push("exit", "code", &json!(code.flatten()).to_string());
+        }
+        self.drain(Instant::now() + DRAIN_TIMEOUT);
+        Ok(())
+    }
+
     /// Run until a `result` arrives, passing every `can_use_tool` request
     /// to `on_tool`. Returns the result.
     pub fn turn(
@@ -537,15 +605,111 @@ mod tests {
         for event in events {
             tx.send(event).unwrap();
         }
+        process_on(rec, rx)
+    }
+
+    /// A process with no child, reading `events`.
+    fn process_on(rec: &mut Recording, events: Receiver<Event>) -> Process<'_> {
         Process {
             rec,
             child: None,
             stdin: None,
-            events: rx,
+            events,
             stdout_closed: false,
             next_request: 0,
             session_id: None,
         }
+    }
+
+    #[test]
+    fn a_spawn_record_carries_the_environment_it_set_if_any() {
+        let mut rec = Recording::default();
+        rec.spawn(&["-p".to_owned()], &[]);
+        rec.spawn(
+            &["--resume".to_owned(), "s".to_owned()],
+            &[("CLAUDE_CODE_RESUME_INTERRUPTED_TURN", "1")],
+        );
+        let lines = rec.lines();
+        assert!(lines[0].ends_with(r#","args":["-p"]}"#), "{lines:?}");
+        assert!(
+            lines[1].ends_with(
+                r#","args":["--resume","s"],"env":{"CLAUDE_CODE_RESUME_INTERRUPTED_TURN":"1"}}"#
+            ),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn watch_says_whether_the_handler_finished() {
+        let mut rec = Recording::default();
+        let clock = Arc::clone(&rec.clock);
+        let mut p = process(
+            &mut rec,
+            vec![
+                Event::Out(clock.stamp(), r#"{"n":1}"#.to_owned()),
+                Event::Out(clock.stamp(), r#"{"type":"result"}"#.to_owned()),
+            ],
+        );
+        let done = p
+            .watch(Duration::from_secs(5), |_, line| {
+                Ok(if line["type"] == "result" {
+                    Step::Done
+                } else {
+                    Step::Continue
+                })
+            })
+            .unwrap();
+        assert!(done);
+        // Then stdout closes: not finished, and noted.
+        let done = p
+            .watch(Duration::from_secs(5), |_, _| Ok(Step::Continue))
+            .unwrap();
+        assert!(!done);
+        drop(p);
+        let lines = rec.lines();
+        assert!(
+            lines.last().unwrap().contains("the process closed stdout"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn watch_stops_at_its_cap_without_failing() {
+        let mut rec = Recording::default();
+        let (tx, rx) = mpsc::channel();
+        let mut p = process_on(&mut rec, rx);
+        let done = p
+            .watch(Duration::from_millis(50), |_, _| Ok(Step::Continue))
+            .unwrap();
+        assert!(!done);
+        // Disconnected, so dropping it does not wait to drain.
+        drop(tx);
+        drop(p);
+        let lines = rec.lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("recorder stops waiting after 50 ms")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn kill_says_why_and_keeps_the_lines_not_yet_read() {
+        let mut rec = Recording::default();
+        let clock = Arc::clone(&rec.clock);
+        let p = process(
+            &mut rec,
+            vec![Event::Out(clock.stamp(), r#"{"n":1}"#.to_owned())],
+        );
+        p.kill("a host restart").unwrap();
+        let lines = rec.lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].ends_with(r#""line":{"n":1}}"#), "{lines:?}");
+        assert!(
+            lines[1].ends_with(r#""text":"recorder kills the process tree: a host restart"}"#),
+            "{lines:?}"
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! The committed Claude Code recordings (`fixtures/claude-code/`, at the
 //! workspace root) are well formed and scrubbed: checked again here, not
-//! only trusted from the recorder that wrote them.
+//! only trusted from the recorder that wrote them. The hand-written
+//! stand-ins in `fixtures/claude-code/synthetic/` get the same checks.
 
 #![cfg(debug_assertions)]
 // Test helpers may panic on setup failure; clippy only exempts #[test] fns.
@@ -19,7 +20,16 @@ fn fixtures() -> PathBuf {
         .expect("fixtures/claude-code exists")
 }
 
-/// Every recording, as (path, contents).
+/// The first line of every hand-written file in `synthetic/`.
+const SYNTHETIC_NOTE: &str = r#"{"dir":"note","t_ms":0,"text":"synthetic: written by hand from @anthropic-ai/claude-agent-sdk 0.3.352 sdk.d.ts, not recorded; replace with a recording"}"#;
+
+fn is_synthetic(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::file_name)
+        .is_some_and(|folder| folder == "synthetic")
+}
+
+/// Every recording and every synthetic file, as (path, contents).
 fn recordings() -> Vec<(PathBuf, String)> {
     let mut found = Vec::new();
     for version in std::fs::read_dir(fixtures()).unwrap() {
@@ -66,14 +76,56 @@ fn every_line_is_a_record() {
                 && match dir {
                     "in" => record["line"].is_object(),
                     "out" => record["line"].is_object() || record["text"].is_string(),
-                    "spawn" => record["args"].is_array(),
+                    "spawn" => {
+                        record["args"].is_array()
+                            && (record["env"].is_null()
+                                || record["env"]
+                                    .as_object()
+                                    .is_some_and(|env| env.values().all(Value::is_string)))
+                    }
                     "exit" => record["code"].is_i64() || record["code"].is_null(),
                     "stderr" | "note" => record["text"].is_string(),
                     _ => false,
                 };
             assert!(ok, "{}:{}: not a record: {line}", path.display(), i + 1);
         }
-        assert!(text.starts_with(r#"{"dir":"spawn""#), "{}", path.display());
+        let first_spawn = if is_synthetic(&path) {
+            let (note, rest) = text.split_once('\n').unwrap_or_default();
+            assert_eq!(note, SYNTHETIC_NOTE, "{}", path.display());
+            rest
+        } else {
+            &text
+        };
+        assert!(
+            first_spawn.starts_with(r#"{"dir":"spawn""#),
+            "{}",
+            path.display()
+        );
+    }
+}
+
+/// A synthetic file stands in for a scenario not yet recorded: once a
+/// recording of it is committed, the synthetic file goes.
+#[test]
+fn synthetic_files_stand_in_only_for_scenarios_not_yet_recorded() {
+    let all = recordings();
+    let recorded: Vec<String> = all
+        .iter()
+        .filter(|(path, _)| !is_synthetic(path))
+        .map(|(path, _)| path.file_stem().unwrap().to_string_lossy().into_owned())
+        .collect();
+    for (path, _) in all.iter().filter(|(path, _)| is_synthetic(path)) {
+        let name = path.file_stem().unwrap().to_string_lossy();
+        assert!(
+            scenarios::ALL.iter().any(|s| s.name == name),
+            "{}: names no scenario",
+            path.display()
+        );
+        assert!(
+            !recorded.iter().any(|r| *r == name),
+            "{}: {name} is recorded now; delete the synthetic file",
+            path.display()
+        );
     }
 }
 

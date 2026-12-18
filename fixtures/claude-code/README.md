@@ -4,7 +4,9 @@ Golden transcripts of the real Claude Code CLI speaking stream-json and its
 control protocol over stdin/stdout, as the future `oneiric-provider-claude`
 adapter will. They are test data for that adapter and for
 `oneiric-provider-replay`, which can feed the `out` lines and check the
-`in` lines. One folder per CLI version, one file per scenario.
+`in` lines. One folder per CLI version, one file per scenario, and
+`synthetic/` for hand-written stand-ins of scenarios not recorded yet (see
+[Synthetic files](#synthetic-files)).
 
 ## Format
 
@@ -21,12 +23,12 @@ Every record has `t_ms`, milliseconds since the scenario started.
 
 | `dir` | Other field | Meaning |
 |---|---|---|
-| `spawn` | `args` | A `claude` process started with these arguments (the binary's path left out). A file can hold several processes (`resume`, `fork`). |
+| `spawn` | `args`, and `env` if any | A `claude` process started with these arguments (the binary's path left out) and, in `env`, the environment variables the scenario set on top of the ones every process gets (`usage-limit-resume`'s `CLAUDE_CODE_RESUME_INTERRUPTED_TURN`). A file can hold several processes (`resume`, `fork`, `usage-limit-resume`). |
 | `in` | `line` | A line the recorder wrote to stdin. |
 | `out` | `line` (or `text` if not JSON) | A line from stdout, verbatim apart from scrubbing; key order is the CLI's. |
 | `stderr` | `text` | A line from stderr (ordered by arrival like stdout; see above for between the two). |
 | `note` | `text` | What the recorder did that is not a line, such as waiting or closing stdin, or why a scenario did not complete. |
-| `exit` | `code` | The process's exit code (`null` if the recorder had to kill it). |
+| `exit` | `code` | The process's exit code (`null` if the recorder killed it, after a `note` saying why). |
 
 ## How they were recorded
 
@@ -50,6 +52,21 @@ settings, hooks, plugins, skills and MCP servers out. Each process gets
 `initialize` (no hooks) first; the scenarios are in
 `crates/oneiric-automation/src/claude_record/scenarios.rs`.
 
+### Plan usage and usage limits
+
+| Scenario | What it records |
+|---|---|
+| `get-usage` | `initialize`, then the `get_usage` control request with `skip_behaviors: true` (what a usage meter asks), its response, and the exit. No prompt, so no model tokens. |
+| `usage-limit-wait` | `--settings {"autoContinueAtUsageLimit":true}`: the CLI waits inside the turn for the limit to reset and then continues, reporting `system/api_retry` frames with `usage_limit {rate_limit_type, resets_at}` meanwhile. One prompt, watched up to 5 minutes; if the turn ends sooner it is finished as usual, else the recorder kills the process tree. |
+| `usage-limit-resume` | A host restarting while a turn waits. Process one (setting on) runs until its first `api_retry` with `usage_limit` (up to 2 minutes), 5 s more, and is killed. Process two is `--resume <session id>` with `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`, which re-runs the interrupted turn by itself (no new prompt); recorded until its `result` or 2 minutes. |
+| `usage-limit-stop` | `--settings {"autoContinueAtUsageLimit":false}`: the limit stops the turn, an `assistant` message with `error: "rate_limit"` and `is_api_error_message`, then an error `result` (`api_error_status` 429). Watched up to 5 minutes, since ordinary 429 retries come first. |
+
+The `usage-limit-*` scenarios are useful only while the login really is at
+its plan's usage limit (a limited request spends nothing), so a run of
+every scenario leaves them out: name them to record them. Each fails,
+saying so, if the limit did not show (no wait, or a turn that succeeded);
+its file is still written, ending with a note.
+
 `2.1.352/` was recorded on Windows 11 with Claude Code 2.1.352 on a
 Claude Pro login, on 2026-12-18. The model's text and some choices differ
 from run to run (the Agent tool ran its subagent in the background in two of
@@ -72,9 +89,16 @@ three or more characters, plus each such word of `git config user.email`'s
 local part; each also in lower and upper case and folded to ASCII, so
 `Łęcka` is found as `Lecka`), anything given with `--hide <word>`
 (`<hidden>`, repeatable), the account's email and organization
-(`<account>`), the login's `credential_expires_at` (a fixed date) and the
-account's usage in `rate_limit_event` (`utilization` 0, `resetsAt` and
-`resets_at` a fixed time); and by shape, numbered per file in order of
+(`<account>`), the login's `credential_expires_at` (a fixed date), the
+account's usage in `rate_limit_event`, in `api_retry`'s `usage_limit` and
+in a `get_usage` response (`utilization` and `utilization_precise` 0;
+`resetsAt`, `resets_at` and `overageResetsAt` a fixed time, 946684800 as
+a number or `2000-01-01T00:00:00.000Z` as an ISO time; the extra usage's
+`monthly_limit` and `used_credits` 0; a `get_usage` response's
+`behaviors`, a scan of local transcripts naming the user's skills,
+plugins and MCP servers, `null`); IANA time zone names such as
+`Europe/Warsaw`, which a usage-limit message can give the reset time in
+(`<timezone>`); and by shape, numbered per file in order of
 first appearance so they still match where they recur, UUIDs (session ids,
 message uuids, request ids: `00000000-0000-0000-0000-00000000000N`),
 `toolu_`/`msg_`/`req_` ids, hex tokens of 12 or more characters, and email
@@ -106,8 +130,8 @@ the file is not written and the error names the line and the placeholder.
 file again, on each line and on each streamed block's joined text, with
 generic rules that do not depend on who recorded it: no email address but a
 public one, UUID, id, hex token, named user folder, `DESKTOP-`/`LAPTOP-`
-host name, Windows SID, `sk-ant-` key, JWT, non-loopback IPv4 address or
-recording temp folder survives; each streamed tool input matches the input
+host name, Windows SID, `sk-ant-` key, JWT, non-loopback IPv4 address,
+IANA time zone name or recording temp folder survives; each streamed tool input matches the input
 reported whole; every delta type is one scrubbed as a block or
 `signature_delta`; and scrubbing a file again changes nothing. None of them
 depends on who runs them: the recording machine's identity is checked by
@@ -116,8 +140,10 @@ the recorder, before it writes.
 ## Re-recording
 
 ```
-just record-claude                 # every scenario
+just record-claude                 # every scenario but the usage-limit ones
 just record-claude plain-turn fork # only these
+just record-claude get-usage       # plan usage, no model tokens
+just record-claude usage-limit-wait usage-limit-resume usage-limit-stop  # only while limited
 just record-claude --hide Kraków plan-mode                 # hide one more word
 just record-claude --rescrub fixtures/claude-code/2.1.352  # scrub again after adding a rule
 just record-claude --joined fixtures/claude-code/2.1.352   # each streamed block joined, for grepping
@@ -128,3 +154,34 @@ It writes `fixtures/claude-code/<version>/`, the version taken from
 one; `.cmd` and `.bat` are refused) or `--out <dir>` to write elsewhere.
 Each run spends a little of the login's usage. Model output differs run to
 run, so read the diff before committing.
+
+## Synthetic files
+
+`synthetic/` holds hand-written stand-ins for scenarios no CLI version has
+been recorded for yet, so the adapter and the replay provider have
+something to test against: written by hand from the types in
+`@anthropic-ai/claude-agent-sdk` 0.3.352's `sdk.d.ts` (which matches CLI
+2.1.352), with the shapes of the frames every recording has (`initialize`,
+`system/init`, streamed replies, `rate_limit_event`, `result`) copied from
+`2.1.352/plain-turn.jsonl`. Each starts with the note
+`synthetic: written by hand from @anthropic-ai/claude-agent-sdk 0.3.352
+sdk.d.ts, not recorded; replace with a recording`, then the same records
+as a recording, scrubbed the same way (the same placeholders and fixed
+values), and `claude_fixtures.rs` checks them like the recordings.
+
+| File | Stands in for |
+|---|---|
+| `get-usage.jsonl` | `get-usage` |
+| `usage-limit-wait.jsonl` | `usage-limit-wait`, ending the way it would if the limit reset within the cap: a rejected `rate_limit_event`, an `api_retry` with `usage_limit`, a retry refused again, then an allowed `rate_limit_event`, the reply and a success `result` |
+| `usage-limit-resume.jsonl` | `usage-limit-resume`, the limit reset by the time the second process re-runs the turn (`resume_reason: "interrupted_turn"` on its reply and `result`) |
+| `usage-limit-stop.jsonl` | `usage-limit-stop` |
+
+What they cannot know and guess: the usage-limit message's wording after
+the `You've hit your` prefix, `api_retry`'s `attempt`, `max_retries` and
+`retry_delay_ms` during a usage-limit wait, whether a retry repeats the
+`rate_limit_event`, which frames the resumed process sends before its
+reply, and the exit codes. A recording settles each.
+
+A scenario's recording replaces its synthetic file: once
+`<version>/<scenario>.jsonl` is committed, delete `synthetic/<scenario>.jsonl`
+(`claude_fixtures.rs` fails until then).
