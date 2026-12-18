@@ -8,14 +8,18 @@ adapter will. They are test data for that adapter and for
 
 ## Format
 
-One JSON object per line, in the order the recorder saw them:
+One JSON object per line, in the order they happened: an `out` line is
+stamped when the recorder's reader thread received it and an `in` line just
+before it was written, so output the CLI sent before the recorder's next
+message comes before it even if the recorder read it later. Every record
+has `t_ms`, milliseconds since the scenario started.
 
 | `dir` | Other field | Meaning |
 |---|---|---|
 | `spawn` | `args` | A `claude` process started with these arguments (the binary's path left out). A file can hold several processes (`resume`, `fork`). |
 | `in` | `line` | A line the recorder wrote to stdin. |
 | `out` | `line` (or `text` if not JSON) | A line from stdout, verbatim apart from scrubbing; key order is the CLI's. |
-| `stderr` | `text` | A line from stderr (its position is approximate). |
+| `stderr` | `text` | A line from stderr (ordered by arrival like stdout, but the two pipes are read by separate threads). |
 | `note` | `text` | What the recorder did that is not a line, such as waiting or closing stdin, or why a scenario did not complete. |
 | `exit` | `code` | The process's exit code (`null` if the recorder had to kill it). |
 
@@ -54,17 +58,34 @@ writes its plan file to `~/.claude/plans/`.
 ## Scrubbing
 
 The recorder scrubs each file before writing it, deterministically: the
-sample project's path (`<project>`, `<project-slug>`), the home folder
-(`<home>`, `<home-slug>`), the username, real name and host name (`<user>`,
-`<real-name>`, `<host>`), the account's email and organization (`<account>`)
-and the login's `credential_expires_at` (a fixed date); and by shape,
-numbered per file in order of first appearance so they still match where
-they recur, UUIDs (session ids, message uuids, request ids:
-`00000000-0000-0000-0000-00000000000N`), `toolu_`/`msg_`/`req_` ids, hex
-tokens of 12 or more characters, and email addresses (`user@example.com`).
+sample project's path, also as Git Bash writes it (`<project>`,
+`<project-slug>`), the home folder (`<home>`, `<home-slug>`), the username,
+real name (and each word of it) and host name (`<user>`, `<real-name>`,
+`<host>`), matched at word boundaries, the account's email and organization
+(`<account>`), the login's `credential_expires_at` (a fixed date) and the
+account's usage in `rate_limit_event` (`utilization` 0, `resetsAt` and
+`resets_at` a fixed time); and by shape, numbered per file in order of
+first appearance so they still match where they recur, UUIDs (session ids,
+message uuids, request ids: `00000000-0000-0000-0000-00000000000N`),
+`toolu_`/`msg_`/`req_` ids, hex tokens of 12 or more characters, and email
+addresses other than public ones such as `noreply@anthropic.com`
+(`user@example.com`).
+
+A streamed content block (`input_json_delta`, `text_delta` and
+`thinking_delta` deltas of one block) is scrubbed as one joined text, since
+a path is often split across deltas (`"C:\\Us"`, `"ers\\..."`), then cut back
+into the same number of deltas; a cut that would fall inside a placeholder
+moves to its end, so a delta can be empty. The joined `partial_json` of a
+tool use parses to exactly the scrubbed `tool_use.input`.
+
 `crates/oneiric-automation/tests/claude_fixtures.rs` checks every committed
-file again: no email address, UUID, id, hex token or named user folder
-survives, and scrubbing a file again changes nothing.
+file again, on each line and on each streamed block's joined text, with
+generic rules that do not depend on who recorded it: no email address but a
+public one, UUID, id, hex token, named user folder, `DESKTOP-`/`LAPTOP-`
+host name, Windows SID, `sk-ant-` key, JWT, non-loopback IPv4 address or
+recording temp folder survives; each streamed tool input matches the input
+reported whole; and scrubbing a file again, with this machine's identity,
+changes nothing.
 
 ## Re-recording
 
@@ -72,6 +93,7 @@ survives, and scrubbing a file again changes nothing.
 just record-claude                 # every scenario
 just record-claude plain-turn fork # only these
 just record-claude --rescrub fixtures/claude-code/2.1.352  # scrub again after adding a rule
+just record-claude --joined fixtures/claude-code/2.1.352   # each streamed block joined, for grepping
 ```
 
 It writes `fixtures/claude-code/<version>/`, the version taken from

@@ -6,12 +6,16 @@
 //! ```text
 //! record-claude [--claude <path>] [--out <dir>] [scenario ...]
 //! record-claude --rescrub <file.jsonl or folder> ...
+//! record-claude --joined <file.jsonl or folder> ...
 //! ```
 //!
 //! `--claude` defaults to the native `claude` on `PATH` (never a `.cmd` or
 //! `.bat`); `--out` to `fixtures/claude-code`; no scenario means all of
 //! them. `--rescrub` scrubs committed recordings again in place, after a
-//! scrubbing rule was added. See `fixtures/claude-code/README.md`.
+//! scrubbing rule was added. `--joined` prints each streamed content
+//! block's joined text, one per line as `<file name>:<line>: <JSON
+//! string>`, for grepping (a name split across deltas is in no one
+//! line). See `fixtures/claude-code/README.md`.
 
 #[cfg(debug_assertions)]
 fn main() {
@@ -22,7 +26,11 @@ fn main() {
     let mut out = PathBuf::from("fixtures").join("claude-code");
     let mut names = Vec::new();
     let mut args = std::env::args().skip(1).peekable();
-    if args.peek().is_some_and(|a| a == "--rescrub") {
+    let mode = args
+        .peek()
+        .filter(|a| *a == "--rescrub" || *a == "--joined")
+        .cloned();
+    if let Some(mode) = mode {
         let mut files = Vec::new();
         for path in args.skip(1).map(PathBuf::from) {
             if path.is_dir() {
@@ -41,8 +49,12 @@ fn main() {
             usage();
         }
         for file in &files {
-            claude_record::rescrub(file).unwrap_or_else(|err| fail(&err));
-            eprintln!("rescrubbed {}", file.display());
+            if mode == "--rescrub" {
+                claude_record::rescrub(file).unwrap_or_else(|err| fail(&err));
+                eprintln!("rescrubbed {}", file.display());
+            } else {
+                print_joined(file);
+            }
         }
         return;
     }
@@ -79,6 +91,21 @@ fn main() {
     }
 }
 
+/// Print each streamed block of the recording at `file`, joined.
+#[cfg(debug_assertions)]
+fn print_joined(file: &std::path::Path) {
+    use oneiric_automation::claude_record::scrub::streamed_blocks;
+
+    let text = std::fs::read_to_string(file).unwrap_or_else(|err| fail(&err.into()));
+    let lines: Vec<&str> = text.lines().collect();
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    for block in streamed_blocks(&lines) {
+        let joined = serde_json::Value::String(block.joined());
+        let line = block.lines.first().map_or(0, |i| i + 1);
+        println!("{name}:{line}: {joined}");
+    }
+}
+
 #[cfg(debug_assertions)]
 fn usage() -> ! {
     let names: Vec<&str> = oneiric_automation::claude_record::scenarios::ALL
@@ -86,7 +113,7 @@ fn usage() -> ! {
         .map(|s| s.name)
         .collect();
     eprintln!(
-        "usage: record-claude [--claude <path>] [--out <dir>] [scenario ...]\n       record-claude --rescrub <file.jsonl or folder> ...\nscenarios: {}",
+        "usage: record-claude [--claude <path>] [--out <dir>] [scenario ...]\n       record-claude --rescrub <file.jsonl or folder> ...\n       record-claude --joined <file.jsonl or folder> ...\nscenarios: {}",
         names.join(", ")
     );
     std::process::exit(2);

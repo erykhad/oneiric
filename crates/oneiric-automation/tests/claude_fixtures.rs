@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use oneiric_automation::claude_record::scenarios;
-use oneiric_automation::claude_record::scrub::{Scrubber, leaks};
+use oneiric_automation::claude_record::scrub::{Scrubber, leaks, streamed_blocks};
 use serde_json::Value;
 
 fn fixtures() -> PathBuf {
@@ -61,26 +61,114 @@ fn every_line_is_a_record() {
             let record: Value = serde_json::from_str(line)
                 .unwrap_or_else(|err| panic!("{}:{}: {err}", path.display(), i + 1));
             let dir = record["dir"].as_str().unwrap_or_default();
-            let ok = match dir {
-                "in" => record["line"].is_object(),
-                "out" => record["line"].is_object() || record["text"].is_string(),
-                "spawn" => record["args"].is_array(),
-                "exit" => record["code"].is_i64() || record["code"].is_null(),
-                "stderr" | "note" => record["text"].is_string(),
-                _ => false,
-            };
+            let timed = record["t_ms"].is_u64();
+            let ok = timed
+                && match dir {
+                    "in" => record["line"].is_object(),
+                    "out" => record["line"].is_object() || record["text"].is_string(),
+                    "spawn" => record["args"].is_array(),
+                    "exit" => record["code"].is_i64() || record["code"].is_null(),
+                    "stderr" | "note" => record["text"].is_string(),
+                    _ => false,
+                };
             assert!(ok, "{}:{}: not a record: {line}", path.display(), i + 1);
         }
         assert!(text.starts_with(r#"{"dir":"spawn""#), "{}", path.display());
     }
 }
 
+/// Generic checks only (see [`leaks`]): they do not depend on who runs
+/// the test. Each line, and each streamed block's whole text, since a
+/// name split across two deltas is in neither delta alone.
 #[test]
 fn recordings_hold_nothing_identifying() {
     for (path, text) in recordings() {
-        let found = leaks(&text);
-        assert!(found.is_empty(), "{}: {found:?}", path.display());
+        for (i, line) in text.lines().enumerate() {
+            let found = leaks(line);
+            assert!(found.is_empty(), "{}:{}: {found:?}", path.display(), i + 1);
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        for block in streamed_blocks(&lines) {
+            let found = leaks(&block.joined());
+            assert!(
+                found.is_empty(),
+                "{}: the block streamed at line {}: {found:?}",
+                path.display(),
+                block.lines[0] + 1
+            );
+        }
     }
+}
+
+/// Every `tool_use` input the CLI reported whole (in an `assistant`
+/// message or a `can_use_tool` request), by tool use id.
+fn tool_inputs(lines: &[&str]) -> Vec<(String, &'static str, Value)> {
+    let mut found = Vec::new();
+    for line in lines {
+        let record: Value = serde_json::from_str(line).unwrap();
+        let line = &record["line"];
+        if record["dir"] != "out" {
+            continue;
+        }
+        if line["type"] == "assistant" {
+            for block in line["message"]["content"].as_array().into_iter().flatten() {
+                if block["type"] == "tool_use" {
+                    let id = block["id"].as_str().unwrap().to_owned();
+                    found.push((id, "assistant", block["input"].clone()));
+                }
+            }
+        }
+        let request = &line["request"];
+        if line["type"] == "control_request" && request["subtype"] == "can_use_tool" {
+            let id = request["tool_use_id"].as_str().unwrap().to_owned();
+            found.push((id, "can_use_tool", request["input"].clone()));
+        }
+    }
+    found
+}
+
+/// A streamed tool input, joined, is the input the CLI then reports whole
+/// (in the `assistant` message and any `can_use_tool` request): scrubbing
+/// treated the deltas and the whole input alike. The CLI adds fields the
+/// model did not stream (defaults such as Edit's `replace_all`;
+/// ExitPlanMode streams `{}` and is reported with `plan` and
+/// `planFilePath`), so every streamed field must be there with the same
+/// value.
+#[test]
+fn streamed_tool_inputs_match_the_inputs_reported_whole() {
+    let mut checked = 0;
+    for (path, text) in recordings() {
+        let lines: Vec<&str> = text.lines().collect();
+        let whole = tool_inputs(&lines);
+        for block in streamed_blocks(&lines) {
+            if block.kind.as_deref() != Some("tool_use") {
+                continue;
+            }
+            let id = block.tool_use_id.clone().unwrap();
+            let joined = block.joined();
+            let streamed: Value = if joined.is_empty() {
+                Value::Object(Default::default())
+            } else {
+                serde_json::from_str(&joined)
+                    .unwrap_or_else(|err| panic!("{}: {id}: {err}: {joined}", path.display()))
+            };
+            let mut seen = false;
+            for (_, source, input) in whole.iter().filter(|(i, _, _)| *i == id) {
+                seen = true;
+                for (key, value) in streamed.as_object().unwrap() {
+                    assert_eq!(
+                        &input[key],
+                        value,
+                        "{}: {id} ({source}): {key}",
+                        path.display()
+                    );
+                }
+            }
+            assert!(seen, "{}: {id} never reported whole", path.display());
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no streamed tool input in any recording");
 }
 
 /// Scrubbing again, with whoever runs this test as the identity to hide,
@@ -91,8 +179,11 @@ fn scrubbing_a_recording_again_changes_nothing() {
     for (path, text) in recordings() {
         let mut scrubber = Scrubber::new();
         oneiric_automation::claude_record::add_identity(&mut scrubber);
-        for (i, line) in text.lines().enumerate() {
-            assert_eq!(scrubber.line(line), line, "{}:{}", path.display(), i + 1);
+        scrubber.seed(&text);
+        let lines: Vec<&str> = text.lines().collect();
+        let again = scrubber.file(&lines).unwrap();
+        for (i, (before, after)) in lines.iter().zip(&again).enumerate() {
+            assert_eq!(after, before, "{}:{}", path.display(), i + 1);
         }
     }
 }

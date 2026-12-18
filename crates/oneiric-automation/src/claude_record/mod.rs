@@ -8,11 +8,12 @@
 //! - [`scenarios`]: what each recording does.
 //! - [`scrub`]: what is replaced before a recording is written.
 //!
-//! A recording file holds one JSON object per line, in the order the
-//! recorder saw them: `{"dir":"in","line":…}` (sent to `claude`),
-//! `{"dir":"out","line":…}` (from its stdout, verbatim), and the
+//! A recording file holds one JSON object per line, in the order they
+//! happened (an `out` line when it was received, not when the recorder
+//! got to it): `{"dir":"in","t_ms":…,"line":…}` (sent to `claude`),
+//! `{"dir":"out","t_ms":…,"line":…}` (from its stdout, verbatim), and the
 //! recorder's own `spawn` (arguments), `exit` (code), `stderr` and `note`
-//! lines.
+//! lines. `t_ms` is milliseconds since the scenario started.
 
 pub mod scenarios;
 pub mod scrub;
@@ -96,12 +97,15 @@ impl Run {
         for path in &projects {
             let text = path.to_string_lossy();
             s.literal(&text, "<project>");
+            if let Some(posix) = git_bash(&text) {
+                s.literal(&posix, "<project>");
+            }
             s.literal(&slug(&text), "<project-slug>");
         }
         if let Some(name) = project.file_name() {
             s.literal(&name.to_string_lossy(), "sample-project");
         }
-        for account in account_strings(&self.recording) {
+        for account in account_strings(&self.recording.lines()) {
             s.literal(&account, "<account>");
         }
         add_identity(&mut s);
@@ -109,15 +113,20 @@ impl Run {
     }
 
     /// The recording, scrubbed, as file contents.
-    pub fn scrubbed(&self) -> String {
-        let mut s = self.scrubber();
-        let mut out = String::new();
-        for line in &self.recording.lines {
-            out.push_str(&s.line(line));
-            out.push('\n');
-        }
-        out
+    pub fn scrubbed(&self) -> Result<String> {
+        let lines = self.recording.lines();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        Ok(to_file(self.scrubber().file(&lines)?))
     }
+}
+
+fn to_file(lines: Vec<String>) -> String {
+    let mut out = String::new();
+    for line in lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
 }
 
 /// Add who and where the recorder runs: the home folder, the user's
@@ -128,8 +137,9 @@ pub fn add_identity(s: &mut Scrubber) {
         s.literal(&home, "<home>");
         s.literal(&slug(&home), "<home-slug>");
     }
-    if let Ok(name) = whoami::realname() {
-        s.literal(&name, "<real-name>");
+    let realname = whoami::realname().ok();
+    if let Some(name) = &realname {
+        s.literal(name, "<real-name>");
     }
     for name in [whoami::username(), whoami::account()]
         .into_iter()
@@ -143,6 +153,36 @@ pub fn add_identity(s: &mut Scrubber) {
     {
         s.literal(&name, "<host>");
     }
+    // After the username, which keeps `<user>` where a word is both.
+    if let Some(name) = &realname {
+        add_name_words(s, name);
+    }
+}
+
+/// Each word of a real name, of three or more characters, as
+/// `<real-name>`, also in lower and upper case (for letters ASCII case
+/// folding misses, such as `Ł`).
+fn add_name_words(s: &mut Scrubber, name: &str) {
+    for word in name.split_whitespace() {
+        for form in [word.to_owned(), word.to_lowercase(), word.to_uppercase()] {
+            s.literal(&form, "<real-name>");
+        }
+    }
+}
+
+/// A Windows path as Git Bash writes it: `C:\a\b` as `/c/a/b`.
+fn git_bash(path: &str) -> Option<String> {
+    let mut chars = path.chars();
+    let drive = chars.next().filter(char::is_ascii_alphabetic)?;
+    let rest = chars.as_str().strip_prefix(':')?;
+    if !rest.starts_with('\\') {
+        return None;
+    }
+    Some(format!(
+        "/{}{}",
+        drive.to_ascii_lowercase(),
+        rest.replace('\\', "/")
+    ))
 }
 
 fn home() -> Option<std::ffi::OsString> {
@@ -176,7 +216,7 @@ const ACCOUNT_KINDS: [&str; 4] = [
 
 /// Every string in the `account` of an `initialize` response, except the
 /// kinds in [`ACCOUNT_KINDS`].
-fn account_strings(recording: &Recording) -> Vec<String> {
+fn account_strings(lines: &[String]) -> Vec<String> {
     fn collect(value: &Value, key: Option<&str>, out: &mut Vec<String>) {
         match value {
             Value::String(text) if !key.is_some_and(|k| ACCOUNT_KINDS.contains(&k)) => {
@@ -188,7 +228,7 @@ fn account_strings(recording: &Recording) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    for line in &recording.lines {
+    for line in lines {
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             continue;
         };
@@ -271,24 +311,23 @@ pub fn record(claude: &Path, scenario: &scenarios::Scenario, dir: &Path) -> Resu
     }
     std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("{}.jsonl", scenario.name));
-    std::fs::write(&path, run.scrubbed())?;
+    std::fs::write(&path, run.scrubbed()?)?;
     outcome.map(|()| path)
 }
 
 /// Scrub a recording file again in place, with the current rules and
 /// this machine's identity (but not the sample project's path or the
 /// account, which only the run that recorded it knew): for after a rule
-/// was added. Placeholders already in the file keep their numbers.
+/// was added. Placeholders already in the file keep their numbers, and new
+/// ones are numbered after them.
 pub fn rescrub(path: &Path) -> Result<()> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut s = Scrubber::new();
     add_identity(&mut s);
-    let mut out = String::with_capacity(text.len());
-    for line in text.lines() {
-        out.push_str(&s.line(line));
-        out.push('\n');
-    }
+    s.seed(&text);
+    let lines: Vec<&str> = text.lines().collect();
+    let out = to_file(s.file(&lines)?);
     std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))
 }
 
@@ -311,14 +350,40 @@ mod tests {
 
     #[test]
     fn account_strings_come_from_initialize_responses() {
-        let recording = Recording {
-            lines: vec![
-                r#"{"dir":"out","line":{"type":"control_response","response":{"subtype":"success","request_id":"req_1","response":{"account":{"email":"a@b.co","organization":"Acme","subscriptionType":"max"}}}}}"#.to_owned(),
-                r#"{"dir":"in","line":{"type":"user"}}"#.to_owned(),
-            ],
-        };
-        let mut found = account_strings(&recording);
+        let lines = [
+            r#"{"dir":"out","line":{"type":"control_response","response":{"subtype":"success","request_id":"req_1","response":{"account":{"email":"a@b.co","organization":"Acme","subscriptionType":"max"}}}}}"#.to_owned(),
+            r#"{"dir":"in","line":{"type":"user"}}"#.to_owned(),
+        ];
+        let mut found = account_strings(&lines);
         found.sort();
         assert_eq!(found, ["Acme", "a@b.co"]);
+    }
+
+    #[test]
+    fn git_bash_paths_drop_the_colon_and_turn_the_slashes() {
+        assert_eq!(
+            git_bash(r"C:\Users\Ada\Temp\x").as_deref(),
+            Some("/c/Users/Ada/Temp/x")
+        );
+        assert_eq!(git_bash("/tmp/x"), None);
+        let mut s = Scrubber::new();
+        s.literal(r"C:\Users\Ada\Temp\x", "<project>");
+        s.literal("/c/Users/Ada/Temp/x", "<project>");
+        assert_eq!(
+            s.line(r#"{"c":"cd /c/users/ada/Temp/x/src && ls"}"#),
+            r#"{"c":"cd <project>/src && ls"}"#
+        );
+    }
+
+    #[test]
+    fn each_word_of_a_real_name_is_hidden() {
+        let mut s = Scrubber::new();
+        s.literal("Ada", "<user>");
+        s.literal("Ada Łukasiewicz", "<real-name>");
+        add_name_words(&mut s, "Ada Łukasiewicz");
+        assert_eq!(
+            s.line(r#"{"a":"Ada","b":"ŁUKASIEWICZ wrote","c":"\u0142ukasiewicz","d":"Ada Łukasiewicz"}"#),
+            r#"{"a":"<user>","b":"<real-name> wrote","c":"<real-name>","d":"<real-name>"}"#
+        );
     }
 }

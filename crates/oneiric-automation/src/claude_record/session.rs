@@ -3,6 +3,8 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -43,25 +45,82 @@ const KEPT_ENV: [&str; 2] = ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH"];
 /// How long a turn may take before the scenario fails.
 pub const TURN_TIMEOUT: Duration = Duration::from_secs(240);
 
-/// Every line of one scenario, in order, as record lines
-/// (`{"dir":…,…}`), not yet scrubbed.
-#[derive(Debug, Default)]
+/// When something happened, by the recorder's clock: a sequence number
+/// (the order) and milliseconds since the recording started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Stamp {
+    seq: u64,
+    t_ms: u64,
+}
+
+/// The clock a recording and its reader threads share.
+#[derive(Debug)]
+pub struct Clock {
+    start: Instant,
+    next: AtomicU64,
+}
+
+impl Clock {
+    /// Now. Each call gets a later sequence number than the one before,
+    /// from whichever thread.
+    pub fn stamp(&self) -> Stamp {
+        let seq = self.next.fetch_add(1, Ordering::SeqCst);
+        let t_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Stamp { seq, t_ms }
+    }
+}
+
+/// Every line of one scenario as record lines (`{"dir":…,"t_ms":…,…}`),
+/// not yet scrubbed. Lines are kept in the order they happened: an `out`
+/// line is stamped when its reader thread received it, an `in` line just
+/// before it is written, so a line the process wrote before the recorder
+/// wrote its next one comes first even if the recorder read it later.
+#[derive(Debug)]
 pub struct Recording {
-    pub lines: Vec<String>,
+    clock: Arc<Clock>,
+    records: Vec<(Stamp, String)>,
+}
+
+impl Default for Recording {
+    fn default() -> Self {
+        Self {
+            clock: Arc::new(Clock {
+                start: Instant::now(),
+                next: AtomicU64::new(0),
+            }),
+            records: Vec::new(),
+        }
+    }
 }
 
 impl Recording {
+    /// The record lines, in the order they happened.
+    pub fn lines(&self) -> Vec<String> {
+        let mut records: Vec<&(Stamp, String)> = self.records.iter().collect();
+        records.sort_by_key(|(stamp, _)| *stamp);
+        records.into_iter().map(|(_, line)| line.clone()).collect()
+    }
+
+    fn push_at(&mut self, stamp: Stamp, dir: &str, key: &str, raw_json: &str) {
+        let t_ms = stamp.t_ms;
+        self.records.push((
+            stamp,
+            format!(r#"{{"dir":"{dir}","t_ms":{t_ms},"{key}":{raw_json}}}"#),
+        ));
+    }
+
     fn push(&mut self, dir: &str, key: &str, raw_json: &str) {
-        self.lines
-            .push(format!(r#"{{"dir":"{dir}","{key}":{raw_json}}}"#));
+        let stamp = self.clock.stamp();
+        self.push_at(stamp, dir, key, raw_json);
     }
 
     /// A line the process wrote to stdout, kept verbatim when it is JSON.
-    fn out(&mut self, line: &str) {
+    fn out(&mut self, stamp: Stamp, line: &str) {
         if serde_json::from_str::<Value>(line).is_ok() {
-            self.push("out", "line", line);
+            self.push_at(stamp, "out", "line", line);
         } else {
-            self.push("out", "text", &Value::String(line.to_owned()).to_string());
+            let text = Value::String(line.to_owned()).to_string();
+            self.push_at(stamp, "out", "text", &text);
         }
     }
 
@@ -72,8 +131,8 @@ impl Recording {
 }
 
 enum Event {
-    Out(String),
-    Err(String),
+    Out(Stamp, String),
+    Err(Stamp, String),
     StdoutClosed,
 }
 
@@ -131,6 +190,8 @@ impl<'r> Process<'r> {
             .with_context(|| format!("starting {}", claude.display()))?;
         let (tx, events) = mpsc::channel();
         let out_tx = tx.clone();
+        let out_clock = Arc::clone(&rec.clock);
+        let err_clock = Arc::clone(&rec.clock);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut buf = Vec::new();
@@ -139,8 +200,9 @@ impl<'r> Process<'r> {
                 match reader.read_until(b'\n', &mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
+                        let stamp = out_clock.stamp();
                         let line = String::from_utf8_lossy(&buf).trim_end().to_owned();
-                        if !line.is_empty() && out_tx.send(Event::Out(line)).is_err() {
+                        if !line.is_empty() && out_tx.send(Event::Out(stamp, line)).is_err() {
                             return;
                         }
                     }
@@ -155,9 +217,10 @@ impl<'r> Process<'r> {
                 if n == 0 {
                     break;
                 }
+                let stamp = err_clock.stamp();
                 let text = String::from_utf8_lossy(&buf).trim_end().to_owned();
                 buf.clear();
-                if !text.is_empty() && tx.send(Event::Err(text)).is_err() {
+                if !text.is_empty() && tx.send(Event::Err(stamp, text)).is_err() {
                     return;
                 }
             }
@@ -177,10 +240,11 @@ impl<'r> Process<'r> {
     pub fn send(&mut self, message: &Value) -> Result<()> {
         let line = message.to_string();
         let stdin = self.stdin.as_mut().context("stdin is already closed")?;
+        let stamp = self.rec.clock.stamp();
         stdin.write_all(line.as_bytes())?;
         stdin.write_all(b"\n")?;
         stdin.flush()?;
-        self.rec.push("in", "line", &line);
+        self.rec.push_at(stamp, "in", "line", &line);
         Ok(())
     }
 
@@ -249,8 +313,8 @@ impl<'r> Process<'r> {
             }
             let wait = deadline.saturating_duration_since(Instant::now());
             match self.events.recv_timeout(wait) {
-                Ok(Event::Out(line)) => {
-                    self.rec.out(&line);
+                Ok(Event::Out(stamp, line)) => {
+                    self.rec.out(stamp, &line);
                     let Ok(value) = serde_json::from_str::<Value>(&line) else {
                         continue;
                     };
@@ -259,9 +323,9 @@ impl<'r> Process<'r> {
                     }
                     return Ok(Some(value));
                 }
-                Ok(Event::Err(text)) => {
-                    self.rec
-                        .push("stderr", "text", &Value::String(text).to_string());
+                Ok(Event::Err(stamp, text)) => {
+                    let text = Value::String(text).to_string();
+                    self.rec.push_at(stamp, "stderr", "text", &text);
                 }
                 Ok(Event::StdoutClosed) | Err(RecvTimeoutError::Disconnected) => {
                     self.stdout_closed = true;
@@ -403,4 +467,25 @@ pub fn tool_name(request: &Value) -> &str {
 /// The input a `can_use_tool` request carries.
 pub fn tool_input(request: &Value) -> Value {
     request["request"]["input"].clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_keep_the_order_they_arrived_in_not_the_order_they_were_read() {
+        let mut rec = Recording::default();
+        // The reader thread receives a line, then the recorder writes,
+        // then records the line it had not read yet.
+        let received = rec.clock.stamp();
+        rec.push("in", "line", r#"{"n":2}"#);
+        rec.out(received, r#"{"n":1}"#);
+        rec.note("done");
+        let lines = rec.lines();
+        assert!(lines[0].starts_with(r#"{"dir":"out","t_ms":"#), "{lines:?}");
+        assert!(lines[0].ends_with(r#""line":{"n":1}}"#), "{lines:?}");
+        assert!(lines[1].contains(r#""dir":"in""#), "{lines:?}");
+        assert!(lines[2].contains(r#""dir":"note""#), "{lines:?}");
+    }
 }
