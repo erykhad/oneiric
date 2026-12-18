@@ -2,8 +2,10 @@
 //! (clippy's `disallowed_methods` enforces it everywhere else).
 //!
 //! Rules this crate keeps:
-//! - A process is killed only through the [`Child`] returned when it was
-//!   spawned here. Nothing is ever killed by name or by a PID learned elsewhere.
+//! - A process is killed only through the [`Child`] or [`ProcessTree`]
+//!   returned when it was spawned here, and a tree only kills the processes
+//!   it contains. Nothing is ever killed by name or by a PID learned
+//!   elsewhere.
 //! - A process this crate did not spawn can only be waited for
 //!   ([`wait_for_exit`]), never signalled.
 //!
@@ -15,11 +17,22 @@
 //! - On Windows a daemon also breaks away from its starter's job object, so
 //!   a job that kills its processes on close (a terminal's, an IDE task
 //!   runner's, CI's) does not take it down. A job that does not allow
-//!   breakaway keeps it; [`Child::stayed_in_callers_job`] says so.
+//!   breakaway keeps it; [`Child::stayed_in_callers_job`] says so. The
+//!   daemon the updater starts must outlive the updater.
 //!
-//! This crate creates no job objects of its own yet, on purpose: the daemon
-//! the updater starts must outlive the updater. They arrive with
-//! `oneiric-pty`, whose agent processes must die with the daemon.
+//! - An agent process (a coding agent talking over stdin and stdout) is the
+//!   opposite: it and everything it starts (shells, MCP servers, background
+//!   jobs) must die with its handle. [`Spawn::start_tree`] starts it with
+//!   piped stdio in a [`ProcessTree`]: on Windows a job object of its own
+//!   that kills its processes when closed, which the process joins before
+//!   it can run; elsewhere a process group of its own. The tree is stopped
+//!   gracefully ([`ProcessTree::stop`]: close stdin, wait, kill) or at once,
+//!   and dropping it kills it.
+//!
+//! - [`resolve_program`] finds a program on `PATH` without letting the
+//!   current directory decide, and refuses `.cmd` and `.bat` files, which
+//!   Windows runs through `cmd.exe` with its metacharacters live inside
+//!   arguments (CVE-2024-27980). Arguments are never passed through a shell.
 
 use std::ffi::OsString;
 use std::fs::OpenOptions;
@@ -27,6 +40,12 @@ use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
+
+mod resolve;
+mod tree;
+
+pub use resolve::{ResolveError, resolve_program, resolve_program_in};
+pub use tree::{ProcessTree, Stopped};
 
 /// Where a background process's stdout and stderr go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,6 +249,46 @@ impl Spawn {
     }
 }
 
+impl Spawn {
+    /// Start a long-lived process that talks over pipes (an agent), with
+    /// piped stdin, stdout and stderr, contained with every process it
+    /// starts in turn in a [`ProcessTree`]: killing or dropping the tree
+    /// kills all of them. Only for [`Spawn::background`] (no console window,
+    /// its own process group); [`Output`] does not apply, the pipes replace
+    /// it.
+    ///
+    /// The program must be an absolute path (from [`resolve_program`] or a
+    /// known location), so what runs never depends on a platform's search
+    /// order, and must not be a `.cmd` or `.bat` file
+    /// ([`ResolveError::BatchFile`]). Arguments reach it without a shell.
+    #[allow(clippy::disallowed_methods)] // this crate is the sanctioned place
+    pub fn start_tree(self) -> io::Result<ProcessTree> {
+        let invalid = |message: String| Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+        if self.kind != Kind::Background {
+            return invalid("only a background process can be started as a tree".into());
+        }
+        if self.output != Output::Null {
+            return invalid("a process tree talks over pipes, so it takes no output file".into());
+        }
+        if !self.program.is_absolute() {
+            return invalid(format!(
+                "{} is not an absolute path; resolve it first",
+                self.program.display()
+            ));
+        }
+        if resolve::is_batch_file(&self.program) {
+            return Err(ResolveError::BatchFile(self.program).into());
+        }
+        let mut command = std::process::Command::new(&self.program);
+        command.args(&self.args);
+        if let Some(dir) = &self.current_dir {
+            command.current_dir(dir);
+        }
+        self.apply_env(&mut command);
+        tree::start(command)
+    }
+}
+
 /// A process that ran to completion, with its captured output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finished {
@@ -272,7 +331,8 @@ impl Spawn {
 }
 
 /// A process spawned by this crate. Dropping it leaves the process running;
-/// call [`Child::kill`] to stop it.
+/// call [`Child::kill`] to stop it. For a process whose descendants must
+/// die with it, use [`Spawn::start_tree`].
 #[derive(Debug)]
 pub struct Child {
     inner: Inner,
