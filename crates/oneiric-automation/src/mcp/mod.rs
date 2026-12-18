@@ -415,6 +415,15 @@ fn state_json(view: &WorkspaceView, cx: &App) -> Value {
             SidebarEntry::NoThreads { group: id } => json!({ "no_threads_in": group(*id) }),
         })
         .collect();
+    // The status bar's usage meter as drawn; `null` while it is hidden.
+    let usage_meter = model.usage_meter().map_or(Value::Null, |meter| {
+        json!({
+            "label": meter.label,
+            "percent": meter.percent,
+            "tone": meter.tone.map(|tone| format!("{tone:?}")),
+            "tooltip": meter.tooltip_lines,
+        })
+    });
     json!({
         "connection": connection,
         "status_line": model.status_label(),
@@ -428,6 +437,7 @@ fn state_json(view: &WorkspaceView, cx: &App) -> Value {
         "sidebar": sidebar,
         "renaming": renaming,
         "composer": view.composer_text(cx),
+        "usage_meter": usage_meter,
     })
 }
 

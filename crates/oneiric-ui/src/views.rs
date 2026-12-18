@@ -66,7 +66,8 @@ use self::settings::OpenSettings;
 use crate::clock::unix_now_ms;
 use crate::components::{
     ActionButton, AgentMark, Bar, Dot, EmptyState, IconButton, ListRow, MenuTrigger, Notice, Pane,
-    PanelTabs, PlaceholderRow, SearchBox, SendButton, StatusBar, TitleBar, TriggerFace, key_text,
+    PanelTabs, PlaceholderRow, SearchBox, SendButton, StatusBar, TitleBar, TriggerFace,
+    UsageIndicator, key_text,
 };
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
@@ -401,7 +402,8 @@ pub struct WorkspaceView {
     /// Whether the sidebar's list was the archive when last drawn: when it
     /// switches, the list scrolls to the selection (or the top).
     sidebar_shows_archive: bool,
-    /// Redraws now and then, so the sidebar's ages stay true.
+    /// Redraws now and then, so the sidebar's ages and the usage meter's
+    /// countdowns stay true.
     _ticks: Task<()>,
 }
 
@@ -1183,7 +1185,10 @@ impl WorkspaceView {
 
     /// The window's status bar: while the sidebar is collapsed, the button
     /// that brings it back; what is wrong, in its tone, when anything is;
-    /// the button that shows or hides the right pane at its end.
+    /// the Claude usage meter, while there is usage to show; the button
+    /// that shows or hides the right pane at its end. The meter's
+    /// countdowns stay true because the view hands the model the time
+    /// every [`AGE_TICK`].
     fn render_status_bar(&self, cx: &mut Context<Self>) -> StatusBar {
         let expand = (!self.model.sidebar_open()).then(|| {
             IconButton::new(
@@ -1202,16 +1207,19 @@ impl WorkspaceView {
                 .child(Dot::new(banner.tone))
                 .child(div().min_w_0().truncate().child(banner.title))
         });
-        StatusBar::window()
-            .start(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .children(expand)
-                    .children(problem),
-            )
-            .end(self.right_panel_toggle(cx))
+        let bar = StatusBar::window().start(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .children(expand)
+                .children(problem),
+        );
+        let bar = match self.model.usage_meter() {
+            Some(meter) => bar.end(UsageIndicator::new(meter)),
+            None => bar,
+        };
+        bar.end(self.right_panel_toggle(cx))
     }
 
     /// Open the command palette over the window: the threads not archived

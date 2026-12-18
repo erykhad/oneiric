@@ -208,8 +208,17 @@ its gpui-component dropdown menu names that user and the machine, as
 account), and its item dispatches `OpenSettings`, which `AppView` handles.
 Under the centre and right panes, the status bar starts, while the sidebar
 is collapsed, with the button that brings it back, repeats the problem the
-centre's notice names, in its tone, and ends with the button that shows or
-hides the right pane.
+centre's notice names, in its tone, and ends with the Claude usage meter
+and the button that shows or hides the right pane. The meter
+(`components::UsageIndicator`, after Zed's status-bar
+`ClaudeUsageIndicator`) draws Claude's mark, a 40px bar filled to the
+headline limit's share and a label (`38%`, `Limited · 2h 14m`); its
+tooltip names every limit, the plan and when it was checked. The daemon
+works out the usage (`oneiric_protocol::usage::WireUsage`: the limits,
+their labels, order and status); `view_model::usage::UsageMeter` only words
+it and picks the tone against the time the view hands the model every 30
+seconds, so countdowns stay true. Nothing sends usage yet: the meter shows
+whatever `WorkspaceModel::set_usage` was given, and is hidden without it.
 
 The settings window is a second OS window (`oneiric_ui::views::settings`),
 opened from the account menu or `Ctrl+,` (`Cmd+,` on macOS);

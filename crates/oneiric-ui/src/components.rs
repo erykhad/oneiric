@@ -29,6 +29,8 @@
 //! - [`Notice`]: a bordered block that says what is wrong (the daemon is
 //!   out of reach, a command did not go through).
 //! - [`AgentMark`]: the mark of the agent that runs a thread.
+//! - [`UsageIndicator`]: the status bar's Claude usage meter, with a
+//!   tooltip naming every limit (in `usage`, with its gallery sheet).
 //! - [`PanelTabs`]: a pane's tabs (the right pane's Changes and History).
 //! - [`EmptyState`]: an empty panel's muted line and next step, as Zed's.
 //! - [`PlaceholderRow`]: a list row that says the list part is empty.
@@ -59,6 +61,9 @@ use crate::theme::{
     StyledTypography as _, TextSize,
 };
 use crate::view_model::{AgentKind, Tone};
+
+pub mod usage;
+pub use usage::UsageIndicator;
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
