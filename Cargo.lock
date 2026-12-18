@@ -4622,6 +4622,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "oneiric-provider-claude"
+version = "0.0.0"
+dependencies = [
+ "dirs",
+ "oneiric-process",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "oneiric-server"
 version = "0.0.0"
 dependencies = [
