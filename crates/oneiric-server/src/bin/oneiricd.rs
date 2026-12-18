@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use clap::Parser;
-use oneiric_engine::SystemClock;
+use oneiric_engine::{NoExecutor, SystemClock};
 use oneiric_install::custody::{self, CustodyError, DbLock, Fence, RealTime, Role};
 use oneiric_install::launch::{self, TrialLaunch, flag};
 use oneiric_install::run::RunToken;
@@ -333,7 +333,9 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
     store
         .probe_write()
         .context("the state does not accept writes")?;
-    let engine = oneiric_engine::spawn(store, SystemClock).context("starting engine")?;
+    // No effect exists in a release build yet, so nothing needs running.
+    let engine =
+        oneiric_engine::spawn(store, SystemClock, NoExecutor).context("starting engine")?;
     let listener = TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("binding {}", args.listen))?;
