@@ -2,8 +2,10 @@
 //! (clippy's `disallowed_methods` enforces it everywhere else).
 //!
 //! Rules this crate keeps:
-//! - A process is killed only through the [`Child`] returned when it was
-//!   spawned here. Nothing is ever killed by name or by a PID learned elsewhere.
+//! - A process is killed only through the [`Child`] or [`ProcessTree`]
+//!   returned when it was spawned here, and a tree only kills the processes
+//!   it contains. Nothing is ever killed by name or by a PID learned
+//!   elsewhere.
 //! - A process this crate did not spawn can only be waited for
 //!   ([`wait_for_exit`]), never signalled.
 //!
@@ -15,11 +17,22 @@
 //! - On Windows a daemon also breaks away from its starter's job object, so
 //!   a job that kills its processes on close (a terminal's, an IDE task
 //!   runner's, CI's) does not take it down. A job that does not allow
-//!   breakaway keeps it; [`Child::stayed_in_callers_job`] says so.
+//!   breakaway keeps it; [`Child::stayed_in_callers_job`] says so. The
+//!   daemon the updater starts must outlive the updater.
 //!
-//! This crate creates no job objects of its own yet, on purpose: the daemon
-//! the updater starts must outlive the updater. They arrive with
-//! `oneiric-pty`, whose agent processes must die with the daemon.
+//! - An agent process (a coding agent talking over stdin and stdout) is the
+//!   opposite: it and everything it starts (shells, MCP servers, background
+//!   jobs) must die with its handle. [`Spawn::start_tree`] starts it with
+//!   piped stdio in a [`ProcessTree`]: on Windows a job object of its own
+//!   that kills its processes when closed, which the process joins before
+//!   it can run; elsewhere a process group of its own. The tree is stopped
+//!   gracefully ([`ProcessTree::stop`]: close stdin, wait, kill) or at once,
+//!   and dropping it kills it.
+//!
+//! - [`resolve_program`] finds a program on `PATH` without letting the
+//!   current directory decide, and refuses `.cmd` and `.bat` files, which
+//!   Windows runs through `cmd.exe` with its metacharacters live inside
+//!   arguments (CVE-2024-27980). Arguments are never passed through a shell.
 
 use std::ffi::OsString;
 use std::fs::OpenOptions;
@@ -27,6 +40,12 @@ use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
+
+mod resolve;
+mod tree;
+
+pub use resolve::{ResolveError, resolve_program, resolve_program_in};
+pub use tree::{ProcessTree, Stopped};
 
 /// Where a background process's stdout and stderr go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,11 +169,17 @@ impl Spawn {
     }
 
     /// Start the process.
+    #[allow(clippy::disallowed_methods)] // this crate is the sanctioned place
     pub fn start(self) -> io::Result<Child> {
         if self.kind == Kind::Daemon {
             return self.start_daemon();
         }
-        let mut command = self.command();
+        let mut command = std::process::Command::new(&self.program);
+        command.args(&self.args).stdin(Stdio::null());
+        if let Some(dir) = &self.current_dir {
+            command.current_dir(dir);
+        }
+        self.apply_env(&mut command);
         match &self.output {
             Output::Null => {
                 command.stdout(Stdio::null()).stderr(Stdio::null());
@@ -164,61 +189,6 @@ impl Spawn {
                 command.stdout(file.try_clone()?).stderr(file);
             }
         }
-        Ok(Child {
-            inner: Inner::Std(command.spawn()?),
-        })
-    }
-
-    /// Start the process with its stdin, stdout and stderr connected to
-    /// pipes the caller holds (the configured [`Output`] is ignored), for a
-    /// program driven over its standard streams, such as an agent CLI
-    /// speaking JSON lines. Closing [`Piped::stdin`] is how the caller says
-    /// it has nothing more to send. Not for [`Spawn::daemon`], which
-    /// inherits no handles.
-    pub fn start_piped(self) -> io::Result<Piped> {
-        if self.kind == Kind::Daemon {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a daemon inherits no handles, so it cannot be piped",
-            ));
-        }
-        let mut command = self.command();
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn()?;
-        let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            // Unreachable: all three were asked for as pipes. Do not leave
-            // the process running without a way to reach it.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::other(
-                "the child's standard streams were not piped",
-            ));
-        };
-        Ok(Piped {
-            child: Child {
-                inner: Inner::Std(child),
-            },
-            stdin,
-            stdout,
-            stderr,
-        })
-    }
-
-    /// The command for a background or GUI process, with null stdin and no
-    /// output set yet.
-    #[allow(clippy::disallowed_methods)] // this crate is the sanctioned place
-    fn command(&self) -> std::process::Command {
-        let mut command = std::process::Command::new(&self.program);
-        command.args(&self.args).stdin(Stdio::null());
-        if let Some(dir) = &self.current_dir {
-            command.current_dir(dir);
-        }
-        self.apply_env(&mut command);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -230,7 +200,11 @@ impl Spawn {
             };
             command.creation_flags(flags);
         }
-        command
+        #[cfg(not(windows))]
+        let _ = self.kind;
+        Ok(Child {
+            inner: Inner::Std(command.spawn()?),
+        })
     }
 
     fn start_daemon(self) -> io::Result<Child> {
@@ -275,6 +249,46 @@ impl Spawn {
     }
 }
 
+impl Spawn {
+    /// Start a long-lived process that talks over pipes (an agent), with
+    /// piped stdin, stdout and stderr, contained with every process it
+    /// starts in turn in a [`ProcessTree`]: killing or dropping the tree
+    /// kills all of them. Only for [`Spawn::background`] (no console window,
+    /// its own process group); [`Output`] does not apply, the pipes replace
+    /// it.
+    ///
+    /// The program must be an absolute path (from [`resolve_program`] or a
+    /// known location), so what runs never depends on a platform's search
+    /// order, and must not be a `.cmd` or `.bat` file
+    /// ([`ResolveError::BatchFile`]). Arguments reach it without a shell.
+    #[allow(clippy::disallowed_methods)] // this crate is the sanctioned place
+    pub fn start_tree(self) -> io::Result<ProcessTree> {
+        let invalid = |message: String| Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+        if self.kind != Kind::Background {
+            return invalid("only a background process can be started as a tree".into());
+        }
+        if self.output != Output::Null {
+            return invalid("a process tree talks over pipes, so it takes no output file".into());
+        }
+        if !self.program.is_absolute() {
+            return invalid(format!(
+                "{} is not an absolute path; resolve it first",
+                self.program.display()
+            ));
+        }
+        if resolve::is_batch_file(&self.program) {
+            return Err(ResolveError::BatchFile(self.program).into());
+        }
+        let mut command = std::process::Command::new(&self.program);
+        command.args(&self.args);
+        if let Some(dir) = &self.current_dir {
+            command.current_dir(dir);
+        }
+        self.apply_env(&mut command);
+        tree::start(command)
+    }
+}
+
 /// A process that ran to completion, with its captured output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finished {
@@ -316,25 +330,9 @@ impl Spawn {
     }
 }
 
-/// A process started with [`Spawn::start_piped`], and the caller's ends of
-/// its standard streams.
-#[derive(Debug)]
-pub struct Piped {
-    pub child: Child,
-    pub stdin: std::process::ChildStdin,
-    pub stdout: std::process::ChildStdout,
-    pub stderr: std::process::ChildStderr,
-}
-
-/// How a process ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Exited {
-    /// The exit code, or `None` if it was ended by a signal.
-    pub code: Option<i32>,
-}
-
 /// A process spawned by this crate. Dropping it leaves the process running;
-/// call [`Child::kill`] to stop it.
+/// call [`Child::kill`] to stop it. For a process whose descendants must
+/// die with it, use [`Spawn::start_tree`].
 #[derive(Debug)]
 pub struct Child {
     inner: Inner,
@@ -362,17 +360,6 @@ impl Child {
             Inner::Std(child) => Ok(child.try_wait()?.is_some()),
             #[cfg(windows)]
             Inner::Win(process) => process.has_exited(),
-        }
-    }
-
-    /// How the process ended, or `None` while it runs. Never blocks.
-    pub fn try_wait(&mut self) -> io::Result<Option<Exited>> {
-        match &mut self.inner {
-            Inner::Std(child) => Ok(child.try_wait()?.map(|status| Exited {
-                code: status.code(),
-            })),
-            #[cfg(windows)]
-            Inner::Win(process) => process.try_wait(),
         }
     }
 
@@ -570,16 +557,6 @@ mod windows {
             Ok(state == co::WAIT::OBJECT_0)
         }
 
-        pub(crate) fn try_wait(&self) -> io::Result<Option<super::Exited>> {
-            if !self.has_exited()? {
-                return Ok(None);
-            }
-            let code = self.info.hProcess.GetExitCodeProcess().map_err(os_error)?;
-            Ok(Some(super::Exited {
-                code: Some(code as i32),
-            }))
-        }
-
         pub(crate) fn kill(self) -> io::Result<()> {
             if self.has_exited()? {
                 return Ok(());
@@ -726,53 +703,6 @@ mod tests {
         started.unwrap().kill().unwrap();
         let program = if cfg!(windows) { "ping" } else { "sleep" };
         let err = Spawn::daemon(program).env_remove("A").start().unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-    }
-
-    /// Helper process: echoes each stdin line as `echo: <line>` until stdin
-    /// closes. (The harness prints its own lines around them.)
-    #[test]
-    #[ignore = "helper process for a_piped_child_talks_over_its_standard_streams"]
-    fn helper_echoes_lines() {
-        for line in io::stdin().lines() {
-            println!("echo: {}", line.unwrap());
-        }
-    }
-
-    #[test]
-    fn a_piped_child_talks_over_its_standard_streams() {
-        use std::io::{BufRead, BufReader, Write};
-        let exe = std::env::current_exe().unwrap();
-        let Piped {
-            mut child,
-            mut stdin,
-            stdout,
-            stderr: _,
-        } = Spawn::background(&exe)
-            .args([
-                "--ignored",
-                "--exact",
-                "tests::helper_echoes_lines",
-                "--nocapture",
-            ])
-            .start_piped()
-            .unwrap();
-        let mut lines = BufReader::new(stdout).lines().map(|line| line.unwrap());
-        writeln!(stdin, "first").unwrap();
-        stdin.flush().unwrap();
-        assert!(lines.any(|line| line == "echo: first"));
-        assert_eq!(child.try_wait().unwrap(), None, "still waiting for input");
-        writeln!(stdin, "second").unwrap();
-        drop(stdin);
-        let rest: Vec<String> = lines.collect();
-        assert!(rest.contains(&"echo: second".to_owned()), "{rest:?}");
-        wait_until_exited(&mut child);
-        assert_eq!(child.try_wait().unwrap(), Some(Exited { code: Some(0) }));
-    }
-
-    #[test]
-    fn a_daemon_cannot_be_piped() {
-        let err = Spawn::daemon("anything").start_piped().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 

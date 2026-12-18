@@ -423,7 +423,8 @@ pub fn find_claude(explicit: Option<PathBuf>) -> Result<PathBuf> {
         if !path.is_file() {
             bail!("{} is not a file", path.display());
         }
-        return Ok(path);
+        // A process tree needs an absolute program path.
+        return Ok(std::path::absolute(path)?);
     }
     let name = if cfg!(windows) {
         "claude.exe"

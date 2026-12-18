@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use oneiric_process::{Child, Piped, Spawn};
+use oneiric_process::{ProcessTree, Spawn};
 use serde_json::{Value, json};
 
 /// The flags every recorded process gets, before the scenario's own.
@@ -151,7 +151,7 @@ pub enum Step {
 /// A running `claude` process.
 pub struct Process<'r> {
     rec: &'r mut Recording,
-    child: Option<Child>,
+    child: Option<ProcessTree>,
     stdin: Option<std::process::ChildStdin>,
     events: Receiver<Event>,
     stdout_closed: bool,
@@ -185,14 +185,16 @@ impl<'r> Process<'r> {
             .env("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1")
             .env("DISABLE_AUTOUPDATER", "1");
         rec.push("spawn", "args", &json!(args).to_string());
-        let Piped {
-            child,
-            stdin,
-            stdout,
-            stderr,
-        } = spawn
-            .start_piped()
+        // A process tree: whatever `claude` starts (shells, MCP servers)
+        // dies with it.
+        let mut child = spawn
+            .start_tree()
             .with_context(|| format!("starting {}", claude.display()))?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.take_stdin(), child.take_stdout(), child.take_stderr())
+        else {
+            bail!("the process's standard streams were not piped");
+        };
         let (tx, events) = mpsc::channel();
         let out_tx = tx.clone();
         let out_clock = Arc::clone(&rec.clock);
@@ -456,7 +458,9 @@ impl<'r> Process<'r> {
         loop {
             if let Some(exited) = child.try_wait()? {
                 self.rec
-                    .push("exit", "code", &json!(exited.code).to_string());
+                    .push("exit", "code", &json!(exited.code()).to_string());
+                // Kill what it left behind, if anything.
+                child.kill()?;
                 return Ok(());
             }
             if Instant::now() > deadline {
