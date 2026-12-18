@@ -17,14 +17,17 @@
 //!   canvas's Git and Help menus and its panel buttons are left out.
 //! - Left: "Projects" and its add button, then the projects with their
 //!   threads ([`SidebarEntry`]), virtualized, and a footer that collapses
-//!   the sidebar, shows what is archived and adds a project. On the first
-//!   run a placeholder that adds a project takes the header's and list's
-//!   place (the canvas's "or Clone a repository" is left out). A project's
-//!   or thread's row renames it from its context menu, or F2 ([`Rename`])
-//!   renames what is selected; the name is edited in the row. A thread's
-//!   row also renames and archives from buttons it shows on hover. The
-//!   menu archives it, or unarchives it; what is archived is listed under
-//!   one "Archived" row at the bottom, closed until clicked. Its last item
+//!   the sidebar, shows what is archived and adds a project. With nothing
+//!   to list (the first run, or everything archived) a placeholder that
+//!   adds a project takes the header's and list's place (the canvas's "or
+//!   Clone a repository" is left out). A project's or thread's row renames
+//!   it from its context menu, or F2 ([`Rename`]) renames what is
+//!   selected; the name is edited in the row. A thread's row also renames
+//!   and archives from buttons it shows on hover (in the archive, deletes).
+//!   The menu archives it, or unarchives it; what is archived leaves the
+//!   list and is listed only while the footer's clock (or Ctrl+G,
+//!   [`ToggleArchive`]) is on, in the projects' place under an "Archived"
+//!   header, as Zed's sidebar shows its thread history. Its last item
 //!   deletes it, after a dialog that says what goes and what stays
 //!   ([`crate::view_model::DeletePrompt`]), as Del ([`Delete`]) does for
 //!   the selected thread.
@@ -52,7 +55,6 @@ use gpui_component::dialog::DialogFooter;
 use gpui_component::input::{
     Copy, Cut, Escape, Input, InputEvent, InputState, Paste, Redo, SelectAll, Undo,
 };
-use gpui_component::kbd::Kbd;
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::{
@@ -64,7 +66,7 @@ use self::settings::OpenSettings;
 use crate::clock::unix_now_ms;
 use crate::components::{
     ActionButton, AgentMark, Bar, Dot, EmptyState, IconButton, ListRow, MenuTrigger, Notice, Pane,
-    PanelTabs, PlaceholderRow, SearchBox, SendButton, StatusBar, TitleBar, TriggerFace,
+    PanelTabs, PlaceholderRow, SearchBox, SendButton, StatusBar, TitleBar, TriggerFace, key_text,
 };
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
@@ -73,8 +75,8 @@ use crate::theme::{
 };
 use crate::view_model::{
     Center, CommandOutcome, ConnectionStatus, DELETE_THREAD_LABEL, DeletePrompt, EDIT_MENU,
-    FullScreenToggle, Group, Restore, RightTab, RowMenu, SidebarBody, SidebarEntry, SubmissionId,
-    Target, WorkspaceModel, composer_ready,
+    FullScreenToggle, Group, Restore, RightTab, RowMenu, SidebarBody, SidebarEntry, SidebarHeader,
+    SubmissionId, Target, WorkspaceModel, composer_ready,
 };
 
 /// What the workspace asks of its owner. Views never talk to the daemon:
@@ -103,8 +105,17 @@ actions!(
         RenameThread,
         /// Delete the thread shown, after asking; available only while a
         /// thread is selected (a project is deleted from its row's menu).
-        /// Bound to Del.
+        /// Bound to Del, and to Ctrl+Backspace (Cmd+Shift+Backspace on
+        /// macOS) as in Zed's sidebar.
         Delete,
+        /// Archive the thread shown (Thread › Archive thread); available
+        /// only while a thread is selected. Bound to Shift+Backspace, as in
+        /// Zed's sidebar.
+        ArchiveThread,
+        /// Show the archive in the sidebar, or the projects again, as the
+        /// clock in its footer does. Bound to Ctrl+G (Cmd+G on macOS), as
+        /// Zed's thread history is.
+        ToggleArchive,
         /// Start a new thread where the selection is
         /// ([`WorkspaceModel::current_group`]).
         NewThread,
@@ -123,6 +134,11 @@ actions!(
 
 /// The key context of the workspace, for its bindings.
 pub const KEY_CONTEXT: &str = "Workspace";
+/// Where the keys that archive or delete a row act: the workspace, but
+/// never while a text field (gpui-component's `Input`, anywhere in the
+/// focus path) has focus, so Backspace with a modifier only ever edits
+/// text there, on every platform.
+const ROW_KEY_CONTEXT: &str = "Workspace && !Input";
 
 /// A keystroke with the platform's main modifier: Cmd on macOS, Ctrl
 /// elsewhere.
@@ -140,24 +156,34 @@ macro_rules! secondary {
 const COMMAND_PALETTE_KEY: &str = secondary!("k");
 /// The keystroke that adds a project (Ctrl+O, Cmd+O on macOS).
 const ADD_PROJECT_KEY: &str = secondary!("o");
+/// Zed's sidebar keys: Ctrl+G (Cmd+G) shows or hides the thread history,
+/// Shift+Backspace archives the thread shown, and Ctrl+Backspace
+/// (Cmd+Shift+Backspace on macOS) deletes it.
+const TOGGLE_ARCHIVE_KEY: &str = secondary!("g");
+const ARCHIVE_THREAD_KEY: &str = "shift-backspace";
+const DELETE_THREAD_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-backspace"
+} else {
+    "ctrl-backspace"
+};
 
-/// How a key cap shows `keys`: the platform's own spelling
-/// (gpui-component's, "Ctrl K" or "⌘K"), with a space between keys as the
-/// design draws them.
+/// How a key cap shows `keys` ([`crate::components::key_text`]).
 fn key_label(keys: &'static str) -> SharedString {
-    Keystroke::parse(keys).map_or_else(
-        |_| keys.into(),
-        |keystroke| Kbd::format(&keystroke).replace('+', " ").into(),
-    )
+    Keystroke::parse(keys).map_or_else(|_| keys.into(), |keystroke| key_text(&keystroke))
 }
 
-/// The workspace's keys: F2 renames what is selected, Del deletes it
-/// (after asking), Ctrl+K opens the command palette, Ctrl+O adds a
-/// project. A field that has focus takes Del first.
+/// The workspace's keys: F2 renames what is selected, Del or
+/// Ctrl+Backspace deletes it (after asking), Shift+Backspace archives it,
+/// Ctrl+G shows or hides the archive, Ctrl+K opens the command palette,
+/// Ctrl+O adds a project. A field that has focus takes Del and Backspace
+/// first.
 pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("f2", Rename, Some(KEY_CONTEXT)),
         KeyBinding::new("delete", Delete, Some(KEY_CONTEXT)),
+        KeyBinding::new(DELETE_THREAD_KEY, Delete, Some(ROW_KEY_CONTEXT)),
+        KeyBinding::new(ARCHIVE_THREAD_KEY, ArchiveThread, Some(ROW_KEY_CONTEXT)),
+        KeyBinding::new(TOGGLE_ARCHIVE_KEY, ToggleArchive, Some(KEY_CONTEXT)),
         KeyBinding::new(COMMAND_PALETTE_KEY, CommandPalette, Some(KEY_CONTEXT)),
         KeyBinding::new(ADD_PROJECT_KEY, AddProject, Some(KEY_CONTEXT)),
     ]
@@ -217,6 +243,7 @@ pub fn app_menus() -> Vec<Menu> {
                 MenuItem::action(COMMAND_PALETTE_LABEL, CommandPalette),
                 MenuItem::separator(),
                 MenuItem::action(TOGGLE_SIDEBAR_LABEL, ToggleSidebar),
+                MenuItem::action(TOGGLE_ARCHIVE_LABEL, ToggleArchive),
                 MenuItem::action(TOGGLE_RIGHT_PANEL_LABEL, ToggleRightPanel),
             ],
             disabled: false,
@@ -227,6 +254,7 @@ pub fn app_menus() -> Vec<Menu> {
                 MenuItem::action(NEW_THREAD_LABEL, NewThread),
                 MenuItem::separator(),
                 MenuItem::action(RENAME_ITEM, RenameThread),
+                MenuItem::action(ARCHIVE_THREAD_LABEL, ArchiveThread),
                 MenuItem::separator(),
                 MenuItem::action(DELETE_THREAD_LABEL, Delete),
             ],
@@ -266,7 +294,7 @@ const RENAME_ITEM: &str = "Rename";
 const CANCEL_LABEL: &str = "Cancel";
 /// The delete dialog's width.
 const DELETE_DIALOG_WIDTH: Pixels = px(420.);
-/// The header of what is archived, at the bottom of the sidebar.
+/// The sidebar's header while it shows what is archived.
 const ARCHIVED_LABEL: &str = "Archived";
 /// The account menu's item that opens the settings window.
 const SETTINGS_ITEM: &str = "Settings…";
@@ -284,6 +312,11 @@ const TOGGLE_SIDEBAR_LABEL: &str = "Toggle sidebar";
 const EXPAND_SIDEBAR_LABEL: &str = "Show sidebar";
 const COLLAPSE_SIDEBAR_LABEL: &str = "Collapse sidebar";
 const ARCHIVED_THREADS_LABEL: &str = "Archived threads";
+/// The View menu's item, and the clock's tooltip while the projects or
+/// the archive are shown.
+const TOGGLE_ARCHIVE_LABEL: &str = "Toggle archive";
+const SHOW_ARCHIVE_LABEL: &str = "Show archive";
+const HIDE_ARCHIVE_LABEL: &str = "Hide archive";
 const TOGGLE_RIGHT_PANEL_LABEL: &str = "Toggle right panel";
 const COMMAND_PALETTE_LABEL: &str = "Command palette";
 /// What the title bar's search box says, and the palette's placeholder.
@@ -301,6 +334,7 @@ const SEND_HINT: &str = " send";
 const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
 const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
 const ARCHIVE_ICON: &str = "icons/archive.svg";
+const TRASH_ICON: &str = "icons/trash-2.svg";
 const PENCIL_ICON: &str = "icons/pencil.svg";
 const CLOCK_ICON: &str = "icons/clock.svg";
 const FOLDER_PLUS_ICON: &str = "icons/folder-plus.svg";
@@ -364,6 +398,9 @@ pub struct WorkspaceView {
     _subscriptions: Vec<Subscription>,
     /// Where the sidebar's list is scrolled to, kept across renders.
     sidebar_scroll: VirtualListScrollHandle,
+    /// Whether the sidebar's list was the archive when last drawn: when it
+    /// switches, the list scrolls to the selection (or the top).
+    sidebar_shows_archive: bool,
     /// Redraws now and then, so the sidebar's ages stay true.
     _ticks: Task<()>,
 }
@@ -413,6 +450,7 @@ impl WorkspaceView {
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
             sidebar_scroll: VirtualListScrollHandle::new(),
+            sidebar_shows_archive: false,
             _ticks: cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(AGE_TICK).await;
@@ -432,14 +470,17 @@ impl WorkspaceView {
         &self.model
     }
 
-    /// Show `projects` and `threads`, replacing every row.
+    /// Show `projects` and `threads`, replacing every row. A thread this
+    /// window created may be among them; it is then selected, and focused.
     pub fn show_snapshot(
         &mut self,
         projects: &[WireProject],
         threads: &[WireThread],
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.model.show_snapshot(projects, threads);
+        self.focus_opened(window, cx);
         cx.notify();
     }
 
@@ -449,10 +490,26 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Move `thread`'s row, new or not, to the top of its group.
-    pub fn upsert_thread(&mut self, thread: &WireThread, cx: &mut Context<Self>) {
+    /// Move `thread`'s row, new or not, to the top of its group. A thread
+    /// this window created is then selected, and focused.
+    pub fn upsert_thread(
+        &mut self,
+        thread: &WireThread,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.model.upsert_thread(thread);
+        self.focus_opened(window, cx);
         cx.notify();
+    }
+
+    /// Focus the workspace if a thread this window created has just taken
+    /// its draft's place ([`WorkspaceModel::take_opened`]): the composer
+    /// that had focus is gone, and F2 and Del should reach the thread.
+    fn focus_opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.take_opened().is_some() {
+            window.focus(&self.focus, cx);
+        }
     }
 
     /// The connection is up, to the daemon on `machine`; with `reset`, drop
@@ -490,7 +547,9 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let composer = self.composer_text(cx);
-        match self.model.command_outcome(id, outcome, &composer) {
+        let restore = self.model.command_outcome(id, outcome, &composer);
+        self.focus_opened(window, cx);
+        match restore {
             Some(Restore::Composer(title)) => self.set_composer_text(&title, window, cx),
             Some(Restore::Rename(name)) => self.edit_name(&name, window, cx),
             None => {}
@@ -558,19 +617,21 @@ impl WorkspaceView {
         self.emit_submitted(submitted, cx);
     }
 
-    /// Ask the daemon to unarchive `target`, as [`Self::archive`].
+    /// Ask the daemon to unarchive `target`, as [`Self::archive`]; a
+    /// thread in an archived project comes back with its project, alone.
     pub fn unarchive(&mut self, target: Target, cx: &mut Context<Self>) {
         let submitted = self.model.submit_unarchive(target);
         self.emit_submitted(submitted, cx);
     }
 
-    /// Hand a submitted command (if it may be sent) to whoever subscribes.
+    /// Hand submitted commands (none if they may not be sent) to whoever
+    /// subscribes.
     fn emit_submitted(
         &mut self,
-        submitted: Option<(SubmissionId, WireCommand)>,
+        submitted: impl IntoIterator<Item = (SubmissionId, WireCommand)>,
         cx: &mut Context<Self>,
     ) {
-        if let Some((id, command)) = submitted {
+        for (id, command) in submitted {
             cx.emit(WorkspaceEvent::Submit { id, command });
         }
         cx.notify();
@@ -675,6 +736,13 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Thread › Archive thread, or Shift+Backspace: archive the selected
+    /// thread ([`WorkspaceModel::submit_archive_selected`]).
+    fn archive_selected(&mut self, _: &ArchiveThread, _: &mut Window, cx: &mut Context<Self>) {
+        let submitted = self.model.submit_archive_selected();
+        self.emit_submitted(submitted, cx);
+    }
+
     /// Del: delete the selected thread, after asking. A project is
     /// deleted only from its menu: while a new thread is being written the
     /// action is not available (see [`Self::render`]).
@@ -751,10 +819,12 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// Open thread `id` ([`WorkspaceModel::open_thread`]): select it,
+    /// unarchiving it first if it is in the archive.
     fn select_thread(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
-        self.model.select_thread(id);
+        let submitted = self.model.open_thread(id);
         window.focus(&self.focus, cx);
-        cx.notify();
+        self.emit_submitted(submitted, cx);
     }
 
     /// Start a new thread in `group`, with the composer focused.
@@ -851,7 +921,7 @@ impl WorkspaceView {
         let list = match body {
             // As the design's first-run screen has it: the placeholder
             // alone, with no header over it.
-            SidebarBody::FirstRun => EmptyState::new(NO_PROJECTS_MESSAGE)
+            SidebarBody::Placeholder => EmptyState::new(NO_PROJECTS_MESSAGE)
                 .size(TextSize::Meta)
                 .width(SIDEBAR_EMPTY_WIDTH)
                 .action(
@@ -919,20 +989,34 @@ impl WorkspaceView {
             ),
             Icon::empty().path(CLOCK_ICON),
         )
-        // Nothing to show while nothing is archived.
+        // Nothing to show while nothing is archived (the archive closes
+        // when its last row leaves).
         .disabled(!self.model.has_archived())
         .toggle_state(self.model.archived_open())
+        .tooltip_with_action(
+            if self.model.archived_open() {
+                HIDE_ARCHIVE_LABEL
+            } else {
+                SHOW_ARCHIVE_LABEL
+            },
+            &ToggleArchive,
+            KEY_CONTEXT,
+        )
         .on_click(cx.listener(|this, _, window, cx| this.toggle_archived(window, cx)));
 
-        let pane = if body == SidebarBody::FirstRun {
-            Pane::new()
-        } else {
-            Pane::new().header(
+        let pane = match self.model.sidebar_header() {
+            None => Pane::new(),
+            Some(SidebarHeader::Archived) => Pane::new().header(
+                Bar::header()
+                    .title(ARCHIVED_LABEL)
+                    .title_color(Color::Secondary),
+            ),
+            Some(SidebarHeader::Projects) => Pane::new().header(
                 Bar::header()
                     .title(PROJECTS_LABEL)
                     .title_color(Color::Secondary)
                     .end(add_project(selector::ADD_PROJECT_BUTTON, cx)),
-            )
+            ),
         };
         pane.body(
             div()
@@ -1319,9 +1403,9 @@ fn entry_height(entry: &SidebarEntry) -> RowHeight {
 
 /// One sidebar row: "No threads yet" under a project with none, a project
 /// (click to show or hide its threads; `+`, on hover, to start a thread in
-/// it unless it is archived), a thread (click to show it; on hover,
-/// buttons that rename and archive it unless it is archived), or the
-/// "Archived" header (click to show or hide what is archived). A project
+/// it unless it is archived), a thread (click to show it, unarchiving it
+/// first if it is in the archive; on hover, buttons that rename and
+/// archive it, or, in the archive, one that deletes it). A project
 /// or thread renames and archives (or unarchives) from its context menu,
 /// and while it is being renamed shows the `rename` field in its label's
 /// place.
@@ -1413,7 +1497,31 @@ fn sidebar_row(
                         .child(meta)
                 });
             let target = Target::Thread(id);
-            let actions = (!archived && !renaming).then(|| {
+            // On hover: rename and archive, or, in the archive, delete
+            // (which asks first), as Zed's history offers.
+            let mut actions = Vec::new();
+            if renaming {
+                // The field takes the row; no buttons over it.
+            } else if archived {
+                actions.push(
+                    IconButton::new(
+                        Tag::new(
+                            selector::delete_thread(id),
+                            Role::Button,
+                            DELETE_THREAD_LABEL,
+                        ),
+                        Icon::empty().path(TRASH_ICON),
+                    )
+                    .control_size(ControlSize::Chip)
+                    .icon_size(IconSize::XSmall)
+                    // Delete's key acts on the selected thread, as Zed's
+                    // tooltip for its trash button says.
+                    .tooltip_with_action(DELETE_THREAD_LABEL, &Delete, KEY_CONTEXT)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.confirm_delete(target, window, cx)
+                    })),
+                );
+            } else {
                 let rename_button = IconButton::new(
                     Tag::new(
                         selector::rename_thread(id),
@@ -1438,17 +1546,15 @@ fn sidebar_row(
                 .control_size(ControlSize::Chip)
                 .icon_size(IconSize::XSmall)
                 .on_click(cx.listener(move |this, _, _window, cx| this.archive(target, cx)));
-                (rename_button, archive_button)
-            });
+                actions.extend([rename_button, archive_button]);
+            }
             ListRow::new(Tag::new(selector::thread_row(id), Role::ListItem, &title))
                 .height(height)
                 .nested()
                 .marker(AgentMark::new(agent))
                 .detail(detail)
                 .selected(selected)
-                .when_some(actions, |row, (rename_button, archive_button)| {
-                    row.end_on_hover(rename_button).end_on_hover(archive_button)
-                })
+                .map(|row| actions.into_iter().fold(row, ListRow::end_on_hover))
                 .when(renaming, |row| row.editor(rename_field(rename, &title, cx)))
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.select_thread(id, window, cx)),
@@ -1462,17 +1568,6 @@ fn sidebar_row(
                     },
                 ))
         }
-        SidebarEntry::Archived { count, collapsed } => ListRow::new(Tag::new(
-            selector::ARCHIVED_ROW,
-            Role::ListItem,
-            ARCHIVED_LABEL,
-        ))
-        .height(height)
-        .icon(chevron(collapsed))
-        .muted()
-        .meta(count.to_string())
-        .reserve_end()
-        .on_click(cx.listener(|this, _, window, cx| this.toggle_archived(window, cx))),
     };
     row.into_any_element()
 }
@@ -1579,6 +1674,18 @@ fn row_menu(
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The projects and the archive share the list: one does not keep
+        // where the other was scrolled to.
+        if self.model.archived_open() != self.sidebar_shows_archive {
+            self.sidebar_shows_archive = self.model.archived_open();
+            let selected = self
+                .model
+                .entries()
+                .iter()
+                .position(|entry| matches!(entry, SidebarEntry::Thread { selected: true, .. }));
+            self.sidebar_scroll
+                .scroll_to_item(selected.unwrap_or(0), gpui::ScrollStrategy::Top);
+        }
         // The centre and the right pane, over the status bar; in full
         // screen, the right pane alone.
         let full_screen = self.model.right_panel_full_screen();
@@ -1627,6 +1734,7 @@ impl Render for WorkspaceView {
             .when(self.model.selected_thread().is_some(), |workspace| {
                 workspace
                     .on_action(cx.listener(Self::rename_selected_thread))
+                    .on_action(cx.listener(Self::archive_selected))
                     .on_action(cx.listener(Self::delete_selected))
             })
             .on_action(cx.listener(Self::new_thread))
@@ -1637,6 +1745,9 @@ impl Render for WorkspaceView {
                 }),
             )
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleArchive, window, cx| this.toggle_archived(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &ToggleRightPanel, _, cx| this.toggle_right_panel(cx)))
             // Esc in the rename field (which lets it through) cancels.
             .on_action(cx.listener(|this, _: &Escape, window, cx| {

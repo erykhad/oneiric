@@ -59,7 +59,8 @@ pub mod selector {
     pub const SIDEBAR_TOGGLE: &str = "sidebar-toggle";
     /// Collapses the left sidebar, from its footer.
     pub const SIDEBAR_COLLAPSE: &str = "sidebar-collapse";
-    /// Shows or hides what is archived, from the sidebar's footer.
+    /// Shows what is archived in the sidebar in place of the projects, or
+    /// the projects again, from the sidebar's footer.
     pub const ARCHIVED_BUTTON: &str = "archived-button";
     /// Shows or hides the right pane, at the end of the status bar.
     pub const RIGHT_PANEL_TOGGLE: &str = "right-panel-toggle";
@@ -72,8 +73,6 @@ pub mod selector {
     /// The title bar's avatar, whose menu names the account and opens the
     /// settings.
     pub const ACCOUNT_BUTTON: &str = "account-button";
-    /// The header of what is archived, at the bottom of the sidebar.
-    pub const ARCHIVED_ROW: &str = "archived-row";
     /// The delete dialog's buttons.
     pub const DELETE_CANCEL: &str = "delete-cancel";
     pub const DELETE_CONFIRM: &str = "delete-confirm";
@@ -109,6 +108,11 @@ pub mod selector {
 
     pub fn archive_thread(id: ThreadId) -> String {
         format!("archive-thread-{}", id.get())
+    }
+
+    /// The delete button a thread's row in the archive shows on hover.
+    pub fn delete_thread(id: ThreadId) -> String {
+        format!("delete-thread-{}", id.get())
     }
 
     /// "No threads yet", under a project that has none.

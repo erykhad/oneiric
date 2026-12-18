@@ -23,12 +23,16 @@ fn message(incoming: Incoming<()>) -> ServerMessage {
     }
 }
 
-async fn create_thread(daemon: &TestDaemon, title: &str) {
+/// Create a thread in no project; the reply names it.
+async fn create_thread(daemon: &TestDaemon, title: &str) -> ThreadId {
     let command = WireCommand::CreateThread {
         title: title.into(),
         project_id: None,
     };
-    assert_eq!(send(daemon, command).await, Reply::Accepted);
+    match send(daemon, command).await {
+        Reply::Created(id) => id,
+        reply => panic!("expected the created thread, got {reply:?}"),
+    }
 }
 
 /// Send `command` from a client of its own and return the daemon's reply.
@@ -72,8 +76,10 @@ async fn daemon_creates_a_thread_and_streams_its_row() {
     let mut accepted = false;
     while event.is_none() || !accepted {
         match client.next_message().await.unwrap() {
+            // The reply names the thread it created, so the client that
+            // asked can open it.
             Incoming::Reply((), reply) => {
-                assert_eq!(reply, Reply::Accepted);
+                assert_eq!(reply, Reply::Created(ThreadId::new(1)));
                 accepted = true;
             }
             Incoming::Message(message) => event = Some(message),
@@ -256,8 +262,11 @@ async fn daemon_keeps_projects_and_their_threads() {
         title: "Fix login".into(),
         project_id: Some(ProjectId::new(1)),
     };
-    assert_eq!(send(&daemon, thread).await, Reply::Accepted);
-    create_thread(&daemon, "loose").await;
+    assert_eq!(
+        send(&daemon, thread).await,
+        Reply::Created(ThreadId::new(1))
+    );
+    assert_eq!(create_thread(&daemon, "loose").await, ThreadId::new(2));
 
     // A folder is one project, and a thread needs a project that exists.
     let Reply::Rejected(reason) = send(&daemon, create_project()).await else {
@@ -314,6 +323,53 @@ async fn daemon_keeps_projects_and_their_threads() {
         }
         other => panic!("expected project 1, got {other:?}"),
     }
+}
+
+/// Unarchiving a thread in an archived project brings the project back
+/// with that thread alone: the project's other thread comes archived.
+#[tokio::test]
+async fn daemon_unarchives_one_thread_of_an_archived_project() {
+    let daemon = TestDaemon::start().await;
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("oneiric").to_str().unwrap().to_owned();
+    let project = WireCommand::CreateProject { root, name: None };
+    assert_eq!(send(&daemon, project).await, Reply::Accepted);
+    for title in ["opened", "stays hidden"] {
+        let thread = WireCommand::CreateThread {
+            title: title.into(),
+            project_id: Some(ProjectId::new(1)),
+        };
+        send(&daemon, thread).await;
+    }
+    let archive = WireCommand::ArchiveProject {
+        project_id: ProjectId::new(1),
+    };
+    assert_eq!(send(&daemon, archive).await, Reply::Accepted);
+    let (mut client, _) = Client::connect(&daemon.url(), "watcher", Resume::LiveOnly)
+        .await
+        .unwrap();
+
+    let unarchive = WireCommand::UnarchiveThread {
+        thread_id: ThreadId::new(1),
+    };
+    assert_eq!(send(&daemon, unarchive).await, Reply::Accepted);
+    let (mut project, mut hidden) = (None, None);
+    while project.is_none() || hidden.is_none() {
+        match message(client.next_message().await.unwrap()) {
+            ServerMessage::ProjectUpserted { project: row, .. } => project = Some(row),
+            ServerMessage::ThreadUpserted { thread, .. } => {
+                assert_eq!(
+                    thread.thread_id,
+                    ThreadId::new(2),
+                    "only the other thread changes"
+                );
+                hidden = Some(thread);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(project.unwrap().archived_at_ms, None);
+    assert!(hidden.unwrap().archived_at_ms.is_some());
 }
 
 /// Archiving changes a row: it comes again with the time it was archived,
@@ -398,7 +454,10 @@ async fn daemon_deletes_rows() {
         title: "in it".into(),
         project_id: Some(ProjectId::new(1)),
     };
-    assert_eq!(send(&daemon, in_project).await, Reply::Accepted);
+    assert_eq!(
+        send(&daemon, in_project).await,
+        Reply::Created(ThreadId::new(1))
+    );
     create_thread(&daemon, "loose").await;
     let (mut client, _) = Client::connect(&daemon.url(), "watcher", Resume::LiveOnly)
         .await

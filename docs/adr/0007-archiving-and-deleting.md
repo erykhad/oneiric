@@ -45,9 +45,16 @@ other agent apps do it:
   each thread keeps its own archived time, so unarchiving the project
   brings back exactly the threads it hid. No thread can be started in an
   archived project.
+- A thread is listed only with its project, so `UnarchiveThread` on a
+  thread in an archived project brings the project back with that thread
+  alone: in the same commit, the project's other threads it hid are
+  archived on their own (as of when the project was), so they stay
+  hidden. Bringing back one thread never brings back others.
 - Where archived rows are shown is the client's, as grouping is (ADR
-  0005): the desktop sidebar lists them under one "Archived" group at the
-  bottom, closed until opened.
+  0005): the desktop sidebar leaves them out of its list and shows them
+  in the projects' place while the clock in its footer is on, as Zed's
+  sidebar shows its thread history. Opening a thread from there sends
+  `UnarchiveThread`.
 - Deleting is not reversible. `DeleteThread` and `DeleteProject` commit
   `ThreadDeleted` and `ProjectDeleted`, which take the row out of the
   projection; clients get `thread_removed` and `project_removed`, and a

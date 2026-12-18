@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::{Options, Request, Shot, Ticket, ticket};
+use super::{Options, Pointer, Request, Shot, Ticket, ticket};
 use crate::driver;
 
 /// How long a request may wait for the window to take it (requests are
@@ -206,7 +206,29 @@ impl Tools {
         Parameters(ClickParams { selector }): Parameters<ClickParams>,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(json_result(
-            self.ask(|ticket| Request::Click { selector, ticket }).await,
+            self.ask(|ticket| Request::Pointer {
+                pointer: Pointer::Click,
+                selector,
+                ticket,
+            })
+            .await,
+        ))
+    }
+
+    #[tool(
+        description = "Redraw the window, then move the pointer to the centre of the visible part of an element by selector and leave it there, through the window's real mouse input, so hover styles and tooltips show (screenshot after the tooltip delay, about a second). A click hides a tooltip. Fails at once while the window is minimised."
+    )]
+    async fn hover(
+        &self,
+        Parameters(ClickParams { selector }): Parameters<ClickParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(json_result(
+            self.ask(|ticket| Request::Pointer {
+                pointer: Pointer::Hover,
+                selector,
+                ticket,
+            })
+            .await,
         ))
     }
 
@@ -245,7 +267,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "The workspace's view-model as JSON: connection, status line, notice about the last command that did not go through, projects, threads (project_id null for none; each says whether it is archived), selection, whether the sidebar and the right pane are open, the sidebar's rows top to bottom (\"no_threads_in\" under a project without threads, the archived group as an \"archived\" count and \"collapsed\"), the rename in progress (the project or thread and the text in its field, null for none), and composer text. Current even while the window is minimised."
+        description = "The workspace's view-model as JSON: connection, status line, notice about the last command that did not go through, projects, threads (project_id null for none; each says whether it is archived), selection, whether the sidebar and the right pane are open, whether the sidebar shows the archive in place of the projects (\"archived_open\"), the sidebar's rows top to bottom (\"no_threads_in\" under a project without threads; while the archive is open, only what is archived), the rename in progress (the project or thread and the text in its field, null for none), and composer text. Current even while the window is minimised."
     )]
     async fn state(&self) -> Result<CallToolResult, ErrorData> {
         Ok(json_result(self.ask(Request::State).await))
@@ -254,7 +276,7 @@ impl Tools {
 
 #[tool_handler(
     name = "oneiric-desktop",
-    instructions = "Drives the running oneiric desktop app (dev builds only). Use list_elements to find selectors, click/type_text/press_keys to act, then state or screenshot to check the result."
+    instructions = "Drives the running oneiric desktop app (dev builds only). Use list_elements to find selectors, click/hover/type_text/press_keys to act, then state or screenshot to check the result."
 )]
 impl ServerHandler for Tools {}
 
@@ -338,7 +360,9 @@ mod tests {
                     Request::State(ticket) if ticket.start() => {
                         ticket.answer(Ok(json!({ "status_line": "0 threads" })));
                     }
-                    Request::Click { selector, ticket } => {
+                    Request::Pointer {
+                        selector, ticket, ..
+                    } => {
                         if ticket.start() {
                             log.push(format!("clicked {selector}"));
                             ticket.answer(Err(format!("no element {selector:?}")));
@@ -445,6 +469,7 @@ mod tests {
             names,
             [
                 "click",
+                "hover",
                 "list_elements",
                 "press_keys",
                 "screenshot",

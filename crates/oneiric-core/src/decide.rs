@@ -2,7 +2,7 @@
 //! current [`State`], or rejects it with a [`DecideError`]. Time and fresh
 //! ids arrive in [`DecideContext`], so deciding stays pure.
 
-use crate::{Command, Event, ProjectId, ProjectRoot, State, ThreadId, Timestamp};
+use crate::{Command, Event, ProjectId, ProjectRoot, State, Thread, ThreadId, Timestamp};
 
 /// Inputs that would otherwise make [`decide`] impure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,11 +141,13 @@ pub fn decide(
                 .threads
                 .get(thread_id)
                 .ok_or(DecideError::UnknownThread(*thread_id))?;
-            Ok(unless(thread.archived_at.is_none(), || {
-                Event::ThreadUnarchived {
+            let mut events = unarchive_project_for(state, thread);
+            if thread.archived_at.is_some() {
+                events.push(Event::ThreadUnarchived {
                     thread_id: *thread_id,
-                }
-            }))
+                });
+            }
+            Ok(events)
         }
         Command::DeleteProject {
             project_id,
@@ -199,6 +201,37 @@ fn delete_project(
 }
 
 /// `event()`, unless `already` holds: then nothing happens.
+/// A thread is listed only with its project: to bring `thread` back from
+/// an archived project, the project comes back, and the project's other
+/// threads it hid are archived on their own, as of when the project was,
+/// so they stay hidden. Nothing for a thread in no project or in one that
+/// is not archived.
+fn unarchive_project_for(state: &State, thread: &Thread) -> Vec<Event> {
+    let Some(project) = thread.project_id.and_then(|id| state.projects.get(&id)) else {
+        return Vec::new();
+    };
+    let Some(archived_at) = project.archived_at else {
+        return Vec::new();
+    };
+    let mut events: Vec<Event> = state
+        .threads
+        .values()
+        .filter(|other| {
+            other.project_id == Some(project.id)
+                && other.id != thread.id
+                && other.archived_at.is_none()
+        })
+        .map(|other| Event::ThreadArchived {
+            thread_id: other.id,
+            archived_at,
+        })
+        .collect();
+    events.push(Event::ProjectUnarchived {
+        project_id: project.id,
+    });
+    events
+}
+
 fn unless(already: bool, event: impl FnOnce() -> Event) -> Vec<Event> {
     if already { Vec::new() } else { vec![event()] }
 }
@@ -533,6 +566,69 @@ mod tests {
         assert_eq!(
             decide(&state, &unarchive, ctx(1)),
             Err(DecideError::UnknownThread(ThreadId::new(4)))
+        );
+    }
+
+    /// A thread is listed only with its project, so unarchiving one in an
+    /// archived project brings the project back, but that thread alone:
+    /// the project's other threads it hid stay hidden, each archived on its
+    /// own as of when the project was. One archived before keeps its time.
+    #[test]
+    fn unarchiving_a_thread_in_an_archived_project_brings_back_that_thread_alone() {
+        let in_project = |title: &str| Command::CreateThread {
+            title: title.into(),
+            project_id: Some(ProjectId::new(1)),
+        };
+        let state = after(&[
+            create_project(&abs("work/oneiric")),
+            in_project("opened"),
+            in_project("hidden with the project"),
+            in_project("archived before"),
+            archive_thread(4),
+            archive_project(1),
+        ]);
+        let later = DecideContext {
+            now: Timestamp::from_millis(5_000),
+            ..ctx(7)
+        };
+        let unarchive = |id| Command::UnarchiveThread {
+            thread_id: ThreadId::new(id),
+        };
+
+        let events = decide(&state, &unarchive(2), later).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                Event::ThreadArchived {
+                    thread_id: ThreadId::new(3),
+                    archived_at: Timestamp::from_millis(1_000),
+                },
+                Event::ProjectUnarchived {
+                    project_id: ProjectId::new(1),
+                },
+            ]
+        );
+
+        // An archived thread there comes back too.
+        let events = decide(&state, &unarchive(4), later).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                Event::ThreadArchived {
+                    thread_id: ThreadId::new(2),
+                    archived_at: Timestamp::from_millis(1_000),
+                },
+                Event::ThreadArchived {
+                    thread_id: ThreadId::new(3),
+                    archived_at: Timestamp::from_millis(1_000),
+                },
+                Event::ProjectUnarchived {
+                    project_id: ProjectId::new(1),
+                },
+                Event::ThreadUnarchived {
+                    thread_id: ThreadId::new(4),
+                },
+            ]
         );
     }
 

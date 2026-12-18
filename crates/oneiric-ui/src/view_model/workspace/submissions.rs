@@ -1,14 +1,16 @@
 //! [`Submissions`]: the commands this window sent whose outcome has not
 //! arrived yet, each under the [`SubmissionId`] its outcome comes back with.
 
-use super::Target;
+use super::{Group, Target};
 use crate::view_model::SubmissionId;
 
 /// What a submission was, for when its outcome arrives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Pending {
-    /// A new thread: its title goes back in the composer if it fails.
-    Thread(String),
+    /// A new thread, written in a draft in `draft`: its title goes back
+    /// in the composer if it fails, and if it goes through the thread is
+    /// opened in the draft's place, unless the draft was left.
+    Thread { title: String, draft: Group },
     /// A new project.
     Project,
     /// An archive or unarchive: nothing to put back.
@@ -63,12 +65,16 @@ mod tests {
     #[test]
     fn each_submission_gets_a_new_id_and_finishes_once() {
         let mut submissions = Submissions::default();
-        let first = submissions.start(Pending::Thread("a".into()));
+        let thread = Pending::Thread {
+            title: "a".into(),
+            draft: Group::NoProject,
+        };
+        let first = submissions.start(thread.clone());
         let second = submissions.start(Pending::Project);
         assert_eq!((first, second), (SubmissionId(1), SubmissionId(2)));
         assert_eq!(submissions.finish(second), Some(Pending::Project));
         assert_eq!(submissions.finish(second), None);
-        assert_eq!(submissions.finish(first), Some(Pending::Thread("a".into())));
+        assert_eq!(submissions.finish(first), Some(thread));
         assert_eq!(submissions.start(Pending::Project), SubmissionId(3));
     }
 }

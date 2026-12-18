@@ -607,8 +607,18 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "The command was committed (or the setting written).",
+        "description": "The command was committed (or the setting written). A\n`create_thread` names the thread it created, so the client that\nasked can open it.",
         "properties": {
+          "created_thread": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "request_id": {
             "format": "uint64",
             "minimum": 0,

@@ -77,7 +77,7 @@ fn the_row_appears_when_the_daemon_event_arrives(cx: &mut TestAppContext) {
     let (view, _recorder, cx) = open(cx, WorkspaceModel::fixture(0));
     assert!(cx.debug_bounds("thread-row-1").is_none());
 
-    cx.update(|_, cx| {
+    cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             let thread = WireThread {
                 thread_id: ThreadId::new(1),
@@ -86,7 +86,7 @@ fn the_row_appears_when_the_daemon_event_arrives(cx: &mut TestAppContext) {
                 created_at_ms: 0,
                 archived_at_ms: None,
             };
-            view.upsert_thread(&thread, cx);
+            view.upsert_thread(&thread, window, cx);
         });
     });
     cx.run_until_parked();
@@ -233,5 +233,46 @@ fn a_command_whose_reply_was_lost_puts_the_text_back_and_says_so(cx: &mut TestAp
     assert_eq!(
         status_label(&view, cx),
         "0 threads · command may not have been sent: connection reset"
+    );
+}
+
+/// A thread sent from the composer is selected once the daemon names it
+/// and its row arrives, and has focus: F2 renames it.
+#[gpui::test]
+fn a_sent_thread_is_selected_and_focused_when_it_arrives(cx: &mut TestAppContext) {
+    let (view, recorder, cx) = open(cx, WorkspaceModel::fixture(0));
+    click(cx, selector::COMPOSER_INPUT);
+    cx.simulate_input("Fix login");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(recorder.sent().len(), 1);
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.command_outcome(
+                SubmissionId(1),
+                CommandOutcome::Created(ThreadId::new(1)),
+                window,
+                cx,
+            );
+            let thread = WireThread {
+                thread_id: ThreadId::new(1),
+                project_id: None,
+                title: "Fix login".into(),
+                created_at_ms: 0,
+                archived_at_ms: None,
+            };
+            view.upsert_thread(&thread, window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).model().selected_thread()),
+        Some(ThreadId::new(1))
+    );
+    cx.simulate_keystrokes("f2");
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).model().renaming()),
+        Some(oneiric_ui::view_model::Target::Thread(ThreadId::new(1)))
     );
 }

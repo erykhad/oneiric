@@ -9,6 +9,8 @@
   belongs to one project or to none.
 - **Archived**: a project or thread hidden until it is unarchived; nothing
   else about it changes. An archived project hides its threads with it.
+- **Archive**: the desktop sidebar's list of what is archived, shown in
+  place of the projects while the clock in its footer is on.
 - **Deleted**: a project or thread that is gone for good: no client shows
   it and its id is never used again. Deleting a project deletes its threads;
   its folder stays.

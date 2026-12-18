@@ -67,6 +67,30 @@ async fn clicking_and_typing_by_selector_submits_a_command(cx: &mut TestAppConte
     assert_eq!(composer_text(&view, cx), "");
 }
 
+/// A hover moves the pointer to the element and leaves it there, pressing
+/// nothing.
+#[gpui::test]
+async fn hovering_by_selector_moves_the_pointer_and_presses_nothing(cx: &mut TestAppContext) {
+    let (_view, recorder, cx) = open(cx, WorkspaceModel::fixture(0));
+    let window = cx.window_handle();
+    let mut async_cx = cx.to_async();
+    let frame = driver::fresh_frame(window, &mut async_cx).await.unwrap();
+    let (point, gesture) = driver::hover(&frame, selector::NEW_THREAD_BUTTON).unwrap();
+    driver::perform(gesture, window, &mut async_cx)
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(
+        Some(point),
+        cx.debug_bounds(selector::NEW_THREAD_BUTTON)
+            .map(|b| b.center())
+    );
+    assert_eq!(cx.update(|window, _| window.mouse_position()), point);
+    assert!(recorder.sent().is_empty());
+    assert!(driver::hover(&frame, "nope").is_err());
+}
+
 #[gpui::test]
 async fn clicking_the_button_by_selector_submits(cx: &mut TestAppContext) {
     let (_view, recorder, cx) = open(cx, WorkspaceModel::fixture(0));
@@ -152,7 +176,7 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
 async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppContext) {
     let (view, _recorder, cx) = open(cx, WorkspaceModel::fixture(1));
     // A row arrives and nothing has painted it yet.
-    cx.update(|_, cx| {
+    cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             let thread = oneiric_protocol::WireThread {
                 thread_id: ThreadId::new(2),
@@ -161,7 +185,7 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
                 created_at_ms: 0,
                 archived_at_ms: None,
             };
-            view.upsert_thread(&thread, cx);
+            view.upsert_thread(&thread, window, cx);
         });
     });
 
