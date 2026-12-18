@@ -34,7 +34,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) | Hold logic a view-model could, or anything dev-only |
-| `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries | Be depended on by anything that ships |
+| `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries; `record-claude`, which records the real Claude Code CLI's protocol into `fixtures/claude-code/` | Be depended on by anything that ships |
 | `oneiric-process` | Spawning, waiting for and killing processes; agent processes as process trees (piped stdio, a Windows job object or a Unix process group, killed whole on stop or drop); resolving a program on `PATH`, refusing `.cmd`/`.bat` | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater (and the desktop app, for its config directory): the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |

@@ -4522,6 +4522,7 @@ dependencies = [
 name = "oneiric-automation"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "axum",
  "base64 0.23.1",
  "gpui",
@@ -4530,14 +4531,17 @@ dependencies = [
  "image",
  "oneiric",
  "oneiric-loopback",
+ "oneiric-process",
  "oneiric-protocol",
  "oneiric-ui",
  "resvg",
  "rmcp",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
+ "whoami",
 ]
 
 [[package]]
