@@ -1,0 +1,171 @@
+# 0008: Claude runs as the user's own `claude`, driven over stream-json from Rust
+
+Status: accepted (2026-12-18)
+
+## Context
+
+oneiric's first provider is Claude. Everything that drives it ends at one
+program, the `claude` binary, speaking newline-delimited JSON over stdin and
+stdout ("stream-json"). The flags and the output messages are documented
+([headless](https://code.claude.com/docs/en/headless),
+[cli-reference](https://code.claude.com/docs/en/cli-reference)), and
+Anthropic's pointer for languages other than Python and TypeScript is to "run
+the CLI as a subprocess"
+([agent-sdk/overview](https://code.claude.com/docs/en/agent-sdk/overview)).
+The two-way control protocol on the same pipe (`control_request` /
+`control_response`: `initialize`, `can_use_tool`, `interrupt`,
+`set_permission_mode`, `set_model`, `mcp_message`, hook callbacks) is
+documented only for `initialize` and `interrupt`; the rest is defined by the
+SDKs' source
+([query.py](https://github.com/anthropics/claude-agent-sdk-python/blob/1988d83c66b805b6cb46e9745731fe487549d2a5/src/claude_agent_sdk/_internal/query.py#L852),
+and `sdk.d.ts` in `@anthropic-ai/claude-agent-sdk` 0.3.352). No schema is
+published, and a request to make it a stable interface
+([anthropics/claude-code#111046](https://github.com/anthropics/claude-code/issues/111046))
+has no answer. How other apps drive it:
+
+- **Zed** runs ACP through `claude-agent-acp`, a TypeScript adapter over the
+  Agent SDK
+  ([agent_registry_store.rs](https://github.com/zed-industries/zed/blob/6e9772bc26d42ba4b3192eaca1fbbb5bb20c7395/crates/project/src/agent_registry_store.rs#L445)).
+  The ACP registry lists no Windows binary for it, so on Windows Zed runs it
+  with `npx` and needs Node. Claude-specific data (rate limits, compaction,
+  steering, tasks) travels only in the adapter's `_meta` extensions
+  ([acp-agent.ts](https://github.com/agentclientprotocol/claude-agent-acp/blob/37be4f3713172c663ab048485f34e683e117bdc7/src/v1/acp-agent.ts#L1955)).
+- **T3 Code** uses the Agent SDK from Node: one long-lived `claude` per
+  session fed from a prompt queue, `canUseTool` "in every mode on purpose"
+  ([ClaudeAdapter.ts](https://github.com/pingdotgg/t3code/blob/6da2eccc26c15a661ef1247c0630867f341a4308/apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts#L1606)),
+  and the user's own install and sign-in
+  ([providers-claude.md](https://github.com/pingdotgg/t3code/blob/6da2eccc26c15a661ef1247c0630867f341a4308/docs/user/providers-claude.md)).
+- **Vibe Kanban** (Rust) speaks stream-json and the control protocol itself
+  in about 450 lines, but runs one process per turn, resuming with
+  `--resume`, and starts in `bypassPermissions` with hooks that answer `ask`
+  to reach `can_use_tool`
+  ([claude.rs](https://github.com/BloopAI/vibe-kanban/blob/09576b3e6589abe3ee11d090fc1abd506bc39272/crates/executors/src/executors/claude.rs#L165)).
+  Sculptor (Python) and Jean (Go) also speak the wire directly; opcode
+  (Tauri) skips approvals with `--dangerously-skip-permissions`.
+- **cmux** and **Emdash** also run the interactive TUI in a terminal and
+  learn its state from hooks or by tailing Claude's transcript files;
+  approvals stay in the terminal
+  ([agent-chat/README.md](https://github.com/manaflow-ai/cmux/blob/d83937d73ff0e9c7e57507fcc00d483e42b3b343/agent-chat/README.md)).
+
+Where threads run differs too: Claude desktop, T3 Code and Zed default to
+the project folder; Vibe Kanban, Superset, Jean and Emdash always use a git
+worktree. Zed falls back to the home folder when a thread has no project
+(`Project::default_path_list`,
+[project.rs](https://github.com/zed-industries/zed/blob/6e9772bc26d42ba4b3192eaca1fbbb5bb20c7395/crates/project/src/project.rs#L2570)).
+
+## Decision
+
+- **A Rust adapter speaks to `claude` directly.** A new crate,
+  `oneiric-provider-claude`, has `oneiricd` spawn the user's own native
+  `claude` with `--input-format stream-json --output-format stream-json`
+  and speak the control protocol from Rust. ACP stays planned
+  (`oneiric-provider-acp`) for other agents.
+- **One long-lived `claude` per active thread.** It is kept across turns
+  (the prompt cache stays warm, and messages can be queued mid-turn),
+  stopped when the thread has been idle for a while or the daemon shuts
+  down, and reopened with `--resume <session id>`, Claude's provider
+  session. The effect worker (the outbox, ADR 0003) owns the process. Each
+  message from it becomes a command the engine decides and commits; an
+  approval is committed as a pending request and answered by a later
+  effect that writes the `control_response`.
+- **The working folder is the thread's project root.** A thread in no
+  project runs in the user's home folder, as Zed does. Until trust for
+  unseen folders exists, such threads load only user-level Claude settings.
+  A worktree per thread will be a later opt-in field on the thread.
+- **New threads start supervised.** That is Claude's `default` mode: every
+  edit and command needs approval. Permission modes map onto Claude's
+  `default`, `acceptEdits`, `plan`, `auto`, `dontAsk` and
+  `bypassPermissions`, and the adapter declares only the ones the CLI
+  reports available (`auto` and `bypassPermissions` can be turned off).
+- **Sign-in stays Anthropic's.** oneiric never offers its own Claude
+  sign-in, never reads or stores `~/.claude` credentials, `~/.claude.json`
+  or keychain entries, and never modifies or redistributes the binary. The
+  user signs in through the unmodified `claude auth login`. A missing or
+  signed-out `claude` reaches clients as data. This follows
+  [legal-and-compliance](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use),
+  which forbids third parties to "offer Claude.ai login into their own
+  applications" or to "collect, store, or intermediate Claude.ai
+  credentials or session tokens", and then says: "Nor does it prevent an
+  end user from signing in to the unmodified Claude Code binary with their
+  own Claude subscription, including where a platform hosts Claude Code as
+  described under *Can customers offer Claude Code in their products?*
+  above." "Claude Code" stays out of product and feature names, which the
+  same page forbids ("you can't use the Claude Code or Anthropic names or
+  logos as part of your own product, feature, or company name").
+- **Drift is expected and contained.** The adapter accepts a tested version
+  range: it refuses `claude` below a floor and warns above the newest
+  version it has transcripts for. It detects features from
+  `system/init.capabilities`, not from version numbers. It decodes
+  tolerantly: an unknown message type or field is kept and never fails a
+  turn. Golden transcripts recorded per CLI version in
+  `fixtures/claude-code/<version>/` are replayed by
+  `oneiric-provider-replay`, and re-recorded when the range moves.
+- **Each `claude` is its own process tree.** On Windows it runs in its own
+  Job Object (kill on close), on macOS in its own process group, both
+  through `oneiric-process`. Shutdown is interrupt, close stdin, a grace
+  period, then kill the tree. A `.cmd` or `.bat` launcher is refused, since
+  arguments reach `cmd.exe` unescaped (CVE-2024-27980, "BatBadBut"; the
+  Python SDK refuses them for the same reason,
+  [subprocess_cli.py](https://github.com/anthropics/claude-agent-sdk-python/blob/1988d83c66b805b6cb46e9745731fe487549d2a5/src/claude_agent_sdk/_internal/transport/subprocess_cli.py#L501)).
+- **Capabilities are Claude's own.** The adapter declares: interrupt (with
+  a receipt), approvals per tool call (with "always allow" suggestions),
+  questions (`AskUserQuestion`), plan mode, the permission modes above,
+  model switch mid-session, queueing and steering mid-turn, resume by id,
+  fork (`--fork-session`), rewind (`--resume-session-at`, `rewind_files`),
+  images in prompts, host-served MCP tools (`mcp_message`), hook callbacks,
+  subagents with nested transcripts, todo lists (where the model has them),
+  compaction events, rate-limit and usage reports, a context-usage query
+  and the thinking stream. Nothing else is emulated.
+
+## Considered options
+
+- **ACP through `claude-agent-acp`.** It would reuse the planned ACP
+  adapter, but needs Node on Windows (or a second binary the registry does
+  not list), adds a second process per thread, and carries what is
+  specific to Claude only through `_meta`, which oneiric would have to
+  special-case anyway.
+- **A Node or Bun sidecar running the Agent SDK** (T3 Code, Nimbalyst).
+  Typed and official, but it ships a second runtime, and the SDK docs warn
+  that "Patch releases can include breaking changes"
+  ([agent-sdk/hosting](https://code.claude.com/docs/en/agent-sdk/hosting)).
+  The legal carve-out names the unmodified binary, not the SDK.
+- **The TUI in a terminal.** Full parity at no protocol cost, but the
+  daemon gets pixels, not data: approvals stay in the terminal, so the iOS
+  app could not answer them, and history means parsing transcript files
+  Claude calls internal. Opening a session in a terminal
+  (`claude --resume <id>`) may come later as an extra.
+- **One process per turn** (Vibe Kanban, opcode). Simpler to supervise, but
+  it loses the prompt cache between turns and cannot take a message
+  mid-turn.
+- **A scratch folder, or asking for one, for a thread in no project** (ADR
+  0005 left both open). The home folder is what Zed does and what a user
+  running `claude` in a fresh terminal gets.
+- **A worktree for every thread by default.** Isolation the user did not
+  ask for, and disk and setup cost on every thread; it stays a later
+  opt-in.
+- **The `claude-codes` crate** for the wire types. A useful reference and
+  source of captured lines, but one maintainer republishing daily; the
+  adapter owns its types so it decodes tolerantly and maps straight to
+  oneiric's provider events.
+
+## Consequences
+
+- Written confirmation from Anthropic that a local app driving the user's
+  own `claude` and sign-in is permitted is wanted before a public release.
+- The control protocol can change in any release. Moving the tested range
+  means recording new transcripts and fixing what they show; the native
+  install updates itself in the background, so the version is checked at
+  every spawn, not once.
+- Claude prunes its transcripts after 30 days by default
+  ([sessions](https://code.claude.com/docs/en/sessions#where-transcripts-are-stored)),
+  so resuming an old thread can fail; the thread's own history stays in
+  oneiric's log, and what to do then is decided with resume.
+- A pending request cannot outlive its process: if `claude` withdraws it
+  (`control_cancel_request`) or exits, it ends unanswered.
+- Without `--bare`, `claude` runs a project's hooks and `.mcp.json` servers
+  "even in a folder you've never trusted"
+  ([headless](https://code.claude.com/docs/en/headless#start-faster-with-bare-mode)).
+  Until folder trust exists (ADR 0006), adding a project is what lets them
+  run.
+- Nothing needs Node: the native installer ships `claude.exe`, and the
+  daemon spawns nothing else for Claude.
