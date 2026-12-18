@@ -14,8 +14,9 @@ One engine thread serializes commands. `oneiric_core::decide` is pure: state
 plus command plus context (time, next ID) gives events or a rejection. The
 store commits events in one SQLite transaction; the engine then applies them to
 its projection and publishes them with their sequence numbers. Side effects
-will run from an outbox after commit and report back as commands; they never
-run inside a decision or a transaction.
+run from an outbox after commit and report back as commands; they never run
+inside a decision or a transaction. How the outbox, the effect worker,
+restarts and shutdown work: ADR 0008.
 
 ## Consequences
 

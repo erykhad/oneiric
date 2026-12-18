@@ -50,4 +50,12 @@ pub enum Command {
     DeleteThread {
         thread_id: ThreadId,
     },
+    /// Test only and temporary: asks for an [`crate::Effect::Probe`] on
+    /// the thread, and commits no event. It exists so the outbox and the
+    /// effect worker can be tested before any real effect does, and goes
+    /// when the provider adds the first real one.
+    #[cfg(feature = "test-support")]
+    Probe {
+        thread_id: ThreadId,
+    },
 }

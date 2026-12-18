@@ -4560,6 +4560,7 @@ dependencies = [
 name = "oneiric-core"
 version = "0.0.0"
 dependencies = [
+ "oneiric-core",
  "thiserror 2.0.21",
 ]
 
@@ -4569,6 +4570,7 @@ version = "0.0.0"
 dependencies = [
  "oneiric-core",
  "oneiric-store",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -4658,6 +4660,7 @@ version = "0.0.0"
 dependencies = [
  "oneiric-core",
  "oneiric-install",
+ "oneiric-store",
  "rusqlite",
  "serde",
  "serde_json",

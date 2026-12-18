@@ -3,11 +3,14 @@
 //! what existing databases hold, so every event is mapped to and from this
 //! format explicitly, and each variant's JSON is pinned by a test.
 //!
+//! Effects in the outbox are mapped the same way ([`encode_effect`],
+//! [`decode_effect`]).
+//!
 //! A change here is a migration: databases written by earlier builds must
 //! still read (or the schema version is bumped and the update path
 //! restores the snapshot instead of migrating down).
 
-use oneiric_core::{Event, ProjectId, ProjectRoot, ThreadId, Timestamp};
+use oneiric_core::{Effect, Event, ProjectId, ProjectRoot, ThreadId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// An event as stored in the `payload` column.
@@ -186,6 +189,35 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
     })
 }
 
+/// An effect as stored in the outbox's `payload` column. A release build
+/// has no effect yet (see [`Effect`]).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum StoredEffect {
+    /// Test only and temporary, as [`Effect::Probe`].
+    #[cfg(feature = "test-support")]
+    Probe { thread_id: u64 },
+}
+
+pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error> {
+    match *effect {
+        #[cfg(feature = "test-support")]
+        Effect::Probe { thread_id } => serde_json::to_string(&StoredEffect::Probe {
+            thread_id: thread_id.get(),
+        }),
+    }
+}
+
+pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> {
+    let stored: StoredEffect = serde_json::from_str(payload)?;
+    match stored {
+        #[cfg(feature = "test-support")]
+        StoredEffect::Probe { thread_id } => Ok(Effect::Probe {
+            thread_id: ThreadId::new(thread_id),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,5 +335,25 @@ mod tests {
             }
         }
         assert_eq!(pinned().len(), 11);
+    }
+
+    /// Every effect variant and exactly the JSON it is stored as, as
+    /// [`pinned`] is for events. A failure here means pending effects in
+    /// existing databases would no longer read.
+    #[test]
+    fn every_effect_is_stored_as_pinned() {
+        let pinned = [(
+            Effect::Probe {
+                thread_id: ThreadId::new(3),
+            },
+            r#"{"type":"probe","thread_id":3}"#,
+        )];
+        for (effect, json) in pinned {
+            match effect {
+                Effect::Probe { .. } => {}
+            }
+            assert_eq!(encode_effect(&effect).unwrap(), json);
+            assert_eq!(decode_effect(json).unwrap(), effect);
+        }
     }
 }
