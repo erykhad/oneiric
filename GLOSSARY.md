@@ -19,9 +19,38 @@
 - **Adapter**: code that maps one provider's protocol onto canonical provider events.
 - **Capability**: something a provider can really do (interrupt, approvals,
   resume). Declared, never emulated.
+- **Provider session**: the provider's own record of a conversation, known
+  by the provider's id for it (Claude's `session_id`). A thread continues
+  one provider session at a time; it is not the thread.
+- **Working folder**: the folder a thread's provider runs in: its project's
+  root, or the user's home folder for a thread in no project.
+- **Pending request**: something a provider asked during a turn that waits
+  for the user's answer: an approval, a question, or a plan to accept. It
+  ends when answered, withdrawn by the provider, or when its provider
+  process exits.
+- **Approval**: a pending request to allow one tool call (an edit, a
+  command), answered allow or deny.
+- **Permission mode**: a thread's rule for which tool calls need an
+  approval. New threads start supervised (edits and commands that are not
+  read-only ask); each provider declares the modes it has.
+- **Tested range**: from the oldest to the newest provider version an adapter
+  has golden transcripts for. Below it the provider is refused; above it, it
+  runs with a warning.
 - **Command**: a request to change state; may be rejected.
 - **Event**: a committed fact; never rejected once stored.
 - **Decide**: the pure function from state and command to events.
+- **Decision**: what `decide` returns for an accepted command: its events
+  and its effects, committed together or not at all.
+- **Effect**: a side effect a decision asks for (running an agent, writing
+  it a reply), committed with the decision's events and run after the
+  commit. What it finds out comes back as commands.
+- **Outbox**: the store's table of effects committed and not yet finished.
+  An effect leaves it in the transaction that commits its result.
+- **Executor**: what runs effects for the engine (`oneiric_engine::Executor`);
+  real ones, such as a provider supervisor, plug in when the engine starts.
+- **Interrupted (effect)**: an effect that ended without its result, because
+  the daemon stopped or died while it ran; the engine decides
+  `Effect::interrupted()` for it, at the latest when it next starts.
 - **Projection**: state derived by applying events in order.
 - **Seq**: an event's position in the log, starting at 1.
 - **Log id**: identity of one event log, fixed when its database is created. A
@@ -34,8 +63,11 @@
   every project and thread (`snapshot`), then each one as it changes
   (`project_upserted`, `thread_upserted`). Clients render rows; they never
   fold events. Not a database snapshot.
-- **Replay provider**: a fake provider that replays a recorded transcript.
-- **Golden transcript**: a recorded protocol exchange that every client's tests replay.
+- **Replay provider**: a fake provider that plays back a golden transcript.
+- **Golden transcript**: a recorded exchange kept as a test fixture: between
+  the daemon and a client, which every client's tests replay, or between a
+  provider and its adapter (per provider version), which the replay
+  provider plays back.
 - **Workspace**: the desktop window's three panes (`WorkspaceView` over
   `WorkspaceModel`): the sidebar of projects and threads, the centre, and
   the right pane.

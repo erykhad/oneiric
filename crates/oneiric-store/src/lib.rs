@@ -1,13 +1,16 @@
 //! Durable event log in a single SQLite file (WAL mode, one writer).
 //!
-//! Today the store keeps the event log (projects and threads alike) and
-//! rebuilds the projection by folding it on open. Persisted projections,
-//! command receipts and the outbox join it in the same transaction as they
-//! are needed.
+//! The store keeps the event log (projects and threads alike), which the
+//! engine folds into the projection on open, and the outbox: the effects
+//! decisions asked for and nobody has finished yet, committed in the same
+//! transaction as the events they came with and taken out in the one that
+//! commits their result (ADR 0009). Persisted projections and command
+//! receipts join them in the same transaction as they are needed.
 //!
-//! Modules: `event_log` is the event log ([`Store`]), `file` the database
-//! file's lifecycle under the database lock (snapshot, restore, remove),
-//! and `encoding` the on-disk event format, pinned by a test.
+//! Modules: `event_log` is the event log and the outbox ([`Store`]),
+//! `file` the database file's lifecycle under the database lock
+//! (snapshot, restore, remove), and `encoding` the on-disk format of
+//! events and effects, pinned by a test.
 
 mod encoding;
 mod error;
@@ -15,13 +18,16 @@ mod event_log;
 mod file;
 
 pub use error::StoreError;
-pub use event_log::{Store, StoredEvent};
+pub use event_log::{Committed, EffectId, PendingEffect, Store, StoredEvent};
 pub use file::{footprint, remove, restore, snapshot};
 
 /// The schema this build writes, kept in SQLite's `user_version`. Bump it with
 /// every migration. A database from a newer build is refused rather than
 /// misread; the updater restores a snapshot instead of migrating down.
-pub const SCHEMA_VERSION: u32 = 1;
+///
+/// 2 added the outbox. Every table is created if missing on open, so a
+/// database at 1 migrates by gaining an empty outbox.
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

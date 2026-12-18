@@ -184,7 +184,18 @@ mod tests {
     use crate::tests::FixedClock;
 
     fn engine_with_capacity(capacity: usize) -> EngineHandle {
-        crate::spawn_with_capacity(Store::open_in_memory().unwrap(), FixedClock, capacity).unwrap()
+        let config = crate::Config {
+            live_capacity: capacity,
+            ..crate::Config::default()
+        };
+        let executor = std::sync::Arc::new(crate::NoExecutor);
+        crate::spawn_with(
+            Store::open_in_memory().unwrap(),
+            FixedClock,
+            executor,
+            config,
+        )
+        .unwrap()
     }
 
     async fn create(engine: &EngineHandle, n: u64) {

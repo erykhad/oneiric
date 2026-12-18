@@ -12,7 +12,7 @@
 use std::net::SocketAddr;
 
 use oneiric_core::Timestamp;
-use oneiric_engine::Clock;
+use oneiric_engine::{Clock, EngineHandle, NoExecutor};
 use oneiric_protocol::settings::SettingOverride;
 use oneiric_settings::Watched;
 use oneiric_store::Store;
@@ -50,6 +50,9 @@ pub struct TestDaemon {
 struct Running {
     task: JoinHandle<()>,
     stop: Option<oneshot::Sender<()>>,
+    /// Stopped after the server, so the store is closed before the next
+    /// daemon opens it.
+    engine: Option<EngineHandle>,
 }
 
 impl TestDaemon {
@@ -146,22 +149,25 @@ impl Running {
         Self {
             task: tokio::spawn(async {}),
             stop: None,
+            engine: None,
         }
     }
 
     fn serve(listener: TcpListener, store: Store, settings: crate::DaemonSettings) -> Self {
-        let engine = oneiric_engine::spawn(store, FixedClock(Timestamp::from_millis(1_000)))
-            .expect("engine");
+        let clock = FixedClock(Timestamp::from_millis(1_000));
+        let engine = oneiric_engine::spawn(store, clock, NoExecutor).expect("engine");
         let (stop, stopped) = oneshot::channel::<()>();
+        let served = engine.clone();
         let task = tokio::spawn(async move {
             let shutdown = async move {
                 let _ = stopped.await;
             };
-            let _ = crate::serve_until(listener, engine, settings, shutdown).await;
+            let _ = crate::serve_until(listener, served, settings, shutdown).await;
         });
         Self {
             task,
             stop: Some(stop),
+            engine: Some(engine),
         }
     }
 
@@ -170,6 +176,9 @@ impl Running {
             let _ = stop.send(());
         }
         let _ = (&mut self.task).await;
+        if let Some(engine) = self.engine.take() {
+            engine.shutdown().await;
+        }
     }
 }
 

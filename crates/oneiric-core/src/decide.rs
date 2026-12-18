@@ -1,8 +1,9 @@
-//! The rules: [`decide`] turns a [`Command`] into [`Event`]s against the
-//! current [`State`], or rejects it with a [`DecideError`]. Time and fresh
-//! ids arrive in [`DecideContext`], so deciding stays pure.
+//! The rules: [`decide`] turns a [`Command`] into a [`Decision`] (events,
+//! and effects to run once they are committed) against the current
+//! [`State`], or rejects it with a [`DecideError`]. Time and fresh ids
+//! arrive in [`DecideContext`], so deciding stays pure.
 
-use crate::{Command, Event, ProjectId, ProjectRoot, State, Thread, ThreadId, Timestamp};
+use crate::{Command, Effect, Event, ProjectId, ProjectRoot, State, Thread, ThreadId, Timestamp};
 
 /// Inputs that would otherwise make [`decide`] impure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,12 +35,30 @@ pub enum DecideError {
     ProjectHasUnseenThreads { name: String },
 }
 
-/// Decide which events a command produces against the current state.
+/// What a command commits: its events, and the effects to run once they
+/// are committed. Both or neither are committed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Decision {
+    pub events: Vec<Event>,
+    pub effects: Vec<Effect>,
+}
+
+impl From<Vec<Event>> for Decision {
+    /// Events, and no effect.
+    fn from(events: Vec<Event>) -> Self {
+        Self {
+            events,
+            effects: Vec::new(),
+        }
+    }
+}
+
+/// Decide what a command commits against the current state.
 pub fn decide(
     state: &State,
     command: &Command,
     ctx: DecideContext,
-) -> Result<Vec<Event>, DecideError> {
+) -> Result<Decision, DecideError> {
     match command {
         Command::CreateProject { root, name } => {
             let root = ProjectRoot::parse(root)?;
@@ -58,7 +77,8 @@ pub fn decide(
                 name,
                 root,
                 created_at: ctx.now,
-            }])
+            }]
+            .into())
         }
         Command::RenameProject { project_id, name } => {
             if !state.projects.contains_key(project_id) {
@@ -67,7 +87,8 @@ pub fn decide(
             Ok(vec![Event::ProjectRenamed {
                 project_id: *project_id,
                 name: validated_project_name(name)?,
-            }])
+            }]
+            .into())
         }
         Command::CreateThread { title, project_id } => {
             if let Some(project_id) = project_id {
@@ -87,7 +108,8 @@ pub fn decide(
                 project_id: *project_id,
                 title,
                 created_at: ctx.now,
-            }])
+            }]
+            .into())
         }
         Command::RenameThread { thread_id, title } => {
             if !state.threads.contains_key(thread_id) {
@@ -97,7 +119,8 @@ pub fn decide(
             Ok(vec![Event::ThreadRenamed {
                 thread_id: *thread_id,
                 title,
-            }])
+            }]
+            .into())
         }
         // Archiving what is archived (or the reverse) changes nothing: a
         // second click or a retry is accepted with no event.
@@ -106,35 +129,38 @@ pub fn decide(
                 .projects
                 .get(project_id)
                 .ok_or(DecideError::UnknownProject(*project_id))?;
-            Ok(unless(project.archived_at.is_some(), || {
-                Event::ProjectArchived {
+            Ok(
+                unless(project.archived_at.is_some(), || Event::ProjectArchived {
                     project_id: *project_id,
                     archived_at: ctx.now,
-                }
-            }))
+                })
+                .into(),
+            )
         }
         Command::UnarchiveProject { project_id } => {
             let project = state
                 .projects
                 .get(project_id)
                 .ok_or(DecideError::UnknownProject(*project_id))?;
-            Ok(unless(project.archived_at.is_none(), || {
-                Event::ProjectUnarchived {
+            Ok(
+                unless(project.archived_at.is_none(), || Event::ProjectUnarchived {
                     project_id: *project_id,
-                }
-            }))
+                })
+                .into(),
+            )
         }
         Command::ArchiveThread { thread_id } => {
             let thread = state
                 .threads
                 .get(thread_id)
                 .ok_or(DecideError::UnknownThread(*thread_id))?;
-            Ok(unless(thread.archived_at.is_some(), || {
-                Event::ThreadArchived {
+            Ok(
+                unless(thread.archived_at.is_some(), || Event::ThreadArchived {
                     thread_id: *thread_id,
                     archived_at: ctx.now,
-                }
-            }))
+                })
+                .into(),
+            )
         }
         Command::UnarchiveThread { thread_id } => {
             let thread = state
@@ -147,23 +173,36 @@ pub fn decide(
                     thread_id: *thread_id,
                 });
             }
-            Ok(events)
+            Ok(events.into())
         }
         Command::DeleteProject {
             project_id,
             thread_ids,
-        } => delete_project(state, *project_id, thread_ids),
+        } => delete_project(state, *project_id, thread_ids).map(Decision::from),
         Command::DeleteThread { thread_id } => {
             // A retry of a delete that went through changes nothing.
             if state.thread_deleted(*thread_id) {
-                return Ok(Vec::new());
+                return Ok(Decision::default());
             }
             if !state.threads.contains_key(thread_id) {
                 return Err(DecideError::UnknownThread(*thread_id));
             }
             Ok(vec![Event::ThreadDeleted {
                 thread_id: *thread_id,
-            }])
+            }]
+            .into())
+        }
+        #[cfg(feature = "test-support")]
+        Command::Probe { thread_id } => {
+            if !state.threads.contains_key(thread_id) {
+                return Err(DecideError::UnknownThread(*thread_id));
+            }
+            Ok(Decision {
+                events: Vec::new(),
+                effects: vec![Effect::Probe {
+                    thread_id: *thread_id,
+                }],
+            })
         }
     }
 }
@@ -256,6 +295,19 @@ mod tests {
     use crate::Subject;
     use crate::root::abs;
 
+    /// What `decide` commits for `command`: its events. None of the
+    /// commands these tests send asks for an effect.
+    fn events_of(
+        state: &State,
+        command: &Command,
+        ctx: DecideContext,
+    ) -> Result<Vec<Event>, DecideError> {
+        decide(state, command, ctx).map(|decision| {
+            assert_eq!(decision.effects, [], "{command:?} asked for an effect");
+            decision.events
+        })
+    }
+
     fn ctx(id: u64) -> DecideContext {
         DecideContext {
             now: Timestamp::from_millis(1_000),
@@ -268,7 +320,7 @@ mod tests {
     fn after(commands: &[Command]) -> State {
         let mut state = State::default();
         for (index, command) in commands.iter().enumerate() {
-            for event in decide(&state, command, ctx(index as u64 + 1)).unwrap() {
+            for event in events_of(&state, command, ctx(index as u64 + 1)).unwrap() {
                 state.apply(&event);
             }
         }
@@ -284,7 +336,7 @@ mod tests {
 
     #[test]
     fn create_thread_emits_created_event_with_trimmed_title() {
-        let events = decide(
+        let events = events_of(
             &State::default(),
             &Command::CreateThread {
                 title: "  Fix login  ".into(),
@@ -307,7 +359,7 @@ mod tests {
 
     #[test]
     fn empty_title_is_rejected() {
-        let result = decide(
+        let result = events_of(
             &State::default(),
             &Command::CreateThread {
                 title: "   ".into(),
@@ -320,7 +372,7 @@ mod tests {
 
     #[test]
     fn renaming_unknown_thread_is_rejected() {
-        let result = decide(
+        let result = events_of(
             &State::default(),
             &Command::RenameThread {
                 thread_id: ThreadId::new(9),
@@ -348,7 +400,7 @@ mod tests {
 
     #[test]
     fn a_project_is_named_after_its_folder_unless_named() {
-        let events = decide(
+        let events = events_of(
             &State::default(),
             &create_project(&format!(" {} ", abs("work/oneiric/"))),
             ctx(3),
@@ -368,7 +420,7 @@ mod tests {
             name: Some("  Oneiric app ".into()),
         };
         let [Event::ProjectCreated { ref name, .. }] =
-            decide(&State::default(), &named, ctx(1)).unwrap()[..]
+            events_of(&State::default(), &named, ctx(1)).unwrap()[..]
         else {
             panic!("expected one ProjectCreated");
         };
@@ -377,7 +429,7 @@ mod tests {
 
     #[test]
     fn a_project_needs_an_absolute_folder_and_a_name() {
-        let refused = |command: Command| decide(&State::default(), &command, ctx(1));
+        let refused = |command: Command| events_of(&State::default(), &command, ctx(1));
         assert_eq!(
             refused(create_project("oneiric")),
             Err(DecideError::RelativeRoot("oneiric".into()))
@@ -397,7 +449,7 @@ mod tests {
     fn a_folder_is_one_project() {
         let state = after(&[create_project(&abs("work/oneiric"))]);
         let again = format!("{}/", abs("work/oneiric"));
-        let refused = decide(&state, &create_project(&again), ctx(2));
+        let refused = events_of(&state, &create_project(&again), ctx(2));
         assert_eq!(
             refused,
             Err(DecideError::DuplicateRoot {
@@ -410,7 +462,7 @@ mod tests {
             refused.unwrap_err().to_string(),
             format!("{} is already the project \"oneiric\"", abs("work/oneiric"))
         );
-        assert!(decide(&state, &create_project(&abs("work/other")), ctx(2)).is_ok());
+        assert!(events_of(&state, &create_project(&abs("work/other")), ctx(2)).is_ok());
     }
 
     #[test]
@@ -428,11 +480,11 @@ mod tests {
             name: name.into(),
         };
         assert_eq!(
-            decide(&state, &rename(1, ""), ctx(3)),
+            events_of(&state, &rename(1, ""), ctx(3)),
             Err(DecideError::EmptyProjectName)
         );
         assert_eq!(
-            decide(&state, &rename(4, "x"), ctx(3)),
+            events_of(&state, &rename(4, "x"), ctx(3)),
             Err(DecideError::UnknownProject(ProjectId::new(4)))
         );
     }
@@ -445,13 +497,13 @@ mod tests {
             project_id: Some(ProjectId::new(id)),
         };
         let [Event::ThreadCreated { project_id, .. }] =
-            decide(&state, &in_project(1), ctx(2)).unwrap()[..]
+            events_of(&state, &in_project(1), ctx(2)).unwrap()[..]
         else {
             panic!("expected one ThreadCreated");
         };
         assert_eq!(project_id, Some(ProjectId::new(1)));
         assert_eq!(
-            decide(&state, &in_project(2), ctx(2)),
+            events_of(&state, &in_project(2), ctx(2)),
             Err(DecideError::UnknownProject(ProjectId::new(2)))
         );
     }
@@ -499,7 +551,7 @@ mod tests {
             title: "t".into(),
             project_id: None,
         }]);
-        let events = decide(&state, &archive_thread(1), ctx(2)).unwrap();
+        let events = events_of(&state, &archive_thread(1), ctx(2)).unwrap();
         assert_eq!(
             events,
             vec![Event::ThreadArchived {
@@ -516,7 +568,7 @@ mod tests {
         let unarchive = Command::UnarchiveThread {
             thread_id: ThreadId::new(1),
         };
-        let events = decide(&state, &unarchive, ctx(3)).unwrap();
+        let events = events_of(&state, &unarchive, ctx(3)).unwrap();
         assert_eq!(
             events,
             vec![Event::ThreadUnarchived {
@@ -540,31 +592,31 @@ mod tests {
             archive_project(1),
             archive_thread(2),
         ]);
-        assert_eq!(decide(&state, &archive_project(1), ctx(5)), Ok(vec![]));
-        assert_eq!(decide(&state, &archive_thread(2), ctx(5)), Ok(vec![]));
+        assert_eq!(events_of(&state, &archive_project(1), ctx(5)), Ok(vec![]));
+        assert_eq!(events_of(&state, &archive_thread(2), ctx(5)), Ok(vec![]));
         let fresh = after(&[create_project(&abs("work/oneiric"))]);
         let unarchive = Command::UnarchiveProject {
             project_id: ProjectId::new(1),
         };
-        assert_eq!(decide(&fresh, &unarchive, ctx(2)), Ok(vec![]));
+        assert_eq!(events_of(&fresh, &unarchive, ctx(2)), Ok(vec![]));
     }
 
     #[test]
     fn only_existing_projects_and_threads_are_archived() {
         let state = State::default();
         assert_eq!(
-            decide(&state, &archive_thread(4), ctx(1)),
+            events_of(&state, &archive_thread(4), ctx(1)),
             Err(DecideError::UnknownThread(ThreadId::new(4)))
         );
         assert_eq!(
-            decide(&state, &archive_project(4), ctx(1)),
+            events_of(&state, &archive_project(4), ctx(1)),
             Err(DecideError::UnknownProject(ProjectId::new(4)))
         );
         let unarchive = Command::UnarchiveThread {
             thread_id: ThreadId::new(4),
         };
         assert_eq!(
-            decide(&state, &unarchive, ctx(1)),
+            events_of(&state, &unarchive, ctx(1)),
             Err(DecideError::UnknownThread(ThreadId::new(4)))
         );
     }
@@ -595,7 +647,7 @@ mod tests {
             thread_id: ThreadId::new(id),
         };
 
-        let events = decide(&state, &unarchive(2), later).unwrap();
+        let events = events_of(&state, &unarchive(2), later).unwrap();
         assert_eq!(
             events,
             vec![
@@ -610,7 +662,7 @@ mod tests {
         );
 
         // An archived thread there comes back too.
-        let events = decide(&state, &unarchive(4), later).unwrap();
+        let events = events_of(&state, &unarchive(4), later).unwrap();
         assert_eq!(
             events,
             vec![
@@ -654,7 +706,7 @@ mod tests {
             title: "new".into(),
             project_id: Some(ProjectId::new(1)),
         };
-        let refused = decide(&state, &create, ctx(4));
+        let refused = events_of(&state, &create, ctx(4));
         assert_eq!(
             refused,
             Err(DecideError::ArchivedProject {
@@ -668,11 +720,11 @@ mod tests {
         let unarchive = Command::UnarchiveProject {
             project_id: ProjectId::new(1),
         };
-        for event in decide(&state, &unarchive, ctx(4)).unwrap() {
+        for event in events_of(&state, &unarchive, ctx(4)).unwrap() {
             assert_eq!(event.subject(), Subject::Project(ProjectId::new(1)));
             state.apply(&event);
         }
-        assert!(decide(&state, &create, ctx(5)).is_ok());
+        assert!(events_of(&state, &create, ctx(5)).is_ok());
     }
 
     fn delete_thread(id: u64) -> Command {
@@ -696,7 +748,7 @@ mod tests {
             title: "t".into(),
             project_id: None,
         }]);
-        let events = decide(&state, &delete_thread(1), ctx(2)).unwrap();
+        let events = events_of(&state, &delete_thread(1), ctx(2)).unwrap();
         assert_eq!(
             events,
             vec![Event::ThreadDeleted {
@@ -706,19 +758,19 @@ mod tests {
         assert_eq!(events[0].subject(), Subject::Thread(ThreadId::new(1)));
         state.apply(&events[0]);
         assert!(state.threads.is_empty());
-        assert_eq!(decide(&state, &delete_thread(1), ctx(3)), Ok(vec![]));
+        assert_eq!(events_of(&state, &delete_thread(1), ctx(3)), Ok(vec![]));
         // A deleted thread takes no other command.
         let rename = Command::RenameThread {
             thread_id: ThreadId::new(1),
             title: "x".into(),
         };
         assert_eq!(
-            decide(&state, &rename, ctx(3)),
+            events_of(&state, &rename, ctx(3)),
             Err(DecideError::UnknownThread(ThreadId::new(1)))
         );
         // A thread that never existed is not "already deleted".
         assert_eq!(
-            decide(&state, &delete_thread(2), ctx(3)),
+            events_of(&state, &delete_thread(2), ctx(3)),
             Err(DecideError::UnknownThread(ThreadId::new(2)))
         );
     }
@@ -735,10 +787,10 @@ mod tests {
             },
         ]);
         assert_eq!(state.next_thread_id(), ThreadId::new(3));
-        for event in decide(&state, &delete_thread(2), ctx(3)).unwrap() {
+        for event in events_of(&state, &delete_thread(2), ctx(3)).unwrap() {
             state.apply(&event);
         }
-        for event in decide(&state, &delete_project(1, &[]), ctx(3)).unwrap() {
+        for event in events_of(&state, &delete_project(1, &[]), ctx(3)).unwrap() {
             state.apply(&event);
         }
         assert!(state.projects.is_empty() && state.threads.is_empty());
@@ -767,7 +819,7 @@ mod tests {
             },
             archive_thread(4),
         ]);
-        let events = decide(&state, &delete_project(1, &[2, 4]), ctx(6)).unwrap();
+        let events = events_of(&state, &delete_project(1, &[2, 4]), ctx(6)).unwrap();
         assert_eq!(
             events,
             vec![
@@ -787,7 +839,10 @@ mod tests {
             state.apply(event);
         }
         assert_eq!(state.threads.len(), 1, "the thread in no project stays");
-        assert_eq!(decide(&state, &delete_project(1, &[]), ctx(7)), Ok(vec![]));
+        assert_eq!(
+            events_of(&state, &delete_project(1, &[]), ctx(7)),
+            Ok(vec![])
+        );
     }
 
     /// The delete names the threads the user was shown; a thread started
@@ -805,7 +860,7 @@ mod tests {
                 project_id: Some(ProjectId::new(1)),
             },
         ]);
-        let refused = decide(&state, &delete_project(1, &[2]), ctx(4));
+        let refused = events_of(&state, &delete_project(1, &[2]), ctx(4));
         assert_eq!(
             refused,
             Err(DecideError::ProjectHasUnseenThreads { name: "a".into() })
@@ -815,10 +870,41 @@ mod tests {
             "the project \"a\" has threads that were not shown when deleting it was confirmed"
         );
         // Naming threads that are elsewhere or gone is harmless.
-        assert!(decide(&state, &delete_project(1, &[2, 3, 9]), ctx(4)).is_ok());
+        assert!(events_of(&state, &delete_project(1, &[2, 3, 9]), ctx(4)).is_ok());
         assert_eq!(
-            decide(&state, &delete_project(5, &[]), ctx(4)),
+            events_of(&state, &delete_project(5, &[]), ctx(4)),
             Err(DecideError::UnknownProject(ProjectId::new(5)))
+        );
+    }
+
+    #[test]
+    fn a_probe_asks_for_its_effect_and_commits_no_event() {
+        let state = after(&[Command::CreateThread {
+            title: "t".into(),
+            project_id: None,
+        }]);
+        let probe = Command::Probe {
+            thread_id: ThreadId::new(1),
+        };
+        assert_eq!(
+            decide(&state, &probe, ctx(2)),
+            Ok(Decision {
+                events: vec![],
+                effects: vec![Effect::Probe {
+                    thread_id: ThreadId::new(1)
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn a_probe_of_an_unknown_thread_is_rejected() {
+        let probe = Command::Probe {
+            thread_id: ThreadId::new(3),
+        };
+        assert_eq!(
+            decide(&State::default(), &probe, ctx(1)),
+            Err(DecideError::UnknownThread(ThreadId::new(3)))
         );
     }
 }

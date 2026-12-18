@@ -1,12 +1,17 @@
-//! The engine thread: it owns the store and the projection and handles
-//! [`Request`]s strictly in order. Deciding, committing and publishing a
-//! command, and catching a client up, all happen here, so what a client is
-//! sent always matches the projection.
+//! The engine thread: it owns the store, the projection and the running
+//! effects, and handles [`Request`]s and what effects send strictly in
+//! order. Deciding, committing and publishing a command, starting the
+//! effects it asked for, committing their results, and catching a client
+//! up all happen here, so what a client is sent always matches the
+//! projection.
 
-use oneiric_core::{Command, DecideContext, Project, State, Subject, Thread};
-use oneiric_store::Store;
+use std::time::Duration;
+
+use oneiric_core::{Command, DecideContext, Decision, Project, State, Subject, Thread, Timestamp};
+use oneiric_store::{EffectId, Store, StoreError};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::effects::{Internal, Lost, Worker};
 use crate::history::History;
 use crate::{Change, Clock, CommittedEvent, EngineError};
 
@@ -22,6 +27,9 @@ pub(crate) enum Request {
     LatestSeq {
         reply: oneshot::Sender<Result<u64, EngineError>>,
     },
+    /// Stop the engine (see [`crate::EngineHandle::shutdown`]); `reply`
+    /// is answered once it has stopped and closed the store.
+    Shutdown { reply: oneshot::Sender<()> },
 }
 
 /// What a client that last saw some point in the log needs, computed on
@@ -39,7 +47,7 @@ pub(crate) struct CaughtUp {
 const LOAD_BATCH: usize = 1_000;
 
 /// Fold the whole log into the projection and its [`History`].
-fn load(store: &Store) -> Result<(State, History), EngineError> {
+fn load(store: &Store) -> Result<(State, History), StoreError> {
     let mut state = State::default();
     let mut history = History::default();
     let mut after = 0;
@@ -62,16 +70,22 @@ pub(crate) struct Actor<C> {
     history: History,
     clock: C,
     changes: broadcast::Sender<Change>,
+    worker: Worker,
+    /// How long a stopping engine waits for its effects' results.
+    grace: Duration,
 }
 
 impl<C: Clock> Actor<C> {
     /// An actor over `store`, its projection folded from the whole log,
-    /// publishing each change on `changes`.
+    /// publishing each change on `changes` and running effects with
+    /// `worker`.
     pub(crate) fn new(
         store: Store,
         clock: C,
         changes: broadcast::Sender<Change>,
-    ) -> Result<Self, EngineError> {
+        worker: Worker,
+        grace: Duration,
+    ) -> Result<Self, StoreError> {
         let (state, history) = load(&store)?;
         Ok(Self {
             store,
@@ -79,22 +93,46 @@ impl<C: Clock> Actor<C> {
             history,
             clock,
             changes,
+            worker,
+            grace,
         })
     }
 
-    /// Handle `requests` in order until every sender is dropped.
-    pub(crate) fn run(mut self, mut requests: mpsc::Receiver<Request>) {
-        while let Some(request) = requests.blocking_recv() {
-            self.handle(request);
-        }
+    /// Report what the last run left unfinished, then handle `requests`
+    /// and what effects send on `internal`, in order, until every request
+    /// sender is dropped or [`Request::Shutdown`] arrives; then stop the
+    /// effects and close the store.
+    pub(crate) async fn run(
+        mut self,
+        mut requests: mpsc::Receiver<Request>,
+        mut internal: mpsc::Receiver<Internal>,
+    ) {
+        self.recover();
+        let shutdown = loop {
+            tokio::select! {
+                request = requests.recv() => match request {
+                    None => break None,
+                    Some(Request::Shutdown { reply }) => break Some(reply),
+                    Some(request) => self.handle(request),
+                },
+                Some(message) = internal.recv() => self.handle_internal(message),
+                lost = self.worker.next_lost() => self.lost(lost),
+            }
+        };
+        self.stop_effects(&mut internal).await;
+        // Close the store before saying so.
+        drop(self);
         tracing::debug!("engine thread stopped");
+        if let Some(reply) = shutdown {
+            let _ = reply.send(());
+        }
     }
 
     fn handle(&mut self, request: Request) {
         // A dropped reply means the caller gave up; there is nothing to do.
         match request {
             Request::Execute { command, reply } => {
-                let _ = reply.send(self.execute(&command));
+                let _ = reply.send(self.execute(&command, None));
             }
             Request::CatchUp { after, reply } => {
                 let _ = reply.send(self.catch_up(after));
@@ -102,31 +140,163 @@ impl<C: Clock> Actor<C> {
             Request::LatestSeq { reply } => {
                 let _ = reply.send(self.store.latest_seq().map_err(EngineError::from));
             }
+            // `run` stops on it before handing requests here.
+            Request::Shutdown { .. } => {}
         }
     }
 
-    fn execute(&mut self, command: &Command) -> Result<Vec<CommittedEvent>, EngineError> {
+    fn handle_internal(&mut self, message: Internal) {
+        match message {
+            Internal::Report { command, reply } => {
+                let _ = reply.send(self.execute(&command, None));
+            }
+            Internal::Finished { id, command } => self.finish(id, command),
+        }
+    }
+
+    /// An effect task ended: if it ended without sending its result,
+    /// record it interrupted.
+    fn lost(&mut self, lost: Option<Lost>) {
+        if let Some(lost) = lost {
+            self.finish(lost.id, Some(lost.interrupted));
+        }
+    }
+
+    /// Every effect a previous run committed and did not finish ended
+    /// with that run: report each interrupted, in the order they were
+    /// committed. None is run again blindly; what the interruption leads
+    /// to (asking for the effect again, say) is decided like any command.
+    /// A row this build cannot decode cannot be reported (its
+    /// interruption depends on what it was), so it stays pending and is
+    /// logged, at every start, until a build that can read it reports it
+    /// (ADR 0009); the others are reported all the same.
+    fn recover(&mut self) {
+        let pending = match self.store.pending_effects() {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::error!(%error, "could not read the outbox; unfinished effects stay pending");
+                return;
+            }
+        };
+        for pending in pending {
+            match pending {
+                Ok(pending) => {
+                    tracing::info!(id = %pending.id, effect = ?pending.effect, "effect interrupted by the last stop");
+                    let interrupted = pending.effect.interrupted();
+                    self.finish(pending.id, Some(interrupted));
+                }
+                Err(error) => {
+                    tracing::error!(%error, "effect this build cannot read; it stays pending, unreported");
+                }
+            }
+        }
+    }
+
+    /// Commit the result of the effect `id`, finishing it. A result that
+    /// is rejected finishes it all the same, with nothing else committed;
+    /// one that cannot be committed leaves it pending, to be reported
+    /// interrupted at the next start.
+    fn finish(&mut self, id: EffectId, command: Option<Command>) {
+        let result = match &command {
+            Some(command) => self.execute(command, Some(id)),
+            None => self.commit(self.clock.now(), Decision::default(), Some(id)),
+        };
+        let error = match result {
+            Ok(_) => return,
+            Err(EngineError::Rejected(reason)) => {
+                tracing::warn!(%id, ?command, %reason, "effect result rejected; finishing the effect without it");
+                match self.commit(self.clock.now(), Decision::default(), Some(id)) {
+                    Ok(_) => return,
+                    Err(error) => error,
+                }
+            }
+            Err(error) => error,
+        };
+        match error {
+            // Finished already (a stale id): there is nothing left to do.
+            EngineError::Store(StoreError::EffectNotPending(_)) => {
+                tracing::error!(%id, ?command, %error, "effect result for an effect that is not pending; dropped");
+            }
+            _ => {
+                tracing::error!(%id, ?command, %error, "could not finish effect; it stays pending");
+            }
+        }
+    }
+
+    /// Decide `command` and commit it, as the result of the effect
+    /// `finishes` if one is given.
+    fn execute(
+        &mut self,
+        command: &Command,
+        finishes: Option<EffectId>,
+    ) -> Result<Vec<CommittedEvent>, EngineError> {
         let now = self.clock.now();
         let ctx = DecideContext {
             now,
             next_thread_id: self.state.next_thread_id(),
             next_project_id: self.state.next_project_id(),
         };
-        let events = oneiric_core::decide(&self.state, command, ctx)?;
-        let seqs = self.store.append(now, &events)?;
-        let committed: Vec<CommittedEvent> = seqs
+        let decision = oneiric_core::decide(&self.state, command, ctx)?;
+        self.commit(now, decision, finishes)
+    }
+
+    /// Commit `decision` (finishing the effect `finishes`, if given), then
+    /// apply and publish its events and start its effects.
+    fn commit(
+        &mut self,
+        now: Timestamp,
+        decision: Decision,
+        finishes: Option<EffectId>,
+    ) -> Result<Vec<CommittedEvent>, EngineError> {
+        let committed = self.store.commit(now, &decision, finishes)?;
+        let events: Vec<CommittedEvent> = committed
+            .seqs
             .into_iter()
-            .zip(events)
+            .zip(decision.events)
             .map(|(seq, event)| CommittedEvent { seq, event })
             .collect();
-        for item in &committed {
+        for item in &events {
             self.state.apply(&item.event);
             let subject = item.event.subject();
             self.history.record(subject, item.seq);
             // No subscribers is fine; they catch up when they connect.
             let _ = self.changes.send(self.changed(item.seq, subject));
         }
-        Ok(committed)
+        for (id, effect) in committed.effects.iter().zip(&decision.effects) {
+            self.worker.start(*id, effect);
+        }
+        Ok(events)
+    }
+
+    /// Tell running effects the engine is stopping and commit what they
+    /// send for up to the grace period; drop the ones still running then.
+    /// They stay pending, and the next start reports them interrupted.
+    async fn stop_effects(&mut self, internal: &mut mpsc::Receiver<Internal>) {
+        self.worker.stop();
+        let deadline = tokio::time::sleep(self.grace);
+        tokio::pin!(deadline);
+        // `next_lost` resolves each time a task ends, so the loop notices
+        // at once when the last one has.
+        while !self.worker.is_idle() {
+            tokio::select! {
+                Some(message) = internal.recv() => self.handle_internal(message),
+                lost = self.worker.next_lost() => self.lost(lost),
+                () = &mut deadline => break,
+            }
+        }
+        // A task sends its result before it ends, so every finished
+        // effect's result is queued here. The worker starts nothing now:
+        // an effect these results ask for stays pending.
+        while let Ok(message) = internal.try_recv() {
+            self.handle_internal(message);
+        }
+        // A result sent between that drain and the abort is lost; its
+        // effect stays pending and the next start reports it interrupted
+        // (at most once, never twice).
+        let left = self.worker.abort();
+        if left > 0 {
+            tracing::warn!(left, grace = ?self.grace, "effects still running when the engine stopped; the next start reports them interrupted");
+        }
     }
 
     /// `subject` as it is now, as the change made by the event at `seq`:
