@@ -12,8 +12,9 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
  tests / CLI     ──┘                               │
                                    oneiric-server  (connections, handshake, frames)
                                          │
-                                   oneiric-engine  (one thread: decide → commit → publish;
-                                                    each client's resume stream)
+                                   oneiric-engine  (one thread: decide → commit → publish
+                                                    → start effects; each client's
+                                                    resume stream)
                                     │          │
                              oneiric-core   oneiric-store
                              (pure rules)   (SQLite, WAL)
@@ -23,10 +24,10 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 
 | Crate | Owns | Must not |
 |---|---|---|
-| `oneiric-core` | Domain types, `decide`, `State::apply` | Do IO, spawn, read the clock |
+| `oneiric-core` | Domain types, `decide` (events and the effects to run after them), `State::apply` | Do IO, spawn, read the clock |
 | `oneiric-protocol` | Wire messages, `PROTOCOL_VERSION`, JSON Schema | Contain behaviour or depend on the domain (`oneiric-core`) |
-| `oneiric-store` | The SQLite event log, its on-disk event format (pinned by a test) and every SQL statement, including snapshot and restore under the database lock | Know about the network or updates |
-| `oneiric-engine` | The orchestrator thread; command ordering; publishing; each client's resume stream (where it starts, what it missed, live changes) | Open sockets, depend on UI |
+| `oneiric-store` | The SQLite event log and its outbox, their on-disk formats (pinned by tests) and every SQL statement, including snapshot and restore under the database lock | Know about the network or updates |
+| `oneiric-engine` | The orchestrator thread; command ordering; publishing; the effect worker and the `Executor` interface real executors implement; each client's resume stream (where it starts, what it missed, live changes) | Open sockets, depend on UI |
 | `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the `oneiricd` binary; `TestDaemon` behind `test-support` | Decide anything itself |
 | `oneiric-settings` | The daemon's `settings.json`: reading it as JSONC into `oneiric_protocol::settings::Settings`, a default for whatever it cannot use, and a problem for each; watching it and keeping the last good settings when a change leaves it unusable; writing one setting while keeping the rest of the file (ADR 0006) | Know about the protocol's messages or the engine |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
@@ -34,23 +35,23 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries | Be depended on by anything that ships |
-| `oneiric-process` | Spawning, waiting for and killing processes | Kill anything it did not spawn |
+| `oneiric-process` | Spawning, waiting for and killing processes; agent processes as process trees (piped stdio, a Windows job object or a Unix process group, killed whole on stop or drop); resolving a program on `PATH`, refusing `.cmd`/`.bat` | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater (and the desktop app, for its config directory): the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
 
 Planned next, each arriving with the slice that needs it: `oneiric-provider`
 (the provider trait, canonical provider events and capabilities, shaped by
-its first caller, the outbox's effect worker), `oneiric-provider-claude`
-(the first adapter: spawns the user's own `claude` and speaks stream-json
-and its control protocol, one long-lived process per active thread;
-`docs/adr/0008-claude-provider.md`), `oneiric-provider-replay` (a fake
-provider playing back golden transcripts, such as Claude's per CLI version
-in `fixtures/claude-code/<version>/`, for tests), `oneiric-provider-acp`
-(ACP client adapter, for other agents), `oneiric-git` (git CLI, worktrees,
-hidden-ref checkpoints), `oneiric-pty` (PTY, scrollback), `oneiric-term`
-(`alacritty_terminal` grid and its GPUI element). `oneiric-process` gains
-process trees: each child in its own Job Object (kill on close) on Windows
-and process group on macOS, killed as a tree.
+its first caller, an `Executor` for the engine's effect worker),
+`oneiric-provider-claude` (the first adapter: spawns the user's own
+`claude` and speaks stream-json and its control protocol, one long-lived
+process per active thread; `docs/adr/0008-claude-provider.md`),
+`oneiric-provider-replay` (a fake provider playing back golden
+transcripts, such as Claude's per CLI version in
+`fixtures/claude-code/<version>/`, for tests), `oneiric-provider-acp` (ACP
+client adapter, for other agents), `oneiric-git` (git CLI, worktrees,
+hidden-ref checkpoints), `oneiric-pty` (PTY and scrollback, its processes
+contained by `oneiric-process`), `oneiric-term` (`alacritty_terminal` grid
+and its GPUI element).
 
 ## A command, end to end
 
@@ -58,10 +59,23 @@ and process group on macOS, killed as a tree.
 2. `oneiric-server` converts it to a `oneiric_core::Command` and calls
    `EngineHandle::execute`.
 3. The engine thread calls `decide(&state, &command, ctx)` with the current
-   time and the next thread and project ids in `ctx`. A rejection commits nothing.
-4. The store appends the events in one transaction and returns their `seq`s.
-5. The engine applies them to its projection and broadcasts them.
-6. Every connection sends each changed project or thread as a row
+   time and the next thread and project ids in `ctx`. It returns events and
+   the effects to run once they are committed. A rejection commits nothing.
+4. The store appends the events and puts the effects in its outbox in one
+   transaction, and returns their `seq`s and effect ids.
+5. The engine applies the events to its projection and broadcasts them,
+   then starts each effect through its `Executor`, in commit order.
+6. A running effect reports what it finds out as commands, which take this
+   same path from step 3; its result is committed in the transaction that
+   takes it out of the outbox. Effects a previous run left unfinished are
+   reported interrupted when the engine starts (an outbox row this build
+   cannot read stays pending, logged), and a stopping engine starts no
+   more effects, tells running ones and commits what they return until
+   they have all ended or a grace period has passed
+   (`docs/adr/0009-outbox-and-effects.md`). `Executor::run` is called with
+   the daemon's runtime entered; one that panics is reported interrupted.
+   A release build has no effect yet: the first comes with the provider.
+7. Every connection sends each changed project or thread as a row
    (`project_upserted`, `thread_upserted`, with the event's `seq`), or
    says it was deleted (`project_removed`, `thread_removed`); the requesting client also gets `accepted`,
    `rejected` or `failed`. A `create_thread`'s `accepted` names the thread
@@ -250,11 +264,14 @@ Test helpers that tests in several crates share live behind a feature named
 idiom; release builds never include them):
 `oneiric_server::test_support::TestDaemon` runs the engine and server
 in-process, wired as `oneiricd` wires them, and can restart or wipe its
-log; `oneiric_ui::test_support` puts a workspace in a GPUI test window and
-records its events; `oneiric::test_support` opens the whole app against an
+log (shutting its engine down first); `oneiric_ui::test_support` puts a
+workspace in a GPUI test window and records its events; `oneiric::test_support` opens the whole app against an
 in-process daemon. A test that starts a daemon still belongs in a crate's
 `tests/` (clippy's `disallowed-types` lists `TestDaemon` and
-`oneiric::test_support::Daemon`).
+`oneiric::test_support::Daemon`). Until the provider brings a real effect,
+`oneiric-core`'s `test-support` also adds a test-only `Command::Probe` and
+`Effect::Probe`, so the outbox and the effect worker can be tested (ADR
+0009); they are temporary.
 
 ## Resume
 
@@ -514,7 +531,9 @@ events and UI that show it, come in a later slice.
 
 Pairing, per-install tokens and scoped auth (the daemon must stay on 127.0.0.1
 until they exist),
-the outbox and effect worker, persisted projections, provider turns, git,
+real effects (the outbox and effect worker exist; the first effect comes
+with the provider), a graceful shutdown of `oneiricd` that gives effects
+their grace period, persisted projections, provider turns, git,
 terminals, and auto-starting the daemon from the desktop app. Transcripts,
 when they come, are fetched per thread and paged backwards with a cursor
 (the latest page first), not sent whole like the snapshot.

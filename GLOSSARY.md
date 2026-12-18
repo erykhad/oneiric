@@ -39,6 +39,18 @@
 - **Command**: a request to change state; may be rejected.
 - **Event**: a committed fact; never rejected once stored.
 - **Decide**: the pure function from state and command to events.
+- **Decision**: what `decide` returns for an accepted command: its events
+  and its effects, committed together or not at all.
+- **Effect**: a side effect a decision asks for (running an agent, writing
+  it a reply), committed with the decision's events and run after the
+  commit. What it finds out comes back as commands.
+- **Outbox**: the store's table of effects committed and not yet finished.
+  An effect leaves it in the transaction that commits its result.
+- **Executor**: what runs effects for the engine (`oneiric_engine::Executor`);
+  real ones, such as a provider supervisor, plug in when the engine starts.
+- **Interrupted (effect)**: an effect that ended without its result, because
+  the daemon stopped or died while it ran; the engine decides
+  `Effect::interrupted()` for it, at the latest when it next starts.
 - **Projection**: state derived by applying events in order.
 - **Seq**: an event's position in the log, starting at 1.
 - **Log id**: identity of one event log, fixed when its database is created. A
