@@ -123,9 +123,3 @@
   theme, window layout, font size, keybindings); not a setting. The desktop
   app keeps its own in `desktop.json`, in the per-user config directory
   that stays on the machine.
-- **Theme**: the design system's colour tokens in one palette, one of those
-  bundled with the desktop app (`ThemeId`: Catppuccin Frappé, the default,
-  and the design canvas's other palettes); every theme is dark. A client
-  preference.
-- **Appearance**: the settings window's section of client preferences
-  about how the app looks; today only the theme.

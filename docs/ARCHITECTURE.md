@@ -322,8 +322,8 @@ keeps it in `desktop.json` in the per-user config directory that stays on
 the machine (`oneiric_install::default_local_config_dir`:
 `%LOCALAPPDATA%\oneiric` when installed, `.dev` in a development build),
 not with `settings.json`, which may roam. Only the app reads and writes that
-file; a key it does not know is kept, and a file that does not parse is left
-for the person to fix, never overwritten. A save still running when the app
+file; one that does not parse is left for the person to fix, never
+overwritten. A save still running when the app
 quits, or when its window closes first, is waited for.
 
 ## Local only, for now

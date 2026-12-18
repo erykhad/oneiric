@@ -5,9 +5,8 @@
 //! They live in [`FILE_NAME`] in the app's local config directory
 //! (`oneiric_install::default_local_config_dir`: `%LOCALAPPDATA%\oneiric`
 //! when installed, so a roaming profile does not carry them to another
-//! machine, and `.dev` in a development build). The file is JSON; a key this version does not
-//! know is kept when the file is written, so an older app never drops a
-//! newer one's preferences. A file that cannot be read or does not parse
+//! machine, and `.dev` in a development build). The file is JSON. A file
+//! that cannot be read or does not parse
 //! leaves every preference at its default and is never overwritten: a
 //! change is then applied but not kept, and says why.
 
@@ -36,9 +35,6 @@ struct PreferencesFile {
     /// A [`ThemeId::id`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     theme: Option<String>,
-    /// Keys this version does not know, kept as they are.
-    #[serde(flatten)]
-    other: serde_json::Map<String, serde_json::Value>,
 }
 
 /// What became of reading the file at start.
@@ -173,22 +169,6 @@ mod tests {
         let mut preferences = Preferences::load(dir.path());
         keep(&mut preferences, ThemeId::default());
         assert_eq!(written(dir.path()), serde_json::json!({}));
-    }
-
-    #[test]
-    fn keys_this_version_does_not_know_are_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join(FILE_NAME),
-            r#"{"theme":"graphite","font_size":15}"#,
-        )
-        .unwrap();
-        let mut preferences = Preferences::load(dir.path());
-        keep(&mut preferences, ThemeId::Everforest);
-        assert_eq!(
-            written(dir.path()),
-            serde_json::json!({"theme": "everforest", "font_size": 15})
-        );
     }
 
     #[test]
