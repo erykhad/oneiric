@@ -41,12 +41,17 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 
 Planned next, each arriving with the slice that needs it: `oneiric-provider`
 (the provider trait, canonical provider events and capabilities, shaped by
-its first caller, an `Executor` for the engine's effect worker), `oneiric-provider-replay` (a
-fake provider replaying recorded transcripts, for tests), `oneiric-provider-acp`
-(ACP client adapter), `oneiric-git` (git CLI, worktrees, hidden-ref
-checkpoints), `oneiric-pty` (PTY and scrollback, its processes contained by
-`oneiric-process`), `oneiric-term`
-(`alacritty_terminal` grid and its GPUI element).
+its first caller, an `Executor` for the engine's effect worker),
+`oneiric-provider-claude` (the first adapter: spawns the user's own
+`claude` and speaks stream-json and its control protocol, one long-lived
+process per active thread; `docs/adr/0008-claude-provider.md`),
+`oneiric-provider-replay` (a fake provider playing back golden
+transcripts, such as Claude's per CLI version in
+`fixtures/claude-code/<version>/`, for tests), `oneiric-provider-acp` (ACP
+client adapter, for other agents), `oneiric-git` (git CLI, worktrees,
+hidden-ref checkpoints), `oneiric-pty` (PTY and scrollback, its processes
+contained by `oneiric-process`), `oneiric-term` (`alacritty_terminal` grid
+and its GPUI element).
 
 ## A command, end to end
 
@@ -91,6 +96,10 @@ project takes its threads with it, and its folder is never touched
 listed in creation order, threads most recently changed first; the
 desktop sidebar groups threads under their project, threads in no project
 last. Why, and what T3 Code, Zed and Orca do: `docs/adr/0005-projects-and-threads.md`.
+
+A thread's provider will run in its working folder: its project's root, or
+the user's home folder for a thread in no project, as in Zed
+(`docs/adr/0008-claude-provider.md`).
 
 ## The desktop app, end to end
 
