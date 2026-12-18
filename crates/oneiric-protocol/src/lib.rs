@@ -58,6 +58,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub mod settings;
+pub mod usage;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 

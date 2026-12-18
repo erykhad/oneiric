@@ -62,6 +62,8 @@ pub mod selector {
     /// Shows what is archived in the sidebar in place of the projects, or
     /// the projects again, from the sidebar's footer.
     pub const ARCHIVED_BUTTON: &str = "archived-button";
+    /// The Claude usage meter, at the end of the status bar.
+    pub const USAGE_METER: &str = "usage-meter";
     /// Shows or hides the right pane, at the end of the status bar.
     pub const RIGHT_PANEL_TOGGLE: &str = "right-panel-toggle";
     /// The right pane's full-screen button and its "More" menu, after its

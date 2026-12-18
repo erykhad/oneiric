@@ -13,6 +13,7 @@ pub use workspace::{
 };
 
 pub mod settings;
+pub mod usage;
 
 use oneiric_protocol::ThreadId;
 

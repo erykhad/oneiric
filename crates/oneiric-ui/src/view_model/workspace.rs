@@ -17,7 +17,9 @@
 //!   unarchiving one, or deleting it once its [`DeletePrompt`] is
 //!   confirmed;
 //! - the status banner over the centre pane, while the daemon is out of
-//!   reach or the last command did not go through.
+//!   reach or the last command did not go through;
+//! - the status bar's usage meter ([`UsageMeter`]), from the plan usage
+//!   the daemon last sent.
 //!
 //! Which groups are collapsed, whether the sidebar is, and what is
 //! selected are this window's own state, never sent to the daemon.
@@ -30,9 +32,11 @@
 
 use std::collections::HashSet;
 
+use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{ProjectId, ThreadId, WireCommand, WireMachine, WireProject, WireThread};
 
 use self::submissions::{Pending, Submissions};
+use super::usage::UsageMeter;
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId};
 
 mod fixtures;
@@ -319,7 +323,7 @@ pub struct PaletteThread {
 /// State of the window: the connection's status, the rows the daemon
 /// sends, what is selected and collapsed, and what became of this UI's
 /// commands.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WorkspaceModel {
     /// In creation order.
     projects: Vec<ProjectRow>,
@@ -352,6 +356,8 @@ pub struct WorkspaceModel {
     submissions: Submissions,
     /// Where the daemon runs, as it last said.
     machine: Option<WireMachine>,
+    /// The plan usage the daemon last sent, for the usage meter.
+    usage: Option<WireUsage>,
     /// The time the sidebar's ages are worked out at, in milliseconds since
     /// the Unix epoch, as the view last said ([`Self::set_now`]).
     now_ms: u64,
@@ -377,6 +383,7 @@ impl Default for WorkspaceModel {
             notice: None,
             submissions: Submissions::default(),
             machine: None,
+            usage: None,
             now_ms: 0,
         }
     }
@@ -604,8 +611,8 @@ impl WorkspaceModel {
     }
 
     /// The time it is, in milliseconds since the Unix epoch: the sidebar's
-    /// ages are worked out against it. The model never reads the clock; the
-    /// view tells it now and then.
+    /// ages and the usage meter's countdowns are worked out against it.
+    /// The model never reads the clock; the view tells it now and then.
     pub fn set_now(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
         self.rebuild();
@@ -918,6 +925,21 @@ impl WorkspaceModel {
     }
 
     /// Where the daemon says it runs (its `welcome`).
+    /// The plan usage the daemon sent; `None` when there is none to show.
+    pub fn set_usage(&mut self, usage: Option<WireUsage>) {
+        self.usage = usage;
+    }
+
+    pub fn usage(&self) -> Option<&WireUsage> {
+        self.usage.as_ref()
+    }
+
+    /// The status bar's usage meter as of now ([`Self::set_now`]), or
+    /// `None` to hide it.
+    pub fn usage_meter(&self) -> Option<UsageMeter> {
+        UsageMeter::new(self.usage.as_ref(), self.now_ms)
+    }
+
     pub fn set_machine(&mut self, machine: WireMachine) {
         self.machine = Some(machine);
     }
@@ -1694,6 +1716,24 @@ mod tests {
             .map(SidebarEntry::is_two_line)
             .collect();
         assert_eq!(two_line, [false, true]);
+    }
+
+    /// The meter shows the usage last set, counting down to its reset as
+    /// of the time the view last gave.
+    #[test]
+    fn the_usage_meter_counts_down_as_of_now() {
+        use oneiric_protocol::usage::WireUsageStatus;
+
+        let mut model = WorkspaceModel::default();
+        assert_eq!(model.usage_meter(), None);
+        let usage = crate::view_model::usage::fixture(100., WireUsageStatus::Limited, 0);
+        model.set_usage(Some(usage));
+        let label = |model: &WorkspaceModel| model.usage_meter().map(|meter| meter.label);
+        assert_eq!(label(&model).as_deref(), Some("Limited · 2h 14m"));
+        model.set_now(60 * 60_000);
+        assert_eq!(label(&model).as_deref(), Some("Limited · 1h 14m"));
+        model.set_usage(None);
+        assert_eq!(model.usage_meter(), None);
     }
 
     #[test]
