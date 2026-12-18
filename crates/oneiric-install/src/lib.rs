@@ -1,10 +1,13 @@
-//! What `oneiricd` and the updater share about an installed oneiric.
+//! What `oneiricd`, the updater and the desktop app share about an
+//! installed oneiric.
 //!
 //! The daemon needs a few facts from the update design (who may use the
 //! state and when, in [`custody`]; where an installed build keeps its
 //! state; the trial handshake, in [`trial`]; how to write a file atomically)
 //! but none of the updater's network, archive or signature code. They live
-//! here so `oneiric-server` does not depend on `oneiric-update`.
+//! here so `oneiric-server` does not depend on `oneiric-update`. The
+//! desktop app takes its config directory from here too, by the daemon's
+//! rule ([`default_config_dir`]).
 
 pub mod custody;
 pub mod fs;
@@ -61,6 +64,39 @@ pub fn per_user_config_dir() -> Option<PathBuf> {
     dirs::config_dir().map(|base| base.join("oneiric"))
 }
 
+/// Where a development build keeps its state and config: `.dev`, relative
+/// to the working directory, so it never reads or writes a real user's
+/// files.
+pub const DEV_DIR: &str = ".dev";
+
+/// Whether the running executable belongs to an install root.
+pub fn running_installed() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| install_root_of(&exe))
+        .is_some()
+}
+
+/// The state directory when none is given: [`per_user_state_dir`] for an
+/// installed build, [`DEV_DIR`] for a development build.
+pub fn default_state_dir() -> PathBuf {
+    installed_or_dev(per_user_state_dir)
+}
+
+/// The config directory when none is given: [`per_user_config_dir`] for an
+/// installed build, [`DEV_DIR`] for a development build. The daemon keeps
+/// `settings.json` there and the desktop app its own preferences.
+pub fn default_config_dir() -> PathBuf {
+    installed_or_dev(per_user_config_dir)
+}
+
+fn installed_or_dev(per_user: fn() -> Option<PathBuf>) -> PathBuf {
+    running_installed()
+        .then(per_user)
+        .flatten()
+        .unwrap_or_else(|| PathBuf::from(DEV_DIR))
+}
+
 /// Write `bytes` to `path` so readers see the old or the new contents, never
 /// a mix: write a sibling temp file, flush it to disk, rename it over `path`.
 /// Retries briefly, because on Windows a reader holding the file open makes
@@ -89,6 +125,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A test binary runs from `target`, which is no install root.
+    #[test]
+    fn a_development_build_keeps_everything_in_the_dev_directory() {
+        assert!(!running_installed());
+        assert_eq!(default_state_dir(), PathBuf::from(DEV_DIR));
+        assert_eq!(default_config_dir(), PathBuf::from(DEV_DIR));
+    }
 
     #[test]
     fn a_program_in_a_version_directory_belongs_to_its_root() {

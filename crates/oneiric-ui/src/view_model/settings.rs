@@ -12,10 +12,11 @@
 //! be come from the settings schema ([`definitions`]); the window only
 //! arranges settings into sections.
 //!
-//! The window also shows this app's own settings ([`DEVICE_SETTINGS`]),
-//! which are not the daemon's: appearance belongs to the device (ADR 0006).
-//! They take effect as they are chosen; the model shows what its owner
-//! says is in effect ([`SettingsModel::set_theme`]).
+//! The window also shows this app's client preferences, which are not
+//! settings: today the theme ([`THEME_KEY`]; ADR 0006, appearance belongs
+//! to the client). One takes effect as it is chosen. The model does not
+//! hold its value: the caller passes the theme in effect to what shows or
+//! changes it, so there is one place it lives.
 
 use oneiric_protocol::settings::{
     LogLevel, SettingDefinition, SettingOverride, SettingStatus, Settings, definitions,
@@ -32,6 +33,20 @@ const SUBJECT: &str = "Setting";
 /// now is just before.
 pub const SETTINGS_CHANGED: &str =
     "the settings file was changed elsewhere meanwhile; this shows it as it is now";
+
+/// What a choice or a reset in the window asks its owner to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsChange {
+    /// Send `write` to the daemon; what becomes of it comes back under `id`
+    /// ([`SettingsModel::write_outcome`]).
+    Write {
+        id: SubmissionId,
+        write: SettingWrite,
+    },
+    /// Apply this theme and keep it, a client preference; how keeping it
+    /// went comes back through [`SettingsModel::theme_saved`].
+    Theme(ThemeId),
+}
 
 /// One change to send: set a setting, or reset it to its default.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,9 +69,9 @@ pub struct SectionDef {
     pub keys: &'static [&'static str],
 }
 
-/// Every section, in sidebar order: the daemon's, then this app's (as the
-/// design canvas orders them). Every setting, the daemon's and this app's,
-/// belongs to exactly one.
+/// Every section, in sidebar order: the daemon's settings, then this app's
+/// client preferences (as the design canvas orders them). Every setting and
+/// client preference belongs to exactly one.
 pub const SECTIONS: &[SectionDef] = &[
     SectionDef {
         id: "logging",
@@ -72,35 +87,25 @@ pub const SECTIONS: &[SectionDef] = &[
     },
 ];
 
-/// The key of the theme, a [`DEVICE_SETTINGS`] entry.
+/// The theme's key: the client preference the Appearance section shows.
 pub const THEME_KEY: &str = "theme";
 
-/// A setting this app keeps itself, on this device, apart from the
-/// daemon's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeviceSetting {
-    /// Its key in this app's preferences.
-    pub key: &'static str,
-    pub title: &'static str,
-    pub description: &'static str,
-}
+/// What the theme's row says.
+const THEME_TITLE: &str = "Theme";
+const THEME_DESCRIPTION: &str = "The colours of this app’s windows. Every theme is dark.";
 
-/// Every setting this app keeps itself.
-pub const DEVICE_SETTINGS: &[DeviceSetting] = &[DeviceSetting {
-    key: THEME_KEY,
-    title: "Theme",
-    description: "The colours of this app’s windows. Every theme is dark.",
-}];
+/// What a theme that could not be kept is called in the page's notice.
+const THEME_SUBJECT: &str = "Theme";
 
-/// Where a row's setting applies, as the row says it.
+/// Where a row's value applies, as the row says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowScope {
-    /// A daemon setting of its machine (`This machine`).
+    /// A machine setting (`This machine`).
     Machine,
-    /// A daemon setting that is a personal preference.
+    /// A user setting.
     User,
-    /// This app's own setting, on this device (`This device`).
-    Device,
+    /// A client preference: this app's, on this device (`This device`).
+    ClientPreference,
 }
 
 impl From<Scope> for RowScope {
@@ -142,15 +147,15 @@ pub struct SectionItem {
 /// A setting's row on the page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
-    /// Its key: a daemon setting's dotted path, or a device setting's key.
+    /// Its key: a setting's dotted path, or a client preference's key.
     pub key: String,
     pub title: String,
     pub description: String,
     pub scope: RowScope,
     /// The section it belongs to, shown above it in search results.
     pub section: Option<&'static str>,
-    /// It is not at its default: the settings file sets it, or a device
-    /// setting has another value (it can be reset).
+    /// It is not at its default: the settings file sets it, or a client
+    /// preference has another value (it can be reset).
     pub modified: bool,
     /// What outranks the file for it, said for people; the value shown is
     /// then not the one in effect.
@@ -175,9 +180,11 @@ pub enum RowControl {
 pub struct Page {
     pub title: String,
     pub intro: String,
-    /// Problems the daemon reported about this page's settings and about
-    /// the whole file, shown above the rows.
+    /// Problems the daemon reported about this page's settings and, when
+    /// it shows any, about the whole file; shown above the rows.
     pub problems: Vec<String>,
+    /// Why the last change of this page's rows did not go through.
+    pub notice: Option<String>,
     pub rows: Vec<Row>,
 }
 
@@ -204,9 +211,9 @@ pub struct SettingsModel {
     pending: Option<SubmissionId>,
     /// Why the last write did not go through, until the next one.
     notice: Option<String>,
+    /// Why the last theme chosen could not be kept, until one is.
+    theme_notice: Option<String>,
     next_submission: u64,
-    /// The theme in effect.
-    theme: ThemeId,
 }
 
 impl Default for SettingsModel {
@@ -217,8 +224,8 @@ impl Default for SettingsModel {
             definitions: definitions(),
             pending: None,
             notice: None,
+            theme_notice: None,
             next_submission: 1,
-            theme: ThemeId::default(),
         }
     }
 }
@@ -256,19 +263,12 @@ impl SettingsModel {
         });
     }
 
-    /// The theme in effect, as the owner applied it.
-    pub fn set_theme(&mut self, theme: ThemeId) {
-        self.theme = theme;
-    }
-
-    pub fn theme(&self) -> ThemeId {
-        self.theme
-    }
-
-    /// The theme chosen could not be kept for the next start: say so until
-    /// the next write.
-    pub fn theme_not_saved(&mut self, reason: &str) {
-        self.notice = Some(format!("Theme not saved: {reason}"));
+    /// How keeping the last theme chosen went: a failure is said on the
+    /// Appearance page until a theme is kept.
+    pub fn theme_saved(&mut self, result: Result<(), String>) {
+        self.theme_notice = result
+            .err()
+            .map(|reason| format!("{THEME_SUBJECT} not saved: {reason}"));
     }
 
     /// The daemon's status of the setting at `key`, once it has sent one.
@@ -308,6 +308,11 @@ impl SettingsModel {
         self.notice.as_deref()
     }
 
+    /// Why the last theme chosen could not be kept.
+    pub fn theme_notice(&self) -> Option<&str> {
+        self.theme_notice.as_deref()
+    }
+
     /// The sidebar's status line and its tone.
     pub fn status(&self) -> (String, Tone) {
         match (&self.status, &self.shown) {
@@ -341,8 +346,9 @@ impl SettingsModel {
     }
 
     /// What the content shows: the `selected` section, or the settings that
-    /// match `query` across every section when it is not blank.
-    pub fn page(&self, selected: &str, query: &str) -> Page {
+    /// match `query` across every section when it is not blank. `theme` is
+    /// the theme in effect.
+    pub fn page(&self, selected: &str, query: &str, theme: ThemeId) -> Page {
         let typed = query.trim();
         let query = typed.to_lowercase();
         if query.is_empty() {
@@ -355,25 +361,27 @@ impl SettingsModel {
                     title: String::new(),
                     intro: String::new(),
                     problems: Vec::new(),
+                    notice: None,
                     rows: Vec::new(),
                 };
             };
             let rows: Vec<Row> = section
                 .keys
                 .iter()
-                .filter_map(|key| self.row(key, None))
+                .filter_map(|key| self.row(key, None, theme))
                 .collect();
             return Page {
                 title: section.label.to_owned(),
                 intro: section.intro.to_owned(),
                 problems: self.page_problems(&rows),
+                notice: self.page_notice(&rows),
                 rows,
             };
         }
         let rows: Vec<Row> = SECTIONS
             .iter()
             .flat_map(|section| section.keys.iter().map(move |key| (section, key)))
-            .filter_map(|(section, key)| self.row(key, Some(section.label)))
+            .filter_map(|(section, key)| self.row(key, Some(section.label), theme))
             .filter(|row| {
                 [&row.title, &row.description, &row.key]
                     .iter()
@@ -388,14 +396,21 @@ impl SettingsModel {
                 n => format!("{n} settings"),
             },
             problems: self.page_problems(&rows),
+            notice: self.page_notice(&rows),
             rows,
         }
     }
 
-    /// The problems about the whole file, then those of `rows`' settings,
-    /// each once.
+    /// The problems about the whole file, if `rows` hold a setting, then
+    /// those of `rows`' settings, each once. A page of client preferences
+    /// alone shows none: they are not in the file.
     fn page_problems(&self, rows: &[Row]) -> Vec<String> {
-        let file = self.shown.iter().flat_map(|shown| shown.problems.iter());
+        let has_setting = rows.iter().any(|row| row.is_setting());
+        let file = self
+            .shown
+            .iter()
+            .filter(|_| has_setting)
+            .flat_map(|shown| shown.problems.iter());
         let settings = rows
             .iter()
             .filter_map(|row| self.status_of(&row.key))
@@ -409,12 +424,27 @@ impl SettingsModel {
         problems
     }
 
-    /// The row of the setting at `key`; `None` if neither the schema nor
-    /// [`DEVICE_SETTINGS`] has such a setting.
-    fn row(&self, key: &str, section: Option<&'static str>) -> Option<Row> {
-        let Some(def) = self.definition(key).cloned() else {
-            return self.device_row(key, section);
-        };
+    /// The notices about `rows`: the last write's, if they hold a setting,
+    /// and the last theme's, if they hold the theme.
+    fn page_notice(&self, rows: &[Row]) -> Option<String> {
+        let shows = |setting: bool| rows.iter().any(|row| row.is_setting() == setting);
+        let notices: Vec<&str> = [
+            self.notice.as_deref().filter(|_| shows(true)),
+            self.theme_notice.as_deref().filter(|_| shows(false)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!notices.is_empty()).then(|| notices.join("\n"))
+    }
+
+    /// The row at `key`, a setting the schema defines or the theme; `None`
+    /// for any other key.
+    fn row(&self, key: &str, section: Option<&'static str>, theme: ThemeId) -> Option<Row> {
+        if key == THEME_KEY {
+            return Some(theme_row(section, theme));
+        }
+        let def = self.definition(key).cloned()?;
         let current = self.value_of(key).and_then(|value| value.as_str());
         let control = RowControl::Choice(
             def.choices
@@ -442,52 +472,30 @@ impl SettingsModel {
         })
     }
 
-    /// The row of this app's setting at `key`. It can always be changed:
-    /// it needs no daemon.
-    fn device_row(&self, key: &str, section: Option<&'static str>) -> Option<Row> {
-        let setting = DEVICE_SETTINGS.iter().find(|setting| setting.key == key)?;
-        let (control, modified) = match setting.key {
-            THEME_KEY => (
-                RowControl::Theme(
-                    ThemeId::ALL
-                        .into_iter()
-                        .map(|theme| ThemeOption {
-                            theme,
-                            label: theme.name(),
-                            selected: theme == self.theme,
-                        })
-                        .collect(),
-                ),
-                self.theme != ThemeId::default(),
-            ),
-            _ => return None,
-        };
-        Some(Row {
-            key: setting.key.to_owned(),
-            title: setting.title.to_owned(),
-            description: setting.description.to_owned(),
-            scope: RowScope::Device,
-            section,
-            modified,
-            overridden: None,
-            control,
-            enabled: true,
-        })
-    }
-
-    /// The write for choosing `value` for the setting at `key`, with the id
-    /// its outcome will come under; `None` if it already has that value,
-    /// or nothing can be sent now.
-    pub fn choose(&mut self, key: &str, value: &str) -> Option<(SubmissionId, SettingWrite)> {
+    /// The change for choosing `value` (as the file spells it; a theme by
+    /// its [`ThemeId::id`]) for the row at `key`, while `theme` is in
+    /// effect; `None` if it already has that value, or nothing can be sent
+    /// now.
+    pub fn choose(&mut self, key: &str, value: &str, theme: ThemeId) -> Option<SettingsChange> {
+        if key == THEME_KEY {
+            return ThemeId::from_id(value)
+                .filter(|chosen| *chosen != theme)
+                .map(SettingsChange::Theme);
+        }
         if self.can_change() && self.value_of(key).and_then(|v| v.as_str()) == Some(value) {
             return None;
         }
         self.write(key, Some(serde_json::Value::String(value.to_owned())))
     }
 
-    /// The write that resets `key` to its default; `None` if the file does
-    /// not set it, or nothing can be sent now.
-    pub fn reset(&mut self, key: &str) -> Option<(SubmissionId, SettingWrite)> {
+    /// The change that puts the row at `key` back to its default, while
+    /// `theme` is in effect; `None` if it is at its default (for a setting:
+    /// the file does not set it), or nothing can be sent now.
+    pub fn reset(&mut self, key: &str, theme: ThemeId) -> Option<SettingsChange> {
+        if key == THEME_KEY {
+            return (theme != ThemeId::default())
+                .then(|| SettingsChange::Theme(ThemeId::default()));
+        }
         let set = self.status_of(key).is_some_and(|status| status.set_in_file);
         if !set && self.can_change() {
             return None;
@@ -495,11 +503,7 @@ impl SettingsModel {
         self.write(key, None)
     }
 
-    fn write(
-        &mut self,
-        key: &str,
-        value: Option<serde_json::Value>,
-    ) -> Option<(SubmissionId, SettingWrite)> {
+    fn write(&mut self, key: &str, value: Option<serde_json::Value>) -> Option<SettingsChange> {
         if self.pending.is_some() {
             // The last write's reply, and the settings it made, come first.
             return None;
@@ -517,7 +521,7 @@ impl SettingsModel {
         let id = SubmissionId(self.next_submission);
         self.next_submission += 1;
         self.pending = Some(id);
-        Some((id, write))
+        Some(SettingsChange::Write { id, write })
     }
 
     /// What became of the write `id`. Anything but `Accepted` is shown
@@ -557,6 +561,38 @@ impl SettingsModel {
         status(&mut level_status);
         model.show(settings, "v1".into(), vec![level_status], file_problems);
         model
+    }
+}
+
+impl Row {
+    /// It shows one of the daemon's settings, not a client preference.
+    fn is_setting(&self) -> bool {
+        self.scope != RowScope::ClientPreference
+    }
+}
+
+/// The theme's row, with `theme` in effect. It can always be changed: it
+/// needs no daemon.
+fn theme_row(section: Option<&'static str>, theme: ThemeId) -> Row {
+    Row {
+        key: THEME_KEY.to_owned(),
+        title: THEME_TITLE.to_owned(),
+        description: THEME_DESCRIPTION.to_owned(),
+        scope: RowScope::ClientPreference,
+        section,
+        modified: theme != ThemeId::default(),
+        overridden: None,
+        control: RowControl::Theme(
+            ThemeId::ALL
+                .into_iter()
+                .map(|option| ThemeOption {
+                    theme: option,
+                    label: option.name(),
+                    selected: option == theme,
+                })
+                .collect(),
+        ),
+        enabled: true,
     }
 }
 
@@ -612,8 +648,21 @@ mod tests {
             .unwrap()
     }
 
-    fn theme_row(model: &SettingsModel) -> Row {
-        model.page("appearance", "").rows[0].clone()
+    /// The page with the default theme in effect.
+    fn page(model: &SettingsModel, selected: &str, query: &str) -> Page {
+        model.page(selected, query, ThemeId::default())
+    }
+
+    fn appearance(model: &SettingsModel, theme: ThemeId) -> Row {
+        model.page("appearance", "", theme).rows[0].clone()
+    }
+
+    /// The write a change is, or a panic.
+    fn write_of(change: SettingsChange) -> (SubmissionId, SettingWrite) {
+        match change {
+            SettingsChange::Write { id, write } => (id, write),
+            SettingsChange::Theme(theme) => panic!("a theme change: {theme:?}"),
+        }
     }
 
     fn selected(row: &Row) -> Vec<String> {
@@ -625,14 +674,20 @@ mod tests {
     }
 
     fn log_row(model: &SettingsModel) -> Row {
-        model.page("logging", "").rows[0].clone()
+        page(model, "logging", "").rows[0].clone()
     }
 
     fn choose_level(
         model: &mut SettingsModel,
         level: LogLevel,
     ) -> Option<(SubmissionId, SettingWrite)> {
-        model.choose("log.level", level.as_str())
+        model
+            .choose("log.level", level.as_str(), ThemeId::default())
+            .map(write_of)
+    }
+
+    fn reset_level(model: &mut SettingsModel) -> Option<(SubmissionId, SettingWrite)> {
+        model.reset("log.level", ThemeId::default()).map(write_of)
     }
 
     #[test]
@@ -644,7 +699,7 @@ mod tests {
         let mut defined: Vec<String> = definitions()
             .into_iter()
             .map(|def| def.key)
-            .chain(DEVICE_SETTINGS.iter().map(|setting| setting.key.to_owned()))
+            .chain([THEME_KEY.to_owned()])
             .collect();
         defined.sort();
         let mut sorted = listed.clone();
@@ -719,11 +774,11 @@ mod tests {
     #[test]
     fn a_reset_removes_what_the_file_sets() {
         let mut model = SettingsModel::fixture(LogLevel::Debug);
-        let (_, write) = model.reset("log.level").unwrap();
+        let (_, write) = reset_level(&mut model).unwrap();
         assert_eq!(write.value, None);
         assert_eq!(write.expected_version, "v1");
         let mut model = SettingsModel::fixture(LogLevel::Info);
-        assert_eq!(model.reset("log.level"), None);
+        assert_eq!(reset_level(&mut model), None);
     }
 
     #[test]
@@ -732,7 +787,7 @@ mod tests {
         let (first, _) = choose_level(&mut model, LogLevel::Debug).unwrap();
         // A second click before the reply sends nothing, and says nothing.
         assert_eq!(choose_level(&mut model, LogLevel::Trace), None);
-        assert_eq!(model.reset("log.level"), None);
+        assert_eq!(reset_level(&mut model), None);
         assert_eq!(model.notice(), None);
         assert!(!log_row(&model).enabled);
         // The daemon sends the settings the write made, then its reply.
@@ -802,11 +857,12 @@ mod tests {
             Vec::new(),
         );
         assert!(logging(&model, "").has_problem);
-        assert_eq!(model.page("logging", "").problems, ["`log.level`: loud"]);
-        // One about the whole file shows on every page, without a dot.
+        assert_eq!(page(&model, "logging", "").problems, ["`log.level`: loud"]);
+        // One about the whole file shows on every page of settings, without
+        // a dot.
         let model = SettingsModel::fixture_with(LogLevel::Info, |_| {}, vec!["broken".into()]);
         assert!(!logging(&model, "").has_problem);
-        assert_eq!(model.page("logging", "").problems, ["broken"]);
+        assert_eq!(page(&model, "logging", "").problems, ["broken"]);
     }
 
     #[test]
@@ -838,12 +894,12 @@ mod tests {
     fn a_search_matches_title_description_and_key_across_sections() {
         let model = SettingsModel::fixture(LogLevel::Info);
         for query in ["level", "RUST_LOG", "log.lev", "  LOG LEVEL "] {
-            let page = model.page("logging", query);
+            let page = page(&model, "logging", query);
             assert_eq!(page.title, "Search", "{query}");
             assert_eq!(page.rows.len(), 1, "{query}");
             assert_eq!(page.rows[0].section, Some("Logging"), "{query}");
         }
-        let page = model.page("logging", " Nothing LIKE it ");
+        let page = page(&model, "logging", " Nothing LIKE it ");
         assert_eq!(page.rows, []);
         // Said back as typed.
         assert_eq!(page.intro, "No settings match “Nothing LIKE it”.");
@@ -854,10 +910,10 @@ mod tests {
 
     #[test]
     fn the_theme_row_offers_every_theme_with_the_one_in_effect_selected() {
-        let mut model = SettingsModel::fixture(LogLevel::Info);
-        let row = theme_row(&model);
+        let model = SettingsModel::fixture(LogLevel::Info);
+        let row = appearance(&model, ThemeId::default());
         assert_eq!(row.key, THEME_KEY);
-        assert_eq!(row.scope, RowScope::Device);
+        assert_eq!(row.scope, RowScope::ClientPreference);
         let options = themes(&row);
         assert_eq!(
             options
@@ -876,10 +932,33 @@ mod tests {
         };
         assert_eq!(selected(&row), [ThemeId::CatppuccinFrappe]);
         assert!(!row.modified, "the default is not modified");
-        model.set_theme(ThemeId::TokyoNight);
-        let row = theme_row(&model);
+        let row = appearance(&model, ThemeId::TokyoNight);
         assert_eq!(selected(&row), [ThemeId::TokyoNight]);
         assert!(row.modified);
+    }
+
+    #[test]
+    fn choosing_a_theme_asks_for_it_unless_it_is_in_effect() {
+        let mut model = SettingsModel::fixture(LogLevel::Info);
+        let tokyo = ThemeId::TokyoNight;
+        assert_eq!(
+            model.choose(THEME_KEY, tokyo.id(), ThemeId::default()),
+            Some(SettingsChange::Theme(tokyo))
+        );
+        assert_eq!(model.choose(THEME_KEY, tokyo.id(), tokyo), None);
+        assert_eq!(model.choose(THEME_KEY, "solarized", tokyo), None);
+        // No daemon write is pending: the theme is not the daemon's.
+        assert!(log_row(&model).enabled);
+    }
+
+    #[test]
+    fn a_theme_reset_goes_back_to_the_default() {
+        let mut model = SettingsModel::fixture(LogLevel::Info);
+        assert_eq!(
+            model.reset(THEME_KEY, ThemeId::Everforest),
+            Some(SettingsChange::Theme(ThemeId::default()))
+        );
+        assert_eq!(model.reset(THEME_KEY, ThemeId::default()), None);
     }
 
     /// The theme is this app's: it can be changed with no daemon at all.
@@ -887,29 +966,64 @@ mod tests {
     fn the_theme_can_be_changed_while_disconnected() {
         let mut model = SettingsModel::default();
         model.set_status(ConnectionStatus::Disconnected("refused".into()));
-        assert!(theme_row(&model).enabled);
+        assert!(appearance(&model, ThemeId::default()).enabled);
         assert!(!log_row(&model).enabled);
+        assert_eq!(
+            model.choose(THEME_KEY, ThemeId::Graphite.id(), ThemeId::default()),
+            Some(SettingsChange::Theme(ThemeId::Graphite))
+        );
+        assert_eq!(model.notice(), None);
     }
 
     #[test]
     fn a_search_finds_the_theme() {
         let model = SettingsModel::fixture(LogLevel::Info);
-        let page = model.page("logging", "colours");
+        let page = page(&model, "logging", "colours");
         assert_eq!(page.rows.len(), 1);
         assert_eq!(page.rows[0].key, THEME_KEY);
         assert_eq!(page.rows[0].section, Some("Appearance"));
     }
 
+    /// A theme that could not be kept says so on its own page until one is
+    /// kept, apart from the daemon's writes.
     #[test]
-    fn a_theme_not_saved_says_so() {
+    fn a_theme_not_saved_says_so_until_one_is() {
         let mut model = SettingsModel::fixture(LogLevel::Info);
-        model.theme_not_saved("access denied");
-        assert_eq!(model.notice(), Some("Theme not saved: access denied"));
+        model.theme_saved(Err("access denied".into()));
+        let notice = |model: &SettingsModel, section| page(model, section, "").notice;
+        assert_eq!(
+            notice(&model, "appearance").as_deref(),
+            Some("Theme not saved: access denied")
+        );
+        assert_eq!(notice(&model, "logging"), None);
+        // A daemon write neither clears nor replaces it.
+        let (id, _) = choose_level(&mut model, LogLevel::Debug).unwrap();
+        model.write_outcome(id, CommandOutcome::Rejected("the file changed".into()));
+        assert_eq!(
+            notice(&model, "logging").as_deref(),
+            Some("Setting rejected: the file changed")
+        );
+        assert_eq!(model.theme_notice(), Some("Theme not saved: access denied"));
+        // The next theme kept clears it.
+        model.theme_saved(Ok(()));
+        assert_eq!(notice(&model, "appearance"), None);
+    }
+
+    /// Problems with `settings.json` show where its settings do, not on a
+    /// page of client preferences, which it does not hold.
+    #[test]
+    fn file_problems_stay_off_the_appearance_page() {
+        let model = SettingsModel::fixture_with(LogLevel::Info, |_| {}, vec!["broken".into()]);
+        assert_eq!(page(&model, "logging", "").problems, ["broken"]);
+        assert_eq!(
+            page(&model, "appearance", "").problems,
+            Vec::<String>::new()
+        );
     }
 
     #[test]
     fn an_unknown_section_shows_the_first() {
         let model = SettingsModel::fixture(LogLevel::Info);
-        assert_eq!(model.page("nope", "").title, SECTIONS[0].label);
+        assert_eq!(page(&model, "nope", "").title, SECTIONS[0].label);
     }
 }

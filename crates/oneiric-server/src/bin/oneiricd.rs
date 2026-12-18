@@ -113,36 +113,6 @@ impl Args {
     }
 }
 
-/// Whether this binary runs from an install root.
-fn installed() -> bool {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| oneiric_install::install_root_of(&exe))
-        .is_some()
-}
-
-/// The state directory when none is given: per-user for an installed
-/// build, `.dev` for a development build.
-fn default_state_dir() -> PathBuf {
-    if installed()
-        && let Some(dir) = oneiric_install::per_user_state_dir()
-    {
-        return dir;
-    }
-    PathBuf::from(".dev")
-}
-
-/// The config directory when none is given: per-user for an installed
-/// build, `.dev` for a development build.
-fn default_config_dir() -> PathBuf {
-    if installed()
-        && let Some(dir) = oneiric_install::per_user_config_dir()
-    {
-        return dir;
-    }
-    PathBuf::from(".dev")
-}
-
 /// Sets what the log shows as the settings change, unless `RUST_LOG`
 /// chose it.
 struct LogLevelControl {
@@ -286,7 +256,10 @@ fn main() -> ExitCode {
             };
         }
     };
-    let config_dir = args.config_dir.clone().unwrap_or_else(default_config_dir);
+    let config_dir = args
+        .config_dir
+        .clone()
+        .unwrap_or_else(oneiric_install::default_config_dir);
     // So it can be watched before there is a file; if this fails, watching
     // fails too and says so.
     let _ = std::fs::create_dir_all(&config_dir);
@@ -344,7 +317,9 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
         );
     }
     let trial = args.trial();
-    let state_dir = args.state_dir.unwrap_or_else(default_state_dir);
+    let state_dir = args
+        .state_dir
+        .unwrap_or_else(oneiric_install::default_state_dir);
     std::fs::create_dir_all(&state_dir)
         .with_context(|| format!("creating {}", state_dir.display()))?;
     let db = launch::state_db(&state_dir);

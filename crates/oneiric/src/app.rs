@@ -14,7 +14,7 @@ use gpui::{
 use gpui_component::Root;
 use oneiric_ui::elements::frame_root;
 use oneiric_ui::theme;
-use oneiric_ui::view_model::settings::SettingsModel;
+use oneiric_ui::view_model::settings::{SettingsChange, SettingsModel};
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, ThemeId, WorkspaceModel};
 use oneiric_ui::views::settings::{
     self, OpenSettings, SETTINGS_WINDOW, SETTINGS_WINDOW_MIN, SettingsEvent, SettingsView, TITLE,
@@ -97,11 +97,7 @@ impl AppView {
         } = connection;
         theme::set_theme(preferences.theme(), cx);
         let workspace = cx.new(|cx| WorkspaceView::new(WorkspaceModel::default(), window, cx));
-        let settings = cx.new(|_| {
-            let mut model = SettingsModel::default();
-            model.set_theme(preferences.theme());
-            model
-        });
+        let settings = cx.new(|_| SettingsModel::default());
         let subscriptions = vec![cx.subscribe_in(&workspace, window, Self::on_workspace_event)];
         let updates = cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = updates.recv().await {
@@ -223,32 +219,31 @@ impl AppView {
     }
 
     /// Apply `theme` to every window and keep it for the next start. It
-    /// applies even when it cannot be kept; the settings window says why.
+    /// applies even when it cannot be kept; the settings window says why
+    /// until a theme is kept. Saves run in order, so the last one's result
+    /// is the one shown.
     fn choose_theme(&mut self, theme: ThemeId, cx: &mut Context<Self>) {
         theme::set_theme(theme, cx);
-        self.settings.update(cx, |model, cx| {
-            model.set_theme(theme);
-            cx.notify();
-        });
         let save = match self.preferences.set_theme(theme) {
             Ok(save) => save,
-            Err(err) => return self.theme_not_saved(&err, cx),
+            Err(err) => return self.theme_saved(Err(err), cx),
         };
         let previous = self.saving.take();
         self.saving = Some(cx.spawn(async move |this, cx| {
             if let Some(previous) = previous {
                 previous.await;
             }
-            if let Err(err) = cx.background_spawn(async move { save.run() }).await {
-                let _ = this.update(cx, |this, cx| this.theme_not_saved(&err, cx));
-            }
+            let result = cx.background_spawn(async move { save.run() }).await;
+            let _ = this.update(cx, |this, cx| this.theme_saved(result, cx));
         }));
     }
 
-    fn theme_not_saved(&mut self, err: &SaveError, cx: &mut Context<Self>) {
-        tracing::warn!("theme not saved: {err}");
+    fn theme_saved(&mut self, result: Result<(), SaveError>, cx: &mut Context<Self>) {
+        if let Err(err) = &result {
+            tracing::warn!("theme not saved: {err}");
+        }
         self.settings.update(cx, |model, cx| {
-            model.theme_not_saved(&err.to_string());
+            model.theme_saved(result.map_err(|err| err.to_string()));
             cx.notify();
         });
     }
@@ -341,12 +336,12 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            SettingsEvent::Write { id, write } => {
+            SettingsEvent::Change(SettingsChange::Write { id, write }) => {
                 if let Err(reason) = self.commands.send_setting(*id, write.clone()) {
                     write_outcome(&self.settings, *id, CommandOutcome::NotSent(reason), cx);
                 }
             }
-            SettingsEvent::ChooseTheme(theme) => self.choose_theme(*theme, cx),
+            SettingsEvent::Change(SettingsChange::Theme(theme)) => self.choose_theme(*theme, cx),
             SettingsEvent::Close => self.close_settings(cx),
         }
     }

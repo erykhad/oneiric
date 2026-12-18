@@ -16,7 +16,6 @@
 //!   test window.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::prelude::*;
@@ -48,18 +47,18 @@ pub enum RunError {
 }
 
 /// Run the desktop app until its window closes: start the connection thread
-/// to `daemon`, read this app's preferences from `config_dir`
-/// ([`preferences::default_config_dir`] unless told otherwise), open the
-/// window with an [`AppView`] at its root, and call `on_window_open` once
-/// with the window and that view. Fails if the connection thread cannot
-/// start or the UI cannot initialise (then no window opens).
+/// to `daemon`, read this app's preferences from the config directory
+/// (`oneiric_install::default_config_dir`: the per-user one when installed,
+/// `.dev` in a development build), open the window with an [`AppView`] at
+/// its root, and call `on_window_open` once with the window and that view.
+/// Fails if the connection thread cannot start or the UI cannot initialise
+/// (then no window opens).
 pub fn run(
     daemon: String,
-    config_dir: PathBuf,
     on_window_open: impl FnOnce(&mut Window, Entity<AppView>, &mut App) + 'static,
 ) -> Result<(), RunError> {
     let connection = connection::start(daemon)?;
-    let preferences = preferences::Preferences::load(&config_dir);
+    let preferences = preferences::Preferences::load(&oneiric_install::default_config_dir());
     // The UI's init runs inside GPUI's event loop; its error comes out here.
     let init_error = Rc::new(RefCell::new(None));
     let init_error_in_loop = init_error.clone();

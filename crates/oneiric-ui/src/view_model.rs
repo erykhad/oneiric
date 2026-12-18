@@ -103,31 +103,28 @@ impl ThemeId {
         ThemeId::Delta,
     ];
 
+    /// Its name and id, one place for both.
+    fn spelling(self) -> (&'static str, &'static str) {
+        match self {
+            Self::CatppuccinFrappe => ("Catppuccin Frappé", "catppuccin-frappe"),
+            Self::CatppuccinMocha => ("Catppuccin Mocha", "catppuccin-mocha"),
+            Self::Graphite => ("Graphite", "graphite"),
+            Self::RosePine => ("Rosé Pine", "rose-pine"),
+            Self::Everforest => ("Everforest", "everforest"),
+            Self::TokyoNight => ("Tokyo Night", "tokyo-night"),
+            Self::Delta => ("Delta", "delta"),
+        }
+    }
+
     /// Its name, as people and the theme file call it.
     pub fn name(self) -> &'static str {
-        match self {
-            Self::CatppuccinFrappe => "Catppuccin Frappé",
-            Self::CatppuccinMocha => "Catppuccin Mocha",
-            Self::Graphite => "Graphite",
-            Self::RosePine => "Rosé Pine",
-            Self::Everforest => "Everforest",
-            Self::TokyoNight => "Tokyo Night",
-            Self::Delta => "Delta",
-        }
+        self.spelling().0
     }
 
     /// Its id, as files spell it: ASCII, so it never depends on how a name
     /// is accented.
     pub fn id(self) -> &'static str {
-        match self {
-            Self::CatppuccinFrappe => "catppuccin-frappe",
-            Self::CatppuccinMocha => "catppuccin-mocha",
-            Self::Graphite => "graphite",
-            Self::RosePine => "rose-pine",
-            Self::Everforest => "everforest",
-            Self::TokyoNight => "tokyo-night",
-            Self::Delta => "delta",
-        }
+        self.spelling().1
     }
 
     /// The theme whose [`id`](ThemeId::id) is `id`.

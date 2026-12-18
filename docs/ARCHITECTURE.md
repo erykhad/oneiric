@@ -313,16 +313,17 @@ editors complete, check and explain the file. The schema, with each
 setting's `x-oneiric-scope` (`machine` or `user`), is snapshot-tested like
 the protocol's.
 
-The desktop app's own preferences are not daemon settings (ADR 0006:
-appearance belongs to the client). Today that is the theme: the settings
-window's Appearance section chooses one of the bundled themes (the design
-canvas's palettes, all in `assets/themes/oneiric.json`), which
+The desktop app's client preferences are not settings (ADR 0006:
+appearance belongs to the client). Today there is one, the theme: the
+settings window's Appearance section chooses one of the bundled themes (the
+design canvas's palettes, all in `assets/themes/oneiric.json`), which
 `oneiric_ui::theme::set_theme` applies to every window at once. The app
-keeps it in `desktop.json` in its own config directory, which follows the
-daemon's rule (`--config-dir`: `%APPDATA%\oneiric` when installed, `.dev`
-in a development build), so it sits next to `settings.json`. Only the app
-reads and writes that file; a key it does not know is kept, and a file
-that does not parse is left for the person to fix, never overwritten.
+keeps it in `desktop.json` in the daemon's default config directory
+(`oneiric_install::default_config_dir`: `%APPDATA%\oneiric` when
+installed, `.dev` in a development build), so it sits next to
+`settings.json`. Only the app reads and writes that file; a key it does not
+know is kept, and a file that does not parse is left for the person to fix,
+never overwritten.
 
 ## Local only, for now
 

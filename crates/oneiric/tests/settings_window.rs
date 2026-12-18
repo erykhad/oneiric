@@ -168,53 +168,67 @@ fn preferences_file(daemon: &Daemon) -> std::path::PathBuf {
     daemon.settings_file().with_file_name(FILE_NAME)
 }
 
-#[gpui::test]
-fn choosing_a_theme_applies_it_and_keeps_it(cx: &mut TestAppContext) {
-    let daemon = Daemon::start();
-    let (app, cx) = open_root(cx, &daemon);
+/// Open the settings on Appearance and choose `theme` there.
+fn choose_theme(cx: &mut VisualTestContext, app: &gpui::Entity<AppView>, theme: ThemeId) {
     cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
-    let mut settings = settings_window(cx, &app);
+    let mut settings = settings_window(cx, app);
     click(
         &mut settings,
         leak(selector::settings_section("appearance")),
     );
     click(
         &mut settings,
-        leak(selector::settings_choice(
-            THEME_KEY,
-            ThemeId::TokyoNight.id(),
-        )),
+        leak(selector::settings_choice(THEME_KEY, theme.id())),
     );
+}
 
-    wait_for_app(cx, &app, "the theme", |app, cx| {
+#[gpui::test]
+fn choosing_a_theme_applies_it_and_keeps_it(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let (app, cx) = open_root(cx, &daemon);
+    choose_theme(cx, &app, ThemeId::TokyoNight);
+
+    wait_for_app(cx, &app, "the theme", |_, cx| {
         theme::active_theme(cx) == ThemeId::TokyoNight
-            && app.settings().read(cx).theme() == ThemeId::TokyoNight
     });
     cx.update(|_, cx| {
         let tokyo = theme::colors_of(ThemeId::TokyoNight, cx).background;
         assert_eq!(cx.colors().background, tokyo);
     });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let file = std::fs::read_to_string(preferences_file(&daemon)).unwrap_or_default();
-        if file.contains("\"tokyo-night\"") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "not kept: {file:?}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // The save runs on the app's executor: wait while it runs.
+    let file = preferences_file(&daemon);
+    wait_for_app(cx, &app, "the theme to be kept", |_, _| {
+        std::fs::read_to_string(&file).is_ok_and(|text| text.contains("\"tokyo-night\""))
+    });
+    cx.update(|_, cx| assert_eq!(app.read(cx).settings().read(cx).theme_notice(), None));
+}
+
+/// A preferences file the app cannot read is the person's to fix: the
+/// theme still applies, the window says why it was not kept, and the file
+/// is left as it was.
+#[gpui::test]
+fn a_theme_that_cannot_be_kept_still_applies_and_says_why(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let file = preferences_file(&daemon);
+    std::fs::write(&file, "{ broken").unwrap();
+    let (app, cx) = open_root(cx, &daemon);
+    choose_theme(cx, &app, ThemeId::Graphite);
+
+    wait_for_app(cx, &app, "the notice", |app, cx| {
+        theme::active_theme(cx) == ThemeId::Graphite
+            && app
+                .settings()
+                .read(cx)
+                .theme_notice()
+                .is_some_and(|notice| notice.contains("not valid JSON"))
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ broken");
 }
 
 #[gpui::test]
 fn the_app_starts_in_the_theme_it_kept(cx: &mut TestAppContext) {
     let daemon = Daemon::start();
     std::fs::write(preferences_file(&daemon), r#"{ "theme": "everforest" }"#).unwrap();
-    let (app, cx) = open_root(cx, &daemon);
-    cx.update(|_, cx| {
-        assert_eq!(theme::active_theme(cx), ThemeId::Everforest);
-        assert_eq!(
-            app.read(cx).settings().read(cx).theme(),
-            ThemeId::Everforest
-        );
-    });
+    let (_, cx) = open_root(cx, &daemon);
+    cx.update(|_, cx| assert_eq!(theme::active_theme(cx), ThemeId::Everforest));
 }

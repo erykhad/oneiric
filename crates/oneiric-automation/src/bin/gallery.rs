@@ -30,7 +30,7 @@ use gpui::{
 use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
 use oneiric_protocol::{ProjectId, ThreadId, WireProject};
-use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingsModel};
+use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingsChange, SettingsModel};
 use oneiric_ui::view_model::{
     CommandOutcome, ConnectionStatus, Group, Target, ThemeId, WorkspaceModel,
 };
@@ -146,7 +146,9 @@ fn settings_fixture(component: &str) -> Option<SettingsModel> {
                 |status| status.problems.push(problem.into()),
                 Vec::new(),
             );
-            if let Some((id, _)) = model.choose("log.level", "debug") {
+            if let Some(SettingsChange::Write { id, .. }) =
+                model.choose("log.level", "debug", ThemeId::default())
+            {
                 let rejected = CommandOutcome::Rejected(SETTINGS_CHANGED.into());
                 model.write_outcome(id, rejected);
             }
@@ -333,8 +335,7 @@ fn main() {
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }
-                        Component::Settings(mut model, query, section) => {
-                            model.set_theme(theme);
+                        Component::Settings(model, query, section) => {
                             let model = cx.new(|_| *model);
                             let view = cx.new(|cx| {
                                 let mut view = SettingsView::new(model, window, cx);

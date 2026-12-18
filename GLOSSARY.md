@@ -119,5 +119,12 @@
   leaves it.
 - **User setting**: a setting whose scope is `user`: a personal preference
   that may later sync between daemons.
-- **Client preference**: a per-device choice a client keeps itself (window
-  layout, font size, keybindings); not a setting.
+- **Client preference**: a per-device choice a client keeps itself (the
+  theme, window layout, font size, keybindings); not a setting. The desktop
+  app keeps its own in `desktop.json`, next to `settings.json`.
+- **Theme**: the design system's colour tokens in one palette, one of those
+  bundled with the desktop app (`ThemeId`: Catppuccin Frappé, the default,
+  and the design canvas's other palettes); every theme is dark. A client
+  preference.
+- **Appearance**: the settings window's section of client preferences
+  about how the app looks; today only the theme.

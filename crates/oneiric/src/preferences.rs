@@ -1,14 +1,14 @@
-//! This app's own preferences: what it keeps on this device apart from the
-//! daemon's settings, which only the daemon reads and writes (ADR 0006:
+//! This app's client preferences: what it keeps on this device apart from
+//! the daemon's settings, which only the daemon reads and writes (ADR 0006:
 //! appearance belongs to the client). Today that is the theme.
 //!
 //! They live in [`FILE_NAME`] in the app's config directory
-//! ([`default_config_dir`], or `--config-dir`), next to the daemon's
-//! `settings.json`. The file is JSON; a key this version does not know is
-//! kept when the file is written, so an older app never drops a newer one's
-//! preferences. A file that cannot be read or does not parse leaves every
-//! preference at its default and is never overwritten: a change is then
-//! applied but not kept, and says why.
+//! (`oneiric_install::default_config_dir`, the daemon's rule), next to the
+//! daemon's `settings.json`. The file is JSON; a key this version does not
+//! know is kept when the file is written, so an older app never drops a
+//! newer one's preferences. A file that cannot be read or does not parse
+//! leaves every preference at its default and is never overwritten: a
+//! change is then applied but not kept, and says why.
 
 use std::path::{Path, PathBuf};
 
@@ -17,21 +17,6 @@ use serde::{Deserialize, Serialize};
 
 /// The preferences file's name in the config directory.
 pub const FILE_NAME: &str = "desktop.json";
-
-/// The config directory when none is given: the per-user one for an
-/// installed build, `.dev` for a development build, as `oneiricd` decides
-/// for its `settings.json`. A development build so never reads or writes a
-/// real user's preferences.
-pub fn default_config_dir() -> PathBuf {
-    let installed = std::env::current_exe()
-        .ok()
-        .and_then(|exe| oneiric_install::install_root_of(&exe))
-        .is_some();
-    if installed && let Some(dir) = oneiric_install::per_user_config_dir() {
-        return dir;
-    }
-    PathBuf::from(".dev")
-}
 
 /// Why a change could not be kept.
 #[derive(Debug, thiserror::Error)]
