@@ -98,7 +98,12 @@ impl AppView {
         theme::set_theme(preferences.theme(), cx);
         let workspace = cx.new(|cx| WorkspaceView::new(WorkspaceModel::default(), window, cx));
         let settings = cx.new(|_| SettingsModel::default());
-        let subscriptions = vec![cx.subscribe_in(&workspace, window, Self::on_workspace_event)];
+        let subscriptions = vec![
+            cx.subscribe_in(&workspace, window, Self::on_workspace_event),
+            // Quitting waits for the last save (within GPUI's shutdown
+            // timeout), so a theme chosen just before is kept.
+            cx.on_app_quit(|this: &mut Self, _| finish(this.saving.take())),
+        ];
         let updates = cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = updates.recv().await {
                 let applied = this.update_in(cx, |this, window, cx| this.apply(update, window, cx));
@@ -115,6 +120,12 @@ impl AppView {
                 cx.defer(move |cx| {
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
                 });
+            }
+            // The window closed before the app quit: a save still running
+            // outlives this view, and quitting waits for it.
+            if let Some(saving) = this.saving.take() {
+                let mut saving = Some(saving);
+                cx.on_app_quit(move |_| finish(saving.take())).detach();
             }
         })
         .detach();
@@ -344,6 +355,13 @@ impl AppView {
             SettingsEvent::Change(SettingsChange::Theme(theme)) => self.choose_theme(*theme, cx),
             SettingsEvent::Close => self.close_settings(cx),
         }
+    }
+}
+
+/// A future that ends when `saving` has, for a quit handler.
+async fn finish(saving: Option<Task<()>>) {
+    if let Some(saving) = saving {
+        saving.await;
     }
 }
 

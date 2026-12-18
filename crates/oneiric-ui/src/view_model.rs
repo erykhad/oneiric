@@ -74,8 +74,9 @@ impl AgentKind {
 }
 
 /// One of the bundled themes: the design system's tokens in one palette.
-/// Adding one: a variant here, its entry in [`ThemeId::ALL`], and a theme
-/// of that [`name`](ThemeId::name) in the theme file.
+/// Adding one: a variant here, its row in [`THEMES`], and a theme of that
+/// [`name`](ThemeId::name) in the theme file (tests check the file and the
+/// order).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ThemeId {
     /// The design system's own palette.
@@ -90,46 +91,56 @@ pub enum ThemeId {
     Delta,
 }
 
-impl ThemeId {
-    /// Every theme, in the order the settings list them (so `theme as
-    /// usize` indexes it).
-    pub const ALL: [ThemeId; 7] = [
+/// Every theme with its name (as people and the theme file call it) and
+/// its id (as files spell it: ASCII, so it never depends on how a name is
+/// accented), in the order the settings list them and the variants are
+/// declared.
+const THEMES: [(ThemeId, &str, &str); 7] = [
+    (
         ThemeId::CatppuccinFrappe,
+        "Catppuccin Frappé",
+        "catppuccin-frappe",
+    ),
+    (
         ThemeId::CatppuccinMocha,
-        ThemeId::Graphite,
-        ThemeId::RosePine,
-        ThemeId::Everforest,
-        ThemeId::TokyoNight,
-        ThemeId::Delta,
-    ];
+        "Catppuccin Mocha",
+        "catppuccin-mocha",
+    ),
+    (ThemeId::Graphite, "Graphite", "graphite"),
+    (ThemeId::RosePine, "Rosé Pine", "rose-pine"),
+    (ThemeId::Everforest, "Everforest", "everforest"),
+    (ThemeId::TokyoNight, "Tokyo Night", "tokyo-night"),
+    (ThemeId::Delta, "Delta", "delta"),
+];
 
-    /// Its name and id, one place for both.
-    fn spelling(self) -> (&'static str, &'static str) {
-        match self {
-            Self::CatppuccinFrappe => ("Catppuccin Frappé", "catppuccin-frappe"),
-            Self::CatppuccinMocha => ("Catppuccin Mocha", "catppuccin-mocha"),
-            Self::Graphite => ("Graphite", "graphite"),
-            Self::RosePine => ("Rosé Pine", "rose-pine"),
-            Self::Everforest => ("Everforest", "everforest"),
-            Self::TokyoNight => ("Tokyo Night", "tokyo-night"),
-            Self::Delta => ("Delta", "delta"),
+impl ThemeId {
+    /// Every theme, in [`THEMES`] order (so `theme as usize` indexes it).
+    pub const ALL: [ThemeId; THEMES.len()] = {
+        let mut all = [ThemeId::CatppuccinFrappe; THEMES.len()];
+        let mut index = 0;
+        while index < THEMES.len() {
+            all[index] = THEMES[index].0;
+            index += 1;
         }
-    }
+        all
+    };
 
     /// Its name, as people and the theme file call it.
     pub fn name(self) -> &'static str {
-        self.spelling().0
+        THEMES[self as usize].1
     }
 
-    /// Its id, as files spell it: ASCII, so it never depends on how a name
-    /// is accented.
+    /// Its id, as files spell it.
     pub fn id(self) -> &'static str {
-        self.spelling().1
+        THEMES[self as usize].2
     }
 
     /// The theme whose [`id`](ThemeId::id) is `id`.
     pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|theme| theme.id() == id)
+        THEMES
+            .into_iter()
+            .find(|(_, _, spelled)| *spelled == id)
+            .map(|(theme, _, _)| theme)
     }
 }
 

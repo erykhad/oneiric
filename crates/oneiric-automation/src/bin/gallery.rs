@@ -30,7 +30,9 @@ use gpui::{
 use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
 use oneiric_protocol::{ProjectId, ThreadId, WireProject};
-use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingsChange, SettingsModel};
+use oneiric_ui::view_model::settings::{
+    ClientPreferences, SETTINGS_CHANGED, SectionId, SettingsChange, SettingsModel,
+};
 use oneiric_ui::view_model::{
     CommandOutcome, ConnectionStatus, Group, Target, ThemeId, WorkspaceModel,
 };
@@ -62,7 +64,7 @@ enum Component {
     Palette(Box<WorkspaceModel>),
     /// The settings window over a model, with text in its search box, on
     /// a section (`None`: the one it opens on).
-    Settings(Box<SettingsModel>, &'static str, Option<&'static str>),
+    Settings(Box<SettingsModel>, &'static str, Option<SectionId>),
     /// A preview function's sheet.
     Preview(PreviewFn),
 }
@@ -78,7 +80,7 @@ fn component(name: &str) -> Option<Component> {
         "settings-appearance" => Some(Component::Settings(
             Box::new(SettingsModel::fixture(LogLevel::Info)),
             "",
-            Some("appearance"),
+            Some(SectionId::Appearance),
         )),
         "settings"
         | "settings-modified"
@@ -147,7 +149,7 @@ fn settings_fixture(component: &str) -> Option<SettingsModel> {
                 Vec::new(),
             );
             if let Some(SettingsChange::Write { id, .. }) =
-                model.choose("log.level", "debug", ThemeId::default())
+                model.choose("log.level", "debug", ClientPreferences::default())
             {
                 let rejected = CommandOutcome::Rejected(SETTINGS_CHANGED.into());
                 model.write_outcome(id, rejected);

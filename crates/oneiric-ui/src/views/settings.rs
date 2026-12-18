@@ -24,7 +24,7 @@ use crate::theme::{
     RowHeight, StyledTypography as _, TextSize, active_theme, colors_of,
 };
 use crate::view_model::settings::{
-    ChoiceOption, Page, Row, RowControl, RowScope, SECTIONS, SectionItem, SettingsChange,
+    ChoiceOption, ClientPreferences, Page, Row, RowControl, SectionId, SectionItem, SettingsChange,
     SettingsModel, ThemeOption,
 };
 use crate::view_model::{CommandOutcome, SubmissionId};
@@ -86,7 +86,7 @@ const CONTENT_WIDTH: Pixels = px(720.);
 pub struct SettingsView {
     model: Entity<SettingsModel>,
     search: Entity<InputState>,
-    section: &'static str,
+    section: SectionId,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -113,7 +113,7 @@ impl SettingsView {
         Self {
             model,
             search,
-            section: SECTIONS.first().map_or("", |section| section.id),
+            section: SectionId::default(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
@@ -135,17 +135,18 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Show the section `id` (a [`SECTIONS`] id), clearing the search.
-    pub fn select(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Show the section `id`, clearing the search, as clicking it in the
+    /// sidebar does (for gallery fixtures, like [`Self::set_query`]).
+    pub fn select(&mut self, id: SectionId, window: &mut Window, cx: &mut Context<Self>) {
         self.section = id;
         self.set_query("", window, cx);
     }
 
     fn choose(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
-        let theme = active_theme(cx);
+        let current = client_preferences(cx);
         let change = self.model.update(cx, |model, cx| {
             cx.notify();
-            model.choose(key, value, theme)
+            model.choose(key, value, current)
         });
         if let Some(change) = change {
             cx.emit(SettingsEvent::Change(change));
@@ -153,10 +154,10 @@ impl SettingsView {
     }
 
     fn reset(&mut self, key: &str, cx: &mut Context<Self>) {
-        let theme = active_theme(cx);
+        let current = client_preferences(cx);
         let change = self.model.update(cx, |model, cx| {
             cx.notify();
-            model.reset(key, theme)
+            model.reset(key, current)
         });
         if let Some(change) = change {
             cx.emit(SettingsEvent::Change(change));
@@ -271,7 +272,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = item.id;
-        let selector = selector::settings_section(id);
+        let selector = selector::settings_section(id.as_str());
         div()
             .id(SharedString::from(selector.clone()))
             .h(RowHeight::Menu.height())
@@ -305,7 +306,7 @@ impl SettingsView {
             problems,
             notice,
             rows,
-        } = model.page(self.section, query, active_theme(cx));
+        } = model.page(self.section, query, client_preferences(cx));
         let header = div()
             .flex()
             .flex_col()
@@ -559,18 +560,13 @@ impl SettingsView {
 /// applies and whether it is modified, what it does, what outranks it, and
 /// its key.
 fn about(row: &Row, colors: &OneiricColors, cx: &App) -> impl IntoElement {
-    let scope_chip = match row.scope {
-        RowScope::Machine => Some("This machine"),
-        RowScope::ClientPreference => Some("This device"),
-        RowScope::User => None,
-    };
     let name = div()
         .flex()
         .flex_wrap()
         .items_center()
         .gap_2()
         .child(div().typography(TextSize::Ui, cx).child(row.title.clone()))
-        .when_some(scope_chip, |name, label| {
+        .when_some(row.scope.label(), |name, label| {
             name.child(chip(label, colors, cx))
         })
         .when(row.modified, |name| name.child(dot(colors.accent)));
@@ -733,6 +729,13 @@ fn theme_preview(theme: &OneiricColors) -> impl IntoElement {
                 .border_color(theme.border),
         )
         .child(div().flex_1().min_h_0().flex().child(sidebar).child(pane))
+}
+
+/// The client preferences in effect: the app holds them, not the model.
+fn client_preferences(cx: &App) -> ClientPreferences {
+    ClientPreferences {
+        theme: active_theme(cx),
+    }
 }
 
 fn dot(color: Hsla) -> impl IntoElement {

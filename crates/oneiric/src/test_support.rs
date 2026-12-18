@@ -83,9 +83,9 @@ pub fn open_app<'a>(
     (view, cx)
 }
 
-/// [`open_app`], returning the root view itself. The app keeps its
-/// preferences next to the daemon's `settings.json`, as an installed app
-/// does.
+/// [`open_app`], returning the root view itself. The app keeps its client
+/// preferences in the daemon's temporary config directory, so a test never
+/// touches a real one.
 pub fn open_root<'a>(
     cx: &'a mut TestAppContext,
     daemon: &Daemon,

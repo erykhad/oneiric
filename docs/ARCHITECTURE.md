@@ -32,7 +32,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
-| `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's own preferences (`desktop.json`) | Hold logic a view-model could, or anything dev-only |
+| `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries | Be depended on by anything that ships |
 | `oneiric-process` | Spawning, waiting for and killing processes | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
@@ -318,12 +318,13 @@ appearance belongs to the client). Today there is one, the theme: the
 settings window's Appearance section chooses one of the bundled themes (the
 design canvas's palettes, all in `assets/themes/oneiric.json`), which
 `oneiric_ui::theme::set_theme` applies to every window at once. The app
-keeps it in `desktop.json` in the daemon's default config directory
-(`oneiric_install::default_config_dir`: `%APPDATA%\oneiric` when
-installed, `.dev` in a development build), so it sits next to
-`settings.json`. Only the app reads and writes that file; a key it does not
-know is kept, and a file that does not parse is left for the person to fix,
-never overwritten.
+keeps it in `desktop.json` in the per-user config directory that stays on
+the machine (`oneiric_install::default_local_config_dir`:
+`%LOCALAPPDATA%\oneiric` when installed, `.dev` in a development build),
+not with `settings.json`, which may roam. Only the app reads and writes that
+file; a key it does not know is kept, and a file that does not parse is left
+for the person to fix, never overwritten. A save still running when the app
+quits, or when its window closes first, is waited for.
 
 ## Local only, for now
 

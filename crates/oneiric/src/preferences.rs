@@ -2,9 +2,10 @@
 //! the daemon's settings, which only the daemon reads and writes (ADR 0006:
 //! appearance belongs to the client). Today that is the theme.
 //!
-//! They live in [`FILE_NAME`] in the app's config directory
-//! (`oneiric_install::default_config_dir`, the daemon's rule), next to the
-//! daemon's `settings.json`. The file is JSON; a key this version does not
+//! They live in [`FILE_NAME`] in the app's local config directory
+//! (`oneiric_install::default_local_config_dir`: `%LOCALAPPDATA%\oneiric`
+//! when installed, so a roaming profile does not carry them to another
+//! machine, and `.dev` in a development build). The file is JSON; a key this version does not
 //! know is kept when the file is written, so an older app never drops a
 //! newer one's preferences. A file that cannot be read or does not parse
 //! leaves every preference at its default and is never overwritten: a
@@ -15,7 +16,7 @@ use std::path::{Path, PathBuf};
 use oneiric_ui::view_model::ThemeId;
 use serde::{Deserialize, Serialize};
 
-/// The preferences file's name in the config directory.
+/// The preferences file's name in the local config directory.
 pub const FILE_NAME: &str = "desktop.json";
 
 /// Why a change could not be kept.
@@ -29,9 +30,9 @@ pub enum SaveError {
     Write(#[from] std::io::Error),
 }
 
-/// The file's contents.
+/// What [`FILE_NAME`] holds.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-struct File {
+struct PreferencesFile {
     /// A [`ThemeId::id`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     theme: Option<String>,
@@ -43,8 +44,8 @@ struct File {
 /// What became of reading the file at start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Loaded {
-    /// Read (or missing, which is the same as empty).
-    Read,
+    /// Read, or missing (which reads as empty): it can be written.
+    Usable,
     Unreadable,
     Invalid,
 }
@@ -53,7 +54,7 @@ enum Loaded {
 #[derive(Debug)]
 pub struct Preferences {
     path: PathBuf,
-    file: File,
+    file: PreferencesFile,
     loaded: Loaded,
 }
 
@@ -82,19 +83,19 @@ impl Preferences {
     pub fn load(dir: &Path) -> Self {
         let path = dir.join(FILE_NAME);
         let (file, loaded) = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<File>(&bytes) {
-                Ok(file) => (file, Loaded::Read),
+            Ok(bytes) => match serde_json::from_slice::<PreferencesFile>(&bytes) {
+                Ok(file) => (file, Loaded::Usable),
                 Err(err) => {
                     tracing::warn!(path = %path.display(), "ignoring {FILE_NAME}: {err}");
-                    (File::default(), Loaded::Invalid)
+                    (PreferencesFile::default(), Loaded::Invalid)
                 }
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                (File::default(), Loaded::Read)
+                (PreferencesFile::default(), Loaded::Usable)
             }
             Err(err) => {
                 tracing::warn!(path = %path.display(), "cannot read {FILE_NAME}: {err}");
-                (File::default(), Loaded::Unreadable)
+                (PreferencesFile::default(), Loaded::Unreadable)
             }
         };
         if let Some(id) = &file.theme
@@ -121,7 +122,7 @@ impl Preferences {
     /// kept by removing the key, so a later default applies.
     pub fn set_theme(&mut self, theme: ThemeId) -> Result<Save, SaveError> {
         match self.loaded {
-            Loaded::Read => {}
+            Loaded::Usable => {}
             Loaded::Unreadable => return Err(SaveError::Unreadable),
             Loaded::Invalid => return Err(SaveError::Invalid),
         }
@@ -140,6 +141,11 @@ impl Preferences {
 mod tests {
     use super::*;
 
+    /// Choose `theme` and keep it, or panic.
+    fn keep(preferences: &mut Preferences, theme: ThemeId) {
+        preferences.set_theme(theme).unwrap().run().unwrap();
+    }
+
     fn written(dir: &Path) -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(dir.join(FILE_NAME)).unwrap()).unwrap()
     }
@@ -154,11 +160,7 @@ mod tests {
     fn a_chosen_theme_is_kept_for_the_next_start() {
         let dir = tempfile::tempdir().unwrap();
         let mut preferences = Preferences::load(dir.path());
-        preferences
-            .set_theme(ThemeId::RosePine)
-            .unwrap()
-            .run()
-            .unwrap();
+        keep(&mut preferences, ThemeId::RosePine);
         assert_eq!(preferences.theme(), ThemeId::RosePine);
         assert_eq!(written(dir.path())["theme"], "rose-pine");
         assert_eq!(Preferences::load(dir.path()).theme(), ThemeId::RosePine);
@@ -169,11 +171,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(FILE_NAME), r#"{"theme":"graphite"}"#).unwrap();
         let mut preferences = Preferences::load(dir.path());
-        preferences
-            .set_theme(ThemeId::default())
-            .unwrap()
-            .run()
-            .unwrap();
+        keep(&mut preferences, ThemeId::default());
         assert_eq!(written(dir.path()), serde_json::json!({}));
     }
 
@@ -186,11 +184,7 @@ mod tests {
         )
         .unwrap();
         let mut preferences = Preferences::load(dir.path());
-        preferences
-            .set_theme(ThemeId::Everforest)
-            .unwrap()
-            .run()
-            .unwrap();
+        keep(&mut preferences, ThemeId::Everforest);
         assert_eq!(
             written(dir.path()),
             serde_json::json!({"theme": "everforest", "font_size": 15})
@@ -222,11 +216,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let nested = dir.path().join("oneiric");
         let mut preferences = Preferences::load(&nested);
-        preferences
-            .set_theme(ThemeId::TokyoNight)
-            .unwrap()
-            .run()
-            .unwrap();
+        keep(&mut preferences, ThemeId::TokyoNight);
         assert_eq!(written(&nested)["theme"], "tokyo-night");
     }
 }

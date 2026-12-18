@@ -121,7 +121,8 @@
   that may later sync between daemons.
 - **Client preference**: a per-device choice a client keeps itself (the
   theme, window layout, font size, keybindings); not a setting. The desktop
-  app keeps its own in `desktop.json`, next to `settings.json`.
+  app keeps its own in `desktop.json`, in the per-user config directory
+  that stays on the machine.
 - **Theme**: the design system's colour tokens in one palette, one of those
   bundled with the desktop app (`ThemeId`: Catppuccin Frappé, the default,
   and the design canvas's other palettes); every theme is dark. A client

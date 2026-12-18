@@ -6,8 +6,8 @@
 //! state; the trial handshake, in [`trial`]; how to write a file atomically)
 //! but none of the updater's network, archive or signature code. They live
 //! here so `oneiric-server` does not depend on `oneiric-update`. The
-//! desktop app takes its config directory from here too, by the daemon's
-//! rule ([`default_config_dir`]).
+//! desktop app takes its own directory from here too, by the daemon's rule
+//! ([`default_local_config_dir`]).
 
 pub mod custody;
 pub mod fs;
@@ -64,6 +64,20 @@ pub fn per_user_config_dir() -> Option<PathBuf> {
     dirs::config_dir().map(|base| base.join("oneiric"))
 }
 
+/// Where an installed desktop app keeps its client preferences: the
+/// per-user config directory that stays on this machine, since they belong
+/// to the device (see `docs/adr/0006-settings.md`).
+///
+/// - Windows: `%LOCALAPPDATA%\oneiric` (Local AppData: a roaming profile
+///   does not carry it to other machines)
+/// - macOS: `~/Library/Application Support/oneiric`
+/// - elsewhere: `$XDG_CONFIG_HOME/oneiric` or `~/.config/oneiric`
+///
+/// `None` if the system names no such directory.
+pub fn per_user_local_config_dir() -> Option<PathBuf> {
+    dirs::config_local_dir().map(|base| base.join("oneiric"))
+}
+
 /// Where a development build keeps its state and config: `.dev`, relative
 /// to the working directory, so it never reads or writes a real user's
 /// files.
@@ -88,6 +102,13 @@ pub fn default_state_dir() -> PathBuf {
 /// `settings.json` there and the desktop app its own preferences.
 pub fn default_config_dir() -> PathBuf {
     installed_or_dev(per_user_config_dir)
+}
+
+/// The desktop app's directory for its client preferences when none is
+/// given: [`per_user_local_config_dir`] for an installed build, [`DEV_DIR`]
+/// for a development build.
+pub fn default_local_config_dir() -> PathBuf {
+    installed_or_dev(per_user_local_config_dir)
 }
 
 fn installed_or_dev(per_user: fn() -> Option<PathBuf>) -> PathBuf {
@@ -132,6 +153,7 @@ mod tests {
         assert!(!running_installed());
         assert_eq!(default_state_dir(), PathBuf::from(DEV_DIR));
         assert_eq!(default_config_dir(), PathBuf::from(DEV_DIR));
+        assert_eq!(default_local_config_dir(), PathBuf::from(DEV_DIR));
     }
 
     #[test]
