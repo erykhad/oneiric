@@ -1,13 +1,22 @@
-//! Tests only: play a recording from `fixtures/claude-code/` as the
-//! `claude` at the other end of a [`Transport`]. Its `out` lines are fed
-//! in order; at each `in` line it waits for the session to write that line
-//! and compares the two as JSON.
+//! Play a recording from `fixtures/claude-code/` as the `claude` at the
+//! other end of a [`Transport`]. Its `out` lines are fed in order; at each
+//! `in` line the player waits for the session to write a line.
 //!
-//! Private to this crate's tests for now. When another crate needs it (the
-//! engine's provider executor), it moves behind `test-support` or into
-//! `oneiric-provider-replay` (ADR 0008).
+//! - [`play`] (this crate's tests) compares each line the session writes
+//!   with the recorded one, as JSON, and stops at the first difference.
+//! - [`play_leniently`] (also behind `test-support`, for
+//!   [`crate::testing::FakeClaude`]) waits for a line of the recorded kind,
+//!   answers requests the recording does not have, and gives the session's
+//!   own request ids to the recorded answers, so a host that words its
+//!   messages differently, or asks for more, still gets the recording.
 
+// Test helpers: a recording that is missing or not JSON is a broken
+// fixture, and failing the test at once is the point.
+#![allow(clippy::unwrap_used)]
+
+use std::collections::HashMap;
 use std::path::PathBuf;
+#[cfg(test)]
 use std::time::Duration;
 
 use serde_json::Value;
@@ -16,6 +25,7 @@ use tokio::task::JoinHandle;
 use crate::transport::Transport;
 
 /// How long the player waits for the session's next line.
+#[cfg(test)]
 const WAIT: Duration = Duration::from_secs(5);
 
 /// One line of a recording the player acts on.
@@ -51,6 +61,7 @@ pub(crate) fn load(version: &str, name: &str, process: usize) -> Vec<Step> {
 }
 
 /// How many processes recording `name` holds.
+#[cfg(test)]
 pub(crate) fn processes(version: &str, name: &str) -> usize {
     let text = std::fs::read_to_string(dir(version).join(format!("{name}.jsonl"))).unwrap();
     text.lines()
@@ -59,6 +70,7 @@ pub(crate) fn processes(version: &str, name: &str) -> usize {
 }
 
 /// The names of every recording of CLI `version`.
+#[cfg(test)]
 pub(crate) fn recordings(version: &str) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir(version))
         .unwrap()
@@ -78,6 +90,7 @@ fn dir(version: &str) -> PathBuf {
 }
 
 /// What the player saw.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct Report {
     /// `in` lines the session wrote as recorded.
@@ -90,6 +103,7 @@ pub(crate) struct Report {
 }
 
 /// Play `steps` against the returned transport end.
+#[cfg(test)]
 pub(crate) fn play(steps: Vec<Step>) -> (Transport, JoinHandle<Report>) {
     let (session_end, mut claude) = Transport::pair();
     let player = tokio::spawn(async move {
@@ -121,4 +135,96 @@ pub(crate) fn play(steps: Vec<Step>) -> (Transport, JoinHandle<Report>) {
         report
     });
     (session_end, player)
+}
+
+/// Play `steps` leniently against the returned transport end (see the
+/// module's documentation), then answer the session's requests until it
+/// closes its end. Returns the lines the session wrote.
+pub(crate) fn play_leniently(steps: Vec<Step>) -> (Transport, JoinHandle<Vec<Value>>) {
+    let (session_end, mut claude) = Transport::pair();
+    let player = tokio::spawn(async move {
+        let mut written = Vec::new();
+        // Recorded request ids of the session's requests, and the ids the
+        // session gave them.
+        let mut ids: HashMap<String, String> = HashMap::new();
+        for step in steps {
+            match step {
+                Step::Out(line) => {
+                    let line = with_session_ids(line, &ids);
+                    if claude.outgoing.send(line).is_err() {
+                        return written;
+                    }
+                }
+                Step::In(expected) => loop {
+                    let Some(line) = claude.incoming.recv().await else {
+                        return written;
+                    };
+                    let line: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                    written.push(line.clone());
+                    if same_kind(&line, &expected) {
+                        if let (Some(recorded), Some(given)) =
+                            (expected["request_id"].as_str(), line["request_id"].as_str())
+                        {
+                            ids.insert(recorded.to_owned(), given.to_owned());
+                        }
+                        break;
+                    }
+                    answer_unrecorded(&claude, &line);
+                },
+            }
+        }
+        // The recording is over; stay until the session closes its end.
+        while let Some(line) = claude.incoming.recv().await {
+            let line: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            answer_unrecorded(&claude, &line);
+            written.push(line);
+        }
+        written
+    });
+    (session_end, player)
+}
+
+/// Whether the session's `line` is the kind of line the recording has
+/// next: the same type, and for a request the same subtype, for an answer
+/// the same request.
+fn same_kind(line: &Value, expected: &Value) -> bool {
+    line["type"] == expected["type"]
+        && match expected["type"].as_str() {
+            Some("control_request") => line["request"]["subtype"] == expected["request"]["subtype"],
+            Some("control_response") => {
+                line["response"]["request_id"] == expected["response"]["request_id"]
+            }
+            _ => true,
+        }
+}
+
+/// Answer a request of the session's that the recording does not have
+/// (`set_permission_mode`, an interrupt after the end): a success.
+fn answer_unrecorded(claude: &Transport, line: &Value) {
+    if line["type"] == "control_request" {
+        let answer = serde_json::json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": line["request_id"], "response": {}}});
+        let _ = claude.outgoing.send(answer.to_string());
+    }
+}
+
+/// A recorded answer to one of the session's requests, under the id the
+/// session gave it.
+fn with_session_ids(line: String, ids: &HashMap<String, String>) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(&line) else {
+        return line;
+    };
+    if value["type"] != "control_response" {
+        return line;
+    }
+    let given = value["response"]["request_id"]
+        .as_str()
+        .and_then(|recorded| ids.get(recorded));
+    match given {
+        Some(given) => {
+            value["response"]["request_id"] = Value::String(given.clone());
+            value.to_string()
+        }
+        None => line,
+    }
 }

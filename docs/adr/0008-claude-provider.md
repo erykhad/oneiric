@@ -192,3 +192,12 @@ worktree. Zed falls back to the home folder when a thread has no project
   until ADR 0006's folder trust is decided.
 - Nothing needs Node: the native installer ships `claude.exe`, and the
   daemon spawns nothing else for Claude.
+- Where the pieces landed with turns (2026-12-19): the provider's executor
+  is in `oneiric-server` (`ClaudeExecutor`), since only it may depend on
+  the engine, and maps the adapter's `RunEvent`s to commands; the adapter
+  stays free of the engine and the core. One effect, `RunTurn`, both
+  starts a thread's process and hands later messages to it. Until
+  approvals exist, every `can_use_tool` is denied with a message saying
+  so, and recorded. The replay of the recordings is behind
+  `oneiric-provider-claude`'s `test-support` until a second provider
+  needs `oneiric-provider-replay`.

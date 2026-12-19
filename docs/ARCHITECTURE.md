@@ -28,27 +28,27 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-protocol` | Wire messages, `PROTOCOL_VERSION`, JSON Schema | Contain behaviour or depend on the domain (`oneiric-core`) |
 | `oneiric-store` | The SQLite event log and its outbox, their on-disk formats (pinned by tests) and every SQL statement, including snapshot and restore under the database lock | Know about the network or updates |
 | `oneiric-engine` | The orchestrator thread; command ordering; publishing; the effect worker and the `Executor` interface real executors implement; each client's resume stream (where it starts, what it missed, live changes) | Open sockets, depend on UI |
-| `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the `oneiricd` binary; `TestDaemon` behind `test-support` | Decide anything itself |
+| `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the Claude provider's executor (`ClaudeExecutor`: runs `Effect::RunTurn` on a thread's `claude`, the one mapping between adapter events and commands); the `oneiricd` binary and its graceful shutdown; `TestDaemon` (optionally on a fake `claude`) behind `test-support` | Decide anything itself |
 | `oneiric-settings` | The daemon's `settings.json`: reading it as JSONC into `oneiric_protocol::settings::Settings`, a default for whatever it cannot use, and a problem for each; watching it and keeping the last good settings when a change leaves it unusable; writing one setting while keeping the rest of the file (ADR 0006) | Know about the protocol's messages or the engine |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries; `record-claude`, which records the real Claude Code CLI's protocol into `fixtures/claude-code/` | Be depended on by anything that ships |
-| `oneiric-provider-claude` | The Claude adapter's core (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, and the monitor that keeps the plan usage up to date while clients watch it | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, or be depended on by clients |
+| `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, the denial that stands in for approvals, and `RunEvent`s, its canonical events); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
 | `oneiric-process` | Spawning, waiting for and killing processes; agent processes as process trees (piped stdio, a Windows job object or a Unix process group, killed whole on stop or drop); resolving a program on `PATH`, refusing `.cmd`/`.bat` | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater (and the desktop app, for its config directory): the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
 
 Planned next, each arriving with the slice that needs it: `oneiric-provider`
-(the provider trait, canonical provider events and capabilities, shaped by
-its first caller, an `Executor` for the engine's effect worker; it comes
-with turns, when `oneiric-provider-claude` gets a caller beyond the usage
-probe),
+(the provider trait and capabilities shared by several adapters; it comes
+with the second provider. With one, the canonical events are
+`oneiric-provider-claude`'s `RunEvent`s, and the executor lives in
+`oneiric-server`, since only it may depend on the engine),
 `oneiric-provider-replay` (a fake provider playing back golden
-transcripts, such as Claude's per CLI version in
-`fixtures/claude-code/<version>/`, for tests; until another crate needs
-it, the replay is private to `oneiric-provider-claude`'s tests),
+transcripts for every provider; until a second provider needs it, the
+replay of Claude's per CLI version in `fixtures/claude-code/<version>/` is
+`oneiric-provider-claude`'s, behind `test-support`),
 `oneiric-provider-acp` (ACP
 client adapter, for other agents), `oneiric-git` (git CLI, worktrees,
 hidden-ref checkpoints), `oneiric-pty` (PTY and scrollback, its processes
@@ -102,6 +102,76 @@ last. Why, and what T3 Code, Zed and Orca do: `docs/adr/0005-projects-and-thread
 A thread's provider will run in its working folder: its project's root, or
 the user's home folder for a thread in no project, as in Zed
 (`docs/adr/0008-claude-provider.md`).
+
+## Turns
+
+A thread runs turns on its provider, Claude, one at a time (ADR 0008):
+
+1. A client sends `send_message { thread_id, text }`. `decide` refuses it
+   while the thread runs a turn (queueing mid-turn comes later) or when it
+   is only whitespace; otherwise it commits `TurnStarted` (turn number,
+   the text as typed) and asks for `Effect::RunTurn`: the turn, its text,
+   the working folder (the project's root, or the home folder for a thread
+   in no project) and the provider session to resume, if the thread has
+   one. The thread's row now says `status: running`.
+2. The engine starts the effect through `oneiric_server::ClaudeExecutor`.
+   If the thread's `claude` is running, the executor hands it the message
+   and the effect ends at once. If not, the effect starts one
+   (`oneiric_provider_claude::Run`, through a `Launcher`: the user's own
+   `claude`, found and version-checked at every start) and owns it until
+   it stops. Whether a process runs is the executor's to know, not the
+   log's, so one effect covers both, and no decision can race the
+   executor stopping an idle process.
+3. The run spawns `claude` with the base flags plus
+   `--include-partial-messages --permission-prompt-tool stdio`, one
+   `--settings` JSON object (empty for now; a later slice adds
+   `autoContinueAtUsageLimit` to it) and `--resume <session id>` when
+   there is one, then sends `initialize` and `set_permission_mode
+   default` (supervised) before writing the message. A `claude` that
+   cannot start fails the turn, with why.
+4. What `claude` writes becomes `RunEvent`s and then commands, reported
+   through the effect: the provider session (`RecordProviderSession`), a
+   usage-limit wait (`system/api_retry` with `usage_limit`:
+   `WaitForUsageLimit`, the row's `status: waiting_for_usage_limit` with
+   `resets_at_ms`, until the next reply clears it), a denied tool call,
+   and the turn's end (`EndTurn`): completed, failed, interrupted, or
+   usage-limited (an error `result` after an `assistant` message with
+   `error: "rate_limit"` whose text starts with one of the Agent SDK's
+   `USAGE_LIMIT_ERROR_PREFIXES`). A turn ends when `claude` reports
+   `session_state_changed: idle` (it sends that only with
+   `CLAUDE_CODE_SDK_READS_SESSION_STATE=1`, which the adapter sets), not at
+   its first `result`: a background subagent can make `claude` go on after
+   one. The log keeps the user's text, the outcome, the last result's text
+   and the turn's usage (tokens, and its cost from
+   `model_usage_since_last_result`); streamed deltas are not kept. A turn
+   `claude` begins by itself (going on with a finished background task)
+   is recorded as one with no text.
+5. When the turn has ended and no background task runs, `claude` is idle.
+   After `IDLE_STOP_AFTER` (10 minutes) idle, the executor stops it
+   (close stdin, a grace period, then the process tree is killed) and its
+   effect ends; the next message starts a new one with `--resume`. A
+   `claude` that exits mid-turn fails the turn.
+
+**Approvals are a later slice.** Until then every `can_use_tool` request
+is answered at once with a denial ("oneiric can't ask for approval
+yet…"), recorded as `ToolCallDenied`, so a turn never hangs; in the
+supervised mode that means Claude can read and run read-only commands
+but not edit or run anything else.
+
+**Restarts.** A `claude` dies with the daemon, so a `RunTurn` effect a
+previous run left pending is reported interrupted at start (ADR 0009),
+and `decide` ends the thread's running turn as interrupted. The turn is
+not run again (whether to, with `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`,
+is a product decision still open); the next message resumes the session.
+
+**Shutdown.** `oneiricd` stops on Ctrl+C, the console closing, a logoff
+or a system shutdown (SIGTERM on Unix): it stops serving, then
+`EngineHandle::shutdown` tells every running effect. The executor
+interrupts a running turn (the `interrupt` control request) and gives it
+5 s to end, records it interrupted if it did not, closes `claude`'s stdin
+and gives it 5 s to exit before killing its tree, within the engine's
+10 s grace period. Windows ends a process soon after the console closes,
+so what does not finish then is reported interrupted at the next start.
 
 ## The desktop app, end to end
 
@@ -581,9 +651,8 @@ events and UI that show it, come in a later slice.
 
 Pairing, per-install tokens and scoped auth (the daemon must stay on 127.0.0.1
 until they exist),
-real effects (the outbox and effect worker exist; the first effect comes
-with the provider), a graceful shutdown of `oneiricd` that gives effects
-their grace period, persisted projections, provider turns, git,
+approvals (tool calls are denied until then), queueing a message while a
+turn runs, a transcript view, persisted projections, git,
 terminals, and auto-starting the daemon from the desktop app. Transcripts,
 when they come, are fetched per thread and paged backwards with a cursor
 (the latest page first), not sent whole like the snapshot.

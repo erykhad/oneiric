@@ -215,6 +215,27 @@ expression: json_schema()
               "thread_id"
             ],
             "type": "object"
+          },
+          {
+            "description": "Send `text` to the thread's agent, starting a turn: its row's\n`status` goes to `running` and back to `idle` when the turn ends.\nSent as typed; one with nothing but whitespace is rejected, and so\nis one sent while the thread is running a turn.",
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "send_message",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id",
+              "text"
+            ],
+            "type": "object"
           }
         ]
       }
@@ -569,6 +590,10 @@ expression: json_schema()
             ],
             "description": "The project the thread belongs to; `null` for none."
           },
+          "status": {
+            "$ref": "#/$defs/WireThreadStatus",
+            "description": "What it is doing; left out while it is idle."
+          },
           "thread_id": {
             "$ref": "#/$defs/ThreadId"
           },
@@ -582,6 +607,58 @@ expression: json_schema()
           "created_at_ms"
         ],
         "type": "object"
+      },
+      "WireThreadStatus": {
+        "description": "What a thread is doing.",
+        "oneOf": [
+          {
+            "description": "No turn is running.",
+            "properties": {
+              "state": {
+                "const": "idle",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A turn is running.",
+            "properties": {
+              "state": {
+                "const": "running",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A turn is running and waiting for a plan's usage limit to reset,\nat `resets_at_ms` (milliseconds since the Unix epoch) if known; the\nagent goes on by itself then.",
+            "properties": {
+              "resets_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "state": {
+                "const": "waiting_for_usage_limit",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "WireUsage": {
         "description": "One provider's plan usage, as last known.",

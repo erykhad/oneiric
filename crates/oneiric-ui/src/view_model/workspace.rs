@@ -1263,6 +1263,7 @@ mod tests {
             title: title.into(),
             created_at_ms: 0,
             archived_at_ms: None,
+            status: Default::default(),
         }
     }
 

@@ -17,6 +17,12 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
+[features]
+# A fake claude that plays recordings (testing::FakeClaude), for other
+# crates' tests. Enable it only from [dev-dependencies] or another crate's
+# test-support feature, never in a shipped build.
+test-support = []
+
 [lints]
 workspace = true
 

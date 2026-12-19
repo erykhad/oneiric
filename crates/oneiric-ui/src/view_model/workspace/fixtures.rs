@@ -26,6 +26,7 @@ impl WorkspaceModel {
                 title: format!("Thread {id}: refactor the session state machine"),
                 created_at_ms: minutes_ago(id * 7),
                 archived_at_ms: None,
+                status: Default::default(),
             })
             .collect();
         model.show_snapshot(&[], &threads);
@@ -51,6 +52,7 @@ impl WorkspaceModel {
             title: title.into(),
             created_at_ms: minutes_ago(minutes),
             archived_at_ms: None,
+            status: Default::default(),
         };
         model.show_snapshot(
             &[
@@ -92,6 +94,7 @@ impl WorkspaceModel {
             title: "Try a webview shell".into(),
             created_at_ms: minutes_ago(12 * 24 * 60),
             archived_at_ms: None,
+            status: Default::default(),
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(3),
@@ -99,6 +102,7 @@ impl WorkspaceModel {
             title: "Draft release notes".into(),
             created_at_ms: minutes_ago(4),
             archived_at_ms: Some(1),
+            status: Default::default(),
         });
         model.toggle_archived();
         model

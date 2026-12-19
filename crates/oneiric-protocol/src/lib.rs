@@ -33,6 +33,10 @@
 //! [`ServerMessage::Welcome`] with `reset: true` and sends a snapshot;
 //! the client must discard what it had.
 //!
+//! A thread runs turns on its agent: [`WireCommand::SendMessage`] starts
+//! one, and the thread's row says what it is doing
+//! ([`WireThread::status`]) as it changes.
+//!
 //! Every command gets exactly one reply on the connection that sent it:
 //! [`ServerMessage::Accepted`], [`ServerMessage::Rejected`] or
 //! [`ServerMessage::Failed`]. If the daemon cannot tell whether a command
@@ -255,6 +259,14 @@ pub enum WireCommand {
     DeleteThread {
         thread_id: ThreadId,
     },
+    /// Send `text` to the thread's agent, starting a turn: its row's
+    /// `status` goes to `running` and back to `idle` when the turn ends.
+    /// Sent as typed; one with nothing but whitespace is rejected, and so
+    /// is one sent while the thread is running a turn.
+    SendMessage {
+        thread_id: ThreadId,
+        text: String,
+    },
 }
 
 /// A project's id on the wire: a bare number, allocated by the daemon,
@@ -329,6 +341,30 @@ pub struct WireThread {
     /// When it was archived; `null` while it is not.
     #[serde(default)]
     pub archived_at_ms: Option<u64>,
+    /// What it is doing; left out while it is idle.
+    #[serde(default, skip_serializing_if = "WireThreadStatus::is_idle")]
+    pub status: WireThreadStatus,
+}
+
+/// What a thread is doing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WireThreadStatus {
+    /// No turn is running.
+    #[default]
+    Idle,
+    /// A turn is running.
+    Running,
+    /// A turn is running and waiting for a plan's usage limit to reset,
+    /// at `resets_at_ms` (milliseconds since the Unix epoch) if known; the
+    /// agent goes on by itself then.
+    WaitingForUsageLimit { resets_at_ms: Option<u64> },
+}
+
+impl WireThreadStatus {
+    pub fn is_idle(&self) -> bool {
+        *self == Self::Idle
+    }
 }
 
 /// JSON Schema for both message directions, the contract for non-Rust clients.
@@ -380,6 +416,50 @@ mod tests {
         assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
     }
 
+    /// A message to a thread names it and carries the text as typed.
+    #[test]
+    fn send_message_wire_format() {
+        let command = WireCommand::SendMessage {
+            thread_id: ThreadId::new(7),
+            text: " hi\n".into(),
+        };
+        let json = r#"{"type":"send_message","thread_id":7,"text":" hi\n"}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+    }
+
+    /// A running thread says so; an idle one's row is as it always was.
+    #[test]
+    fn a_threads_status_is_on_its_row_unless_idle() {
+        let thread = |status| WireThread {
+            thread_id: ThreadId::new(7),
+            project_id: None,
+            title: "t".into(),
+            created_at_ms: 0,
+            archived_at_ms: None,
+            status,
+        };
+        let running = thread(WireThreadStatus::Running);
+        let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"}}"#;
+        assert_eq!(serde_json::to_string(&running).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), running);
+        let waiting = thread(WireThreadStatus::WaitingForUsageLimit {
+            resets_at_ms: Some(946_684_800_000),
+        });
+        assert!(serde_json::to_string(&waiting).unwrap().ends_with(
+            r#""status":{"state":"waiting_for_usage_limit","resets_at_ms":946684800000}}"#
+        ));
+        let idle = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;
+        assert_eq!(
+            serde_json::to_string(&thread(WireThreadStatus::Idle)).unwrap(),
+            idle
+        );
+        assert_eq!(
+            serde_json::from_str::<WireThread>(idle).unwrap().status,
+            WireThreadStatus::Idle
+        );
+    }
+
     /// Ids are typed in Rust and bare numbers on the wire.
     #[test]
     fn ids_are_bare_numbers_on_the_wire() {
@@ -389,6 +469,7 @@ mod tests {
             title: "t".into(),
             created_at_ms: 0,
             archived_at_ms: None,
+            status: WireThreadStatus::Idle,
         };
         let json =
             r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;

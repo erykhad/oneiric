@@ -4,12 +4,13 @@
 //! The protocol crate knows nothing of the domain, and the domain nothing
 //! of the protocol.
 
-use oneiric_core::{Command, Event, Project, ProjectId, Thread, ThreadId};
+use oneiric_core::{Command, Event, Project, ProjectId, Thread, ThreadId, ThreadStatus};
 use oneiric_engine::{Change, CommittedEvent};
 use oneiric_protocol::settings::{SettingOverride, SettingStatus};
 use oneiric_protocol::usage::{WireProvider, WireUsage, WireUsageStatus, WireUsageWindow};
 use oneiric_protocol::{
     self as protocol, ServerMessage, WireCommand, WireMachine, WireProject, WireThread,
+    WireThreadStatus,
 };
 use oneiric_provider_claude::{PlanWindow, UsageReport, WindowStatus};
 use oneiric_settings::Loaded;
@@ -51,6 +52,10 @@ pub(crate) fn command(command: WireCommand) -> Command {
         WireCommand::DeleteThread { thread_id } => Command::DeleteThread {
             thread_id: thread_id_from_wire(thread_id),
         },
+        WireCommand::SendMessage { thread_id, text } => Command::SendMessage {
+            thread_id: thread_id_from_wire(thread_id),
+            text,
+        },
     }
 }
 
@@ -90,6 +95,15 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
         title: thread.title.clone(),
         created_at_ms: thread.created_at.as_millis(),
         archived_at_ms: thread.archived_at.map(|at| at.as_millis()),
+        status: match thread.status() {
+            ThreadStatus::Idle => WireThreadStatus::Idle,
+            ThreadStatus::Running => WireThreadStatus::Running,
+            ThreadStatus::WaitingForUsageLimit { resets_at } => {
+                WireThreadStatus::WaitingForUsageLimit {
+                    resets_at_ms: resets_at.map(|at| at.as_millis()),
+                }
+            }
+        },
     }
 }
 
@@ -293,7 +307,55 @@ mod tests {
                     title: "t".into(),
                     created_at_ms: 5,
                     archived_at_ms: Some(7),
+                    status: WireThreadStatus::Idle,
                 },
+            }
+        );
+    }
+
+    #[test]
+    fn a_threads_status_leaves_on_its_row() {
+        let waiting = Thread {
+            id: ThreadId::new(2),
+            project_id: None,
+            title: "t".into(),
+            created_at: Timestamp::from_millis(5),
+            archived_at: None,
+            turns: 1,
+            turn: Some(oneiric_core::CurrentTurn {
+                turn: 1,
+                started_at: Timestamp::from_millis(6),
+                waiting: Some(Some(Timestamp::from_millis(9_000))),
+            }),
+            provider_session: Some("s".into()),
+        };
+        assert_eq!(
+            thread(&waiting).status,
+            WireThreadStatus::WaitingForUsageLimit {
+                resets_at_ms: Some(9_000)
+            }
+        );
+        let running = Thread {
+            turn: Some(oneiric_core::CurrentTurn {
+                turn: 1,
+                started_at: Timestamp::from_millis(6),
+                waiting: None,
+            }),
+            ..waiting
+        };
+        assert_eq!(thread(&running).status, WireThreadStatus::Running);
+    }
+
+    #[test]
+    fn a_message_arrives_as_typed() {
+        assert_eq!(
+            command(WireCommand::SendMessage {
+                thread_id: protocol::ThreadId::new(4),
+                text: " hi ".into(),
+            }),
+            Command::SendMessage {
+                thread_id: ThreadId::new(4),
+                text: " hi ".into(),
             }
         );
     }

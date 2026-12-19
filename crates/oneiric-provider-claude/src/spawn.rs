@@ -7,8 +7,7 @@ use oneiric_process::Spawn;
 
 /// The flags every session gets, before the caller's own: print mode with
 /// stream-json both ways (`--verbose` is required with stream-json
-/// output). Turns will add `--permission-prompt-tool stdio` and
-/// `--include-partial-messages` as their own arguments.
+/// output). A thread's run adds its own (`RunOptions::args`).
 pub(crate) const BASE_ARGS: [&str; 6] = [
     "-p",
     "--input-format",
@@ -18,15 +17,40 @@ pub(crate) const BASE_ARGS: [&str; 6] = [
     "--verbose",
 ];
 
-/// Inherited variables starting with this are removed: the daemon may run
-/// inside a Claude Code session (in development) or a shell that set some,
-/// and they would change how `claude` behaves (`CLAUDECODE` makes it think
-/// it is nested, `CLAUDE_CODE_ENTRYPOINT` names another host).
-const REMOVED_ENV_PREFIX: &str = "CLAUDE";
-
-/// Except these, which are the user's own setup: another config folder,
-/// and where Git Bash is on Windows.
-const KEPT_ENV: [&str; 2] = ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH"];
+/// Inherited variables that are removed: the ones a Claude Code session
+/// sets for the processes it runs, read from one (2.1.352). They describe
+/// that session, not the user's setup, and a `claude` started with them
+/// would take itself for its child: nested (`CLAUDECODE`), hosted by it
+/// (`CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_AGENT_SDK_VERSION`), joining its
+/// session, task list, notes or messaging channel (the `*_SESSION*`,
+/// `TASK_LIST_ID`, `CHILD_NOTES_DIR`, `MESSAGING_*`, `CLAUDE_PID`), its
+/// IDE (`CLAUDE_CODE_SSE_PORT`) or its settings (`CLAUDE_EFFORT`,
+/// `CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS`, `CLAUDE_CODE_EXECPATH`).
+/// The daemon inherits them when it is started from such a session (in
+/// development) or a shell one left. Every other variable stays, so the
+/// user's own setup (`CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_USE_BEDROCK`,
+/// `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_GIT_BASH_PATH`, `ANTHROPIC_*`,
+/// …) reaches `claude` as it would in a terminal.
+const REMOVED_ENV: [&str; 16] = [
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_AGENT_SDK_VERSION",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_TASK_LIST_ID",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_PID",
+    "CLAUDE_CODE_SSE_PORT",
+    "CLAUDE_EFFORT",
+    "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+    "CLAUDE_CODE_EXECPATH",
+    // Set below for every claude the adapter starts; removed first so an
+    // inherited value never wins.
+    "CLAUDE_CODE_SDK_READS_SESSION_STATE",
+];
 
 /// What every `claude` the adapter starts gets set.
 ///
@@ -52,10 +76,9 @@ pub(crate) fn inherited_env_changes(
     let mut changes: Vec<(OsString, Option<OsString>)> = inherited
         .into_iter()
         .filter(|key| {
-            let name = key.to_string_lossy();
             // Windows variable names ignore case.
-            let upper = name.to_ascii_uppercase();
-            upper.starts_with(REMOVED_ENV_PREFIX) && !KEPT_ENV.contains(&upper.as_str())
+            let upper = key.to_string_lossy().to_ascii_uppercase();
+            REMOVED_ENV.contains(&upper.as_str())
         })
         .map(|key| (key, None))
         .collect();
@@ -67,8 +90,8 @@ pub(crate) fn inherited_env_changes(
     changes
 }
 
-/// `spawn` with the adapter's environment (inherited `CLAUDE*` variables
-/// removed, its own set), then `extra`.
+/// `spawn` with the adapter's environment (the inherited variables of a
+/// hosting Claude Code session removed, its own set), then `extra`.
 pub(crate) fn with_env(mut spawn: Spawn, extra: &[(OsString, OsString)]) -> Spawn {
     for (key, value) in inherited_env_changes(std::env::vars_os().map(|(key, _)| key)) {
         spawn = match value {
@@ -122,14 +145,18 @@ mod tests {
     }
 
     #[test]
-    fn inherited_claude_variables_are_removed_except_the_users_setup() {
+    fn a_hosting_claude_sessions_variables_are_removed_and_the_users_setup_kept() {
         let inherited = [
             "PATH",
             "CLAUDECODE",
             "CLAUDE_CODE_ENTRYPOINT",
             "claude_code_sse_port",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+            "CLAUDE_CODE_SESSION_ID",
             "CLAUDE_CONFIG_DIR",
             "CLAUDE_CODE_GIT_BASH_PATH",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
             "ANTHROPIC_API_KEY",
             "MY_CLAUDE",
         ]
@@ -143,10 +170,41 @@ mod tests {
                 none("CLAUDECODE"),
                 none("CLAUDE_CODE_ENTRYPOINT"),
                 none("claude_code_sse_port"),
+                none("CLAUDE_CODE_MESSAGING_TOKEN"),
+                none("CLAUDE_CODE_SESSION_ID"),
                 set("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1"),
                 set("DISABLE_AUTOUPDATER", "1"),
             ]
         );
+    }
+
+    #[test]
+    fn every_variable_a_claude_session_sets_for_its_children_is_removed() {
+        // As a Claude Code 2.1.352 session set them for this repository's
+        // own development shell.
+        let hosted = [
+            "CLAUDE_CODE_CHILD_SESSION",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_PID",
+            "CLAUDE_EFFORT",
+            "CLAUDE_CODE_MESSAGING_SOCKET",
+            "CLAUDECODE",
+            "CLAUDE_AGENT_SDK_VERSION",
+            "CLAUDE_CODE_CHILD_NOTES_DIR",
+            "CLAUDE_CODE_SESSION_ATTENDED",
+            "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+            "CLAUDE_CODE_TASK_LIST_ID",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_EXECPATH",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+        ];
+        let changes = inherited_env_changes(hosted.map(OsString::from));
+        let removed: Vec<_> = changes
+            .iter()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(removed, hosted);
     }
 
     #[test]
