@@ -17,6 +17,21 @@ expression: json_schema()
         "minimum": 0,
         "type": "integer"
       },
+      "WireApprovalDecision": {
+        "description": "The answer to an approval.",
+        "oneOf": [
+          {
+            "const": "allow",
+            "description": "Run the tool call, this once.",
+            "type": "string"
+          },
+          {
+            "const": "deny",
+            "description": "Do not run it.",
+            "type": "string"
+          }
+        ]
+      },
       "WireCommand": {
         "oneOf": [
           {
@@ -234,6 +249,31 @@ expression: json_schema()
               "type",
               "thread_id",
               "text"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Answer the approval `request_id` the thread's row lists: the agent\nruns the tool call (`allow`, this once) or is told the user declined\nit (`deny`). Rejected if the thread does not list that request (it\nwas answered, or its turn ended).",
+            "properties": {
+              "decision": {
+                "$ref": "#/$defs/WireApprovalDecision"
+              },
+              "request_id": {
+                "type": "string"
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "resolve_approval",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id",
+              "request_id",
+              "decision"
             ],
             "type": "object"
           }
@@ -499,6 +539,42 @@ expression: json_schema()
         "minimum": 0,
         "type": "integer"
       },
+      "WireApproval": {
+        "description": "A tool call the agent asks to run, waiting for the user's answer, in\nthe words to show.",
+        "properties": {
+          "description": {
+            "description": "What the agent says the call does, if it says.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_id": {
+            "description": "The agent's id for the request; `resolve_approval` names it.",
+            "type": "string"
+          },
+          "requested_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "subject": {
+            "description": "What it acts on: a command, a file, a URL (may span lines).",
+            "type": "string"
+          },
+          "tool": {
+            "description": "The tool, as the agent names it (`Bash`, `Edit`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "tool",
+          "subject",
+          "requested_at_ms"
+        ],
+        "type": "object"
+      },
       "WireMachine": {
         "description": "The machine a daemon runs on and the user it runs as. Not an account:\nit names the daemon, for people.",
         "properties": {
@@ -564,6 +640,13 @@ expression: json_schema()
       "WireThread": {
         "description": "A thread as clients show it.",
         "properties": {
+          "approvals": {
+            "description": "The tool calls its agent waits for an answer to, oldest first; left\nout when there are none. While there are any, `status` is\n`needs_approval`.",
+            "items": {
+              "$ref": "#/$defs/WireApproval"
+            },
+            "type": "array"
+          },
           "archived_at_ms": {
             "default": null,
             "description": "When it was archived; `null` while it is not.",
@@ -650,6 +733,19 @@ expression: json_schema()
               },
               "state": {
                 "const": "waiting_for_usage_limit",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A turn is running and its agent waits for the user to answer an\napproval (the row's `approvals`). It outranks waiting for a usage\nlimit, which ends by itself.",
+            "properties": {
+              "state": {
+                "const": "needs_approval",
                 "type": "string"
               }
             },

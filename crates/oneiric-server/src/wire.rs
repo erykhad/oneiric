@@ -4,13 +4,15 @@
 //! The protocol crate knows nothing of the domain, and the domain nothing
 //! of the protocol.
 
-use oneiric_core::{Command, Event, Project, ProjectId, Thread, ThreadId, ThreadStatus};
+use oneiric_core::{
+    ApprovalDecision, Command, Event, Project, ProjectId, Thread, ThreadId, ThreadStatus,
+};
 use oneiric_engine::{Change, CommittedEvent};
 use oneiric_protocol::settings::{SettingOverride, SettingStatus};
 use oneiric_protocol::usage::{WireProvider, WireUsage, WireUsageStatus, WireUsageWindow};
 use oneiric_protocol::{
-    self as protocol, ServerMessage, WireCommand, WireMachine, WireProject, WireThread,
-    WireThreadStatus,
+    self as protocol, ServerMessage, WireApproval, WireApprovalDecision, WireCommand, WireMachine,
+    WireProject, WireThread, WireThreadStatus,
 };
 use oneiric_provider_claude::{PlanWindow, UsageReport, WindowStatus};
 use oneiric_settings::Loaded;
@@ -55,6 +57,18 @@ pub(crate) fn command(command: WireCommand) -> Command {
         WireCommand::SendMessage { thread_id, text } => Command::SendMessage {
             thread_id: thread_id_from_wire(thread_id),
             text,
+        },
+        WireCommand::ResolveApproval {
+            thread_id,
+            request_id,
+            decision,
+        } => Command::ResolveApproval {
+            thread_id: thread_id_from_wire(thread_id),
+            request_id,
+            decision: match decision {
+                WireApprovalDecision::Allow => ApprovalDecision::Allow,
+                WireApprovalDecision::Deny => ApprovalDecision::Deny,
+            },
         },
     }
 }
@@ -103,7 +117,20 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
                     resets_at_ms: resets_at.map(|at| at.as_millis()),
                 }
             }
+            ThreadStatus::NeedsApproval => WireThreadStatus::NeedsApproval,
         },
+        approvals: thread
+            .turn
+            .iter()
+            .flat_map(|turn| &turn.approvals)
+            .map(|pending| WireApproval {
+                request_id: pending.request.request_id.clone(),
+                tool: pending.request.tool.clone(),
+                subject: pending.request.subject.clone(),
+                description: pending.request.description.clone(),
+                requested_at_ms: pending.requested_at.as_millis(),
+            })
+            .collect(),
     }
 }
 
@@ -308,6 +335,7 @@ mod tests {
                     created_at_ms: 5,
                     archived_at_ms: Some(7),
                     status: WireThreadStatus::Idle,
+                    approvals: Vec::new(),
                 },
             }
         );
@@ -326,6 +354,7 @@ mod tests {
                 turn: 1,
                 started_at: Timestamp::from_millis(6),
                 waiting: Some(Some(Timestamp::from_millis(9_000))),
+                approvals: Vec::new(),
             }),
             provider_session: Some("s".into()),
         };
@@ -340,10 +369,56 @@ mod tests {
                 turn: 1,
                 started_at: Timestamp::from_millis(6),
                 waiting: None,
+                approvals: Vec::new(),
+            }),
+            ..waiting.clone()
+        };
+        assert_eq!(thread(&running).status, WireThreadStatus::Running);
+        let asking = Thread {
+            turn: Some(oneiric_core::CurrentTurn {
+                turn: 1,
+                started_at: Timestamp::from_millis(6),
+                waiting: None,
+                approvals: vec![oneiric_core::PendingApproval {
+                    request: oneiric_core::ApprovalRequest {
+                        request_id: "r1".into(),
+                        tool: "Edit".into(),
+                        subject: "src/lib.rs".into(),
+                        description: Some("lib.rs".into()),
+                    },
+                    requested_at: Timestamp::from_millis(8),
+                }],
             }),
             ..waiting
         };
-        assert_eq!(thread(&running).status, WireThreadStatus::Running);
+        let row = thread(&asking);
+        assert_eq!(row.status, WireThreadStatus::NeedsApproval);
+        assert_eq!(
+            row.approvals,
+            [WireApproval {
+                request_id: "r1".into(),
+                tool: "Edit".into(),
+                subject: "src/lib.rs".into(),
+                description: Some("lib.rs".into()),
+                requested_at_ms: 8,
+            }]
+        );
+    }
+
+    #[test]
+    fn an_answer_to_an_approval_arrives_as_the_users_decision() {
+        assert_eq!(
+            command(WireCommand::ResolveApproval {
+                thread_id: protocol::ThreadId::new(4),
+                request_id: "r1".into(),
+                decision: WireApprovalDecision::Allow,
+            }),
+            Command::ResolveApproval {
+                thread_id: ThreadId::new(4),
+                request_id: "r1".into(),
+                decision: ApprovalDecision::Allow,
+            }
+        );
     }
 
     #[test]

@@ -35,7 +35,11 @@
 //!
 //! A thread runs turns on its agent: [`WireCommand::SendMessage`] starts
 //! one, and the thread's row says what it is doing
-//! ([`WireThread::status`]) as it changes.
+//! ([`WireThread::status`]) as it changes. When the agent asks whether it
+//! may run a tool call, the row lists the request
+//! ([`WireThread::approvals`]) and its status is `needs_approval` until a
+//! client answers it with [`WireCommand::ResolveApproval`] (or the turn
+//! ends, which cancels it).
 //!
 //! Every command gets exactly one reply on the connection that sent it:
 //! [`ServerMessage::Accepted`], [`ServerMessage::Rejected`] or
@@ -267,6 +271,25 @@ pub enum WireCommand {
         thread_id: ThreadId,
         text: String,
     },
+    /// Answer the approval `request_id` the thread's row lists: the agent
+    /// runs the tool call (`allow`, this once) or is told the user declined
+    /// it (`deny`). Rejected if the thread does not list that request (it
+    /// was answered, or its turn ended).
+    ResolveApproval {
+        thread_id: ThreadId,
+        request_id: String,
+        decision: WireApprovalDecision,
+    },
+}
+
+/// The answer to an approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireApprovalDecision {
+    /// Run the tool call, this once.
+    Allow,
+    /// Do not run it.
+    Deny,
 }
 
 /// A project's id on the wire: a bare number, allocated by the daemon,
@@ -344,6 +367,27 @@ pub struct WireThread {
     /// What it is doing; left out while it is idle.
     #[serde(default, skip_serializing_if = "WireThreadStatus::is_idle")]
     pub status: WireThreadStatus,
+    /// The tool calls its agent waits for an answer to, oldest first; left
+    /// out when there are none. While there are any, `status` is
+    /// `needs_approval`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvals: Vec<WireApproval>,
+}
+
+/// A tool call the agent asks to run, waiting for the user's answer, in
+/// the words to show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireApproval {
+    /// The agent's id for the request; `resolve_approval` names it.
+    pub request_id: String,
+    /// The tool, as the agent names it (`Bash`, `Edit`).
+    pub tool: String,
+    /// What it acts on: a command, a file, a URL (may span lines).
+    pub subject: String,
+    /// What the agent says the call does, if it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub requested_at_ms: u64,
 }
 
 /// What a thread is doing.
@@ -359,6 +403,10 @@ pub enum WireThreadStatus {
     /// at `resets_at_ms` (milliseconds since the Unix epoch) if known; the
     /// agent goes on by itself then.
     WaitingForUsageLimit { resets_at_ms: Option<u64> },
+    /// A turn is running and its agent waits for the user to answer an
+    /// approval (the row's `approvals`). It outranks waiting for a usage
+    /// limit, which ends by itself.
+    NeedsApproval,
 }
 
 impl WireThreadStatus {
@@ -438,6 +486,7 @@ mod tests {
             created_at_ms: 0,
             archived_at_ms: None,
             status,
+            approvals: Vec::new(),
         };
         let running = thread(WireThreadStatus::Running);
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"}}"#;
@@ -460,6 +509,43 @@ mod tests {
         );
     }
 
+    /// A thread whose agent waits for an answer says so and lists what it
+    /// asks; without one, `approvals` is left out.
+    #[test]
+    fn a_thread_needing_approval_lists_its_requests() {
+        let thread = WireThread {
+            thread_id: ThreadId::new(7),
+            project_id: None,
+            title: "t".into(),
+            created_at_ms: 0,
+            archived_at_ms: None,
+            status: WireThreadStatus::NeedsApproval,
+            approvals: vec![WireApproval {
+                request_id: "r1".into(),
+                tool: "Bash".into(),
+                subject: "cargo test".into(),
+                description: None,
+                requested_at_ms: 5,
+            }],
+        };
+        let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"needs_approval"},"approvals":[{"request_id":"r1","tool":"Bash","subject":"cargo test","requested_at_ms":5}]}"#;
+        assert_eq!(serde_json::to_string(&thread).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
+    }
+
+    #[test]
+    fn resolve_approval_wire_format() {
+        let command = WireCommand::ResolveApproval {
+            thread_id: ThreadId::new(7),
+            request_id: "r1".into(),
+            decision: WireApprovalDecision::Deny,
+        };
+        let json =
+            r#"{"type":"resolve_approval","thread_id":7,"request_id":"r1","decision":"deny"}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+    }
+
     /// Ids are typed in Rust and bare numbers on the wire.
     #[test]
     fn ids_are_bare_numbers_on_the_wire() {
@@ -470,6 +556,7 @@ mod tests {
             created_at_ms: 0,
             archived_at_ms: None,
             status: WireThreadStatus::Idle,
+            approvals: Vec::new(),
         };
         let json =
             r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;

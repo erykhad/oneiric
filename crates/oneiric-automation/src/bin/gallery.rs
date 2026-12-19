@@ -4,6 +4,7 @@
 //! gallery <component> [--out <file.png>]
 //! components: workspace, workspace-empty, workspace-long,
 //!             workspace-collapsed, sidebar-collapsed, thread-selected,
+//!             thread-running, thread-needs-approval,
 //!             project-renaming, thread-renaming, sidebar-archived,
 //!             delete-project, delete-thread,
 //!             composer-in-project,
@@ -11,12 +12,14 @@
 //!             settings, settings-modified, settings-overridden, settings-problems,
 //!             settings-disconnected, settings-search, settings-appearance,
 //!             workspace-usage, workspace-usage-limited,
-//!             tokens, usage-meter
+//!             tokens, usage-meter, approval
 //! ```
 //!
 //! `tokens` is the theme's token sheet (`oneiric_ui::theme::preview`);
 //! `usage-meter` is the status bar's usage meter in every state, each
-//! with its tooltip drawn open (`oneiric_ui::components::usage::preview`).
+//! with its tooltip drawn open (`oneiric_ui::components::usage::preview`);
+//! `approval` is the approval card in each state
+//! (`oneiric_ui::components::approval::preview`).
 //!
 //! With `--out` the window is captured after it has rendered, saved as
 //! PNG, and the process exits. Capturing needs GPUI's `test-support`
@@ -44,13 +47,14 @@ use std::path::PathBuf;
 
 const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without-threads, workspace-long, workspace-collapsed, \
                           sidebar-collapsed, \
-                          thread-selected, thread-running, project-renaming, thread-renaming, \
+                          thread-selected, thread-running, thread-needs-approval, \
+                          project-renaming, thread-renaming, \
                           sidebar-archived, delete-project, delete-thread, command-palette, \
                           composer-in-project, composer-typed, \
                           composer-rejected, composer-not-sent, \
                           settings, settings-modified, settings-overridden, settings-problems, \
                           settings-disconnected, settings-search, settings-appearance, \
-                          workspace-usage, workspace-usage-limited, tokens, usage-meter";
+                          workspace-usage, workspace-usage-limited, tokens, usage-meter, approval";
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
@@ -76,6 +80,9 @@ fn component(name: &str) -> Option<Component> {
     match name {
         "tokens" => Some(Component::Preview(oneiric_ui::theme::preview::tokens)),
         "usage-meter" => Some(Component::Preview(oneiric_ui::components::usage::preview)),
+        "approval" => Some(Component::Preview(
+            oneiric_ui::components::approval::preview,
+        )),
         "settings-search" => Some(Component::Settings(
             Box::new(SettingsModel::fixture(LogLevel::Info)),
             "level",
@@ -209,6 +216,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
             Some((model, ""))
         }
         "thread-running" => Some((WorkspaceModel::fixture_with_turns(), "")),
+        "thread-needs-approval" => Some((WorkspaceModel::fixture_with_approval(), "")),
         "sidebar-archived" => Some((WorkspaceModel::fixture_with_archived(), "")),
         "workspace-usage" | "workspace-usage-limited" => {
             let (percent, status) = match component {

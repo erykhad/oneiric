@@ -86,6 +86,7 @@ fn the_row_appears_when_the_daemon_event_arrives(cx: &mut TestAppContext) {
                 created_at_ms: 0,
                 archived_at_ms: None,
                 status: Default::default(),
+                approvals: Vec::new(),
             };
             view.upsert_thread(&thread, window, cx);
         });
@@ -262,6 +263,7 @@ fn a_sent_thread_is_selected_and_focused_when_it_arrives(cx: &mut TestAppContext
                 created_at_ms: 0,
                 archived_at_ms: None,
                 status: Default::default(),
+                approvals: Vec::new(),
             };
             view.upsert_thread(&thread, window, cx);
         });

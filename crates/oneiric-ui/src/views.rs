@@ -32,11 +32,13 @@
 //!   ([`crate::view_model::DeletePrompt`]), as Del ([`Delete`]) does for
 //!   the selected thread.
 //! - Centre: the selected thread, with the composer that sends it a
-//!   message at the bottom (no transcript yet), or a draft of a new thread
+//!   message at the bottom (no transcript yet) and, over it, a card for
+//!   each tool call its agent asks to run, with Deny and Allow
+//!   ([`crate::components::Approval`]), or a draft of a new thread
 //!   with the composer that creates it; a notice under its header while the
 //!   daemon is out of reach or a command did not go through. A thread's
 //!   sidebar row says what it is doing after its age (running, waiting for
-//!   a usage limit), as the design's two-line rows do.
+//!   a usage limit, needing approval), as the design's two-line rows do.
 //! - Right: Changes and History tabs ([`crate::view_model::RightTab`]),
 //!   each saying it has nothing yet, as Zed's empty panels do; after them,
 //!   a button that lets the pane fill the window and a "More" menu.
@@ -64,14 +66,16 @@ use gpui_component::{
     Icon, IconName, Sizable as _, VirtualListScrollHandle, WindowExt as _, v_virtual_list,
 };
 use oneiric_protocol::usage::WireUsage;
-use oneiric_protocol::{ProjectId, ThreadId, WireCommand, WireMachine, WireProject, WireThread};
+use oneiric_protocol::{
+    ProjectId, ThreadId, WireApprovalDecision, WireCommand, WireMachine, WireProject, WireThread,
+};
 
 use self::settings::OpenSettings;
 use crate::clock::unix_now_ms;
 use crate::components::{
-    ActionButton, AgentMark, Bar, Dot, EmptyState, IconButton, ListRow, MenuTrigger, Notice, Pane,
-    PanelTabs, PlaceholderRow, SearchBox, SendButton, StatusBar, TitleBar, TriggerFace,
-    UsageIndicator, key_text,
+    ActionButton, AgentMark, Approval, Bar, Dot, EmptyState, IconButton, ListRow, MenuTrigger,
+    Notice, Pane, PanelTabs, PlaceholderRow, SearchBox, SendButton, StatusBar, TitleBar,
+    TriggerFace, UsageIndicator, key_text,
 };
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
@@ -908,6 +912,20 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Emit the answer to the selected thread's approval `request_id`; its
+    /// card goes when the daemon's row says it no longer waits.
+    fn answer_approval(
+        &mut self,
+        request_id: &str,
+        decision: WireApprovalDecision,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((id, command)) = self.model.submit_approval(request_id, decision) {
+            cx.emit(WorkspaceEvent::Submit { id, command });
+        }
+        cx.notify();
+    }
+
     /// The window's title bar: the logo and the app's menus (on macOS the
     /// system's menu bar has them), the search box that opens the command
     /// palette, and the account.
@@ -1112,7 +1130,8 @@ impl WorkspaceView {
                 .body(div().flex_1())
                 .body(
                     // The design's composer, at the foot of the
-                    // conversation, as wide as the draft's.
+                    // conversation, as wide as the draft's, with what the
+                    // agent waits for an answer to over it.
                     div()
                         .flex_none()
                         .flex()
@@ -1124,6 +1143,10 @@ impl WorkspaceView {
                                 .flex_1()
                                 .min_w_0()
                                 .max_w(COMPOSER_MAX_WIDTH)
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .children(self.render_approvals(cx))
                                 .child(self.render_composer(ComposerKind::Message, window, cx)),
                         ),
                 ),
@@ -1132,6 +1155,25 @@ impl WorkspaceView {
                 .body(div().children(notice))
                 .body(self.render_draft(project, root, window, cx)),
         }
+    }
+
+    /// The selected thread's approval cards, oldest first.
+    fn render_approvals(&self, cx: &mut Context<Self>) -> Vec<Approval> {
+        self.model
+            .approvals()
+            .into_iter()
+            .map(|card| {
+                let allow = card.request_id.clone();
+                let deny = card.request_id.clone();
+                Approval::new(card)
+                    .on_allow(cx.listener(move |this, _, _window, cx| {
+                        this.answer_approval(&allow, WireApprovalDecision::Allow, cx);
+                    }))
+                    .on_deny(cx.listener(move |this, _, _window, cx| {
+                        this.answer_approval(&deny, WireApprovalDecision::Deny, cx);
+                    }))
+            })
+            .collect()
     }
 
     /// A new thread, as the canvas's "new thread" screen has it: a heading

@@ -175,12 +175,14 @@ values), and `claude_fixtures.rs` checks them like the recordings.
 | `usage-limit-wait.jsonl` | `usage-limit-wait`, ending the way it would if the limit reset within the cap: a rejected `rate_limit_event`, an `api_retry` with `usage_limit`, a retry refused again, then an allowed `rate_limit_event`, the reply and a success `result` |
 | `usage-limit-resume.jsonl` | `usage-limit-resume`, the limit reset by the time the second process re-runs the turn (`resume_reason: "interrupted_turn"` on its reply and `result`) |
 | `usage-limit-stop.jsonl` | `usage-limit-stop` |
+| `approval-exit.jsonl` | `approval-exit` (`claude` dying while a tool approval waits for its answer; the recorder kills the process tree at the `can_use_tool` request): `2.1.352/tool-allowed.jsonl` up to that request, then the kill's note and an `exit` with code `null` |
 
 What they cannot know and guess: the usage-limit message's wording after
 the `You've hit your` prefix, `api_retry`'s `attempt`, `max_retries` and
 `retry_delay_ms` during a usage-limit wait, whether a retry repeats the
 `rate_limit_event`, which frames the resumed process sends before its
-reply, and the exit codes. A recording settles each.
+reply, and the exit codes. A recording settles each. `approval-exit` guesses
+nothing the recorder does not do itself, but has not been run.
 
 A scenario's recording replaces its synthetic file: once
 `<version>/<scenario>.jsonl` is committed, delete `synthetic/<scenario>.jsonl`
