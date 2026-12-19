@@ -16,10 +16,17 @@
 //! [`IDLE_STOP_AFTER`], when it exits, or when the daemon stops; the next
 //! message starts a new one, resuming the thread's provider session.
 //!
+//! A tool approval `claude` asks for is recorded (`RequestApproval`) and
+//! held by the process; the user's answer comes back as
+//! [`Effect::AnswerApproval`], which the executor routes to that process
+//! the same way, and which answers `claude` only then. A request that
+//! cannot be recorded is denied at once, so `claude` never waits for an
+//! answer nobody can give.
+//!
 //! [`Effect::StopTurn`] is routed the same way: the request to interrupt
 //! a turn goes to the effect that owns the thread's process, which asks
 //! `claude` to interrupt it (once `claude` has begun it), and the turn
-//! ends as `claude` reports it.
+//! ends as `claude` reports it (its pending approvals cancelled with it).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -28,10 +35,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use oneiric_core::{
-    Command, Effect, Event, ThreadId, Timestamp, TurnOutcome, TurnUsage, WorkingFolder,
+    ApprovalDecision, ApprovalRequest, Command, Effect, Event, ThreadId, Timestamp, TurnOutcome,
+    TurnUsage, WorkingFolder,
 };
 use oneiric_engine::{EffectContext, EffectFuture, Executor};
-use oneiric_provider_claude::{Launcher, Outcome, Run, RunEvent, RunOptions, StartError, TurnEnd};
+use oneiric_provider_claude::{
+    ApprovalAnswer, Launcher, Outcome, Run, RunEvent, RunOptions, StartError, ToolApproval, TurnEnd,
+};
 use serde_json::Map;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -74,17 +84,22 @@ struct Slot {
 }
 
 enum SlotState {
-    /// Running: messages for the thread go here.
+    /// Running: messages and answers for the thread go here.
     Live(mpsc::UnboundedSender<Inbox>),
     /// Stopping after it went idle: a new process for the thread waits
     /// for it to have exited.
     Stopping(watch::Receiver<bool>),
 }
 
-/// What the executor hands a thread's process.
+/// What reaches a thread's process.
 enum Inbox {
-    /// A turn to run.
+    /// A turn's message.
     Turn(Message),
+    /// The user's answer to an approval it holds.
+    Answer {
+        request_id: String,
+        answer: ApprovalAnswer,
+    },
     /// Interrupt turn number `turn`, if it is the one running.
     Stop { turn: u64 },
 }
@@ -122,35 +137,58 @@ impl Executor for ClaudeExecutor {
                 text,
                 folder,
                 resume,
-            } => self.run_turn(*thread_id, *turn, text, folder, resume.clone(), ctx),
+            } => {
+                let message = Message {
+                    turn: *turn,
+                    text: text.clone(),
+                };
+                let options = RunOptions {
+                    cwd: match folder {
+                        WorkingFolder::Project(root) => Some(PathBuf::from(root.as_str())),
+                        WorkingFolder::Home => None,
+                    },
+                    resume: resume.clone(),
+                    settings: Map::new(),
+                };
+                self.run_turn(*thread_id, message, options, ctx)
+            }
+            Effect::AnswerApproval {
+                thread_id,
+                request_id,
+                decision,
+                ..
+            } => {
+                let answer = Inbox::Answer {
+                    request_id: request_id.clone(),
+                    answer: match decision {
+                        ApprovalDecision::Allow => ApprovalAnswer::Allow,
+                        ApprovalDecision::Deny => ApprovalAnswer::Deny,
+                    },
+                };
+                // To the process that asked, if it still runs; if not, the
+                // request went with it, and its turn ended with it.
+                if let Some(SlotState::Live(inbox)) =
+                    self.inner.lock().get(thread_id).map(|slot| &slot.state)
+                    && inbox.send(answer).is_err()
+                {
+                    tracing::debug!(thread = %thread_id, %request_id, "claude ended before its answer");
+                }
+                Box::pin(async { None })
+            }
             Effect::StopTurn { thread_id, turn } => self.stop_turn(*thread_id, *turn),
         }
     }
 }
 
 impl ClaudeExecutor {
-    /// Hand turn `turn` to the thread's process, or start one for it.
+    /// Hand `message` to the thread's process, or start one for it.
     fn run_turn(
         &self,
         thread_id: ThreadId,
-        turn: u64,
-        text: &str,
-        folder: &WorkingFolder,
-        resume: Option<String>,
+        message: Message,
+        options: RunOptions,
         ctx: EffectContext,
     ) -> EffectFuture {
-        let message = Message {
-            turn,
-            text: text.to_owned(),
-        };
-        let options = RunOptions {
-            cwd: match folder {
-                WorkingFolder::Project(root) => Some(PathBuf::from(root.as_str())),
-                WorkingFolder::Home => None,
-            },
-            resume,
-            settings: Map::new(),
-        };
         // Called on the engine thread in commit order, and an idle process
         // retires under this lock only with nothing waiting for it: a
         // message either reaches a live process or starts a new one.
@@ -164,7 +202,9 @@ impl ClaudeExecutor {
                     return self.start(&mut threads, thread_id, message, options, None, ctx);
                 }
                 // A turn was sent, so a turn comes back.
-                Err(mpsc::error::SendError(Inbox::Stop { .. })) => return Box::pin(async { None }),
+                Err(mpsc::error::SendError(Inbox::Answer { .. } | Inbox::Stop { .. })) => {
+                    return Box::pin(async { None });
+                }
             },
             Some(SlotState::Stopping(stopped)) => Some(stopped.clone()),
             None => None,
@@ -192,7 +232,9 @@ impl ClaudeExecutor {
         };
         Box::pin(async move { Some(ended) })
     }
+}
 
+impl ClaudeExecutor {
     /// Register a new process for `thread_id` with `first` waiting for it,
     /// and the future that starts and owns it.
     fn start(
@@ -291,7 +333,8 @@ impl Owner {
             // A dropped sender means it is gone too.
             let _ = stopped.wait_for(|stopped| *stopped).await;
         }
-        // The first is the turn this process was started for.
+        // The first is the turn this process was started for; no answer
+        // can come before a process has asked anything.
         let Inbox::Turn(first) = messages.recv().await? else {
             return None;
         };
@@ -322,19 +365,32 @@ impl Owner {
             let idle_deadline = idle_since.map(|since| since + self.inner.idle_after);
             tokio::select! {
                 () = self.ctx.stopping() => return self.stop(run).await,
-                message = messages.recv() => match message {
-                    Some(Inbox::Turn(message)) => {
-                        idle_since = None;
-                        self.current = Some(message.turn);
-                        if run.send(&message.text).is_err() {
-                            return self.exited(run, &mut messages).await;
-                        }
-                    }
-                    Some(Inbox::Stop { turn }) => self.stop_turn(&mut run, turn).await,
+                inbox = messages.recv() => {
                     // The slot holds the sender until this process retires
                     // or ends, so there is always one.
-                    None => return self.exited(run, &mut messages).await,
-                },
+                    match inbox {
+                        None => return self.exited(run, &mut messages).await,
+                        Some(Inbox::Turn(message)) => {
+                            idle_since = None;
+                            self.current = Some(message.turn);
+                            if run.send(&message.text).is_err() {
+                                return self.exited(run, &mut messages).await;
+                            }
+                        }
+                        Some(Inbox::Answer { request_id, answer }) => {
+                            match run.answer(&request_id, answer) {
+                                Ok(true) => {}
+                                // Withdrawn, or its turn ended: nothing waits.
+                                Ok(false) => tracing::debug!(
+                                    thread = %self.thread_id, %request_id,
+                                    "claude no longer waits for this answer"
+                                ),
+                                Err(_) => return self.exited(run, &mut messages).await,
+                            }
+                        }
+                        Some(Inbox::Stop { turn }) => self.stop_turn(&mut run, turn).await,
+                    }
+                }
                 event = run.next_event() => match event {
                     Some(RunEvent::Idle) => {
                         if self.current.is_none() {
@@ -342,13 +398,13 @@ impl Owner {
                         }
                     }
                     Some(RunEvent::TurnStarted) => {
-                        self.report(RunEvent::TurnStarted).await;
+                        self.report(&mut run, RunEvent::TurnStarted).await;
                         if self.stop_wanted.is_some() && self.stop_wanted == self.current {
                             self.stop_wanted = None;
                             self.interrupt(&mut run).await;
                         }
                     }
-                    Some(event) => self.report(event).await,
+                    Some(event) => self.report(&mut run, event).await,
                     None => return self.exited(run, &mut messages).await,
                 },
                 () = until(idle_deadline) => {
@@ -398,7 +454,7 @@ impl Owner {
     }
 
     /// Report what `claude` did, as the command the engine decides.
-    async fn report(&mut self, event: RunEvent) {
+    async fn report(&mut self, run: &mut Run, event: RunEvent) {
         let thread_id = self.thread_id;
         let command = match event {
             RunEvent::SessionStarted { session_id } => Command::RecordProviderSession {
@@ -425,6 +481,18 @@ impl Owner {
                 let Some(turn) = self.current else { return };
                 Command::EndUsageLimitWait { thread_id, turn }
             }
+            RunEvent::ApprovalRequested(approval) => {
+                self.request_approval(run, approval).await;
+                return;
+            }
+            RunEvent::ApprovalWithdrawn { request_id } => {
+                let Some(turn) = self.current else { return };
+                Command::WithdrawApproval {
+                    thread_id,
+                    turn,
+                    request_id,
+                }
+            }
             RunEvent::ToolDenied { tool, reason } => {
                 let Some(turn) = self.current else { return };
                 Command::RecordToolDenied {
@@ -446,6 +514,41 @@ impl Owner {
         };
         if let Err(err) = self.ctx.report(command).await {
             tracing::warn!(thread = %thread_id, %err, "could not record what claude did");
+        }
+    }
+
+    /// Record that `claude` asks to run a tool call; it waits for the
+    /// user's answer, which comes as an [`Effect::AnswerApproval`]. If it
+    /// cannot be recorded, no answer would ever come: deny it now.
+    async fn request_approval(&mut self, run: &mut Run, approval: ToolApproval) {
+        let recorded = match self.current {
+            Some(turn) => {
+                let command = Command::RequestApproval {
+                    thread_id: self.thread_id,
+                    turn,
+                    request: ApprovalRequest {
+                        request_id: approval.request_id.clone(),
+                        tool: approval.tool,
+                        subject: approval.subject,
+                        description: approval.description,
+                    },
+                };
+                match self.ctx.report(command).await {
+                    Ok(_) => true,
+                    Err(err) => {
+                        tracing::warn!(thread = %self.thread_id, %err, "could not record claude's approval request");
+                        false
+                    }
+                }
+            }
+            None => false,
+        };
+        if !recorded
+            && run
+                .answer(&approval.request_id, ApprovalAnswer::Deny)
+                .is_err()
+        {
+            tracing::debug!(thread = %self.thread_id, "claude's input closed before it was answered");
         }
     }
 
@@ -479,7 +582,7 @@ impl Owner {
             while self.current.is_some() {
                 tokio::select! {
                     event = run.next_event() => match event {
-                        Some(event) => self.report(event).await,
+                        Some(event) => self.report(&mut run, event).await,
                         None => break,
                     },
                     () = tokio::time::sleep_until(deadline) => break,
@@ -513,8 +616,8 @@ impl Owner {
         while self.current.is_none()
             && let Ok(waiting) = messages.try_recv()
         {
-            if let Inbox::Turn(waiting) = waiting {
-                self.current = Some(waiting.turn);
+            if let Inbox::Turn(message) = waiting {
+                self.current = Some(message.turn);
             }
         }
         let stderr = run.stderr_tail();

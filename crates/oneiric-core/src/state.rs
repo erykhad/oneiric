@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::{CurrentTurn, Event, ProjectId, ProjectRoot, ThreadId, ThreadStatus, Timestamp};
+use crate::{
+    CurrentTurn, Event, PendingApproval, ProjectId, ProjectRoot, ThreadId, ThreadStatus, Timestamp,
+};
 
 /// Projection of all projects and threads, rebuilt by folding events.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -51,6 +53,7 @@ impl Thread {
     pub fn status(&self) -> ThreadStatus {
         match &self.turn {
             None => ThreadStatus::Idle,
+            Some(current) if !current.approvals.is_empty() => ThreadStatus::NeedsApproval,
             Some(CurrentTurn {
                 waiting: Some(resets_at),
                 ..
@@ -159,6 +162,7 @@ impl State {
                         started_at: *started_at,
                         waiting: None,
                         stopping: false,
+                        approvals: Vec::new(),
                     });
                 }
             }
@@ -182,6 +186,31 @@ impl State {
             Event::UsageLimitWaitEnded { thread_id, turn } => {
                 if let Some(current) = self.current_turn_mut(*thread_id, *turn) {
                     current.waiting = None;
+                }
+            }
+            Event::ApprovalRequested {
+                thread_id,
+                turn,
+                request,
+                requested_at,
+            } => {
+                if let Some(current) = self.current_turn_mut(*thread_id, *turn) {
+                    current.approvals.push(PendingApproval {
+                        request: request.clone(),
+                        requested_at: *requested_at,
+                    });
+                }
+            }
+            Event::ApprovalResolved {
+                thread_id,
+                turn,
+                request_id,
+                ..
+            } => {
+                if let Some(current) = self.current_turn_mut(*thread_id, *turn) {
+                    current
+                        .approvals
+                        .retain(|pending| pending.request.request_id != *request_id);
                 }
             }
             // Recorded for the thread's history; nothing in the projection

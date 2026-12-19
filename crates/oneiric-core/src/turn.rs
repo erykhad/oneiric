@@ -4,7 +4,7 @@
 //! provider's final reply and what it used ([`TurnUsage`]). What the
 //! provider streams in between is not kept.
 
-use crate::{ProjectRoot, Timestamp};
+use crate::{PendingApproval, ProjectRoot, Timestamp};
 
 /// How a turn ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +45,10 @@ pub enum ThreadStatus {
     /// at `resets_at` if the provider said when; the provider goes on by
     /// itself then.
     WaitingForUsageLimit { resets_at: Option<Timestamp> },
+    /// A turn is running and waits for the user to answer an approval.
+    /// It outranks a usage-limit wait: the user can act on it, and the
+    /// wait ends by itself.
+    NeedsApproval,
 }
 
 /// The turn a thread is running.
@@ -58,6 +62,8 @@ pub struct CurrentTurn {
     /// The user asked to stop it, and the provider was asked to interrupt
     /// it.
     pub stopping: bool,
+    /// The approvals waiting for the user's answer, oldest first.
+    pub approvals: Vec<PendingApproval>,
 }
 
 /// Where a thread's provider runs: its project's root, or the user's home

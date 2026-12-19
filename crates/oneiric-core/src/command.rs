@@ -1,7 +1,9 @@
 //! What the user asks for, and what effects report: [`Command`]s, which
 //! [`crate::decide`] accepts or rejects.
 
-use crate::{ProjectId, ThreadId, Timestamp, TurnOutcome, TurnUsage};
+use crate::{
+    ApprovalDecision, ApprovalRequest, ProjectId, ThreadId, Timestamp, TurnOutcome, TurnUsage,
+};
 
 /// A request to change state. Commands may be rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +58,13 @@ pub enum Command {
         thread_id: ThreadId,
         text: String,
     },
+    /// Answer the thread's pending approval `request_id`. Refused unless
+    /// that request is waiting in the thread's running turn.
+    ResolveApproval {
+        thread_id: ThreadId,
+        request_id: String,
+        decision: ApprovalDecision,
+    },
 
     /// Stop the thread's running turn: its provider is asked to interrupt
     /// it, and it ends interrupted. Nothing happens if no turn is running.
@@ -86,6 +95,20 @@ pub enum Command {
     EndUsageLimitWait {
         thread_id: ThreadId,
         turn: u64,
+    },
+    /// The provider asks whether it may run a tool call; it waits for the
+    /// user's answer. Asking again for the same request changes nothing.
+    RequestApproval {
+        thread_id: ThreadId,
+        turn: u64,
+        request: ApprovalRequest,
+    },
+    /// The provider withdrew its request `request_id`: nobody need answer
+    /// it. Nothing happens if it is not waiting.
+    WithdrawApproval {
+        thread_id: ThreadId,
+        turn: u64,
+        request_id: String,
     },
     /// The provider asked to run `tool` and was told no, for `reason`.
     RecordToolDenied {
