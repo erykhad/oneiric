@@ -57,7 +57,14 @@
 - **Outbox**: the store's table of effects committed and not yet finished.
   An effect leaves it in the transaction that commits its result.
 - **Executor**: what runs effects for the engine (`oneiric_engine::Executor`);
-  real ones, such as a provider supervisor, plug in when the engine starts.
+  the daemon's is the Claude provider's (`oneiric_server::ClaudeExecutor`),
+  plugged in when the engine starts.
+- **Run**: a thread's provider process across turns
+  (`oneiric_provider_claude::Run`), owned by the effect that started it;
+  stopped when idle for a while and reopened with `--resume` on the next
+  message.
+- **Idle (provider)**: a provider process with no turn and no background
+  task running; after `IDLE_STOP_AFTER` it is stopped.
 - **Interrupted (effect)**: an effect that ended without its result, because
   the daemon stopped or died while it ran; the engine decides
   `Effect::interrupted()` for it, at the latest when it next starts.
@@ -73,7 +80,9 @@
   every project and thread (`snapshot`), then each one as it changes
   (`project_upserted`, `thread_upserted`). Clients render rows; they never
   fold events. Not a database snapshot.
-- **Replay provider**: a fake provider that plays back a golden transcript.
+- **Replay provider**: a fake provider that plays back a golden transcript;
+  for Claude, `oneiric_provider_claude::testing::FakeClaude`, which plays
+  the recordings leniently (it answers requests they lack).
 - **Golden transcript**: a recorded exchange kept as a test fixture: between
   the daemon and a client, which every client's tests replay, or between a
   provider and its adapter (per provider version), which the replay

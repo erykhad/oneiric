@@ -13,9 +13,16 @@
 //!   and a graceful [`Session::shutdown`].
 //! - [`probe_usage`] asks for the plan's usage, start to finish.
 //!
-//! Turns (user messages, approvals, interrupts), the provider trait and its
-//! canonical events, and the engine's executor come with the slice that
-//! runs turns; nothing calls them yet.
+//! - [`Run`] is a thread's `claude` across turns: started in its working
+//!   folder ([`RunOptions`], resuming its provider session), set to the
+//!   supervised permission mode, taking user messages and turning what
+//!   `claude` writes into [`RunEvent`]s, the adapter's canonical events.
+//!   Until approvals exist it denies every tool approval it is asked for
+//!   ([`APPROVALS_NOT_BUILT`]). A [`Launcher`] starts one: the user's own
+//!   `claude` ([`UsersClaude`]), or, behind `test-support`, a fake that
+//!   plays recordings (`testing::FakeClaude`). The daemon's executor
+//!   (in `oneiric-server`, the one crate that may reach the engine) drives
+//!   it.
 //!
 //! Rules this crate keeps: it never reads Claude's credentials or config
 //! files, never modifies the binary, and kills only the process tree it
@@ -26,10 +33,13 @@ mod control;
 mod lenient;
 mod message;
 mod probe;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 mod replay;
+mod run;
 mod session;
 mod spawn;
+#[cfg(feature = "test-support")]
+pub mod testing;
 mod transport;
 
 pub use binary::{Claude, FindError, NEWEST_TESTED, OLDEST_TESTED, VersionError, VersionStatus};
@@ -44,6 +54,12 @@ pub use message::{
 };
 pub use oneiric_process::Stopped;
 pub use probe::{ProbeError, UsageProbe, probe_usage};
+pub use run::{
+    APPROVALS_NOT_BUILT, Launch, Launcher, Outcome, PERMISSION_MODE, Run, RunEvent, RunOptions,
+    StartError, TurnEnd, TurnUsage, USAGE_LIMIT_ERROR_PREFIXES, UsersClaude,
+};
 pub use semver::Version;
-pub use session::{ControlError, DEFAULT_REQUEST_TIMEOUT, SHUTDOWN_GRACE, Session, SpawnError};
+pub use session::{
+    Closed, ControlError, DEFAULT_REQUEST_TIMEOUT, SHUTDOWN_GRACE, Session, SpawnError,
+};
 pub use spawn::SessionOptions;

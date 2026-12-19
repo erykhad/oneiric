@@ -3,6 +3,9 @@
 //! another crate's `test-support` feature), never in a shipped build. It
 //! wires the engine and the server as `oneiricd` does, with a settings
 //! file of its own in a temporary directory ([`TestDaemon::settings_file`]).
+//! By default it runs no effects; one started with
+//! [`TestDaemon::start_on_disk_with_claude`] runs turns on a fake `claude`
+//! that plays recordings ([`FakeClaude`]).
 
 // Tests may panic on setup failure; that is the point of a test helper.
 #![allow(clippy::expect_used)]
@@ -14,6 +17,7 @@ use std::net::SocketAddr;
 use oneiric_core::Timestamp;
 use oneiric_engine::{Clock, EngineHandle, NoExecutor};
 use oneiric_protocol::settings::SettingOverride;
+pub use oneiric_provider_claude::testing::{FakeClaude, Recorded};
 use oneiric_settings::Watched;
 use oneiric_store::Store;
 use tokio::net::TcpListener;
@@ -45,6 +49,8 @@ pub struct TestDaemon {
     settings: Watched,
     /// What outranks the settings file, as `RUST_LOG` does in `oneiricd`.
     overrides: Vec<(String, SettingOverride)>,
+    /// What runs effects, kept across restarts; none without one.
+    executor: Option<crate::ClaudeExecutor>,
 }
 
 struct Running {
@@ -85,8 +91,9 @@ impl TestDaemon {
             config,
             settings,
             overrides,
+            executor: None,
         };
-        daemon.running = Running::serve(listener, store, daemon.daemon_settings());
+        daemon.running = Running::serve(listener, store, daemon.daemon_settings(), None);
         daemon
     }
 
@@ -106,6 +113,17 @@ impl TestDaemon {
         daemon
     }
 
+    /// A daemon on disk whose turns run on `claude`, a fake that plays
+    /// recordings (it keeps the options of every launch, so a test can see
+    /// what was resumed).
+    pub async fn start_on_disk_with_claude(claude: FakeClaude) -> Self {
+        let mut daemon = Self::start_on_disk().await;
+        daemon.executor = Some(crate::ClaudeExecutor::new(claude));
+        // Started again on the same log with the executor in place.
+        daemon.restart().await;
+        daemon
+    }
+
     pub fn url(&self) -> String {
         format!("ws://{}/ws", self.addr)
     }
@@ -114,6 +132,16 @@ impl TestDaemon {
     /// daemon follows changes to it, as `oneiricd` does.
     pub fn settings_file(&self) -> std::path::PathBuf {
         self.config.path().join(oneiric_settings::FILE_NAME)
+    }
+
+    /// Every event in an on-disk daemon's log, read beside it.
+    pub fn events(&self) -> Vec<oneiric_core::Event> {
+        let store = self.reopen(self.generation);
+        let latest = store.latest_seq().expect("latest seq");
+        let read = store
+            .read_after(0, usize::try_from(latest).expect("a small log"))
+            .expect("read the log");
+        read.into_iter().map(|stored| stored.event).collect()
     }
 
     /// Stop the daemon (closing every connection) and start it again on the
@@ -139,7 +167,12 @@ impl TestDaemon {
     async fn run_again(&mut self, store: Store) {
         self.running.stop().await;
         let listener = TcpListener::bind(self.addr).await.expect("bind again");
-        self.running = Running::serve(listener, store, self.daemon_settings());
+        self.running = Running::serve(
+            listener,
+            store,
+            self.daemon_settings(),
+            self.executor.clone(),
+        );
     }
 }
 
@@ -153,9 +186,18 @@ impl Running {
         }
     }
 
-    fn serve(listener: TcpListener, store: Store, settings: crate::DaemonSettings) -> Self {
+    fn serve(
+        listener: TcpListener,
+        store: Store,
+        settings: crate::DaemonSettings,
+        executor: Option<crate::ClaudeExecutor>,
+    ) -> Self {
         let clock = FixedClock(Timestamp::from_millis(1_000));
-        let engine = oneiric_engine::spawn(store, clock, NoExecutor).expect("engine");
+        let engine = match executor {
+            Some(executor) => oneiric_engine::spawn(store, clock, executor),
+            None => oneiric_engine::spawn(store, clock, NoExecutor),
+        }
+        .expect("engine");
         let (stop, stopped) = oneshot::channel::<()>();
         let served = engine.clone();
         let task = tokio::spawn(async move {

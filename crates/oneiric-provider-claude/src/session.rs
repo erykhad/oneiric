@@ -45,6 +45,12 @@ pub enum ControlError {
     Malformed { subtype: String, answer: String },
 }
 
+/// `claude`'s stdin is closed: the session is shutting down, or its
+/// writer stopped because `claude` exited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("claude's input is closed")]
+pub struct Closed;
+
 /// Why a session did not start.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SpawnError {
@@ -202,6 +208,32 @@ impl Session {
                 })
             }
         }
+    }
+
+    /// Write one line to `claude` (a user message, an answer to one of its
+    /// requests). Fails once stdin is closed.
+    pub(crate) fn write(&self, line: &Value) -> Result<(), Closed> {
+        let sent = self
+            .outgoing
+            .as_ref()
+            .is_some_and(|out| out.send(line.to_string()).is_ok());
+        if sent { Ok(()) } else { Err(Closed) }
+    }
+
+    /// Answer `claude`'s control request `request_id`: with `Ok(payload)`
+    /// as a success, with `Err(error)` as an error.
+    pub(crate) fn respond(
+        &self,
+        request_id: &str,
+        answer: Result<Value, String>,
+    ) -> Result<(), Closed> {
+        let response = match answer {
+            Ok(payload) => {
+                json!({"subtype": "success", "request_id": request_id, "response": payload})
+            }
+            Err(error) => json!({"subtype": "error", "request_id": request_id, "error": error}),
+        };
+        self.write(&json!({"type": "control_response", "response": response}))
     }
 
     /// Send `initialize` (no hooks): the first request of every session.

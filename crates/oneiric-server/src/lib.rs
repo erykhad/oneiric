@@ -10,6 +10,9 @@
 //! file ([`oneiric_settings::Watched`]). The connection only translates
 //! frames; [`wire`] maps domain types to wire types.
 //!
+//! Effects run on [`ClaudeExecutor`]: a thread's turns on the user's own
+//! `claude` (`oneiric-provider-claude`).
+//!
 //! Binds to loopback by default. Pairing and scoped auth for remote clients
 //! are not implemented yet; do not expose this port beyond 127.0.0.1.
 //!
@@ -31,9 +34,12 @@ use oneiric_settings::{Loaded, SettingsWriter, WriteError};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+mod claude;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 mod wire;
+
+pub use claude::{ClaudeExecutor, IDLE_STOP_AFTER};
 
 /// What every connection shares: the engine, the settings, and the signal
 /// to close.
@@ -84,7 +90,7 @@ pub async fn serve(
 /// Serve until `shutdown` completes: then stop accepting and close every
 /// open connection (clients reconnect and resume, as from any lost
 /// connection).
-pub(crate) async fn serve_until(
+pub async fn serve_until(
     listener: TcpListener,
     engine: EngineHandle,
     settings: DaemonSettings,

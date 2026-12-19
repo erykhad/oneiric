@@ -26,7 +26,7 @@ pub(crate) struct Transport {
 
 impl Transport {
     /// Two connected ends: what one sends, the other receives.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn pair() -> (Self, Self) {
         let (a_tx, a_rx) = mpsc::unbounded_channel();
         let (b_tx, b_rx) = mpsc::unbounded_channel();

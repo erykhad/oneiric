@@ -36,6 +36,14 @@
 //! With `--log-file` the daemon writes its log there (appending) instead of
 //! to stdout; the updater starts daemons that way, with no inherited
 //! handles at all.
+//!
+//! Threads' turns run on the user's own `claude`
+//! ([`oneiric_server::ClaudeExecutor`]). Ctrl+C, closing the console, or a
+//! logoff or system shutdown (on Unix, SIGTERM) stops the daemon
+//! gracefully: it stops serving, then the engine tells running turns to
+//! stop (each is interrupted, its `claude` closed and, after a grace
+//! period, killed with its process tree) and commits what they report
+//! before the state is closed (ADR 0009).
 
 use std::fs::OpenOptions;
 use std::net::SocketAddr;
@@ -46,12 +54,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use clap::Parser;
-use oneiric_engine::{NoExecutor, SystemClock};
+use oneiric_engine::SystemClock;
 use oneiric_install::custody::{self, CustodyError, DbLock, Fence, RealTime, Role};
 use oneiric_install::launch::{self, TrialLaunch, flag};
 use oneiric_install::run::RunToken;
 use oneiric_install::trial::{Ready, TRIAL_COMMIT_TIMEOUT, TrialDir};
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
+use oneiric_provider_claude::UsersClaude;
+use oneiric_server::ClaudeExecutor;
 use oneiric_settings::{Loaded, Watched};
 use oneiric_store::Store;
 use tokio::net::TcpListener;
@@ -333,9 +343,8 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
     store
         .probe_write()
         .context("the state does not accept writes")?;
-    // No effect exists in a release build yet, so nothing needs running.
-    let engine =
-        oneiric_engine::spawn(store, SystemClock, NoExecutor).context("starting engine")?;
+    let executor = ClaudeExecutor::new(UsersClaude::default());
+    let engine = oneiric_engine::spawn(store, SystemClock, executor).context("starting engine")?;
     let listener = TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("binding {}", args.listen))?;
@@ -345,8 +354,69 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
         hold_trial_gate(trial, addr, timeout).await?;
     }
     tracing::info!(%addr, state = %state_dir.display(), "oneiricd listening");
-    oneiric_server::serve(listener, engine, settings).await?;
+    let served =
+        oneiric_server::serve_until(listener, engine.clone(), settings, stop_signal()).await;
+    tracing::info!("oneiricd stopping");
+    // Running turns are interrupted and their claude stopped; what they
+    // report in the grace period is committed (ADR 0009).
+    engine.shutdown().await;
+    tracing::info!("oneiricd stopped");
+    served?;
     Ok(())
+}
+
+/// Completes when the daemon is asked to stop: Ctrl+C, and on Windows the
+/// console closing, a logoff or a system shutdown (Windows ends the
+/// process soon after those; what the grace period could not finish is
+/// reported interrupted at the next start), or SIGTERM elsewhere. One that
+/// cannot be listened for is logged and never completes.
+async fn stop_signal() {
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        let close = windows::ctrl_close();
+        let logoff = windows::ctrl_logoff();
+        let shutdown = windows::ctrl_shutdown();
+        let (mut close, mut logoff, mut shutdown) = match (close, logoff, shutdown) {
+            (Ok(close), Ok(logoff), Ok(shutdown)) => (close, logoff, shutdown),
+            (close, logoff, shutdown) => {
+                let err = [close.err(), logoff.err(), shutdown.err()];
+                tracing::warn!(
+                    ?err,
+                    "cannot listen for the console closing; Ctrl+C still stops the daemon"
+                );
+                return ctrl_c().await;
+            }
+        };
+        tokio::select! {
+            () = ctrl_c() => {}
+            _ = close.recv() => {}
+            _ = logoff.recv() => {}
+            _ = shutdown.recv() => {}
+        }
+    }
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => tokio::select! {
+                () = ctrl_c() => {}
+                _ = term.recv() => {}
+            },
+            Err(err) => {
+                tracing::warn!(%err, "cannot listen for SIGTERM; Ctrl+C still stops the daemon");
+                ctrl_c().await;
+            }
+        }
+    }
+}
+
+/// Completes on Ctrl+C; never, if it cannot be listened for.
+async fn ctrl_c() {
+    if let Err(err) = tokio::signal::ctrl_c().await {
+        tracing::warn!(%err, "cannot listen for Ctrl+C");
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Take custody of the state (see [`custody::admit`]): as a normal daemon,

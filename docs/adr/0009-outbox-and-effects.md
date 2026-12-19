@@ -121,10 +121,11 @@ purge the transcript) are effects of the same kind.
   thread's own runtime (which has only timers).
 - An executor that keeps an `EngineHandle` keeps the engine running after
   the last client handle drops; `EngineHandle::shutdown` still stops it.
-- `oneiricd` has no graceful shutdown yet: it runs until it is killed, so
-  its effects are reported at the next start. A signal handler that calls
-  `EngineHandle::shutdown` comes with the first effect that needs the
-  grace period. The test daemon shuts its engine down when it restarts.
+- `oneiricd` stops gracefully on Ctrl+C, the console closing, a logoff or
+  a system shutdown (SIGTERM on Unix), calling `EngineHandle::shutdown`
+  once it stops serving; this came with the first effect, a thread's turn,
+  which interrupts the turn and stops its `claude` in the grace period.
+  The test daemon shuts its engine down when it restarts.
 - Cancelling one running effect by a decision (stop this turn) is a new
   effect that the executor routes to the running one; there is no generic
   cancel by id.
