@@ -366,7 +366,7 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use oneiric_core::{Decision, Effect, ThreadId};
+    use oneiric_core::{Decision, Effect, ThreadId, WorkingFolder};
 
     use super::fixtures::{created, temp_dir};
     use super::*;
@@ -493,9 +493,14 @@ mod tests {
         assert_eq!(seqs, vec![1], "the probe used up a sequence number");
     }
 
-    fn probe(thread: u64) -> Effect {
-        Effect::Probe {
+    /// An effect on `thread`.
+    fn run(thread: u64) -> Effect {
+        Effect::RunTurn {
             thread_id: ThreadId::new(thread),
+            turn: 1,
+            text: "hi".into(),
+            folder: WorkingFolder::Home,
+            resume: None,
         }
     }
 
@@ -516,7 +521,7 @@ mod tests {
     #[test]
     fn effects_are_committed_with_their_events_in_order() {
         let mut store = Store::open_in_memory().unwrap();
-        let both = decision(vec![created(1)], vec![probe(1), probe(2)]);
+        let both = decision(vec![created(1)], vec![run(1), run(2)]);
         let committed = store.commit(at(1), &both, None).unwrap();
         assert_eq!(committed.seqs, vec![1]);
         let [first, second] = committed.effects[..] else {
@@ -528,11 +533,11 @@ mod tests {
             vec![
                 PendingEffect {
                     id: first,
-                    effect: probe(1),
+                    effect: run(1),
                 },
                 PendingEffect {
                     id: second,
-                    effect: probe(2),
+                    effect: run(2),
                 },
             ]
         );
@@ -542,7 +547,7 @@ mod tests {
     fn a_result_finishes_its_effect_in_the_same_transaction() {
         let mut store = Store::open_in_memory().unwrap();
         let asked = store
-            .commit(at(1), &decision(vec![], vec![probe(1)]), None)
+            .commit(at(1), &decision(vec![], vec![run(1)]), None)
             .unwrap();
         let result = decision(vec![created(2)], vec![]);
         let finished = store
@@ -556,11 +561,11 @@ mod tests {
     fn finishing_an_effect_twice_commits_nothing_the_second_time() {
         let mut store = Store::open_in_memory().unwrap();
         let id = store
-            .commit(at(1), &decision(vec![], vec![probe(1)]), None)
+            .commit(at(1), &decision(vec![], vec![run(1)]), None)
             .unwrap()
             .effects[0];
         store.commit(at(2), &Decision::default(), Some(id)).unwrap();
-        let again = decision(vec![created(3)], vec![probe(3)]);
+        let again = decision(vec![created(3)], vec![run(3)]);
         match store.commit(at(3), &again, Some(id)) {
             Err(StoreError::EffectNotPending(not)) => assert_eq!(not, id),
             other => panic!("expected EffectNotPending, got {other:?}"),
@@ -573,7 +578,7 @@ mod tests {
     fn an_effect_exists_only_if_its_events_were_committed() {
         let mut store = Store::open_in_memory().unwrap();
         refuse_appends(&store);
-        let refused = decision(vec![created(1)], vec![probe(1)]);
+        let refused = decision(vec![created(1)], vec![run(1)]);
         assert!(store.commit(at(1), &refused, None).is_err());
         assert_eq!(pending(&store), vec![]);
     }
@@ -581,7 +586,7 @@ mod tests {
     #[test]
     fn an_effect_id_is_never_used_again() {
         let mut store = Store::open_in_memory().unwrap();
-        let ask = decision(vec![], vec![probe(1)]);
+        let ask = decision(vec![], vec![run(1)]);
         let first = store.commit(at(1), &ask, None).unwrap().effects[0];
         store
             .commit(at(2), &Decision::default(), Some(first))
@@ -596,15 +601,12 @@ mod tests {
         let path = dir.join("state.sqlite");
         let id = Store::open(&path)
             .unwrap()
-            .commit(at(1), &decision(vec![created(1)], vec![probe(1)]), None)
+            .commit(at(1), &decision(vec![created(1)], vec![run(1)]), None)
             .unwrap()
             .effects[0];
         assert_eq!(
             pending(&Store::open(&path).unwrap()),
-            vec![PendingEffect {
-                id,
-                effect: probe(1),
-            }]
+            vec![PendingEffect { id, effect: run(1) }]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -616,7 +618,7 @@ mod tests {
         let bad = testing::append_undecodable_effect(&path).unwrap();
         let good = Store::open(&path)
             .unwrap()
-            .commit(at(1), &decision(vec![], vec![probe(1)]), None)
+            .commit(at(1), &decision(vec![], vec![run(1)]), None)
             .unwrap()
             .effects[0];
         let rows = Store::open(&path).unwrap().pending_effects().unwrap();
@@ -631,7 +633,7 @@ mod tests {
             second.as_ref().unwrap(),
             &PendingEffect {
                 id: good,
-                effect: probe(1),
+                effect: run(1),
             }
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -658,7 +660,7 @@ mod tests {
         let mut store = Store::open(&path).unwrap();
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         store
-            .commit(at(1), &decision(vec![], vec![probe(1)]), None)
+            .commit(at(1), &decision(vec![], vec![run(1)]), None)
             .unwrap();
         assert_eq!(pending(&store).len(), 1);
         drop(store);

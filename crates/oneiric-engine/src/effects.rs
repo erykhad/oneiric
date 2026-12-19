@@ -1,5 +1,5 @@
-//! Running effects: the [`Executor`] interface that real executors (a
-//! provider supervisor, later) implement, the [`EffectContext`] each effect
+//! Running effects: the [`Executor`] interface that real executors (the
+//! Claude provider's, in `oneiric-server`) implement, the [`EffectContext`] each effect
 //! gets, and the engine's internal `Worker`, which starts each committed
 //! effect and keeps track of the running ones.
 //!
@@ -62,9 +62,9 @@ pub trait Executor: Send + Sync + 'static {
     fn run(&self, effect: &Effect, ctx: EffectContext) -> EffectFuture;
 }
 
-/// The executor of a daemon that runs no effects: a release build has
-/// none yet ([`Effect`]). One that arrives anyway is logged and reported
-/// interrupted, since nothing ran it.
+/// The executor of a daemon that runs no effects (tests that need none).
+/// One that arrives anyway is logged and reported interrupted, since
+/// nothing ran it.
 pub struct NoExecutor;
 
 impl Executor for NoExecutor {
@@ -242,7 +242,7 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    use oneiric_core::{Decision, Event, ThreadId, Timestamp};
+    use oneiric_core::{Decision, Event, ThreadId, Timestamp, TurnOutcome, WorkingFolder};
     use oneiric_store::{PendingEffect, Store, StoreError};
 
     use super::*;
@@ -373,9 +373,54 @@ mod tests {
         state.threads[&ThreadId::new(1)].title.clone()
     }
 
-    fn probe() -> Command {
-        Command::Probe {
+    /// The last event in `dir`'s log, read beside the engine.
+    fn last_event(dir: &Path) -> Event {
+        let store = Store::open(&db(dir)).unwrap();
+        let latest = store.latest_seq().unwrap();
+        store.read_after(latest - 1, 1).unwrap().remove(0).event
+    }
+
+    /// Whether `dir`'s log ends with thread `thread`'s turn `turn` ended
+    /// interrupted.
+    fn ended_interrupted(dir: &Path, thread: u64, turn: u64) -> bool {
+        matches!(
+            last_event(dir),
+            Event::TurnEnded { thread_id, turn: t, outcome: TurnOutcome::Interrupted, .. }
+                if thread_id == ThreadId::new(thread) && t == turn
+        )
+    }
+
+    /// A message to thread `thread`, which asks for a turn's effect.
+    fn send_to(thread: u64) -> Command {
+        Command::SendMessage {
+            thread_id: ThreadId::new(thread),
+            text: "hi".into(),
+        }
+    }
+
+    fn send() -> Command {
+        send_to(1)
+    }
+
+    /// The effect a message to thread `thread` asks for, as turn `turn`.
+    fn run_turn(thread: u64, turn: u64) -> Effect {
+        Effect::RunTurn {
+            thread_id: ThreadId::new(thread),
+            turn,
+            text: "hi".into(),
+            folder: WorkingFolder::Home,
+            resume: None,
+        }
+    }
+
+    /// Thread 1's turn `turn` ended, as a result or a report.
+    fn end(turn: u64) -> Command {
+        Command::EndTurn {
             thread_id: ThreadId::new(1),
+            turn,
+            outcome: TurnOutcome::Completed,
+            reply: Some("hello".into()),
+            usage: None,
         }
     }
 
@@ -393,20 +438,45 @@ mod tests {
         }
     }
 
-    /// Thread 1, and an effect on it, started.
-    async fn probing(
+    /// Thread 1, and its first turn's effect, started.
+    async fn running(
         engine: &EngineHandle,
         started: &mut mpsc::UnboundedReceiver<Started>,
     ) -> Started {
-        engine
-            .execute(Command::CreateThread {
-                title: "t".into(),
-                project_id: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(engine.execute(probe()).await.unwrap(), vec![]);
+        engine.execute(create("t")).await.unwrap();
+        engine.execute(send()).await.unwrap();
         started.recv().await.unwrap()
+    }
+
+    /// A thread with turn 1 running and its effect in the outbox, as a
+    /// daemon that died while it ran leaves them.
+    fn left_running(dir: &Path) {
+        let mut store = Store::open(&db(dir)).unwrap();
+        let asked = Decision {
+            events: vec![
+                Event::ThreadCreated {
+                    thread_id: ThreadId::new(1),
+                    project_id: None,
+                    title: "t".into(),
+                    created_at: Timestamp::from_millis(1),
+                },
+                Event::TurnStarted {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                    text: Some("hi".into()),
+                    started_at: Timestamp::from_millis(1),
+                },
+            ],
+            effects: vec![run_turn(1, 1)],
+        };
+        store
+            .commit(Timestamp::from_millis(1), &asked, None)
+            .unwrap();
+    }
+
+    /// Whether a change is thread 1 idle again (its turn ended).
+    fn idle_again(change: &Change) -> bool {
+        matches!(change, Change::ThreadUpserted { thread, .. } if thread.turn.is_none() && thread.turns > 0)
     }
 
     #[tokio::test]
@@ -414,23 +484,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (engine, mut started) = engine(dir.path());
         let (_, mut stream) = engine.open_stream(None, None).await.unwrap();
-        let run = probing(&engine, &mut started).await;
-        assert_eq!(
-            run.effect,
-            Effect::Probe {
-                thread_id: ThreadId::new(1)
-            }
-        );
+        let run = running(&engine, &mut started).await;
+        assert_eq!(run.effect, run_turn(1, 1));
         assert_eq!(run.outbox.len(), 1, "started before its commit");
-        run.finish.send(Some(rename("probed"))).unwrap();
-        let mut renamed = None;
-        while renamed.is_none() {
-            if let Change::ThreadUpserted { thread, .. } = stream.next().await.unwrap().unwrap()
-                && thread.title == "probed"
-            {
-                renamed = Some(thread);
-            }
-        }
+        run.finish.send(Some(end(1))).unwrap();
+        while !idle_again(&stream.next().await.unwrap().unwrap()) {}
         assert_eq!(pending(dir.path()), vec![], "finished with its result");
     }
 
@@ -438,16 +496,16 @@ mod tests {
     async fn what_an_effect_reports_is_committed_while_it_runs() {
         let dir = tempfile::tempdir().unwrap();
         let (engine, mut started) = engine(dir.path());
-        let run = probing(&engine, &mut started).await;
-        let reported = run.ctx.report(rename("working")).await.unwrap();
-        assert_eq!(
-            reported.iter().map(|c| &c.event).collect::<Vec<_>>(),
-            [&Event::ThreadRenamed {
-                thread_id: ThreadId::new(1),
-                title: "working".into(),
-            }]
+        let run = running(&engine, &mut started).await;
+        let reported = run.ctx.report(end(1)).await.unwrap();
+        assert!(
+            matches!(
+                reported.iter().map(|c| &c.event).collect::<Vec<_>>()[..],
+                [Event::TurnEnded { turn: 1, .. }]
+            ),
+            "{reported:?}"
         );
-        assert_eq!(title(dir.path()), "working");
+        assert!(matches!(last_event(dir.path()), Event::TurnEnded { .. }));
         assert_eq!(pending(dir.path()).len(), 1, "a report does not finish it");
         drop(run.finish);
         engine.shutdown().await;
@@ -458,14 +516,14 @@ mod tests {
     async fn a_rejected_result_still_finishes_its_effect() {
         let dir = tempfile::tempdir().unwrap();
         let (engine, mut started) = engine(dir.path());
-        let run = probing(&engine, &mut started).await;
+        let run = running(&engine, &mut started).await;
         engine
             .execute(Command::DeleteThread {
                 thread_id: ThreadId::new(1),
             })
             .await
             .unwrap();
-        run.finish.send(Some(rename("too late"))).unwrap();
+        run.finish.send(Some(end(1))).unwrap();
         engine.shutdown().await;
         assert_eq!(pending(dir.path()), vec![]);
     }
@@ -473,28 +531,11 @@ mod tests {
     #[tokio::test]
     async fn an_effect_the_last_run_left_is_reported_interrupted_not_run_again() {
         let dir = tempfile::tempdir().unwrap();
-        {
-            let mut store = Store::open(&db(dir.path())).unwrap();
-            let created = Event::ThreadCreated {
-                thread_id: ThreadId::new(1),
-                project_id: None,
-                title: "t".into(),
-                created_at: Timestamp::from_millis(1),
-            };
-            let asked = Decision {
-                events: vec![created],
-                effects: vec![Effect::Probe {
-                    thread_id: ThreadId::new(1),
-                }],
-            };
-            store
-                .commit(Timestamp::from_millis(1), &asked, None)
-                .unwrap();
-        }
+        left_running(dir.path());
         let (engine, mut started) = engine(dir.path());
         engine.shutdown().await;
         assert!(started.try_recv().is_err(), "it was run again");
-        assert_eq!(title(dir.path()), "probe interrupted");
+        assert!(ended_interrupted(dir.path(), 1, 1));
         assert_eq!(pending(dir.path()), vec![]);
     }
 
@@ -502,27 +543,11 @@ mod tests {
     async fn an_undecodable_effect_stays_pending_and_the_others_are_reported() {
         let dir = tempfile::tempdir().unwrap();
         let bad = oneiric_store::testing::append_undecodable_effect(&db(dir.path())).unwrap();
-        {
-            let mut store = Store::open(&db(dir.path())).unwrap();
-            let asked = Decision {
-                events: vec![Event::ThreadCreated {
-                    thread_id: ThreadId::new(1),
-                    project_id: None,
-                    title: "t".into(),
-                    created_at: Timestamp::from_millis(1),
-                }],
-                effects: vec![Effect::Probe {
-                    thread_id: ThreadId::new(1),
-                }],
-            };
-            store
-                .commit(Timestamp::from_millis(1), &asked, None)
-                .unwrap();
-        }
+        left_running(dir.path());
         let (engine, mut started) = engine(dir.path());
         engine.shutdown().await;
         assert!(started.try_recv().is_err(), "it was run again");
-        assert_eq!(title(dir.path()), "probe interrupted");
+        assert!(ended_interrupted(dir.path(), 1, 1));
         let left = Store::open(&db(dir.path()))
             .unwrap()
             .pending_effects()
@@ -537,14 +562,16 @@ mod tests {
     async fn stopping_tells_running_effects_and_commits_what_they_return() {
         let dir = tempfile::tempdir().unwrap();
         let (engine, mut started) = engine(dir.path());
-        let run = probing(&engine, &mut started).await;
+        let run = running(&engine, &mut started).await;
         assert!(!run.ctx.is_stopping());
         tokio::spawn(async move {
             run.ctx.stopping().await;
-            let _ = run.finish.send(Some(rename("stopped with the daemon")));
+            let _ = run.finish.send(Some(Command::EndInterruptedTurn {
+                thread_id: ThreadId::new(1),
+            }));
         });
         engine.shutdown().await;
-        assert_eq!(title(dir.path()), "stopped with the daemon");
+        assert!(ended_interrupted(dir.path(), 1, 1));
         assert_eq!(pending(dir.path()), vec![]);
         assert!(matches!(
             engine.latest_seq().await,
@@ -556,16 +583,16 @@ mod tests {
     async fn an_effect_still_running_after_the_grace_period_is_reported_at_the_next_start() {
         let dir = tempfile::tempdir().unwrap();
         let (engine, mut started) = engine(dir.path());
-        let run = probing(&engine, &mut started).await;
+        let run = running(&engine, &mut started).await;
         engine.shutdown().await;
         assert_eq!(pending(dir.path()).len(), 1);
-        assert_eq!(title(dir.path()), "t");
+        assert!(matches!(last_event(dir.path()), Event::TurnStarted { .. }));
         drop(run);
 
         let (engine, mut started) = self::engine(dir.path());
         engine.shutdown().await;
         assert!(started.try_recv().is_err());
-        assert_eq!(title(dir.path()), "probe interrupted");
+        assert!(ended_interrupted(dir.path(), 1, 1));
         assert_eq!(pending(dir.path()), vec![]);
     }
 
@@ -573,16 +600,10 @@ mod tests {
     async fn an_effect_that_panics_is_reported_interrupted() {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_with(dir.path(), Panics);
-        engine
-            .execute(Command::CreateThread {
-                title: "t".into(),
-                project_id: None,
-            })
-            .await
-            .unwrap();
-        engine.execute(probe()).await.unwrap();
+        engine.execute(create("t")).await.unwrap();
+        engine.execute(send()).await.unwrap();
         engine.shutdown().await;
-        assert_eq!(title(dir.path()), "probe interrupted");
+        assert!(ended_interrupted(dir.path(), 1, 1));
         assert_eq!(pending(dir.path()), vec![]);
     }
 
@@ -590,23 +611,17 @@ mod tests {
     async fn without_an_executor_an_effect_is_reported_interrupted() {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_with(dir.path(), NoExecutor);
-        engine
-            .execute(Command::CreateThread {
-                title: "t".into(),
-                project_id: None,
-            })
-            .await
-            .unwrap();
-        engine.execute(probe()).await.unwrap();
+        engine.execute(create("t")).await.unwrap();
+        engine.execute(send()).await.unwrap();
         engine.shutdown().await;
-        assert_eq!(title(dir.path()), "probe interrupted");
+        assert!(ended_interrupted(dir.path(), 1, 1));
     }
 
     #[tokio::test]
     async fn dropping_every_handle_tells_running_effects_to_stop() {
         let dir = tempfile::tempdir().unwrap();
         let (engine, mut started) = engine(dir.path());
-        let run = probing(&engine, &mut started).await;
+        let run = running(&engine, &mut started).await;
         drop(engine);
         tokio::time::timeout(Duration::from_secs(5), run.ctx.stopping())
             .await
@@ -619,15 +634,15 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let (fake, mut started) = fake(dir.path());
             let engine = engine_grace(dir.path(), fake, Duration::from_secs(10));
-            let run = probing(&engine, &mut started).await;
+            let run = running(&engine, &mut started).await;
             tokio::spawn(async move {
                 run.ctx.stopping().await;
-                let _ = run.finish.send(Some(rename("stopped")));
+                let _ = run.finish.send(Some(end(1)));
             });
             let began = std::time::Instant::now();
             engine.shutdown().await;
             let took = began.elapsed();
-            assert_eq!(title(dir.path()), "stopped");
+            assert!(matches!(last_event(dir.path()), Event::TurnEnded { .. }));
             assert!(took < Duration::from_secs(2), "shutdown took {took:?}");
         }
     }
@@ -638,7 +653,7 @@ mod tests {
         let (seen, mut rx) = mpsc::unbounded_channel();
         let engine = engine_with(dir.path(), Spawns(seen));
         engine.execute(create("t")).await.unwrap();
-        engine.execute(probe()).await.unwrap();
+        engine.execute(send()).await.unwrap();
         let seen = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()
@@ -653,10 +668,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_with(dir.path(), PanicsAtStart);
         engine.execute(create("t")).await.unwrap();
-        engine.execute(probe()).await.unwrap();
-        engine.execute(create("after")).await.unwrap();
+        engine.execute(send()).await.unwrap();
+        engine.execute(rename("after")).await.unwrap();
         engine.shutdown().await;
-        assert_eq!(title(dir.path()), "probe interrupted");
+        assert_eq!(title(dir.path()), "after");
+        let state = Store::open(&db(dir.path())).unwrap().load_state().unwrap();
+        assert_eq!(
+            state.threads[&ThreadId::new(1)].turn,
+            None,
+            "ended interrupted"
+        );
         assert_eq!(pending(dir.path()), vec![]);
     }
 
@@ -664,10 +685,11 @@ mod tests {
     async fn an_effect_asked_for_while_stopping_is_committed_not_started() {
         let dir = tempfile::tempdir().unwrap();
         let (engine, mut started) = engine(dir.path());
-        let run = probing(&engine, &mut started).await;
+        let run = running(&engine, &mut started).await;
         tokio::spawn(async move {
             run.ctx.stopping().await;
-            run.ctx.report(probe()).await.unwrap();
+            run.ctx.report(end(1)).await.unwrap();
+            run.ctx.report(send()).await.unwrap();
             let _ = run.finish.send(None);
         });
         engine.shutdown().await;
@@ -677,9 +699,7 @@ mod tests {
                 .into_iter()
                 .map(|p| p.effect)
                 .collect::<Vec<_>>(),
-            vec![Effect::Probe {
-                thread_id: ThreadId::new(1)
-            }]
+            vec![run_turn(1, 2)]
         );
     }
 
@@ -687,27 +707,30 @@ mod tests {
     async fn a_result_that_cannot_be_committed_leaves_its_effect_pending() {
         let dir = tempfile::tempdir().unwrap();
         let (engine, mut started) = engine(dir.path());
-        let run = probing(&engine, &mut started).await;
+        let run = running(&engine, &mut started).await;
         oneiric_store::testing::refuse_appends(&db(dir.path())).unwrap();
-        run.finish.send(Some(rename("lost"))).unwrap();
+        run.finish.send(Some(end(1))).unwrap();
         engine.shutdown().await;
         assert_eq!(pending(dir.path()).len(), 1);
-        assert_eq!(title(dir.path()), "t");
+        assert!(matches!(last_event(dir.path()), Event::TurnStarted { .. }));
     }
 
     #[tokio::test]
     async fn a_rejected_report_changes_nothing_and_the_effect_runs_on() {
         let dir = tempfile::tempdir().unwrap();
         let (engine, mut started) = engine(dir.path());
-        let run = probing(&engine, &mut started).await;
+        let run = running(&engine, &mut started).await;
         assert!(matches!(
-            run.ctx.report(rename(" ")).await,
+            run.ctx.report(end(2)).await,
             Err(EngineError::Rejected(_))
         ));
         assert_eq!(pending(dir.path()).len(), 1);
-        run.finish.send(Some(rename("done"))).unwrap();
+        run.finish.send(Some(end(1))).unwrap();
         engine.shutdown().await;
-        assert_eq!(title(dir.path()), "done");
+        assert!(matches!(
+            last_event(dir.path()),
+            Event::TurnEnded { turn: 1, .. }
+        ));
         assert_eq!(pending(dir.path()), vec![]);
     }
 
@@ -720,12 +743,11 @@ mod tests {
         }
         // Sent together, not one after the other's reply: the engine takes
         // them in arrival order, and must start their effects in that order.
-        let probe = |id| {
-            engine.execute(Command::Probe {
-                thread_id: ThreadId::new(id),
-            })
-        };
-        let (a, b, c) = tokio::join!(probe(1), probe(2), probe(3));
+        let (a, b, c) = tokio::join!(
+            engine.execute(send_to(1)),
+            engine.execute(send_to(2)),
+            engine.execute(send_to(3))
+        );
         for result in [a, b, c] {
             result.unwrap();
         }
@@ -733,30 +755,19 @@ mod tests {
         for _ in 1..=3 {
             order.push(started.recv().await.unwrap().effect);
         }
-        assert_eq!(
-            order,
-            (1..=3)
-                .map(|id| Effect::Probe {
-                    thread_id: ThreadId::new(id)
-                })
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(order, (1..=3).map(|id| run_turn(id, 1)).collect::<Vec<_>>());
     }
 
     #[tokio::test]
     async fn a_result_can_ask_for_a_further_effect() {
         let dir = tempfile::tempdir().unwrap();
         let (engine, mut started) = engine(dir.path());
-        let first = probing(&engine, &mut started).await;
+        let first = running(&engine, &mut started).await;
         let first_id = first.outbox[0].id;
-        first.finish.send(Some(probe())).unwrap();
+        first.ctx.report(end(1)).await.unwrap();
+        first.finish.send(Some(send())).unwrap();
         let second = started.recv().await.unwrap();
-        assert_eq!(
-            second.effect,
-            Effect::Probe {
-                thread_id: ThreadId::new(1)
-            }
-        );
+        assert_eq!(second.effect, run_turn(1, 2));
         let outbox: Vec<EffectId> = second.outbox.iter().map(|p| p.id).collect();
         assert_eq!(outbox.len(), 1);
         assert!(outbox[0] > first_id, "the first is finished");

@@ -3,7 +3,10 @@
 //! [`State`], or rejects it with a [`DecideError`]. Time and fresh ids
 //! arrive in [`DecideContext`], so deciding stays pure.
 
-use crate::{Command, Effect, Event, ProjectId, ProjectRoot, State, Thread, ThreadId, Timestamp};
+use crate::{
+    Command, CurrentTurn, Effect, Event, ProjectId, ProjectRoot, State, Thread, ThreadId,
+    Timestamp, TurnOutcome, WorkingFolder,
+};
 
 /// Inputs that would otherwise make [`decide`] impure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +36,12 @@ pub enum DecideError {
     ArchivedProject { name: String },
     #[error("the project {name:?} has threads that were not shown when deleting it was confirmed")]
     ProjectHasUnseenThreads { name: String },
+    #[error("message must not be empty")]
+    EmptyMessage,
+    #[error("{0} is still running a turn; wait for it to end")]
+    TurnRunning(ThreadId),
+    #[error("{thread_id} is not running turn {turn}")]
+    NotCurrentTurn { thread_id: ThreadId, turn: u64 },
 }
 
 /// What a command commits: its events, and the effects to run once they
@@ -192,19 +201,167 @@ pub fn decide(
             }]
             .into())
         }
-        #[cfg(feature = "test-support")]
-        Command::Probe { thread_id } => {
-            if !state.threads.contains_key(thread_id) {
-                return Err(DecideError::UnknownThread(*thread_id));
-            }
-            Ok(Decision {
-                events: Vec::new(),
-                effects: vec![Effect::Probe {
+        Command::SendMessage { thread_id, text } => send_message(state, *thread_id, text, ctx),
+        Command::RecordProviderSession {
+            thread_id,
+            session_id,
+        } => {
+            let thread = existing_thread(state, *thread_id)?;
+            Ok(unless(
+                thread.provider_session.as_deref() == Some(session_id),
+                || Event::ProviderSessionStarted {
                     thread_id: *thread_id,
-                }],
+                    session_id: session_id.clone(),
+                },
+            )
+            .into())
+        }
+        Command::StartProviderTurn { thread_id } => {
+            let thread = existing_thread(state, *thread_id)?;
+            Ok(unless(thread.turn.is_some(), || Event::TurnStarted {
+                thread_id: *thread_id,
+                turn: thread.turns + 1,
+                text: None,
+                started_at: ctx.now,
             })
+            .into())
+        }
+        Command::WaitForUsageLimit {
+            thread_id,
+            turn,
+            resets_at,
+        } => {
+            let current = current_turn(state, *thread_id, *turn)?;
+            // The provider says so again on every retry; once is enough.
+            Ok(unless(current.waiting == Some(*resets_at), || {
+                Event::UsageLimitWaitStarted {
+                    thread_id: *thread_id,
+                    turn: *turn,
+                    resets_at: *resets_at,
+                }
+            })
+            .into())
+        }
+        Command::EndUsageLimitWait { thread_id, turn } => {
+            let current = current_turn(state, *thread_id, *turn)?;
+            Ok(
+                unless(current.waiting.is_none(), || Event::UsageLimitWaitEnded {
+                    thread_id: *thread_id,
+                    turn: *turn,
+                })
+                .into(),
+            )
+        }
+        Command::RecordToolDenied {
+            thread_id,
+            turn,
+            tool,
+            reason,
+        } => {
+            current_turn(state, *thread_id, *turn)?;
+            Ok(vec![Event::ToolCallDenied {
+                thread_id: *thread_id,
+                turn: *turn,
+                tool: tool.clone(),
+                reason: reason.clone(),
+            }]
+            .into())
+        }
+        Command::EndTurn {
+            thread_id,
+            turn,
+            outcome,
+            reply,
+            usage,
+        } => {
+            current_turn(state, *thread_id, *turn)?;
+            Ok(vec![Event::TurnEnded {
+                thread_id: *thread_id,
+                turn: *turn,
+                outcome: outcome.clone(),
+                reply: reply.clone(),
+                usage: *usage,
+                ended_at: ctx.now,
+            }]
+            .into())
+        }
+        Command::EndInterruptedTurn { thread_id } => {
+            let thread = existing_thread(state, *thread_id)?;
+            // Not run again: whether to is still open (a later slice may
+            // re-run it); the next message resumes the provider session.
+            Ok(thread
+                .turn
+                .as_ref()
+                .map(|current| Event::TurnEnded {
+                    thread_id: *thread_id,
+                    turn: current.turn,
+                    outcome: TurnOutcome::Interrupted,
+                    reply: None,
+                    usage: None,
+                    ended_at: ctx.now,
+                })
+                .into_iter()
+                .collect::<Vec<_>>()
+                .into())
         }
     }
+}
+
+/// Start the thread's next turn with `text`, and ask for the effect that
+/// runs it on the provider: in the thread's working folder, resuming its
+/// provider session if it has one.
+fn send_message(
+    state: &State,
+    thread_id: ThreadId,
+    text: &str,
+    ctx: DecideContext,
+) -> Result<Decision, DecideError> {
+    let thread = existing_thread(state, thread_id)?;
+    // Sent as typed (leading spaces may matter in a message), unless there
+    // is nothing in it.
+    if text.trim().is_empty() {
+        return Err(DecideError::EmptyMessage);
+    }
+    if thread.turn.is_some() {
+        return Err(DecideError::TurnRunning(thread_id));
+    }
+    let turn = thread.turns + 1;
+    let folder = match thread.project_id.and_then(|id| state.projects.get(&id)) {
+        Some(project) => WorkingFolder::Project(project.root.clone()),
+        None => WorkingFolder::Home,
+    };
+    Ok(Decision {
+        events: vec![Event::TurnStarted {
+            thread_id,
+            turn,
+            text: Some(text.to_owned()),
+            started_at: ctx.now,
+        }],
+        effects: vec![Effect::RunTurn {
+            thread_id,
+            turn,
+            text: text.to_owned(),
+            folder,
+            resume: thread.provider_session.clone(),
+        }],
+    })
+}
+
+fn existing_thread(state: &State, id: ThreadId) -> Result<&Thread, DecideError> {
+    state.threads.get(&id).ok_or(DecideError::UnknownThread(id))
+}
+
+/// Thread `thread_id`'s running turn, which must be number `turn`.
+fn current_turn(
+    state: &State,
+    thread_id: ThreadId,
+    turn: u64,
+) -> Result<&CurrentTurn, DecideError> {
+    existing_thread(state, thread_id)?
+        .turn
+        .as_ref()
+        .filter(|current| current.turn == turn)
+        .ok_or(DecideError::NotCurrentTurn { thread_id, turn })
 }
 
 /// Delete `project_id` and its threads (see [`Command::DeleteProject`]).
@@ -877,34 +1034,332 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_probe_asks_for_its_effect_and_commits_no_event() {
-        let state = after(&[Command::CreateThread {
+    // Turns.
+
+    fn thread_in_no_project() -> State {
+        after(&[Command::CreateThread {
             title: "t".into(),
             project_id: None,
-        }]);
-        let probe = Command::Probe {
+        }])
+    }
+
+    fn send(thread: u64, text: &str) -> Command {
+        Command::SendMessage {
+            thread_id: ThreadId::new(thread),
+            text: text.into(),
+        }
+    }
+
+    fn end(turn: u64, outcome: TurnOutcome) -> Command {
+        Command::EndTurn {
             thread_id: ThreadId::new(1),
-        };
+            turn,
+            outcome,
+            reply: None,
+            usage: None,
+        }
+    }
+
+    /// `state` after `command`, which must be accepted.
+    fn then(mut state: State, command: &Command, at: u64) -> State {
+        let decision = decide(&state, command, ctx_at(at)).unwrap();
+        for event in &decision.events {
+            state.apply(event);
+        }
+        state
+    }
+
+    fn ctx_at(millis: u64) -> DecideContext {
+        DecideContext {
+            now: Timestamp::from_millis(millis),
+            ..ctx(99)
+        }
+    }
+
+    fn status(state: &State) -> crate::ThreadStatus {
+        state.threads[&ThreadId::new(1)].status()
+    }
+
+    #[test]
+    fn a_message_starts_a_turn_and_asks_for_its_run_in_the_home_folder() {
+        let state = thread_in_no_project();
+        let decision = decide(&state, &send(1, "  hello\n"), ctx_at(5)).unwrap();
         assert_eq!(
-            decide(&state, &probe, ctx(2)),
-            Ok(Decision {
-                events: vec![],
-                effects: vec![Effect::Probe {
-                    thread_id: ThreadId::new(1)
+            decision,
+            Decision {
+                events: vec![Event::TurnStarted {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                    text: Some("  hello\n".into()),
+                    started_at: Timestamp::from_millis(5),
                 }],
-            })
+                effects: vec![Effect::RunTurn {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                    text: "  hello\n".into(),
+                    folder: WorkingFolder::Home,
+                    resume: None,
+                }],
+            }
+        );
+        let state = then(state, &send(1, "  hello\n"), 5);
+        assert_eq!(status(&state), crate::ThreadStatus::Running);
+    }
+
+    #[test]
+    fn a_thread_in_a_project_runs_in_its_root_and_resumes_its_session() {
+        let state = after(&[
+            create_project(&abs("work/app")),
+            Command::CreateThread {
+                title: "t".into(),
+                project_id: Some(ProjectId::new(1)),
+            },
+        ]);
+        let state = then(
+            state,
+            &Command::RecordProviderSession {
+                thread_id: ThreadId::new(2),
+                session_id: "s-1".into(),
+            },
+            1,
+        );
+        let decision = decide(&state, &send(2, "hi"), ctx_at(2)).unwrap();
+        assert_eq!(
+            decision.effects,
+            vec![Effect::RunTurn {
+                thread_id: ThreadId::new(2),
+                turn: 1,
+                text: "hi".into(),
+                folder: WorkingFolder::Project(ProjectRoot::from_stored(abs("work/app"))),
+                resume: Some("s-1".into()),
+            }]
         );
     }
 
     #[test]
-    fn a_probe_of_an_unknown_thread_is_rejected() {
-        let probe = Command::Probe {
-            thread_id: ThreadId::new(3),
+    fn a_message_needs_a_thread_text_and_no_running_turn() {
+        let state = thread_in_no_project();
+        assert_eq!(
+            decide(&state, &send(9, "hi"), ctx(2)),
+            Err(DecideError::UnknownThread(ThreadId::new(9)))
+        );
+        assert_eq!(
+            decide(&state, &send(1, " \n\t"), ctx(2)),
+            Err(DecideError::EmptyMessage)
+        );
+        let state = then(state, &send(1, "hi"), 3);
+        assert_eq!(
+            decide(&state, &send(1, "again"), ctx(4)),
+            Err(DecideError::TurnRunning(ThreadId::new(1)))
+        );
+    }
+
+    #[test]
+    fn a_turn_ends_with_its_outcome_reply_and_usage_and_the_next_is_numbered_after_it() {
+        let state = then(thread_in_no_project(), &send(1, "hi"), 3);
+        let usage = crate::TurnUsage {
+            input_tokens: 2,
+            output_tokens: 4,
+            cache_creation_input_tokens: 19_223,
+            cache_read_input_tokens: 0,
+            cost_micro_usd: Some(3_847),
+        };
+        let ended = Command::EndTurn {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            outcome: TurnOutcome::Completed,
+            reply: Some("hello".into()),
+            usage: Some(usage),
         };
         assert_eq!(
-            decide(&State::default(), &probe, ctx(1)),
-            Err(DecideError::UnknownThread(ThreadId::new(3)))
+            events_of(&state, &ended, ctx_at(7)).unwrap(),
+            vec![Event::TurnEnded {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                outcome: TurnOutcome::Completed,
+                reply: Some("hello".into()),
+                usage: Some(usage),
+                ended_at: Timestamp::from_millis(7),
+            }]
         );
+        let state = then(state, &ended, 7);
+        assert_eq!(status(&state), crate::ThreadStatus::Idle);
+        let next = decide(&state, &send(1, "more"), ctx(8)).unwrap();
+        assert!(matches!(
+            next.events[..],
+            [Event::TurnStarted { turn: 2, .. }]
+        ));
+    }
+
+    #[test]
+    fn reports_about_a_turn_that_is_not_running_are_refused() {
+        let state = thread_in_no_project();
+        let not_current = Err(DecideError::NotCurrentTurn {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+        });
+        assert_eq!(
+            decide(&state, &end(1, TurnOutcome::Completed), ctx(2)),
+            not_current
+        );
+        let state = then(state, &send(1, "hi"), 3);
+        let state = then(state, &end(1, TurnOutcome::Completed), 4);
+        // A second end of the same turn (a late report) changes nothing.
+        assert_eq!(
+            decide(&state, &end(1, TurnOutcome::Completed), ctx(5)),
+            not_current
+        );
+        let deny = Command::RecordToolDenied {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            tool: "Edit".into(),
+            reason: "no".into(),
+        };
+        assert_eq!(decide(&state, &deny, ctx(5)), not_current);
+        let wait = Command::WaitForUsageLimit {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            resets_at: None,
+        };
+        assert_eq!(decide(&state, &wait, ctx(5)), not_current);
+    }
+
+    #[test]
+    fn a_turn_waits_for_a_usage_limit_once_and_goes_on() {
+        let state = then(thread_in_no_project(), &send(1, "hi"), 3);
+        let resets_at = Some(Timestamp::from_millis(946_684_800_000));
+        let wait = Command::WaitForUsageLimit {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            resets_at,
+        };
+        assert_eq!(
+            events_of(&state, &wait, ctx(4)).unwrap(),
+            vec![Event::UsageLimitWaitStarted {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                resets_at,
+            }]
+        );
+        let state = then(state, &wait, 4);
+        assert_eq!(
+            status(&state),
+            crate::ThreadStatus::WaitingForUsageLimit { resets_at }
+        );
+        // Every retry says so again: nothing new.
+        assert_eq!(events_of(&state, &wait, ctx(5)).unwrap(), vec![]);
+        let goes_on = Command::EndUsageLimitWait {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+        };
+        let state = then(state, &goes_on, 6);
+        assert_eq!(status(&state), crate::ThreadStatus::Running);
+        assert_eq!(events_of(&state, &goes_on, ctx(7)).unwrap(), vec![]);
+        // Ending the turn while it waits ends the wait with it.
+        let state = then(state, &wait, 8);
+        let state = then(state, &end(1, TurnOutcome::UsageLimited { resets_at }), 9);
+        assert_eq!(status(&state), crate::ThreadStatus::Idle);
+    }
+
+    #[test]
+    fn a_denied_tool_call_is_recorded() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let deny = Command::RecordToolDenied {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            tool: "Edit".into(),
+            reason: "oneiric can't ask for approval yet".into(),
+        };
+        assert_eq!(
+            events_of(&state, &deny, ctx(4)).unwrap(),
+            vec![Event::ToolCallDenied {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                tool: "Edit".into(),
+                reason: "oneiric can't ask for approval yet".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn the_provider_session_is_recorded_when_it_changes() {
+        let state = thread_in_no_project();
+        let session = |id: &str| Command::RecordProviderSession {
+            thread_id: ThreadId::new(1),
+            session_id: id.into(),
+        };
+        let state = then(state, &session("a"), 1);
+        assert_eq!(
+            state.threads[&ThreadId::new(1)].provider_session.as_deref(),
+            Some("a")
+        );
+        assert_eq!(events_of(&state, &session("a"), ctx(2)).unwrap(), vec![]);
+        assert_eq!(events_of(&state, &session("b"), ctx(2)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_provider_can_start_a_turn_of_its_own() {
+        let start = Command::StartProviderTurn {
+            thread_id: ThreadId::new(1),
+        };
+        let state = thread_in_no_project();
+        assert_eq!(
+            events_of(&state, &start, ctx_at(4)).unwrap(),
+            vec![Event::TurnStarted {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                text: None,
+                started_at: Timestamp::from_millis(4),
+            }]
+        );
+        // While one runs, it is that one.
+        let state = then(state, &send(1, "hi"), 5);
+        assert_eq!(events_of(&state, &start, ctx(6)).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn an_interrupted_run_ends_the_running_turn_and_does_not_run_it_again() {
+        let interrupted = Command::EndInterruptedTurn {
+            thread_id: ThreadId::new(1),
+        };
+        let state = thread_in_no_project();
+        assert_eq!(events_of(&state, &interrupted, ctx(2)).unwrap(), vec![]);
+        let state = then(state, &send(1, "hi"), 3);
+        assert_eq!(
+            events_of(&state, &interrupted, ctx_at(4)).unwrap(),
+            vec![Event::TurnEnded {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                outcome: TurnOutcome::Interrupted,
+                reply: None,
+                usage: None,
+                ended_at: Timestamp::from_millis(4),
+            }]
+        );
+        let deleted = then(state, &delete_thread(1), 5);
+        assert_eq!(
+            decide(&deleted, &interrupted, ctx(6)),
+            Err(DecideError::UnknownThread(ThreadId::new(1)))
+        );
+    }
+
+    #[test]
+    fn every_turn_event_is_about_its_thread() {
+        let thread_id = ThreadId::new(3);
+        for event in [
+            Event::ProviderSessionStarted {
+                thread_id,
+                session_id: "s".into(),
+            },
+            Event::UsageLimitWaitEnded { thread_id, turn: 1 },
+            Event::ToolCallDenied {
+                thread_id,
+                turn: 1,
+                tool: "Bash".into(),
+                reason: "no".into(),
+            },
+        ] {
+            assert_eq!(event.subject(), Subject::Thread(thread_id));
+        }
     }
 }

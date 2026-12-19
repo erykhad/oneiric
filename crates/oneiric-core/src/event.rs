@@ -1,7 +1,7 @@
 //! What happened: [`Event`]s, committed facts that are never rejected, and
 //! the [`Subject`] each one changes.
 
-use crate::{ProjectId, ProjectRoot, ThreadId, Timestamp};
+use crate::{ProjectId, ProjectRoot, ThreadId, Timestamp, TurnOutcome, TurnUsage};
 
 /// A fact that happened. Events are never rejected once committed.
 ///
@@ -51,6 +51,51 @@ pub enum Event {
     ThreadDeleted {
         thread_id: ThreadId,
     },
+    /// The thread's turn number `turn` began: with the user's message,
+    /// or, with `text: None`, by the provider itself (a background task
+    /// it ran finished and it went on with it).
+    TurnStarted {
+        thread_id: ThreadId,
+        turn: u64,
+        text: Option<String>,
+        started_at: Timestamp,
+    },
+    /// The thread's provider session is now `session_id` (Claude's
+    /// `session_id`): the one its next process resumes.
+    ProviderSessionStarted {
+        thread_id: ThreadId,
+        session_id: String,
+    },
+    /// The turn is waiting for a plan's usage limit to reset, at
+    /// `resets_at` if the provider said when.
+    UsageLimitWaitStarted {
+        thread_id: ThreadId,
+        turn: u64,
+        resets_at: Option<Timestamp>,
+    },
+    /// The turn is no longer waiting for a usage limit: it went on.
+    UsageLimitWaitEnded {
+        thread_id: ThreadId,
+        turn: u64,
+    },
+    /// The provider asked to run `tool` during the turn and was told no,
+    /// for `reason` (until approvals exist, every such request is denied).
+    ToolCallDenied {
+        thread_id: ThreadId,
+        turn: u64,
+        tool: String,
+        reason: String,
+    },
+    /// The turn ended, with the provider's final reply and what it used
+    /// when it said.
+    TurnEnded {
+        thread_id: ThreadId,
+        turn: u64,
+        outcome: TurnOutcome,
+        reply: Option<String>,
+        usage: Option<TurnUsage>,
+        ended_at: Timestamp,
+    },
 }
 
 /// What an event is about: the one project or thread it changes.
@@ -73,7 +118,13 @@ impl Event {
             | Self::ThreadRenamed { thread_id, .. }
             | Self::ThreadArchived { thread_id, .. }
             | Self::ThreadUnarchived { thread_id }
-            | Self::ThreadDeleted { thread_id } => Subject::Thread(*thread_id),
+            | Self::ThreadDeleted { thread_id }
+            | Self::TurnStarted { thread_id, .. }
+            | Self::ProviderSessionStarted { thread_id, .. }
+            | Self::UsageLimitWaitStarted { thread_id, .. }
+            | Self::UsageLimitWaitEnded { thread_id, .. }
+            | Self::ToolCallDenied { thread_id, .. }
+            | Self::TurnEnded { thread_id, .. } => Subject::Thread(*thread_id),
         }
     }
 }

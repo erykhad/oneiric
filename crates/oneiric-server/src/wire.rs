@@ -276,6 +276,9 @@ mod tests {
             title: "t".into(),
             created_at: Timestamp::from_millis(5),
             archived_at: Some(Timestamp::from_millis(7)),
+            turns: 0,
+            turn: None,
+            provider_session: None,
         };
         assert_eq!(
             change(&Change::ThreadUpserted {

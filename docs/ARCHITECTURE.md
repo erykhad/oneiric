@@ -279,10 +279,9 @@ log (shutting its engine down first); `oneiric_ui::test_support` puts a
 workspace in a GPUI test window and records its events; `oneiric::test_support` opens the whole app against an
 in-process daemon. A test that starts a daemon still belongs in a crate's
 `tests/` (clippy's `disallowed-types` lists `TestDaemon` and
-`oneiric::test_support::Daemon`). Until the provider brings a real effect,
-`oneiric-core`'s `test-support` also adds a test-only `Command::Probe` and
-`Effect::Probe`, so the outbox and the effect worker can be tested (ADR
-0009); they are temporary.
+`oneiric::test_support::Daemon`). The outbox and the effect worker are
+tested on the real effect (`Effect::RunTurn`) with a fake executor; the
+temporary test-only probe effect that stood in for it is gone (ADR 0009).
 
 ## Resume
 

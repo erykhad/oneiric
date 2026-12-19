@@ -9,14 +9,5 @@ publish.workspace = true
 [dependencies]
 thiserror.workspace = true
 
-[features]
-# Test-only and temporary: Command::Probe and Effect::Probe, for testing the
-# outbox before any real effect exists. Enable it through oneiric-store's
-# test-support (which stores them), only from [dev-dependencies].
-test-support = []
-
-[dev-dependencies]
-oneiric-core = { workspace = true, features = ["test-support"] }
-
 [lints]
 workspace = true
