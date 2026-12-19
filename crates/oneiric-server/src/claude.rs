@@ -1046,7 +1046,6 @@ fn answer_for(decision: &ApprovalDecision) -> ApprovalAnswer {
     }
 }
 
-/// What kind of answer the adapter says a request wants, for the core.
 /// Claude's name for a permission mode a thread keeps.
 fn mode_for(mode: oneiric_core::PermissionMode) -> PermissionMode {
     match mode {
@@ -1055,6 +1054,7 @@ fn mode_for(mode: oneiric_core::PermissionMode) -> PermissionMode {
     }
 }
 
+/// What kind of answer the adapter says a request wants, for the core.
 fn request_kind(kind: AskKind) -> RequestKind {
     match kind {
         AskKind::Tool => RequestKind::Tool,

@@ -91,7 +91,7 @@ impl From<StoredAlways> for AlwaysAllow {
 /// schema 12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum StoredPlanMode {
+pub(super) enum StoredPermissionMode {
     Default,
     AcceptEdits,
 }
@@ -110,7 +110,7 @@ pub(super) enum StoredApprovalOutcome {
         answers: Vec<StoredAnswer>,
     },
     PlanApproved {
-        mode: StoredPlanMode,
+        mode: StoredPermissionMode,
     },
     PlanSentBack {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -131,7 +131,7 @@ pub(super) enum StoredDecision {
         answers: Vec<StoredAnswer>,
     },
     ApprovePlan {
-        mode: StoredPlanMode,
+        mode: StoredPermissionMode,
     },
     KeepPlanning {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,7 +213,7 @@ fn answers(stored: Vec<StoredAnswer>) -> Vec<Answer> {
         .collect()
 }
 
-impl From<PermissionMode> for StoredPlanMode {
+impl From<PermissionMode> for StoredPermissionMode {
     fn from(mode: PermissionMode) -> Self {
         match mode {
             PermissionMode::Default => Self::Default,
@@ -222,11 +222,11 @@ impl From<PermissionMode> for StoredPlanMode {
     }
 }
 
-impl From<StoredPlanMode> for PermissionMode {
-    fn from(mode: StoredPlanMode) -> Self {
+impl From<StoredPermissionMode> for PermissionMode {
+    fn from(mode: StoredPermissionMode) -> Self {
         match mode {
-            StoredPlanMode::Default => Self::Default,
-            StoredPlanMode::AcceptEdits => Self::AcceptEdits,
+            StoredPermissionMode::Default => Self::Default,
+            StoredPermissionMode::AcceptEdits => Self::AcceptEdits,
         }
     }
 }

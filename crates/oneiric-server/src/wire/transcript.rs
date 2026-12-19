@@ -274,7 +274,7 @@ fn entry(entry: &Entry) -> WireEntry {
                     answers: super::wire_answers(answers),
                 },
                 ApprovalOutcome::PlanApproved { mode } => WireApprovalOutcome::PlanApproved {
-                    mode: super::wire_plan_mode(*mode),
+                    mode: super::wire_permission_mode(*mode),
                 },
                 ApprovalOutcome::PlanSentBack { feedback } => WireApprovalOutcome::PlanSentBack {
                     feedback: feedback.clone(),

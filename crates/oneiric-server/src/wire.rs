@@ -202,7 +202,7 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
         queue_paused: thread.queue_paused,
         auto_resume: thread.auto_resume,
         retry_turns: thread.retryable.keys().copied().collect(),
-        permission_mode: thread.permission_mode.map(wire_plan_mode),
+        permission_mode: thread.permission_mode.map(wire_permission_mode),
     }
 }
 
@@ -253,10 +253,17 @@ pub(crate) fn wire_answers(answers: &[Answer]) -> Vec<WireAnswer> {
         .collect()
 }
 
-pub(crate) fn wire_plan_mode(mode: PermissionMode) -> WirePermissionMode {
+pub(crate) fn wire_permission_mode(mode: PermissionMode) -> WirePermissionMode {
     match mode {
         PermissionMode::Default => WirePermissionMode::Default,
         PermissionMode::AcceptEdits => WirePermissionMode::AcceptEdits,
+    }
+}
+
+fn permission_mode_from_wire(mode: WirePermissionMode) -> PermissionMode {
+    match mode {
+        WirePermissionMode::Default => PermissionMode::Default,
+        WirePermissionMode::AcceptEdits => PermissionMode::AcceptEdits,
     }
 }
 
@@ -276,10 +283,7 @@ fn decision_from_wire(decision: WireApprovalDecision) -> ApprovalDecision {
                 .collect(),
         },
         WireApprovalDecision::ApprovePlan { mode } => ApprovalDecision::ApprovePlan {
-            mode: match mode {
-                WirePermissionMode::Default => PermissionMode::Default,
-                WirePermissionMode::AcceptEdits => PermissionMode::AcceptEdits,
-            },
+            mode: permission_mode_from_wire(mode),
         },
         WireApprovalDecision::KeepPlanning { feedback } => {
             ApprovalDecision::KeepPlanning { feedback }

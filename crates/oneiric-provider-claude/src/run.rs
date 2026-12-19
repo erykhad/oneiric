@@ -821,8 +821,9 @@ fn answered(mut input: Value, answers: &[GivenAnswer]) -> Value {
 
 /// What "always allow" grants for `request`, from Claude's
 /// `permission_suggestions`: edits accepted for the session, when every
-/// suggestion is that; allow rules, when every one adds those; else
-/// nothing. Nothing, too, when Claude says the request must not offer a
+/// suggestion is that; allow rules, when every one adds those to the
+/// folder's own settings (`localSettings`, where the settings window
+/// lists them); else nothing. Nothing, too, when Claude says the request must not offer a
 /// lasting grant (`suppress_always_allow_rule`), would drop one
 /// (`auto_mode_unchecked`), or asks because of the user's own ask rule
 /// (`matched_ask_rule`).
@@ -844,7 +845,10 @@ fn always_allow(request: &Value) -> Option<AlwaysAllow> {
     }
     let mut rules = Vec::new();
     for suggestion in suggestions {
-        if suggestion["type"] != "addRules" || suggestion["behavior"] != "allow" {
+        if suggestion["type"] != "addRules"
+            || suggestion["behavior"] != "allow"
+            || suggestion["destination"] != "localSettings"
+        {
             return None;
         }
         rules.extend(suggestion["rules"].as_array()?.iter().cloned());
@@ -861,23 +865,30 @@ fn rules_label(rules: &[Value]) -> Option<String> {
     let mut labels: Vec<String> = Vec::new();
     for rule in rules {
         let tool = rule["toolName"].as_str().filter(|t| !t.trim().is_empty())?;
-        let label = match rule["ruleContent"].as_str().map(str::trim) {
-            Some(content) if !content.is_empty() => {
-                let content = content.strip_prefix("domain:").unwrap_or(content);
-                let content = content
-                    .strip_suffix(":*")
-                    .or_else(|| content.strip_suffix('*'))
-                    .unwrap_or(content)
-                    .trim_end();
-                if content.is_empty() { tool } else { content }.to_owned()
-            }
-            _ => tool.to_owned(),
-        };
+        let label = rule_label(tool, rule["ruleContent"].as_str());
         if !labels.contains(&label) {
             labels.push(label);
         }
     }
     (!labels.is_empty()).then(|| labels.join(", "))
+}
+
+/// What one rule (`tool`, and its content if it has one) covers: the
+/// content without its trailing wildcard (`npm test:*`, `cargo test *`,
+/// `src/**`) or `domain:` prefix, else the tool's name.
+fn rule_label(tool: &str, content: Option<&str>) -> String {
+    let tool = tool.trim();
+    let Some(content) = content.map(str::trim).filter(|c| !c.is_empty()) else {
+        return tool.to_owned();
+    };
+    let content = content.strip_prefix("domain:").unwrap_or(content);
+    let content = content
+        .strip_suffix(":*")
+        .unwrap_or(content)
+        .trim_end_matches('*')
+        .trim_end_matches(['/', '\\'])
+        .trim_end();
+    if content.is_empty() { tool } else { content }.to_owned()
 }
 
 /// The tool a `can_use_tool` request names, as `claude` shows it.
@@ -1496,6 +1507,14 @@ mod tests {
             json!([{"type": "setMode", "mode": "acceptEdits", "destination": "session"},
                 {"type": "addRules", "rules": [{"toolName": "Read"}], "behavior": "allow",
                 "destination": "session"}]),
+            // A rule kept anywhere but the folder's own settings: the
+            // session alone, or files the settings window does not list.
+            json!([{"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "ls:*"}],
+                "behavior": "allow", "destination": "session"}]),
+            json!([{"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "ls:*"}],
+                "behavior": "allow", "destination": "userSettings"}]),
+            json!([{"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "ls:*"}],
+                "behavior": "allow", "destination": "projectSettings"}]),
         ] {
             assert_eq!(
                 asked(json!({"permission_suggestions": suggestions})),
@@ -1523,6 +1542,10 @@ mod tests {
         assert_eq!(
             label(json!([{"toolName": "WebSearch"}])),
             Some("WebSearch".into())
+        );
+        assert_eq!(
+            label(json!([{"toolName": "Read", "ruleContent": "//c/src/**"}])),
+            Some("//c/src".into())
         );
         assert_eq!(
             label(json!([

@@ -23,7 +23,7 @@ mod approval;
 mod transcript;
 
 use approval::{
-    StoredAlways, StoredApprovalOutcome, StoredDecision, StoredPlanMode, StoredRequestKind,
+    StoredAlways, StoredApprovalOutcome, StoredDecision, StoredPermissionMode, StoredRequestKind,
 };
 use transcript::StoredItem;
 
@@ -95,7 +95,7 @@ enum Stored {
     /// Schema 12.
     PermissionModeSet {
         thread_id: u64,
-        mode: StoredPlanMode,
+        mode: StoredPermissionMode,
     },
     ProviderSessionStarted {
         thread_id: u64,
@@ -738,7 +738,7 @@ enum StoredEffect {
         /// The thread's own permission mode; absent: the setting's (and
         /// in every row written before schema 12).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        permission_mode: Option<StoredPlanMode>,
+        permission_mode: Option<StoredPermissionMode>,
     },
     ResumeTurn {
         thread_id: u64,
@@ -749,7 +749,7 @@ enum StoredEffect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auto_resume: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        permission_mode: Option<StoredPlanMode>,
+        permission_mode: Option<StoredPermissionMode>,
     },
     ApplyAutoResume {
         thread_id: u64,
@@ -788,7 +788,7 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             project_root: stored_root(folder),
             resume: resume.clone(),
             auto_resume: *auto_resume,
-            permission_mode: permission_mode.map(StoredPlanMode::from),
+            permission_mode: permission_mode.map(StoredPermissionMode::from),
         },
         Effect::ResumeTurn {
             thread_id,
@@ -803,7 +803,7 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             project_root: stored_root(folder),
             session: session.clone(),
             auto_resume: *auto_resume,
-            permission_mode: permission_mode.map(StoredPlanMode::from),
+            permission_mode: permission_mode.map(StoredPermissionMode::from),
         },
         Effect::ApplyAutoResume {
             thread_id,

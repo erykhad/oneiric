@@ -61,9 +61,11 @@ The user chose each of these (2026-12-19):
 - **Claude's suggestion, unchanged.** "Always allow" is offered only when
   Claude suggests a grant oneiric can word as one: every suggestion
   `setMode acceptEdits` for the session ("Allow all edits"), or every one
-  `addRules` with `allow` ("Always allow `cargo test`", the rules' content
-  without its trailing wildcard, a fetch's domain, or the tool's name).
-  Anything else (directories, deny rules, other modes, a mix) and a
+  `addRules` with `allow` for the folder's own settings (`localSettings`;
+  "Always allow `cargo test`", the rules' content without its trailing
+  wildcard, a fetch's domain, or the tool's name). Anything else
+  (directories, deny rules, other modes, rules for the session alone or
+  for files the settings window does not list, a mix) and a
   request that says not to (`suppress_always_allow_rule`,
   `auto_mode_unchecked`, `matched_ask_rule`) offers nothing; oneiric never
   makes up a rule of its own. Chosen, the `Run` answers `allow` with the

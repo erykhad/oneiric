@@ -270,8 +270,9 @@ anything until its plan is approved (see "Questions and plans" below):
 **Always allow** (ADR 0013). A request whose `permission_suggestions`
 oneiric can word as one grant offers it (`ApprovalRequest::always`, the
 row's `always`): every suggestion `setMode acceptEdits` for the session
-(accepting edits), or every one `addRules` with `allow` (rules, worded as
-what they cover: `cargo test` for `Bash(cargo test *)`). Anything else, or
+(accepting edits), or every one `addRules` with `allow` for
+`localSettings` (rules, worded as what they cover: `cargo test` for
+`Bash(cargo test *)`). Anything else, or
 a request with `suppress_always_allow_rule`, `auto_mode_unchecked` or
 `matched_ask_rule`, offers nothing; the adapter keeps the suggestions with
 the held request. `allow_always` commits `ApprovalResolved`
