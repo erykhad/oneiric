@@ -10,11 +10,15 @@ use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use oneiric::connection::{self, Update};
+use oneiric_protocol::providers::{WireProgram, WireSignIn};
 use oneiric_protocol::settings::LogLevel;
 use oneiric_protocol::{
     ClientMessage, PROTOCOL_VERSION, ServerMessage, ThreadId, WireCommand, WireMachine, WireThread,
 };
-use oneiric_server::test_support::{FakeUsage, PlanUsage, TestDaemon};
+use oneiric_server::test_support::{
+    ClaudeStatus, FakeStatus, FakeUsage, FoundBy, PlanUsage, Program, SignIn, TestDaemon, Version,
+    VersionStatus,
+};
 use oneiric_ui::view_model::settings::SettingWrite;
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -123,7 +127,7 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
             // before it was read is in it.
             Update::Snapshot { threads, .. } => created |= !threads.is_empty(),
             // Every connection watches the daemon's settings and usage.
-            Update::Settings { .. } | Update::Usage(_) => {}
+            Update::Settings { .. } | Update::Usage(_) | Update::Providers(_) => {}
             other => panic!("unexpected update {other:?}"),
         }
     }
@@ -165,14 +169,16 @@ async fn daemon_that_hangs_up_after_a_command() -> (String, tokio::task::JoinHan
             .send(Message::text(serde_json::to_string(&welcome).unwrap()))
             .await
             .unwrap();
-        // Every connection watches the settings and the usage before it
-        // sends a command.
+        // Every connection watches the settings, the usage and the
+        // providers before it sends a command.
         let command = loop {
             let message = socket.next().await.unwrap().unwrap();
             let message: ClientMessage = serde_json::from_str(message.to_text().unwrap()).unwrap();
             if !matches!(
                 message,
-                ClientMessage::WatchSettings | ClientMessage::WatchUsage
+                ClientMessage::WatchSettings
+                    | ClientMessage::WatchUsage
+                    | ClientMessage::WatchProviders
             ) {
                 break message;
             }
@@ -245,18 +251,22 @@ async fn welcomed(updates: &mut UnboundedReceiver<Update>) -> bool {
             | Update::Disconnected(_)
             | Update::Settings { .. }
             | Update::Usage(_) => {}
+            // A check of the providers the last connection asked for can
+            // end at any time, so its result may still be on its way.
+            Update::Providers(_) => {}
             other => panic!("unexpected update before the welcome: {other:?}"),
         }
     }
 }
 
-/// The threads of the snapshot that must come next (the settings and the
-/// usage, which every connection watches, may come before it).
+/// The threads of the snapshot that must come next (the settings, the
+/// usage and the providers, which every connection watches, may come
+/// before it).
 async fn thread_list(updates: &mut UnboundedReceiver<Update>) -> Vec<WireThread> {
     loop {
         match next(updates).await {
             Update::Snapshot { threads, .. } => return threads,
-            Update::Settings { .. } | Update::Usage(_) => {}
+            Update::Settings { .. } | Update::Usage(_) | Update::Providers(_) => {}
             other => panic!("expected a snapshot, got {other:?}"),
         }
     }
@@ -276,9 +286,9 @@ async fn create_and_collect(connection: &mut connection::Connection, id: u64) ->
                 accepted = true;
             }
             Update::ThreadUpserted(thread) => ids.push(thread.thread_id),
-            // Every connection watches the daemon's settings and usage,
-            // again after each reconnect.
-            Update::Settings { .. } | Update::Usage(_) => {}
+            // Every connection watches the daemon's settings, usage and
+            // providers, again after each reconnect.
+            Update::Settings { .. } | Update::Usage(_) | Update::Providers(_) => {}
             other => panic!("unexpected update {other:?}"),
         }
     }
@@ -380,4 +390,50 @@ async fn the_plan_usage_arrives_on_every_connection() {
     };
     assert_eq!(usage.plan.as_deref(), Some("Claude Max"));
     assert!(usage.available);
+}
+
+/// Every connection watches the providers' setup, and Check again reaches
+/// the daemon, which checks again and sends what it found.
+#[tokio::test]
+async fn claudes_setup_arrives_and_check_again_checks_it_again() {
+    let fake = FakeStatus::not_installed();
+    let daemon = TestDaemon::start_with_provider_status(fake.clone()).await;
+    let mut connection = connection::start(daemon.url()).unwrap();
+    let checked = |update: Update| match update {
+        Update::Providers(providers) => providers
+            .into_iter()
+            .next()
+            .filter(|claude| !claude.checking),
+        _ => None,
+    };
+    let first = loop {
+        if let Some(status) = checked(next(&mut connection.updates).await) {
+            break status;
+        }
+    };
+    assert!(matches!(first.program, WireProgram::Missing { .. }));
+
+    fake.set(ClaudeStatus {
+        program: Program::Found {
+            path: "C:/bin/claude.exe".into(),
+            found_by: FoundBy::Path,
+            version: Ok(VersionStatus::Tested(Version::new(2, 1, 352))),
+        },
+        sign_in: SignIn::Plan("Claude Pro".into()),
+    });
+    connection.commands.check_providers().unwrap();
+    let again = loop {
+        if let Some(status) = checked(next(&mut connection.updates).await)
+            && status.sign_in != WireSignIn::Unknown
+        {
+            break status;
+        }
+    };
+    assert_eq!(
+        again.sign_in,
+        WireSignIn::Plan {
+            plan: "Claude Pro".into(),
+        }
+    );
+    assert_eq!(fake.checks().len(), 2);
 }

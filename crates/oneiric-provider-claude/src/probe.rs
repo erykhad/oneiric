@@ -63,16 +63,21 @@ fn probe_env() -> Vec<(OsString, OsString)> {
     .into()
 }
 
+/// How a probe's `claude` starts: in `home`, with the probe's flags and
+/// variables.
+fn probe_options(home: &Path) -> SessionOptions {
+    SessionOptions {
+        cwd: home.to_owned(),
+        args: probe_args(),
+        env: probe_env(),
+    }
+}
+
 /// Start `claude` in `home` (the user's home folder, as for a thread in no
 /// project), ask for the plan's usage, and shut it down. The process is
 /// stopped whether or not the requests succeed.
 pub async fn probe_usage(claude: &Claude, home: &Path) -> Result<UsageProbe, ProbeError> {
-    let options = SessionOptions {
-        cwd: home.to_owned(),
-        args: probe_args(),
-        env: probe_env(),
-    };
-    let session = Session::spawn(claude, &options).await?;
+    let session = Session::spawn(claude, &probe_options(home)).await?;
     let version = session.version().cloned();
     let asked = ask(&session).await;
     if let Err(err) = session.shutdown().await {
@@ -89,6 +94,28 @@ pub async fn probe_usage(claude: &Claude, home: &Path) -> Result<UsageProbe, Pro
             "the session has no process".into(),
         ))),
     }
+}
+
+/// Start a `claude` whose version was already checked in `home`, as
+/// [`probe_usage`] does, send `initialize` alone (what it says about the
+/// account), and shut it down.
+pub(crate) async fn probe_account(
+    claude: &Claude,
+    version: VersionStatus,
+    home: &Path,
+) -> Result<Initialized, ProbeError> {
+    let session = Session::spawn_checked(claude, &probe_options(home), version)?;
+    let asked = session
+        .initialize()
+        .await
+        .map_err(|error| ProbeError::Control {
+            error,
+            stderr: session.stderr_tail(),
+        });
+    if let Err(err) = session.shutdown().await {
+        tracing::warn!(%err, "stopping the status check's claude failed");
+    }
+    asked
 }
 
 /// `initialize`, then `get_usage`.

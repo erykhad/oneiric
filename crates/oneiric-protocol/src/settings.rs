@@ -7,7 +7,8 @@
 //! personal preference that may later sync between daemons.
 //!
 //! The schema is also where a client finds what it shows for a setting:
-//! its title, its description, its scope and the values it can take
+//! its title, its description, its scope, the values it can take, and
+//! whether it names a program to pick (`x-oneiric-control: program`)
 //! ([`definitions`]), so no client writes them out again.
 
 use schemars::JsonSchema;
@@ -19,6 +20,28 @@ use serde::{Deserialize, Serialize};
 pub struct Settings {
     /// The daemon's log.
     pub log: LogSettings,
+    /// The coding agents oneiricd runs, one group of settings each.
+    pub providers: ProvidersSettings,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ProvidersSettings {
+    /// Claude: the user's own claude, signed in on its own.
+    pub claude: ClaudeSettings,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ClaudeSettings {
+    /// Where oneiricd finds claude: the absolute path of its native
+    /// program. Unset, it looks on PATH, then in ~/.local/bin, where
+    /// Claude's installer puts it.
+    #[schemars(
+        title = "Claude path",
+        extend("x-oneiric-scope" = "machine", "x-oneiric-control" = "program")
+    )]
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -107,6 +130,9 @@ pub struct SettingDefinition {
     /// The values it can take, in the schema's order, when it takes one of
     /// a fixed few; empty otherwise.
     pub choices: Vec<String>,
+    /// It names a program on the daemon's machine (`x-oneiric-control:
+    /// program`), so clients let people pick the file.
+    pub program: bool,
 }
 
 /// Every setting, sorted by key: each property of [`json_schema`] that
@@ -160,6 +186,8 @@ fn walk(root: &serde_json::Value, node: &serde_json::Value, prefix: &str, found:
                     .flatten()
                     .filter_map(|value| value.as_str().map(str::to_owned))
                     .collect(),
+                program: property.get("x-oneiric-control").and_then(|v| v.as_str())
+                    == Some("program"),
                 key,
             }),
             None if target.get("properties").is_some() => walk(root, property, &key, found),
@@ -202,17 +230,31 @@ mod tests {
         let definitions = definitions();
         assert_eq!(
             definitions,
-            [SettingDefinition {
-                key: "log.level".into(),
-                title: "Log level".into(),
-                description: "The most detailed records oneiricd logs. The libraries it uses \
+            [
+                SettingDefinition {
+                    key: "log.level".into(),
+                    title: "Log level".into(),
+                    description: "The most detailed records oneiricd logs. The libraries it uses \
                               log info at most. RUST_LOG, when set, wins over this."
-                    .into(),
-                scope: Scope::Machine,
-                choices: ["error", "warn", "info", "debug", "trace"]
-                    .map(String::from)
-                    .into(),
-            }]
+                        .into(),
+                    scope: Scope::Machine,
+                    choices: ["error", "warn", "info", "debug", "trace"]
+                        .map(String::from)
+                        .into(),
+                    program: false,
+                },
+                SettingDefinition {
+                    key: "providers.claude.path".into(),
+                    title: "Claude path".into(),
+                    description: "Where oneiricd finds claude: the absolute path of its \
+                                  native program. Unset, it looks on PATH, then in \
+                                  ~/.local/bin, where Claude's installer puts it."
+                        .into(),
+                    scope: Scope::Machine,
+                    choices: Vec::new(),
+                    program: true,
+                },
+            ]
         );
     }
 
@@ -259,6 +301,17 @@ mod tests {
         let settings: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(settings, Settings::default());
         assert_eq!(settings.log.level, LogLevel::Info);
+    }
+
+    #[test]
+    fn claudes_path_is_read_from_its_group() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"providers":{"claude":{"path":"C:/bin/claude.exe"}}}"#)
+                .unwrap();
+        assert_eq!(
+            settings.providers.claude.path.as_deref(),
+            Some("C:/bin/claude.exe")
+        );
     }
 
     #[test]

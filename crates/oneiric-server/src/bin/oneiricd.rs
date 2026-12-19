@@ -38,7 +38,8 @@
 //! handles at all.
 //!
 //! Threads' turns run on the user's own `claude`
-//! ([`oneiric_server::ClaudeExecutor`]). Ctrl+C, closing the console, or a
+//! ([`oneiric_server::ClaudeExecutor`]), found at `providers.claude.path`
+//! when the settings name one. Ctrl+C, closing the console, or a
 //! logoff or system shutdown (on Unix, SIGTERM) stops the daemon
 //! gracefully: it stops serving, then the engine tells running turns to
 //! stop (each is interrupted, its `claude` closed and, after a grace
@@ -343,7 +344,10 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
     store
         .probe_write()
         .context("the state does not accept writes")?;
-    let executor = ClaudeExecutor::new(UsersClaude::default());
+    // The settings for Claude (its path), as what starts a claude reads
+    // them at that moment.
+    let claude_config = settings.claude_config();
+    let executor = ClaudeExecutor::new(UsersClaude::new(claude_config.clone()));
     let engine = oneiric_engine::spawn(store, SystemClock, executor).context("starting engine")?;
     let listener = TcpListener::bind(args.listen)
         .await
@@ -357,11 +361,25 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
     // Reads the plan usage from the user's own claude, only while a client
     // watches it.
     let usage = oneiric_provider_claude::monitor_usage(
-        oneiric_provider_claude::ClaudeUsage::new(),
+        oneiric_provider_claude::ClaudeUsage::new(claude_config.clone()),
         oneiric_provider_claude::MonitorOptions::default(),
     );
-    let served =
-        oneiric_server::serve_until(listener, engine.clone(), settings, usage, stop_signal()).await;
+    // Checks how the user's claude is set up when a client first watches,
+    // when its settings change, and when a client asks again.
+    let providers = oneiric_provider_claude::monitor_status(
+        oneiric_provider_claude::ClaudeChecker,
+        claude_config,
+        oneiric_provider_claude::StatusOptions::default(),
+    );
+    let served = oneiric_server::serve_until(
+        listener,
+        engine.clone(),
+        settings,
+        usage,
+        providers,
+        stop_signal(),
+    )
+    .await;
     tracing::info!("oneiricd stopping");
     // Running turns are interrupted and their claude stopped; what they
     // report in the grace period is committed (ADR 0009).

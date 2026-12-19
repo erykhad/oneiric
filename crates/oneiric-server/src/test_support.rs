@@ -3,8 +3,8 @@
 //! another crate's `test-support` feature), never in a shipped build. It
 //! wires the engine and the server as `oneiricd` does, with a settings
 //! file of its own in a temporary directory ([`TestDaemon::settings_file`]),
-//! and the plan usage read from a [`FakeUsage`], never from the real
-//! `claude`. By default it runs no effects; one started with
+//! and the plan usage read from a [`FakeUsage`] and Claude's setup from a
+//! [`FakeStatus`], never from the real `claude`. By default it runs no effects; one started with
 //! [`TestDaemon::start_on_disk_with_claude`] runs turns on a fake `claude`
 //! that plays recordings ([`FakeClaude`]).
 
@@ -21,8 +21,13 @@ use oneiric_core::Timestamp;
 use oneiric_engine::{Clock, EngineHandle, NoExecutor};
 use oneiric_protocol::settings::SettingOverride;
 pub use oneiric_provider_claude::testing::{FakeClaude, Recorded};
-use oneiric_provider_claude::{MonitorOptions, UsageFeed, UsageSource};
-pub use oneiric_provider_claude::{PlanUsage, PlanWindow, WindowStatus};
+pub use oneiric_provider_claude::{
+    ClaudeConfig, ClaudeStatus, FindError, FoundBy, PlanUsage, PlanWindow, Program, SignIn,
+    Version, VersionError, VersionStatus, WindowStatus,
+};
+use oneiric_provider_claude::{
+    MonitorOptions, StatusFeed, StatusOptions, StatusSource, UsageFeed, UsageSource,
+};
 use oneiric_settings::Watched;
 use oneiric_store::Store;
 use tokio::net::TcpListener;
@@ -72,6 +77,61 @@ impl UsageSource for FakeUsage {
     }
 }
 
+/// Claude's setup for a test daemon, in place of checking the real
+/// `claude`. Clones share the status, and keep the settings each check ran
+/// with, so a test sees what the daemon's settings gave the check.
+#[derive(Clone)]
+pub struct FakeStatus {
+    status: Arc<Mutex<ClaudeStatus>>,
+    checks: Arc<Mutex<Vec<ClaudeConfig>>>,
+}
+
+impl FakeStatus {
+    pub fn new(status: ClaudeStatus) -> Self {
+        Self {
+            status: Arc::new(Mutex::new(status)),
+            checks: Arc::default(),
+        }
+    }
+
+    /// No `claude` anywhere, as on a machine without it.
+    pub fn not_installed() -> Self {
+        Self::new(ClaudeStatus {
+            program: Program::Missing {
+                error: FindError::NotInstalled,
+                explicit: None,
+            },
+            sign_in: SignIn::Unknown,
+        })
+    }
+
+    /// What the next checks find.
+    pub fn set(&self, next: ClaudeStatus) {
+        *self.status.lock().unwrap_or_else(PoisonError::into_inner) = next;
+    }
+
+    /// The settings of every check so far, in order.
+    pub fn checks(&self) -> Vec<ClaudeConfig> {
+        self.checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl StatusSource for FakeStatus {
+    async fn check(&self, config: &ClaudeConfig) -> ClaudeStatus {
+        self.checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(config.clone());
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// A daemon on an ephemeral loopback port, by default with an in-memory
 /// store. One started on disk ([`TestDaemon::start_on_disk`]) can be
 /// restarted on the same port, keeping its log or with a fresh one, so a
@@ -92,6 +152,8 @@ pub struct TestDaemon {
     executor: Option<crate::ClaudeExecutor>,
     /// The plan usage; kept across restarts.
     usage: UsageFeed,
+    /// Claude's setup; kept across restarts.
+    providers: StatusFeed,
 }
 
 struct Running {
@@ -115,7 +177,14 @@ impl TestDaemon {
     /// An in-memory daemon whose plan usage is `usage`'s.
     pub async fn start_with_usage(usage: FakeUsage) -> Self {
         let store = Store::open_in_memory().expect("in-memory store");
-        Self::start_full(store, Vec::new(), usage).await
+        Self::start_full(store, Vec::new(), usage, FakeStatus::not_installed()).await
+    }
+
+    /// An in-memory daemon whose Claude setup is `status`'s.
+    pub async fn start_with_provider_status(status: FakeStatus) -> Self {
+        let store = Store::open_in_memory().expect("in-memory store");
+        let usage = FakeUsage::new(PlanUsage::unavailable());
+        Self::start_full(store, Vec::new(), usage, status).await
     }
 
     /// An in-memory daemon where `overrides` outrank its settings file, as
@@ -129,13 +198,14 @@ impl TestDaemon {
     /// for an API key.
     async fn start_overridden(store: Store, overrides: Vec<(String, SettingOverride)>) -> Self {
         let usage = FakeUsage::new(PlanUsage::unavailable());
-        Self::start_full(store, overrides, usage).await
+        Self::start_full(store, overrides, usage, FakeStatus::not_installed()).await
     }
 
     async fn start_full(
         store: Store,
         overrides: Vec<(String, SettingOverride)>,
         usage: FakeUsage,
+        status: FakeStatus,
     ) -> Self {
         // A fixed clock, as for the engine: a read that finds what the last
         // one found changes nothing, so clients hear only of real changes.
@@ -150,6 +220,13 @@ impl TestDaemon {
         let addr = listener.local_addr().expect("local addr");
         let config = tempfile::tempdir().expect("temporary directory");
         let settings = Watched::start(config.path().join(oneiric_settings::FILE_NAME));
+        let providers = oneiric_provider_claude::monitor_status(
+            status,
+            crate::DaemonSettings::of(&settings).claude_config(),
+            StatusOptions {
+                now_ms: || FIXED_NOW_MS,
+            },
+        );
         let mut daemon = Self {
             addr,
             running: Running::idle(),
@@ -160,12 +237,13 @@ impl TestDaemon {
             overrides,
             executor: None,
             usage,
+            providers,
         };
         daemon.running = Running::serve(
             listener,
             store,
             daemon.daemon_settings(),
-            daemon.usage.clone(),
+            (daemon.usage.clone(), daemon.providers.clone()),
             None,
         );
         daemon
@@ -245,7 +323,7 @@ impl TestDaemon {
             listener,
             store,
             self.daemon_settings(),
-            self.usage.clone(),
+            (self.usage.clone(), self.providers.clone()),
             self.executor.clone(),
         );
     }
@@ -265,7 +343,7 @@ impl Running {
         listener: TcpListener,
         store: Store,
         settings: crate::DaemonSettings,
-        usage: UsageFeed,
+        (usage, providers): (UsageFeed, StatusFeed),
         executor: Option<crate::ClaudeExecutor>,
     ) -> Self {
         let clock = FixedClock(Timestamp::from_millis(FIXED_NOW_MS));
@@ -280,7 +358,8 @@ impl Running {
             let shutdown = async move {
                 let _ = stopped.await;
             };
-            let _ = crate::serve_until(listener, served, settings, usage, shutdown).await;
+            let _ =
+                crate::serve_until(listener, served, settings, usage, providers, shutdown).await;
         });
         Self {
             task,

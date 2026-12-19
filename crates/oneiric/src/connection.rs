@@ -4,8 +4,8 @@
 //! project and thread rows and settings the daemon sends, and what became
 //! of each command and setting write) and sends what the UI hands to
 //! [`CommandSender`], selecting over both. Every connection watches the
-//! daemon's settings and the plan usage, so they arrive after each
-//! (re)connect and on change.
+//! daemon's settings, the plan usage and the providers' setup, so they
+//! arrive after each (re)connect and on change.
 //! It reconnects every second, resuming from the last change it saw. A
 //! daemon that does not complete the handshake within [`CONNECT_TIMEOUT`]
 //! counts as a failed connection attempt.
@@ -26,6 +26,7 @@
 use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
+use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{SettingStatus, Settings};
 use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
@@ -85,6 +86,9 @@ pub enum Update {
     SettingOutcome(SubmissionId, CommandOutcome),
     /// A provider's plan usage, as the daemon now reports it.
     Usage(WireUsage),
+    /// The providers the daemon has, each with its setup as it last
+    /// checked it: the whole list.
+    Providers(Vec<WireProviderStatus>),
 }
 
 /// What the UI hands to the connection thread.
@@ -92,6 +96,8 @@ pub enum Update {
 enum Submission {
     Command(SubmissionId, WireCommand),
     Setting(SubmissionId, SettingWrite),
+    /// Check the providers again; nothing replies but their statuses.
+    CheckProviders,
 }
 
 /// Whose request a reply answers: the workspace and the settings window
@@ -103,10 +109,12 @@ enum Origin {
 }
 
 impl Submission {
-    fn origin(&self) -> Origin {
+    /// Whose reply it waits for; `None` when none comes.
+    fn origin(&self) -> Option<Origin> {
         match self {
-            Submission::Command(id, _) => Origin::Command(*id),
-            Submission::Setting(id, _) => Origin::Setting(*id),
+            Submission::Command(id, _) => Some(Origin::Command(*id)),
+            Submission::Setting(id, _) => Some(Origin::Setting(*id)),
+            Submission::CheckProviders => None,
         }
     }
 }
@@ -136,6 +144,12 @@ impl CommandSender {
     /// [`Update::SettingOutcome`].
     pub fn send_setting(&self, id: SubmissionId, write: SettingWrite) -> Result<(), String> {
         self.submit(Submission::Setting(id, write))
+    }
+
+    /// Ask the daemon to check the providers again; it answers by sending
+    /// their statuses. Dropped while not connected.
+    pub fn check_providers(&self) -> Result<(), String> {
+        self.submit(Submission::CheckProviders)
     }
 
     fn submit(&self, submission: Submission) -> Result<(), String> {
@@ -250,6 +264,9 @@ async fn serve(
     if let Err(err) = client.watch_usage().await {
         return Stop::Lost(err.to_string());
     }
+    if let Err(err) = client.watch_providers().await {
+        return Stop::Lost(err.to_string());
+    }
     let stop = loop {
         // Both branches are cancel-safe: `next_message` loses nothing when
         // dropped before a frame arrives, and `recv` never loses a command.
@@ -281,6 +298,9 @@ async fn serve(
                         problems,
                     })) => Update::Settings { settings, version, status, problems },
                     Ok(Incoming::Message(ServerMessage::Usage(usage))) => Update::Usage(usage),
+                    Ok(Incoming::Message(ServerMessage::Providers { providers })) => {
+                        Update::Providers(providers)
+                    }
                     // The daemon is about to close the connection.
                     Ok(Incoming::Message(ServerMessage::Error { message })) => break Stop::Lost(message),
                     // Nothing else is sent once connected.
@@ -300,27 +320,35 @@ async fn serve(
                 };
                 let origin = submission.origin();
                 let sent = match submission {
-                    Submission::Command(_, command) => client.send_command(command, origin).await,
-                    Submission::Setting(_, write) => match write.value {
-                        Some(value) => {
-                            client
-                                .send_setting(&write.key, value, write.expected_version, origin)
-                                .await
+                    Submission::Command(id, command) => {
+                        client.send_command(command, Origin::Command(id)).await
+                    }
+                    Submission::Setting(id, write) => {
+                        let origin = Origin::Setting(id);
+                        match write.value {
+                            Some(value) => {
+                                client
+                                    .send_setting(&write.key, value, write.expected_version, origin)
+                                    .await
+                            }
+                            None => {
+                                client
+                                    .reset_setting(&write.key, write.expected_version, origin)
+                                    .await
+                            }
                         }
-                        None => {
-                            client
-                                .reset_setting(&write.key, write.expected_version, origin)
-                                .await
-                        }
-                    },
+                    }
+                    Submission::CheckProviders => client.check_providers().await,
                 };
                 if let Err(err) = sent {
                     // The frame may have gone out before the send failed:
                     // whether the daemon has it is not known.
                     let reason = err.to_string();
-                    let outcome = CommandOutcome::Unknown(reason.clone());
-                    if updates.send(origin.outcome(outcome)).is_err() {
-                        break Stop::Shutdown;
+                    if let Some(origin) = origin {
+                        let outcome = CommandOutcome::Unknown(reason.clone());
+                        if updates.send(origin.outcome(outcome)).is_err() {
+                            break Stop::Shutdown;
+                        }
                     }
                     break Stop::Lost(reason);
                 }
@@ -363,9 +391,13 @@ async fn refusing_commands<T>(
         tokio::select! {
             output = &mut future => return Some(output),
             command = commands.recv() => {
-                let origin = command?.origin();
-                let outcome = CommandOutcome::NotSent(NOT_CONNECTED.to_owned());
-                updates.send(origin.outcome(outcome)).ok()?;
+                // A check of the providers is dropped: the settings window
+                // offers Check again only while connected, so one comes
+                // here only if the connection went down as it was clicked.
+                if let Some(origin) = command?.origin() {
+                    let outcome = CommandOutcome::NotSent(NOT_CONNECTED.to_owned());
+                    updates.send(origin.outcome(outcome)).ok()?;
+                }
             }
         }
     }

@@ -1,6 +1,7 @@
 //! The one place domain types meet wire types: commands arrive as
 //! [`WireCommand`], and what clients show leaves as [`WireProject`] and
-//! [`WireThread`] rows, settings with their problems, and the plan usage.
+//! [`WireThread`] rows, settings with their problems, the plan usage and
+//! each provider's setup.
 //! The protocol crate knows nothing of the domain, and the domain nothing
 //! of the protocol.
 
@@ -8,13 +9,19 @@ use oneiric_core::{
     ApprovalDecision, Command, Event, Project, ProjectId, Thread, ThreadId, ThreadStatus,
 };
 use oneiric_engine::{Change, CommittedEvent};
+use oneiric_protocol::providers::{
+    WireFoundBy, WireMissing, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
+};
 use oneiric_protocol::settings::{SettingOverride, SettingStatus};
 use oneiric_protocol::usage::{WireProvider, WireUsage, WireUsageStatus, WireUsageWindow};
 use oneiric_protocol::{
     self as protocol, ServerMessage, WireApproval, WireApprovalDecision, WireCommand, WireMachine,
     WireProject, WireQueuedMessage, WireThread, WireThreadStatus,
 };
-use oneiric_provider_claude::{PlanWindow, UsageReport, WindowStatus};
+use oneiric_provider_claude::{
+    FindError, FoundBy, PlanWindow, Program, SignIn, StatusReport, UsageReport, VersionError,
+    VersionStatus, WindowStatus, platform_label,
+};
 use oneiric_settings::Loaded;
 
 pub(crate) fn command(command: WireCommand) -> Command {
@@ -264,6 +271,97 @@ pub(crate) fn usage(report: &UsageReport) -> ServerMessage {
         checked_at_ms: report.checked_at_ms,
         stale: report.stale,
     })
+}
+
+/// The providers this daemon has (today Claude alone), each with its setup
+/// as its status monitor last checked it.
+pub(crate) fn providers(claude: &StatusReport) -> ServerMessage {
+    ServerMessage::Providers {
+        providers: vec![provider_status(claude)],
+    }
+}
+
+/// Claude's setup, as the status monitor last checked it.
+fn provider_status(report: &StatusReport) -> WireProviderStatus {
+    let (program, sign_in) = match &report.status {
+        None => (WireProgram::Unchecked, WireSignIn::Unknown),
+        Some(status) => (program(&status.program), sign_in(&status.sign_in)),
+    };
+    WireProviderStatus {
+        provider: WireProvider::Claude,
+        checking: report.checking,
+        checked_at_ms: report.checked_at_ms,
+        program,
+        sign_in,
+    }
+}
+
+fn program(program: &Program) -> WireProgram {
+    let path = |path: &std::path::Path| path.display().to_string();
+    match program {
+        Program::Missing { error, explicit } => {
+            let (reason, at) = match error {
+                FindError::NotInstalled => match explicit {
+                    Some(explicit) => (WireMissing::NotAtPath, Some(path(explicit))),
+                    None => (WireMissing::NotInstalled, None),
+                },
+                FindError::RefusedWrapper(wrapper) => (WireMissing::Launcher, Some(path(wrapper))),
+                FindError::RelativePath(relative) => {
+                    (WireMissing::RelativePath, Some(path(relative)))
+                }
+            };
+            WireProgram::Missing { reason, path: at }
+        }
+        Program::Found {
+            path: found,
+            found_by,
+            version,
+        } => WireProgram::Found {
+            path: path(found),
+            found_by: match found_by {
+                FoundBy::Explicit => WireFoundBy::Setting,
+                FoundBy::Path => WireFoundBy::Path,
+                FoundBy::InstallFolder => WireFoundBy::InstallFolder,
+            },
+            version: match version {
+                Ok(VersionStatus::Tested(version)) => WireVersion::Tested {
+                    version: version.to_string(),
+                },
+                Ok(VersionStatus::Newer {
+                    version,
+                    newest_tested,
+                }) => WireVersion::Newer {
+                    version: version.to_string(),
+                    newest_tested: newest_tested.to_string(),
+                },
+                Err(VersionError::TooOld {
+                    version,
+                    oldest_tested,
+                }) => WireVersion::TooOld {
+                    version: version.to_string(),
+                    oldest_tested: oldest_tested.to_string(),
+                },
+                Err(err) => WireVersion::Unknown {
+                    reason: err.to_string(),
+                },
+            },
+        },
+    }
+}
+
+fn sign_in(sign_in: &SignIn) -> WireSignIn {
+    match sign_in {
+        SignIn::Unknown => WireSignIn::Unknown,
+        SignIn::Plan(plan) => WireSignIn::Plan { plan: plan.clone() },
+        SignIn::Platform(id) => WireSignIn::Platform {
+            id: id.clone(),
+            label: platform_label(id),
+        },
+        SignIn::NoPlan => WireSignIn::NoPlan,
+        SignIn::Failed(reason) => WireSignIn::Failed {
+            reason: reason.clone(),
+        },
+    }
 }
 
 /// The machine this daemon runs on and its user, as `welcome` names them.
@@ -588,9 +686,12 @@ mod tests {
             panic!("not settings");
         };
         assert_eq!(problems, Vec::<String>::new());
-        let [level] = &status[..] else {
+        let [level, path] = &status[..] else {
             panic!("{status:?}");
         };
+        assert_eq!(path.key, "providers.claude.path");
+        assert!(!path.set_in_file && path.problems.is_empty());
+        assert_eq!(path.overridden_by, None);
         assert_eq!(level.key, "log.level");
         assert!(!level.set_in_file);
         assert_eq!(level.overridden_by, Some(rust_log));
@@ -606,5 +707,120 @@ mod tests {
         assert!(problems[0].contains("line 1"), "{problems:?}");
         assert_eq!(status[0].problems, Vec::<String>::new());
         assert_eq!(status[0].overridden_by, None);
+    }
+
+    /// The daemon's one provider, Claude, as the providers message has it.
+    fn status_of(report: StatusReport) -> WireProviderStatus {
+        match providers(&report) {
+            ServerMessage::Providers { providers } => match &providers[..] {
+                [claude] => claude.clone(),
+                other => panic!("expected Claude alone: {other:?}"),
+            },
+            other => panic!("not the providers: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unchecked_claude_says_nothing_yet() {
+        let status = status_of(StatusReport {
+            status: None,
+            checking: true,
+            checked_at_ms: None,
+        });
+        assert!(status.checking);
+        assert_eq!(status.program, WireProgram::Unchecked);
+        assert_eq!(status.sign_in, WireSignIn::Unknown);
+    }
+
+    #[test]
+    fn a_found_claude_goes_out_with_its_version_and_plan() {
+        let status = status_of(StatusReport {
+            status: Some(oneiric_provider_claude::ClaudeStatus {
+                program: Program::Found {
+                    path: "C:/bin/claude.exe".into(),
+                    found_by: FoundBy::InstallFolder,
+                    version: Ok(VersionStatus::Newer {
+                        version: oneiric_provider_claude::Version::new(2, 2, 0),
+                        newest_tested: oneiric_provider_claude::NEWEST_TESTED,
+                    }),
+                },
+                sign_in: SignIn::Platform("bedrock".into()),
+            }),
+            checking: false,
+            checked_at_ms: Some(4),
+        });
+        assert_eq!(status.checked_at_ms, Some(4));
+        assert_eq!(
+            status.program,
+            WireProgram::Found {
+                path: "C:/bin/claude.exe".into(),
+                found_by: WireFoundBy::InstallFolder,
+                version: WireVersion::Newer {
+                    version: "2.2.0".into(),
+                    newest_tested: oneiric_provider_claude::NEWEST_TESTED.to_string(),
+                },
+            }
+        );
+        assert_eq!(
+            status.sign_in,
+            WireSignIn::Platform {
+                id: "bedrock".into(),
+                label: "Amazon Bedrock".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_claude_not_at_the_set_path_names_that_path() {
+        let missing = |error, explicit: Option<&str>| {
+            program(&Program::Missing {
+                error,
+                explicit: explicit.map(std::path::PathBuf::from),
+            })
+        };
+        assert_eq!(
+            missing(FindError::NotInstalled, None),
+            WireProgram::Missing {
+                reason: WireMissing::NotInstalled,
+                path: None,
+            }
+        );
+        assert_eq!(
+            missing(FindError::NotInstalled, Some("D:/claude.exe")),
+            WireProgram::Missing {
+                reason: WireMissing::NotAtPath,
+                path: Some("D:/claude.exe".into()),
+            }
+        );
+        assert_eq!(
+            missing(FindError::RefusedWrapper("C:/npm/claude.cmd".into()), None),
+            WireProgram::Missing {
+                reason: WireMissing::Launcher,
+                path: Some("C:/npm/claude.cmd".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_claude_too_old_says_which_version_is_needed() {
+        let found = program(&Program::Found {
+            path: "C:/bin/claude.exe".into(),
+            found_by: FoundBy::Explicit,
+            version: Err(VersionError::TooOld {
+                version: oneiric_provider_claude::Version::new(2, 0, 1),
+                oldest_tested: oneiric_provider_claude::OLDEST_TESTED,
+            }),
+        });
+        assert_eq!(
+            found,
+            WireProgram::Found {
+                path: "C:/bin/claude.exe".into(),
+                found_by: WireFoundBy::Setting,
+                version: WireVersion::TooOld {
+                    version: "2.0.1".into(),
+                    oldest_tested: oneiric_provider_claude::OLDEST_TESTED.to_string(),
+                },
+            }
+        );
     }
 }

@@ -496,10 +496,14 @@ mod tests {
 
     #[test]
     fn the_settings_the_file_sets_are_listed() {
-        assert_eq!(setting_keys(), ["log.level"]);
+        assert_eq!(setting_keys(), ["log.level", "providers.claude.path"]);
         assert_eq!(
             parse(r#"{ "log": { "level": "info" } }"#).set_in_file,
             ["log.level"]
+        );
+        assert_eq!(
+            parse(r#"{ "providers": { "claude": { "path": "C:/bin/claude.exe" } } }"#).set_in_file,
+            ["providers.claude.path"]
         );
         // Groups, unknown keys and values that were dropped are not.
         for text in [

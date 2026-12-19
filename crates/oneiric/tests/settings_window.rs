@@ -22,6 +22,7 @@ use oneiric_protocol::settings::LogLevel;
 use oneiric_ui::elements::selector;
 use oneiric_ui::theme::{self, ActiveColors as _};
 use oneiric_ui::view_model::ThemeId;
+use oneiric_ui::view_model::settings::providers::ProviderList;
 use oneiric_ui::view_model::settings::{SectionId, SettingsChange, THEME_KEY};
 use oneiric_ui::views::settings::{SettingsEvent, SettingsView};
 
@@ -74,6 +75,8 @@ fn choosing_a_level_writes_it_to_the_daemon(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.simulate_keystrokes("down enter");
     let mut settings = settings_window(cx, &app);
+    // It opens on Providers.
+    click(&mut settings, leak(selector::settings_section("logging")));
     click(
         &mut settings,
         leak(selector::settings_choice("log.level", "debug")),
@@ -129,6 +132,7 @@ fn reset_removes_the_setting_from_the_file(cx: &mut TestAppContext) {
 
     cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
     let mut settings = settings_window(cx, &app);
+    click(&mut settings, leak(selector::settings_section("logging")));
     click(&mut settings, leak(selector::settings_reset("log.level")));
 
     wait_for_app(cx, &app, "the default level", |app, cx| {
@@ -272,4 +276,36 @@ fn a_theme_chosen_just_before_closing_is_kept(cx: &mut TestAppContext) {
         assert!(Instant::now() < deadline, "not kept: {text:?}");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// The window opens on Providers, showing Claude's setup as the daemon
+/// checked it (the test daemon finds no claude), and Check again asks it
+/// to check again.
+#[gpui::test]
+fn the_window_opens_on_claudes_setup(cx: &mut TestAppContext) {
+    let daemon = Daemon::start();
+    let (app, cx) = open_root(cx, &daemon);
+    cx.simulate_keystrokes(OPEN_SETTINGS_KEY);
+    let mut settings = settings_window(cx, &app);
+    let headline = |app: &AppView, cx: &gpui::App| {
+        app.settings()
+            .read(cx)
+            .page(SectionId::default(), "", Default::default())
+            .providers
+            .and_then(|list| match list {
+                ProviderList::Cards(cards) => cards.first().map(|card| card.headline.clone()),
+                ProviderList::Placeholder(_) => None,
+            })
+    };
+    wait_for_app(cx, &app, "Claude's setup", |app, cx| {
+        headline(app, cx).as_deref() == Some("Not found")
+    });
+    settings.run_until_parked();
+    let check = leak(selector::settings_provider_check("claude"));
+    assert!(settings.debug_bounds(check).is_some());
+    click(&mut settings, check);
+    // The daemon checks again and finds what it found before.
+    wait_for_app(cx, &app, "Claude's setup again", |app, cx| {
+        headline(app, cx).as_deref() == Some("Not found")
+    });
 }

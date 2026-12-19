@@ -35,7 +35,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries; `record-claude`, which records the real Claude Code CLI's protocol into `fixtures/claude-code/` | Be depended on by anything that ships |
-| `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, tool approvals held until answered, and `RunEvent`s, its canonical events); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
+| `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, the status check (where `claude` is and how it was found, its version, the plan or platform `initialize` reports) and its monitor, the daemon's settings for Claude as what starts a `claude` reads them (`ClaudeConfig`), and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, tool approvals held until answered, and `RunEvent`s, its canonical events); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
 | `oneiric-process` | Spawning, waiting for and killing processes; agent processes as process trees (piped stdio, a Windows job object or a Unix process group, killed whole on stop or drop); resolving a program on `PATH`, refusing `.cmd`/`.bat` | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater (and the desktop app, for its config directory): the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
@@ -441,8 +441,18 @@ The settings window is a second OS window (`oneiric_ui::views::settings`),
 opened from the account menu or `Ctrl+,` (`Cmd+,` on macOS);
 opening it again brings it forward. It shows its title bar, a sidebar with search and the sections, and one row per
 setting: title, scope, a dot and Reset when the file sets it, description,
-key and control. The title, description, scope and choices come from the
-settings schema (`oneiric_protocol::settings::definitions`); the window
+key and control. It opens on Providers: a card per provider the daemon
+says it has (today Claude; ADR 0010), saying where it stands as the daemon checked it
+(`Ready · Claude Pro`, `Not found`, `Too old`, `No plan reported`), the
+version, where the program is and what to do, worded by
+`view_model::settings::providers` from the daemon's `providers` list, with
+Check again (`check_providers`), or, with no list from the daemon on this
+connection, one muted line saying why (not connected, connecting,
+asking); then Claude's path, shown in a well and
+chosen with the platform's file dialog (Change…), or Reset to look for it
+again. The title, description, scope, choices and whether a
+setting names a program to pick (`x-oneiric-control: program`) come from
+the settings schema (`oneiric_protocol::settings::definitions`); the window
 only groups settings into sections. `AppView` owns the daemon's settings as an
 `Entity<SettingsModel>`, so the window opens up to date; the view keeps
 only its search text and section. The connection thread sends
@@ -634,6 +644,41 @@ own clock.
 
 Live `rate_limit_event`s from running turns will feed the same monitor
 when turns arrive.
+
+## Provider setup
+
+Whether oneiric can run a provider is worked out by the daemon and sent
+as data (ADR 0010), like the plan usage.
+
+- **Settings.** Each provider has its own group, `providers.<id>`. Today
+  there is `providers.claude.path` (machine): the native `claude` to run;
+  unset, the daemon looks on `PATH`, then in `~/.local/bin`.
+  `DaemonSettings::claude_config` follows the settings file into a
+  `tokio::sync::watch` of `oneiric_provider_claude::ClaudeConfig`, which
+  the run's launcher (`UsersClaude`), the usage probe (`ClaudeUsage`) and
+  the status check read at each start, so a new path applies to the next
+  start.
+- **Check.** `oneiric_provider_claude::check_claude` finds `claude` (and
+  how: the setting, `PATH` or `~/.local/bin`; a `.cmd` launcher or a
+  relative path is refused), reads its version against the tested range,
+  and, for a version it runs, starts it in the home folder with the usage
+  probe's flags (no hooks, no MCP servers, no transcript) and sends
+  `initialize` alone: `account.apiProvider` other than `firstParty` is a
+  platform (`bedrock` → "Amazon Bedrock"), else `subscriptionType` is the
+  plan, else "no plan reported". No credentials or account files are read.
+- **Cadence.** `monitor_status` checks when the first client watches and
+  no check has run for the settings in effect, when the settings change
+  while someone watches, and when a client sends `check_providers`; never
+  on a timer and never twice at once. A check in progress is reported
+  (`checking: true`) with the last result kept.
+- **Wire.** A client sends `watch_providers` and gets a `providers`
+  message at once and on every change: the providers the daemon has, in
+  order, each a `WireProviderStatus` (the program, missing or found with
+  its version, and the sign-in), as one list that replaces the last. The
+  daemon decides which providers there are; clients keep no list of their
+  own. The desktop app's connection thread watches it on every connection
+  and forwards `Update::Providers` to the settings model; `TestDaemon` reads it
+  from a `FakeStatus`, so no test runs the real `claude`.
 
 ## Local only, for now
 

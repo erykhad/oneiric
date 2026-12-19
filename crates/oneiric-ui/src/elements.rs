@@ -92,6 +92,8 @@ pub mod selector {
     pub const SETTINGS_STATUS: &str = "settings-status";
     pub const SETTINGS_PROBLEMS: &str = "settings-problems";
     pub const SETTINGS_NOTICE: &str = "settings-notice";
+    /// What the Providers section says when it has no list.
+    pub const SETTINGS_PROVIDERS: &str = "settings-providers";
 
     pub fn thread_row(id: ThreadId) -> String {
         format!("thread-row-{}", id.get())
@@ -195,6 +197,21 @@ pub mod selector {
     /// The Reset button of the setting at dotted `key`.
     pub fn settings_reset(key: &str) -> String {
         format!("settings-reset-{key}")
+    }
+
+    /// The Change… button of the path setting at dotted `key`.
+    pub fn settings_change(key: &str) -> String {
+        format!("settings-change-{key}")
+    }
+
+    /// The card of a provider (`claude`) in the Providers section.
+    pub fn settings_provider(id: &str) -> String {
+        format!("settings-provider-{id}")
+    }
+
+    /// A provider's Check again button.
+    pub fn settings_provider_check(id: &str) -> String {
+        format!("settings-provider-check-{id}")
     }
 }
 

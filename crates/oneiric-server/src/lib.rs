@@ -10,8 +10,12 @@
 //! file ([`oneiric_settings::Watched`]); one that asks to watch the plan
 //! usage gets it at once (once read) and after every change
 //! ([`oneiric_provider_claude::UsageFeed`], which reads it only while
-//! someone watches). The connection only translates frames; [`wire`] maps
-//! domain types to wire types.
+//! someone watches); one that asks to watch the providers gets the ones
+//! the daemon has, each with its setup, at once and after every change
+//! ([`oneiric_provider_claude::StatusFeed`], which checks when first
+//! watched, when the provider's settings change, and when a client asks).
+//! The connection only translates frames; [`wire`] maps domain types to
+//! wire types.
 //!
 //! Effects run on [`ClaudeExecutor`]: a thread's turns on the user's own
 //! `claude` (`oneiric-provider-claude`).
@@ -33,7 +37,9 @@ use axum::routing::get;
 use oneiric_engine::{EngineError, EngineHandle};
 use oneiric_protocol::settings::SettingOverride;
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
-use oneiric_provider_claude::{UsageFeed, UsageReport};
+use oneiric_provider_claude::{
+    ClaudeConfig, ConfigFeed, StatusFeed, StatusReport, UsageFeed, UsageReport,
+};
 use oneiric_settings::{Loaded, SettingsWriter, WriteError};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -52,6 +58,7 @@ struct Shared {
     engine: EngineHandle,
     settings: DaemonSettings,
     usage: UsageFeed,
+    providers: StatusFeed,
     /// Becomes `true` when the server shuts down.
     shutdown: watch::Receiver<bool>,
 }
@@ -76,11 +83,59 @@ impl DaemonSettings {
         }
     }
 
+    /// The settings for Claude as they change, for what starts a `claude`:
+    /// followed on the current tokio runtime for as long as anything
+    /// holds the feed.
+    pub fn claude_config(&self) -> ConfigFeed {
+        claude_config(self.changes.clone())
+    }
+
     /// The same, with `by` outranking the file for the setting at `key`.
     pub fn overridden(mut self, key: &str, by: SettingOverride) -> Self {
         self.overrides.push((key.to_owned(), by));
         self
     }
+}
+
+/// What the adapter needs of `loaded`: the path the settings give claude,
+/// unless it is blank (then claude is looked for).
+fn claude_config_of(loaded: &Loaded) -> ClaudeConfig {
+    ClaudeConfig {
+        path: loaded
+            .settings
+            .providers
+            .claude
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from),
+    }
+}
+
+/// Follow `changes` into the settings for Claude, until the feed is
+/// dropped or the settings are no longer followed.
+fn claude_config(mut changes: watch::Receiver<Loaded>) -> ConfigFeed {
+    let (config, feed) = watch::channel(claude_config_of(&changes.borrow_and_update()));
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = config.closed() => return,
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let next = claude_config_of(&changes.borrow_and_update());
+                    config.send_if_modified(|current| {
+                        let changed = *current != next;
+                        *current = next;
+                        changed
+                    });
+                }
+            }
+        }
+    });
+    feed
 }
 
 /// Serve until the listener fails.
@@ -89,8 +144,17 @@ pub async fn serve(
     engine: EngineHandle,
     settings: DaemonSettings,
     usage: UsageFeed,
+    providers: StatusFeed,
 ) -> std::io::Result<()> {
-    serve_until(listener, engine, settings, usage, std::future::pending()).await
+    serve_until(
+        listener,
+        engine,
+        settings,
+        usage,
+        providers,
+        std::future::pending(),
+    )
+    .await
 }
 
 /// Serve until `shutdown` completes: then stop accepting and close every
@@ -101,6 +165,7 @@ pub async fn serve_until(
     engine: EngineHandle,
     settings: DaemonSettings,
     usage: UsageFeed,
+    providers: StatusFeed,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let (closing, closed) = watch::channel(false);
@@ -108,6 +173,7 @@ pub async fn serve_until(
         engine,
         settings,
         usage,
+        providers,
         shutdown: closed,
     });
     axum::serve(listener, app)
@@ -171,6 +237,9 @@ struct Connection {
     usage_feed: UsageFeed,
     /// The plan usage and its changes, once the client asked for them.
     usage: Option<watch::Receiver<Option<UsageReport>>>,
+    providers_feed: StatusFeed,
+    /// Claude's setup and its changes, once the client asked for them.
+    providers: Option<watch::Receiver<StatusReport>>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -185,6 +254,8 @@ impl Connection {
             watching_settings: false,
             usage_feed: shared.usage,
             usage: None,
+            providers_feed: shared.providers,
+            providers: None,
             shutdown: shared.shutdown,
         }
     }
@@ -224,11 +295,18 @@ impl Connection {
                         Err(_) => self.watching_settings = false,
                     }
                 }
-                changed = usage_changed(&mut self.usage) => {
+                changed = changed(&mut self.usage) => {
                     match changed {
                         Ok(()) => self.send_usage().await?,
                         // The monitor stopped.
                         Err(_) => self.usage = None,
+                    }
+                }
+                changed = changed(&mut self.providers) => {
+                    match changed {
+                        Ok(()) => self.send_providers().await?,
+                        // The monitor stopped.
+                        Err(_) => self.providers = None,
                     }
                 }
                 change = stream.next() => {
@@ -338,6 +416,14 @@ impl Connection {
                 self.usage = Some(self.usage_feed.watch());
                 self.send_usage().await
             }
+            Ok(ClientMessage::WatchProviders) => {
+                self.providers = Some(self.providers_feed.watch());
+                self.send_providers().await
+            }
+            Ok(ClientMessage::CheckProviders) => {
+                self.providers_feed.check_again();
+                Ok(())
+            }
             Ok(ClientMessage::Hello { .. }) => {
                 self.send(&ServerMessage::Error {
                     message: "hello may only be sent once".into(),
@@ -386,6 +472,19 @@ impl Connection {
         }
     }
 
+    /// Send the providers, each with its setup, as they now are; a change
+    /// before this is covered.
+    async fn send_providers(&mut self) -> Result<(), ConnectionError> {
+        let message = self
+            .providers
+            .as_mut()
+            .map(|providers| wire::providers(&providers.borrow_and_update()));
+        match message {
+            Some(message) => self.send(&message).await,
+            None => Ok(()),
+        }
+    }
+
     async fn send(&mut self, message: &ServerMessage) -> Result<(), ConnectionError> {
         let text = serde_json::to_string(message)
             .map_err(|err| ConnectionError::Protocol(err.to_string()))?;
@@ -396,12 +495,12 @@ impl Connection {
     }
 }
 
-/// Completes when the watched usage changes (never, while not watched).
-async fn usage_changed(
-    usage: &mut Option<watch::Receiver<Option<UsageReport>>>,
+/// Completes when the watched value changes (never, while not watched).
+async fn changed<T>(
+    watched: &mut Option<watch::Receiver<T>>,
 ) -> Result<(), watch::error::RecvError> {
-    match usage {
-        Some(usage) => usage.changed().await,
+    match watched {
+        Some(watched) => watched.changed().await,
         None => std::future::pending().await,
     }
 }
@@ -430,5 +529,24 @@ fn write_reply(
             request_id,
             reason: format!("the write did not finish: {err}"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blank_claude_path_means_look_for_it() {
+        let config = |text: &str| claude_config_of(&oneiric_settings::parse(text)).path;
+        assert_eq!(config("{}"), None);
+        assert_eq!(
+            config(r#"{ "providers": { "claude": { "path": "  " } } }"#),
+            None
+        );
+        assert_eq!(
+            config(r#"{ "providers": { "claude": { "path": " C:/bin/claude.exe " } } }"#),
+            Some(std::path::PathBuf::from("C:/bin/claude.exe"))
+        );
     }
 }

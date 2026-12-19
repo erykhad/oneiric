@@ -53,8 +53,10 @@ edit. Warp went the other way and moved to a file as the source of truth.
   since a renamed field is not an additive protocol change, a new
   `PROTOCOL_VERSION`. The schema also says which keys are settings
   (each property with an `x-oneiric-scope`) and what clients show for each:
-  title, description, scope and choices. Clients take these from it rather
-  than writing them out again, and only arrange settings into sections.
+  title, description, scope and choices (and, since ADR 0010, whether it
+  names a program to pick: `x-oneiric-control: program`). Clients take
+  these from it rather than writing them out again, and only arrange
+  settings into sections.
 - **Layers, lowest first:** built-in defaults, then the user file, then
   overrides from outside the file (today only `RUST_LOG`, which outranks
   `log.level`). Clients see them through a setting's status: whether the

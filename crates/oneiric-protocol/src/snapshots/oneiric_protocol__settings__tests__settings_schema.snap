@@ -4,6 +4,22 @@ expression: json_schema()
 ---
 {
   "$defs": {
+    "ClaudeSettings": {
+      "properties": {
+        "path": {
+          "default": null,
+          "description": "Where oneiricd finds claude: the absolute path of its native\nprogram. Unset, it looks on PATH, then in ~/.local/bin, where\nClaude's installer puts it.",
+          "title": "Claude path",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-oneiric-control": "program",
+          "x-oneiric-scope": "machine"
+        }
+      },
+      "type": "object"
+    },
     "LogLevel": {
       "description": "How much the daemon logs, least to most.",
       "enum": [
@@ -26,6 +42,18 @@ expression: json_schema()
         }
       },
       "type": "object"
+    },
+    "ProvidersSettings": {
+      "properties": {
+        "claude": {
+          "$ref": "#/$defs/ClaudeSettings",
+          "default": {
+            "path": null
+          },
+          "description": "Claude: the user's own claude, signed in on its own."
+        }
+      },
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -37,6 +65,15 @@ expression: json_schema()
         "level": "info"
       },
       "description": "The daemon's log."
+    },
+    "providers": {
+      "$ref": "#/$defs/ProvidersSettings",
+      "default": {
+        "claude": {
+          "path": null
+        }
+      },
+      "description": "The coding agents oneiricd runs, one group of settings each."
     }
   },
   "title": "Settings",

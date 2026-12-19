@@ -218,3 +218,8 @@ worktree. Zed falls back to the home folder when a thread has no project
   `claude`'s own: its `interrupt` answer lists `still_queued` messages,
   which oneiric never has, since it hands `claude` a message only between
   turns); steering is interrupt, then send.
+- Setting it up from the app (2026-12-19, ADR 0010): `providers.claude.path`
+  chooses the `claude` to run instead of looking on `PATH` and in
+  `~/.local/bin`, and the daemon reports where `claude` is, its version
+  against the tested range and the plan or platform its `initialize`
+  names, as data, without reading any account files.

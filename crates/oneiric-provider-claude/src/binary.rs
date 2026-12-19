@@ -26,6 +26,19 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claude {
     program: PathBuf,
+    found_by: FoundBy,
+}
+
+/// How [`Claude::find`] found `claude`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoundBy {
+    /// At the path it was given (the daemon's settings name one); a bare
+    /// name given is looked up on `PATH`, and counts as found there.
+    Explicit,
+    /// On `PATH`.
+    Path,
+    /// In `~/.local/bin`, where the native installer puts it.
+    InstallFolder,
 }
 
 /// Why no `claude` can be run.
@@ -64,6 +77,11 @@ impl Claude {
         &self.program
     }
 
+    /// How it was found.
+    pub fn found_by(&self) -> FoundBy {
+        self.found_by
+    }
+
     /// Run `claude --version` and check it against the tested range.
     pub async fn check_version(&self) -> Result<VersionStatus, VersionError> {
         let spawn = with_env(Spawn::background(&self.program).arg("--version"), &[]);
@@ -78,9 +96,9 @@ pub(crate) fn find_in(
     pathext: Option<&OsStr>,
     local_bin: Option<&Path>,
 ) -> Result<Claude, FindError> {
-    let resolve = |program: &OsStr| {
+    let resolve = |program: &OsStr, found_by: FoundBy| {
         oneiric_process::resolve_program_in(program, path, pathext)
-            .map(|program| Claude { program })
+            .map(|program| Claude { program, found_by })
             .map_err(|err| match err {
                 ResolveError::NotFound(_) => FindError::NotInstalled,
                 ResolveError::BatchFile(path) => FindError::RefusedWrapper(path),
@@ -88,9 +106,16 @@ pub(crate) fn find_in(
             })
     };
     if let Some(explicit) = explicit {
-        return resolve(explicit.as_os_str());
+        // A bare name (`claude`) is looked up on PATH like the default.
+        let bare = explicit.components().count() == 1 && !explicit.has_root();
+        let found_by = if bare {
+            FoundBy::Path
+        } else {
+            FoundBy::Explicit
+        };
+        return resolve(explicit.as_os_str(), found_by);
     }
-    match resolve(OsStr::new("claude")) {
+    match resolve(OsStr::new("claude"), FoundBy::Path) {
         Err(FindError::NotInstalled) => {}
         found => return found,
     }
@@ -101,11 +126,21 @@ pub(crate) fn find_in(
     };
     let dirs = std::env::join_paths([local_bin]).map_err(|_| FindError::NotInstalled)?;
     oneiric_process::resolve_program_in("claude", &dirs, pathext)
-        .map(|program| Claude { program })
+        .map(|program| Claude {
+            program,
+            found_by: FoundBy::InstallFolder,
+        })
         .map_err(|err| match err {
             ResolveError::BatchFile(path) => FindError::RefusedWrapper(path),
             _ => FindError::NotInstalled,
         })
+}
+
+/// A `claude` at `program`, as if found by `found_by` (tests of what
+/// uses one).
+#[cfg(test)]
+pub(crate) fn claude_for_tests(program: PathBuf, found_by: FoundBy) -> Claude {
+    Claude { program, found_by }
 }
 
 /// A `claude` the adapter will run.
@@ -330,7 +365,22 @@ mod tests {
     fn claude_is_found_on_path() {
         let dir = tempfile::tempdir().unwrap();
         let exe = touch(dir.path(), EXE);
-        assert_eq!(find(None, &[dir.path()], None).unwrap().program(), exe);
+        let found = find(None, &[dir.path()], None).unwrap();
+        assert_eq!(found.program(), exe);
+        assert_eq!(found.found_by(), FoundBy::Path);
+    }
+
+    #[test]
+    fn an_explicit_path_is_found_as_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = touch(dir.path(), EXE);
+        let found = find(Some(&exe), &[], None).unwrap();
+        assert_eq!(found.program(), exe);
+        assert_eq!(found.found_by(), FoundBy::Explicit);
+        // A bare name is looked up on PATH, and said to be found there.
+        let found = find(Some(Path::new("claude")), &[dir.path()], None).unwrap();
+        assert_eq!(found.program(), exe);
+        assert_eq!(found.found_by(), FoundBy::Path);
     }
 
     #[test]
@@ -340,6 +390,7 @@ mod tests {
         let exe = touch(local_bin.path(), EXE);
         let found = find(None, &[empty.path()], Some(local_bin.path())).unwrap();
         assert_eq!(found.program(), exe);
+        assert_eq!(found.found_by(), FoundBy::InstallFolder);
     }
 
     #[test]
