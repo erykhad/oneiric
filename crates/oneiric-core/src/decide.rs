@@ -810,6 +810,17 @@ pub(crate) fn working_folder(state: &State, thread: &Thread) -> WorkingFolder {
     }
 }
 
+impl State {
+    /// Where thread `thread_id` works: its worktree once it is ready, else
+    /// its project's root, else the home folder; `None` for a thread that
+    /// does not exist. What its turns run in, and what its commits hold.
+    pub fn working_folder(&self, thread_id: ThreadId) -> Option<WorkingFolder> {
+        self.threads
+            .get(&thread_id)
+            .map(|thread| working_folder(self, thread))
+    }
+}
+
 /// Whether `thread`'s worktree is being made.
 fn creating(thread: &Thread) -> bool {
     matches!(

@@ -815,6 +815,29 @@ expression: json_schema()
           "expected_version"
         ],
         "type": "object"
+      },
+      {
+        "description": "Draft a commit message for everything thread `thread_id` has\nchanged in its working folder (its worktree once ready, else its\nproject's folder), with a small model through the user's own\n`claude`. Nothing is committed and nothing changes. The reply is\n`commit_message_draft`, `rejected` (no such thread, a thread in no\nproject, or nothing to commit) or `failed` (git or `claude` could\nnot make one: not installed, not signed in, timed out, …, in\n`reason`). It may take tens of seconds; other messages keep\narriving meanwhile.",
+        "properties": {
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "draft_commit_message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "thread_id"
+        ],
+        "type": "object"
       }
     ],
     "title": "ClientMessage"
@@ -3708,6 +3731,33 @@ expression: json_schema()
           "type",
           "thread_id",
           "status"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "A commit message drafted for a `draft_commit_message`: its first\nline, and what follows the blank line after it (empty if nothing\ndoes), as plain text for the user to edit.",
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "type": {
+            "const": "commit_message_draft",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "subject",
+          "body"
         ],
         "type": "object"
       },

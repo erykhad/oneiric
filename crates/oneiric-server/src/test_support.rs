@@ -4,9 +4,11 @@
 //! wires the engine and the server as `oneiricd` does, with a settings
 //! file of its own in a temporary directory ([`TestDaemon::settings_file`]),
 //! and the plan usage read from a [`FakeUsage`] and Claude's setup from a
-//! [`FakeStatus`], never from the real `claude`. By default it runs no effects; one started with
-//! [`TestDaemon::start_on_disk_with_claude`] runs turns on a fake `claude`
-//! that plays recordings ([`FakeClaude`]).
+//! [`FakeStatus`], never from the real `claude`. By default it runs no
+//! effects and drafts no commit message (as with no `claude` installed);
+//! one started with [`TestDaemon::start_on_disk_with_claude`] runs turns
+//! on a fake `claude` that plays recordings ([`FakeClaude`]) and drafts
+//! with it.
 
 // Tests may panic on setup failure; that is the point of a test helper.
 #![allow(clippy::expect_used)]
@@ -20,13 +22,16 @@ use std::time::Duration;
 use oneiric_core::Timestamp;
 use oneiric_engine::{Clock, EngineHandle};
 use oneiric_protocol::settings::SettingOverride;
-pub use oneiric_provider_claude::testing::{FakeClaude, Recorded};
+pub use oneiric_provider_claude::testing::{
+    Drafted, FakeClaude, NOT_LOGGED_IN_OUTPUT, Recorded, draft_output,
+};
+use oneiric_provider_claude::{
+    ChangesToDescribe, CommitDrafter, DraftError, Drafting, MonitorOptions, StatusFeed,
+    StatusOptions, StatusSource, UsageFeed, UsageSource,
+};
 pub use oneiric_provider_claude::{
     ClaudeConfig, ClaudeStatus, FindError, FoundBy, ModelInfo, PermissionMode, PlanUsage,
     PlanWindow, Program, SignIn, Version, VersionError, VersionStatus, WindowStatus,
-};
-use oneiric_provider_claude::{
-    MonitorOptions, StatusFeed, StatusOptions, StatusSource, UsageFeed, UsageSource,
 };
 use oneiric_settings::Watched;
 use oneiric_store::Store;
@@ -133,6 +138,16 @@ impl StatusSource for FakeStatus {
     }
 }
 
+/// Drafts no commit message: there is no `claude`, as on a machine
+/// without it.
+struct NoClaude;
+
+impl CommitDrafter for NoClaude {
+    fn draft(&self, _: std::path::PathBuf, _: ChangesToDescribe) -> Drafting {
+        Box::pin(async { Err(DraftError::NotFound(FindError::NotInstalled)) })
+    }
+}
+
 /// A daemon on an ephemeral loopback port, by default with an in-memory
 /// store. One started on disk ([`TestDaemon::start_on_disk`]) can be
 /// restarted on the same port, keeping its log or with a fresh one, so a
@@ -157,6 +172,8 @@ pub struct TestDaemon {
     usage: UsageFeed,
     /// Claude's setup; kept across restarts.
     providers: StatusFeed,
+    /// What drafts commit messages; kept across restarts.
+    drafter: Arc<dyn CommitDrafter>,
     /// The settings for Claude its executor follows, once it has one.
     claude_config: Option<oneiric_provider_claude::ConfigFeed>,
 }
@@ -244,16 +261,25 @@ impl TestDaemon {
             worktrees: tempfile::tempdir().expect("temporary directory"),
             usage,
             providers,
+            drafter: Arc::new(NoClaude),
             claude_config: None,
         };
         daemon.running = Running::serve(
             listener,
             store,
             daemon.daemon_settings(),
-            (daemon.usage.clone(), daemon.providers.clone()),
+            daemon.claude_services(),
             crate::DaemonExecutor::new(None, daemon.worktrees.path().to_owned()),
         );
         daemon
+    }
+
+    fn claude_services(&self) -> crate::ClaudeServices {
+        crate::ClaudeServices {
+            usage: self.usage.clone(),
+            providers: self.providers.clone(),
+            drafter: self.drafter.clone(),
+        }
     }
 
     fn daemon_settings(&self) -> crate::DaemonSettings {
@@ -274,12 +300,14 @@ impl TestDaemon {
 
     /// A daemon on disk whose turns run on `claude`, a fake that plays
     /// recordings (it keeps the options of every launch, so a test can see
-    /// what was resumed).
+    /// what was resumed), and which drafts commit messages with it
+    /// ([`FakeClaude::drafting`]).
     pub async fn start_on_disk_with_claude(claude: FakeClaude) -> Self {
         let mut daemon = Self::start_on_disk().await;
         // Threads start with the model and mode its settings file gives.
         let config = crate::DaemonSettings::of(&daemon.settings).claude_config();
         daemon.claude_config = Some(config.clone());
+        daemon.drafter = Arc::new(claude.clone());
         daemon.executor = Some(crate::ClaudeExecutor::with_config(claude, config));
         // Started again on the same log with the executor in place.
         daemon.restart().await;
@@ -353,7 +381,7 @@ impl TestDaemon {
             listener,
             store,
             self.daemon_settings(),
-            (self.usage.clone(), self.providers.clone()),
+            self.claude_services(),
             crate::DaemonExecutor::new(self.executor.clone(), self.worktrees.path().to_owned()),
         );
     }
@@ -373,7 +401,7 @@ impl Running {
         listener: TcpListener,
         store: Store,
         settings: crate::DaemonSettings,
-        (usage, providers): (UsageFeed, StatusFeed),
+        claude: crate::ClaudeServices,
         executor: crate::DaemonExecutor,
     ) -> Self {
         let clock = FixedClock(Timestamp::from_millis(FIXED_NOW_MS));
@@ -385,10 +413,8 @@ impl Running {
             let shutdown = async move {
                 let _ = stopped.await;
             };
-            let _ = crate::serve_until(
-                listener, served, settings, usage, providers, streaming, shutdown,
-            )
-            .await;
+            let _ =
+                crate::serve_until(listener, served, settings, claude, streaming, shutdown).await;
         });
         Self {
             task,

@@ -84,6 +84,9 @@ pub enum Reply {
     /// A setting was not written: the settings file is no longer at the
     /// version the write named.
     Conflict,
+    /// The commit message drafted for a `draft_commit_message`: its first
+    /// line and its body (empty if it has none). Nothing was committed.
+    CommitMessageDraft { subject: String, body: String },
 }
 
 /// What arrives on a connection.
@@ -207,6 +210,23 @@ impl<K> Client<K> {
             request_id,
             key: setting.to_owned(),
             expected_version,
+        })
+        .await
+    }
+
+    /// Ask for a commit message for everything thread `thread_id` has
+    /// changed. Its reply arrives as [`Incoming::Reply`] with `key`:
+    /// [`Reply::CommitMessageDraft`], or why there is none
+    /// ([`Reply::Rejected`], [`Reply::Failed`]). It may take tens of
+    /// seconds; other messages keep arriving meanwhile.
+    pub async fn draft_commit_message(
+        &mut self,
+        thread_id: ThreadId,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::DraftCommitMessage {
+            request_id,
+            thread_id,
         })
         .await
     }
@@ -348,6 +368,17 @@ impl<K> Client<K> {
                 ref reason,
             } => (request_id, Reply::Failed(reason.clone())),
             ServerMessage::Conflict { request_id } => (request_id, Reply::Conflict),
+            ServerMessage::CommitMessageDraft {
+                request_id,
+                ref subject,
+                ref body,
+            } => (
+                request_id,
+                Reply::CommitMessageDraft {
+                    subject: subject.clone(),
+                    body: body.clone(),
+                },
+            ),
             other => return Incoming::Message(other),
         };
         match self.awaiting.iter().position(|(id, _)| *id == request_id) {

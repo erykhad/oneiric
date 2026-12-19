@@ -1,7 +1,8 @@
 //! Git, through the user's own `git` binary (ADR 0014): making a thread's
 //! worktree and copying into it the untracked files its repository's
-//! `.worktreeinclude` names, removing it and its branch again, and reading
-//! a folder's status (ADR 0015).
+//! `.worktreeinclude` names, removing it and its branch again, reading a
+//! folder's status (ADR 0015), and reading what a commit of a working
+//! folder would hold, to describe it (ADR 0016).
 //!
 //! The CLI, not a library: it is what the user's other tools run, it reads
 //! their configuration and hooks, and it refuses to clobber uncommitted
@@ -203,6 +204,106 @@ impl Git {
         }
         Ok(copied)
     }
+
+    /// What a commit of everything in `dir`'s working folder would hold,
+    /// to describe it in a commit message: staged and unstaged changes to
+    /// tracked files against `HEAD` (against nothing in a repository with
+    /// no commit yet), and the names of untracked files that are not
+    /// ignored. The diff is cut after the last whole line that fits in
+    /// `limit` bytes; the summary of changed files is always whole.
+    pub fn changes_to_describe(&self, dir: &Path, limit: usize) -> Result<Changes, GitError> {
+        // Readable paths, no colour, no external diff or text conversion
+        // the user configured for their terminal.
+        let diff = |extra: &[&str]| {
+            let mut args = vec![
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+            ];
+            args.extend_from_slice(extra);
+            self.run(dir, args)
+                .map(|out| String::from_utf8_lossy(&out).into_owned())
+        };
+        // Outside a repository, git's own words for it (`diff` would
+        // compare files outside git instead).
+        self.run(dir, ["rev-parse", "--git-dir"])?;
+        let has_head = self
+            .run(dir, ["rev-parse", "--verify", "--quiet", "HEAD"])
+            .is_ok();
+        let (stat, full) = if has_head {
+            (diff(&["--stat=200", "HEAD"])?, diff(&["HEAD"])?)
+        } else {
+            // Nothing to compare with: what is staged, then what changed
+            // in those files since.
+            (
+                diff(&["--stat=200", "--cached"])? + &diff(&["--stat=200"])?,
+                diff(&["--cached"])? + &diff(&[])?,
+            )
+        };
+        let listed = self.run(
+            dir,
+            [
+                "-c",
+                "core.quotePath=false",
+                "ls-files",
+                "-z",
+                "--others",
+                "--exclude-standard",
+            ],
+        )?;
+        let untracked = listed
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| String::from_utf8_lossy(entry).into_owned())
+            .collect();
+        let (diff, truncated) = cut_at_line(full, limit);
+        Ok(Changes {
+            stat,
+            diff,
+            truncated,
+            untracked,
+        })
+    }
+}
+
+/// What a commit of a working folder would hold ([`Git::changes_to_describe`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Changes {
+    /// `git diff --stat`: every changed tracked file, never cut.
+    pub stat: String,
+    /// The changes to tracked files, as a unified diff, maybe cut.
+    pub diff: String,
+    /// Whether `diff` was cut to fit the limit.
+    pub truncated: bool,
+    /// Untracked files that are not ignored, relative to the repository's
+    /// root, with `/` between folders.
+    pub untracked: Vec<String>,
+}
+
+impl Changes {
+    /// Whether there is nothing to commit.
+    pub fn is_empty(&self) -> bool {
+        self.diff.trim().is_empty() && self.untracked.is_empty()
+    }
+}
+
+/// `text` cut after its last whole line within `limit` bytes, and whether
+/// anything was cut.
+fn cut_at_line(mut text: String, limit: usize) -> (String, bool) {
+    if text.len() <= limit {
+        return (text, false);
+    }
+    // A newline is one byte, so the last one before `limit` ends a whole
+    // line, and cutting after it is always at a character boundary.
+    let end = text.as_bytes()[..limit]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |newline| newline + 1);
+    text.truncate(end);
+    (text, true)
 }
 
 /// Copy the file or folder at `from` to `to`, making `to`'s parents.
@@ -304,6 +405,78 @@ mod tests {
         let err = git
             .add_worktree(plain.path(), &plain.path().join("wt"), "b")
             .unwrap_err();
+        assert!(
+            matches!(&err, GitError::Failed(message) if message.contains("not a git repository")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn staged_and_unstaged_changes_and_new_files_are_described() {
+        let (repo, git) = repo();
+        let root = repo.path();
+        fs::write(root.join("README.md"), "hello\nworld\n").unwrap();
+        fs::write(root.join("staged.txt"), "staged\n").unwrap();
+        git.run(root, ["add", "staged.txt"]).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src").join("new.rs"), "fn main() {}\n").unwrap();
+        fs::write(root.join(".env"), "ignored\n").unwrap();
+
+        let changes = git.changes_to_describe(root, 100_000).unwrap();
+        assert!(changes.stat.contains("README.md"), "{}", changes.stat);
+        assert!(changes.stat.contains("staged.txt"), "{}", changes.stat);
+        assert!(changes.diff.contains("+world"), "{}", changes.diff);
+        assert!(changes.diff.contains("+staged"), "{}", changes.diff);
+        assert_eq!(changes.untracked, ["src/new.rs"], "ignored files left out");
+        assert!(!changes.truncated);
+        assert!(!changes.is_empty());
+    }
+
+    #[test]
+    fn a_long_diff_is_cut_at_a_line_and_the_summary_kept_whole() {
+        let (repo, git) = repo();
+        let root = repo.path();
+        let long: String = (0..2_000).map(|i| format!("line {i}\n")).collect();
+        fs::write(root.join("README.md"), &long).unwrap();
+        fs::write(root.join("other.txt"), "x\n").unwrap();
+        git.run(root, ["add", "other.txt"]).unwrap();
+
+        let changes = git.changes_to_describe(root, 1_000).unwrap();
+        assert!(changes.truncated);
+        assert!(changes.diff.len() <= 1_000, "{}", changes.diff.len());
+        assert!(changes.diff.ends_with('\n'), "cut after a whole line");
+        assert!(changes.stat.contains("README.md"));
+        assert!(changes.stat.contains("other.txt"), "the stat is never cut");
+    }
+
+    #[test]
+    fn a_clean_checkout_has_nothing_to_describe() {
+        let (repo, git) = repo();
+        let changes = git.changes_to_describe(repo.path(), 100_000).unwrap();
+        assert!(changes.is_empty(), "{changes:?}");
+    }
+
+    #[test]
+    fn a_repository_with_no_commit_yet_describes_what_is_staged() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::find().unwrap();
+        let root = dir.path();
+        git.run(root, ["init", "-q", "-b", "main"]).unwrap();
+        fs::write(root.join("first.txt"), "first\n").unwrap();
+        git.run(root, ["add", "first.txt"]).unwrap();
+        fs::write(root.join("loose.txt"), "loose\n").unwrap();
+
+        let changes = git.changes_to_describe(root, 100_000).unwrap();
+        assert!(changes.diff.contains("+first"), "{}", changes.diff);
+        assert!(changes.stat.contains("first.txt"), "{}", changes.stat);
+        assert_eq!(changes.untracked, ["loose.txt"]);
+    }
+
+    #[test]
+    fn changes_outside_a_repository_fail_with_what_git_said() {
+        let plain = tempfile::tempdir().unwrap();
+        let git = Git::find().unwrap();
+        let err = git.changes_to_describe(plain.path(), 1_000).unwrap_err();
         assert!(
             matches!(&err, GitError::Failed(message) if message.contains("not a git repository")),
             "{err}"

@@ -180,6 +180,19 @@ pub enum ClientMessage {
         /// `write_setting`.
         expected_version: String,
     },
+    /// Draft a commit message for everything thread `thread_id` has
+    /// changed in its working folder (its worktree once ready, else its
+    /// project's folder), with a small model through the user's own
+    /// `claude`. Nothing is committed and nothing changes. The reply is
+    /// `commit_message_draft`, `rejected` (no such thread, a thread in no
+    /// project, or nothing to commit) or `failed` (git or `claude` could
+    /// not make one: not installed, not signed in, timed out, …, in
+    /// `reason`). It may take tens of seconds; other messages keep
+    /// arriving meanwhile.
+    DraftCommitMessage {
+        request_id: u64,
+        thread_id: ThreadId,
+    },
 }
 
 /// Messages the daemon sends to a client.
@@ -337,6 +350,14 @@ pub enum ServerMessage {
     GitStatus {
         thread_id: ThreadId,
         status: git::WireGitStatus,
+    },
+    /// A commit message drafted for a `draft_commit_message`: its first
+    /// line, and what follows the blank line after it (empty if nothing
+    /// does), as plain text for the user to edit.
+    CommitMessageDraft {
+        request_id: u64,
+        subject: String,
+        body: String,
     },
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },
@@ -1073,6 +1094,28 @@ mod tests {
         let json = r#"{"type":"retry_turn","thread_id":7,"turn":3}"#;
         assert_eq!(serde_json::to_string(&command).unwrap(), json);
         assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+    }
+
+    #[test]
+    fn draft_commit_message_wire_format() {
+        let request = ClientMessage::DraftCommitMessage {
+            request_id: 4,
+            thread_id: ThreadId::new(7),
+        };
+        let json = r#"{"type":"draft_commit_message","request_id":4,"thread_id":7}"#;
+        assert_eq!(serde_json::to_string(&request).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<ClientMessage>(json).unwrap(),
+            request
+        );
+        let draft = ServerMessage::CommitMessageDraft {
+            request_id: 4,
+            subject: "Add a thing".into(),
+            body: "Because.".into(),
+        };
+        let json = r#"{"type":"commit_message_draft","request_id":4,"subject":"Add a thing","body":"Because."}"#;
+        assert_eq!(serde_json::to_string(&draft).unwrap(), json);
+        assert_eq!(serde_json::from_str::<ServerMessage>(json).unwrap(), draft);
     }
 
     #[test]
