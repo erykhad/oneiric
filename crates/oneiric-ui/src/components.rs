@@ -17,10 +17,11 @@
 //!   bar (crust) or a pane's footer.
 //! - [`WindowCaptions`]: Windows' minimize, maximize and close buttons, as
 //!   a window that draws its own title bar shows them.
-//! - [`ListRow`]: a 30px sidebar row: a chevron (a project) or a nested
-//!   row's marker column (a thread), a label (or a field editing it), meta
-//!   and actions shown on hover, hover and selected fills, and a context
-//!   menu (gpui-component's [`ContextMenuExt`]).
+//! - [`ListRow`]: a 30px sidebar row: a nested row's marker column (a
+//!   thread), a label (or a field editing it) with a chevron after it on
+//!   hover (a project), meta, actions (always or on hover), hover and
+//!   selected fills, and a context menu (gpui-component's
+//!   [`ContextMenuExt`]).
 //! - [`IconButton`]: a ghost square button with an icon, on or off when it
 //!   toggles a panel.
 //! - [`SendButton`]: the composer's send button: a dim fill while there is
@@ -142,14 +143,16 @@ const CONTENT_HEADER_RIGHT: Pixels = px(8.);
 const STRIP_INSET: Pixels = px(6.);
 /// The gap between buttons in a bar.
 const BUTTON_GAP: Pixels = px(2.);
-/// A top-level row's insets and the gap after its chevron.
+/// A row's left inset (a nested row's too, so a thread's mark starts where
+/// its project's name does), a top-level row's right inset and the gap
+/// between its parts.
 const ROW_LEFT: Pixels = px(8.);
 const ROW_RIGHT: Pixels = px(6.);
 const ROW_GAP: Pixels = px(7.);
-/// A nested row's inset, the width of its marker column (where a thread's
-/// agent mark goes) and the gap after it: the marker sits under its
-/// project's name.
-const NESTED_LEFT: Pixels = px(26.);
+/// The gap between a row's label and the chevron after it: Zed's `gap_1`.
+const DISCLOSURE_GAP: Pixels = px(4.);
+/// A nested row's right inset, the width of its marker column (where a
+/// thread's agent mark goes) and the gap after it.
 const NESTED_RIGHT: Pixels = px(10.);
 const MARKER_WIDTH: Pixels = px(15.);
 /// A two-line row's padding over and under its lines (5 + 20 + 18 + 5 =
@@ -685,12 +688,12 @@ impl RenderOnce for WindowCaptions {
     }
 }
 
-/// A sidebar row, [`ListRow::height`] tall and as wide as the sidebar: a
-/// leading icon (a project's chevron) or, for a nested row, an inset and a
-/// marker column (a thread's agent mark), its label, then meta and
-/// actions. With [`ListRow::detail`] it is two lines (give it
-/// [`RowHeight::Thread`]): the label over a quieter line (when, and what
-/// state). Filled on hover and when selected; square, as everything set into a pane is. Its [`Tag`]
+/// A sidebar row, [`ListRow::height`] tall and as wide as the sidebar:
+/// for a nested row a marker column (a thread's agent mark), its label
+/// with, right after it, an icon shown on hover (a project's chevron, as
+/// Zed's threads sidebar has it), then meta and actions. With
+/// [`ListRow::detail`] it is two lines (give it [`RowHeight::Thread`]): the
+/// label over a quieter line (when, and what state). Filled on hover and when selected; square, as everything set into a pane is. Its [`Tag`]
 /// names it (the selector is also its element id) and, with
 /// [`ListRow::on_click`], the whole row is the click target. With
 /// [`ListRow::editor`] a field takes the label's place (a rename) and the
@@ -708,6 +711,7 @@ pub struct ListRow {
     emphasis: bool,
     editor: Option<AnyElement>,
     meta: Option<SharedString>,
+    end: Vec<AnyElement>,
     end_on_hover: Vec<AnyElement>,
     reserve_end: bool,
     selected: bool,
@@ -732,6 +736,7 @@ impl ListRow {
             emphasis: false,
             editor: None,
             meta: None,
+            end: Vec::new(),
             end_on_hover: Vec::new(),
             reserve_end: false,
             selected: false,
@@ -776,14 +781,16 @@ impl ListRow {
         self
     }
 
-    /// The icon before the label: a chevron, [`IconSize::Small`], muted.
+    /// The icon right after the label, shown while the pointer is over the
+    /// row (and not while [`ListRow::editor`] is): a chevron,
+    /// [`IconSize::Small`], muted.
     pub fn icon(mut self, icon: impl Into<Icon>) -> Self {
         self.icon = Some(icon.into());
         self
     }
 
-    /// A row under another (a thread under its project): inset, with a
-    /// marker column for [`ListRow::marker`].
+    /// A row under another (a thread under its project): a marker column
+    /// for [`ListRow::marker`] where its project's name starts.
     pub fn nested(mut self) -> Self {
         self.nested = true;
         self
@@ -806,6 +813,12 @@ impl ListRow {
     /// Text at the end, quiet: a count, or where an archived thread was.
     pub fn meta(mut self, meta: impl Into<SharedString>) -> Self {
         self.meta = Some(meta.into());
+        self
+    }
+
+    /// An action at the end, always shown: a project's new thread button.
+    pub fn end(mut self, element: impl IntoElement) -> Self {
+        self.end.push(element.into_any_element());
         self
     }
 
@@ -844,11 +857,33 @@ impl RenderOnce for ListRow {
         let label = match self.editor {
             Some(editor) => div().flex_1().min_w_0().child(editor),
             None => div()
-                .flex_1()
+                .when(self.icon.is_none(), |label| label.flex_1())
                 .min_w_0()
                 .truncate()
                 .when(self.emphasis, |label| label.font_weight(HEADING_WEIGHT))
                 .child(self.label),
+        };
+        // The icon right after the label's text, shown on hover, as Zed's
+        // project header shows its chevron; a field editing the label takes
+        // its room, so none then.
+        let label = match self.icon.filter(|_| !editing) {
+            Some(icon) => div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(DISCLOSURE_GAP)
+                .child(label)
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .text_color(muted)
+                        .opacity(0.)
+                        .group_hover(group.clone(), |style| style.opacity(1.))
+                        .child(icon.size(IconSize::Small.px())),
+                ),
+            None => label,
         };
         let two_lines = self.detail.is_some();
         // The label, with the detail under it on a two-line row.
@@ -885,7 +920,7 @@ impl RenderOnce for ListRow {
             })
             .map(|row| {
                 if self.nested {
-                    row.pl(NESTED_LEFT).pr(NESTED_RIGHT).gap(NESTED_GAP)
+                    row.pl(ROW_LEFT).pr(NESTED_RIGHT).gap(NESTED_GAP)
                 } else {
                     row.pl(ROW_LEFT).pr(ROW_RIGHT).gap(ROW_GAP)
                 }
@@ -905,13 +940,6 @@ impl RenderOnce for ListRow {
                         .children(self.marker),
                 )
             })
-            .children(self.icon.map(|icon| {
-                div()
-                    .flex_none()
-                    .flex()
-                    .text_color(muted)
-                    .child(icon.size(IconSize::Small.px()))
-            }))
             .child(label)
             .children(self.meta.map(|meta| {
                 div()
@@ -920,6 +948,16 @@ impl RenderOnce for ListRow {
                     .text_color(colors.color(Color::Placeholder))
                     .child(meta)
             }))
+            .when(!self.end.is_empty(), |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(BUTTON_GAP)
+                        .children(self.end),
+                )
+            })
             .when(self.reserve_end && self.end_on_hover.is_empty(), |row| {
                 row.child(div().flex_none().w(ControlSize::Small.height()))
             })
@@ -1333,7 +1371,7 @@ impl RenderOnce for PlaceholderRow {
             .flex_none()
             .w_full()
             .h(RowHeight::Row.height())
-            .pl(NESTED_LEFT)
+            .pl(ROW_LEFT)
             .pr(NESTED_RIGHT)
             .flex()
             .items_center()
