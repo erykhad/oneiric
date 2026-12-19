@@ -278,3 +278,36 @@ fn a_sent_thread_is_selected_and_focused_when_it_arrives(cx: &mut TestAppContext
         Some(oneiric_ui::view_model::Target::Thread(ThreadId::new(1)))
     );
 }
+
+/// A selected thread's composer sends it a message; one the daemon refuses
+/// comes back into that composer, not the draft's.
+#[gpui::test]
+fn a_selected_threads_composer_sends_it_a_message(cx: &mut TestAppContext) {
+    let mut model = WorkspaceModel::fixture(1);
+    model.select_thread(ThreadId::new(1));
+    let (view, recorder, cx) = open(cx, model);
+
+    click(cx, selector::MESSAGE_INPUT);
+    cx.simulate_input("Fix the login redirect");
+    cx.simulate_keystrokes("enter");
+
+    assert_eq!(
+        recorder.sent(),
+        [WireCommand::SendMessage {
+            thread_id: ThreadId::new(1),
+            text: "Fix the login redirect".into(),
+        }]
+    );
+    let message = |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).message_text(cx));
+    assert_eq!(message(cx), "");
+
+    let id = recorder.last_id();
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            let rejected = CommandOutcome::Rejected("thread-1 is still running a turn".into());
+            view.command_outcome(id, rejected, window, cx)
+        })
+    });
+    assert_eq!(message(cx), "Fix the login redirect");
+    assert_eq!(composer_text(&view, cx), "");
+}

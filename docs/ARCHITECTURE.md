@@ -221,6 +221,20 @@ accepted, the new thread takes its draft's place as the selection, with
 focus, when its row arrives (unless the user left the draft by then), as
 Zed's sidebar turns a draft into its thread.
 
+A selected thread has a composer of its own at the foot of its pane
+(placeholder "Message", as the design has it; there is no transcript yet).
+Enter or its send button goes through `WorkspaceModel::submit_message`,
+which sends `send_message` to that thread exactly as typed, by the same
+path as above; the daemon decides whether it may be sent (not while a turn
+runs, not when empty), and a refusal shows in the notice and puts the text
+back in that composer, if nothing was typed there since. The draft's
+composer still creates threads (its text is a title). What a thread is
+doing comes with its row (`WireThread::status`): its sidebar row's second
+line says it after the age, in its tone (`RowStatus`): "Running" in the
+accent, or "Waiting for limit · 2h 14m" in the warning tone, counting down
+to the reset against the time the view hands the model; nothing while
+idle.
+
 A project or thread is renamed in its sidebar row: Rename in the row's
 context menu (gpui-component's `ContextMenuExt`, so Shift+F10 opens it too),
 or F2 (the `Rename` action, in the `Workspace` key context) on what is
