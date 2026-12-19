@@ -35,7 +35,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries; `record-claude`, which records the real Claude Code CLI's protocol into `fixtures/claude-code/` | Be depended on by anything that ships |
-| `oneiric-provider-claude` | The Claude adapter's core (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, and the plan-usage probe | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, or be depended on by clients |
+| `oneiric-provider-claude` | The Claude adapter's core (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, and the monitor that keeps the plan usage up to date while clients watch it | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, or be depended on by clients |
 | `oneiric-process` | Spawning, waiting for and killing processes; agent processes as process trees (piped stdio, a Windows job object or a Unix process group, killed whole on stop or drop); resolving a program on `PATH`, refusing `.cmd`/`.bat` | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater (and the desktop app, for its config directory): the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
@@ -379,6 +379,46 @@ not with `settings.json`, which may roam. Only the app reads and writes that
 file; one that does not parse is left for the person to fix, never
 overwritten. A save still running when the app
 quits, or when its window closes first, is waited for.
+
+## Plan usage
+
+The status bar's usage meter shows how much of the Claude plan is used.
+The daemon works all of it out and sends it as data (`WireUsage`): which
+windows, their labels (`Session`, `Weekly`, `Weekly · Opus`, a model's
+own name) and order (the headline first), each one's share and reset, and
+the plan's name. The client only draws it and words the times against its
+own clock.
+
+- **Source.** `oneiric-provider-claude`'s `ClaudeUsage` finds `claude`
+  again (it may be installed or updated while the daemon runs) and runs the
+  usage probe in the home folder: a session with no prompt, `initialize`,
+  `get_usage` (no model request is made), shut down. `PlanUsage::from_usage`
+  turns the answer into what is shown. No `claude`, only a `.cmd` launcher,
+  or one older than the tested range means no usage (`available: false`);
+  a newer one is used, with a warning in the log.
+- **Cadence.** `monitor_usage` reads it when the first client watches,
+  then every five minutes (Zed's interval) while any client watches, never
+  with none watching, and never twice at once. A client that comes back
+  within five minutes of the last read gets that value and waits for the
+  next.
+- **Failure.** A read that fails keeps the last value, marked `stale`
+  (with the time it was read); with no read ever succeeding it is
+  `available: false`.
+- **Not in the log.** Usage is one value per provider, replaced whole,
+  read again after a restart, and no decision reads it, so it is not an
+  event: like the settings, it is served to the clients that ask. The
+  monitor holds it in a `tokio::sync::watch` channel
+  (`oneiric_provider_claude::UsageFeed`), which `oneiric-server` maps onto
+  the wire.
+- **Wire.** A client sends `watch_usage` and gets a `usage` message at once
+  (if it has been read) and on every change. The desktop app's connection
+  thread watches it on every connection and forwards `Update::Usage` to the
+  workspace; losing the connection drops it, so the meter hides until the
+  next daemon sends its own. `TestDaemon` reads it from a `FakeUsage`
+  (re-read every 50 ms), so no test runs the real `claude`.
+
+Live `rate_limit_event`s from running turns will feed the same monitor
+when turns arrive.
 
 ## Local only, for now
 

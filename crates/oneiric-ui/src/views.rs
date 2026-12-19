@@ -60,6 +60,7 @@ use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::{
     Icon, IconName, Sizable as _, VirtualListScrollHandle, WindowExt as _, v_virtual_list,
 };
+use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{ProjectId, ThreadId, WireCommand, WireMachine, WireProject, WireThread};
 
 use self::settings::OpenSettings;
@@ -524,6 +525,12 @@ impl WorkspaceView {
 
     pub fn set_status(&mut self, status: ConnectionStatus, cx: &mut Context<Self>) {
         self.model.set_status(status);
+        cx.notify();
+    }
+
+    /// The plan usage the daemon sent, for the status bar's meter.
+    pub fn set_usage(&mut self, usage: WireUsage, cx: &mut Context<Self>) {
+        self.model.set_usage(Some(usage));
         cx.notify();
     }
 

@@ -19,7 +19,7 @@ use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size}
 use gpui_component::Root;
 use oneiric_client::{Client, Incoming, Resume};
 use oneiric_protocol::{ServerMessage, WireThread};
-use oneiric_server::test_support::TestDaemon;
+use oneiric_server::test_support::{FakeUsage, TestDaemon};
 use oneiric_ui::view_model::ConnectionStatus;
 use oneiric_ui::views::WorkspaceView;
 
@@ -36,13 +36,24 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn start() -> Self {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let runtime = Self::runtime();
+        let daemon = runtime.block_on(TestDaemon::start());
+        Self { runtime, daemon }
+    }
+
+    /// A daemon whose plan usage is `usage`'s (never the real `claude`'s).
+    pub fn start_with_usage(usage: FakeUsage) -> Self {
+        let runtime = Self::runtime();
+        let daemon = runtime.block_on(TestDaemon::start_with_usage(usage));
+        Self { runtime, daemon }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
-            .unwrap();
-        let daemon = runtime.block_on(TestDaemon::start());
-        Self { runtime, daemon }
+            .unwrap()
     }
 
     pub fn url(&self) -> String {

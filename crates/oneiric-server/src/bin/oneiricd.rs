@@ -345,7 +345,13 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
         hold_trial_gate(trial, addr, timeout).await?;
     }
     tracing::info!(%addr, state = %state_dir.display(), "oneiricd listening");
-    oneiric_server::serve(listener, engine, settings).await?;
+    // Reads the plan usage from the user's own claude, only while a client
+    // watches it.
+    let usage = oneiric_provider_claude::monitor_usage(
+        oneiric_provider_claude::ClaudeUsage::new(),
+        oneiric_provider_claude::MonitorOptions::default(),
+    );
+    oneiric_server::serve(listener, engine, settings, usage).await?;
     Ok(())
 }
 
