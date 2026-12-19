@@ -87,6 +87,8 @@ pub mod selector {
     pub const SETTINGS_STATUS: &str = "settings-status";
     pub const SETTINGS_PROBLEMS: &str = "settings-problems";
     pub const SETTINGS_NOTICE: &str = "settings-notice";
+    /// What the Providers section says when it has no list.
+    pub const SETTINGS_PROVIDERS: &str = "settings-providers";
 
     pub fn thread_row(id: ThreadId) -> String {
         format!("thread-row-{}", id.get())

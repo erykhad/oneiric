@@ -86,8 +86,9 @@ pub enum Update {
     SettingOutcome(SubmissionId, CommandOutcome),
     /// A provider's plan usage, as the daemon now reports it.
     Usage(WireUsage),
-    /// A provider's setup, as the daemon last checked it.
-    ProviderStatus(WireProviderStatus),
+    /// The providers the daemon has, each with its setup as it last
+    /// checked it: the whole list.
+    Providers(Vec<WireProviderStatus>),
 }
 
 /// What the UI hands to the connection thread.
@@ -297,8 +298,8 @@ async fn serve(
                         problems,
                     })) => Update::Settings { settings, version, status, problems },
                     Ok(Incoming::Message(ServerMessage::Usage(usage))) => Update::Usage(usage),
-                    Ok(Incoming::Message(ServerMessage::ProviderStatus(status))) => {
-                        Update::ProviderStatus(status)
+                    Ok(Incoming::Message(ServerMessage::Providers { providers })) => {
+                        Update::Providers(providers)
                     }
                     // The daemon is about to close the connection.
                     Ok(Incoming::Message(ServerMessage::Error { message })) => break Stop::Lost(message),

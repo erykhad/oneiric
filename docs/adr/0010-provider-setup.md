@@ -51,9 +51,10 @@ None of them lists agents it cannot run as placeholders.
   installer's folder), reads its version against the tested range, and,
   for a version it runs, starts it with no prompt and sends `initialize`,
   whose `account` names the plan (`Claude Pro`) or the platform
-  (`bedrock`). A client that sends `watch_providers` gets a
-  `provider_status` per provider at once and on every change;
-  `check_providers` checks again. The client only words it.
+  (`bedrock`). A client that sends `watch_providers` gets a `providers`
+  message at once and on every change: the providers the daemon has, in
+  the order to show them, each with its setup, as one list that replaces
+  the last. `check_providers` checks again. The client only words it.
 - **When it is checked.** When the first client watches and no check has
   run for the settings in effect, when the provider's settings change
   while someone watches, and when a client asks. Never on a timer: what it
@@ -65,10 +66,14 @@ None of them lists agents it cannot run as placeholders.
   and nothing else; oneiric reads no credentials or account files and
   offers no sign-in. A program that reports no plan is shown as such, with
   the advice to run it in a terminal to sign in.
-- **The settings window lists only the providers oneiric runs.** Its
-  Providers section (first in the window) is laid out as a list with one
-  card per provider, today only Claude: its status, Check again, then its
-  settings. The path is chosen with the platform's file dialog, which is
+- **The daemon says which providers it has.** The settings window lists
+  exactly the providers in the daemon's last `providers` message, today
+  Claude alone, and keeps no list of its own (AGENTS.md: behaviour
+  belongs in the daemon). Its Providers section (first in the window)
+  shows a card per provider: its status, Check again, then its settings.
+  Without a list from the daemon on this connection it shows one muted
+  line instead, as Zed draws an empty panel: not connected, connecting,
+  or asking; and an empty list says the daemon has no providers. The path is chosen with the platform's file dialog, which is
   the daemon's machine while the daemon serves loopback only; the schema
   marks the setting `x-oneiric-control: program`, so the client takes
   that from it rather than from a list of its own.

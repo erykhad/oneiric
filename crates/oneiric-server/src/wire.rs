@@ -203,19 +203,27 @@ pub(crate) fn usage(report: &UsageReport) -> ServerMessage {
     })
 }
 
+/// The providers this daemon has (today Claude alone), each with its setup
+/// as its status monitor last checked it.
+pub(crate) fn providers(claude: &StatusReport) -> ServerMessage {
+    ServerMessage::Providers {
+        providers: vec![provider_status(claude)],
+    }
+}
+
 /// Claude's setup, as the status monitor last checked it.
-pub(crate) fn provider_status(report: &StatusReport) -> ServerMessage {
+fn provider_status(report: &StatusReport) -> WireProviderStatus {
     let (program, sign_in) = match &report.status {
         None => (WireProgram::Unchecked, WireSignIn::Unknown),
         Some(status) => (program(&status.program), sign_in(&status.sign_in)),
     };
-    ServerMessage::ProviderStatus(WireProviderStatus {
+    WireProviderStatus {
         provider: WireProvider::Claude,
         checking: report.checking,
         checked_at_ms: report.checked_at_ms,
         program,
         sign_in,
-    })
+    }
 }
 
 fn program(program: &Program) -> WireProgram {
@@ -538,10 +546,14 @@ mod tests {
         assert_eq!(status[0].overridden_by, None);
     }
 
+    /// The daemon's one provider, Claude, as the providers message has it.
     fn status_of(report: StatusReport) -> WireProviderStatus {
-        match provider_status(&report) {
-            ServerMessage::ProviderStatus(status) => status,
-            other => panic!("not a provider status: {other:?}"),
+        match providers(&report) {
+            ServerMessage::Providers { providers } => match &providers[..] {
+                [claude] => claude.clone(),
+                other => panic!("expected Claude alone: {other:?}"),
+            },
+            other => panic!("not the providers: {other:?}"),
         }
     }
 

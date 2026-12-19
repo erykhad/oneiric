@@ -22,6 +22,7 @@ use oneiric_protocol::settings::LogLevel;
 use oneiric_ui::elements::selector;
 use oneiric_ui::theme::{self, ActiveColors as _};
 use oneiric_ui::view_model::ThemeId;
+use oneiric_ui::view_model::settings::providers::ProviderList;
 use oneiric_ui::view_model::settings::{SectionId, SettingsChange, THEME_KEY};
 use oneiric_ui::views::settings::{SettingsEvent, SettingsView};
 
@@ -291,8 +292,10 @@ fn the_window_opens_on_claudes_setup(cx: &mut TestAppContext) {
             .read(cx)
             .page(SectionId::default(), "", Default::default())
             .providers
-            .first()
-            .map(|card| card.headline.clone())
+            .and_then(|list| match list {
+                ProviderList::Cards(cards) => cards.first().map(|card| card.headline.clone()),
+                ProviderList::Placeholder(_) => None,
+            })
     };
     wait_for_app(cx, &app, "Claude's setup", |app, cx| {
         headline(app, cx).as_deref() == Some("Not found")

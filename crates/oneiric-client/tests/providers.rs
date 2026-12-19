@@ -37,14 +37,23 @@ fn ready(plan: &str) -> ClaudeStatus {
     }
 }
 
-async fn status_within(client: &mut Client<()>) -> WireProviderStatus {
+/// The providers the daemon says it has, next.
+async fn providers_within(client: &mut Client<()>) -> Vec<WireProviderStatus> {
     let next = tokio::time::timeout(Duration::from_secs(10), client.next_message());
     match next
         .await
         .unwrap_or_else(|_| panic!("no message within 10 s"))
     {
-        Ok(Incoming::Message(ServerMessage::ProviderStatus(status))) => status,
-        other => panic!("expected a provider status, got {other:?}"),
+        Ok(Incoming::Message(ServerMessage::Providers { providers })) => providers,
+        other => panic!("expected the providers, got {other:?}"),
+    }
+}
+
+/// Claude's setup, next: the one provider the daemon has.
+async fn status_within(client: &mut Client<()>) -> WireProviderStatus {
+    match &providers_within(client).await[..] {
+        [claude] if claude.provider == WireProvider::Claude => claude.clone(),
+        other => panic!("expected Claude alone, got {other:?}"),
     }
 }
 
@@ -174,4 +183,18 @@ async fn a_second_client_gets_the_last_check_without_another() {
         }
     );
     assert_eq!(fake.checks().len(), 1);
+}
+
+/// The daemon says which providers it has, in their order: today Claude
+/// alone, whatever its setup.
+#[tokio::test]
+async fn the_daemon_lists_the_providers_it_has() {
+    let daemon = TestDaemon::start_with_provider_status(FakeStatus::not_installed()).await;
+    let mut client = watching(&daemon).await;
+    let listed: Vec<WireProvider> = providers_within(&mut client)
+        .await
+        .iter()
+        .map(|status| status.provider)
+        .collect();
+    assert_eq!(listed, [WireProvider::Claude]);
 }

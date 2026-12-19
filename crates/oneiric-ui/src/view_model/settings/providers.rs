@@ -11,10 +11,40 @@ use oneiric_protocol::providers::{
 };
 use oneiric_protocol::usage::WireProvider;
 
-use crate::view_model::Tone;
+use crate::view_model::{ConnectionStatus, Tone};
 
-/// Every provider the section lists, in its order: the ones oneiric runs.
-pub const PROVIDERS: &[WireProvider] = &[WireProvider::Claude];
+/// What the Providers section shows above the providers' settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderList {
+    /// A card per provider the daemon has, in the order it sent them.
+    Cards(Vec<ProviderCard>),
+    /// No list to show, and why: one muted line, as Zed draws an empty
+    /// panel.
+    Placeholder(&'static str),
+}
+
+/// The section's list: the providers the daemon sent on this connection
+/// (`None` before it has), `connection` saying how it stands.
+pub fn list(
+    providers: Option<&[WireProviderStatus]>,
+    connection: &ConnectionStatus,
+) -> ProviderList {
+    match (connection, providers) {
+        (ConnectionStatus::Disconnected(_), _) => {
+            ProviderList::Placeholder("Not connected to oneiricd. Its providers show once it is.")
+        }
+        (ConnectionStatus::Connecting, _) => ProviderList::Placeholder("Connecting to oneiricd…"),
+        (ConnectionStatus::Connected, None) => {
+            ProviderList::Placeholder("Asking oneiricd for its providers…")
+        }
+        (ConnectionStatus::Connected, Some([])) => {
+            ProviderList::Placeholder("oneiricd has no providers.")
+        }
+        (ConnectionStatus::Connected, Some(providers)) => {
+            ProviderList::Cards(providers.iter().map(card).collect())
+        }
+    }
+}
 
 /// A provider as the section shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,12 +60,11 @@ pub struct ProviderCard {
     /// What else there is to know, one line each: the version, where the
     /// program is, what to do.
     pub details: Vec<CardLine>,
-    /// A check is running (or, connected with nothing heard yet, about
-    /// to).
+    /// A check is running.
     pub checking: bool,
     /// What the Check again button says.
     pub check_label: &'static str,
-    /// Check again can be asked for now: connected and not checking.
+    /// Check again can be asked for now: no check is running.
     pub can_check: bool,
 }
 
@@ -70,41 +99,25 @@ pub fn names(provider: WireProvider) -> (&'static str, &'static str) {
     }
 }
 
-/// The card for `provider`: as `status` (the daemon's last word on it, if
-/// any) has it, `connected` saying whether the daemon can be asked.
-pub fn card(
-    provider: WireProvider,
-    status: Option<&WireProviderStatus>,
-    connected: bool,
-) -> ProviderCard {
-    let (name, id) = names(provider);
-    // Connected with nothing heard yet: the daemon is checking.
-    let checking = status.map_or(connected, |status| status.checking);
-    let (headline, tone, details) = match status {
-        None if !connected => (
-            "Not connected".to_owned(),
-            Tone::Warning,
-            vec![CardLine::muted(
-                "Its setup shows once oneiricd is connected.",
-            )],
-        ),
-        None => ("Checking…".to_owned(), Tone::Accent, Vec::new()),
-        Some(status) => worded(status),
-    };
+/// The card for one provider, as the daemon last checked it (while
+/// connected: there is no card otherwise).
+pub fn card(status: &WireProviderStatus) -> ProviderCard {
+    let (name, id) = names(status.provider);
+    let (headline, tone, details) = worded(status);
     ProviderCard {
-        provider,
+        provider: status.provider,
         id,
         name,
         headline,
         tone,
         details,
-        checking,
-        check_label: if checking {
+        checking: status.checking,
+        check_label: if status.checking {
             "Checking…"
         } else {
             "Check again"
         },
-        can_check: connected && !checking,
+        can_check: !status.checking,
     }
 }
 
@@ -287,7 +300,7 @@ mod tests {
                 plan: "Claude Pro".into(),
             },
         );
-        let card = card(WireProvider::Claude, Some(&status), true);
+        let card = card(&status);
         assert_eq!((card.name, card.id), ("Claude", "claude"));
         assert_eq!(card.headline, "Ready · Claude Pro");
         assert_eq!(card.tone, Tone::Success);
@@ -310,10 +323,7 @@ mod tests {
                 label: "Amazon Bedrock".into(),
             },
         );
-        assert_eq!(
-            card(WireProvider::Claude, Some(&status), true).headline,
-            "Ready · Amazon Bedrock"
-        );
+        assert_eq!(card(&status).headline, "Ready · Amazon Bedrock");
     }
 
     #[test]
@@ -327,7 +337,7 @@ mod tests {
                 plan: "Claude Max".into(),
             },
         );
-        let card = card(WireProvider::Claude, Some(&status), true);
+        let card = card(&status);
         assert_eq!(card.headline, "Ready · Claude Max");
         assert_eq!(card.details[0].tone, Some(Tone::Warning));
         assert!(
@@ -346,7 +356,7 @@ mod tests {
             }),
             WireSignIn::Unknown,
         );
-        let card = card(WireProvider::Claude, Some(&status), true);
+        let card = card(&status);
         assert_eq!(card.headline, "Too old");
         assert_eq!(card.tone, Tone::Error);
         assert!(card.details[0].text.ends_with("Update Claude."));
@@ -355,7 +365,7 @@ mod tests {
     #[test]
     fn no_plan_points_to_signing_in_through_claude_itself() {
         let status = status(found_at(tested()), WireSignIn::NoPlan);
-        let card = card(WireProvider::Claude, Some(&status), true);
+        let card = card(&status);
         assert_eq!(card.headline, "No plan reported");
         assert_eq!(card.tone, Tone::Warning);
         assert!(
@@ -377,7 +387,7 @@ mod tests {
                 },
                 WireSignIn::Unknown,
             );
-            card(WireProvider::Claude, Some(&status), true)
+            card(&status)
         };
         let not_installed = card_for(WireMissing::NotInstalled, None);
         assert_eq!(not_installed.headline, "Not found");
@@ -394,7 +404,7 @@ mod tests {
     fn a_check_running_cannot_be_asked_for_again() {
         let mut checking = status(found_at(tested()), WireSignIn::NoPlan);
         checking.checking = true;
-        let card = card(WireProvider::Claude, Some(&checking), true);
+        let card = card(&checking);
         assert!(card.checking);
         assert!(!card.can_check);
         assert_eq!(card.check_label, "Checking…");
@@ -402,14 +412,46 @@ mod tests {
         assert_eq!(card.headline, "No plan reported");
     }
 
+    fn claude_ready() -> WireProviderStatus {
+        status(
+            found_at(tested()),
+            WireSignIn::Plan {
+                plan: "Claude Pro".into(),
+            },
+        )
+    }
+
     #[test]
-    fn before_the_daemon_says_anything() {
-        let connected = card(WireProvider::Claude, None, true);
-        assert_eq!(connected.headline, "Checking…");
-        assert!(!connected.can_check);
-        assert_eq!(connected.check_label, "Checking…");
-        let offline = card(WireProvider::Claude, None, false);
-        assert_eq!(offline.headline, "Not connected");
-        assert!(!offline.can_check);
+    fn the_list_is_the_providers_the_daemon_sent_in_its_order() {
+        let sent = [claude_ready()];
+        let ProviderList::Cards(cards) = list(Some(&sent), &ConnectionStatus::Connected) else {
+            panic!("expected cards");
+        };
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].name, "Claude");
+        assert_eq!(cards[0].headline, "Ready · Claude Pro");
+    }
+
+    #[test]
+    fn without_a_list_from_the_daemon_the_section_says_why() {
+        let sent = [claude_ready()];
+        let disconnected = ConnectionStatus::Disconnected("connection refused".into());
+        // What was sent before belongs to a connection that is gone.
+        assert_eq!(
+            list(Some(&sent), &disconnected),
+            ProviderList::Placeholder("Not connected to oneiricd. Its providers show once it is.")
+        );
+        assert_eq!(
+            list(None, &ConnectionStatus::Connecting),
+            ProviderList::Placeholder("Connecting to oneiricd…")
+        );
+        assert_eq!(
+            list(None, &ConnectionStatus::Connected),
+            ProviderList::Placeholder("Asking oneiricd for its providers…")
+        );
+        assert_eq!(
+            list(Some(&[]), &ConnectionStatus::Connected),
+            ProviderList::Placeholder("oneiricd has no providers.")
+        );
     }
 }

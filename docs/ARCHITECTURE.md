@@ -310,12 +310,14 @@ The settings window is a second OS window (`oneiric_ui::views::settings`),
 opened from the account menu or `Ctrl+,` (`Cmd+,` on macOS);
 opening it again brings it forward. It shows its title bar, a sidebar with search and the sections, and one row per
 setting: title, scope, a dot and Reset when the file sets it, description,
-key and control. It opens on Providers: a card per provider oneiric runs
-(today Claude; ADR 0010) saying where it stands as the daemon checked it
+key and control. It opens on Providers: a card per provider the daemon
+says it has (today Claude; ADR 0010), saying where it stands as the daemon checked it
 (`Ready · Claude Pro`, `Not found`, `Too old`, `No plan reported`), the
 version, where the program is and what to do, worded by
-`view_model::settings::providers` from the daemon's `provider_status`, with
-Check again (`check_providers`); then Claude's path, shown in a well and
+`view_model::settings::providers` from the daemon's `providers` list, with
+Check again (`check_providers`), or, with no list from the daemon on this
+connection, one muted line saying why (not connected, connecting,
+asking); then Claude's path, shown in a well and
 chosen with the platform's file dialog (Change…), or Reset to look for it
 again. The title, description, scope, choices and whether a
 setting names a program to pick (`x-oneiric-control: program`) come from
@@ -538,11 +540,13 @@ as data (ADR 0010), like the plan usage.
   while someone watches, and when a client sends `check_providers`; never
   on a timer and never twice at once. A check in progress is reported
   (`checking: true`) with the last result kept.
-- **Wire.** A client sends `watch_providers` and gets a `provider_status`
-  per provider (`WireProviderStatus`: the program, missing or found with
-  its version, and the sign-in) at once and on every change. The desktop
-  app's connection thread watches it on every connection and forwards
-  `Update::ProviderStatus` to the settings model; `TestDaemon` reads it
+- **Wire.** A client sends `watch_providers` and gets a `providers`
+  message at once and on every change: the providers the daemon has, in
+  order, each a `WireProviderStatus` (the program, missing or found with
+  its version, and the sign-in), as one list that replaces the last. The
+  daemon decides which providers there are; clients keep no list of their
+  own. The desktop app's connection thread watches it on every connection
+  and forwards `Update::Providers` to the settings model; `TestDaemon` reads it
   from a `FakeStatus`, so no test runs the real `claude`.
 
 ## Local only, for now

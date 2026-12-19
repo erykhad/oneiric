@@ -56,8 +56,9 @@
   Checked when first watched, when the provider's settings change, and on
   Check again; one value per provider, not an event.
 - **Providers section**: the settings window's first section: a card per
-  provider oneiric runs with its setup and Check again, then that
-  provider's settings (`providers.<id>.*`).
+  provider the daemon says it has, with its setup and Check again (or,
+  without the daemon's list, why there is none), then that provider's
+  settings (`providers.<id>.*`).
 - **Command**: a request to change state; may be rejected.
 - **Event**: a committed fact; never rejected once stored.
 - **Decide**: the pure function from state and command to events.

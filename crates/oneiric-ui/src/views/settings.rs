@@ -23,7 +23,7 @@ use crate::theme::{
     ActiveColors as _, BarHeight, ControlSize, HEADING_WEIGHT, IconSize, OneiricColors, Radius,
     RowHeight, StyledTypography as _, TextSize, active_theme, colors_of,
 };
-use crate::view_model::settings::providers::ProviderCard;
+use crate::view_model::settings::providers::{ProviderCard, ProviderList};
 use crate::view_model::settings::{
     ChoiceOption, ClientPreferences, Page, PathValue, Row, RowControl, SectionId, SectionItem,
     SettingsChange, SettingsModel, ThemeOption,
@@ -367,10 +367,14 @@ impl SettingsView {
             .into_iter()
             .map(|row| self.row(row, colors, cx))
             .collect();
-        let providers: Vec<AnyElement> = providers
-            .into_iter()
-            .map(|card| self.provider_card(card, colors, cx))
-            .collect();
+        let providers: Vec<AnyElement> = match providers {
+            None => Vec::new(),
+            Some(ProviderList::Cards(cards)) => cards
+                .into_iter()
+                .map(|card| self.provider_card(card, colors, cx))
+                .collect(),
+            Some(ProviderList::Placeholder(why)) => vec![providers_placeholder(why, colors, cx)],
+        };
         div()
             .id("settings-content")
             .flex_1()
@@ -900,6 +904,22 @@ fn client_preferences(cx: &App) -> ClientPreferences {
     ClientPreferences {
         theme: active_theme(cx),
     }
+}
+
+/// Why the Providers section has no list, as Zed draws an empty panel:
+/// one muted line, centred.
+fn providers_placeholder(why: &'static str, colors: &OneiricColors, cx: &App) -> AnyElement {
+    div()
+        .flex()
+        .justify_center()
+        .py_6()
+        .border_t_1()
+        .border_color(colors.border)
+        .typography(TextSize::Ui, cx)
+        .text_color(colors.text_muted)
+        .child(why)
+        .tagged(Tag::new(selector::SETTINGS_PROVIDERS, Role::Status, why))
+        .into_any_element()
 }
 
 /// The widest a path well grows before it truncates.

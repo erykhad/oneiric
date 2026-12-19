@@ -237,8 +237,8 @@ impl<K> Client<K> {
         self.send(&ClientMessage::WatchUsage).await
     }
 
-    /// Ask for each provider's setup now and whenever it changes
-    /// ([`ServerMessage::ProviderStatus`]).
+    /// Ask for the providers the daemon has, each with its setup, now and
+    /// whenever any of it changes ([`ServerMessage::Providers`]).
     pub async fn watch_providers(&mut self) -> Result<(), ClientError> {
         self.send(&ClientMessage::WatchProviders).await
     }

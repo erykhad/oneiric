@@ -309,8 +309,8 @@ impl AppView {
             Update::Usage(usage) => self
                 .workspace
                 .update(cx, |view, cx| view.set_usage(usage, cx)),
-            Update::ProviderStatus(status) => self.settings.update(cx, |model, cx| {
-                model.show_provider(status);
+            Update::Providers(providers) => self.settings.update(cx, |model, cx| {
+                model.show_providers(providers);
                 cx.notify();
             }),
         }

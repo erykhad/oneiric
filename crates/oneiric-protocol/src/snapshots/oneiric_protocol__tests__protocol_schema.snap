@@ -331,7 +331,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Send each provider's setup now (if it has been checked; a check\nstarts if none has run) and whenever it changes. Sending it again\nsends it again.",
+        "description": "Send the providers the daemon has, each with its setup, now (a\ncheck starts if none has run) and whenever any of it changes.\nSending it again sends them again.",
         "properties": {
           "type": {
             "const": "watch_providers",
@@ -1454,16 +1454,22 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "$ref": "#/$defs/WireProviderStatus",
-        "description": "One provider's setup as it now is, to a client watching it: it\nreplaces what the client knew of that provider's setup.",
+        "description": "The providers the daemon has, in the order to show them, each with\nits setup as it now is, to a client watching them: the whole list,\nwhich replaces what the client knew of the providers.",
         "properties": {
+          "providers": {
+            "items": {
+              "$ref": "#/$defs/WireProviderStatus"
+            },
+            "type": "array"
+          },
           "type": {
-            "const": "provider_status",
+            "const": "providers",
             "type": "string"
           }
         },
         "required": [
-          "type"
+          "type",
+          "providers"
         ],
         "type": "object"
       },

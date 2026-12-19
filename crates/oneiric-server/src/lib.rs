@@ -10,8 +10,8 @@
 //! file ([`oneiric_settings::Watched`]); one that asks to watch the plan
 //! usage gets it at once (once read) and after every change
 //! ([`oneiric_provider_claude::UsageFeed`], which reads it only while
-//! someone watches); one that asks to watch the providers gets each
-//! provider's setup at once and after every change
+//! someone watches); one that asks to watch the providers gets the ones
+//! the daemon has, each with its setup, at once and after every change
 //! ([`oneiric_provider_claude::StatusFeed`], which checks when first
 //! watched, when the provider's settings change, and when a client asks).
 //! The connection only translates frames; [`wire`] maps domain types to
@@ -472,13 +472,13 @@ impl Connection {
         }
     }
 
-    /// Send each provider's setup as it now is; a change before this is
-    /// covered.
+    /// Send the providers, each with its setup, as they now are; a change
+    /// before this is covered.
     async fn send_providers(&mut self) -> Result<(), ConnectionError> {
         let message = self
             .providers
             .as_mut()
-            .map(|providers| wire::provider_status(&providers.borrow_and_update()));
+            .map(|providers| wire::providers(&providers.borrow_and_update()));
         match message {
             Some(message) => self.send(&message).await,
             None => Ok(()),

@@ -127,7 +127,7 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
             // before it was read is in it.
             Update::Snapshot { threads, .. } => created |= !threads.is_empty(),
             // Every connection watches the daemon's settings and usage.
-            Update::Settings { .. } | Update::Usage(_) | Update::ProviderStatus(_) => {}
+            Update::Settings { .. } | Update::Usage(_) | Update::Providers(_) => {}
             other => panic!("unexpected update {other:?}"),
         }
     }
@@ -248,7 +248,7 @@ async fn welcomed(updates: &mut UnboundedReceiver<Update>) -> bool {
             Update::Connecting | Update::Disconnected(_) => {}
             // A check of the providers the last connection asked for can
             // end at any time, so its result may still be on its way.
-            Update::ProviderStatus(_) => {}
+            Update::Providers(_) => {}
             other => panic!("unexpected update before the welcome: {other:?}"),
         }
     }
@@ -261,7 +261,7 @@ async fn thread_list(updates: &mut UnboundedReceiver<Update>) -> Vec<WireThread>
     loop {
         match next(updates).await {
             Update::Snapshot { threads, .. } => return threads,
-            Update::Settings { .. } | Update::Usage(_) | Update::ProviderStatus(_) => {}
+            Update::Settings { .. } | Update::Usage(_) | Update::Providers(_) => {}
             other => panic!("expected a snapshot, got {other:?}"),
         }
     }
@@ -283,7 +283,7 @@ async fn create_and_collect(connection: &mut connection::Connection, id: u64) ->
             Update::ThreadUpserted(thread) => ids.push(thread.thread_id),
             // Every connection watches the daemon's settings, usage and
             // providers, again after each reconnect.
-            Update::Settings { .. } | Update::Usage(_) | Update::ProviderStatus(_) => {}
+            Update::Settings { .. } | Update::Usage(_) | Update::Providers(_) => {}
             other => panic!("unexpected update {other:?}"),
         }
     }
@@ -395,7 +395,10 @@ async fn claudes_setup_arrives_and_check_again_checks_it_again() {
     let daemon = TestDaemon::start_with_provider_status(fake.clone()).await;
     let mut connection = connection::start(daemon.url()).unwrap();
     let checked = |update: Update| match update {
-        Update::ProviderStatus(status) if !status.checking => Some(status),
+        Update::Providers(providers) => providers
+            .into_iter()
+            .next()
+            .filter(|claude| !claude.checking),
         _ => None,
     };
     let first = loop {

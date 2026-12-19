@@ -32,7 +32,7 @@ use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, Theme
 
 pub mod providers;
 
-use providers::{PROVIDERS, ProviderCard};
+use providers::ProviderList;
 
 pub use oneiric_protocol::settings::Scope;
 
@@ -57,7 +57,7 @@ pub enum SettingsChange {
     /// went comes back through [`SettingsModel::theme_saved`].
     Theme(ThemeId),
     /// Ask the daemon to check every provider's setup again; the result
-    /// comes back as provider statuses ([`SettingsModel::show_provider`]).
+    /// comes back as the providers' list ([`SettingsModel::show_providers`]).
     CheckProviders,
 }
 
@@ -329,8 +329,9 @@ pub struct Page {
     pub problems: Vec<String>,
     /// Why the last change of this page's rows did not go through.
     pub notice: Option<String>,
-    /// The providers' setup, above the rows (the Providers section only).
-    pub providers: Vec<ProviderCard>,
+    /// The providers the daemon has, with their setup, or why there is no
+    /// list, above the rows; `None` on every page but Providers.
+    pub providers: Option<ProviderList>,
     pub rows: Vec<Row>,
 }
 
@@ -361,7 +362,7 @@ pub struct SettingsModel {
     theme_notice: Option<String>,
     /// Each provider's setup, as the daemon last sent it on this
     /// connection.
-    providers: Vec<WireProviderStatus>,
+    providers: Option<Vec<WireProviderStatus>>,
     next_submission: u64,
 }
 
@@ -374,7 +375,7 @@ impl Default for SettingsModel {
             pending: None,
             notice: None,
             theme_notice: None,
-            providers: Vec::new(),
+            providers: None,
             next_submission: 1,
         }
     }
@@ -390,7 +391,7 @@ impl SettingsModel {
         if status != ConnectionStatus::Connected {
             self.shown = None;
             self.pending = None;
-            self.providers.clear();
+            self.providers = None;
         }
         self.status = status;
     }
@@ -414,43 +415,21 @@ impl SettingsModel {
         });
     }
 
-    /// A provider's setup, as the daemon sent it: it replaces what was
-    /// known of that provider.
-    pub fn show_provider(&mut self, status: WireProviderStatus) {
-        match self
-            .providers
-            .iter_mut()
-            .find(|known| known.provider == status.provider)
-        {
-            Some(known) => *known = status,
-            None => self.providers.push(status),
-        }
+    /// The providers the daemon has, each with its setup, as it sent
+    /// them: the whole list, which replaces the last.
+    pub fn show_providers(&mut self, providers: Vec<WireProviderStatus>) {
+        self.providers = Some(providers);
     }
 
     /// The change that asks the daemon to check the providers again;
-    /// `None` while it cannot be asked (not connected) or a check runs
-    /// (or is about to: nothing has been heard yet).
+    /// `None` while it cannot be asked: not connected, no providers heard
+    /// of yet (the daemon is checking them), or a check runs.
     pub fn check_providers(&self) -> Option<SettingsChange> {
         let connected = self.status == ConnectionStatus::Connected;
-        // Nothing heard yet: the daemon is checking.
-        let checking =
-            self.providers.is_empty() || self.providers.iter().any(|status| status.checking);
-        (connected && !checking).then_some(SettingsChange::CheckProviders)
-    }
-
-    /// The cards of the Providers section.
-    fn provider_cards(&self) -> Vec<ProviderCard> {
-        let connected = self.status == ConnectionStatus::Connected;
-        PROVIDERS
-            .iter()
-            .map(|provider| {
-                let status = self
-                    .providers
-                    .iter()
-                    .find(|status| status.provider == *provider);
-                providers::card(*provider, status, connected)
-            })
-            .collect()
+        let idle = self.providers.as_ref().is_some_and(|providers| {
+            !providers.is_empty() && providers.iter().all(|status| !status.checking)
+        });
+        (connected && idle).then_some(SettingsChange::CheckProviders)
     }
 
     /// How keeping the last theme chosen went: a failure is said on the
@@ -552,7 +531,7 @@ impl SettingsModel {
                 .collect();
             let mut page = self.page_of(section.label.to_owned(), section.intro.to_owned(), rows);
             if section.id == SectionId::Providers {
-                page.providers = self.provider_cards();
+                page.providers = Some(providers::list(self.providers.as_deref(), &self.status));
             }
             return page;
         }
@@ -611,7 +590,7 @@ impl SettingsModel {
             intro,
             problems,
             notice: (!notices.is_empty()).then(|| notices.join("\n")),
-            providers: Vec::new(),
+            providers: None,
             rows,
         }
     }
@@ -781,7 +760,7 @@ impl SettingsModel {
             Vec::new(),
         );
         if let Some(status) = status {
-            model.show_provider(status);
+            model.show_providers(vec![status]);
         }
         model
     }
@@ -1269,6 +1248,14 @@ mod tests {
 
     const CLAUDE_PATH: &str = "providers.claude.path";
 
+    /// The headlines of the cards a page lists.
+    fn headlines(page: &Page) -> Vec<String> {
+        match &page.providers {
+            Some(ProviderList::Cards(cards)) => cards.iter().map(|c| c.headline.clone()).collect(),
+            other => panic!("expected cards, got {other:?}"),
+        }
+    }
+
     fn path_row(model: &SettingsModel) -> Row {
         page(model, SectionId::Providers, "")
             .rows
@@ -1283,8 +1270,7 @@ mod tests {
         let model = SettingsModel::fixture_with_provider(None, Some(claude(false, "Claude Pro")));
         let page = page(&model, SectionId::default(), "");
         assert_eq!(page.title, "Providers");
-        assert_eq!(page.providers.len(), 1);
-        assert_eq!(page.providers[0].headline, "Ready · Claude Pro");
+        assert_eq!(headlines(&page), ["Ready · Claude Pro"]);
         assert_eq!(page.rows.len(), 1);
     }
 
@@ -1329,19 +1315,41 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_status_replaces_the_last_and_goes_with_the_connection() {
+    fn the_providers_list_replaces_the_last_and_goes_with_the_connection() {
         let mut model =
             SettingsModel::fixture_with_provider(None, Some(claude(false, "Claude Pro")));
-        model.show_provider(claude(false, "Claude Max"));
-        let cards = page(&model, SectionId::Providers, "").providers;
-        assert_eq!(cards.len(), 1);
-        assert_eq!(cards[0].headline, "Ready · Claude Max");
+        model.show_providers(vec![claude(false, "Claude Max")]);
+        let page_now = page(&model, SectionId::Providers, "");
+        assert_eq!(headlines(&page_now), ["Ready · Claude Max"]);
+        // A list without Claude has no card for it.
+        model.show_providers(Vec::new());
+        assert_eq!(
+            page(&model, SectionId::Providers, "").providers,
+            Some(ProviderList::Placeholder("oneiricd has no providers."))
+        );
 
+        model.show_providers(vec![claude(false, "Claude Max")]);
         model.set_status(ConnectionStatus::Disconnected("gone".into()));
-        let page = page(&model, SectionId::Providers, "");
-        assert_eq!(page.providers[0].headline, "Not connected");
+        let disconnected = page(&model, SectionId::Providers, "");
+        assert_eq!(
+            disconnected.providers,
+            Some(ProviderList::Placeholder(
+                "Not connected to oneiricd. Its providers show once it is."
+            ))
+        );
         // Nor is the path known until the daemon sends its settings again.
-        assert_eq!(page.rows[0].control, RowControl::Path(PathValue::Unknown));
+        assert_eq!(
+            disconnected.rows[0].control,
+            RowControl::Path(PathValue::Unknown)
+        );
+        // Connected again, the list waits for the daemon to send it anew.
+        model.set_status(ConnectionStatus::Connected);
+        assert_eq!(
+            page(&model, SectionId::Providers, "").providers,
+            Some(ProviderList::Placeholder(
+                "Asking oneiricd for its providers…"
+            ))
+        );
     }
 
     #[test]
@@ -1352,19 +1360,22 @@ mod tests {
             model.check_providers(),
             Some(SettingsChange::CheckProviders)
         );
-        model.show_provider(claude(true, "Claude Pro"));
+        model.show_providers(vec![claude(true, "Claude Pro")]);
         assert_eq!(model.check_providers(), None);
-        model.show_provider(claude(false, "Claude Pro"));
+        model.show_providers(vec![claude(false, "Claude Pro")]);
         model.set_status(ConnectionStatus::Connecting);
+        assert_eq!(model.check_providers(), None);
+        // Connected again with nothing heard yet: the daemon is checking.
+        model.set_status(ConnectionStatus::Connected);
         assert_eq!(model.check_providers(), None);
     }
 
     #[test]
     fn provider_cards_are_on_the_providers_page_alone() {
         let model = SettingsModel::fixture_with_provider(None, Some(claude(false, "Claude Pro")));
-        assert!(page(&model, SectionId::Logging, "").providers.is_empty());
+        assert_eq!(page(&model, SectionId::Logging, "").providers, None);
         let search = page(&model, SectionId::Providers, "claude");
-        assert!(search.providers.is_empty());
+        assert_eq!(search.providers, None);
         assert_eq!(search.rows.len(), 1);
         assert_eq!(search.rows[0].key, CLAUDE_PATH);
         assert_eq!(search.rows[0].section, Some("Providers"));
