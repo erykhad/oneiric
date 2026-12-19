@@ -569,8 +569,61 @@ expression: json_schema()
   "protocol_version": 1,
   "server_message": {
     "$defs": {
+      "ClaudePermissionMode": {
+        "description": "Claude's permission modes, by the names claude gives them.",
+        "oneOf": [
+          {
+            "const": "default",
+            "description": "Edits, and commands claude does not treat as read-only, ask for\nyour approval.",
+            "title": "Supervised",
+            "type": "string"
+          },
+          {
+            "const": "acceptEdits",
+            "description": "File edits go ahead without asking; other commands still ask.",
+            "title": "Accept edits",
+            "type": "string"
+          },
+          {
+            "const": "plan",
+            "description": "Claude reads and plans without changing anything. oneiric cannot\nshow a plan to accept yet, so the thread stays in plan mode.",
+            "title": "Plan",
+            "type": "string"
+          },
+          {
+            "const": "auto",
+            "description": "Claude decides which tool calls need your approval. Not every\naccount or model offers it; where it is not offered, the thread\ndoes not start, and says why.",
+            "title": "Auto",
+            "type": "string"
+          },
+          {
+            "const": "dontAsk",
+            "description": "Anything your own Claude settings do not already allow is denied,\nwithout asking.",
+            "title": "Don't ask",
+            "type": "string"
+          },
+          {
+            "const": "bypassPermissions",
+            "description": "Dangerous: every tool call runs without asking, commands that\nchange or delete files included, inside the project or out.",
+            "title": "Bypass (dangerous)",
+            "type": "string",
+            "x-oneiric-danger": true
+          }
+        ]
+      },
       "ClaudeSettings": {
         "properties": {
+          "model": {
+            "default": null,
+            "description": "The model new threads start with, by the name claude gives it\n(opus, sonnet). Unset, claude picks its own default (your own Claude\nsettings may choose it). Applies the next time a thread's claude\nstarts.",
+            "title": "Default model",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-oneiric-control": "model",
+            "x-oneiric-scope": "user"
+          },
           "path": {
             "default": null,
             "description": "Where oneiricd finds claude: the absolute path of its native\nprogram. Unset, it looks on PATH, then in ~/.local/bin, where\nClaude's installer puts it.",
@@ -581,6 +634,13 @@ expression: json_schema()
             ],
             "x-oneiric-control": "program",
             "x-oneiric-scope": "machine"
+          },
+          "permissionMode": {
+            "$ref": "#/$defs/ClaudePermissionMode",
+            "default": "default",
+            "description": "Which tool calls need your approval. Applies the next time a\nthread's claude starts (a new thread, or one resumed after it was\nidle), until threads keep a mode of their own.",
+            "title": "Default permission mode",
+            "x-oneiric-scope": "user"
           }
         },
         "type": "object"
@@ -619,7 +679,9 @@ expression: json_schema()
           "claude": {
             "$ref": "#/$defs/ClaudeSettings",
             "default": {
-              "path": null
+              "model": null,
+              "path": null,
+              "permissionMode": "default"
             },
             "description": "Claude: the user's own claude, signed in on its own."
           }
@@ -695,7 +757,9 @@ expression: json_schema()
             "$ref": "#/$defs/ProvidersSettings",
             "default": {
               "claude": {
-                "path": null
+                "model": null,
+                "path": null,
+                "permissionMode": "default"
               }
             },
             "description": "The coding agents oneiricd runs, one group of settings each."
@@ -807,6 +871,36 @@ expression: json_schema()
             "type": "string"
           }
         ]
+      },
+      "WireModel": {
+        "description": "A model a provider's program offers.",
+        "properties": {
+          "default": {
+            "default": false,
+            "description": "It is the program's own pick, what it uses when no model is set:\nchoosing it is the model setting unset.",
+            "type": "boolean"
+          },
+          "description": {
+            "description": "What the program says about it (`Opus 5.5 · For complex work`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "description": "What the program calls it, for people (`Opus`).",
+            "type": "string"
+          },
+          "value": {
+            "description": "The name the program takes for it (`opus`), which the model\nsetting holds.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "value",
+          "label"
+        ],
+        "type": "object"
       },
       "WireProgram": {
         "description": "Where the provider's program is, or why there is none to run.",
@@ -934,6 +1028,14 @@ expression: json_schema()
           "checking": {
             "description": "A check is running; the rest is what the last one found.",
             "type": "boolean"
+          },
+          "models": {
+            "default": [],
+            "description": "The models the program offers, in its order; empty when it was not\nasked (not found, too old, or not checked yet).",
+            "items": {
+              "$ref": "#/$defs/WireModel"
+            },
+            "type": "array"
           },
           "program": {
             "$ref": "#/$defs/WireProgram",

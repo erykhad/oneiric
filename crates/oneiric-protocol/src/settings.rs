@@ -7,9 +7,12 @@
 //! personal preference that may later sync between daemons.
 //!
 //! The schema is also where a client finds what it shows for a setting:
-//! its title, its description, its scope, the values it can take, and
-//! whether it names a program to pick (`x-oneiric-control: program`)
-//! ([`definitions`]), so no client writes them out again.
+//! its title, its description, its scope, the values it can take (each
+//! with its own title and description, and whether choosing it is
+//! dangerous: `x-oneiric-danger`), and what control it takes
+//! (`x-oneiric-control`: `program` for a program to pick, `model` for one
+//! of the models its provider reports) ([`definitions`]), so no client
+//! writes them out again.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -42,6 +45,51 @@ pub struct ClaudeSettings {
         extend("x-oneiric-scope" = "machine", "x-oneiric-control" = "program")
     )]
     pub path: Option<String>,
+    /// The model new threads start with, by the name claude gives it
+    /// (opus, sonnet). Unset, claude picks its own default (your own Claude
+    /// settings may choose it). Applies the next time a thread's claude
+    /// starts.
+    #[schemars(
+        title = "Default model",
+        extend("x-oneiric-scope" = "user", "x-oneiric-control" = "model")
+    )]
+    pub model: Option<String>,
+    /// Which tool calls need your approval. Applies the next time a
+    /// thread's claude starts (a new thread, or one resumed after it was
+    /// idle), until threads keep a mode of their own.
+    #[schemars(title = "Default permission mode", extend("x-oneiric-scope" = "user"))]
+    pub permission_mode: ClaudePermissionMode,
+}
+
+/// Claude's permission modes, by the names claude gives them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ClaudePermissionMode {
+    /// Edits, and commands claude does not treat as read-only, ask for
+    /// your approval.
+    #[default]
+    #[schemars(title = "Supervised")]
+    Default,
+    /// File edits go ahead without asking; other commands still ask.
+    #[schemars(title = "Accept edits")]
+    AcceptEdits,
+    /// Claude reads and plans without changing anything. oneiric cannot
+    /// show a plan to accept yet, so the thread stays in plan mode.
+    #[schemars(title = "Plan")]
+    Plan,
+    /// Claude decides which tool calls need your approval. Not every
+    /// account or model offers it; where it is not offered, the thread
+    /// does not start, and says why.
+    #[schemars(title = "Auto")]
+    Auto,
+    /// Anything your own Claude settings do not already allow is denied,
+    /// without asking.
+    #[schemars(title = "Don't ask")]
+    DontAsk,
+    /// Dangerous: every tool call runs without asking, commands that
+    /// change or delete files included, inside the project or out.
+    #[schemars(title = "Bypass (dangerous)", extend("x-oneiric-danger" = true))]
+    BypassPermissions,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -129,10 +177,48 @@ pub struct SettingDefinition {
     pub scope: Scope,
     /// The values it can take, in the schema's order, when it takes one of
     /// a fixed few; empty otherwise.
-    pub choices: Vec<String>,
-    /// It names a program on the daemon's machine (`x-oneiric-control:
-    /// program`), so clients let people pick the file.
-    pub program: bool,
+    pub choices: Vec<SettingChoice>,
+    /// The control it takes (`x-oneiric-control`).
+    pub control: SettingControl,
+}
+
+/// One value a setting can take, as the schema describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingChoice {
+    /// As the file spells it.
+    pub value: String,
+    /// Its name, for people, when the schema gives one.
+    pub title: Option<String>,
+    /// What choosing it means, for people, when the schema says.
+    pub description: Option<String>,
+    /// Choosing it is dangerous (`x-oneiric-danger`): clients say so.
+    pub danger: bool,
+}
+
+impl SettingChoice {
+    /// A value with nothing more said about it.
+    pub fn plain(value: &str) -> Self {
+        Self {
+            value: value.to_owned(),
+            title: None,
+            description: None,
+            danger: false,
+        }
+    }
+}
+
+/// What control a setting takes, beyond its type.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SettingControl {
+    /// What its type and choices make of it.
+    #[default]
+    Plain,
+    /// A program on the daemon's machine, picked as a file
+    /// (`x-oneiric-control: program`).
+    Program,
+    /// One of the models its provider (`providers.<id>.*`) reports
+    /// (`x-oneiric-control: model`).
+    Model,
 }
 
 /// Every setting, sorted by key: each property of [`json_schema`] that
@@ -179,21 +265,42 @@ fn walk(root: &serde_json::Value, node: &serde_json::Value, prefix: &str, found:
                 title: text(property, target, "title").unwrap_or_else(|| key.clone()),
                 description: text(property, target, "description").unwrap_or_default(),
                 scope,
-                choices: target
-                    .get("enum")
-                    .and_then(|values| values.as_array())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|value| value.as_str().map(str::to_owned))
-                    .collect(),
-                program: property.get("x-oneiric-control").and_then(|v| v.as_str())
-                    == Some("program"),
+                choices: choices(target),
+                control: match property.get("x-oneiric-control").and_then(|v| v.as_str()) {
+                    Some("program") => SettingControl::Program,
+                    Some("model") => SettingControl::Model,
+                    _ => SettingControl::Plain,
+                },
                 key,
             }),
             None if target.get("properties").is_some() => walk(root, property, &key, found),
             None => found.unscoped.push(key),
         }
     }
+}
+
+/// The values `target` can take: its `enum`, or the `const` of each of its
+/// `oneOf` (where each value has its own title and description).
+fn choices(target: &serde_json::Value) -> Vec<SettingChoice> {
+    let list = |field: &str| {
+        target
+            .get(field)
+            .and_then(|values| values.as_array())
+            .into_iter()
+            .flatten()
+    };
+    let plain = list("enum")
+        .filter_map(|value| value.as_str())
+        .map(SettingChoice::plain);
+    let described = list("oneOf").filter_map(|variant| {
+        Some(SettingChoice {
+            value: variant.get("const")?.as_str()?.to_owned(),
+            title: text(variant, variant, "title"),
+            description: text(variant, variant, "description"),
+            danger: variant.get("x-oneiric-danger").and_then(|v| v.as_bool()) == Some(true),
+        })
+    });
+    plain.chain(described).collect()
 }
 
 /// The definition `node` refers to (`$ref`), or `node` itself.
@@ -228,33 +335,96 @@ mod tests {
     #[test]
     fn every_setting_is_defined_from_the_schema() {
         let definitions = definitions();
+        let keys: Vec<&str> = definitions.iter().map(|def| def.key.as_str()).collect();
         assert_eq!(
-            definitions,
+            keys,
             [
-                SettingDefinition {
-                    key: "log.level".into(),
-                    title: "Log level".into(),
-                    description: "The most detailed records oneiricd logs. The libraries it uses \
-                              log info at most. RUST_LOG, when set, wins over this."
-                        .into(),
-                    scope: Scope::Machine,
-                    choices: ["error", "warn", "info", "debug", "trace"]
-                        .map(String::from)
-                        .into(),
-                    program: false,
-                },
-                SettingDefinition {
-                    key: "providers.claude.path".into(),
-                    title: "Claude path".into(),
-                    description: "Where oneiricd finds claude: the absolute path of its \
-                                  native program. Unset, it looks on PATH, then in \
-                                  ~/.local/bin, where Claude's installer puts it."
-                        .into(),
-                    scope: Scope::Machine,
-                    choices: Vec::new(),
-                    program: true,
-                },
+                "log.level",
+                "providers.claude.model",
+                "providers.claude.path",
+                "providers.claude.permissionMode",
             ]
+        );
+        assert_eq!(
+            definitions[0],
+            SettingDefinition {
+                key: "log.level".into(),
+                title: "Log level".into(),
+                description: "The most detailed records oneiricd logs. The libraries it uses \
+                              log info at most. RUST_LOG, when set, wins over this."
+                    .into(),
+                scope: Scope::Machine,
+                choices: ["error", "warn", "info", "debug", "trace"]
+                    .map(SettingChoice::plain)
+                    .into(),
+                control: SettingControl::Plain,
+            }
+        );
+        let model = &definitions[1];
+        assert_eq!(model.title, "Default model");
+        assert_eq!(model.scope, Scope::User);
+        assert_eq!(model.control, SettingControl::Model);
+        assert!(model.choices.is_empty());
+        let path = &definitions[2];
+        assert_eq!(
+            (path.title.as_str(), path.scope, path.control),
+            ("Claude path", Scope::Machine, SettingControl::Program)
+        );
+    }
+
+    #[test]
+    fn permission_modes_are_claudes_names_each_with_its_title() {
+        let definitions = definitions();
+        let mode = definitions
+            .iter()
+            .find(|def| def.key == "providers.claude.permissionMode")
+            .unwrap();
+        assert_eq!(mode.title, "Default permission mode");
+        assert_eq!(mode.scope, Scope::User);
+        let values: Vec<&str> = mode.choices.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(
+            values,
+            [
+                "default",
+                "acceptEdits",
+                "plan",
+                "auto",
+                "dontAsk",
+                "bypassPermissions"
+            ]
+        );
+        let titles: Vec<&str> = mode
+            .choices
+            .iter()
+            .filter_map(|c| c.title.as_deref())
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                "Supervised",
+                "Accept edits",
+                "Plan",
+                "Auto",
+                "Don't ask",
+                "Bypass (dangerous)"
+            ]
+        );
+        let dangerous: Vec<&str> = mode
+            .choices
+            .iter()
+            .filter(|c| c.danger)
+            .map(|c| c.value.as_str())
+            .collect();
+        assert_eq!(dangerous, ["bypassPermissions"]);
+        assert!(mode.choices.iter().all(|c| c.description.is_some()));
+        // As the file spells them.
+        assert_eq!(
+            serde_json::to_string(&ClaudePermissionMode::BypassPermissions).unwrap(),
+            r#""bypassPermissions""#
+        );
+        assert_eq!(
+            ClaudePermissionMode::default(),
+            ClaudePermissionMode::Default
         );
     }
 

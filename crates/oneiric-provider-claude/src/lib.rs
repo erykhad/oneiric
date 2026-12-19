@@ -58,10 +58,10 @@ mod usage;
 pub use binary::{
     Claude, FindError, FoundBy, NEWEST_TESTED, OLDEST_TESTED, VersionError, VersionStatus,
 };
-pub use config::{ClaudeConfig, ConfigFeed, fixed_config};
+pub use config::{ClaudeConfig, ConfigFeed, PermissionMode, fixed_config};
 pub use control::{
-    Account, ExtraUsage, Initialized, ModelScopedWindow, RateLimits, SessionTotals, Usage,
-    UsageWindow,
+    Account, ExtraUsage, Initialized, ModelInfo, ModelScopedWindow, RateLimits, SessionTotals,
+    Usage, UsageWindow,
 };
 pub use message::{
     ApiRetry, Assistant, ControlRequest, ControlResponse, Message, RateLimitEvent, RateLimitInfo,
@@ -75,9 +75,9 @@ pub use monitor::{
 pub use oneiric_process::Stopped;
 pub use probe::{ProbeError, UsageProbe, probe_usage};
 pub use run::{
-    ApprovalAnswer, DENIED_MESSAGE, Launch, Launcher, Outcome, PERMISSION_MODE,
-    QUESTIONS_NOT_BUILT, Run, RunEvent, RunOptions, StartError, ToolApproval, TurnEnd, TurnUsage,
-    USAGE_LIMIT_ERROR_PREFIXES, UsersClaude,
+    ApprovalAnswer, DENIED_MESSAGE, Launch, Launcher, Outcome, QUESTIONS_NOT_BUILT, Run, RunEvent,
+    RunOptions, StartError, ToolApproval, TurnEnd, TurnUsage, USAGE_LIMIT_ERROR_PREFIXES,
+    UsersClaude,
 };
 pub use semver::Version;
 pub use session::{

@@ -180,6 +180,49 @@ impl Initialized {
     pub(crate) fn decode(answer: Value) -> Option<Self> {
         decode(answer, |t: &mut Self, raw| t.raw = raw)
     }
+
+    /// The models offered, in the order `claude` lists them; one without a
+    /// `value` is skipped, one without a `displayName` goes by its value.
+    pub fn model_list(&self) -> Vec<ModelInfo> {
+        self.models
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|model| {
+                let value = model.get("value")?.as_str()?.to_owned();
+                let text = |field: &str| {
+                    model
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.trim().is_empty())
+                        .map(str::to_owned)
+                };
+                Some(ModelInfo {
+                    display_name: text("displayName").unwrap_or_else(|| value.clone()),
+                    description: text("description"),
+                    default: value == DEFAULT_MODEL,
+                    value,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The name `claude` gives the model it picks itself, listed first as
+/// "Default (recommended)": what it runs with no `--model`.
+const DEFAULT_MODEL: &str = "default";
+
+/// A model `claude` offers (`initialize`'s `models`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    /// What `--model` takes (`opus`).
+    pub value: String,
+    /// What `claude` calls it (`Opus`).
+    pub display_name: String,
+    pub description: Option<String>,
+    /// It is `claude`'s own pick, used when no model is given.
+    pub default: bool,
 }
 
 impl Usage {
@@ -302,6 +345,37 @@ pub(crate) mod tests {
         assert_eq!(
             get_usage_request(),
             json!({"subtype": "get_usage", "skip_behaviors": true})
+        );
+    }
+
+    #[test]
+    fn the_models_are_listed_as_claude_names_them() {
+        let init = Initialized::decode(json!({"models": [
+            {"value": "default", "displayName": "Default (recommended)",
+             "description": "Opus 5.5 · For complex work and everyday tasks"},
+            {"value": "opus", "displayName": "Opus"},
+            {"value": "haiku"},
+            {"displayName": "no value"},
+        ]}))
+        .unwrap();
+        let models: Vec<(String, String, bool)> = init
+            .model_list()
+            .into_iter()
+            .map(|m| (m.value, m.display_name, m.default))
+            .collect();
+        assert_eq!(
+            models,
+            [
+                ("default".into(), "Default (recommended)".into(), true),
+                ("opus".into(), "Opus".into(), false),
+                ("haiku".into(), "haiku".into(), false),
+            ]
+        );
+        assert!(
+            Initialized::decode(json!({}))
+                .unwrap()
+                .model_list()
+                .is_empty()
         );
     }
 }

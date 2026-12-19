@@ -40,7 +40,8 @@ use oneiric_core::{
 };
 use oneiric_engine::{EffectContext, EffectFuture, Executor};
 use oneiric_provider_claude::{
-    ApprovalAnswer, Launcher, Outcome, Run, RunEvent, RunOptions, StartError, ToolApproval, TurnEnd,
+    ApprovalAnswer, ClaudeConfig, ConfigFeed, Launcher, Outcome, Run, RunEvent, RunOptions,
+    StartError, ToolApproval, TurnEnd, fixed_config,
 };
 use serde_json::Map;
 use tokio::sync::{mpsc, watch};
@@ -71,6 +72,9 @@ pub struct ClaudeExecutor {
 
 struct Inner {
     launcher: Box<dyn Launcher>,
+    /// The daemon's settings for Claude: the model and permission mode a
+    /// thread's `claude` starts with, read as each one starts.
+    config: ConfigFeed,
     idle_after: Duration,
     threads: Mutex<HashMap<ThreadId, Slot>>,
     next_process: AtomicU64,
@@ -113,15 +117,29 @@ struct Message {
 }
 
 impl ClaudeExecutor {
+    /// Threads' `claude`s start with `claude`'s own model and the
+    /// supervised mode, whatever the settings say: for tests. The daemon
+    /// uses [`Self::with_config`].
     pub fn new(launcher: impl Launcher) -> Self {
         Self::with_idle_stop(launcher, IDLE_STOP_AFTER)
     }
 
-    /// The same, stopping idle processes after `idle_after`.
+    /// Threads' `claude`s start with the model and permission mode
+    /// `config` holds as each starts (the daemon's settings for Claude).
+    pub fn with_config(launcher: impl Launcher, config: ConfigFeed) -> Self {
+        Self::build(launcher, IDLE_STOP_AFTER, config)
+    }
+
+    /// [`Self::new`], stopping idle processes after `idle_after`.
     pub fn with_idle_stop(launcher: impl Launcher, idle_after: Duration) -> Self {
+        Self::build(launcher, idle_after, fixed_config(ClaudeConfig::default()))
+    }
+
+    fn build(launcher: impl Launcher, idle_after: Duration, config: ConfigFeed) -> Self {
         Self {
             inner: Arc::new(Inner {
                 launcher: Box::new(launcher),
+                config,
                 idle_after,
                 threads: Mutex::default(),
                 next_process: AtomicU64::new(1),
@@ -151,6 +169,7 @@ impl Executor for ClaudeExecutor {
                     },
                     resume: resume.clone(),
                     settings: Map::new(),
+                    ..self.inner.start_options()
                 };
                 self.run_turn(*thread_id, message, options, ctx)
             }
@@ -287,6 +306,16 @@ impl ClaudeExecutor {
 }
 
 impl Inner {
+    /// What the settings say a thread's `claude` starts with now.
+    fn start_options(&self) -> RunOptions {
+        let config = self.config.borrow();
+        RunOptions {
+            model: config.model.clone(),
+            permission_mode: config.permission_mode,
+            ..RunOptions::default()
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, Slot>> {
         self.threads.lock().unwrap_or_else(PoisonError::into_inner)
     }

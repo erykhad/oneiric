@@ -58,6 +58,7 @@ impl FakeClaude {
 
 impl Launcher for FakeClaude {
     fn launch(&self, options: RunOptions) -> Launch {
+        let mode = options.permission_mode;
         let index = {
             let mut launches = self.launches.lock().unwrap_or_else(PoisonError::into_inner);
             launches.push(options);
@@ -72,7 +73,7 @@ impl Launcher for FakeClaude {
             })?;
             let steps = replay::load(&play.version, &play.scenario, play.process);
             let (transport, _player) = replay::play_leniently(steps);
-            Run::begin(Session::over(transport)).await
+            Run::begin(Session::over(transport), mode).await
         })
     }
 }

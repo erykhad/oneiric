@@ -15,7 +15,7 @@ use oneiric_protocol::{
     ServerMessage, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireThread,
     WireThreadStatus,
 };
-use oneiric_server::test_support::{FakeClaude, Recorded, TestDaemon};
+use oneiric_server::test_support::{FakeClaude, PermissionMode, Recorded, TestDaemon};
 
 const VERSION: &str = "2.1.352";
 /// The provider session every 2.1.352 recording has, once scrubbed.
@@ -701,4 +701,42 @@ async fn deleting_a_running_thread_stops_its_claude() {
         Some(Event::ThreadDeleted { .. })
     ));
     assert_eq!(claude.launches().len(), 1);
+}
+
+/// A thread's `claude` starts with the model and permission mode the
+/// daemon's settings give, read as it starts.
+#[tokio::test]
+async fn a_thread_starts_with_the_model_and_mode_the_settings_give() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "plain-turn", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let mut client = connect(&daemon).await;
+    std::fs::write(
+        daemon.settings_file(),
+        r#"{ "providers": { "claude": { "model": "haiku", "permissionMode": "acceptEdits" } } }"#,
+    )
+    .unwrap();
+    daemon
+        .until_claude_config(|config| config.permission_mode == PermissionMode::AcceptEdits)
+        .await;
+
+    let id = create_thread(&mut client).await;
+    let reply = send(
+        &mut client,
+        message(id, "Reply with exactly the word: hello"),
+    )
+    .await;
+    assert_eq!(reply, Reply::Accepted);
+    until_status(&mut client, id, WireThreadStatus::Running).await;
+    until_status(&mut client, id, WireThreadStatus::Idle).await;
+
+    let launches = claude.launches();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].model.as_deref(), Some("haiku"));
+    assert_eq!(launches[0].permission_mode, PermissionMode::AcceptEdits);
+    let args: Vec<String> = launches[0]
+        .args()
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert!(!args.contains(&"--allow-dangerously-skip-permissions".to_owned()));
 }

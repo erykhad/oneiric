@@ -35,10 +35,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use oneiric_engine::{EngineError, EngineHandle};
-use oneiric_protocol::settings::SettingOverride;
+use oneiric_protocol::settings::{ClaudePermissionMode, SettingOverride};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
 use oneiric_provider_claude::{
-    ClaudeConfig, ConfigFeed, StatusFeed, StatusReport, UsageFeed, UsageReport,
+    ClaudeConfig, ConfigFeed, PermissionMode, StatusFeed, StatusReport, UsageFeed, UsageReport,
 };
 use oneiric_settings::{Loaded, SettingsWriter, WriteError};
 use tokio::net::TcpListener;
@@ -97,19 +97,29 @@ impl DaemonSettings {
     }
 }
 
-/// What the adapter needs of `loaded`: the path the settings give claude,
-/// unless it is blank (then claude is looked for).
+/// What the adapter needs of `loaded`: the path the settings give claude
+/// (blank: claude is looked for), the model (blank: claude's own default)
+/// and the permission mode.
 fn claude_config_of(loaded: &Loaded) -> ClaudeConfig {
-    ClaudeConfig {
-        path: loaded
-            .settings
-            .providers
-            .claude
-            .path
+    let claude = &loaded.settings.providers.claude;
+    let given = |value: &Option<String>| {
+        value
             .as_deref()
             .map(str::trim)
-            .filter(|path| !path.is_empty())
-            .map(std::path::PathBuf::from),
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    ClaudeConfig {
+        path: given(&claude.path).map(std::path::PathBuf::from),
+        model: given(&claude.model),
+        permission_mode: match claude.permission_mode {
+            ClaudePermissionMode::Default => PermissionMode::Default,
+            ClaudePermissionMode::AcceptEdits => PermissionMode::AcceptEdits,
+            ClaudePermissionMode::Plan => PermissionMode::Plan,
+            ClaudePermissionMode::Auto => PermissionMode::Auto,
+            ClaudePermissionMode::DontAsk => PermissionMode::DontAsk,
+            ClaudePermissionMode::BypassPermissions => PermissionMode::BypassPermissions,
+        },
     }
 }
 
@@ -547,6 +557,20 @@ mod tests {
         assert_eq!(
             config(r#"{ "providers": { "claude": { "path": " C:/bin/claude.exe " } } }"#),
             Some(std::path::PathBuf::from("C:/bin/claude.exe"))
+        );
+    }
+
+    #[test]
+    fn the_model_and_mode_reach_what_starts_claude() {
+        let config = claude_config_of(&oneiric_settings::parse(
+            r#"{ "providers": { "claude": { "model": " opus ", "permissionMode": "bypassPermissions" } } }"#,
+        ));
+        assert_eq!(config.model.as_deref(), Some("opus"));
+        assert_eq!(config.permission_mode, PermissionMode::BypassPermissions);
+        let unset = claude_config_of(&oneiric_settings::parse("{}"));
+        assert_eq!(
+            (unset.model, unset.permission_mode),
+            (None, PermissionMode::Default)
         );
     }
 }

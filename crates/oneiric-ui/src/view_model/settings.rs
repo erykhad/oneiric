@@ -25,8 +25,10 @@
 
 use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{
-    LogLevel, SettingDefinition, SettingOverride, SettingStatus, Settings, definitions,
+    ClaudeSettings, LogLevel, SettingControl, SettingDefinition, SettingOverride, SettingStatus,
+    Settings, definitions,
 };
+use oneiric_protocol::usage::WireProvider;
 
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, ThemeId, Tone};
 
@@ -113,7 +115,11 @@ pub const SECTIONS: &[SectionDef] = &[
         label: "Providers",
         intro: "The coding agents oneiricd runs on this machine: each one’s own program, signed \
                 in on its own.",
-        keys: &["providers.claude.path"],
+        keys: &[
+            "providers.claude.path",
+            "providers.claude.model",
+            "providers.claude.permissionMode",
+        ],
     },
     SectionDef {
         id: SectionId::Logging,
@@ -192,6 +198,7 @@ impl ClientPreference {
             modified,
             overridden: None,
             control,
+            note: None,
             enabled: true,
         }
     }
@@ -293,6 +300,8 @@ pub struct Row {
     /// then not the one in effect.
     pub overridden: Option<String>,
     pub control: RowControl,
+    /// What the value chosen means, when the schema says.
+    pub note: Option<ChoiceNote>,
     /// It can be changed now.
     pub enabled: bool,
 }
@@ -307,6 +316,17 @@ pub enum RowControl {
     Theme(Vec<ThemeOption>),
     /// A program's path, chosen with a file dialog.
     Path(PathValue),
+    /// Nothing to choose from yet: what the setting holds, or why there
+    /// is no choice.
+    Note(String),
+}
+
+/// What the choice a row has means, said under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceNote {
+    pub text: String,
+    /// The choice is dangerous: said in the warning tone.
+    pub danger: bool,
 }
 
 /// What a path setting holds, as far as this window knows.
@@ -608,23 +628,36 @@ impl SettingsModel {
         }
         let def = self.definition(key).cloned()?;
         let value = self.value_of(key).and_then(|value| value.as_str());
-        let control = if def.program {
-            RowControl::Path(match (&self.shown, value) {
+        let mut note = None;
+        let control = match def.control {
+            SettingControl::Program => RowControl::Path(match (&self.shown, value) {
                 (None, _) => PathValue::Unknown,
                 (Some(_), None) => PathValue::Unset,
                 (Some(_), Some(path)) => PathValue::Set(path.to_owned()),
-            })
-        } else {
-            RowControl::Choice(
-                def.choices
+            }),
+            SettingControl::Model => self.model_control(key, value),
+            SettingControl::Plain => {
+                note = def
+                    .choices
                     .iter()
-                    .map(|choice| ChoiceOption {
-                        value: choice.clone(),
-                        label: label(choice),
-                        selected: value == Some(choice.as_str()),
-                    })
-                    .collect(),
-            )
+                    .find(|choice| value == Some(choice.value.as_str()))
+                    .and_then(|choice| {
+                        Some(ChoiceNote {
+                            text: choice.description.clone()?,
+                            danger: choice.danger,
+                        })
+                    });
+                RowControl::Choice(
+                    def.choices
+                        .iter()
+                        .map(|choice| ChoiceOption {
+                            value: choice.value.clone(),
+                            label: choice.title.clone().unwrap_or_else(|| label(&choice.value)),
+                            selected: value == Some(choice.value.as_str()),
+                        })
+                        .collect(),
+                )
+            }
         };
         let status = self.status_of(key);
         Some(Row {
@@ -638,8 +671,63 @@ impl SettingsModel {
                 .and_then(|status| status.overridden_by.as_ref())
                 .map(overridden),
             control,
+            note,
             enabled: self.can_change(),
         })
+    }
+
+    /// The control of a model setting (`providers.<id>.model`): the models
+    /// the provider's program offers, as the daemon last sent them, the
+    /// one set (or, unset, the program's own default) selected.
+    fn model_control(&self, key: &str, value: Option<&str>) -> RowControl {
+        if self.shown.is_none() {
+            return RowControl::Note("Unknown".to_owned());
+        }
+        let status = self.provider_of(key);
+        let models = status
+            .map(|status| status.models.as_slice())
+            .unwrap_or_default();
+        if models.is_empty() {
+            let name = status.map_or("its program", |status| providers::names(status.provider).0);
+            return RowControl::Note(match (status, value) {
+                (_, Some(model)) => model.to_owned(),
+                (None, None) => "The models show once oneiricd has checked its provider".to_owned(),
+                (Some(_), None) => {
+                    format!("None to choose from: {name} was not found or not asked")
+                }
+            });
+        }
+        let mut options: Vec<ChoiceOption> = models
+            .iter()
+            .map(|model| ChoiceOption {
+                value: model.value.clone(),
+                label: model.label.clone(),
+                selected: match value {
+                    Some(value) => model.value == value,
+                    None => model.default,
+                },
+            })
+            .collect();
+        // One set by hand that the program does not list still shows.
+        if let Some(value) = value.filter(|_| !options.iter().any(|option| option.selected)) {
+            options.push(ChoiceOption {
+                value: value.to_owned(),
+                label: value.to_owned(),
+                selected: true,
+            });
+        }
+        RowControl::Choice(options)
+    }
+
+    /// The setup of the provider whose settings group (`providers.<id>.*`)
+    /// holds the setting at `key`, as the daemon last sent it.
+    fn provider_of(&self, key: &str) -> Option<&WireProviderStatus> {
+        let id = key.strip_prefix("providers.")?.split('.').next()?;
+        let provider: WireProvider = serde_json::from_value(id.into()).ok()?;
+        self.providers
+            .iter()
+            .flatten()
+            .find(|status| status.provider == provider)
     }
 
     /// The change for choosing `value` (as the file spells it; a theme by
@@ -654,6 +742,20 @@ impl SettingsModel {
     ) -> Option<SettingsChange> {
         if let Some(preference) = ClientPreference::at(key) {
             return preference.choose(value, current);
+        }
+        // The provider's own pick is the model setting unset.
+        let own_pick = self
+            .definition(key)
+            .filter(|def| def.control == SettingControl::Model)
+            .and_then(|_| self.provider_of(key))
+            .is_some_and(|status| {
+                status
+                    .models
+                    .iter()
+                    .any(|model| model.default && model.value == value)
+            });
+        if own_pick {
+            return self.reset(key, current);
         }
         if self.can_change() && self.value_of(key).and_then(|v| v.as_str()) == Some(value) {
             return None;
@@ -740,10 +842,32 @@ impl SettingsModel {
     /// `path` (in the file, when given) and its setup as `status` has it;
     /// for the gallery and tests.
     pub fn fixture_with_provider(path: Option<&str>, status: Option<WireProviderStatus>) -> Self {
+        Self::fixture_with_claude(
+            ClaudeSettings {
+                path: path.map(str::to_owned),
+                ..ClaudeSettings::default()
+            },
+            status,
+        )
+    }
+
+    /// [`Self::fixture`] at the default level, with Claude's settings as
+    /// `claude` has them (each set in the file unless at its default) and
+    /// its setup as `status` has it; for the gallery and tests.
+    pub fn fixture_with_claude(claude: ClaudeSettings, status: Option<WireProviderStatus>) -> Self {
         let mut model = Self::default();
         model.set_status(ConnectionStatus::Connected);
         let mut settings = Settings::default();
-        settings.providers.claude.path = path.map(str::to_owned);
+        let defaults = ClaudeSettings::default();
+        let set = [
+            ("providers.claude.path", claude.path != defaults.path),
+            ("providers.claude.model", claude.model != defaults.model),
+            (
+                "providers.claude.permissionMode",
+                claude.permission_mode != defaults.permission_mode,
+            ),
+        ];
+        settings.providers.claude = claude;
         let status_of = |key: &str, set_in_file: bool| SettingStatus {
             key: key.to_owned(),
             set_in_file,
@@ -753,10 +877,9 @@ impl SettingsModel {
         model.show(
             settings,
             "v1".into(),
-            vec![
-                status_of("log.level", false),
-                status_of("providers.claude.path", path.is_some()),
-            ],
+            std::iter::once(status_of("log.level", false))
+                .chain(set.map(|(key, set)| status_of(key, set)))
+                .collect(),
             Vec::new(),
         );
         if let Some(status) = status {
@@ -797,14 +920,18 @@ mod tests {
     fn options(row: &Row) -> Vec<ChoiceOption> {
         match row.control.clone() {
             RowControl::Choice(options) => options,
-            RowControl::Theme(_) | RowControl::Path(_) => panic!("{} is no choice", row.key),
+            RowControl::Theme(_) | RowControl::Path(_) | RowControl::Note(_) => {
+                panic!("{} is no choice", row.key)
+            }
         }
     }
 
     fn themes(row: &Row) -> Vec<ThemeOption> {
         match row.control.clone() {
             RowControl::Theme(options) => options,
-            RowControl::Choice(_) | RowControl::Path(_) => panic!("{} is no theme", row.key),
+            RowControl::Choice(_) | RowControl::Path(_) | RowControl::Note(_) => {
+                panic!("{} is no theme", row.key)
+            }
         }
     }
 
@@ -1243,6 +1370,14 @@ mod tests {
                 },
             },
             sign_in: WireSignIn::Plan { plan: plan.into() },
+            models: ["default", "opus", "sonnet"]
+                .map(|value| oneiric_protocol::providers::WireModel {
+                    value: value.into(),
+                    label: label(value),
+                    description: None,
+                    default: value == "default",
+                })
+                .into(),
         }
     }
 
@@ -1271,7 +1406,7 @@ mod tests {
         let page = page(&model, SectionId::default(), "");
         assert_eq!(page.title, "Providers");
         assert_eq!(headlines(&page), ["Ready · Claude Pro"]);
-        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows.len(), 3);
     }
 
     #[test]
@@ -1374,10 +1509,152 @@ mod tests {
     fn provider_cards_are_on_the_providers_page_alone() {
         let model = SettingsModel::fixture_with_provider(None, Some(claude(false, "Claude Pro")));
         assert_eq!(page(&model, SectionId::Logging, "").providers, None);
-        let search = page(&model, SectionId::Providers, "claude");
+        let search = page(&model, SectionId::Providers, "claude.path");
         assert_eq!(search.providers, None);
         assert_eq!(search.rows.len(), 1);
         assert_eq!(search.rows[0].key, CLAUDE_PATH);
         assert_eq!(search.rows[0].section, Some("Providers"));
+    }
+
+    use oneiric_protocol::settings::ClaudePermissionMode;
+
+    const CLAUDE_MODEL: &str = "providers.claude.model";
+    const CLAUDE_MODE: &str = "providers.claude.permissionMode";
+
+    fn row_at(model: &SettingsModel, key: &str) -> Row {
+        page(model, SectionId::Providers, "")
+            .rows
+            .into_iter()
+            .find(|row| row.key == key)
+            .unwrap()
+    }
+
+    fn with_claude(claude: ClaudeSettings) -> SettingsModel {
+        SettingsModel::fixture_with_claude(claude, Some(claude_status(false, "Claude Pro")))
+    }
+
+    fn claude_status(checking: bool, plan: &str) -> WireProviderStatus {
+        claude(checking, plan)
+    }
+
+    #[test]
+    fn the_providers_section_holds_claudes_path_model_and_mode() {
+        let model = with_claude(ClaudeSettings::default());
+        let keys: Vec<String> = page(&model, SectionId::Providers, "")
+            .rows
+            .into_iter()
+            .map(|row| row.key)
+            .collect();
+        assert_eq!(keys, [CLAUDE_PATH, CLAUDE_MODEL, CLAUDE_MODE]);
+    }
+
+    #[test]
+    fn the_modes_are_offered_by_their_titles_supervised_first() {
+        let row = row_at(&with_claude(ClaudeSettings::default()), CLAUDE_MODE);
+        let labels: Vec<String> = options(&row).into_iter().map(|o| o.label).collect();
+        assert_eq!(
+            labels,
+            [
+                "Supervised",
+                "Accept edits",
+                "Plan",
+                "Auto",
+                "Don't ask",
+                "Bypass (dangerous)"
+            ]
+        );
+        assert_eq!(selected(&row), ["default"]);
+        let note = row.note.unwrap();
+        assert!(!note.danger);
+        assert!(note.text.contains("ask for your approval"), "{}", note.text);
+    }
+
+    #[test]
+    fn bypass_is_said_to_be_dangerous_when_chosen() {
+        let mut model = with_claude(ClaudeSettings::default());
+        let Some(SettingsChange::Write { write, .. }) = model.choose(
+            CLAUDE_MODE,
+            "bypassPermissions",
+            ClientPreferences::default(),
+        ) else {
+            panic!("expected a write");
+        };
+        assert_eq!(write.value, Some("bypassPermissions".into()));
+
+        let bypass = with_claude(ClaudeSettings {
+            permission_mode: ClaudePermissionMode::BypassPermissions,
+            ..ClaudeSettings::default()
+        });
+        let row = row_at(&bypass, CLAUDE_MODE);
+        assert!(row.modified);
+        let note = row.note.unwrap();
+        assert!(note.danger);
+        assert!(note.text.starts_with("Dangerous:"), "{}", note.text);
+    }
+
+    #[test]
+    fn the_models_are_claudes_own_with_its_default_for_unset() {
+        let unset = with_claude(ClaudeSettings::default());
+        let row = row_at(&unset, CLAUDE_MODEL);
+        let values: Vec<String> = options(&row).into_iter().map(|o| o.value).collect();
+        assert_eq!(values, ["default", "opus", "sonnet"]);
+        assert_eq!(selected(&row), ["default"]);
+        assert!(!row.modified);
+
+        let opus = with_claude(ClaudeSettings {
+            model: Some("opus".into()),
+            ..ClaudeSettings::default()
+        });
+        let row = row_at(&opus, CLAUDE_MODEL);
+        assert_eq!(selected(&row), ["opus"]);
+        assert!(row.modified);
+    }
+
+    #[test]
+    fn choosing_claudes_default_model_unsets_the_setting() {
+        let current = ClientPreferences::default();
+        let mut unset = with_claude(ClaudeSettings::default());
+        assert_eq!(unset.choose(CLAUDE_MODEL, "default", current), None);
+        let Some(SettingsChange::Write { write, .. }) =
+            unset.choose(CLAUDE_MODEL, "sonnet", current)
+        else {
+            panic!("expected a write");
+        };
+        assert_eq!(write.value, Some("sonnet".into()));
+
+        let mut opus = with_claude(ClaudeSettings {
+            model: Some("opus".into()),
+            ..ClaudeSettings::default()
+        });
+        let Some(SettingsChange::Write { write, .. }) =
+            opus.choose(CLAUDE_MODEL, "default", current)
+        else {
+            panic!("expected a reset");
+        };
+        assert_eq!(write.value, None);
+    }
+
+    #[test]
+    fn a_model_claude_does_not_list_still_shows_and_none_without_a_check() {
+        let custom = with_claude(ClaudeSettings {
+            model: Some("claude-opus-5-5".into()),
+            ..ClaudeSettings::default()
+        });
+        let row = row_at(&custom, CLAUDE_MODEL);
+        assert_eq!(selected(&row), ["claude-opus-5-5"]);
+
+        let unchecked = SettingsModel::fixture_with_claude(ClaudeSettings::default(), None);
+        assert_eq!(
+            row_at(&unchecked, CLAUDE_MODEL).control,
+            RowControl::Note("The models show once oneiricd has checked its provider".into())
+        );
+        let mut not_found = claude(false, "Claude Pro");
+        not_found.models.clear();
+        let not_found =
+            SettingsModel::fixture_with_claude(ClaudeSettings::default(), Some(not_found));
+        assert_eq!(
+            row_at(&not_found, CLAUDE_MODEL).control,
+            RowControl::Note("None to choose from: Claude was not found or not asked".into())
+        );
     }
 }

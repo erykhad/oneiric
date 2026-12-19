@@ -60,8 +60,10 @@
   over the composer. Questions and plans to accept are not shown yet:
   the adapter declines them at once.
 - **Permission mode**: a thread's rule for which tool calls need an
-  approval. New threads start supervised (edits and commands that are not
-  read-only ask); each provider declares the modes it has.
+  approval. Threads start in the mode the settings choose
+  (`providers.claude.permissionMode`), supervised by default (edits and
+  commands that are not read-only ask); each provider declares the modes
+  it has.
 - **Tested range**: from the oldest to the newest provider version an adapter
   has golden transcripts for. Below it the provider is refused; above it, it
   runs with a warning.

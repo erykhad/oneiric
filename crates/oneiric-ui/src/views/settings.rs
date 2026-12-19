@@ -482,6 +482,16 @@ impl SettingsView {
                 Some(self.path(&row.key, value, row.enabled, colors, cx)),
                 None,
             ),
+            RowControl::Note(text) => (
+                Some(
+                    div()
+                        .typography(TextSize::Meta, cx)
+                        .text_color(colors.text_muted)
+                        .child(text.clone())
+                        .into_any_element(),
+                ),
+                None,
+            ),
         };
         let controls = div()
             .flex()
@@ -759,6 +769,24 @@ fn about(row: &Row, colors: &OneiricColors, cx: &App) -> impl IntoElement {
                 .text_color(colors.text_muted)
                 .child(row.description.clone()),
         )
+        .when_some(row.note.clone(), |about, note| {
+            let label = note.text.clone();
+            about.child(
+                div()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(if note.danger {
+                        colors.warning
+                    } else {
+                        colors.text_secondary
+                    })
+                    .child(note.text)
+                    .tagged(Tag::new(
+                        selector::settings_note(&row.key),
+                        Role::Status,
+                        label,
+                    )),
+            )
+        })
         .when_some(row.overridden.clone(), |about, overridden| {
             about.child(
                 div()

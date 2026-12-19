@@ -271,6 +271,7 @@ mod tests {
             checked_at_ms: Some(1),
             program,
             sign_in,
+            models: Vec::new(),
         }
     }
 

@@ -199,6 +199,11 @@ pub mod selector {
         format!("settings-reset-{key}")
     }
 
+    /// What the value of the setting at dotted `key` means, under it.
+    pub fn settings_note(key: &str) -> String {
+        format!("settings-note-{key}")
+    }
+
     /// The Change… button of the path setting at dotted `key`.
     pub fn settings_change(key: &str) -> String {
         format!("settings-change-{key}")

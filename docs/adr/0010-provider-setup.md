@@ -106,6 +106,33 @@ None of them lists agents it cannot run as placeholders.
 - A remote daemon will need its own way to pick a path (a daemon-side
   browser, or a text field), since the client's file dialog shows the
   client's machine.
-- The default model and default permission mode are planned as
-  `providers.claude.model` and `providers.claude.permissionMode`, after
-  the turn-control and approvals work they depend on has landed.
+- The default model and default permission mode came next (2026-12-19),
+  on the merged executor and approvals; see below.
+
+## Addendum: default model and permission mode (2026-12-19)
+
+- **`providers.claude.model`** (user): the model a thread's `claude`
+  starts with, passed as `--model`. Unset, `claude` picks its own default.
+  The choices are the models `claude` offers, which the status check reads
+  from `initialize` and sends with the provider's status (`models`); the
+  schema marks the setting `x-oneiric-control: model` so the client takes
+  them from there. Choosing Claude's own `default` unsets the setting.
+- **`providers.claude.permissionMode`** (user): all six of Claude's modes
+  by Claude's names (`default`, `acceptEdits`, `plan`, `auto`, `dontAsk`,
+  `bypassPermissions`), each with a title and a description in the schema
+  (a `oneOf`); bypass carries `x-oneiric-danger`, is titled "Bypass
+  (dangerous)", and its description is shown in the warning tone when it
+  is chosen.
+- **Launch flags only for the mode chosen.** `--allow-dangerously-skip-permissions`
+  (the Agent SDK's `allowDangerouslySkipPermissions`) is passed when, and
+  only when, bypass is chosen; no other mode adds a flag.
+- **No silent fallback.** The run sets the chosen mode with
+  `set_permission_mode` before the first turn; a mode `claude` refuses
+  fails the thread's start with `claude`'s reason, as any start failure
+  does.
+- **Read at each start.** The executor reads both settings as each
+  `claude` starts. Threads do not record a mode of their own yet, so every
+  start of a thread's `claude` (a new thread, or one resumed after it was
+  idle) uses the setting; a later per-thread mode replaces that.
+- Neither setting changes the status check, so changing them starts no
+  check.

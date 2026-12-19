@@ -775,16 +775,28 @@ mod tests {
             sign_in: providers::WireSignIn::Plan {
                 plan: "Claude Pro".into(),
             },
+            models: vec![providers::WireModel {
+                value: "opus".into(),
+                label: "Opus".into(),
+                description: None,
+                default: false,
+            }],
         };
         let message = ServerMessage::Providers {
             providers: vec![claude],
         };
-        let json = r#"{"type":"providers","providers":[{"provider":"claude","checking":false,"checked_at_ms":1000,"program":{"state":"found","path":"C:/claude.exe","found_by":"install_folder","version":{"status":"newer","version":"2.2.0","newest_tested":"2.1.352"}},"sign_in":{"state":"plan","plan":"Claude Pro"}}]}"#;
+        let json = r#"{"type":"providers","providers":[{"provider":"claude","checking":false,"checked_at_ms":1000,"program":{"state":"found","path":"C:/claude.exe","found_by":"install_folder","version":{"status":"newer","version":"2.2.0","newest_tested":"2.1.352"}},"sign_in":{"state":"plan","plan":"Claude Pro"},"models":[{"value":"opus","label":"Opus","description":null,"default":false}]}]}"#;
         assert_eq!(serde_json::to_string(&message).unwrap(), json);
         assert_eq!(
             serde_json::from_str::<ServerMessage>(json).unwrap(),
             message
         );
+        // A status from before models were sent still reads, with none.
+        let without: providers::WireProviderStatus = serde_json::from_str(
+            r#"{"provider":"claude","checking":false,"checked_at_ms":null,"program":{"state":"unchecked"},"sign_in":{"state":"unknown"}}"#,
+        )
+        .unwrap();
+        assert!(without.models.is_empty());
         let missing = providers::WireProgram::Missing {
             reason: providers::WireMissing::NotAtPath,
             path: Some("D:/tools/claude.exe".into()),

@@ -10,7 +10,7 @@ use oneiric_core::{
 };
 use oneiric_engine::{Change, CommittedEvent};
 use oneiric_protocol::providers::{
-    WireFoundBy, WireMissing, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
+    WireFoundBy, WireMissing, WireModel, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
 };
 use oneiric_protocol::settings::{SettingOverride, SettingStatus};
 use oneiric_protocol::usage::{WireProvider, WireUsage, WireUsageStatus, WireUsageWindow};
@@ -293,6 +293,17 @@ fn provider_status(report: &StatusReport) -> WireProviderStatus {
         checked_at_ms: report.checked_at_ms,
         program,
         sign_in,
+        models: report
+            .status
+            .iter()
+            .flat_map(|status| &status.models)
+            .map(|model| WireModel {
+                value: model.value.clone(),
+                label: model.display_name.clone(),
+                description: model.description.clone(),
+                default: model.default,
+            })
+            .collect(),
     }
 }
 
@@ -686,12 +697,15 @@ mod tests {
             panic!("not settings");
         };
         assert_eq!(problems, Vec::<String>::new());
-        let [level, path] = &status[..] else {
+        let [level, rest @ ..] = &status[..] else {
             panic!("{status:?}");
         };
-        assert_eq!(path.key, "providers.claude.path");
-        assert!(!path.set_in_file && path.problems.is_empty());
-        assert_eq!(path.overridden_by, None);
+        let keys: Vec<&str> = status.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys, oneiric_settings::setting_keys());
+        for other in rest {
+            assert!(!other.set_in_file && other.problems.is_empty(), "{other:?}");
+            assert_eq!(other.overridden_by, None);
+        }
         assert_eq!(level.key, "log.level");
         assert!(!level.set_in_file);
         assert_eq!(level.overridden_by, Some(rust_log));
@@ -745,6 +759,7 @@ mod tests {
                     }),
                 },
                 sign_in: SignIn::Platform("bedrock".into()),
+                models: Vec::new(),
             }),
             checking: false,
             checked_at_ms: Some(4),
