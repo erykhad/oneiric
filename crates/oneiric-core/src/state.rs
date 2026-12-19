@@ -40,8 +40,6 @@ pub struct Thread {
     pub created_at: Timestamp,
     /// When it was archived; `None` while it is not.
     pub archived_at: Option<Timestamp>,
-    /// It is archived once its running turn ends.
-    pub archiving: bool,
     /// How many turns it has started; the next is number `turns + 1`.
     pub turns: u64,
     /// The turn running now, if any.
@@ -76,7 +74,6 @@ impl Thread {
                 }
             },
             Some(current) if !current.approvals.is_empty() => ThreadStatus::NeedsApproval,
-            Some(_) if self.archiving => ThreadStatus::Archiving,
             Some(CurrentTurn {
                 waiting: Some(resets_at),
                 ..
@@ -129,7 +126,6 @@ impl State {
                         title: title.clone(),
                         created_at: *created_at,
                         archived_at: None,
-                        archiving: false,
                         turns: 0,
                         turn: None,
                         last_outcome: None,
@@ -164,18 +160,11 @@ impl State {
             } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.archived_at = Some(*archived_at);
-                    thread.archiving = false;
                 }
             }
             Event::ThreadUnarchived { thread_id } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.archived_at = None;
-                    thread.archiving = false;
-                }
-            }
-            Event::ThreadArchiveRequested { thread_id } => {
-                if let Some(thread) = self.threads.get_mut(thread_id) {
-                    thread.archiving = true;
                 }
             }
             Event::ProjectDeleted { project_id } => {

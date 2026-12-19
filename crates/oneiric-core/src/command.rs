@@ -34,8 +34,11 @@ pub enum Command {
     UnarchiveProject {
         project_id: ProjectId,
     },
-    /// Hide a thread until it is unarchived. Its queue is cleared; while
-    /// it runs a turn, it is archived when that turn ends.
+    /// Hide a thread until it is unarchived, at once. Its queue is
+    /// cleared; a running turn goes on, and the thread is fully archived
+    /// when it ends, unless the turn waits for an approval (nobody can
+    /// answer it now): that is cancelled and the turn stopped, as it is
+    /// for an approval asked later.
     ArchiveThread {
         thread_id: ThreadId,
     },

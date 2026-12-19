@@ -599,10 +599,11 @@ async fn a_claude_that_cannot_start_fails_the_turn_instead_of_leaving_it_running
     );
 }
 
-/// Archiving a thread that runs a turn clears its queue and archives it
-/// once the turn ends (here, stopped); its row says so meanwhile.
+/// Archiving a thread that runs a turn hides it at once and clears its
+/// queue; the turn goes on (here until it is stopped), and the thread is
+/// fully archived when it ends.
 #[tokio::test]
-async fn archiving_a_running_thread_clears_its_queue_and_archives_it_when_the_turn_ends() {
+async fn archiving_a_running_thread_hides_it_at_once_and_its_turn_goes_on() {
     let claude = FakeClaude::playing([Recorded::new("synthetic", "steer", 0)]);
     let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
     let mut client = connect(&daemon).await;
@@ -612,29 +613,53 @@ async fn archiving_a_running_thread_clears_its_queue_and_archives_it_when_the_tu
     send(&mut client, message(id, "Reply with exactly the word: two")).await;
     let archive = WireCommand::ArchiveThread { thread_id: id };
     assert_eq!(send(&mut client, archive).await, Reply::Accepted);
-    until_status(&mut client, id, WireThreadStatus::Archiving).await;
     let row = daemon_row(&daemon, id).await;
-    assert_eq!((row.queue, row.archived_at_ms), (Vec::new(), None));
+    assert!(row.archived_at_ms.is_some());
+    assert_eq!(row.queue, []);
+    assert_eq!(row.status, WireThreadStatus::Running);
     let refused = send(&mut client, message(id, "more")).await;
     assert!(
-        matches!(&refused, Reply::Rejected(reason) if reason.contains("being archived")),
+        matches!(&refused, Reply::Rejected(reason) if reason.contains("finishing its turn")),
         "{refused:?}"
     );
 
     let stop = WireCommand::StopTurn { thread_id: id };
     assert_eq!(send(&mut client, stop).await, Reply::Accepted);
-    until_logged(&daemon, |events| {
-        events
-            .iter()
-            .any(|event| matches!(event, Event::ThreadArchived { .. }))
-    })
-    .await;
+    until_logged(&daemon, |events| !turn_ends(events).is_empty()).await;
     let row = daemon_row(&daemon, id).await;
     assert!(row.archived_at_ms.is_some());
     assert_eq!(row.status, WireThreadStatus::Idle);
     let events = daemon.events();
     assert_eq!(turn_texts(&events), [Some(SLEEP.into())]);
     assert_eq!(turn_ends(&events), [(TurnOutcome::Interrupted, None)]);
+}
+
+/// Archiving a thread whose turn waits for an approval cancels the
+/// approval (claude is told no) and stops the turn: nobody can answer it.
+#[tokio::test]
+async fn archiving_a_thread_waiting_for_an_approval_stops_its_turn() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "tool-allowed", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(&mut client, message(id, "Write hi to hello.txt")).await;
+    until_asked(&mut client, id).await;
+    let archive = WireCommand::ArchiveThread { thread_id: id };
+    assert_eq!(send(&mut client, archive).await, Reply::Accepted);
+    until_logged(&daemon, |events| !turn_ends(events).is_empty()).await;
+
+    let events = daemon.events();
+    assert_eq!(
+        approvals_resolved(&events),
+        [(WRITE_REQUEST.into(), ApprovalOutcome::Cancelled)]
+    );
+    assert!(events.contains(&Event::TurnStopRequested {
+        thread_id: oneiric_core::ThreadId::new(id.get()),
+        turn: 1,
+    }));
+    let row = daemon_row(&daemon, id).await;
+    assert!(row.archived_at_ms.is_some());
+    assert_eq!(row.approvals, []);
 }
 
 /// Deleting a thread whose turn runs takes its row at once; its claude is

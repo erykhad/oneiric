@@ -237,17 +237,21 @@ pub enum WireCommand {
     },
     /// Hide a project, and its threads with it, until it is unarchived. It
     /// takes no new threads meanwhile. Archiving what is archived (or
-    /// unarchiving what is not) is accepted and changes nothing.
+    /// unarchiving what is not) is accepted and changes nothing. Its
+    /// threads' queues are cleared and their running turns go on, as for
+    /// `archive_thread`.
     ArchiveProject {
         project_id: ProjectId,
     },
     UnarchiveProject {
         project_id: ProjectId,
     },
-    /// Hide a thread until it is unarchived; repeating it changes nothing.
-    /// Its queue is cleared. While it runs a turn, its row says
-    /// `archiving` and it is archived when the turn ends (unarchiving it
-    /// meanwhile keeps it).
+    /// Hide a thread until it is unarchived, at once; repeating it changes
+    /// nothing. Its queue is cleared. A running turn goes on (its row
+    /// still says `running`, and it takes no messages) and the thread is
+    /// fully archived when the turn ends, unless the turn waits for an
+    /// approval, or asks for one later: nobody can answer it, so the
+    /// approval is cancelled and the turn stopped.
     ArchiveThread {
         thread_id: ThreadId,
     },
@@ -471,9 +475,6 @@ pub enum WireThreadStatus {
     /// approval (the row's `approvals`). It outranks waiting for a usage
     /// limit, which ends by itself.
     NeedsApproval,
-    /// A turn is running, and the thread is archived once it ends (its
-    /// queue was cleared).
-    Archiving,
     /// No turn is running, and the last one failed.
     Failed,
     /// No turn is running, and a plan's usage limit stopped the last one;

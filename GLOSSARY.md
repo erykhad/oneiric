@@ -9,8 +9,10 @@
   belongs to one project or to none.
 - **Archived**: a project or thread hidden until it is unarchived; nothing
   else about it changes. An archived project hides its threads with it.
-  Archiving a thread clears its queue; one running a turn is **archiving**
-  until the turn ends, then archived.
+  Archiving a thread (or its project) hides it at once and clears its
+  queue; a running turn goes on (**finishing**, as the archive says) and
+  the thread is fully archived when it ends, unless the turn needs an
+  approval nobody can see: then it is stopped.
 - **Archive**: the desktop sidebar's list of what is archived, shown in
   place of the projects while the clock in its footer is on.
 - **Deleted**: a project or thread that is gone for good: no client shows

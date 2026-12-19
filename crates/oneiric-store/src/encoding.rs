@@ -64,9 +64,6 @@ enum Stored {
     ThreadUnarchived {
         thread_id: u64,
     },
-    ThreadArchiveRequested {
-        thread_id: u64,
-    },
     ProjectDeleted {
         project_id: u64,
     },
@@ -348,9 +345,6 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
         Event::ThreadUnarchived { thread_id } => Stored::ThreadUnarchived {
             thread_id: thread_id.get(),
         },
-        Event::ThreadArchiveRequested { thread_id } => Stored::ThreadArchiveRequested {
-            thread_id: thread_id.get(),
-        },
         Event::ProjectDeleted { project_id } => Stored::ProjectDeleted {
             project_id: project_id.get(),
         },
@@ -539,9 +533,6 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             archived_at: Timestamp::from_millis(archived_at),
         },
         Stored::ThreadUnarchived { thread_id } => Event::ThreadUnarchived {
-            thread_id: ThreadId::new(thread_id),
-        },
-        Stored::ThreadArchiveRequested { thread_id } => Event::ThreadArchiveRequested {
             thread_id: ThreadId::new(thread_id),
         },
         Stored::ProjectDeleted { project_id } => Event::ProjectDeleted {
@@ -869,12 +860,6 @@ mod tests {
                 r#"{"type":"thread_unarchived","thread_id":3}"#,
             ),
             (
-                Event::ThreadArchiveRequested {
-                    thread_id: ThreadId::new(3),
-                },
-                r#"{"type":"thread_archive_requested","thread_id":3}"#,
-            ),
-            (
                 Event::ProjectDeleted {
                     project_id: ProjectId::new(2),
                 },
@@ -1127,7 +1112,6 @@ mod tests {
                 | Event::ProjectUnarchived { .. }
                 | Event::ThreadArchived { .. }
                 | Event::ThreadUnarchived { .. }
-                | Event::ThreadArchiveRequested { .. }
                 | Event::ProjectDeleted { .. }
                 | Event::ThreadDeleted { .. }
                 | Event::TurnStarted { .. }
@@ -1147,7 +1131,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 35);
+        assert_eq!(pinned().len(), 34);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as

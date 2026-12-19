@@ -203,12 +203,17 @@ deleted project too): the executor hands it to the effect that owns the
 thread's `claude`, which shuts the process down and ends, reporting
 nothing more (with no process running, it does nothing). Anything the
 dying process still reports names a deleted thread and is refused, so it
-changes nothing. Archiving a thread clears its queue; while a turn runs,
-it commits `ThreadArchiveRequested` instead of `ThreadArchived`: the row
-says `status: archiving` (the sidebar's "Archiving…"), the thread takes no
-messages, and the decision that ends the turn archives it, sending nothing
-more. Unarchiving it meanwhile keeps it. The turn is not stopped for it;
-Stop still works.
+changes nothing. Archiving a thread hides it at once (`ThreadArchived`)
+and clears its queue, and so does archiving a project, for each of its
+threads. A running turn goes on: the thread takes no messages meanwhile,
+its turn's end sends nothing more, and it is fully archived then; Stop
+still works, and unarchiving brings it back running. A hidden thread's
+turn must not wait for an answer nobody can see: an approval pending when
+it is hidden, or asked while it is hidden, is cancelled (`ApprovalResolved`
+cancelled, and `Effect::AnswerApproval` tells `claude` no) and the turn is
+stopped (`TurnStopRequested`, `Effect::StopTurn`). All of this is decided
+in the core; the row keeps the turn's own status (`running`), and the
+desktop archive words a thread whose turn still runs as "Finishing…".
 
 **Approvals.** In the supervised mode Claude asks (`can_use_tool`) before
 an edit or a command it does not treat as read-only:
@@ -337,8 +342,9 @@ to the reset against the time the view hands the model, or "Needs
 approval" in the warning tone; after a turn that failed, "Failed" in the
 error tone, and after one a usage limit stopped, "Limited · 2h 14m" in
 the warning tone ("Limited" with no reset ahead), until the next turn
-starts; "Archiving…" in the accent while a thread waits for its turn to
-end to be archived; nothing while idle. While the thread's
+starts; nothing while idle. In the archive, a thread whose turn still
+runs (it was archived mid-turn) says "Finishing…" in the accent
+(`RowStatus::in_archive`). While the thread's
 agent waits for an answer, a card for each tool call it asks to run
 (`components::Approval`, the canvas's "Approval" component: the tool
 and its subject in monospace with "Needs approval", then what the agent

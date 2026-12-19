@@ -43,12 +43,6 @@ pub enum Event {
         thread_id: ThreadId,
         archived_at: Timestamp,
     },
-    /// The thread is to be archived once its running turn ends (it is
-    /// archived by a [`Event::ThreadArchived`] then). Unarchiving it
-    /// meanwhile ([`Event::ThreadUnarchived`]) keeps it.
-    ThreadArchiveRequested {
-        thread_id: ThreadId,
-    },
     ThreadUnarchived {
         thread_id: ThreadId,
     },
@@ -184,7 +178,6 @@ impl Event {
             | Self::ThreadRenamed { thread_id, .. }
             | Self::ThreadArchived { thread_id, .. }
             | Self::ThreadUnarchived { thread_id }
-            | Self::ThreadArchiveRequested { thread_id }
             | Self::ThreadDeleted { thread_id }
             | Self::TurnStarted { thread_id, .. }
             | Self::ProviderSessionStarted { thread_id, .. }

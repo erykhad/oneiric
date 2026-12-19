@@ -34,9 +34,8 @@ pub use file::{footprint, remove, restore, snapshot};
 /// none of which a build at 3 can read; nothing else changes on disk. 5
 /// added stopping a turn: the `stop_turn` effect and the
 /// `turn_stop_requested` event, which a build at 4 cannot read. 6 added the queue's
-/// events (`message_queued` and the rest), which a build at 5 cannot read. 7 added
-/// archiving a thread once its turn ends (`thread_archive_requested`) and
-/// the `end_run` effect that stops a deleted thread's process.
+/// events (`message_queued` and the rest), which a build at 5 cannot read.
+/// 7 added the `end_run` effect that stops a deleted thread's process.
 pub const SCHEMA_VERSION: u32 = 7;
 
 #[cfg(feature = "test-support")]

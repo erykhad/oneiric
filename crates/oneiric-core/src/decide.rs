@@ -4,8 +4,8 @@
 //! arrive in [`DecideContext`], so deciding stays pure.
 
 use crate::{
-    ApprovalOutcome, Command, CurrentTurn, Effect, Event, ProjectId, ProjectRoot, QueuedMessage,
-    State, Thread, ThreadId, Timestamp, TurnOutcome, WorkingFolder,
+    ApprovalDecision, ApprovalOutcome, Command, CurrentTurn, Effect, Event, ProjectId, ProjectRoot,
+    QueuedMessage, State, Thread, ThreadId, Timestamp, TurnOutcome, WorkingFolder,
 };
 
 /// Inputs that would otherwise make [`decide`] impure.
@@ -47,7 +47,7 @@ pub enum DecideError {
     QueuedMessageSending { message_id: u64 },
     #[error("another queued message of {0} is already being sent")]
     AlreadySending(ThreadId),
-    #[error("{0} is being archived; unarchive it to send it messages")]
+    #[error("{0} is archived and finishing its turn; unarchive it to send it messages")]
     Archiving(ThreadId),
     #[error("{thread_id} is not running turn {turn}")]
     NotCurrentTurn { thread_id: ThreadId, turn: u64 },
@@ -152,13 +152,27 @@ pub fn decide(
                 .projects
                 .get(project_id)
                 .ok_or(DecideError::UnknownProject(*project_id))?;
-            Ok(
-                unless(project.archived_at.is_some(), || Event::ProjectArchived {
-                    project_id: *project_id,
-                    archived_at: ctx.now,
-                })
-                .into(),
-            )
+            if project.archived_at.is_some() {
+                return Ok(Decision::default());
+            }
+            // Its threads hide with it: each one's queue is cleared and,
+            // as for an archived thread, a turn waiting for an approval is
+            // stopped.
+            let mut decision = Decision::default();
+            for thread in state
+                .threads
+                .values()
+                .filter(|thread| thread.project_id == Some(*project_id))
+            {
+                let hidden = hide(thread);
+                decision.events.extend(hidden.events);
+                decision.effects.extend(hidden.effects);
+            }
+            decision.events.push(Event::ProjectArchived {
+                project_id: *project_id,
+                archived_at: ctx.now,
+            });
+            Ok(decision)
         }
         Command::UnarchiveProject { project_id } => {
             let project = state
@@ -177,22 +191,18 @@ pub fn decide(
                 .threads
                 .get(thread_id)
                 .ok_or(DecideError::UnknownThread(*thread_id))?;
-            if thread.archived_at.is_some() || thread.archiving {
+            if thread.archived_at.is_some() {
                 return Ok(Decision::default());
             }
-            let mut events = clear_queue(thread);
-            events.push(if thread.turn.is_some() {
-                // Archived when the turn ends ([`end_turn`]).
-                Event::ThreadArchiveRequested {
-                    thread_id: *thread_id,
-                }
-            } else {
-                Event::ThreadArchived {
-                    thread_id: *thread_id,
-                    archived_at: ctx.now,
-                }
+            // Hidden at once; a running turn goes on (unless it waits for
+            // an approval nobody can see), and the thread is fully
+            // archived when it ends.
+            let mut decision = hide(thread);
+            decision.events.push(Event::ThreadArchived {
+                thread_id: *thread_id,
+                archived_at: ctx.now,
             });
-            Ok(events.into())
+            Ok(decision)
         }
         Command::UnarchiveThread { thread_id } => {
             let thread = state
@@ -200,8 +210,7 @@ pub fn decide(
                 .get(thread_id)
                 .ok_or(DecideError::UnknownThread(*thread_id))?;
             let mut events = unarchive_project_for(state, thread);
-            // One still to be archived when its turn ends stays.
-            if thread.archived_at.is_some() || thread.archiving {
+            if thread.archived_at.is_some() {
                 events.push(Event::ThreadUnarchived {
                     thread_id: *thread_id,
                 });
@@ -367,15 +376,38 @@ pub fn decide(
             request,
         } => {
             let current = current_turn(state, *thread_id, *turn)?;
-            Ok(unless(waits(current, &request.request_id), || {
-                Event::ApprovalRequested {
-                    thread_id: *thread_id,
-                    turn: *turn,
-                    request: request.clone(),
-                    requested_at: ctx.now,
-                }
-            })
-            .into())
+            if waits(current, &request.request_id) {
+                return Ok(Decision::default());
+            }
+            let asked = Event::ApprovalRequested {
+                thread_id: *thread_id,
+                turn: *turn,
+                request: request.clone(),
+                requested_at: ctx.now,
+            };
+            let thread = existing_thread(state, *thread_id)?;
+            if !hidden(state, thread) {
+                return Ok(vec![asked].into());
+            }
+            // Nobody can see an archived thread to answer it: the request
+            // is cancelled (claude is told no) and the turn stopped.
+            let mut decision = Decision::from(vec![asked]);
+            decision.events.push(Event::ApprovalResolved {
+                thread_id: *thread_id,
+                turn: *turn,
+                request_id: request.request_id.clone(),
+                outcome: ApprovalOutcome::Cancelled,
+            });
+            decision.effects.push(Effect::AnswerApproval {
+                thread_id: *thread_id,
+                turn: *turn,
+                request_id: request.request_id.clone(),
+                decision: ApprovalDecision::Deny,
+            });
+            let stopped = stop_running(thread, current);
+            decision.events.extend(stopped.events);
+            decision.effects.extend(stopped.effects);
+            Ok(decision)
         }
         Command::WithdrawApproval {
             thread_id,
@@ -469,7 +501,7 @@ fn send_message(
     if text.trim().is_empty() {
         return Err(DecideError::EmptyMessage);
     }
-    if thread.archiving {
+    if thread.turn.is_some() && hidden(state, thread) {
         return Err(DecideError::Archiving(thread_id));
     }
     if thread.turn.is_some() {
@@ -555,12 +587,9 @@ fn end_turn(
         .find(|message| message.sending)
         .or_else(|| thread.queue.first().filter(|_| !paused));
     let mut decision = Decision::from(ended);
-    // A thread to be archived goes now (its queue was cleared).
-    if thread.archiving {
-        decision.events.push(Event::ThreadArchived {
-            thread_id: thread.id,
-            archived_at: ctx.now,
-        });
+    // An archived thread is fully archived now: nothing more is sent (its
+    // queue was cleared when it was hidden).
+    if hidden(state, thread) {
         return decision;
     }
     if let Some(message) = next {
@@ -636,17 +665,21 @@ fn stop_turn(state: &State, thread_id: ThreadId) -> Result<Decision, DecideError
     let Some(current) = &thread.turn else {
         return Ok(Decision::default());
     };
-    let events = unless(current.stopping, || Event::TurnStopRequested {
-        thread_id,
-        turn: current.turn,
-    });
-    Ok(Decision {
-        events,
+    Ok(stop_running(thread, current))
+}
+
+/// Stop `thread`'s running turn `current`: recorded once, asked again.
+fn stop_running(thread: &Thread, current: &CurrentTurn) -> Decision {
+    Decision {
+        events: unless(current.stopping, || Event::TurnStopRequested {
+            thread_id: thread.id,
+            turn: current.turn,
+        }),
         effects: vec![Effect::StopTurn {
-            thread_id,
+            thread_id: thread.id,
             turn: current.turn,
         }],
-    })
+    }
 }
 
 fn existing_thread(state: &State, id: ThreadId) -> Result<&Thread, DecideError> {
@@ -696,6 +729,45 @@ fn end_run(thread: &Thread) -> Option<Effect> {
     (thread.turns > 0).then_some(Effect::EndRun {
         thread_id: thread.id,
     })
+}
+
+/// Whether `thread` is hidden: archived, or in an archived project.
+fn hidden(state: &State, thread: &Thread) -> bool {
+    thread.archived_at.is_some()
+        || thread
+            .project_id
+            .and_then(|id| state.projects.get(&id))
+            .is_some_and(|project| project.archived_at.is_some())
+}
+
+/// What hiding `thread` (archiving it or its project) commits before it
+/// is hidden: its queue cleared and, if its turn waits for approvals
+/// nobody will see, those cancelled (claude told no) and the turn stopped.
+/// A running turn otherwise goes on; the thread is fully archived when
+/// it ends.
+fn hide(thread: &Thread) -> Decision {
+    let mut decision = Decision::from(clear_queue(thread));
+    if let Some(current) = thread.turn.as_ref().filter(|t| !t.approvals.is_empty()) {
+        for pending in &current.approvals {
+            let request_id = pending.request.request_id.clone();
+            decision.events.push(Event::ApprovalResolved {
+                thread_id: thread.id,
+                turn: current.turn,
+                request_id: request_id.clone(),
+                outcome: ApprovalOutcome::Cancelled,
+            });
+            decision.effects.push(Effect::AnswerApproval {
+                thread_id: thread.id,
+                turn: current.turn,
+                request_id,
+                decision: ApprovalDecision::Deny,
+            });
+        }
+        let stopped = stop_running(thread, current);
+        decision.events.extend(stopped.events);
+        decision.effects.extend(stopped.effects);
+    }
+    decision
 }
 
 /// Every message in `thread`'s queue taken out unsent, one on its way
@@ -2389,16 +2461,22 @@ mod tests {
         );
     }
 
-    /// Archiving a thread that runs a turn clears its queue and archives
-    /// it when the turn ends, saying so meanwhile; it takes no messages
-    /// then, and unarchiving it keeps it.
+    fn hidden_status(state: &State) -> (bool, crate::ThreadStatus) {
+        let thread = &state.threads[&ThreadId::new(1)];
+        (thread.archived_at.is_some(), thread.status())
+    }
+
+    /// Archiving a thread that runs a turn hides it at once and clears its
+    /// queue; the turn goes on, takes no messages, sends nothing when it
+    /// ends, and the thread is fully archived then.
     #[test]
-    fn archiving_a_running_thread_waits_for_its_turn_to_end() {
+    fn archiving_a_running_thread_hides_it_at_once_and_its_turn_goes_on() {
         let state = with_two_queued();
         let (now, _) = queued_command(2);
         let state = then(state, &now, 6);
+        let decision = decide(&state, &archive_thread(1), ctx_at(7)).unwrap();
         assert_eq!(
-            decide(&state, &archive_thread(1), ctx(7)).unwrap().events,
+            decision.events,
             [
                 Event::QueueCleared {
                     thread_id: ThreadId::new(1)
@@ -2407,15 +2485,17 @@ mod tests {
                     thread_id: ThreadId::new(1),
                     message_id: 2,
                 },
-                Event::ThreadArchiveRequested {
-                    thread_id: ThreadId::new(1)
+                Event::ThreadArchived {
+                    thread_id: ThreadId::new(1),
+                    archived_at: Timestamp::from_millis(7),
                 },
             ]
         );
+        // Not stopped for it (the stop here is Send Now's, asked before).
+        assert_eq!(decision.effects, []);
         let state = then(state, &archive_thread(1), 7);
         assert_eq!(queue_of(&state), []);
-        assert_eq!(status(&state), crate::ThreadStatus::Archiving);
-        assert_eq!(state.threads[&ThreadId::new(1)].archived_at, None);
+        assert_eq!(hidden_status(&state), (true, crate::ThreadStatus::Running));
         assert_eq!(
             decide(&state, &archive_thread(1), ctx(8)),
             Ok(Decision::default())
@@ -2424,30 +2504,159 @@ mod tests {
             decide(&state, &send(1, "more"), ctx(8)),
             Err(DecideError::Archiving(ThreadId::new(1)))
         );
-        // The turn ends (however): archived then, nothing else sent.
-        let decision = decide(&state, &end(1, TurnOutcome::Interrupted), ctx_at(9)).unwrap();
+        // The turn ends: nothing else is sent; fully archived.
+        let decision = decide(&state, &end(1, TurnOutcome::Completed), ctx(9)).unwrap();
+        assert_eq!(decision.events.len(), 1);
         assert_eq!(decision.effects, []);
-        assert_eq!(
-            decision.events[1..],
-            [Event::ThreadArchived {
-                thread_id: ThreadId::new(1),
-                archived_at: Timestamp::from_millis(9),
-            }]
-        );
-        let archived = then(state.clone(), &end(1, TurnOutcome::Interrupted), 9);
-        assert_eq!(
-            archived.threads[&ThreadId::new(1)].archived_at,
-            Some(Timestamp::from_millis(9))
-        );
-        assert_eq!(status(&archived), crate::ThreadStatus::Idle);
-        // Unarchived before the turn ends: it stays, running.
+        let state = then(state, &end(1, TurnOutcome::Completed), 9);
+        assert_eq!(hidden_status(&state), (true, crate::ThreadStatus::Idle));
+    }
+
+    /// Unarchived while its turn still runs, a thread is back as it was.
+    #[test]
+    fn unarchiving_a_thread_whose_turn_still_runs_brings_it_back_running() {
+        let state = then(thread_in_no_project(), &send(1, "hi"), 3);
+        let state = then(state, &archive_thread(1), 4);
         let unarchive = Command::UnarchiveThread {
             thread_id: ThreadId::new(1),
         };
-        let kept = then(state, &unarchive, 10);
-        assert_eq!(status(&kept), crate::ThreadStatus::Running);
-        let kept = then(kept, &end(1, TurnOutcome::Completed), 11);
-        assert_eq!(kept.threads[&ThreadId::new(1)].archived_at, None);
+        let state = then(state, &unarchive, 5);
+        assert_eq!(hidden_status(&state), (false, crate::ThreadStatus::Running));
+        assert!(decide(&state, &send(1, "more"), ctx(6)).is_ok());
+    }
+
+    /// Archiving a thread whose turn waits for an approval cancels it
+    /// (claude is told no) and stops the turn at once: nobody can see it.
+    #[test]
+    fn archiving_a_thread_waiting_for_an_approval_stops_its_turn() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let state = then(state, &ask(1, "r1"), 4);
+        let decision = decide(&state, &archive_thread(1), ctx_at(5)).unwrap();
+        assert_eq!(
+            decision.events,
+            [
+                resolved("r1", crate::ApprovalOutcome::Cancelled),
+                Event::TurnStopRequested {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                },
+                Event::ThreadArchived {
+                    thread_id: ThreadId::new(1),
+                    archived_at: Timestamp::from_millis(5),
+                },
+            ]
+        );
+        assert_eq!(
+            decision.effects,
+            [
+                Effect::AnswerApproval {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                    request_id: "r1".into(),
+                    decision: crate::ApprovalDecision::Deny,
+                },
+                Effect::StopTurn {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                },
+            ]
+        );
+        let state = then(state, &archive_thread(1), 5);
+        assert_eq!(pending_ids(&state), Vec::<String>::new());
+        assert_eq!(hidden_status(&state), (true, crate::ThreadStatus::Running));
+    }
+
+    /// An approval asked while the thread is archived (or its project is)
+    /// is cancelled at once and the turn stopped.
+    #[test]
+    fn an_approval_asked_by_an_archived_thread_stops_its_turn() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let state = then(state, &archive_thread(1), 4);
+        let decision = decide(&state, &ask(1, "r1"), ctx_at(5)).unwrap();
+        assert_eq!(
+            decision.events,
+            [
+                Event::ApprovalRequested {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                    request: request("r1"),
+                    requested_at: Timestamp::from_millis(5),
+                },
+                resolved("r1", crate::ApprovalOutcome::Cancelled),
+                Event::TurnStopRequested {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                },
+            ]
+        );
+        assert_eq!(decision.effects.len(), 2);
+        let state = then(state, &ask(1, "r1"), 5);
+        assert_eq!(pending_ids(&state), Vec::<String>::new());
+        // A second request while stopping: cancelled, the stop asked again.
+        let again = decide(&state, &ask(1, "r2"), ctx(6)).unwrap();
+        assert_eq!(again.events.len(), 2);
+        assert!(again.effects.contains(&Effect::StopTurn {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+        }));
+    }
+
+    /// Archiving a project hides its threads with it: each one's queue is
+    /// cleared, a turn waiting for an approval is stopped, and the others
+    /// go on.
+    #[test]
+    fn archiving_a_project_hides_its_running_threads_the_same_way() {
+        let in_project = |title: &str| Command::CreateThread {
+            title: title.into(),
+            project_id: Some(ProjectId::new(1)),
+        };
+        let state = after(&[
+            create_project(&abs("work/a")),
+            in_project("asks"),
+            in_project("runs"),
+        ]);
+        let state = then(state, &send(2, "edit it"), 3);
+        let state = then(state, &send(3, "go"), 3);
+        let state = then(state, &send(3, "then this"), 3);
+        let ask_2 = Command::RequestApproval {
+            thread_id: ThreadId::new(2),
+            turn: 1,
+            request: request("r1"),
+        };
+        let state = then(state, &ask_2, 4);
+        let decision = decide(&state, &archive_project(1), ctx_at(5)).unwrap();
+        assert_eq!(
+            decision.effects,
+            [
+                Effect::AnswerApproval {
+                    thread_id: ThreadId::new(2),
+                    turn: 1,
+                    request_id: "r1".into(),
+                    decision: crate::ApprovalDecision::Deny,
+                },
+                Effect::StopTurn {
+                    thread_id: ThreadId::new(2),
+                    turn: 1,
+                },
+            ]
+        );
+        assert!(decision.events.contains(&Event::QueueCleared {
+            thread_id: ThreadId::new(3)
+        }));
+        let state = then(state, &archive_project(1), 5);
+        assert_eq!(
+            state.threads[&ThreadId::new(3)].status(),
+            crate::ThreadStatus::Running
+        );
+        // The turn that goes on sends nothing more when it ends.
+        let ended = Command::EndTurn {
+            thread_id: ThreadId::new(3),
+            turn: 1,
+            outcome: TurnOutcome::Completed,
+            reply: None,
+            usage: None,
+        };
+        assert_eq!(decide(&state, &ended, ctx(6)).unwrap().effects, []);
     }
 
     /// An idle thread is archived at once; its queue (paused, since no
@@ -2486,7 +2695,6 @@ mod tests {
             Event::UsageLimitWaitEnded { thread_id, turn: 1 },
             Event::TurnStopRequested { thread_id, turn: 1 },
             Event::QueueCleared { thread_id },
-            Event::ThreadArchiveRequested { thread_id },
             Event::QueuedMessageSent {
                 thread_id,
                 message_id: 1,

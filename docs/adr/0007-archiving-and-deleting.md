@@ -82,9 +82,12 @@ other agent apps do it:
   that fails is reported; it never brings the row back.
 - When agent turns exist, archiving a thread will stop its running turn,
   as T3 Code settles its runs. (Amended 2026-12-19, as the user decided:
-  archiving clears the thread's queue and waits for its running turn to
-  end, then archives it; the row says "Archiving…" meanwhile. Deleting
-  stops the thread's `claude`, as `Effect::EndRun`.) Nothing on disk changes when archiving:
+  archiving a thread, or its project, hides it at once and clears its
+  queue; its running turn goes on, and it is fully archived when the
+  turn ends. A turn that waits for an approval when it is hidden, or asks
+  for one while it is, is stopped and the approval cancelled, since
+  nobody can see it to answer. Deleting stops the thread's `claude`, as
+  `Effect::EndRun`.) Nothing on disk changes when archiving:
   a thread's worktree (when threads get worktrees) is kept, unlike Zed's
   and Orca's, so unarchiving needs no restore.
 
