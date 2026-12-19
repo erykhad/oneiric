@@ -1,6 +1,7 @@
 //! Git, through the user's own `git` binary (ADR 0014): making a thread's
 //! worktree and copying into it the untracked files its repository's
-//! `.worktreeinclude` names, and reading a folder's status (ADR 0015).
+//! `.worktreeinclude` names, removing it and its branch again, and reading
+//! a folder's status (ADR 0015).
 //!
 //! The CLI, not a library: it is what the user's other tools run, it reads
 //! their configuration and hooks, and it refuses to clobber uncommitted
@@ -116,6 +117,54 @@ impl Git {
             ],
         )?;
         self.copy_included(repo, path)?;
+        Ok(())
+    }
+
+    /// Remove the worktree of the repository at `repo` that is at `path`,
+    /// uncommitted changes and untracked files included, then prune git's
+    /// list of worktrees. A folder already gone is no error: it is only
+    /// pruned from the list.
+    pub fn remove_worktree(&self, repo: &Path, path: &Path) -> Result<(), GitError> {
+        if path.exists() {
+            self.run(
+                repo,
+                [
+                    OsStr::new("worktree"),
+                    OsStr::new("remove"),
+                    OsStr::new("--force"),
+                    path.as_os_str(),
+                ],
+            )?;
+        }
+        self.run(repo, ["worktree", "prune"])?;
+        Ok(())
+    }
+
+    /// Delete the branch `branch` of the repository at `repo`, merged or
+    /// not. One that does not exist is no error; one checked out in a
+    /// worktree is refused by git.
+    pub fn delete_branch(&self, repo: &Path, branch: &str) -> Result<(), GitError> {
+        let listed = self.run(
+            repo,
+            [
+                OsStr::new("branch"),
+                OsStr::new("--list"),
+                OsStr::new("--"),
+                OsStr::new(branch),
+            ],
+        )?;
+        if listed.iter().all(u8::is_ascii_whitespace) {
+            return Ok(());
+        }
+        self.run(
+            repo,
+            [
+                OsStr::new("branch"),
+                OsStr::new("-D"),
+                OsStr::new("--"),
+                OsStr::new(branch),
+            ],
+        )?;
         Ok(())
     }
 
@@ -269,5 +318,59 @@ mod tests {
             .add_worktree(repo.path(), &elsewhere.path().join("wt"), "main")
             .unwrap_err();
         assert!(matches!(err, GitError::Failed(_)), "{err}");
+    }
+
+    fn branches(git: &Git, repo: &Path) -> String {
+        let out = git
+            .run(repo, ["branch", "--list", "--format=%(refname:short)"])
+            .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_worktree_with_uncommitted_changes_is_removed_and_its_branch_deleted() {
+        let (repo, git) = repo();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let path = elsewhere.path().join("app").join("thread-4");
+        git.add_worktree(repo.path(), &path, "oneiric/thread-4")
+            .unwrap();
+        fs::write(path.join("README.md"), "changed").unwrap();
+        fs::write(path.join("new.txt"), "untracked").unwrap();
+        git.remove_worktree(repo.path(), &path).unwrap();
+        assert!(!path.exists());
+        git.delete_branch(repo.path(), "oneiric/thread-4").unwrap();
+        assert!(!branches(&git, repo.path()).contains("oneiric/thread-4"));
+        let listed = git.run(repo.path(), ["worktree", "list"]).unwrap();
+        assert!(
+            !String::from_utf8(listed).unwrap().contains("thread-4"),
+            "git forgot it"
+        );
+    }
+
+    /// A folder already gone (removed by hand, or never made) is pruned
+    /// from git's list, and a branch already gone is no error: removing
+    /// again changes nothing.
+    #[test]
+    fn removing_what_is_already_gone_succeeds() {
+        let (repo, git) = repo();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let path = elsewhere.path().join("wt");
+        git.add_worktree(repo.path(), &path, "oneiric/thread-5")
+            .unwrap();
+        fs::remove_dir_all(&path).unwrap();
+        git.remove_worktree(repo.path(), &path).unwrap();
+        let listed = git.run(repo.path(), ["worktree", "list"]).unwrap();
+        assert!(!String::from_utf8(listed).unwrap().contains("wt"));
+        git.delete_branch(repo.path(), "oneiric/thread-5").unwrap();
+        git.remove_worktree(repo.path(), &path).unwrap();
+        git.delete_branch(repo.path(), "oneiric/thread-5").unwrap();
+    }
+
+    #[test]
+    fn a_branch_checked_out_elsewhere_is_not_deleted() {
+        let (repo, git) = repo();
+        let err = git.delete_branch(repo.path(), "main").unwrap_err();
+        assert!(matches!(err, GitError::Failed(_)), "{err}");
+        assert!(branches(&git, repo.path()).contains("main"));
     }
 }

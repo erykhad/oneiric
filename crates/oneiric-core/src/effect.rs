@@ -84,6 +84,20 @@ pub enum Effect {
         repo: ProjectRoot,
         branch: String,
     },
+    /// Remove the deleted thread's worktree of the repository at `repo`,
+    /// uncommitted changes and all, and its branch `branch`: at `path`,
+    /// where it was recorded, or, when it never was (still being made, or
+    /// failed, perhaps half made), where the executor made it, once making
+    /// it has ended. The executor removes nothing outside its worktrees
+    /// folder, deletes the branch only if the worktree was made, and
+    /// reports nothing: a removal that fails is logged, and the thread is
+    /// deleted all the same (ADR 0014).
+    RemoveWorktree {
+        thread_id: ThreadId,
+        repo: ProjectRoot,
+        path: Option<String>,
+        branch: String,
+    },
 }
 
 impl Effect {
@@ -128,6 +142,14 @@ impl Effect {
             Self::CreateWorktree { thread_id, .. } => Command::FailWorktree {
                 thread_id: *thread_id,
                 message: "The daemon stopped before the worktree was ready.".into(),
+            },
+            // It may be left half removed; the engine logs the effect, so
+            // what is left can be found. It is not asked for again: an
+            // executor that cannot run it reports it interrupted too, and
+            // would be asked forever. The thread is gone, so this is
+            // refused and changes nothing, as for `EndRun`.
+            Self::RemoveWorktree { thread_id, .. } => Command::EndInterruptedTurn {
+                thread_id: *thread_id,
             },
         }
     }

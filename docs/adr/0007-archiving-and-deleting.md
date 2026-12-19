@@ -75,11 +75,14 @@ other agent apps do it:
 - Delete marks first and cleans up after. The `ThreadDeleted` commit is
   what the user sees (the row goes at once); what has to be undone
   outside the log runs afterwards as effects of that commit, as ADR 0003
-  says side effects do: stopping the thread's turn, removing its worktree
-  (keeping one with changes unless the user discards them), and purging
-  its transcript. The first, stopping the thread's `claude`, came with
-  turn control (`Effect::EndRun`); the others do not exist yet. A cleanup
-  that fails is reported; it never brings the row back.
+  says side effects do: stopping the thread's turn (`Effect::EndRun`),
+  removing its worktree and branch (`Effect::RemoveWorktree`, ADR 0014),
+  and purging its transcript, which does not exist yet. A worktree with
+  uncommitted changes is removed too, as the user decided on 2026-12-20:
+  the delete confirmation says the worktree, its branch and its
+  uncommitted changes go, rather than the delete keeping a worktree the
+  user can no longer see. A cleanup that fails never brings the row back;
+  a failed removal is logged, as no row is left to report it on.
 - When agent turns exist, archiving a thread will stop its running turn,
   as T3 Code settles its runs. (Amended 2026-12-19, as the user decided:
   archiving a thread, or its project, hides it at once and clears its
@@ -88,7 +91,7 @@ other agent apps do it:
   for one while it is, is stopped and the approval cancelled, since
   nobody can see it to answer. Deleting stops the thread's `claude`, as
   `Effect::EndRun`.) Nothing on disk changes when archiving:
-  a thread's worktree (when threads get worktrees) is kept, unlike Zed's
+  a thread's worktree is kept, unlike Zed's
   and Orca's, so unarchiving needs no restore.
 
 ## Consequences

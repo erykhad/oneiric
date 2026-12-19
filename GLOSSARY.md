@@ -100,7 +100,9 @@
   branch of its own (`oneiric/thread-<id>`), made by the daemon outside
   the repository when the thread asks for one (ADR 0014). Being made,
   ready (its working folder from then on) or failed. Opt-in per thread;
-  the project remembers its last thread's choice.
+  the project remembers its last thread's choice. Deleting the thread
+  removes it and its branch, uncommitted changes included; archiving
+  keeps it.
 - **Git status (thread's)**: what git says of a thread's working folder
   now: its branch, how far it is from its upstream, and each file that
   differs from the last commit (modified, added, deleted, renamed,

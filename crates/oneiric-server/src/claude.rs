@@ -260,7 +260,9 @@ impl Executor for ClaudeExecutor {
             Effect::StopTurn { thread_id, turn } => self.stop_turn(*thread_id, *turn),
             Effect::EndRun { thread_id } => self.end_run(*thread_id),
             // Not a turn: the daemon's executor runs it.
-            Effect::CreateWorktree { .. } => NoExecutor.run(effect, ctx),
+            Effect::CreateWorktree { .. } | Effect::RemoveWorktree { .. } => {
+                NoExecutor.run(effect, ctx)
+            }
         }
     }
 }

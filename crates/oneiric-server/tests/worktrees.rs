@@ -1,7 +1,8 @@
 //! A thread's own worktree end to end: a real daemon in-process, a client
 //! speaking the protocol, the user's real `git` making the worktree of a
 //! repository in a temporary folder (`oneiric_server::DaemonExecutor`),
-//! and a fake `claude` playing the 2.1.352 recordings in it.
+//! and a fake `claude` playing the 2.1.352 recordings in it. Deleting the
+//! thread removes the worktree and its branch; archiving keeps them.
 
 // Integration tests may start a real daemon (clippy.toml, disallowed-types).
 #![allow(clippy::disallowed_types)]
@@ -180,4 +181,102 @@ async fn a_worktree_of_a_folder_that_is_not_a_repository_fails_on_the_row() {
         text: "hi".into(),
     };
     assert!(matches!(send(&mut client, hello).await, Reply::Rejected(_)));
+}
+
+/// The branches of the repository at `root`.
+fn branches(root: &Path) -> String {
+    let finished = Spawn::background(resolve_program("git").unwrap())
+        .current_dir(root)
+        .args(["branch", "--list", "--format=%(refname:short)"])
+        .run()
+        .unwrap();
+    assert!(finished.success(), "{finished:?}");
+    String::from_utf8(finished.stdout).unwrap()
+}
+
+/// Wait (up to 30 s) until `done` holds: removal reports nothing.
+async fn until(done: impl Fn() -> bool) {
+    let wait = async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .unwrap_or_else(|_| panic!("it never happened"));
+}
+
+/// A thread that ran a turn in its worktree keeps it while archived, and
+/// once deleted its worktree (uncommitted change and all) and its branch
+/// are gone; the repository's checkout is untouched.
+#[tokio::test]
+async fn deleting_a_thread_removes_its_worktree_and_archiving_keeps_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = repository(folder.path());
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "plain-turn", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let mut client = connect(&daemon).await;
+    let id = thread_in_worktree(&mut client, &root).await;
+    let hello = WireCommand::SendMessage {
+        thread_id: id,
+        text: "Reply with exactly the word: hello".into(),
+    };
+    assert_eq!(send(&mut client, hello).await, Reply::Accepted);
+    let row = until_row(&mut client, id, |row| {
+        ready_path(row).is_some() && row.status == WireThreadStatus::Idle && row.queue.is_empty()
+    })
+    .await;
+    let path = PathBuf::from(ready_path(&row).unwrap());
+    let branch = format!("oneiric/thread-{}", id.get());
+    std::fs::write(path.join("README.md"), "uncommitted").unwrap();
+
+    let archive = WireCommand::ArchiveThread { thread_id: id };
+    assert_eq!(send(&mut client, archive).await, Reply::Accepted);
+    // Give a wrongly asked removal the time to run.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        path.join("README.md").exists(),
+        "archiving keeps the worktree"
+    );
+    assert!(branches(&root).contains(&branch));
+
+    let delete = WireCommand::DeleteThread { thread_id: id };
+    assert_eq!(send(&mut client, delete).await, Reply::Accepted);
+    until(|| !path.exists() && !branches(&root).contains(&branch)).await;
+    assert_eq!(
+        std::fs::read_to_string(root.join("README.md")).unwrap(),
+        "hello"
+    );
+    assert!(branches(&root).contains("main"));
+}
+
+/// A thread deleted while its worktree is still being made: the worktree
+/// is removed once making it ends, so nothing is left behind.
+#[tokio::test]
+async fn a_thread_deleted_while_its_worktree_is_made_leaves_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = repository(folder.path());
+    let daemon = TestDaemon::start().await;
+    let mut client = connect(&daemon).await;
+    let id = thread_in_worktree(&mut client, &root).await;
+    let delete = WireCommand::DeleteThread { thread_id: id };
+    assert_eq!(send(&mut client, delete).await, Reply::Accepted);
+    let path = daemon
+        .worktrees()
+        .join("app")
+        .join(format!("thread-{}", id.get()));
+    let branch = format!("oneiric/thread-{}", id.get());
+    // Made, then removed, or never made: either way, once git has nothing
+    // of it listed, the folder and branch are gone for good.
+    until(|| {
+        let listed = Spawn::background(resolve_program("git").unwrap())
+            .current_dir(&root)
+            .args(["worktree", "list", "--porcelain"])
+            .run()
+            .unwrap();
+        !String::from_utf8_lossy(&listed.stdout).contains("thread-")
+            && !path.exists()
+            && !branches(&root).contains(&branch)
+    })
+    .await;
 }
