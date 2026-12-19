@@ -14,6 +14,7 @@ use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
 use oneiric_protocol::{ProjectId, ThreadId, WireCommand};
 use oneiric_ui::elements::selector;
 use oneiric_ui::test_support::{click, open};
+use oneiric_ui::theme::TextSize;
 use oneiric_ui::view_model::{Group, Target, WorkspaceModel};
 use oneiric_ui::views::WorkspaceView;
 
@@ -168,4 +169,15 @@ fn a_rows_context_menu_renames_it(cx: &mut TestAppContext) {
             name: "zed".into(),
         }]
     );
+}
+
+/// A thread's row is two lines; its rename field takes the first, one
+/// line tall, so the second (when, and what state) stays under it.
+#[gpui::test]
+fn a_threads_rename_field_is_one_line_tall(cx: &mut TestAppContext) {
+    let (_view, _recorder, cx) = open(cx, WorkspaceModel::fixture_with_projects());
+    click(cx, named(selector::rename_thread(ThreadId::new(2))));
+
+    let field = cx.debug_bounds(selector::RENAME_INPUT).unwrap();
+    assert_eq!(field.size.height, TextSize::Ui.line_height());
 }
