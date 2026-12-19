@@ -1513,10 +1513,11 @@ fn entry_height(entry: &SidebarEntry) -> RowHeight {
 }
 
 /// One sidebar row: "No threads yet" under a project with none, a project
-/// (click to show or hide its threads; `+`, on hover, to start a thread in
-/// it unless it is archived), a thread (click to show it, unarchiving it
-/// first if it is in the archive; on hover, buttons that rename and
-/// archive it, or, in the archive, one that deletes it). A project
+/// (click to show or hide its threads, its chevron after its name on hover;
+/// `+`, always shown, to start a thread in it unless it is archived), a
+/// thread (click to show it, unarchiving it first if it is in the archive;
+/// on hover, buttons that rename and archive it, or, in the archive, one
+/// that deletes it). A project
 /// or thread renames and archives (or unarchives) from its context menu,
 /// and while it is being renamed shows the `rename` field in its label's
 /// place.
@@ -1557,7 +1558,7 @@ fn sidebar_row(
             .on_click(cx.listener(move |this, _, window, cx| this.start_draft(group, window, cx)));
             let row = ListRow::new(Tag::new(selector::group_row(group), Role::ListItem, &name))
                 .height(height)
-                .icon(chevron(collapsed))
+                .disclosure(chevron(collapsed))
                 .emphasis()
                 .meta(thread_count.to_string())
                 // An archived project takes no new threads.

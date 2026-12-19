@@ -155,10 +155,10 @@ const DISCLOSURE_GAP: Pixels = px(4.);
 /// thread's agent mark goes) and the gap after it.
 const NESTED_RIGHT: Pixels = px(10.);
 const MARKER_WIDTH: Pixels = px(15.);
+const NESTED_GAP: Pixels = px(10.);
 /// A two-line row's padding over and under its lines (5 + 20 + 18 + 5 =
 /// [`RowHeight::Thread`]).
 const TWO_LINE_Y: Pixels = px(5.);
-const NESTED_GAP: Pixels = px(10.);
 /// A notice's margins, padding and dot.
 const NOTICE_GAP: Pixels = px(10.);
 const DOT: Pixels = px(6.);
@@ -703,7 +703,7 @@ impl RenderOnce for WindowCaptions {
 pub struct ListRow {
     tag: Tag,
     height: RowHeight,
-    icon: Option<Icon>,
+    disclosure: Option<Icon>,
     nested: bool,
     marker: Option<AnyElement>,
     detail: Option<AnyElement>,
@@ -729,7 +729,7 @@ impl ListRow {
             label: tag.label.clone(),
             tag,
             height: RowHeight::Row,
-            icon: None,
+            disclosure: None,
             nested: false,
             marker: None,
             detail: None,
@@ -758,8 +758,10 @@ impl ListRow {
         self
     }
 
-    /// Keep the room a small hover action takes at the end, though the row
-    /// has none, so its meta lines up with rows that do.
+    /// Keep the room a small end action ([`ListRow::end`] or
+    /// [`ListRow::end_on_hover`]) takes, though the row has none, so its
+    /// meta lines up with rows that do: an archived project, which takes no
+    /// new threads, beside projects with their `+`.
     pub fn reserve_end(mut self) -> Self {
         self.reserve_end = true;
         self
@@ -781,11 +783,11 @@ impl ListRow {
         self
     }
 
-    /// The icon right after the label, shown while the pointer is over the
-    /// row (and not while [`ListRow::editor`] is): a chevron,
+    /// The disclosure icon right after the label, shown while the pointer
+    /// is over the row (and not while [`ListRow::editor`] is): a chevron,
     /// [`IconSize::Small`], muted.
-    pub fn icon(mut self, icon: impl Into<Icon>) -> Self {
-        self.icon = Some(icon.into());
+    pub fn disclosure(mut self, icon: impl Into<Icon>) -> Self {
+        self.disclosure = Some(icon.into());
         self
     }
 
@@ -857,16 +859,16 @@ impl RenderOnce for ListRow {
         let label = match self.editor {
             Some(editor) => div().flex_1().min_w_0().child(editor),
             None => div()
-                .when(self.icon.is_none(), |label| label.flex_1())
+                .when(self.disclosure.is_none(), |label| label.flex_1())
                 .min_w_0()
                 .truncate()
                 .when(self.emphasis, |label| label.font_weight(HEADING_WEIGHT))
                 .child(self.label),
         };
-        // The icon right after the label's text, shown on hover, as Zed's
+        // The disclosure right after the label's text, shown on hover, as Zed's
         // project header shows its chevron; a field editing the label takes
         // its room, so none then.
-        let label = match self.icon.filter(|_| !editing) {
+        let label = match self.disclosure.filter(|_| !editing) {
             Some(icon) => div()
                 .flex_1()
                 .min_w_0()
@@ -948,6 +950,10 @@ impl RenderOnce for ListRow {
                     .text_color(colors.color(Color::Placeholder))
                     .child(meta)
             }))
+            .when(
+                self.reserve_end && self.end.is_empty() && self.end_on_hover.is_empty(),
+                |row| row.child(div().flex_none().w(ControlSize::Small.height())),
+            )
             .when(!self.end.is_empty(), |row| {
                 row.child(
                     div()
@@ -957,9 +963,6 @@ impl RenderOnce for ListRow {
                         .gap(BUTTON_GAP)
                         .children(self.end),
                 )
-            })
-            .when(self.reserve_end && self.end_on_hover.is_empty(), |row| {
-                row.child(div().flex_none().w(ControlSize::Small.height()))
             })
             .when(!self.end_on_hover.is_empty(), |row| {
                 let actions = div()
