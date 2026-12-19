@@ -4626,6 +4626,7 @@ name = "oneiric-provider-claude"
 version = "0.0.0"
 dependencies = [
  "dirs",
+ "jiff 1.1.1",
  "oneiric-process",
  "semver",
  "serde",
@@ -4649,6 +4650,7 @@ dependencies = [
  "oneiric-loopback",
  "oneiric-process",
  "oneiric-protocol",
+ "oneiric-provider-claude",
  "oneiric-settings",
  "oneiric-store",
  "oneiric-update",

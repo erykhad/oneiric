@@ -14,7 +14,7 @@ use oneiric_protocol::settings::LogLevel;
 use oneiric_protocol::{
     ClientMessage, PROTOCOL_VERSION, ServerMessage, ThreadId, WireCommand, WireMachine, WireThread,
 };
-use oneiric_server::test_support::TestDaemon;
+use oneiric_server::test_support::{FakeUsage, PlanUsage, TestDaemon};
 use oneiric_ui::view_model::settings::SettingWrite;
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -122,8 +122,8 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
             // A fresh connection starts with a snapshot; a command committed
             // before it was read is in it.
             Update::Snapshot { threads, .. } => created |= !threads.is_empty(),
-            // Every connection watches the daemon's settings.
-            Update::Settings { .. } => {}
+            // Every connection watches the daemon's settings and usage.
+            Update::Settings { .. } | Update::Usage(_) => {}
             other => panic!("unexpected update {other:?}"),
         }
     }
@@ -165,11 +165,15 @@ async fn daemon_that_hangs_up_after_a_command() -> (String, tokio::task::JoinHan
             .send(Message::text(serde_json::to_string(&welcome).unwrap()))
             .await
             .unwrap();
-        // Every connection watches the settings before it sends a command.
+        // Every connection watches the settings and the usage before it
+        // sends a command.
         let command = loop {
             let message = socket.next().await.unwrap().unwrap();
             let message: ClientMessage = serde_json::from_str(message.to_text().unwrap()).unwrap();
-            if message != ClientMessage::WatchSettings {
+            if !matches!(
+                message,
+                ClientMessage::WatchSettings | ClientMessage::WatchUsage
+            ) {
                 break message;
             }
         };
@@ -241,13 +245,13 @@ async fn welcomed(updates: &mut UnboundedReceiver<Update>) -> bool {
     }
 }
 
-/// The threads of the snapshot that must come next (the settings, which
-/// every connection watches, may come before it).
+/// The threads of the snapshot that must come next (the settings and the
+/// usage, which every connection watches, may come before it).
 async fn thread_list(updates: &mut UnboundedReceiver<Update>) -> Vec<WireThread> {
     loop {
         match next(updates).await {
             Update::Snapshot { threads, .. } => return threads,
-            Update::Settings { .. } => {}
+            Update::Settings { .. } | Update::Usage(_) => {}
             other => panic!("expected a snapshot, got {other:?}"),
         }
     }
@@ -267,9 +271,9 @@ async fn create_and_collect(connection: &mut connection::Connection, id: u64) ->
                 accepted = true;
             }
             Update::ThreadUpserted(thread) => ids.push(thread.thread_id),
-            // Every connection watches the daemon's settings, again after
-            // each reconnect.
-            Update::Settings { .. } => {}
+            // Every connection watches the daemon's settings and usage,
+            // again after each reconnect.
+            Update::Settings { .. } | Update::Usage(_) => {}
             other => panic!("unexpected update {other:?}"),
         }
     }
@@ -352,4 +356,23 @@ async fn settings_arrive_and_a_write_is_answered_under_its_own_id() {
         Some((SubmissionId(1), CommandOutcome::Created(ThreadId::new(1))))
     );
     assert_eq!(setting, Some((SubmissionId(1), CommandOutcome::Accepted)));
+}
+
+/// Every connection watches the plan usage: it arrives without asking.
+#[tokio::test]
+async fn the_plan_usage_arrives_on_every_connection() {
+    let usage = FakeUsage::new(PlanUsage {
+        available: true,
+        plan: Some("Claude Max".into()),
+        windows: Vec::new(),
+    });
+    let daemon = TestDaemon::start_with_usage(usage).await;
+    let mut connection = connection::start(daemon.url()).unwrap();
+    let usage = loop {
+        if let Update::Usage(usage) = next(&mut connection.updates).await {
+            break usage;
+        }
+    };
+    assert_eq!(usage.plan.as_deref(), Some("Claude Max"));
+    assert!(usage.available);
 }
