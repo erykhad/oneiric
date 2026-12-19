@@ -9,6 +9,10 @@
 //!   answers requests the recording does not have, and gives the session's
 //!   own request ids to the recorded answers, so a host that words its
 //!   messages differently, or asks for more, still gets the recording.
+//!   Where the recorder closed `claude`'s input it waits for the session
+//!   to close its end, and at the recorded `exit` it closes its own, as
+//!   the process did, so a recording (or a synthetic file) can end with
+//!   `claude` exiting mid-turn.
 
 // Test helpers: a recording that is missing or not JSON is a broken
 // fixture, and failing the test at once is the point.
@@ -35,6 +39,10 @@ pub(crate) enum Step {
     Out(String),
     /// The host wrote this.
     In(Value),
+    /// The recorder closed `claude`'s input here.
+    CloseStdin,
+    /// The process exited here.
+    Exit,
 }
 
 /// The steps of process number `process` (0 for the first `spawn`) of
@@ -54,6 +62,10 @@ pub(crate) fn load(version: &str, name: &str, process: usize) -> Vec<Step> {
                 line => line.to_string(),
             })),
             Some("in") => steps.push(Step::In(record["line"].clone())),
+            Some("note") if record["text"] == "recorder closes stdin" => {
+                steps.push(Step::CloseStdin);
+            }
+            Some("exit") => steps.push(Step::Exit),
             _ => {}
         }
     }
@@ -129,6 +141,7 @@ pub(crate) fn play(steps: Vec<Step>) -> (Transport, JoinHandle<Report>) {
                     }
                     report.matched += 1;
                 }
+                Step::CloseStdin | Step::Exit => {}
             }
         }
         report.unreached += steps.filter(|s| matches!(s, Step::In(_))).count();
@@ -171,6 +184,15 @@ pub(crate) fn play_leniently(steps: Vec<Step>) -> (Transport, JoinHandle<Vec<Val
                     }
                     answer_unrecorded(&claude, &line);
                 },
+                Step::CloseStdin => {
+                    while let Some(line) = claude.incoming.recv().await {
+                        let line: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                        answer_unrecorded(&claude, &line);
+                        written.push(line);
+                    }
+                }
+                // Dropping our end closes the session's stdout.
+                Step::Exit => return written,
             }
         }
         // The recording is over; stay until the session closes its end.

@@ -35,7 +35,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries; `record-claude`, which records the real Claude Code CLI's protocol into `fixtures/claude-code/` | Be depended on by anything that ships |
-| `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, the denial that stands in for approvals, and `RunEvent`s, its canonical events); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
+| `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, tool approvals held until answered, and `RunEvent`s, its canonical events); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
 | `oneiric-process` | Spawning, waiting for and killing processes; agent processes as process trees (piped stdio, a Windows job object or a Unix process group, killed whole on stop or drop); resolving a program on `PATH`, refusing `.cmd`/`.bat` | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater (and the desktop app, for its config directory): the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
@@ -133,8 +133,9 @@ A thread runs turns on its provider, Claude, one at a time (ADR 0008):
    through the effect: the provider session (`RecordProviderSession`), a
    usage-limit wait (`system/api_retry` with `usage_limit`:
    `WaitForUsageLimit`, the row's `status: waiting_for_usage_limit` with
-   `resets_at_ms`, until the next reply clears it), a denied tool call,
-   and the turn's end (`EndTurn`): completed, failed, interrupted, or
+   `resets_at_ms`, until the next reply clears it), a tool approval (see
+   below), a question declined at once (`RecordToolDenied`), and the
+   turn's end (`EndTurn`): completed, failed, interrupted, or
    usage-limited (an error `result` after an `assistant` message with
    `error: "rate_limit"` whose text starts with one of the Agent SDK's
    `USAGE_LIMIT_ERROR_PREFIXES`). A turn ends when `claude` reports
@@ -167,13 +168,50 @@ and the next turn would be taken for interrupted), and the turn ends
 `Interrupted` when `claude` says it has ended. The process stays for the
 next message. With no process for the thread (none started, or one
 stopping after it went idle), nothing can be running the turn, so the
-effect's result ends it interrupted.
+effect's result ends it interrupted. Approvals still pending when it ends are
+cancelled with it, as at any turn's end.
 
-**Approvals are a later slice.** Until then every `can_use_tool` request
-is answered at once with a denial ("oneiric can't ask for approval
-yet…"), recorded as `ToolCallDenied`, so a turn never hangs; in the
-supervised mode that means Claude can read and run read-only commands
-but not edit or run anything else.
+**Approvals.** In the supervised mode Claude asks (`can_use_tool`) before
+an edit or a command it does not treat as read-only:
+
+1. The adapter reports `RunEvent::ApprovalRequested` with what a person
+   is shown: the tool (`display_name`), its subject (the input's
+   `command`, `file_path`, `notebook_path`, `path`, `url`, `query` or
+   `pattern`, else the input as JSON) and Claude's `description`. The
+   `Run` keeps the request's input and does not answer.
+2. The executor reports `RequestApproval`; `decide` commits
+   `ApprovalRequested`, the request joins the turn's pending approvals,
+   and the row says `status: needs_approval` and lists them in
+   `approvals`. It outranks `waiting_for_usage_limit`: the user can act
+   on it, and the wait ends by itself. A request the executor cannot
+   record (no turn is recorded as running, or the commit fails) is
+   denied at once, so Claude never waits for an answer nobody can give.
+3. A client sends `resolve_approval { thread_id, request_id, decision }`
+   (`allow` or `deny`). `decide` refuses a request the thread's running
+   turn does not hold (unknown, answered, or its turn ended); otherwise
+   it commits `ApprovalResolved` and asks for `Effect::AnswerApproval`.
+4. The executor routes that effect to the thread's process, as it routes
+   a later turn's message, and the effect ends at once. The process
+   answers Claude only now: allowed, `behavior: allow` with the input as
+   asked as `updatedInput`; denied, `behavior: deny` with "The user
+   denied this tool call." (no `interrupt`, so Claude goes on and says
+   what it would have done). If the process is gone, so is the request.
+5. Nothing waits forever: when the turn ends (`EndTurn`, however it
+   ended, or `EndInterruptedTurn` after a restart), `decide` cancels
+   each approval still pending first (`ApprovalResolved`, cancelled), and
+   the `Run` drops the requests it held. A request Claude withdraws
+   (`control_cancel_request`) is cancelled the same way
+   (`WithdrawApproval`). An `AnswerApproval` left pending by a previous
+   run is reported interrupted at start, which ends its turn.
+
+"Always allow" is not offered yet: the only session-scoped suggestion
+Claude 2.1.352 sends (`permission_suggestions`) is `setMode acceptEdits`,
+a change of the thread's permission mode, which oneiric does not track
+yet; a rule suggestion (`addRules`) is for `localSettings`, a file in the
+project, not the session. A request that needs the user's input rather
+than a yes or no (`requires_user_interaction`: `AskUserQuestion`, a plan
+to accept with `ExitPlanMode`) is declined at once and recorded as
+`ToolCallDenied` until oneiric can show questions and plans.
 
 **Restarts.** A `claude` dies with the daemon, so a `RunTurn` effect a
 previous run left pending is reported interrupted at start (ADR 0009),
@@ -249,13 +287,24 @@ composer still creates threads (its text is a title). What a thread is
 doing comes with its row (`WireThread::status`): its sidebar row's second
 line says it after the age, in its tone (`RowStatus`): "Running" in the
 accent, or "Waiting for limit · 2h 14m" in the warning tone, counting down
-to the reset against the time the view hands the model; after a turn that
-failed, "Failed" in the error tone, and after one a usage limit stopped,
-"Limited · 2h 14m" in the warning tone ("Limited" with no reset ahead),
-until the next turn starts; nothing while idle. While the selected thread runs a turn, Stop takes the send button's
-place (a filled button with a small square, tooltip "Stop · Ctrl ."), and
-it or Ctrl+. (Cmd+. on macOS; the `StopTurn` action) sends `stop_turn`
-through `WorkspaceModel::submit_stop`; Enter still sends what is typed.
+to the reset against the time the view hands the model, or "Needs
+approval" in the warning tone; after a turn that failed, "Failed" in the
+error tone, and after one a usage limit stopped, "Limited · 2h 14m" in
+the warning tone ("Limited" with no reset ahead), until the next turn
+starts; nothing while idle. While the thread's
+agent waits for an answer, a card for each tool call it asks to run
+(`components::Approval`, the canvas's "Approval" component: the tool
+and its subject in monospace with "Needs approval", then what the agent
+says it does, Deny and Allow) sits over the composer;
+`WorkspaceModel::approvals` words them from the row's `approvals` and
+`submit_approval` sends `resolve_approval`. A card's buttons wait while
+its answer is on its way, and the card goes when the row no longer lists
+it; a refusal shows in the notice. The canvas's key hints (Esc, Enter)
+are not drawn: the composer has the focus and takes those keys. While the selected thread runs a
+turn, Stop takes the send button's place (a filled button with a small
+square, tooltip "Stop · Ctrl ."), and it or Ctrl+. (Cmd+. on macOS; the
+`StopTurn` action) sends `stop_turn` through `WorkspaceModel::submit_stop`;
+Enter still sends what is typed.
 
 A project or thread is renamed in its sidebar row: Rename in the row's
 context menu (gpui-component's `ContextMenuExt`, so Shift+F10 opens it too),
@@ -687,8 +736,8 @@ events and UI that show it, come in a later slice.
 
 Pairing, per-install tokens and scoped auth (the daemon must stay on 127.0.0.1
 until they exist),
-approvals (tool calls are denied until then), queueing a message while a
-turn runs, a transcript view, persisted projections, git,
+questions and plans to accept (declined at once until then), "always
+allow", queueing a message while a turn runs, a transcript view, persisted projections, git,
 terminals, and auto-starting the daemon from the desktop app. Transcripts,
 when they come, are fetched per thread and paged backwards with a cursor
 (the latest page first), not sent whole like the snapshot.

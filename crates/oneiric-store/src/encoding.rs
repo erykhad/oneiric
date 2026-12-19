@@ -14,8 +14,8 @@
 //! restores the snapshot instead of migrating down).
 
 use oneiric_core::{
-    Effect, Event, ProjectId, ProjectRoot, ThreadId, Timestamp, TurnOutcome, TurnUsage,
-    WorkingFolder,
+    ApprovalDecision, ApprovalOutcome, ApprovalRequest, Effect, Event, ProjectId, ProjectRoot,
+    ThreadId, Timestamp, TurnOutcome, TurnUsage, WorkingFolder,
 };
 use serde::{Deserialize, Serialize};
 
@@ -94,6 +94,23 @@ enum Stored {
         thread_id: u64,
         turn: u64,
     },
+    ApprovalRequested {
+        thread_id: u64,
+        turn: u64,
+        request_id: String,
+        tool: String,
+        subject: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        /// Milliseconds since the Unix epoch.
+        requested_at: u64,
+    },
+    ApprovalResolved {
+        thread_id: u64,
+        turn: u64,
+        request_id: String,
+        outcome: StoredApprovalOutcome,
+    },
     ToolCallDenied {
         thread_id: u64,
         turn: u64,
@@ -131,6 +148,61 @@ enum StoredOutcome {
     Failed {
         message: String,
     },
+}
+
+/// How an approval ended, as stored in `approval_resolved`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredApprovalOutcome {
+    Allowed,
+    Denied,
+    Cancelled,
+}
+
+impl From<ApprovalOutcome> for StoredApprovalOutcome {
+    fn from(outcome: ApprovalOutcome) -> Self {
+        match outcome {
+            ApprovalOutcome::Allowed => Self::Allowed,
+            ApprovalOutcome::Denied => Self::Denied,
+            ApprovalOutcome::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+impl From<StoredApprovalOutcome> for ApprovalOutcome {
+    fn from(outcome: StoredApprovalOutcome) -> Self {
+        match outcome {
+            StoredApprovalOutcome::Allowed => Self::Allowed,
+            StoredApprovalOutcome::Denied => Self::Denied,
+            StoredApprovalOutcome::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+/// The user's answer, as stored in an `answer_approval` effect.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredDecision {
+    Allow,
+    Deny,
+}
+
+impl From<ApprovalDecision> for StoredDecision {
+    fn from(decision: ApprovalDecision) -> Self {
+        match decision {
+            ApprovalDecision::Allow => Self::Allow,
+            ApprovalDecision::Deny => Self::Deny,
+        }
+    }
+}
+
+impl From<StoredDecision> for ApprovalDecision {
+    fn from(decision: StoredDecision) -> Self {
+        match decision {
+            StoredDecision::Allow => Self::Allow,
+            StoredDecision::Deny => Self::Deny,
+        }
+    }
 }
 
 /// What a turn used, as stored in `turn_ended`.
@@ -285,6 +357,31 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             thread_id: thread_id.get(),
             turn: *turn,
         },
+        Event::ApprovalRequested {
+            thread_id,
+            turn,
+            request,
+            requested_at,
+        } => Stored::ApprovalRequested {
+            thread_id: thread_id.get(),
+            turn: *turn,
+            request_id: request.request_id.clone(),
+            tool: request.tool.clone(),
+            subject: request.subject.clone(),
+            description: request.description.clone(),
+            requested_at: requested_at.as_millis(),
+        },
+        Event::ApprovalResolved {
+            thread_id,
+            turn,
+            request_id,
+            outcome,
+        } => Stored::ApprovalResolved {
+            thread_id: thread_id.get(),
+            turn: *turn,
+            request_id: request_id.clone(),
+            outcome: (*outcome).into(),
+        },
         Event::ToolCallDenied {
             thread_id,
             turn,
@@ -408,6 +505,36 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             thread_id: ThreadId::new(thread_id),
             turn,
         },
+        Stored::ApprovalRequested {
+            thread_id,
+            turn,
+            request_id,
+            tool,
+            subject,
+            description,
+            requested_at,
+        } => Event::ApprovalRequested {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+            request: ApprovalRequest {
+                request_id,
+                tool,
+                subject,
+                description,
+            },
+            requested_at: Timestamp::from_millis(requested_at),
+        },
+        Stored::ApprovalResolved {
+            thread_id,
+            turn,
+            request_id,
+            outcome,
+        } => Event::ApprovalResolved {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+            request_id,
+            outcome: outcome.into(),
+        },
         Stored::ToolCallDenied {
             thread_id,
             turn,
@@ -455,6 +582,12 @@ enum StoredEffect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume: Option<String>,
     },
+    AnswerApproval {
+        thread_id: u64,
+        turn: u64,
+        request_id: String,
+        decision: StoredDecision,
+    },
     StopTurn {
         thread_id: u64,
         turn: u64,
@@ -478,6 +611,17 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
                 WorkingFolder::Home => None,
             },
             resume: resume.clone(),
+        },
+        Effect::AnswerApproval {
+            thread_id,
+            turn,
+            request_id,
+            decision,
+        } => StoredEffect::AnswerApproval {
+            thread_id: thread_id.get(),
+            turn: *turn,
+            request_id: request_id.clone(),
+            decision: (*decision).into(),
         },
         Effect::StopTurn { thread_id, turn } => StoredEffect::StopTurn {
             thread_id: thread_id.get(),
@@ -503,6 +647,17 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
                 WorkingFolder::Project(ProjectRoot::from_stored(root))
             }),
             resume,
+        },
+        StoredEffect::AnswerApproval {
+            thread_id,
+            turn,
+            request_id,
+            decision,
+        } => Effect::AnswerApproval {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+            request_id,
+            decision: decision.into(),
         },
         StoredEffect::StopTurn { thread_id, turn } => Effect::StopTurn {
             thread_id: ThreadId::new(thread_id),
@@ -647,6 +802,61 @@ mod tests {
                 r#"{"type":"usage_limit_wait_ended","thread_id":3,"turn":1}"#,
             ),
             (
+                Event::ApprovalRequested {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request: ApprovalRequest {
+                        request_id: "r-7".into(),
+                        tool: "Bash".into(),
+                        subject: "cargo test".into(),
+                        description: Some("Run the tests".into()),
+                    },
+                    requested_at: Timestamp::from_millis(2_500),
+                },
+                r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"r-7","tool":"Bash","subject":"cargo test","description":"Run the tests","requested_at":2500}"#,
+            ),
+            (
+                Event::ApprovalRequested {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request: ApprovalRequest {
+                        request_id: "r-8".into(),
+                        tool: "Write".into(),
+                        subject: "C:\\work\\a.txt".into(),
+                        description: None,
+                    },
+                    requested_at: Timestamp::from_millis(2_500),
+                },
+                r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"r-8","tool":"Write","subject":"C:\\work\\a.txt","requested_at":2500}"#,
+            ),
+            (
+                Event::ApprovalResolved {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "r-7".into(),
+                    outcome: ApprovalOutcome::Allowed,
+                },
+                r#"{"type":"approval_resolved","thread_id":3,"turn":1,"request_id":"r-7","outcome":"allowed"}"#,
+            ),
+            (
+                Event::ApprovalResolved {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "r-7".into(),
+                    outcome: ApprovalOutcome::Denied,
+                },
+                r#"{"type":"approval_resolved","thread_id":3,"turn":1,"request_id":"r-7","outcome":"denied"}"#,
+            ),
+            (
+                Event::ApprovalResolved {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "r-8".into(),
+                    outcome: ApprovalOutcome::Cancelled,
+                },
+                r#"{"type":"approval_resolved","thread_id":3,"turn":1,"request_id":"r-8","outcome":"cancelled"}"#,
+            ),
+            (
                 Event::ToolCallDenied {
                     thread_id: ThreadId::new(3),
                     turn: 1,
@@ -747,12 +957,14 @@ mod tests {
                 | Event::ProviderSessionStarted { .. }
                 | Event::UsageLimitWaitStarted { .. }
                 | Event::UsageLimitWaitEnded { .. }
+                | Event::ApprovalRequested { .. }
+                | Event::ApprovalResolved { .. }
                 | Event::ToolCallDenied { .. }
                 | Event::TurnStopRequested { .. }
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 23);
+        assert_eq!(pinned().len(), 28);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as
@@ -784,6 +996,24 @@ mod tests {
                 r#"{"type":"run_turn","thread_id":3,"turn":1,"text":"hi"}"#,
             ),
             (
+                Effect::AnswerApproval {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "r-7".into(),
+                    decision: ApprovalDecision::Allow,
+                },
+                r#"{"type":"answer_approval","thread_id":3,"turn":1,"request_id":"r-7","decision":"allow"}"#,
+            ),
+            (
+                Effect::AnswerApproval {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "r-7".into(),
+                    decision: ApprovalDecision::Deny,
+                },
+                r#"{"type":"answer_approval","thread_id":3,"turn":1,"request_id":"r-7","decision":"deny"}"#,
+            ),
+            (
                 Effect::StopTurn {
                     thread_id: ThreadId::new(3),
                     turn: 2,
@@ -795,7 +1025,9 @@ mod tests {
             // A new variant fails to compile here: pin its format, and bump
             // SCHEMA_VERSION so older builds refuse a log that holds it.
             match effect {
-                Effect::RunTurn { .. } | Effect::StopTurn { .. } => {}
+                Effect::RunTurn { .. }
+                | Effect::AnswerApproval { .. }
+                | Effect::StopTurn { .. } => {}
             }
             assert_eq!(encode_effect(&effect).unwrap(), json);
             assert_eq!(decode_effect(json).unwrap(), effect);
