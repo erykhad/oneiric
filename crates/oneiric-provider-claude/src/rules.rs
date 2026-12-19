@@ -8,10 +8,11 @@
 //! reads or writes outside the folder it is given.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
-use crate::run::rules_label;
+use crate::run;
 
 /// One allow rule as the file holds it, with what it covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +42,7 @@ pub enum RulesError {
 
 /// The settings file Claude keeps for `folder`, as its own (not shared
 /// with the folder's repository).
-pub fn local_settings(folder: &Path) -> PathBuf {
+fn local_settings(folder: &Path) -> PathBuf {
     folder.join(".claude").join("settings.local.json")
 }
 
@@ -119,13 +120,19 @@ fn read(path: &Path) -> Result<Option<Value>, RulesError> {
 }
 
 /// Write `text` to `path` through a file beside it, so a crash leaves
-/// the old file or the new one, never half of one.
+/// the old file or the new one, never half of one. Each write has a file
+/// of its own, so two at once do not write into the same one.
 fn write(path: &Path, text: &str) -> Result<(), RulesError> {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
     let failed = |source| RulesError::Write {
         path: path.to_owned(),
         source,
     };
-    let beside = path.with_extension("json.oneiric-tmp");
+    let beside = path.with_extension(format!(
+        "json.oneiric-{}-{}",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::write(&beside, text).map_err(failed)?;
     std::fs::rename(&beside, path).map_err(|err| {
         let _ = std::fs::remove_file(&beside);
@@ -135,16 +142,10 @@ fn write(path: &Path, text: &str) -> Result<(), RulesError> {
 
 /// What a rule as Claude writes it (`Tool` or `Tool(content)`) covers.
 fn rule_label(rule: &str) -> String {
-    let (tool, content) = match rule.split_once('(') {
-        Some((tool, rest)) => (tool, rest.strip_suffix(')')),
-        None => (rule, None),
-    };
-    let mut parsed = serde_json::Map::new();
-    parsed.insert("toolName".into(), Value::from(tool.trim()));
-    if let Some(content) = content {
-        parsed.insert("ruleContent".into(), Value::from(content));
+    match rule.split_once('(') {
+        Some((tool, rest)) => run::rule_label(tool, rest.strip_suffix(')')),
+        None => run::rule_label(rule, None),
     }
-    rules_label(&[Value::Object(parsed)]).unwrap_or_else(|| rule.to_owned())
 }
 
 #[cfg(test)]
@@ -232,12 +233,11 @@ mod tests {
         );
         // Gone already: nothing changes.
         assert!(!remove_allow_rule(folder.path(), "Bash(pnpm add:*)").unwrap());
-        assert!(
-            !folder
-                .path()
-                .join(".claude")
-                .join("settings.local.json.oneiric-tmp")
-                .exists()
-        );
+        // Nothing left beside it.
+        let left: Vec<_> = std::fs::read_dir(folder.path().join(".claude"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["settings.local.json"]);
     }
 }

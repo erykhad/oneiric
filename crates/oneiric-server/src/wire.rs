@@ -389,7 +389,6 @@ pub(crate) fn providers(claude: &StatusReport) -> ServerMessage {
     }
 }
 
-/// Claude's setup, as the status monitor last checked it.
 /// One folder threads run in, as read for its allow rules: the project
 /// whose root it is (none for the home folder), the folder, and its rules
 /// or why they could not be read.
@@ -422,6 +421,7 @@ pub(crate) fn allow_rules(read: Vec<FolderRules>, mut problems: Vec<String>) -> 
     ServerMessage::AllowRules(WireAllowRules { rules, problems })
 }
 
+/// Claude's setup, as the status monitor last checked it.
 fn provider_status(report: &StatusReport) -> WireProviderStatus {
     let (program, sign_in) = match &report.status {
         None => (WireProgram::Unchecked, WireSignIn::Unknown),

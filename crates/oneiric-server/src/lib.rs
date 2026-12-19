@@ -526,12 +526,16 @@ impl Connection {
                     .find(|(_, held)| held.display().to_string() == folder)
                 {
                     Some((_, folder)) => {
+                        let removing = rule.clone();
                         let removed = tokio::task::spawn_blocking(move || {
-                            oneiric_provider_claude::remove_allow_rule(&folder, &rule)
+                            oneiric_provider_claude::remove_allow_rule(&folder, &removing)
                         })
                         .await;
                         match removed {
-                            Ok(Ok(_)) => Vec::new(),
+                            Ok(Ok(true)) => Vec::new(),
+                            Ok(Ok(false)) => vec![format!(
+                                "{rule} was no longer in that folder's settings, so nothing was removed"
+                            )],
                             Ok(Err(err)) => vec![format!("The rule was not removed: {err}")],
                             Err(err) => vec![format!("The rule was not removed: {err}")],
                         }
@@ -616,8 +620,6 @@ impl Connection {
         }
     }
 
-    /// Send the providers, each with its setup, as they now are; a change
-    /// before this is covered.
     /// Read the allow rules of every folder threads run in and send them,
     /// with `problems` before any reading finds.
     async fn send_allow_rules(&mut self, problems: Vec<String>) -> Result<(), ConnectionError> {
@@ -645,6 +647,8 @@ impl Connection {
         self.send(&message).await
     }
 
+    /// Send the providers, each with its setup, as they now are; a change
+    /// before this is covered.
     async fn send_providers(&mut self) -> Result<(), ConnectionError> {
         let message = self
             .providers

@@ -861,7 +861,7 @@ fn always_allow(request: &Value) -> Option<AlwaysAllow> {
 /// `cargo test *` are commands that start so), a domain for a fetch, or
 /// the tool's name when the rule has no content; each once, joined with
 /// commas. `None` for no rules, or one with no tool.
-pub(crate) fn rules_label(rules: &[Value]) -> Option<String> {
+fn rules_label(rules: &[Value]) -> Option<String> {
     let mut labels: Vec<String> = Vec::new();
     for rule in rules {
         let tool = rule["toolName"].as_str().filter(|t| !t.trim().is_empty())?;
@@ -876,7 +876,7 @@ pub(crate) fn rules_label(rules: &[Value]) -> Option<String> {
 /// What one rule (`tool`, and its content if it has one) covers: the
 /// content without its trailing wildcard (`npm test:*`, `cargo test *`,
 /// `src/**`) or `domain:` prefix, else the tool's name.
-fn rule_label(tool: &str, content: Option<&str>) -> String {
+pub(crate) fn rule_label(tool: &str, content: Option<&str>) -> String {
     let tool = tool.trim();
     let Some(content) = content.map(str::trim).filter(|c| !c.is_empty()) else {
         return tool.to_owned();

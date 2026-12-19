@@ -78,7 +78,7 @@ pub use monitor::{
 };
 pub use oneiric_process::Stopped;
 pub use probe::{ProbeError, UsageProbe, probe_usage};
-pub use rules::{AllowRule, RulesError, allow_rules, local_settings, remove_allow_rule};
+pub use rules::{AllowRule, RulesError, allow_rules, remove_allow_rule};
 pub use run::{
     AUTO_CONTINUE_SETTING, AlwaysAllow, ApprovalAnswer, AskKind, AskedOption, AskedQuestion,
     DENIED_MESSAGE, GivenAnswer, KEEP_PLANNING, Launch, Launcher, NO_PREFERENCE, Outcome,

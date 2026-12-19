@@ -155,4 +155,9 @@ not grouped by project, each rule naming its project (board 36).
   at a temporary one; `oneiricd` uses the user's.
 - Whether a running `claude` takes a removed rule back at once, or only
   when it is started again, is not recorded; the list says only that the
-  rule is out of the file.
+  rule is out of the file. A rule already gone is said to be, not taken
+  for a removal.
+- Claude and oneiric both write that file, with no lock between them: a
+  rule Claude saves in the instant between a removal's read and its
+  write is lost, and a `settings.local.json` that is a link is replaced
+  by a plain file. Both are rare enough to leave until they are seen.

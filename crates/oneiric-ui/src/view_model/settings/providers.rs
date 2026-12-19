@@ -82,7 +82,7 @@ pub struct AllowRuleRow {
 
 /// The heading and words of the list of rules.
 pub const ALLOW_RULES_TITLE: &str = "Always allowed";
-const ALLOW_RULES_INTRO: &str = "What Claude does without asking, added with Always allow on an approval. Claude keeps each rule in its project’s .claude/settings.local.json, which claude in a terminal uses too.";
+const ALLOW_RULES_INTRO: &str = "What Claude does without asking: the rules Always allow on an approval had it save, and any added by hand. Claude keeps each in its project’s .claude/settings.local.json, which claude in a terminal uses too.";
 const ALLOW_RULES_EMPTY: &str = "Nothing yet. Always allow on an approval adds Claude’s rule here.";
 const ALLOW_RULES_NOTE: &str =
     "Allow rules from the projects oneiric knows. Remove takes the rule out of that file.";

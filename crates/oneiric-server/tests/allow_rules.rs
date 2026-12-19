@@ -133,6 +133,18 @@ async fn the_rules_of_every_project_and_the_home_folder_are_listed_and_one_can_g
             "outputStyle": "Explanatory",
         })
     );
+    // Gone already: the reply says nothing was removed.
+    client
+        .remove_allow_rule(&folder, "Bash(pnpm add:*)")
+        .await
+        .unwrap();
+    let again = next_rules(&mut client).await;
+    assert_eq!(again.rules, after.rules);
+    assert!(
+        again.problems.len() == 1 && again.problems[0].contains("no longer"),
+        "{:?}",
+        again.problems
+    );
 }
 
 /// The daemon edits only the folders threads run in, whatever a client
