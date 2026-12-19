@@ -42,6 +42,7 @@ use oneiric_protocol::{
 };
 
 use self::submissions::{Pending, Submissions};
+use super::transcript::{Row as TranscriptRow, TranscriptModel};
 use super::usage::UsageMeter;
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, composer_ready};
 
@@ -50,6 +51,7 @@ pub const MESSAGE_PLACEHOLDER: &str = "Message";
 
 mod approvals;
 mod fixtures;
+pub use self::fixtures::CONVERSATION_FIXTURES;
 mod queue;
 mod sidebar;
 mod status;
@@ -379,6 +381,8 @@ pub struct WorkspaceModel {
     /// The time the sidebar's ages are worked out at, in milliseconds since
     /// the Unix epoch, as the view last said ([`Self::set_now`]).
     now_ms: u64,
+    /// The conversation of the thread the daemon is asked to follow.
+    transcript: TranscriptModel,
 }
 
 impl Default for WorkspaceModel {
@@ -404,6 +408,7 @@ impl Default for WorkspaceModel {
             machine: None,
             usage: None,
             now_ms: 0,
+            transcript: TranscriptModel::default(),
         }
     }
 }
@@ -434,6 +439,48 @@ impl WorkspaceModel {
             Selection::Thread(id) => Some(id),
             Selection::Draft(_) => None,
         }
+    }
+
+    /// The selected thread's conversation.
+    pub fn transcript(&self) -> &TranscriptModel {
+        &self.transcript
+    }
+
+    pub fn transcript_mut(&mut self) -> &mut TranscriptModel {
+        &mut self.transcript
+    }
+
+    /// Follow the selected thread's conversation, if it is not followed
+    /// yet: what was shown goes, and the thread to ask the daemon to
+    /// follow (`None`: none) is returned. `None` when nothing changed.
+    pub fn follow_selected(&mut self) -> Option<Option<ThreadId>> {
+        let selected = self.selected_thread();
+        if self.transcript.thread_id() == selected {
+            return None;
+        }
+        self.transcript.show(selected);
+        Some(selected)
+    }
+
+    /// The selected thread's conversation, as rows, as of the time the
+    /// view last gave ([`Self::set_now`]).
+    pub fn transcript_rows(&self) -> Vec<TranscriptRow> {
+        let waiting = self
+            .selected_thread()
+            .and_then(|id| self.thread(id))
+            .filter(|thread| {
+                matches!(
+                    thread.status,
+                    WireThreadStatus::NeedsApproval | WireThreadStatus::WaitingForUsageLimit { .. }
+                )
+            })
+            .and_then(|thread| RowStatus::of(thread.status, self.now_ms));
+        self.transcript.rows(
+            self.now_ms,
+            waiting
+                .as_ref()
+                .map(|status| (status.label.as_str(), status.tone)),
+        )
     }
 
     pub fn status(&self) -> &ConnectionStatus {

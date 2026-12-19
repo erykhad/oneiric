@@ -259,3 +259,630 @@ fn fixture_machine() -> WireMachine {
         host: "ADA-DESKTOP".into(),
     }
 }
+
+/// The conversation fixtures the gallery renders, one per scenario the
+/// design canvas's Conversation page draws.
+pub const CONVERSATION_FIXTURES: [&str; 14] = [
+    "conversation-empty",
+    "conversation-history",
+    "conversation-streaming",
+    "conversation-streaming-text",
+    "conversation-tools",
+    "conversation-approval",
+    "conversation-denied",
+    "conversation-queue",
+    "conversation-limit-wait",
+    "conversation-limited",
+    "conversation-error",
+    "conversation-interrupted",
+    "conversation-background",
+    "conversation-offline",
+];
+
+mod conversation {
+    use oneiric_protocol::transcript::{
+        WireApprovalOutcome, WireEntry, WireFileChange, WireStreaming, WireTaskStatus,
+        WireToolCall, WireToolKind, WireToolStatus, WireTurn, WireTurnEnding, WireTurnHeader,
+        WireTurnOutcome,
+    };
+
+    pub(super) const MIN: u64 = 60_000;
+
+    pub(super) fn turn(
+        number: u64,
+        prompt: Option<&str>,
+        started_at_ms: u64,
+        ended: Option<(WireTurnOutcome, u64)>,
+        entries: Vec<WireEntry>,
+    ) -> WireTurn {
+        WireTurn {
+            header: WireTurnHeader {
+                turn: number,
+                prompt: prompt.map(str::to_owned),
+                started_at_ms,
+                ending: ended.map(|(outcome, length)| WireTurnEnding {
+                    outcome,
+                    ended_at_ms: started_at_ms + length,
+                    usage: None,
+                }),
+            },
+            entries,
+        }
+    }
+
+    pub(super) fn text(text: &str) -> WireEntry {
+        WireEntry::Text { text: text.into() }
+    }
+
+    pub(super) fn thought(seconds: u64) -> WireEntry {
+        WireEntry::Thinking {
+            text: None,
+            duration_ms: Some(seconds * 1_000),
+        }
+    }
+
+    pub(super) fn tool(
+        kind: WireToolKind,
+        target: &str,
+        status: Option<WireToolStatus>,
+        output: Option<&str>,
+    ) -> WireEntry {
+        WireEntry::Tool(WireToolCall {
+            id: format!("toolu-{target}"),
+            tool: match kind {
+                WireToolKind::Read => "Read",
+                WireToolKind::Edit => "Edit",
+                WireToolKind::Write => "Write",
+                WireToolKind::Search => "Grep",
+                WireToolKind::Command => "Bash",
+                WireToolKind::Fetch => "WebFetch",
+                WireToolKind::Agent => "Agent",
+                WireToolKind::Plan => "TodoWrite",
+                WireToolKind::Other => "mcp__docs__search",
+            }
+            .into(),
+            tool_kind: kind,
+            target: target.into(),
+            change: None,
+            status,
+            output: output.map(str::to_owned),
+            background: false,
+        })
+    }
+
+    pub(super) fn edit(target: &str, removed: &str, added: &str) -> WireEntry {
+        let lines = |text: &str| u32::try_from(text.lines().count()).unwrap_or(0);
+        WireEntry::Tool(WireToolCall {
+            id: format!("toolu-edit-{target}"),
+            tool: "Edit".into(),
+            tool_kind: WireToolKind::Edit,
+            target: target.into(),
+            change: Some(WireFileChange {
+                removed: removed.into(),
+                added: added.into(),
+                lines_removed: lines(removed),
+                lines_added: lines(added),
+            }),
+            status: Some(WireToolStatus::Succeeded),
+            output: None,
+            background: false,
+        })
+    }
+
+    pub(super) fn background_agent(target: &str) -> WireEntry {
+        let WireEntry::Tool(mut call) = tool(
+            WireToolKind::Agent,
+            target,
+            Some(WireToolStatus::Succeeded),
+            None,
+        ) else {
+            unreachable!("tool() makes a tool entry")
+        };
+        call.background = true;
+        WireEntry::Tool(call)
+    }
+
+    pub(super) fn answered(subject: &str, outcome: WireApprovalOutcome) -> WireEntry {
+        WireEntry::Approval {
+            request_id: "r0".into(),
+            tool: "Bash".into(),
+            subject: subject.into(),
+            outcome: Some(outcome),
+        }
+    }
+
+    pub(super) fn task_ended(description: &str) -> WireEntry {
+        WireEntry::TaskEnded {
+            description: Some(description.into()),
+            status: WireTaskStatus::Completed,
+            summary: None,
+        }
+    }
+
+    pub(super) fn streamed(thinking: bool, text: &str) -> WireStreaming {
+        WireStreaming {
+            thinking,
+            text: text.into(),
+        }
+    }
+}
+
+impl WorkspaceModel {
+    /// The selected thread's conversation in one of the scenarios of
+    /// [`CONVERSATION_FIXTURES`], for the gallery and tests; `None` for a
+    /// name that is not one.
+    pub fn fixture_conversation(name: &str) -> Option<Self> {
+        use conversation::*;
+        use oneiric_protocol::transcript::{
+            WireApprovalOutcome, WireEntry, WireToolKind as Kind, WireToolStatus as Status,
+            WireTurnOutcome as Outcome,
+        };
+
+        let now = unix_now_ms();
+        let ago = |minutes: u64| now.saturating_sub(minutes * MIN);
+        let ok = Some(Status::Succeeded);
+        let limit_resets = now + (2 * 60 + 14) * MIN + 30_000;
+        let rate_limit = "Rate-limit /api/export: 10 requests per minute per org.";
+        let mut status = WireThreadStatus::Idle;
+        let mut queue = Vec::new();
+        let mut approvals = Vec::new();
+        let mut earlier = None;
+        let mut streaming = None;
+        let mut offline = false;
+        let turns = match name {
+            "conversation-empty" => Vec::new(),
+            "conversation-history" => {
+                earlier = Some(40);
+                vec![
+                    turn(
+                        5,
+                        Some("Add a CSV export endpoint for org reports."),
+                        ago(26 * 60),
+                        Some((Outcome::Completed, 291_000)),
+                        vec![
+                            tool(Kind::Read, "src/server/routes/export.ts", ok, None),
+                            edit(
+                                "src/server/routes/export.ts",
+                                "router.get('/export', handleExport)",
+                                "router.get('/export', requireOrg, streamCsv)\nrouter.get('/export/:id', requireOrg, handleExport)",
+                            ),
+                            tool(Kind::Command, "pnpm vitest export", ok, Some("✓ 12 passed")),
+                            text(
+                                "The export endpoint streams CSV now, so large orgs no longer time out. Rows are written as they are read, and memory stays flat.",
+                            ),
+                        ],
+                    ),
+                    turn(
+                        6,
+                        Some(
+                            "Good. Next: rate-limit /api/export to 10 requests per minute per org.",
+                        ),
+                        ago(25 * 60),
+                        Some((Outcome::Completed, 52_000)),
+                        vec![text(
+                            "Before I start: should the counts be shared across instances (Redis) or kept per instance in memory?",
+                        )],
+                    ),
+                    turn(
+                        7,
+                        Some("Shared. Use Redis; it is already in the stack for sessions."),
+                        ago(6),
+                        Some((Outcome::Completed, 372_000)),
+                        vec![
+                            thought(8),
+                            tool(Kind::Read, "src/server/redis.ts", ok, None),
+                            edit(
+                                "src/server/middleware/rateLimit.ts",
+                                "",
+                                "import Redis from 'ioredis'\nimport type { RequestHandler } from 'express'\n\nconst redis = new Redis(process.env.REDIS_URL)",
+                            ),
+                            text(
+                                "The limiter keys on the org from the auth middleware and keeps its counts in Redis under the minute's window, so the limit holds across instances.",
+                            ),
+                        ],
+                    ),
+                ]
+            }
+            "conversation-streaming" => {
+                status = WireThreadStatus::Running;
+                streaming = Some((
+                    1,
+                    streamed(
+                        true,
+                        "CI runs the suite with NODE_ENV=test and a fresh Redis; locally I have a warm one. The failing assertion is the 11th request getting 200, so the window key may differ between the two…",
+                    ),
+                ));
+                vec![turn(
+                    1,
+                    Some("Why does the export test pass locally but fail on CI?"),
+                    now - 24_000,
+                    None,
+                    Vec::new(),
+                )]
+            }
+            "conversation-streaming-text" => {
+                status = WireThreadStatus::Running;
+                streaming = Some((
+                    1,
+                    streamed(
+                        false,
+                        "The window key comes from new Date().getMinutes(), which is local time, while the test freezes the clock in UTC. On CI the two agree; on your machine the frozen minute and the key's minute can fall in different windows, so the 11th request",
+                    ),
+                ));
+                vec![turn(
+                    1,
+                    Some("Why does the export test pass locally but fail on CI?"),
+                    now - 41_000,
+                    None,
+                    vec![
+                        thought(17),
+                        tool(
+                            Kind::Read,
+                            "src/server/middleware/rateLimit.test.ts",
+                            ok,
+                            None,
+                        ),
+                        tool(Kind::Search, "useFakeTimers", ok, Some("3 matches")),
+                    ],
+                )]
+            }
+            "conversation-tools" => vec![turn(
+                1,
+                Some("Wire the limiter into /api/export and run the tests and the linter."),
+                ago(3),
+                Some((Outcome::Completed, 108_000)),
+                vec![
+                    tool(
+                        Kind::Read,
+                        "src/server/routes/export.ts",
+                        ok,
+                        Some("export const router = Router()"),
+                    ),
+                    tool(
+                        Kind::Search,
+                        "requireOrg",
+                        ok,
+                        Some("src/server/auth.ts\nsrc/server/routes/export.ts"),
+                    ),
+                    edit(
+                        "src/server/routes/export.ts",
+                        "router.get('/export', requireOrg, handleExport)",
+                        "import { rateLimit } from '../middleware/rateLimit'\nrouter.get('/export', requireOrg, rateLimit({ limit: 10 }), handleExport)",
+                    ),
+                    tool(
+                        Kind::Command,
+                        "pnpm vitest rateLimit",
+                        ok,
+                        Some(
+                            " RUN  v2.1.4 ~/acme-web\n✓ allows 10 requests per window\n✓ returns 429 on the 11th request\n Test Files  1 passed (1)",
+                        ),
+                    ),
+                    tool(
+                        Kind::Command,
+                        "pnpm lint",
+                        Some(Status::Failed),
+                        Some(
+                            "src/server/routes/export.ts\n  3:10  error  'formatRow' is defined but never used  no-unused-vars\n1 problem (1 error, 0 warnings)",
+                        ),
+                    ),
+                    text(
+                        "The tests pass. The linter fails on an unused `formatRow` import in export.ts that was there before my change; I left it alone.",
+                    ),
+                ],
+            )],
+            "conversation-approval" => {
+                status = WireThreadStatus::NeedsApproval;
+                approvals.push(WireApproval {
+                    request_id: "r1".into(),
+                    tool: "Bash".into(),
+                    subject: "pnpm add ioredis".into(),
+                    description: Some("Changes package.json, pnpm-lock.yaml".into()),
+                    requested_at_ms: now,
+                });
+                vec![turn(
+                    1,
+                    Some("Switch the limiter to Redis so the counts are shared."),
+                    now - 62_000,
+                    None,
+                    vec![
+                        tool(Kind::Read, "package.json", ok, None),
+                        edit(
+                            "src/server/middleware/rateLimit.ts",
+                            "const counts = new Map()",
+                            "const redis = new Redis(process.env.REDIS_URL)",
+                        ),
+                        text(
+                            "The limiter now talks to Redis. It needs the `ioredis` client, which isn't installed yet.",
+                        ),
+                        WireEntry::Approval {
+                            request_id: "r1".into(),
+                            tool: "Bash".into(),
+                            subject: "pnpm add ioredis".into(),
+                            outcome: None,
+                        },
+                    ],
+                )]
+            }
+            "conversation-denied" => vec![
+                turn(
+                    1,
+                    Some("Add the limiter to the export route."),
+                    ago(26 * 60),
+                    Some((Outcome::Completed, 38_000)),
+                    vec![
+                        WireEntry::Denied {
+                            tool: "Edit".into(),
+                            reason:
+                                "oneiric can't ask for approval yet, so this tool call was denied."
+                                    .into(),
+                        },
+                        text(
+                            "I wasn't allowed to edit export.ts. I would have added the limiter after requireOrg on the export route.",
+                        ),
+                    ],
+                ),
+                turn(
+                    2,
+                    Some("Switch the limiter to Redis so the counts are shared."),
+                    ago(3),
+                    Some((Outcome::Completed, 123_000)),
+                    vec![
+                        tool(Kind::Read, "package.json", ok, None),
+                        answered("pnpm add ioredis", WireApprovalOutcome::Denied),
+                        tool(
+                            Kind::Command,
+                            "pnpm add ioredis",
+                            Some(Status::Denied),
+                            Some("The user declined this change."),
+                        ),
+                        text(
+                            "Understood, no new dependency. I kept the counts in memory instead: each instance counts on its own, so with 3 instances an org can make up to 30 requests a minute.",
+                        ),
+                        edit(
+                            "src/server/middleware/rateLimit.ts",
+                            "const redis = new Redis()",
+                            "const counts = new Map<string, number>()",
+                        ),
+                        tool(
+                            Kind::Command,
+                            "pnpm vitest rateLimit",
+                            ok,
+                            Some("✓ 6 passed"),
+                        ),
+                    ],
+                ),
+            ],
+            "conversation-queue" => {
+                status = WireThreadStatus::Running;
+                queue = vec![
+                    WireQueuedMessage {
+                        message_id: 1,
+                        text: "Also add a test for a burst of 20 requests".into(),
+                        sending: false,
+                    },
+                    WireQueuedMessage {
+                        message_id: 2,
+                        text: "Use the same key format for /api/reports".into(),
+                        sending: false,
+                    },
+                ];
+                vec![turn(
+                    1,
+                    Some(rate_limit),
+                    now - 160_000,
+                    None,
+                    vec![
+                        thought(6),
+                        text(
+                            "Counts go in Redis, keyed by org and minute, so the limit holds across instances.",
+                        ),
+                        edit(
+                            "src/server/middleware/rateLimit.ts",
+                            "",
+                            "export const rateLimit = …",
+                        ),
+                        tool(Kind::Command, "pnpm vitest rateLimit", None, None),
+                    ],
+                )]
+            }
+            "conversation-limit-wait" => {
+                status = WireThreadStatus::WaitingForUsageLimit {
+                    resets_at_ms: Some(limit_resets),
+                };
+                vec![turn(
+                    1,
+                    Some("Add a test for a burst of 20 requests to /api/export."),
+                    ago(4),
+                    None,
+                    vec![
+                        tool(
+                            Kind::Read,
+                            "src/server/middleware/rateLimit.test.ts",
+                            ok,
+                            None,
+                        ),
+                        WireEntry::UsageLimitWait {
+                            resets_at_ms: Some(limit_resets),
+                            over: false,
+                        },
+                    ],
+                )]
+            }
+            "conversation-limited" => {
+                status = WireThreadStatus::UsageLimited {
+                    resets_at_ms: Some(limit_resets),
+                };
+                vec![turn(
+                    1,
+                    Some("Add a test for a burst of 20 requests to /api/export."),
+                    ago(9),
+                    Some((
+                        Outcome::UsageLimited {
+                            resets_at_ms: Some(limit_resets),
+                            message: Some("You've hit your session limit · resets 4:40pm".into()),
+                        },
+                        422_000,
+                    )),
+                    vec![
+                        tool(
+                            Kind::Read,
+                            "src/server/middleware/rateLimit.test.ts",
+                            ok,
+                            None,
+                        ),
+                        edit(
+                            "src/server/middleware/rateLimit.test.ts",
+                            "",
+                            "it('limits a burst of 20 requests', async () => {\n  …\n})",
+                        ),
+                    ],
+                )]
+            }
+            "conversation-error" => {
+                status = WireThreadStatus::Failed;
+                vec![turn(
+                    1,
+                    Some("Mount the limiter on /api/reports too."),
+                    ago(3),
+                    Some((
+                        Outcome::Failed {
+                            message: "claude exited during the turn".into(),
+                            details: vec![
+                                "[ERROR] Stream ended unexpectedly".into(),
+                                "    at Ui1.readStream (cli.js:1882:21)".into(),
+                                "Error: socket hang up (ECONNRESET)".into(),
+                            ],
+                        },
+                        100_000,
+                    )),
+                    vec![
+                        tool(Kind::Read, "src/server/routes/reports.ts", ok, None),
+                        edit(
+                            "src/server/routes/reports.ts",
+                            "router.get('/reports', requireOrg, handleReports)",
+                            "router.get('/reports', requireOrg, rateLimit(), handleReports)",
+                        ),
+                    ],
+                )]
+            }
+            "conversation-interrupted" => vec![
+                turn(
+                    1,
+                    Some("Refactor every route to use the limiter."),
+                    ago(9),
+                    Some((Outcome::Interrupted { by_user: true }, 41_000)),
+                    vec![
+                        tool(Kind::Read, "src/server/routes/index.ts", ok, None),
+                        edit(
+                            "src/server/routes/export.ts",
+                            "handleExport",
+                            "rateLimit(), handleExport",
+                        ),
+                        tool(
+                            Kind::Edit,
+                            "src/server/routes/reports.ts",
+                            Some(Status::Stopped),
+                            None,
+                        ),
+                    ],
+                ),
+                turn(
+                    2,
+                    Some("Only the export and reports routes, please."),
+                    ago(7),
+                    Some((Outcome::Interrupted { by_user: false }, 130_000)),
+                    vec![
+                        edit(
+                            "src/server/routes/reports.ts",
+                            "handleReports",
+                            "rateLimit(), handleReports",
+                        ),
+                        tool(Kind::Command, "pnpm vitest", None, None),
+                    ],
+                ),
+            ],
+            "conversation-background" => vec![
+                turn(
+                    1,
+                    Some(
+                        "Count the files in the project in the background, then tell me how many there are.",
+                    ),
+                    ago(2),
+                    Some((Outcome::Completed, 4_000)),
+                    vec![
+                        background_agent("Count project files"),
+                        text(
+                            "The file-count agent is running in the background. I'll reply once it reports back.",
+                        ),
+                    ],
+                ),
+                turn(
+                    2,
+                    None,
+                    ago(1),
+                    Some((Outcome::Completed, 3_000)),
+                    vec![
+                        task_ended("Count project files"),
+                        text(
+                            "The project has 214 files: 180 under src, 31 tests and 3 config files at the root.",
+                        ),
+                    ],
+                ),
+            ],
+            "conversation-offline" => {
+                offline = true;
+                status = WireThreadStatus::Running;
+                vec![turn(
+                    1,
+                    Some(rate_limit),
+                    now - 190_000,
+                    None,
+                    vec![
+                        edit(
+                            "src/server/middleware/rateLimit.ts",
+                            "",
+                            "export const rateLimit = …",
+                        ),
+                        tool(
+                            Kind::Command,
+                            "pnpm vitest rateLimit",
+                            ok,
+                            Some("✓ 6 passed"),
+                        ),
+                        text(
+                            "The limiter is in place and its tests pass. Next I'll mount it on the export route.",
+                        ),
+                    ],
+                )]
+            }
+            _ => return None,
+        };
+        let mut model = Self::fixture_with_projects();
+        let thread_id = ThreadId::new(4);
+        model.upsert_thread(&WireThread {
+            thread_id,
+            project_id: Some(ProjectId::new(1)),
+            title: "Rate-limit /api/export".into(),
+            created_at_ms: minutes_ago(30),
+            archived_at_ms: None,
+            status,
+            approvals,
+            queue,
+            queue_paused: false,
+        });
+        model.set_now(now);
+        model.select_thread(thread_id);
+        model.follow_selected();
+        let transcript = model.transcript_mut();
+        transcript.page(thread_id, None, 100, turns, earlier);
+        if let Some((turn, streaming)) = streaming {
+            transcript.streaming(thread_id, turn, Some(streaming));
+        }
+        if offline {
+            model.set_status(crate::view_model::ConnectionStatus::Disconnected(
+                "oneiricd did not answer within 5 s".into(),
+            ));
+        }
+        Some(model)
+    }
+}

@@ -1,7 +1,9 @@
 //! Plain data the views render. No GPUI types, so tests need no window.
 //!
 //! [`WorkspaceModel`] is the window's state: the daemon's projects and
-//! threads, what is selected, and what became of this UI's commands. The
+//! threads, what is selected, the selected thread's conversation
+//! ([`transcript::TranscriptModel`]), and what became of this UI's
+//! commands. The
 //! rest of this module is what it is made of and what views share.
 
 mod menu_bar;
@@ -13,9 +15,12 @@ pub use workspace::{
     Group, NEW_THREAD_LABEL, NO_PROJECT, PaletteThread, ProjectRow, Restore, RightTab, RowMenu,
     RowStatus, Selection, SidebarBody, SidebarEntry, Target, ThreadRow, WorkspaceModel,
 };
-pub use workspace::{MESSAGE_PLACEHOLDER, QUEUE_PLACEHOLDER, QueueEntry, QueueList};
+pub use workspace::{
+    CONVERSATION_FIXTURES, MESSAGE_PLACEHOLDER, QUEUE_PLACEHOLDER, QueueEntry, QueueList,
+};
 
 pub mod settings;
+pub mod transcript;
 pub mod usage;
 
 use oneiric_protocol::ThreadId;

@@ -33,9 +33,10 @@
 //!   deletes it, after a dialog that says what goes and what stays
 //!   ([`crate::view_model::DeletePrompt`]), as Del ([`Delete`]) does for
 //!   the selected thread.
-//! - Centre: the selected thread, with the composer that sends it a
-//!   message at the bottom (no transcript yet) and, over it, a card for
-//!   each tool call its agent asks to run, with Deny and Allow
+//! - Centre: the selected thread's conversation (`conversation`: its
+//!   turns as rows in a virtualized list, the newest at the bottom), with
+//!   the composer that sends it a message at the bottom and, over it, a
+//!   card for each tool call its agent asks to run, with Deny and Allow
 //!   ([`crate::components::Approval`]), or a draft of a new thread with
 //!   the composer that creates it, under no header (the title bar names
 //!   it); a notice at its top while the daemon is out of reach or a
@@ -49,13 +50,15 @@
 //!   back; the problem the notice names, in its tone; and the button that
 //!   shows or hides the right pane.
 
+mod conversation;
 pub mod settings;
 use gpui::{
     Action, Anchor, AnyElement, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding, Keystroke, Menu,
-    MenuItem, OsAction, OwnedMenu, OwnedMenuItem, ParentElement, PathPromptOptions, Pixels, Render,
-    Role, SharedString, Size, StatefulInteractiveElement as _, Styled, Subscription, Task,
-    WeakEntity, Window, actions, div, prelude::FluentBuilder as _, px, size,
+    FocusHandle, Focusable, FollowMode, InteractiveElement as _, IntoElement, KeyBinding,
+    Keystroke, ListAlignment, ListState, Menu, MenuItem, OsAction, OwnedMenu, OwnedMenuItem,
+    ParentElement, PathPromptOptions, Pixels, Render, Role, SharedString, Size,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, WeakEntity, Window, actions, div,
+    prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::command::{Command, CommandGroup, CommandItem, CommandState};
@@ -69,6 +72,7 @@ use gpui_component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_component::{
     Icon, IconName, Sizable as _, VirtualListScrollHandle, WindowExt as _, v_virtual_list,
 };
+use oneiric_protocol::transcript::{TranscriptChange, WireStreaming, WireTurn};
 use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
     ProjectId, ThreadId, WireApprovalDecision, WireCommand, WireMachine, WireProject, WireThread,
@@ -86,6 +90,7 @@ use crate::theme::{
     ActiveColors as _, Color, ControlSize, HEADING_WEIGHT, IconSize, Radius, RowHeight,
     StyledTypography as _, TextSize,
 };
+use crate::view_model::transcript::Row as TranscriptRow;
 use crate::view_model::{
     Center, CommandOutcome, ConnectionStatus, DELETE_THREAD_LABEL, DeletePrompt, EDIT_MENU,
     FullScreenToggle, Group, MESSAGE_PLACEHOLDER, MenuBar, NEW_THREAD_LABEL, QueueList, Restore,
@@ -106,6 +111,10 @@ pub enum WorkspaceEvent {
         id: SubmissionId,
         command: WireCommand,
     },
+    /// Ask the daemon for the page of `thread_id`'s turns before
+    /// `before`: the conversation is scrolled to its earliest row. It
+    /// arrives through [`WorkspaceView::transcript_page`].
+    ReadTranscript { thread_id: ThreadId, before: u64 },
 }
 
 actions!(
@@ -454,6 +463,13 @@ pub struct WorkspaceView {
     /// The sidebar's and the rest's widths, so the title bar's part over
     /// the sidebar is as wide as the sidebar.
     panes: Entity<ResizableState>,
+    /// The conversation's list: where it is scrolled, and its rows'
+    /// heights.
+    conversation: ListState,
+    /// The rows the list was last told of ([`Self::sync_conversation`]).
+    conversation_rows: Vec<TranscriptRow>,
+    /// The thread those rows are of.
+    conversation_thread: Option<ThreadId>,
 }
 
 /// The title bar's open menu ([`MenuBar::open`]): the popup that shows its
@@ -527,6 +543,13 @@ impl WorkspaceView {
             menu_bar: MenuBar::default(),
             app_menu: None,
             panes: cx.new(|_| ResizableState::default()),
+            conversation: {
+                let list = ListState::new(0, ListAlignment::Top, conversation::OVERDRAW);
+                list.set_follow_mode(FollowMode::Tail);
+                list
+            },
+            conversation_rows: Vec::new(),
+            conversation_thread: None,
             _ticks: cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(AGE_TICK).await;
@@ -597,7 +620,65 @@ impl WorkspaceView {
     }
 
     pub fn set_status(&mut self, status: ConnectionStatus, cx: &mut Context<Self>) {
+        if matches!(status, ConnectionStatus::Disconnected(_)) {
+            self.model.transcript_mut().disconnected();
+        }
         self.model.set_status(status);
+        cx.notify();
+    }
+
+    /// Follow the selected thread's conversation if it is not followed
+    /// yet; the thread to ask the daemon to follow (`None`: none), or
+    /// `None` when nothing changed. See
+    /// [`WorkspaceModel::follow_selected`].
+    pub fn follow_selected(&mut self, cx: &mut Context<Self>) -> Option<Option<ThreadId>> {
+        let followed = self.model.follow_selected();
+        if followed.is_some() {
+            cx.notify();
+        }
+        followed
+    }
+
+    /// A page of a thread's turns came (see
+    /// [`crate::view_model::transcript::TranscriptModel::page`]).
+    pub fn transcript_page(
+        &mut self,
+        thread_id: ThreadId,
+        before: Option<u64>,
+        seq: u64,
+        turns: Vec<WireTurn>,
+        earlier: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .transcript_mut()
+            .page(thread_id, before, seq, turns, earlier);
+        cx.notify();
+    }
+
+    /// The event at `seq` changed a turn of a thread.
+    pub fn transcript_changed(
+        &mut self,
+        thread_id: ThreadId,
+        seq: u64,
+        change: TranscriptChange,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.transcript_mut().changed(thread_id, seq, change);
+        cx.notify();
+    }
+
+    /// What a thread's agent is writing now.
+    pub fn transcript_streaming(
+        &mut self,
+        thread_id: ThreadId,
+        turn: u64,
+        streaming: Option<WireStreaming>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .transcript_mut()
+            .streaming(thread_id, turn, streaming);
         cx.notify();
     }
 
@@ -1296,7 +1377,7 @@ impl WorkspaceView {
         )
     }
 
-    fn render_center(&self, window: &Window, cx: &mut Context<Self>) -> Pane {
+    fn render_center(&mut self, window: &Window, cx: &mut Context<Self>) -> Pane {
         let notice = self.model.banner().map(|banner| {
             div().flex_none().px_5().pt_3().child(Notice::new(
                 Tag::new(
@@ -1313,7 +1394,7 @@ impl WorkspaceView {
         match self.model.center() {
             Center::Thread { .. } => Pane::new()
                 .body(div().children(notice))
-                .body(div().flex_1())
+                .body(self.render_conversation(cx))
                 .body(
                     // The design's composer, at the foot of the
                     // conversation, as wide as the draft's, with what the

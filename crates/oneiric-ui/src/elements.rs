@@ -133,6 +133,15 @@ pub mod selector {
     pub const QUEUE_LIST: &str = "queue-list";
     pub const CLEAR_QUEUE_BUTTON: &str = "clear-queue-button";
 
+    /// The selected thread's conversation, a virtualized list.
+    pub const CONVERSATION: &str = "conversation";
+
+    /// A conversation row that opens and closes (a tool call with output,
+    /// a thought with text), by its turn and its index in the turn.
+    pub fn conversation_toggle(turn: u64, index: u32) -> String {
+        format!("conversation-toggle-{turn}-{index}")
+    }
+
     pub fn queued_message(id: u64) -> String {
         format!("queued-message-{id}")
     }

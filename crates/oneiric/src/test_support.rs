@@ -19,7 +19,7 @@ use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size}
 use gpui_component::Root;
 use oneiric_client::{Client, Incoming, Resume};
 use oneiric_protocol::{ServerMessage, WireThread};
-use oneiric_server::test_support::{FakeUsage, TestDaemon};
+use oneiric_server::test_support::{FakeClaude, FakeUsage, TestDaemon};
 use oneiric_ui::view_model::ConnectionStatus;
 use oneiric_ui::views::WorkspaceView;
 
@@ -45,6 +45,14 @@ impl Daemon {
     pub fn start_with_usage(usage: FakeUsage) -> Self {
         let runtime = Self::runtime();
         let daemon = runtime.block_on(TestDaemon::start_with_usage(usage));
+        Self { runtime, daemon }
+    }
+
+    /// A daemon on disk whose threads run `claude`, a fake that plays
+    /// recordings (never the real `claude`).
+    pub fn start_with_claude(claude: FakeClaude) -> Self {
+        let runtime = Self::runtime();
+        let daemon = runtime.block_on(TestDaemon::start_on_disk_with_claude(claude));
         Self { runtime, daemon }
     }
 
