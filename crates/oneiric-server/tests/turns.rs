@@ -598,3 +598,107 @@ async fn a_claude_that_cannot_start_fails_the_turn_instead_of_leaving_it_running
         "{ends:?}"
     );
 }
+
+/// Archiving a thread that runs a turn hides it at once and clears its
+/// queue; the turn goes on (here until it is stopped), and the thread is
+/// fully archived when it ends.
+#[tokio::test]
+async fn archiving_a_running_thread_hides_it_at_once_and_its_turn_goes_on() {
+    let claude = FakeClaude::playing([Recorded::new("synthetic", "steer", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(&mut client, message(id, SLEEP)).await;
+    until_status(&mut client, id, WireThreadStatus::Running).await;
+    send(&mut client, message(id, "Reply with exactly the word: two")).await;
+    let archive = WireCommand::ArchiveThread { thread_id: id };
+    assert_eq!(send(&mut client, archive).await, Reply::Accepted);
+    let row = daemon_row(&daemon, id).await;
+    assert!(row.archived_at_ms.is_some());
+    assert_eq!(row.queue, []);
+    assert_eq!(row.status, WireThreadStatus::Running);
+    let refused = send(&mut client, message(id, "more")).await;
+    assert!(
+        matches!(&refused, Reply::Rejected(reason) if reason.contains("finishing its turn")),
+        "{refused:?}"
+    );
+
+    let stop = WireCommand::StopTurn { thread_id: id };
+    assert_eq!(send(&mut client, stop).await, Reply::Accepted);
+    until_logged(&daemon, |events| !turn_ends(events).is_empty()).await;
+    let row = daemon_row(&daemon, id).await;
+    assert!(row.archived_at_ms.is_some());
+    assert_eq!(row.status, WireThreadStatus::Idle);
+    let events = daemon.events();
+    assert_eq!(turn_texts(&events), [Some(SLEEP.into())]);
+    assert_eq!(turn_ends(&events), [(TurnOutcome::Interrupted, None)]);
+}
+
+/// Archiving a thread whose turn waits for an approval cancels the
+/// approval (claude is told no) and stops the turn: nobody can answer it.
+#[tokio::test]
+async fn archiving_a_thread_waiting_for_an_approval_stops_its_turn() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "tool-allowed", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(&mut client, message(id, "Write hi to hello.txt")).await;
+    until_asked(&mut client, id).await;
+    let archive = WireCommand::ArchiveThread { thread_id: id };
+    assert_eq!(send(&mut client, archive).await, Reply::Accepted);
+    until_logged(&daemon, |events| !turn_ends(events).is_empty()).await;
+
+    let events = daemon.events();
+    assert_eq!(
+        approvals_resolved(&events),
+        [(WRITE_REQUEST.into(), ApprovalOutcome::Cancelled)]
+    );
+    assert!(events.contains(&Event::TurnStopRequested {
+        thread_id: oneiric_core::ThreadId::new(id.get()),
+        turn: 1,
+    }));
+    let row = daemon_row(&daemon, id).await;
+    assert!(row.archived_at_ms.is_some());
+    assert_eq!(row.approvals, []);
+}
+
+/// Deleting a thread whose turn runs takes its row at once; its claude is
+/// stopped, and nothing it was doing comes back.
+#[tokio::test]
+async fn deleting_a_running_thread_stops_its_claude() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "interrupt", 0)]);
+    let mut daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(&mut client, message(id, SLEEP)).await;
+    until_status(&mut client, id, WireThreadStatus::Running).await;
+    let delete = WireCommand::DeleteThread { thread_id: id };
+    assert_eq!(send(&mut client, delete).await, Reply::Accepted);
+    let removed = async {
+        loop {
+            if let Incoming::Message(ServerMessage::ThreadRemoved { thread_id, .. }) =
+                client.next_message().await.unwrap()
+                && thread_id == id
+            {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), removed)
+        .await
+        .unwrap();
+    // The process is gone without the grace period a running turn gets
+    // at shutdown, and the log ends with the delete.
+    let began = std::time::Instant::now();
+    daemon.restart().await;
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(matches!(
+        daemon.events().last(),
+        Some(Event::ThreadDeleted { .. })
+    ));
+    assert_eq!(claude.launches().len(), 1);
+}

@@ -102,6 +102,8 @@ enum Inbox {
     },
     /// Interrupt turn number `turn`, if it is the one running.
     Stop { turn: u64 },
+    /// The thread was deleted: stop the process, reporting nothing more.
+    End,
 }
 
 /// A turn handed to a thread's process.
@@ -176,6 +178,7 @@ impl Executor for ClaudeExecutor {
                 Box::pin(async { None })
             }
             Effect::StopTurn { thread_id, turn } => self.stop_turn(*thread_id, *turn),
+            Effect::EndRun { thread_id } => self.end_run(*thread_id),
         }
     }
 }
@@ -202,7 +205,9 @@ impl ClaudeExecutor {
                     return self.start(&mut threads, thread_id, message, options, None, ctx);
                 }
                 // A turn was sent, so a turn comes back.
-                Err(mpsc::error::SendError(Inbox::Answer { .. } | Inbox::Stop { .. })) => {
+                Err(mpsc::error::SendError(
+                    Inbox::Answer { .. } | Inbox::Stop { .. } | Inbox::End,
+                )) => {
                     return Box::pin(async { None });
                 }
             },
@@ -210,6 +215,18 @@ impl ClaudeExecutor {
             None => None,
         };
         self.start(&mut threads, thread_id, message, options, previous, ctx)
+    }
+
+    /// Hand the end of a deleted thread's process to it; with none
+    /// running (or one already stopping), there is nothing to do.
+    fn end_run(&self, thread_id: ThreadId) -> EffectFuture {
+        if let Some(SlotState::Live(inbox)) =
+            self.inner.lock().get(&thread_id).map(|slot| &slot.state)
+        {
+            // Gone already, it needs no telling.
+            let _ = inbox.send(Inbox::End);
+        }
+        Box::pin(async { None })
     }
 
     /// Hand the request to stop turn `turn` to the thread's process. With
@@ -389,6 +406,12 @@ impl Owner {
                             }
                         }
                         Some(Inbox::Stop { turn }) => self.stop_turn(&mut run, turn).await,
+                        Some(Inbox::End) => {
+                            tracing::info!(thread = %self.thread_id, "thread deleted; stopping claude");
+                            self.inner.forget(self.thread_id, self.process);
+                            run.shutdown().await;
+                            return None;
+                        }
                     }
                 }
                 event = run.next_event() => match event {
@@ -791,6 +814,50 @@ mod tests {
             launches[1].resume.as_deref(),
             Some("00000000-0000-0000-0000-000000000003")
         );
+        engine.shutdown().await;
+    }
+
+    /// Deleting a thread whose turn runs stops its claude: the process is
+    /// forgotten (and shut down), with no turn's end reported for it.
+    #[tokio::test]
+    async fn deleting_a_thread_stops_its_claude() {
+        let claude = FakeClaude::playing([Recorded::new("2.1.352", "interrupt", 0)]);
+        let executor = ClaudeExecutor::new(claude);
+        let store = Store::open_in_memory().unwrap();
+        let engine = oneiric_engine::spawn(
+            store,
+            FixedClock(Timestamp::from_millis(1)),
+            executor.clone(),
+        )
+        .unwrap();
+        let thread_id = ThreadId::new(1);
+        engine
+            .execute(Command::CreateThread {
+                title: "t".into(),
+                project_id: None,
+            })
+            .await
+            .unwrap();
+        engine
+            .execute(Command::SendMessage {
+                thread_id,
+                text: "Run this exact Bash command and nothing else: sleep 60".into(),
+            })
+            .await
+            .unwrap();
+        assert!(!executor.inner.lock().is_empty());
+        engine
+            .execute(Command::DeleteThread { thread_id })
+            .await
+            .unwrap();
+        let stopped = async {
+            while !executor.inner.lock().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), stopped)
+            .await
+            .unwrap();
         engine.shutdown().await;
     }
 

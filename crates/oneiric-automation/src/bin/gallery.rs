@@ -34,7 +34,7 @@ use gpui::{
 use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
 use oneiric_protocol::usage::WireUsageStatus;
-use oneiric_protocol::{ProjectId, ThreadId, WireProject};
+use oneiric_protocol::{ProjectId, ThreadId, WireProject, WireThread, WireThreadStatus};
 use oneiric_ui::clock::unix_now_ms;
 use oneiric_ui::view_model::settings::{
     ClientPreferences, SETTINGS_CHANGED, SectionId, SettingsChange, SettingsModel,
@@ -48,7 +48,8 @@ use std::path::PathBuf;
 const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without-threads, workspace-long, workspace-collapsed, \
                           sidebar-collapsed, \
                           thread-selected, thread-running, thread-needs-approval, thread-queued, \
-                          thread-queue-sending, thread-queue-paused, project-renaming, thread-renaming, \
+                          thread-queue-sending, thread-queue-paused, sidebar-archived-finishing, project-renaming, \
+                          thread-renaming, \
                           sidebar-archived, delete-project, delete-thread, command-palette, \
                           composer-in-project, composer-typed, \
                           composer-rejected, composer-not-sent, \
@@ -220,6 +221,21 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
         "thread-queued" => Some((WorkspaceModel::fixture_with_queue(false, false), "")),
         "thread-queue-sending" => Some((WorkspaceModel::fixture_with_queue(true, false), "")),
         "thread-queue-paused" => Some((WorkspaceModel::fixture_with_queue(false, true), "")),
+        "sidebar-archived-finishing" => {
+            let mut model = WorkspaceModel::fixture_with_archived();
+            model.upsert_thread(&WireThread {
+                thread_id: ThreadId::new(3),
+                project_id: None,
+                title: "Draft release notes".into(),
+                created_at_ms: unix_now_ms() - 4 * 60_000,
+                archived_at_ms: Some(1),
+                status: WireThreadStatus::Running,
+                queue: Vec::new(),
+                queue_paused: false,
+                approvals: Vec::new(),
+            });
+            Some((model, ""))
+        }
         "sidebar-archived" => Some((WorkspaceModel::fixture_with_archived(), "")),
         "workspace-usage" | "workspace-usage-limited" => {
             let (percent, status) = match component {

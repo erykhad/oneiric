@@ -523,6 +523,16 @@ mod tests {
             })
             .await
             .unwrap();
+        // The delete asks for the thread's process to end; that effect
+        // finishes with nothing.
+        let end_run = started.recv().await.unwrap();
+        assert_eq!(
+            end_run.effect,
+            Effect::EndRun {
+                thread_id: ThreadId::new(1)
+            }
+        );
+        end_run.finish.send(None).unwrap();
         run.finish.send(Some(end(1))).unwrap();
         engine.shutdown().await;
         assert_eq!(pending(dir.path()), vec![]);

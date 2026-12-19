@@ -125,7 +125,7 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Hide a project, and its threads with it, until it is unarchived. It\ntakes no new threads meanwhile. Archiving what is archived (or\nunarchiving what is not) is accepted and changes nothing.",
+            "description": "Hide a project, and its threads with it, until it is unarchived. It\ntakes no new threads meanwhile. Archiving what is archived (or\nunarchiving what is not) is accepted and changes nothing. Its\nthreads' queues are cleared and their running turns go on, as for\n`archive_thread`.",
             "properties": {
               "project_id": {
                 "$ref": "#/$defs/ProjectId"
@@ -158,7 +158,7 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Hide a thread until it is unarchived; repeating it changes nothing.",
+            "description": "Hide a thread until it is unarchived, at once; repeating it changes\nnothing. Its queue is cleared. A running turn goes on (its row\nstill says `running`, and it takes no messages) and the thread is\nfully archived when the turn ends, unless the turn waits for an\napproval, or asks for one later: nobody can answer it, so the\napproval is cancelled and the turn stopped.",
             "properties": {
               "thread_id": {
                 "$ref": "#/$defs/ThreadId"
@@ -215,7 +215,7 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Delete a thread; deleting it again is accepted and changes nothing.",
+            "description": "Delete a thread; deleting it again is accepted and changes nothing.\nIts agent, if running, is stopped.",
             "properties": {
               "thread_id": {
                 "$ref": "#/$defs/ThreadId"

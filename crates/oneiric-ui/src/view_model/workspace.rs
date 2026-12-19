@@ -760,9 +760,12 @@ impl WorkspaceModel {
     }
 
     /// What the selected thread's composer says while empty: while a turn
-    /// runs, that what is typed is queued (as the design has it).
+    /// runs, that what is typed is queued (as the design has it), unless
+    /// the thread is archived and finishing its turn (it takes no
+    /// messages then).
     pub fn message_placeholder(&self) -> &'static str {
-        if self.selected_running() {
+        let archived = self.selected_thread().is_some_and(|id| self.in_archive(id));
+        if self.selected_running() && !archived {
             QUEUE_PLACEHOLDER
         } else {
             MESSAGE_PLACEHOLDER
@@ -2329,6 +2332,47 @@ mod tests {
         assert_eq!(row_status(&model).unwrap().label, "Limited");
         let model = selected_thread_with(WireThreadStatus::UsageLimited { resets_at_ms: None });
         assert_eq!(row_status(&model).unwrap().label, "Limited");
+    }
+
+    /// A thread archived while its turn runs is in the archive at once,
+    /// saying "Finishing…" there until the turn ends; it takes no
+    /// messages, but can still be stopped.
+    #[test]
+    fn an_archived_thread_whose_turn_still_runs_says_it_is_finishing() {
+        for status in [
+            WireThreadStatus::Running,
+            WireThreadStatus::NeedsApproval,
+            WireThreadStatus::WaitingForUsageLimit { resets_at_ms: None },
+        ] {
+            let mut model = WorkspaceModel::fixture_with_archived();
+            model.upsert_thread(&WireThread {
+                archived_at_ms: Some(1),
+                status,
+                ..thread(3, None, "Draft release notes")
+            });
+            let finishing = model.entries().iter().find_map(|entry| match entry {
+                SidebarEntry::Thread { id, status, .. } if *id == ThreadId::new(3) => {
+                    status.clone()
+                }
+                _ => None,
+            });
+            assert_eq!(
+                finishing,
+                Some(RowStatus {
+                    label: "Finishing…".into(),
+                    tone: Tone::Accent,
+                })
+            );
+            model.select_thread(ThreadId::new(3));
+            assert_eq!(model.message_placeholder(), MESSAGE_PLACEHOLDER);
+            assert!(model.submit_stop().is_some());
+        }
+        // Fully archived: nothing.
+        let model = WorkspaceModel::fixture_with_archived();
+        let idle = model.entries().iter().any(|entry| {
+            matches!(entry, SidebarEntry::Thread { id, status: Some(_), .. } if *id == ThreadId::new(3))
+        });
+        assert!(!idle);
     }
 
     #[test]

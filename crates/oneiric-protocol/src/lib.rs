@@ -237,14 +237,21 @@ pub enum WireCommand {
     },
     /// Hide a project, and its threads with it, until it is unarchived. It
     /// takes no new threads meanwhile. Archiving what is archived (or
-    /// unarchiving what is not) is accepted and changes nothing.
+    /// unarchiving what is not) is accepted and changes nothing. Its
+    /// threads' queues are cleared and their running turns go on, as for
+    /// `archive_thread`.
     ArchiveProject {
         project_id: ProjectId,
     },
     UnarchiveProject {
         project_id: ProjectId,
     },
-    /// Hide a thread until it is unarchived; repeating it changes nothing.
+    /// Hide a thread until it is unarchived, at once; repeating it changes
+    /// nothing. Its queue is cleared. A running turn goes on (its row
+    /// still says `running`, and it takes no messages) and the thread is
+    /// fully archived when the turn ends, unless the turn waits for an
+    /// approval, or asks for one later: nobody can answer it, so the
+    /// approval is cancelled and the turn stopped.
     ArchiveThread {
         thread_id: ThreadId,
     },
@@ -261,6 +268,7 @@ pub enum WireCommand {
         thread_ids: Vec<ThreadId>,
     },
     /// Delete a thread; deleting it again is accepted and changes nothing.
+    /// Its agent, if running, is stopped.
     DeleteThread {
         thread_id: ThreadId,
     },

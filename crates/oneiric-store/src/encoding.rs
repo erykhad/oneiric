@@ -701,6 +701,9 @@ enum StoredEffect {
         thread_id: u64,
         turn: u64,
     },
+    EndRun {
+        thread_id: u64,
+    },
 }
 
 pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error> {
@@ -735,6 +738,9 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
         Effect::StopTurn { thread_id, turn } => StoredEffect::StopTurn {
             thread_id: thread_id.get(),
             turn: *turn,
+        },
+        Effect::EndRun { thread_id } => StoredEffect::EndRun {
+            thread_id: thread_id.get(),
         },
     };
     serde_json::to_string(&stored)
@@ -771,6 +777,9 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
         StoredEffect::StopTurn { thread_id, turn } => Effect::StopTurn {
             thread_id: ThreadId::new(thread_id),
             turn,
+        },
+        StoredEffect::EndRun { thread_id } => Effect::EndRun {
+            thread_id: ThreadId::new(thread_id),
         },
     })
 }
@@ -1178,6 +1187,12 @@ mod tests {
                 },
                 r#"{"type":"stop_turn","thread_id":3,"turn":2}"#,
             ),
+            (
+                Effect::EndRun {
+                    thread_id: ThreadId::new(3),
+                },
+                r#"{"type":"end_run","thread_id":3}"#,
+            ),
         ];
         for (effect, json) in pinned {
             // A new variant fails to compile here: pin its format, and bump
@@ -1185,7 +1200,8 @@ mod tests {
             match effect {
                 Effect::RunTurn { .. }
                 | Effect::AnswerApproval { .. }
-                | Effect::StopTurn { .. } => {}
+                | Effect::StopTurn { .. }
+                | Effect::EndRun { .. } => {}
             }
             assert_eq!(encode_effect(&effect).unwrap(), json);
             assert_eq!(decode_effect(json).unwrap(), effect);

@@ -197,6 +197,24 @@ any other, and its end cancels the approval before the message goes.
 Queued messages are oneiric's: `claude` is never handed a
 message while it runs a turn.
 
+**Deleting and archiving while a turn runs.** Deleting a thread that has
+run a turn also asks for `Effect::EndRun` (for each such thread of a
+deleted project too): the executor hands it to the effect that owns the
+thread's `claude`, which shuts the process down and ends, reporting
+nothing more (with no process running, it does nothing). Anything the
+dying process still reports names a deleted thread and is refused, so it
+changes nothing. Archiving a thread hides it at once (`ThreadArchived`)
+and clears its queue, and so does archiving a project, for each of its
+threads. A running turn goes on: the thread takes no messages meanwhile,
+its turn's end sends nothing more, and it is fully archived then; Stop
+still works, and unarchiving brings it back running. A hidden thread's
+turn must not wait for an answer nobody can see: an approval pending when
+it is hidden, or asked while it is hidden, is cancelled (`ApprovalResolved`
+cancelled, and `Effect::AnswerApproval` tells `claude` no) and the turn is
+stopped (`TurnStopRequested`, `Effect::StopTurn`). All of this is decided
+in the core; the row keeps the turn's own status (`running`), and the
+desktop archive words a thread whose turn still runs as "Finishing…".
+
 **Approvals.** In the supervised mode Claude asks (`can_use_tool`) before
 an edit or a command it does not treat as read-only:
 
@@ -324,7 +342,9 @@ to the reset against the time the view hands the model, or "Needs
 approval" in the warning tone; after a turn that failed, "Failed" in the
 error tone, and after one a usage limit stopped, "Limited · 2h 14m" in
 the warning tone ("Limited" with no reset ahead), until the next turn
-starts; nothing while idle. While the thread's
+starts; nothing while idle. In the archive, a thread whose turn still
+runs (it was archived mid-turn) says "Finishing…" in the accent
+(`RowStatus::in_archive`). While the thread's
 agent waits for an answer, a card for each tool call it asks to run
 (`components::Approval`, the canvas's "Approval" component: the tool
 and its subject in monospace with "Needs approval", then what the agent

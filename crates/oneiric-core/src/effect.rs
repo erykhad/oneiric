@@ -41,6 +41,10 @@ pub enum Effect {
         request_id: String,
         decision: ApprovalDecision,
     },
+    /// Stop the thread's provider process, if one runs, without reporting
+    /// anything more: the thread was deleted. The executor hands it to
+    /// the effect that owns the process, which closes it.
+    EndRun { thread_id: ThreadId },
 }
 
 impl Effect {
@@ -60,6 +64,11 @@ impl Effect {
             // The daemon stopped before the request reached the process,
             // so the process went with it, as above.
             Self::StopTurn { thread_id, .. } => Command::EndInterruptedTurn {
+                thread_id: *thread_id,
+            },
+            // The process went with the daemon; the thread is gone, so
+            // this is refused and changes nothing.
+            Self::EndRun { thread_id } => Command::EndInterruptedTurn {
                 thread_id: *thread_id,
             },
             // An answer that never reached the provider leaves it waiting
@@ -96,6 +105,10 @@ mod tests {
             turn: 1,
         };
         assert_eq!(stop.interrupted(), run.interrupted());
+        let end = Effect::EndRun {
+            thread_id: ThreadId::new(2),
+        };
+        assert_eq!(end.interrupted(), run.interrupted());
     }
 
     #[test]

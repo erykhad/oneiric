@@ -52,7 +52,26 @@ impl RowStatus {
         };
         Some(Self { label, tone })
     }
+
+    /// What a thread listed in the archive says: "Finishing…" while the
+    /// turn it was archived in still runs (the daemon archives it at once
+    /// and lets that turn end; it is fully archived then), else as
+    /// [`RowStatus::of`].
+    pub fn in_archive(status: WireThreadStatus, now_ms: u64) -> Option<Self> {
+        match status {
+            WireThreadStatus::Running
+            | WireThreadStatus::NeedsApproval
+            | WireThreadStatus::WaitingForUsageLimit { .. } => Some(Self {
+                label: FINISHING_LABEL.to_owned(),
+                tone: Tone::Accent,
+            }),
+            _ => Self::of(status, now_ms),
+        }
+    }
 }
+
+/// An archived thread whose turn still runs, in the archive.
+const FINISHING_LABEL: &str = "Finishing…";
 
 /// One row of the left sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,7 +266,11 @@ fn thread_entry(
         title: thread.title.clone(),
         agent: AgentKind::ClaudeCode,
         age: age(thread.created_at_ms, shown.now_ms),
-        status: RowStatus::of(thread.status, shown.now_ms),
+        status: if archived {
+            RowStatus::in_archive(thread.status, shown.now_ms)
+        } else {
+            RowStatus::of(thread.status, shown.now_ms)
+        },
         selected: shown.selection == Selection::Thread(thread.id),
         renaming: shown.renaming == Some(Target::Thread(thread.id)),
         archived,
