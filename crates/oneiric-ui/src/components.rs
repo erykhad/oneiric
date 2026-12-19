@@ -17,8 +17,8 @@
 //!   bar (crust) or a pane's footer.
 //! - [`WindowCaptions`]: Windows' minimize, maximize and close buttons, as
 //!   a window that draws its own title bar shows them.
-//! - [`ListRow`]: a 30px sidebar row: a nested row's marker column (a
-//!   thread), a label (or a field editing it) with a chevron after it on
+//! - [`ListRow`]: a 30px sidebar row: a marker column (a thread's agent
+//!   mark, a project's folder), a label (or a field editing it) with a chevron after it on
 //!   hover (a project), meta, actions (always or on hover), hover and
 //!   selected fills, and a context menu (gpui-component's
 //!   [`ContextMenuExt`]).
@@ -689,7 +689,7 @@ impl RenderOnce for WindowCaptions {
 }
 
 /// A sidebar row, [`ListRow::height`] tall and as wide as the sidebar:
-/// for a nested row a marker column (a thread's agent mark), its label
+/// a marker column (a thread's agent mark, a project's folder), its label
 /// with, right after it, an icon shown on hover (a project's chevron, as
 /// Zed's threads sidebar has it), then meta and actions. With
 /// [`ListRow::detail`] it is two lines (give it [`RowHeight::Thread`]): the
@@ -798,8 +798,9 @@ impl ListRow {
         self
     }
 
-    /// What a nested row shows in its marker column, level with its label:
-    /// the agent's mark.
+    /// What the row shows in its marker column, level with its label: a
+    /// thread's agent mark, or a project's folder, which so sits over its
+    /// threads' marks. A nested row has the column even without one.
     pub fn marker(mut self, marker: impl IntoElement) -> Self {
         self.marker = Some(marker.into_any_element());
         self
@@ -930,7 +931,7 @@ impl RenderOnce for ListRow {
             .flex()
             .when(self.selected, |row| row.bg(selected))
             .when(!self.selected, |row| row.hover(|style| style.bg(hover)))
-            .when(self.nested, |row| {
+            .when(self.nested || self.marker.is_some(), |row| {
                 row.child(
                     div()
                         .flex_none()
