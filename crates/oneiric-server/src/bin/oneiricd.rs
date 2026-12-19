@@ -347,7 +347,10 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
     // The settings for Claude (its path), as what starts a claude reads
     // them at that moment.
     let claude_config = settings.claude_config();
-    let executor = ClaudeExecutor::new(UsersClaude::new(claude_config.clone()));
+    let executor = ClaudeExecutor::with_config(
+        UsersClaude::new(claude_config.clone()),
+        claude_config.clone(),
+    );
     let engine = oneiric_engine::spawn(store, SystemClock, executor).context("starting engine")?;
     let listener = TcpListener::bind(args.listen)
         .await

@@ -28,15 +28,10 @@ use std::pin::Pin;
 use serde_json::{Map, Value, json};
 
 use crate::binary::{Claude, FindError};
-use crate::config::ConfigFeed;
+use crate::config::{ConfigFeed, PermissionMode};
 use crate::message::{Message, SessionState};
 use crate::session::{Closed, ControlError, Session, SpawnError};
 use crate::spawn::SessionOptions;
-
-/// The permission mode every thread starts in: Claude's `default`,
-/// supervised (edits, and commands it does not treat as read-only, ask for
-/// approval; ADR 0008).
-pub const PERMISSION_MODE: &str = "default";
 
 /// What Claude is told when the user denies a tool call.
 pub const DENIED_MESSAGE: &str = "The user denied this tool call.";
@@ -89,11 +84,18 @@ pub struct RunOptions {
     /// Passed as the one `--settings` JSON object (a later slice adds
     /// `autoContinueAtUsageLimit` here). Empty is fine.
     pub settings: Map<String, Value>,
+    /// The model to start with (`--model`); `None`: `claude`'s own
+    /// default.
+    pub model: Option<String>,
+    /// The mode set before the first turn (supervised unless the settings
+    /// choose another; ADR 0008).
+    pub permission_mode: PermissionMode,
 }
 
 impl RunOptions {
     /// The flags after the base ones: partial messages, approvals over the
-    /// control protocol, the settings, and the session to resume.
+    /// control protocol, the settings, the model, the flag the permission
+    /// mode needs (bypass alone has one), and the session to resume.
     pub fn args(&self) -> Vec<OsString> {
         let mut args: Vec<OsString> = [
             "--include-partial-messages",
@@ -104,6 +106,13 @@ impl RunOptions {
         .map(OsString::from)
         .into();
         args.push(Value::Object(self.settings.clone()).to_string().into());
+        if let Some(model) = &self.model {
+            args.push("--model".into());
+            args.push(model.into());
+        }
+        if let Some(flag) = self.permission_mode.launch_flag() {
+            args.push(flag.into());
+        }
         if let Some(session) = &self.resume {
             args.push("--resume".into());
             args.push(session.into());
@@ -556,11 +565,13 @@ impl Run {
             },
         )
         .await?;
-        Self::begin(session).await
+        Self::begin(session, options.permission_mode).await
     }
 
-    /// `initialize`, then set the permission mode, before any turn.
-    pub(crate) async fn begin(session: Session) -> Result<Self, StartError> {
+    /// `initialize`, then set the permission mode, before any turn. A mode
+    /// `claude` refuses (`auto` where it is not offered, say) fails the
+    /// start with its reason; nothing falls back to another mode.
+    pub(crate) async fn begin(session: Session, mode: PermissionMode) -> Result<Self, StartError> {
         let control = |error| StartError::Control {
             error,
             stderr: session.stderr_tail(),
@@ -568,10 +579,11 @@ impl Run {
         let initialized = session.initialize().await.map_err(control)?;
         tracing::debug!(
             mode = ?initialized.current_permission_mode,
+            wanted = mode.as_str(),
             "claude initialized; setting the thread's permission mode"
         );
         session
-            .request(json!({"subtype": "set_permission_mode", "mode": PERMISSION_MODE}))
+            .request(json!({"subtype": "set_permission_mode", "mode": mode.as_str()}))
             .await
             .map_err(control)?;
         Ok(Self {
@@ -1107,6 +1119,74 @@ mod tests {
     }
 
     #[test]
+    fn a_model_is_passed_and_only_bypass_adds_its_launch_flag() {
+        let with = |model: Option<&str>, permission_mode| RunOptions {
+            model: model.map(str::to_owned),
+            permission_mode,
+            ..RunOptions::default()
+        };
+        let args = |options: RunOptions| -> Vec<String> {
+            options
+                .args()
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let flag = "--allow-dangerously-skip-permissions";
+        let opus = args(with(Some("opus"), PermissionMode::Default));
+        let at = opus.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(opus[at + 1], "opus");
+        assert!(!opus.contains(&flag.to_owned()));
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Plan,
+            PermissionMode::Auto,
+            PermissionMode::DontAsk,
+        ] {
+            let args = args(with(None, mode));
+            assert!(!args.contains(&flag.to_owned()), "{mode:?}");
+            assert!(!args.contains(&"--model".to_owned()), "{mode:?}");
+        }
+        let bypass = args(with(None, PermissionMode::BypassPermissions));
+        assert_eq!(bypass.iter().filter(|a| *a == flag).count(), 1);
+    }
+
+    /// The run sets the mode the options name, and nothing else: one
+    /// `claude` refuses fails the start, with no fallback.
+    #[tokio::test]
+    async fn a_run_sets_the_mode_it_is_given() {
+        for mode in [
+            PermissionMode::AcceptEdits,
+            PermissionMode::BypassPermissions,
+        ] {
+            let (session_end, mut claude) = crate::transport::Transport::pair();
+            let fake = async move {
+                let mut asked = Vec::new();
+                for _ in 0..2 {
+                    let line: Value =
+                        serde_json::from_str(&claude.incoming.recv().await.unwrap()).unwrap();
+                    asked.push(line["request"].clone());
+                    let id = line["request_id"].clone();
+                    let response = json!({"subtype": "success", "request_id": id, "response": {}});
+                    claude
+                        .outgoing
+                        .send(json!({"type": "control_response", "response": response}).to_string())
+                        .unwrap();
+                }
+                (asked, claude)
+            };
+            let (started, (asked, _claude)) =
+                tokio::join!(Run::begin(Session::over(session_end), mode), fake);
+            assert!(started.is_ok());
+            assert_eq!(
+                asked[1],
+                json!({"subtype": "set_permission_mode", "mode": mode.as_str()})
+            );
+        }
+    }
+
+    #[test]
     fn a_run_asks_for_partial_messages_approvals_over_stdio_one_settings_object_and_its_session() {
         let mut settings = Map::new();
         settings.insert("autoContinueAtUsageLimit".into(), json!(true));
@@ -1114,6 +1194,7 @@ mod tests {
             cwd: None,
             resume: Some("s-1".into()),
             settings,
+            ..RunOptions::default()
         };
         assert_eq!(
             options.args(),
@@ -1170,7 +1251,9 @@ mod tests {
     async fn a_run_sets_supervised_mode_and_writes_a_turn_as_the_sdk_does() {
         let steps = with_permission_mode(replay::load(VERSION, "plain-turn", 0));
         let (transport, player) = replay::play(steps);
-        let mut run = Run::begin(Session::over(transport)).await.unwrap();
+        let mut run = Run::begin(Session::over(transport), PermissionMode::Default)
+            .await
+            .unwrap();
         run.send("Reply with exactly the word: hello").unwrap();
         let events = until_idle(&mut run).await;
         assert!(matches!(
@@ -1205,7 +1288,9 @@ mod tests {
     async fn answering(steps: Vec<Step>, answer: ApprovalAnswer) -> (Vec<RunEvent>, Report) {
         let prompt = prompt_of(&steps);
         let (transport, player) = replay::play(steps);
-        let mut run = Run::begin(Session::over(transport)).await.unwrap();
+        let mut run = Run::begin(Session::over(transport), PermissionMode::Default)
+            .await
+            .unwrap();
         run.send(&prompt).unwrap();
         let mut events = Vec::new();
         while let Some(event) = run.next_event().await {
@@ -1251,7 +1336,9 @@ mod tests {
     #[tokio::test]
     async fn a_run_interrupts_its_turn() {
         let (transport, _player) = replay::play_leniently(replay::load(VERSION, "interrupt", 0));
-        let mut run = Run::begin(Session::over(transport)).await.unwrap();
+        let mut run = Run::begin(Session::over(transport), PermissionMode::Default)
+            .await
+            .unwrap();
         run.send("Run this exact Bash command and nothing else: sleep 60")
             .unwrap();
         // Until claude reports the tool running.
@@ -1265,7 +1352,9 @@ mod tests {
     #[tokio::test]
     async fn a_resumed_run_goes_on_in_the_same_session() {
         let (transport, player) = replay::play_leniently(replay::load(VERSION, "resume", 1));
-        let mut run = Run::begin(Session::over(transport)).await.unwrap();
+        let mut run = Run::begin(Session::over(transport), PermissionMode::Default)
+            .await
+            .unwrap();
         run.send("What was the code word? Reply with only the word.")
             .unwrap();
         let events = until_idle(&mut run).await;
@@ -1310,7 +1399,10 @@ mod tests {
             }
             claude
         };
-        let (started, _claude) = tokio::join!(Run::begin(Session::over(session_end)), fake);
+        let (started, _claude) = tokio::join!(
+            Run::begin(Session::over(session_end), PermissionMode::Default),
+            fake
+        );
         assert!(matches!(
             started,
             Err(StartError::Control {
@@ -1328,13 +1420,14 @@ mod tests {
         let absent = dir.path().join("no-claude.exe");
         let wrapper = dir.path().join("claude.cmd");
         std::fs::write(&wrapper, "").unwrap();
-        let (settings, config) =
-            tokio::sync::watch::channel(crate::ClaudeConfig { path: Some(absent) });
+        let (settings, config) = tokio::sync::watch::channel(crate::ClaudeConfig {
+            path: Some(absent),
+            ..crate::ClaudeConfig::default()
+        });
         let launcher = UsersClaude::new(config);
         let options = || RunOptions {
             cwd: Some(dir.path().to_owned()),
-            resume: None,
-            settings: Map::new(),
+            ..RunOptions::default()
         };
         let err = launcher.launch(options()).await.unwrap_err();
         assert!(
@@ -1344,6 +1437,7 @@ mod tests {
         settings
             .send(crate::ClaudeConfig {
                 path: Some(wrapper.clone()),
+                ..crate::ClaudeConfig::default()
             })
             .unwrap();
         let err = launcher.launch(options()).await.unwrap_err();

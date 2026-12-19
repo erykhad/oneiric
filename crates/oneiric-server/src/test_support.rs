@@ -22,8 +22,8 @@ use oneiric_engine::{Clock, EngineHandle, NoExecutor};
 use oneiric_protocol::settings::SettingOverride;
 pub use oneiric_provider_claude::testing::{FakeClaude, Recorded};
 pub use oneiric_provider_claude::{
-    ClaudeConfig, ClaudeStatus, FindError, FoundBy, PlanUsage, PlanWindow, Program, SignIn,
-    Version, VersionError, VersionStatus, WindowStatus,
+    ClaudeConfig, ClaudeStatus, FindError, FoundBy, ModelInfo, PermissionMode, PlanUsage,
+    PlanWindow, Program, SignIn, Version, VersionError, VersionStatus, WindowStatus,
 };
 use oneiric_provider_claude::{
     MonitorOptions, StatusFeed, StatusOptions, StatusSource, UsageFeed, UsageSource,
@@ -102,6 +102,7 @@ impl FakeStatus {
                 explicit: None,
             },
             sign_in: SignIn::Unknown,
+            models: Vec::new(),
         })
     }
 
@@ -270,7 +271,9 @@ impl TestDaemon {
     /// what was resumed).
     pub async fn start_on_disk_with_claude(claude: FakeClaude) -> Self {
         let mut daemon = Self::start_on_disk().await;
-        daemon.executor = Some(crate::ClaudeExecutor::new(claude));
+        // Threads start with the model and mode its settings file gives.
+        let config = crate::DaemonSettings::of(&daemon.settings).claude_config();
+        daemon.executor = Some(crate::ClaudeExecutor::with_config(claude, config));
         // Started again on the same log with the executor in place.
         daemon.restart().await;
         daemon

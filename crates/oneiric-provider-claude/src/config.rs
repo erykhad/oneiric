@@ -14,6 +14,53 @@ pub struct ClaudeConfig {
     /// Where `claude` is, instead of looking for it on `PATH` and in
     /// `~/.local/bin` ([`crate::Claude::find`]).
     pub path: Option<PathBuf>,
+    /// The model a thread's `claude` starts with (`--model`); `None`:
+    /// `claude`'s own default.
+    pub model: Option<String>,
+    /// The permission mode a thread's `claude` is set to before its first
+    /// turn.
+    pub permission_mode: PermissionMode,
+}
+
+/// Claude's permission modes (ADR 0008), by the names `claude` takes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PermissionMode {
+    /// Supervised: edits, and commands `claude` does not treat as
+    /// read-only, ask for approval.
+    #[default]
+    Default,
+    AcceptEdits,
+    Plan,
+    Auto,
+    DontAsk,
+    /// Every tool call runs without asking. `claude` takes it only when
+    /// started with [`PermissionMode::launch_flag`].
+    BypassPermissions,
+}
+
+impl PermissionMode {
+    /// What `set_permission_mode` takes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "acceptEdits",
+            Self::Plan => "plan",
+            Self::Auto => "auto",
+            Self::DontAsk => "dontAsk",
+            Self::BypassPermissions => "bypassPermissions",
+        }
+    }
+
+    /// The flag `claude` must be started with to be set to this mode, if
+    /// any: only bypass needs one (the Agent SDK's
+    /// `allowDangerouslySkipPermissions`), and it is passed for nothing
+    /// else.
+    pub fn launch_flag(self) -> Option<&'static str> {
+        match self {
+            Self::BypassPermissions => Some("--allow-dangerously-skip-permissions"),
+            _ => None,
+        }
+    }
 }
 
 /// The settings for Claude as they change.

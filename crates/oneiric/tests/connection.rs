@@ -420,6 +420,7 @@ async fn claudes_setup_arrives_and_check_again_checks_it_again() {
             version: Ok(VersionStatus::Tested(Version::new(2, 1, 352))),
         },
         sign_in: SignIn::Plan("Claude Pro".into()),
+        models: Vec::new(),
     });
     connection.commands.check_providers().unwrap();
     let again = loop {

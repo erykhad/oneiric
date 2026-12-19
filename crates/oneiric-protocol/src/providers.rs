@@ -27,6 +27,22 @@ pub struct WireProviderStatus {
     pub program: WireProgram,
     /// What the program says about its sign-in.
     pub sign_in: WireSignIn,
+    /// The models the program offers, in its order; empty when it was not
+    /// asked (not found, too old, or not checked yet).
+    #[serde(default)]
+    pub models: Vec<WireModel>,
+}
+
+/// A model a provider's program offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireModel {
+    /// The name the program takes for it (`opus`), which the model
+    /// setting holds.
+    pub value: String,
+    /// What the program calls it, for people (`Opus`).
+    pub label: String,
+    /// What the program says about it (`Opus 5.5 · For complex work`).
+    pub description: Option<String>,
 }
 
 /// Where the provider's program is, or why there is none to run.

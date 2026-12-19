@@ -16,6 +16,7 @@
 //!             settings-providers-launcher, settings-providers-no-plan,
 //!             settings-providers-checking, settings-providers-disconnected,
 //!             settings-providers-ask-failed, settings-providers-version-unknown,
+//!             settings-providers-defaults, settings-providers-bypass,
 //!             workspace-usage, workspace-usage-limited,
 //!             tokens, usage-meter, approval
 //! ```
@@ -65,6 +66,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           settings-providers-launcher, settings-providers-no-plan, \
                           settings-providers-checking, settings-providers-disconnected, \
                           settings-providers-ask-failed, settings-providers-version-unknown, \
+                          settings-providers-defaults, settings-providers-bypass, \
                           workspace-usage, workspace-usage-limited, tokens, usage-meter, approval";
 
 /// A stateless preview function (`preview` in a component's module).
@@ -192,16 +194,36 @@ fn settings_fixture(component: &str) -> Option<SettingsModel> {
 /// its setup as the daemon would have checked it.
 fn providers_fixture(component: &str) -> Option<SettingsModel> {
     use oneiric_protocol::providers::{
-        WireFoundBy, WireMissing, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
+        WireFoundBy, WireMissing, WireModel, WireProgram, WireProviderStatus, WireSignIn,
+        WireVersion,
     };
+    use oneiric_protocol::settings::{ClaudePermissionMode, ClaudeSettings};
     use oneiric_protocol::usage::WireProvider;
 
-    let status = |program, sign_in| WireProviderStatus {
-        provider: WireProvider::Claude,
-        checking: false,
-        checked_at_ms: Some(1),
-        program,
-        sign_in,
+    // The models 2.1.352 lists, when it was asked.
+    let status = |program, sign_in| {
+        let asked =
+            matches!(program, WireProgram::Found { .. }) && !matches!(sign_in, WireSignIn::Unknown);
+        let models = [
+            ("default", "Default (recommended)"),
+            ("opus", "Opus"),
+            ("fable", "Fable"),
+            ("sonnet", "Sonnet"),
+            ("haiku", "Haiku"),
+        ]
+        .map(|(value, label)| WireModel {
+            value: value.into(),
+            label: label.into(),
+            description: None,
+        });
+        WireProviderStatus {
+            provider: WireProvider::Claude,
+            checking: false,
+            checked_at_ms: Some(1),
+            program,
+            sign_in,
+            models: if asked { models.into() } else { Vec::new() },
+        }
     };
     let found = |path: &str, found_by, version| WireProgram::Found {
         path: path.into(),
@@ -328,6 +350,24 @@ fn providers_fixture(component: &str) -> Option<SettingsModel> {
                 WireSignIn::Unknown,
             ),
         )),
+        "settings-providers-defaults" | "settings-providers-bypass" => {
+            let permission_mode = if component == "settings-providers-bypass" {
+                ClaudePermissionMode::BypassPermissions
+            } else {
+                ClaudePermissionMode::AcceptEdits
+            };
+            Some(SettingsModel::fixture_with_claude(
+                ClaudeSettings {
+                    path: None,
+                    model: Some("opus".into()),
+                    permission_mode,
+                },
+                Some(status(
+                    found(installed, WireFoundBy::InstallFolder, tested()),
+                    pro(),
+                )),
+            ))
+        }
         "settings-providers-disconnected" => {
             let mut model = SettingsModel::default();
             model.set_status(ConnectionStatus::Disconnected("connection refused".into()));

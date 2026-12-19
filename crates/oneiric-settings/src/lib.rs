@@ -496,7 +496,15 @@ mod tests {
 
     #[test]
     fn the_settings_the_file_sets_are_listed() {
-        assert_eq!(setting_keys(), ["log.level", "providers.claude.path"]);
+        assert_eq!(
+            setting_keys(),
+            [
+                "log.level",
+                "providers.claude.model",
+                "providers.claude.path",
+                "providers.claude.permissionMode",
+            ]
+        );
         assert_eq!(
             parse(r#"{ "log": { "level": "info" } }"#).set_in_file,
             ["log.level"]

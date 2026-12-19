@@ -18,12 +18,12 @@ use std::time::Duration;
 use oneiric_client::{Client, Incoming, Resume};
 use oneiric_protocol::ServerMessage;
 use oneiric_protocol::providers::{
-    WireFoundBy, WireMissing, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
+    WireFoundBy, WireMissing, WireModel, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
 };
 use oneiric_protocol::usage::WireProvider;
 use oneiric_server::test_support::{
-    ClaudeConfig, ClaudeStatus, FakeStatus, FindError, FoundBy, Program, SignIn, TestDaemon,
-    Version, VersionStatus,
+    ClaudeConfig, ClaudeStatus, FakeStatus, FindError, FoundBy, ModelInfo, Program, SignIn,
+    TestDaemon, Version, VersionStatus,
 };
 
 fn ready(plan: &str) -> ClaudeStatus {
@@ -34,6 +34,11 @@ fn ready(plan: &str) -> ClaudeStatus {
             version: Ok(VersionStatus::Tested(Version::new(2, 1, 352))),
         },
         sign_in: SignIn::Plan(plan.into()),
+        models: vec![ModelInfo {
+            value: "opus".into(),
+            display_name: "Opus".into(),
+            description: Some("Opus 5.5 · For complex work".into()),
+        }],
     }
 }
 
@@ -100,6 +105,15 @@ async fn a_watching_client_gets_claudes_setup_as_checked() {
             plan: "Claude Pro".into(),
         }
     );
+    // The models claude offers come with it, as it names them.
+    assert_eq!(
+        status.models,
+        [WireModel {
+            value: "opus".into(),
+            label: "Opus".into(),
+            description: Some("Opus 5.5 · For complex work".into()),
+        }]
+    );
     assert_eq!(fake.checks(), [ClaudeConfig::default()]);
 }
 
@@ -111,6 +125,7 @@ async fn checking_again_reports_what_changed() {
             explicit: None,
         },
         sign_in: SignIn::Unknown,
+        models: Vec::new(),
     });
     let daemon = TestDaemon::start_with_provider_status(fake.clone()).await;
     let mut client = watching(&daemon).await;
@@ -161,6 +176,7 @@ async fn a_path_in_the_settings_is_checked_at_once() {
             ClaudeConfig::default(),
             ClaudeConfig {
                 path: Some(PathBuf::from("D:/tools/claude.exe")),
+                ..ClaudeConfig::default()
             },
         ]
     );

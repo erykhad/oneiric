@@ -125,10 +125,20 @@ A thread runs turns on its provider, Claude, one at a time (ADR 0008):
 3. The run spawns `claude` with the base flags plus
    `--include-partial-messages --permission-prompt-tool stdio`, one
    `--settings` JSON object (empty for now; a later slice adds
-   `autoContinueAtUsageLimit` to it) and `--resume <session id>` when
-   there is one, then sends `initialize` and `set_permission_mode
-   default` (supervised) before writing the message. A `claude` that
-   cannot start fails the turn, with why.
+   `autoContinueAtUsageLimit` to it), `--model <name>` when the settings
+   choose one (`providers.claude.model`), `--allow-dangerously-skip-permissions`
+   only when the settings choose the bypass mode, and `--resume <session
+   id>` when there is one, then sends `initialize` and
+   `set_permission_mode` with the mode the settings choose
+   (`providers.claude.permissionMode`; `default`, supervised, unless they
+   choose another) before writing the message. The executor
+   (`ClaudeExecutor::with_config`) reads both from the daemon's settings
+   as each `claude` starts, so a change applies to the next start, and
+   until threads keep a mode of their own every start (a new thread, or
+   one resumed after it was idle) uses the setting. A `claude` that cannot
+   start fails the turn, with why; a mode it refuses (`auto` where it is
+   not offered) fails the start with its reason and never falls back to
+   another mode.
 4. What `claude` writes becomes `RunEvent`s and then commands, reported
    through the effect: the provider session (`RecordProviderSession`), a
    usage-limit wait (`system/api_retry` with `usage_limit`:
@@ -216,7 +226,12 @@ in the core; the row keeps the turn's own status (`running`), and the
 desktop archive words a thread whose turn still runs as "Finishing…".
 
 **Approvals.** In the supervised mode Claude asks (`can_use_tool`) before
-an edit or a command it does not treat as read-only:
+an edit or a command it does not treat as read-only. Other modes change
+what it asks: `acceptEdits` stops asking for file edits, `dontAsk` denies
+what Claude's own settings do not allow without asking, and
+`bypassPermissions` asks for nothing; `plan` keeps Claude from changing
+anything, and since plans to accept are declined for now, a thread in
+it stays in plan mode:
 
 1. The adapter reports `RunEvent::ApprovalRequested` with what a person
    is shown: the tool (`display_name`), its subject (the input's
@@ -450,9 +465,13 @@ Check again (`check_providers`), or, with no list from the daemon on this
 connection, one muted line saying why (not connected, connecting,
 asking); then Claude's path, shown in a well and
 chosen with the platform's file dialog (Change…), or Reset to look for it
-again. The title, description, scope, choices and whether a
-setting names a program to pick (`x-oneiric-control: program`) come from
-the settings schema (`oneiric_protocol::settings::definitions`); the window
+again; Claude's default model, chosen from the models `claude` offers as
+the daemon's status sends them (Claude's own default unsets it); and the
+default permission mode, Claude's six by their titles, with what the one
+chosen means under the row (bypass's in the warning tone). The title,
+description, scope, choices (each with its title, description and
+`x-oneiric-danger`) and the control a setting takes (`x-oneiric-control`:
+`program`, `model`) come from the settings schema (`oneiric_protocol::settings::definitions`); the window
 only groups settings into sections. `AppView` owns the daemon's settings as an
 `Entity<SettingsModel>`, so the window opens up to date; the view keeps
 only its search text and section. The connection thread sends
