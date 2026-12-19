@@ -30,7 +30,9 @@ use std::time::Duration;
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{SettingStatus, Settings};
-use oneiric_protocol::transcript::{TranscriptChange, WireStreaming, WireTurn};
+use oneiric_protocol::transcript::{
+    TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
+};
 use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
     ProjectId, ServerMessage, ThreadId, WireCommand, WireMachine, WireProject, WireThread,
@@ -113,6 +115,33 @@ pub enum Update {
         turn: u64,
         streaming: Option<WireStreaming>,
     },
+    /// The followed thread's tasks (subagents, background commands).
+    Tasks {
+        thread_id: ThreadId,
+        seq: u64,
+        tasks: Vec<WireTask>,
+    },
+    /// The event at `seq` changed a task of the followed thread.
+    TaskChanged {
+        thread_id: ThreadId,
+        seq: u64,
+        task: WireTask,
+    },
+    /// The followed subagent's conversation.
+    SubagentTranscript {
+        thread_id: ThreadId,
+        task_id: String,
+        seq: u64,
+        prompt: Option<String>,
+        entries: Vec<WireEntry>,
+    },
+    /// The event at `seq` changed an entry of the followed subagent.
+    SubagentChanged {
+        thread_id: ThreadId,
+        task_id: String,
+        seq: u64,
+        entry: WireEntryAt,
+    },
 }
 
 /// What the UI hands to the connection thread.
@@ -124,6 +153,9 @@ enum Submission {
     CheckProviders,
     /// Follow this thread's transcript (or none); kept across reconnects.
     Follow(Option<ThreadId>),
+    /// Follow this subagent (thread and task), or none; kept across
+    /// reconnects.
+    FollowSubagent(Option<(ThreadId, String)>),
     /// Read the page of a thread's turns before `before`.
     ReadTranscript {
         thread_id: ThreadId,
@@ -147,6 +179,7 @@ impl Submission {
             Submission::Setting(id, _) => Some(Origin::Setting(*id)),
             Submission::CheckProviders
             | Submission::Follow(_)
+            | Submission::FollowSubagent(_)
             | Submission::ReadTranscript { .. } => None,
         }
     }
@@ -192,6 +225,13 @@ impl CommandSender {
         let _ = self.submit(Submission::Follow(thread_id));
     }
 
+    /// Follow subagent `task_id` of a thread (`None`: stop): its
+    /// conversation and changes arrive as [`Update::SubagentTranscript`]
+    /// and [`Update::SubagentChanged`], now and after every reconnect.
+    pub fn watch_subagent(&self, subagent: Option<(ThreadId, String)>) {
+        let _ = self.submit(Submission::FollowSubagent(subagent));
+    }
+
     /// Ask for the page of `thread_id`'s turns before `before`; it arrives
     /// as [`Update::TranscriptPage`], if the connection holds.
     pub fn read_transcript(&self, thread_id: ThreadId, before: u64) {
@@ -232,6 +272,14 @@ pub fn start(url: String) -> std::io::Result<Connection> {
     })
 }
 
+/// What the UI follows, followed again on every connection: a thread's
+/// transcript (with its tasks), and a subagent.
+#[derive(Debug, Default)]
+struct Following {
+    thread: Option<ThreadId>,
+    subagent: Option<(ThreadId, String)>,
+}
+
 /// Why the loop stopped serving a connection.
 enum Stop {
     /// The UI is gone (its end of a channel closed): end the thread.
@@ -247,9 +295,9 @@ async fn run(
 ) {
     // First connection loads the whole log; later ones resume where we left off.
     let mut resume = Resume::FromStart;
-    // The thread whose transcript the UI follows, followed again on every
-    // connection.
-    let mut following = None;
+    // The thread whose transcript the UI follows, and the subagent,
+    // followed again on every connection.
+    let mut following = Following::default();
     loop {
         if updates.send(Update::Connecting).is_err() {
             return;
@@ -308,7 +356,7 @@ async fn serve(
     mut client: Client<Origin>,
     resume: &mut Resume,
     commands: &mut UnboundedReceiver<Submission>,
-    following: &mut Option<ThreadId>,
+    following: &mut Following,
     updates: &UnboundedSender<Update>,
 ) -> Stop {
     if let Err(err) = client.watch_settings().await {
@@ -320,8 +368,13 @@ async fn serve(
     if let Err(err) = client.watch_providers().await {
         return Stop::Lost(err.to_string());
     }
-    if following.is_some()
-        && let Err(err) = client.watch_transcript(*following).await
+    if following.thread.is_some()
+        && let Err(err) = client.watch_transcript(following.thread).await
+    {
+        return Stop::Lost(err.to_string());
+    }
+    if let Some((thread_id, task_id)) = following.subagent.clone()
+        && let Err(err) = client.watch_subagent(thread_id, Some(task_id)).await
     {
         return Stop::Lost(err.to_string());
     }
@@ -376,6 +429,25 @@ async fn serve(
                         turn,
                         streaming,
                     })) => Update::TranscriptStreaming { thread_id, turn, streaming },
+                    Ok(Incoming::Message(ServerMessage::Tasks { thread_id, seq, tasks })) => {
+                        Update::Tasks { thread_id, seq, tasks }
+                    }
+                    Ok(Incoming::Message(ServerMessage::TaskChanged { thread_id, seq, task })) => {
+                        Update::TaskChanged { thread_id, seq, task }
+                    }
+                    Ok(Incoming::Message(ServerMessage::SubagentTranscript {
+                        thread_id,
+                        task_id,
+                        seq,
+                        prompt,
+                        entries,
+                    })) => Update::SubagentTranscript { thread_id, task_id, seq, prompt, entries },
+                    Ok(Incoming::Message(ServerMessage::SubagentChanged {
+                        thread_id,
+                        task_id,
+                        seq,
+                        entry,
+                    })) => Update::SubagentChanged { thread_id, task_id, seq, entry },
                     // The daemon is about to close the connection.
                     Ok(Incoming::Message(ServerMessage::Error { message })) => break Stop::Lost(message),
                     // Nothing else is sent once connected.
@@ -396,8 +468,22 @@ async fn serve(
                 let origin = submission.origin();
                 let sent = match submission {
                     Submission::Follow(thread_id) => {
-                        *following = thread_id;
+                        following.thread = thread_id;
                         client.watch_transcript(thread_id).await
+                    }
+                    Submission::FollowSubagent(subagent) => {
+                        // Stopping names the thread followed until now.
+                        let stopped = following.subagent.as_ref().map(|(thread, _)| *thread);
+                        following.subagent.clone_from(&subagent);
+                        match subagent {
+                            Some((thread_id, task_id)) => {
+                                client.watch_subagent(thread_id, Some(task_id)).await
+                            }
+                            None => match stopped {
+                                Some(thread_id) => client.watch_subagent(thread_id, None).await,
+                                None => Ok(()),
+                            },
+                        }
                     }
                     Submission::ReadTranscript { thread_id, before } => {
                         client.read_transcript(thread_id, before).await
@@ -468,7 +554,7 @@ fn outcome(reply: Reply) -> CommandOutcome {
 async fn refusing_commands<T>(
     future: impl Future<Output = T>,
     commands: &mut UnboundedReceiver<Submission>,
-    following: &mut Option<ThreadId>,
+    following: &mut Following,
     updates: &UnboundedSender<Update>,
 ) -> Option<T> {
     tokio::pin!(future);
@@ -476,7 +562,8 @@ async fn refusing_commands<T>(
         tokio::select! {
             output = &mut future => return Some(output),
             command = commands.recv() => match command? {
-                Submission::Follow(thread_id) => *following = thread_id,
+                Submission::Follow(thread_id) => following.thread = thread_id,
+                Submission::FollowSubagent(subagent) => following.subagent = subagent,
                 // An earlier page and a check of the providers are dropped:
                 // the next connection sends the newest page, and the
                 // settings window offers Check again only while connected.

@@ -12,16 +12,18 @@ mod workspace;
 pub use menu_bar::MenuBar;
 pub use workspace::{
     Account, ApprovalCard, Banner, Center, DELETE_THREAD_LABEL, DeletePrompt, FullScreenToggle,
-    Group, NEW_THREAD_LABEL, NO_PROJECT, PaletteThread, ProjectRow, Restore, RightTab, RowMenu,
-    RowStatus, Selection, SidebarBody, SidebarEntry, Target, ThreadRow, WorkspaceModel,
+    Group, NEW_THREAD_LABEL, NO_PROJECT, PaletteThread, ProjectRow, Restore, RightPanel, RightTab,
+    RowMenu, RowStatus, Selection, SidebarBody, SidebarEntry, Target, ThreadRow, WorkspaceModel,
 };
 pub use workspace::{
     CONVERSATION_FIXTURES, MESSAGE_PLACEHOLDER, QUEUE_PLACEHOLDER, QueueEntry, QueueList,
+    SUBAGENTS_FIXTURES,
 };
 
 pub mod auto_resume;
 pub mod cards;
 pub mod settings;
+pub mod subagents;
 pub mod transcript;
 pub mod usage;
 

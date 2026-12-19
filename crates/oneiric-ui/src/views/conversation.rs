@@ -6,11 +6,12 @@
 //! composer.
 //!
 //! The view only draws rows; what each says and what is open comes from
-//! the view-model.
+//! the view-model. The subagents pane draws an open subagent's
+//! conversation with the same rows ([`Conversation::Subagent`]).
 
 use gpui::{
     Anchor, AnyElement, App, Context, FollowMode, InteractiveElement as _, IntoElement, ListOffset,
-    ParentElement, Pixels, Role, StatefulInteractiveElement as _, Styled, div, list,
+    ListState, ParentElement, Pixels, Role, StatefulInteractiveElement as _, Styled, div, list,
     prelude::FluentBuilder as _, px, svg,
 };
 use gpui_component::menu::DropdownMenu as _;
@@ -24,6 +25,7 @@ use crate::theme::{
     ActiveColors as _, Color, ControlSize, IconSize, Radius, StyledTypography as _, TextSize,
 };
 use crate::view_model::auto_resume::AUTO_RESUME_LABEL;
+use crate::view_model::subagents::ASKED_LABEL;
 use crate::view_model::transcript::{
     EMPTY_LABEL, Key, NoticeMenu, RetryButton, Row, Splice, ToolRow, ToolState,
 };
@@ -53,7 +55,40 @@ pub(super) const OVERDRAW: Pixels = px(1000.);
 /// Code" out of oneiric's product and feature names.
 const AGENT_NAME: &str = "Claude";
 
+/// Which conversation a row belongs to: the selected thread's, or the
+/// subagent open in the subagents pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Conversation {
+    Thread,
+    Subagent,
+}
+
+impl Conversation {
+    /// The selector of a row of it that opens and closes.
+    fn toggle_selector(self, key: Key) -> String {
+        match self {
+            Conversation::Thread => selector::conversation_toggle(key.turn, key.index),
+            Conversation::Subagent => selector::subagent_toggle(key.index),
+        }
+    }
+
+    fn text_id(self) -> &'static str {
+        match self {
+            Conversation::Thread => "conversation-text",
+            Conversation::Subagent => "subagent-text",
+        }
+    }
+}
+
 impl WorkspaceView {
+    /// Open the row at `key` of `conversation`, or close it.
+    fn toggle_row(&mut self, conversation: Conversation, key: Key) {
+        match conversation {
+            Conversation::Thread => self.model.transcript_mut().toggle(key),
+            Conversation::Subagent => self.model.subagents_mut().toggle(key),
+        }
+    }
+
     /// Bring the list up to date with the rows the model has now: rows
     /// that changed are measured again, and rows added over the ones in
     /// view keep the view where it was.
@@ -67,25 +102,7 @@ impl WorkspaceView {
             self.conversation.set_follow_mode(FollowMode::Tail);
         }
         let rows = self.model.transcript_rows();
-        if rows == self.conversation_rows {
-            return;
-        }
-        let splice = Splice::between(&self.conversation_rows, &rows);
-        let top = self.conversation.logical_scroll_top();
-        self.conversation
-            .splice(splice.start..splice.old_end, splice.new_count);
-        // Rows added above what is shown (an earlier page): keep showing
-        // the same rows.
-        if !self.conversation.is_following_tail()
-            && top.item_ix >= splice.old_end
-            && splice.old_end > 0
-        {
-            self.conversation.scroll_to(ListOffset {
-                item_ix: top.item_ix.saturating_add_signed(splice.moved()),
-                offset_in_item: top.offset_in_item,
-            });
-        }
-        self.conversation_rows = rows;
+        sync_list(&self.conversation, &mut self.conversation_rows, rows);
     }
 
     /// The conversation's list, or what stands in for it: nothing until
@@ -107,7 +124,9 @@ impl WorkspaceView {
             .child(
                 list(
                     self.conversation.clone(),
-                    cx.processor(|this, index: usize, _window, cx| this.render_row(index, cx)),
+                    cx.processor(|this, index: usize, _window, cx| {
+                        this.render_row(Conversation::Thread, index, cx)
+                    }),
                 )
                 .flex_1()
                 .min_h_0(),
@@ -120,16 +139,26 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    /// Row `index`, centred and as wide as the composer, with the gap the
-    /// design puts over it.
-    fn render_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
-        let Some(row) = self.conversation_rows.get(index).cloned() else {
+    /// Row `index` of `conversation`, with the gap the design puts over
+    /// it: the thread's centred and as wide as the composer, a subagent's
+    /// across the pane.
+    pub(super) fn render_row(
+        &mut self,
+        conversation: Conversation,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rows = match conversation {
+            Conversation::Thread => &self.conversation_rows,
+            Conversation::Subagent => &self.subagent_rows,
+        };
+        let Some(row) = rows.get(index).cloned() else {
             return div().into_any_element();
         };
-        let previous = index
-            .checked_sub(1)
-            .and_then(|i| self.conversation_rows.get(i));
+        let last = index + 1 == rows.len();
+        let previous = index.checked_sub(1).and_then(|i| rows.get(i));
         let gap = match (&row, previous) {
+            (_, None) if conversation == Conversation::Subagent => px(16.),
             (_, None) => px(24.),
             // A message, and what follows a turn, stand apart.
             (Row::User { .. } | Row::Marker { .. }, _) | (_, Some(Row::User { .. })) => TURN_GAP,
@@ -138,7 +167,6 @@ impl WorkspaceView {
             (Row::Output { .. } | Row::Change { .. }, Some(Row::Tool(_))) => px(4.),
             _ => ENTRY_GAP,
         };
-        let last = index + 1 == self.conversation_rows.len();
         let content = match row {
             Row::LoadingEarlier => {
                 if let Some((thread_id, before)) = self.model.transcript_mut().read_earlier() {
@@ -147,20 +175,21 @@ impl WorkspaceView {
                 loading_earlier(cx)
             }
             Row::User { text } => user_message(text, cx),
+            Row::Asked { text } => asked(text, cx),
             Row::AgentHeader {
                 meta,
                 tone,
                 working,
             } => agent_header(meta, tone, working, cx),
-            Row::Text { text } => prose(index, text, cx),
+            Row::Text { text } => prose((conversation.text_id(), index), text, cx),
             Row::Streaming { text } => streaming(text, cx),
             Row::Thinking {
                 key,
                 label,
                 text,
                 open,
-            } => self.thinking(key, label, text, open, cx),
-            Row::Tool(tool) => self.tool_row(tool, cx),
+            } => self.thinking(conversation, key, label, text, open, cx),
+            Row::Tool(tool) => self.tool_row(conversation, tool, cx),
             Row::Output { text, tone, .. } => output(text, tone, cx),
             Row::Change { removed, added, .. } => change(removed, added, cx),
             Row::Marker { text } => marker(text, cx),
@@ -182,21 +211,30 @@ impl WorkspaceView {
                 notice(tone, title, detail, lines, action, cx)
             }
         };
-        div()
-            .w_full()
-            .flex()
-            .justify_center()
-            .px_6()
-            .pt(gap)
-            .when(last, |row| row.pb_5())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .max_w(COMPOSER_MAX_WIDTH)
-                    .child(content),
-            )
-            .into_any_element()
+        match conversation {
+            Conversation::Thread => div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .px_6()
+                .pt(gap)
+                .when(last, |row| row.pb_5())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .max_w(COMPOSER_MAX_WIDTH)
+                        .child(content),
+                )
+                .into_any_element(),
+            Conversation::Subagent => div()
+                .w_full()
+                .px_4()
+                .pt(gap)
+                .when(last, |row| row.pb_4())
+                .child(content)
+                .into_any_element(),
+        }
     }
 
     /// The wait notice's "Auto-resume" button: the thread's choices in a
@@ -240,6 +278,7 @@ impl WorkspaceView {
 
     fn thinking(
         &self,
+        conversation: Conversation,
         key: Key,
         label: String,
         text: Option<String>,
@@ -249,7 +288,7 @@ impl WorkspaceView {
         let colors = cx.colors();
         let opens = text.is_some() && key.index != u32::MAX;
         let head = div()
-            .id(selector::conversation_toggle(key.turn, key.index))
+            .id(conversation.toggle_selector(key))
             .h(px(24.))
             .ml(px(-8.))
             .px_2()
@@ -272,14 +311,14 @@ impl WorkspaceView {
                         colors.color(Color::Muted),
                     ))
                     .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.model.transcript_mut().toggle(key);
+                        this.toggle_row(conversation, key);
                         cx.notify();
                     }))
             })
             .child(label.clone());
         let head = if opens {
             head.tagged(Tag::new(
-                selector::conversation_toggle(key.turn, key.index),
+                conversation.toggle_selector(key),
                 Role::Button,
                 label,
             ))
@@ -305,7 +344,12 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    fn tool_row(&self, tool: ToolRow, cx: &mut Context<Self>) -> AnyElement {
+    fn tool_row(
+        &self,
+        conversation: Conversation,
+        tool: ToolRow,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colors = cx.colors();
         let (icon_path, icon_color) = match tool.state {
             ToolState::Running => (SPINNER_ICON, colors.tone(Tone::Accent)),
@@ -364,7 +408,7 @@ impl WorkspaceView {
         });
         let key = tool.key;
         let row = div()
-            .id(selector::conversation_toggle(key.turn, key.index))
+            .id(conversation.toggle_selector(key))
             .h(TOOL_ROW_HEIGHT)
             .flex()
             .items_center()
@@ -403,13 +447,13 @@ impl WorkspaceView {
                         colors.color(Color::Placeholder),
                     ))
                     .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.model.transcript_mut().toggle(key);
+                        this.toggle_row(conversation, key);
                         cx.notify();
                     }))
             });
         if tool.opens {
             row.tagged(Tag::new(
-                selector::conversation_toggle(key.turn, key.index),
+                conversation.toggle_selector(key),
                 Role::Button,
                 format!("{} {}", tool.verb, tool.target),
             ))
@@ -418,6 +462,25 @@ impl WorkspaceView {
             row.into_any_element()
         }
     }
+}
+
+/// Tell `list` that its rows changed from `shown` to `rows`: those that
+/// changed are measured again, and rows added over the ones in view (an
+/// earlier page) keep the view where it was.
+pub(super) fn sync_list(list: &ListState, shown: &mut Vec<Row>, rows: Vec<Row>) {
+    if rows == *shown {
+        return;
+    }
+    let splice = Splice::between(shown, &rows);
+    let top = list.logical_scroll_top();
+    list.splice(splice.start..splice.old_end, splice.new_count);
+    if !list.is_following_tail() && top.item_ix >= splice.old_end && splice.old_end > 0 {
+        list.scroll_to(ListOffset {
+            item_ix: top.item_ix.saturating_add_signed(splice.moved()),
+            offset_in_item: top.offset_in_item,
+        });
+    }
+    *shown = rows;
 }
 
 fn icon(path: &'static str, size: IconSize, color: gpui::Hsla) -> impl IntoElement {
@@ -470,6 +533,36 @@ fn user_message(text: String, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// What the thread's agent asked a subagent: a label over a bubble at the
+/// left, as the agent's own words are (the user's are at the right).
+pub(super) fn asked(text: String, cx: &App) -> AnyElement {
+    let colors = cx.colors();
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .typography(TextSize::Meta, cx)
+                .text_color(colors.color(Color::Placeholder))
+                .child(ASKED_LABEL),
+        )
+        .child(
+            div()
+                .px_3()
+                .py(px(10.))
+                .rounded_tl(Radius::Bubble.px())
+                .rounded_tr(Radius::Bubble.px())
+                .rounded_br(Radius::Bubble.px())
+                .rounded_bl(Radius::Control.px())
+                .bg(colors.surface_raised)
+                .typography(TextSize::Ui, cx)
+                .text_color(colors.color(Color::Default))
+                .child(text),
+        )
+        .into_any_element()
+}
+
 /// The agent's mark and name, then how long the turn took or what it is
 /// doing now.
 fn agent_header(meta: String, tone: Option<Tone>, working: bool, cx: &App) -> AnyElement {
@@ -499,12 +592,12 @@ fn agent_header(meta: String, tone: Option<Tone>, working: bool, cx: &App) -> An
 }
 
 /// A block of the reply, as Markdown.
-fn prose(index: usize, text: String, cx: &App) -> AnyElement {
+fn prose(id: (&'static str, usize), text: String, cx: &App) -> AnyElement {
     let colors = cx.colors();
     div()
         .typography(TextSize::Prose, cx)
         .text_color(colors.color(Color::Default))
-        .child(TextView::markdown(("conversation-text", index), text))
+        .child(TextView::markdown(id, text))
         .into_any_element()
 }
 

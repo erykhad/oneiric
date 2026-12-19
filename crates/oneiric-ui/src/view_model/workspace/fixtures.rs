@@ -5,7 +5,7 @@ use oneiric_protocol::{
     WireThreadStatus,
 };
 
-use super::WorkspaceModel;
+use super::{RightPanel, WorkspaceModel};
 use crate::clock::unix_now_ms;
 
 /// `minutes` before now, in milliseconds since the Unix epoch, so the
@@ -1183,4 +1183,62 @@ impl WorkspaceModel {
         }
         Some(model)
     }
+
+    /// The subagents pane in each of [`SUBAGENTS_FIXTURES`]' states, over
+    /// a conversation, for the gallery and tests; `None` for a name that
+    /// is not one.
+    pub fn fixture_subagents(name: &str) -> Option<Self> {
+        use crate::view_model::subagents::{fixture_subagent, fixture_tasks};
+        if !SUBAGENTS_FIXTURES.contains(&name) {
+            return None;
+        }
+        let mut model = Self::fixture_conversation("conversation-tools")?;
+        let thread_id = ThreadId::new(4);
+        let now = model.now_ms();
+        let tasks = if name == "subagents-empty" {
+            Vec::new()
+        } else {
+            fixture_tasks(now)
+        };
+        model.subagents_mut().tasks(thread_id, 100, tasks);
+        model.toggle_panel(RightPanel::Subagents);
+        if name == "subagent-open" {
+            let (prompt, entries) = fixture_subagent();
+            let subagents = model.subagents_mut();
+            subagents.open("export");
+            subagents.subagent_transcript(thread_id, "export", 100, Some(prompt), entries);
+        }
+        if name == "subagent-running" {
+            use oneiric_protocol::transcript::{WireEntry, WireToolCall, WireToolKind};
+            let read = WireEntry::Tool(WireToolCall {
+                id: "r2".into(),
+                tool: "Read".into(),
+                tool_kind: WireToolKind::Read,
+                target: "src/server/routes/reports.ts".into(),
+                change: None,
+                status: None,
+                output: None,
+                background: false,
+            });
+            let subagents = model.subagents_mut();
+            subagents.open("reports");
+            subagents.subagent_transcript(
+                thread_id,
+                "reports",
+                100,
+                Some("Check src/server/routes/reports.ts for a missing rate limit.".into()),
+                vec![read],
+            );
+        }
+        Some(model)
+    }
 }
+
+/// The subagents pane's states the gallery renders: its list, a finished
+/// subagent open, a running one open, and a thread with none.
+pub const SUBAGENTS_FIXTURES: [&str; 4] = [
+    "subagents-list",
+    "subagent-open",
+    "subagent-running",
+    "subagents-empty",
+];

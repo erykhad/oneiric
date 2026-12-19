@@ -105,6 +105,10 @@ impl AppView {
                 if let Some(thread_id) = workspace.update(cx, |view, cx| view.follow_selected(cx)) {
                     this.commands.watch_transcript(thread_id);
                 }
+                // And whatever opened a subagent (or closed it).
+                if let Some(subagent) = workspace.update(cx, |view, _| view.follow_subagent()) {
+                    this.commands.watch_subagent(subagent);
+                }
             }),
             // Quitting waits for the last save (within GPUI's shutdown
             // timeout), so a theme chosen just before is kept.
@@ -348,6 +352,37 @@ impl AppView {
                 streaming,
             } => self.workspace.update(cx, |view, cx| {
                 view.transcript_streaming(thread_id, turn, streaming, cx);
+            }),
+            Update::Tasks {
+                thread_id,
+                seq,
+                tasks,
+            } => self
+                .workspace
+                .update(cx, |view, cx| view.tasks(thread_id, seq, tasks, cx)),
+            Update::TaskChanged {
+                thread_id,
+                seq,
+                task,
+            } => self
+                .workspace
+                .update(cx, |view, cx| view.task_changed(thread_id, seq, task, cx)),
+            Update::SubagentTranscript {
+                thread_id,
+                task_id,
+                seq,
+                prompt,
+                entries,
+            } => self.workspace.update(cx, |view, cx| {
+                view.subagent_transcript(thread_id, &task_id, seq, prompt, entries, cx);
+            }),
+            Update::SubagentChanged {
+                thread_id,
+                task_id,
+                seq,
+                entry,
+            } => self.workspace.update(cx, |view, cx| {
+                view.subagent_changed(thread_id, &task_id, seq, entry, cx);
             }),
         }
     }

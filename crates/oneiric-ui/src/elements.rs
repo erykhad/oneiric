@@ -188,6 +188,25 @@ pub mod selector {
         format!("retry-turn-{turn}")
     }
 
+    /// Shows or hides the subagents pane, at the end of the status bar.
+    pub const SUBAGENTS_TOGGLE: &str = "subagents-toggle";
+    /// The subagents pane's list of tasks, a virtualized list.
+    pub const SUBAGENTS: &str = "subagents";
+    /// The open subagent's back button, and its conversation.
+    pub const SUBAGENT_BACK: &str = "subagent-back";
+    pub const SUBAGENT_CONVERSATION: &str = "subagent-conversation";
+
+    /// A task's row in the subagents pane, by its id.
+    pub fn subagent(task_id: &str) -> String {
+        format!("subagent-{task_id}")
+    }
+
+    /// A row of the open subagent's conversation that opens and closes, by
+    /// its index.
+    pub fn subagent_toggle(index: u32) -> String {
+        format!("subagent-toggle-{index}")
+    }
+
     pub fn queued_message(id: u64) -> String {
         format!("queued-message-{id}")
     }

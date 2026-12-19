@@ -43,12 +43,18 @@
 //!   command did not go through. A thread's sidebar row says what it is
 //!   doing after its age (running, waiting for a usage limit, needing
 //!   approval), as the design's two-line rows do.
-//! - Right: Changes and History tabs ([`crate::view_model::RightTab`]),
-//!   each saying it has nothing yet, as Zed's empty panels do; after them,
-//!   a button that lets the pane fill the window and a "More" menu.
+//! - Right: one panel at a time ([`crate::view_model::RightPanel`]), as
+//!   Zed's dock shows them. The review: Changes and History tabs
+//!   ([`crate::view_model::RightTab`]), each saying it has nothing yet, as
+//!   Zed's empty panels do; after them, a button that lets the pane fill
+//!   the window and a "More" menu. Or the subagents (`subagents`): the
+//!   selected thread's subagents and background commands, a subagent
+//!   opening to its conversation.
 //! - Status bar: while the sidebar is collapsed, the button that brings it
-//!   back; the problem the notice names, in its tone; and the button that
-//!   shows or hides the right pane.
+//!   back; the problem the notice names, in its tone; and at its end a
+//!   button per panel, the subagents' (with how many run) then the
+//!   review's, each showing its panel or hiding the pane while it shows
+//!   it.
 
 mod cards;
 mod conversation;
@@ -56,6 +62,7 @@ pub mod settings;
 use crate::view_model::auto_resume::{
     self, AUTO_RESUME_HEADING, AUTO_RESUME_LABEL, AutoResumeChoice, AutoResumeOption,
 };
+mod subagents;
 use gpui::{
     Action, Anchor, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
     FocusHandle, Focusable, FollowMode, InteractiveElement as _, IntoElement, KeyBinding,
@@ -76,7 +83,9 @@ use gpui_component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_component::{
     Icon, IconName, Sizable as _, VirtualListScrollHandle, WindowExt as _, v_virtual_list,
 };
-use oneiric_protocol::transcript::{TranscriptChange, WireStreaming, WireTurn};
+use oneiric_protocol::transcript::{
+    TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
+};
 use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
     ProjectId, ThreadId, WireApprovalDecision, WireCommand, WireMachine, WireProject, WireThread,
@@ -99,7 +108,7 @@ use crate::view_model::transcript::Row as TranscriptRow;
 use crate::view_model::{
     Center, CommandOutcome, ConnectionStatus, DELETE_THREAD_LABEL, DeletePrompt, EDIT_MENU,
     FullScreenToggle, Group, MESSAGE_PLACEHOLDER, MenuBar, NEW_THREAD_LABEL, QueueList, Restore,
-    RightTab, RowMenu, SidebarBody, SidebarEntry, SubmissionId, Target, WorkspaceModel,
+    RightPanel, RightTab, RowMenu, SidebarBody, SidebarEntry, SubmissionId, Target, WorkspaceModel,
     composer_ready,
 };
 
@@ -381,7 +390,7 @@ const SEND_HINT: &str = " send";
 /// Icons bundled in `assets/icons` that gpui-component's own names do not
 /// cover.
 const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
-const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
+pub(super) const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
 const ARCHIVE_ICON: &str = "icons/archive.svg";
 const TRASH_ICON: &str = "icons/trash-2.svg";
 const PENCIL_ICON: &str = "icons/pencil.svg";
@@ -389,6 +398,7 @@ const CLOCK_ICON: &str = "icons/clock.svg";
 const FOLDER_PLUS_ICON: &str = "icons/folder-plus.svg";
 const PANEL_LEFT_ICON: &str = "icons/panel-left.svg";
 const PANEL_RIGHT_ICON: &str = "icons/panel-right.svg";
+const SUBAGENTS_ICON: &str = "icons/subagents.svg";
 const SEARCH_ICON: &str = "icons/search.svg";
 const MENU_ICON: &str = "icons/menu.svg";
 /// The title bar's hamburger button, as Zed names its own.
@@ -475,6 +485,11 @@ pub struct WorkspaceView {
     conversation_rows: Vec<TranscriptRow>,
     /// The thread those rows are of.
     conversation_thread: Option<ThreadId>,
+    /// The open subagent's conversation's list, as the conversation's.
+    subagent_list: ListState,
+    subagent_rows: Vec<TranscriptRow>,
+    /// The subagent those rows are of.
+    subagent_shown: Option<(ThreadId, String)>,
 }
 
 /// The title bar's open menu ([`MenuBar::open`]): the popup that shows its
@@ -555,6 +570,13 @@ impl WorkspaceView {
             },
             conversation_rows: Vec::new(),
             conversation_thread: None,
+            subagent_list: {
+                let list = ListState::new(0, ListAlignment::Top, conversation::OVERDRAW);
+                list.set_follow_mode(FollowMode::Tail);
+                list
+            },
+            subagent_rows: Vec::new(),
+            subagent_shown: None,
             _ticks: cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(AGE_TICK).await;
@@ -642,6 +664,69 @@ impl WorkspaceView {
             cx.notify();
         }
         followed
+    }
+
+    /// Follow the subagent open in the subagents pane, if it is not
+    /// followed yet; see [`WorkspaceModel::follow_subagent`].
+    pub fn follow_subagent(&mut self) -> Option<Option<(ThreadId, String)>> {
+        self.model.follow_subagent()
+    }
+
+    /// The followed thread's tasks came.
+    pub fn tasks(
+        &mut self,
+        thread_id: ThreadId,
+        seq: u64,
+        tasks: Vec<WireTask>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.subagents_mut().tasks(thread_id, seq, tasks);
+        cx.notify();
+    }
+
+    /// The event at `seq` changed a task of the followed thread.
+    pub fn task_changed(
+        &mut self,
+        thread_id: ThreadId,
+        seq: u64,
+        task: WireTask,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .subagents_mut()
+            .task_changed(thread_id, seq, task);
+        cx.notify();
+    }
+
+    /// The open subagent's conversation came.
+    pub fn subagent_transcript(
+        &mut self,
+        thread_id: ThreadId,
+        task_id: &str,
+        seq: u64,
+        prompt: Option<String>,
+        entries: Vec<WireEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .subagents_mut()
+            .subagent_transcript(thread_id, task_id, seq, prompt, entries);
+        cx.notify();
+    }
+
+    /// The event at `seq` changed an entry of the open subagent.
+    pub fn subagent_changed(
+        &mut self,
+        thread_id: ThreadId,
+        task_id: &str,
+        seq: u64,
+        entry: WireEntryAt,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .subagents_mut()
+            .subagent_changed(thread_id, task_id, seq, entry);
+        cx.notify();
     }
 
     /// A page of a thread's turns came (see
@@ -1284,7 +1369,8 @@ impl WorkspaceView {
         })
     }
 
-    /// The status bar's button that shows or hides the right pane.
+    /// The status bar's button that shows the right pane's review (or
+    /// hides the pane while it shows it).
     fn right_panel_toggle(&self, cx: &mut Context<Self>) -> IconButton {
         IconButton::new(
             Tag::new(
@@ -1294,8 +1380,31 @@ impl WorkspaceView {
             ),
             Icon::empty().path(PANEL_RIGHT_ICON),
         )
-        .toggle_state(self.model.right_panel_open())
-        .on_click(cx.listener(|this, _, _window, cx| this.toggle_right_panel(cx)))
+        .toggle_state(self.model.shows_panel(RightPanel::Review))
+        .on_click(cx.listener(|this, _, _window, cx| {
+            this.model.toggle_panel(RightPanel::Review);
+            cx.notify();
+        }))
+    }
+
+    /// The status bar's button that shows the subagents pane (or hides
+    /// the pane while it shows it), with how many run.
+    fn subagents_toggle(&self, cx: &mut Context<Self>) -> IconButton {
+        let subagents = self.model.subagents();
+        IconButton::new(
+            Tag::new(
+                selector::SUBAGENTS_TOGGLE,
+                Role::Button,
+                subagents.toggle_label(),
+            ),
+            Icon::empty().path(SUBAGENTS_ICON),
+        )
+        .badge(subagents.badge())
+        .toggle_state(self.model.shows_panel(RightPanel::Subagents))
+        .on_click(cx.listener(|this, _, _window, cx| {
+            this.model.toggle_panel(RightPanel::Subagents);
+            cx.notify();
+        }))
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Pane {
@@ -1552,7 +1661,10 @@ impl WorkspaceView {
     /// The right pane: its tabs, Changes and History, each saying it has
     /// nothing yet, as Zed's empty panels do, until the daemon sends what
     /// belongs there.
-    fn render_right(&self, cx: &mut Context<Self>) -> Pane {
+    fn render_right(&mut self, cx: &mut Context<Self>) -> Pane {
+        if self.model.right_panel() == RightPanel::Subagents {
+            return self.render_subagents(cx);
+        }
         let open = self.model.right_tab();
         let tabs = RightTab::ALL
             .into_iter()
@@ -1641,7 +1753,8 @@ impl WorkspaceView {
             Some(meter) => bar.end(UsageIndicator::new(meter)),
             None => bar,
         };
-        bar.end(self.right_panel_toggle(cx))
+        bar.end(self.subagents_toggle(cx))
+            .end(self.right_panel_toggle(cx))
     }
 
     /// Open the command palette over the window: the threads not archived

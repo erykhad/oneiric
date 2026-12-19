@@ -44,6 +44,7 @@ use oneiric_protocol::{
 use self::submissions::{Pending, Submissions};
 use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
 use super::cards::PendingAsk;
+use super::subagents::SubagentsModel;
 use super::transcript::{Actions, Row as TranscriptRow, TranscriptModel};
 use super::usage::UsageMeter;
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, composer_ready};
@@ -53,7 +54,7 @@ pub const MESSAGE_PLACEHOLDER: &str = "Message";
 
 mod approvals;
 mod fixtures;
-pub use self::fixtures::CONVERSATION_FIXTURES;
+pub use self::fixtures::{CONVERSATION_FIXTURES, SUBAGENTS_FIXTURES};
 mod queue;
 mod sidebar;
 mod status;
@@ -195,6 +196,16 @@ pub enum Center {
         project: String,
         root: Option<String>,
     },
+}
+
+/// What the right pane shows, as Zed's dock shows one panel at a time:
+/// the review (Changes and History) or the subagents. Each has a button
+/// at the status bar's end that shows it, or hides the pane while it is
+/// shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RightPanel {
+    Review,
+    Subagents,
 }
 
 /// The right pane's tabs: a thread's changes, and its history.
@@ -372,6 +383,8 @@ pub struct WorkspaceModel {
     sidebar_width: Option<f32>,
     /// Whether the right pane is shown.
     right_panel_open: bool,
+    /// What the right pane shows.
+    right_panel: RightPanel,
     /// The right pane's open tab.
     right_tab: RightTab,
     /// The right pane fills the window, the sidebar and centre hidden.
@@ -393,6 +406,10 @@ pub struct WorkspaceModel {
     now_ms: u64,
     /// The conversation of the thread the daemon is asked to follow.
     transcript: TranscriptModel,
+    /// That thread's subagents and background commands.
+    subagents: SubagentsModel,
+    /// The subagent the daemon was last asked to follow.
+    subagent_followed: Option<(ThreadId, String)>,
 }
 
 impl Default for WorkspaceModel {
@@ -409,6 +426,7 @@ impl Default for WorkspaceModel {
             sidebar_open: true,
             sidebar_width: None,
             right_panel_open: true,
+            right_panel: RightPanel::Review,
             right_tab: RightTab::Changes,
             right_panel_full_screen: false,
             entries: Vec::new(),
@@ -420,6 +438,8 @@ impl Default for WorkspaceModel {
             auto_resume_setting: None,
             now_ms: 0,
             transcript: TranscriptModel::default(),
+            subagents: SubagentsModel::default(),
+            subagent_followed: None,
         }
     }
 }
@@ -470,7 +490,29 @@ impl WorkspaceModel {
             return None;
         }
         self.transcript.show(selected);
+        self.subagents.show(selected);
         Some(selected)
+    }
+
+    /// The selected thread's subagents and background commands.
+    pub fn subagents(&self) -> &SubagentsModel {
+        &self.subagents
+    }
+
+    pub fn subagents_mut(&mut self) -> &mut SubagentsModel {
+        &mut self.subagents
+    }
+
+    /// Follow the subagent open in the subagents pane, if it is not
+    /// followed yet: the thread and task to ask the daemon to follow
+    /// (`None`: none) is returned. `None` when nothing changed.
+    pub fn follow_subagent(&mut self) -> Option<Option<(ThreadId, String)>> {
+        let open = self.subagents.opened();
+        if open == self.subagent_followed {
+            return None;
+        }
+        self.subagent_followed.clone_from(&open);
+        Some(open)
     }
 
     /// The selected thread's conversation, as rows, as of the time the
@@ -594,6 +636,31 @@ impl WorkspaceModel {
     /// Whether the right pane is shown.
     pub fn right_panel_open(&self) -> bool {
         self.right_panel_open
+    }
+
+    /// What the right pane shows, while it is shown.
+    pub fn right_panel(&self) -> RightPanel {
+        self.right_panel
+    }
+
+    /// Whether the right pane shows `panel` now.
+    pub fn shows_panel(&self, panel: RightPanel) -> bool {
+        self.right_panel_open && self.right_panel == panel
+    }
+
+    /// Show `panel` in the right pane, or hide the pane if it shows it
+    /// already, as a Zed dock's status bar button does. Another panel
+    /// opens in the pane's place, not in full screen.
+    pub fn toggle_panel(&mut self, panel: RightPanel) {
+        if self.shows_panel(panel) {
+            self.right_panel_open = false;
+        } else {
+            if self.right_panel != panel {
+                self.right_panel_full_screen = false;
+            }
+            self.right_panel = panel;
+            self.right_panel_open = true;
+        }
     }
 
     /// Hide the right pane, or show it again. A pane hidden in full screen
@@ -737,6 +804,11 @@ impl WorkspaceModel {
     pub fn set_now(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
         self.rebuild();
+    }
+
+    /// The time the view last gave ([`Self::set_now`]).
+    pub fn now_ms(&self) -> u64 {
+        self.now_ms
     }
 
     /// Start writing a new thread in `group`: the centre pane shows the
@@ -3077,6 +3149,47 @@ mod tests {
         model.toggle_right_panel();
         assert!(model.right_panel_open());
         assert!(!model.right_panel_full_screen());
+    }
+
+    /// Each panel's button shows its panel, or hides the pane while its
+    /// panel is shown; the other's opens in the pane's place.
+    #[test]
+    fn each_panels_button_shows_it_or_hides_the_pane() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        assert!(model.shows_panel(RightPanel::Review));
+        model.toggle_right_panel_full_screen();
+        model.toggle_panel(RightPanel::Subagents);
+        assert!(model.shows_panel(RightPanel::Subagents));
+        assert!(!model.right_panel_full_screen());
+        model.toggle_panel(RightPanel::Subagents);
+        assert!(!model.right_panel_open());
+        // The pane's own toggle brings back the panel it showed.
+        model.toggle_right_panel();
+        assert!(model.shows_panel(RightPanel::Subagents));
+        model.toggle_panel(RightPanel::Review);
+        assert!(model.shows_panel(RightPanel::Review));
+    }
+
+    /// The subagent open is followed once, and no longer once another
+    /// thread is selected.
+    #[test]
+    fn the_open_subagent_is_followed_until_another_thread_is_shown() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        let id = model.threads()[0].id;
+        model.select_thread(id);
+        model.follow_selected();
+        model.subagents_mut().tasks(
+            id,
+            1,
+            crate::view_model::subagents::fixture_tasks(10_000_000),
+        );
+        model.subagents_mut().open("export");
+        assert_eq!(model.follow_subagent(), Some(Some((id, "export".into()))));
+        assert_eq!(model.follow_subagent(), None);
+        let other = model.threads()[1].id;
+        model.select_thread(other);
+        model.follow_selected();
+        assert_eq!(model.follow_subagent(), Some(None));
     }
 
     /// The full-screen button says what it will do next.
