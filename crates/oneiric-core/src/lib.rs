@@ -15,9 +15,10 @@
 //! engine runs after it commits; what they find out comes back as commands.
 //! Ids, timestamps and project roots are value types of their own.
 //!
-//! The `test-support` feature adds [`Command::Probe`] and [`Effect::Probe`],
-//! test-only and temporary (see each). Enable it through `oneiric-store`'s
-//! `test-support`, which stores them, and only from `[dev-dependencies]`.
+//! A thread runs turns on its provider one at a time: a message starts
+//! one, with an [`Effect::RunTurn`], and what the provider's executor finds
+//! out while it runs comes back as commands that move the thread's status
+//! ([`ThreadStatus`]) and end the turn ([`TurnOutcome`]).
 
 mod command;
 mod decide;
@@ -26,6 +27,7 @@ mod event;
 mod ids;
 mod root;
 mod state;
+mod turn;
 
 pub use command::Command;
 pub use decide::{DecideContext, DecideError, Decision, decide};
@@ -34,3 +36,4 @@ pub use event::{Event, Subject};
 pub use ids::{ProjectId, ThreadId, Timestamp};
 pub use root::ProjectRoot;
 pub use state::{Project, State, Thread};
+pub use turn::{CurrentTurn, ThreadStatus, TurnOutcome, TurnUsage, WorkingFolder};

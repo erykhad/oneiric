@@ -17,6 +17,6 @@ tracing.workspace = true
 workspace = true
 
 [dev-dependencies]
-# Stores oneiric-core's test-only Command::Probe and Effect::Probe.
+# Writing an outbox row no build can read, and breaking appends.
 oneiric-store = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

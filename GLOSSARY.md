@@ -14,7 +14,17 @@
 - **Deleted**: a project or thread that is gone for good: no client shows
   it and its id is never used again. Deleting a project deletes its threads;
   its folder stays.
-- **Turn**: one prompt to a provider and everything it produces until it ends.
+- **Turn**: one prompt to a provider and everything it produces until it
+  ends. A thread runs one at a time, numbered from 1; a message starts
+  one, and the provider can start one itself (going on with a background
+  task). The log keeps the message, the outcome, the final reply and the
+  usage, not what streamed in between.
+- **Turn outcome**: how a turn ended: completed, interrupted (the daemon
+  stopped or died while it ran), usage-limited (a plan's limit stopped it)
+  or failed (the provider reported an error, could not start, or exited).
+- **Thread status**: what a thread is doing, from its current turn: idle,
+  running, or waiting for a usage limit (a turn the provider holds until
+  the plan's limit resets, then goes on with).
 - **Provider**: a coding agent backend (Claude Code, Codex, an ACP agent).
 - **Adapter**: code that maps one provider's protocol onto canonical provider events.
 - **Capability**: something a provider can really do (interrupt, approvals,

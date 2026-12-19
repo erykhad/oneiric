@@ -26,8 +26,11 @@ pub use file::{footprint, remove, restore, snapshot};
 /// misread; the updater restores a snapshot instead of migrating down.
 ///
 /// 2 added the outbox. Every table is created if missing on open, so a
-/// database at 1 migrates by gaining an empty outbox.
-pub const SCHEMA_VERSION: u32 = 2;
+/// database at 1 migrates by gaining an empty outbox. 3 added the first
+/// effect, `run_turn` (and turns' events): nothing changes on disk, but a
+/// build at 2 could not read such an outbox row, so it must refuse the
+/// database (see `encoding`).
+pub const SCHEMA_VERSION: u32 = 3;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

@@ -3,23 +3,27 @@
 //! runs them after the commit, and whatever they find out comes back as a
 //! [`Command`], decided like any other.
 
-use crate::Command;
-#[cfg(feature = "test-support")]
-use crate::ThreadId;
+use crate::{Command, ThreadId, WorkingFolder};
 
 /// A side effect a decision asks for, committed with its events so it
 /// exists if and only if they do, and run after the commit.
-///
-/// A release build has none yet: the first real ones (running a coding
-/// agent, answering its approvals) arrive with the provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
-    /// Test only and temporary: it exists so the outbox and the effect
-    /// worker can be tested before any real effect does, and goes when
-    /// the provider adds the first real one. Asked for by
-    /// [`Command::Probe`]; it does nothing but what a test's executor does.
-    #[cfg(feature = "test-support")]
-    Probe { thread_id: ThreadId },
+    /// Run the thread's turn number `turn` on its provider, starting with
+    /// `text`. If the thread's provider process is running, the executor
+    /// hands it the message and this effect ends at once; if not, it
+    /// starts one in `folder` (resuming the provider session `resume`, if
+    /// any) and this effect owns it, reporting what it does (for this
+    /// turn and the next ones it is handed) until it stops: idle for a
+    /// while, exited, or the daemon stopping. Whether a process runs is
+    /// the executor's to know, not the log's, so one effect covers both.
+    RunTurn {
+        thread_id: ThreadId,
+        turn: u64,
+        text: String,
+        folder: WorkingFolder,
+        resume: Option<String>,
+    },
 }
 
 impl Effect {
@@ -29,11 +33,12 @@ impl Effect {
     /// unfinished, so what happens next (giving up, or asking for the
     /// effect again) is a decision, not a blind retry.
     pub fn interrupted(&self) -> Command {
-        match *self {
-            #[cfg(feature = "test-support")]
-            Self::Probe { thread_id } => Command::RenameThread {
-                thread_id,
-                title: "probe interrupted".into(),
+        match self {
+            // The process it owned (whichever turn it was running by then)
+            // is gone, so the thread's running turn ends with it. It is
+            // not run again: the next message reopens the session.
+            Self::RunTurn { thread_id, .. } => Command::EndInterruptedTurn {
+                thread_id: *thread_id,
             },
         }
     }
@@ -44,15 +49,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_interrupted_probe_renames_its_thread() {
-        let probe = Effect::Probe {
+    fn an_interrupted_turn_ends_the_threads_running_turn() {
+        let run = Effect::RunTurn {
             thread_id: ThreadId::new(2),
+            turn: 1,
+            text: "hi".into(),
+            folder: WorkingFolder::Home,
+            resume: None,
         };
         assert_eq!(
-            probe.interrupted(),
-            Command::RenameThread {
+            run.interrupted(),
+            Command::EndInterruptedTurn {
                 thread_id: ThreadId::new(2),
-                title: "probe interrupted".into(),
             }
         );
     }

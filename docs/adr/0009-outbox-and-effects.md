@@ -87,13 +87,13 @@ purge the transcript) are effects of the same kind.
   thread is active, and the effect that answers one of its approvals must
   run during it. The executor that owns a thread's process orders what
   reaches that process.
-- **No real effect exists yet.** In a release build `Effect` has no
-  variants and `oneiricd` runs `NoExecutor`. `Command::Probe` and
-  `Effect::Probe`, behind `oneiric-core`'s `test-support` feature (enabled
-  only from `[dev-dependencies]`, through `oneiric-store`'s, which stores
-  them), let the whole path be tested. They are temporary, a deliberate
-  stretch of AGENTS.md's rule that test-support holds only test helpers,
-  and go when the provider adds the first real effect.
+- **The first real effect replaced the test probe.** Until the provider
+  brought one, `Command::Probe` and `Effect::Probe`, behind
+  `oneiric-core`'s `test-support` feature, let the whole path be tested,
+  a deliberate and temporary stretch of AGENTS.md's rule that
+  test-support holds only test helpers. Turns brought `Effect::RunTurn`
+  (2026-12-19, schema 3), and the probe went: the outbox and the effect
+  worker are tested on the real effect with a fake executor.
 
 ## Alternatives rejected
 

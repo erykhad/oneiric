@@ -1,7 +1,7 @@
-//! What the user asks for: [`Command`]s, which [`crate::decide`] accepts or
-//! rejects.
+//! What the user asks for, and what effects report: [`Command`]s, which
+//! [`crate::decide`] accepts or rejects.
 
-use crate::{ProjectId, ThreadId};
+use crate::{ProjectId, ThreadId, Timestamp, TurnOutcome, TurnUsage};
 
 /// A request to change state. Commands may be rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,12 +50,57 @@ pub enum Command {
     DeleteThread {
         thread_id: ThreadId,
     },
-    /// Test only and temporary: asks for an [`crate::Effect::Probe`] on
-    /// the thread, and commits no event. It exists so the outbox and the
-    /// effect worker can be tested before any real effect does, and goes
-    /// when the provider adds the first real one.
-    #[cfg(feature = "test-support")]
-    Probe {
+    /// Send `text` to the thread's provider, starting a turn. Refused
+    /// while a turn is running (queueing a message mid-turn comes later).
+    SendMessage {
+        thread_id: ThreadId,
+        text: String,
+    },
+
+    // Reported by the provider's executor while a thread's provider runs:
+    // what it found out, decided like any command. One about a turn that
+    // is not the thread's current one is refused.
+    /// The thread's provider session is `session_id`.
+    RecordProviderSession {
+        thread_id: ThreadId,
+        session_id: String,
+    },
+    /// The provider began a turn by itself (it went on with a background
+    /// task that finished); nothing happens if a turn is running.
+    StartProviderTurn {
+        thread_id: ThreadId,
+    },
+    /// The turn waits for a usage limit to reset, at `resets_at` if known.
+    WaitForUsageLimit {
+        thread_id: ThreadId,
+        turn: u64,
+        resets_at: Option<Timestamp>,
+    },
+    /// The turn went on after waiting for a usage limit.
+    EndUsageLimitWait {
+        thread_id: ThreadId,
+        turn: u64,
+    },
+    /// The provider asked to run `tool` and was told no, for `reason`.
+    RecordToolDenied {
+        thread_id: ThreadId,
+        turn: u64,
+        tool: String,
+        reason: String,
+    },
+    /// The turn ended.
+    EndTurn {
+        thread_id: ThreadId,
+        turn: u64,
+        outcome: TurnOutcome,
+        reply: Option<String>,
+        usage: Option<TurnUsage>,
+    },
+    /// The thread's provider process ended without saying how its turn
+    /// went (the daemon stopped or died while it ran): the running turn,
+    /// if any, ends interrupted. What [`crate::Effect::interrupted`] gives
+    /// for a turn's effect.
+    EndInterruptedTurn {
         thread_id: ThreadId,
     },
 }

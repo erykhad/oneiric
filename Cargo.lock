@@ -4564,7 +4564,6 @@ dependencies = [
 name = "oneiric-core"
 version = "0.0.0"
 dependencies = [
- "oneiric-core",
  "thiserror 2.0.21",
 ]
 
