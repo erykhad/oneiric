@@ -151,8 +151,9 @@ const ROW_RIGHT: Pixels = px(6.);
 const ROW_GAP: Pixels = px(7.);
 /// The gap between a row's label and the chevron after it: Zed's `gap_1`.
 const DISCLOSURE_GAP: Pixels = px(4.);
-/// A nested row's right inset, the width of its marker column (where a
-/// thread's agent mark goes) and the gap after it.
+/// A nested row's right inset, the width of the marker column (where a
+/// thread's agent mark or a project's folder goes) and the gap after it,
+/// on any row, so a project's name starts where its threads' titles do.
 const NESTED_RIGHT: Pixels = px(10.);
 const MARKER_WIDTH: Pixels = px(15.);
 const NESTED_GAP: Pixels = px(10.);
@@ -705,6 +706,7 @@ pub struct ListRow {
     height: RowHeight,
     disclosure: Option<Icon>,
     nested: bool,
+    marker_column: bool,
     marker: Option<AnyElement>,
     detail: Option<AnyElement>,
     label: SharedString,
@@ -731,6 +733,7 @@ impl ListRow {
             height: RowHeight::Row,
             disclosure: None,
             nested: false,
+            marker_column: false,
             marker: None,
             detail: None,
             emphasis: false,
@@ -800,9 +803,18 @@ impl ListRow {
 
     /// What the row shows in its marker column, level with its label: a
     /// thread's agent mark, or a project's folder, which so sits over its
-    /// threads' marks. A nested row has the column even without one.
+    /// threads' marks.
     pub fn marker(mut self, marker: impl IntoElement) -> Self {
         self.marker = Some(marker.into_any_element());
+        self.marker_column = true;
+        self
+    }
+
+    /// The marker column with nothing in it, so the label lines up with
+    /// rows that have a marker: "No project" among projects with their
+    /// folder. A nested row has it anyway.
+    pub fn marker_column(mut self) -> Self {
+        self.marker_column = true;
         self
     }
 
@@ -931,11 +943,14 @@ impl RenderOnce for ListRow {
             .flex()
             .when(self.selected, |row| row.bg(selected))
             .when(!self.selected, |row| row.hover(|style| style.bg(hover)))
-            .when(self.nested || self.marker.is_some(), |row| {
+            .when(self.nested || self.marker_column, |row| {
                 row.child(
                     div()
                         .flex_none()
                         .w(MARKER_WIDTH)
+                        // A top row's parts are ROW_GAP apart; the column
+                        // is NESTED_GAP from the label on every row.
+                        .when(!self.nested, |column| column.mr(NESTED_GAP - ROW_GAP))
                         .h(TextSize::Ui.line_height())
                         .flex()
                         .items_center()
