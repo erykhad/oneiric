@@ -280,10 +280,17 @@ impl AppView {
                 version,
                 status,
                 problems,
-            } => self.settings.update(cx, |model, cx| {
-                model.show(settings, version, status, problems);
-                cx.notify();
-            }),
+            } => {
+                // What a thread following the setting does, for its menus.
+                let auto_resume = settings.providers.claude.auto_resume;
+                self.workspace.update(cx, |view, cx| {
+                    view.set_auto_resume_setting(Some(auto_resume), cx);
+                });
+                self.settings.update(cx, |model, cx| {
+                    model.show(settings, version, status, problems);
+                    cx.notify();
+                });
+            }
             Update::SettingOutcome(id, outcome) => write_outcome(&self.settings, id, outcome, cx),
             Update::Connecting => self.set_status(ConnectionStatus::Connecting, cx),
             Update::Connected { reset, machine } => {

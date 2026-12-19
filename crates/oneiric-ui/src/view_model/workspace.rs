@@ -42,6 +42,7 @@ use oneiric_protocol::{
 };
 
 use self::submissions::{Pending, Submissions};
+use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
 use super::transcript::{Row as TranscriptRow, TranscriptModel};
 use super::usage::UsageMeter;
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, composer_ready};
@@ -94,6 +95,9 @@ pub struct ThreadRow {
     pub queue: Vec<WireQueuedMessage>,
     /// Whether the queue waits for the user.
     pub queue_paused: bool,
+    /// Its own choice of auto-resume after a usage limit; `None` follows
+    /// the setting.
+    pub auto_resume: Option<bool>,
 }
 
 impl ThreadRow {
@@ -378,6 +382,9 @@ pub struct WorkspaceModel {
     machine: Option<WireMachine>,
     /// The plan usage the daemon last sent, for the usage meter.
     usage: Option<WireUsage>,
+    /// `providers.claude.autoResume` as the daemon last sent it, for what
+    /// following the setting means.
+    auto_resume_setting: Option<bool>,
     /// The time the sidebar's ages are worked out at, in milliseconds since
     /// the Unix epoch, as the view last said ([`Self::set_now`]).
     now_ms: u64,
@@ -407,6 +414,7 @@ impl Default for WorkspaceModel {
             submissions: Submissions::default(),
             machine: None,
             usage: None,
+            auto_resume_setting: None,
             now_ms: 0,
             transcript: TranscriptModel::default(),
         }
@@ -1214,7 +1222,47 @@ impl WorkspaceModel {
     /// The status bar's usage meter as of now ([`Self::set_now`]), or
     /// `None` to hide it.
     pub fn usage_meter(&self) -> Option<UsageMeter> {
+        let waiting = self
+            .threads
+            .iter()
+            .filter(|thread| matches!(thread.status, WireThreadStatus::WaitingForUsageLimit { .. }))
+            .count();
         UsageMeter::new(self.usage.as_ref(), self.now_ms)
+            .map(|meter| meter.with_waiting_threads(waiting))
+    }
+
+    /// The setting a thread with no choice of its own follows
+    /// (`providers.claude.autoResume`), as the daemon last sent it.
+    pub fn set_auto_resume_setting(&mut self, on: Option<bool>) {
+        self.auto_resume_setting = on;
+    }
+
+    /// Thread `thread_id`'s auto-resume choices, its own checked; none for
+    /// a thread the daemon has not sent.
+    pub fn auto_resume_options(&self, thread_id: ThreadId) -> Vec<AutoResumeOption> {
+        self.thread(thread_id).map_or_else(Vec::new, |thread| {
+            auto_resume::options(thread.auto_resume, self.auto_resume_setting)
+        })
+    }
+
+    /// Choose `choice` for thread `thread_id`: `set_auto_resume`, unless
+    /// it already has it. The menus change when its row says so.
+    pub fn submit_auto_resume(
+        &mut self,
+        thread_id: ThreadId,
+        choice: AutoResumeChoice,
+    ) -> Option<(SubmissionId, WireCommand)> {
+        let thread = self.thread(thread_id)?;
+        if AutoResumeChoice::of(thread.auto_resume) == choice {
+            return None;
+        }
+        self.submit(
+            Pending::AutoResume,
+            WireCommand::SetAutoResume {
+                thread_id,
+                auto_resume: choice.wire(),
+            },
+        )
     }
 
     pub fn set_machine(&mut self, machine: WireMachine) {
@@ -1490,6 +1538,7 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         approvals: thread.approvals.clone(),
         queue: thread.queue.clone(),
         queue_paused: thread.queue_paused,
+        auto_resume: thread.auto_resume,
     }
 }
 
@@ -2265,6 +2314,109 @@ mod tests {
         let model =
             selected_thread_with(WireThreadStatus::WaitingForUsageLimit { resets_at_ms: None });
         assert_eq!(row_status(&model).unwrap().label, "Waiting for limit");
+    }
+
+    // Auto-resume.
+
+    fn checked_choice(model: &WorkspaceModel) -> Option<AutoResumeChoice> {
+        model
+            .auto_resume_options(ThreadId::new(1))
+            .into_iter()
+            .find(|option| option.checked)
+            .map(|option| option.choice)
+    }
+
+    #[test]
+    fn a_threads_auto_resume_menu_says_its_choice_and_the_setting() {
+        let mut model = selected_thread_with(WireThreadStatus::Idle);
+        assert_eq!(
+            checked_choice(&model),
+            Some(AutoResumeChoice::FollowSetting)
+        );
+        let follow = |model: &WorkspaceModel| {
+            model.auto_resume_options(ThreadId::new(1))[0]
+                .description
+                .clone()
+        };
+        assert_eq!(follow(&model), "As Settings → Providers → Claude says.");
+        model.set_auto_resume_setting(Some(false));
+        assert_eq!(
+            follow(&model),
+            "Off in Settings, so the turn stops at the limit."
+        );
+        model.upsert_thread(&WireThread {
+            auto_resume: Some(true),
+            ..thread(1, None, "t")
+        });
+        assert_eq!(checked_choice(&model), Some(AutoResumeChoice::Resume));
+        // A thread the daemon has not sent has no menu.
+        assert_eq!(model.auto_resume_options(ThreadId::new(9)), []);
+    }
+
+    #[test]
+    fn choosing_auto_resume_sends_it_for_the_thread_unless_it_has_it() {
+        let mut model = selected_thread_with(WireThreadStatus::Idle);
+        let id = ThreadId::new(1);
+        assert_eq!(
+            model.submit_auto_resume(id, AutoResumeChoice::FollowSetting),
+            None
+        );
+        let (_, command) = model
+            .submit_auto_resume(id, AutoResumeChoice::DontResume)
+            .unwrap();
+        assert_eq!(
+            command,
+            WireCommand::SetAutoResume {
+                thread_id: id,
+                auto_resume: Some(false),
+            }
+        );
+        // Nothing changes until the daemon's row says so.
+        assert_eq!(
+            checked_choice(&model),
+            Some(AutoResumeChoice::FollowSetting)
+        );
+    }
+
+    #[test]
+    fn the_usage_meter_says_how_many_threads_wait_for_the_limit() {
+        use oneiric_protocol::usage::WireUsageStatus;
+
+        let waiting = WireThreadStatus::WaitingForUsageLimit { resets_at_ms: None };
+        let mut model = WorkspaceModel::fixture(0);
+        model.set_usage(Some(crate::view_model::usage::fixture(
+            100.,
+            WireUsageStatus::Limited,
+            0,
+        )));
+        let lines = |model: &WorkspaceModel| model.usage_meter().unwrap().tooltip_lines;
+        assert!(!lines(&model).iter().any(|line| line.contains("waiting")));
+        model.show_snapshot(
+            &[],
+            &[
+                WireThread {
+                    status: waiting,
+                    ..thread(1, None, "a")
+                },
+                thread(2, None, "b"),
+            ],
+        );
+        assert!(lines(&model).contains(&"1 thread waiting for the limit".to_owned()));
+        model.upsert_thread(&WireThread {
+            status: waiting,
+            ..thread(2, None, "b")
+        });
+        let meter = model.usage_meter().unwrap();
+        assert!(
+            meter
+                .tooltip_lines
+                .contains(&"2 threads waiting for the limit".to_owned())
+        );
+        assert!(
+            meter
+                .accessibility_label
+                .contains("2 threads waiting for the limit")
+        );
     }
 
     // Approvals.

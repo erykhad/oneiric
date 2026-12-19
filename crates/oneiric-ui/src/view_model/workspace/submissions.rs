@@ -24,6 +24,8 @@ pub(super) enum Pending {
     Delete,
     /// A stop of the selected thread's turn: nothing to put back.
     Stop,
+    /// A thread's choice of auto-resume: nothing to put back.
+    AutoResume,
     /// A change to the selected thread's queue: nothing to put back.
     Queue,
     /// A rename: the name goes back into its row if it fails.

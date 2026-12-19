@@ -71,7 +71,17 @@ pub enum Row {
         detail: String,
         /// Lines shown under it in a code well (the agent's stderr).
         lines: Vec<String>,
+        /// A menu at its end: the thread's auto-resume, on a wait for a
+        /// usage limit.
+        menu: Option<NoticeMenu>,
     },
+}
+
+/// A menu a notice offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeMenu {
+    /// The thread's auto-resume choices ([`super::auto_resume`]).
+    AutoResume,
 }
 
 /// Which entry a row shows: its turn and its index in the turn.
@@ -445,6 +455,7 @@ impl TranscriptModel {
                             None => "Claude goes on by itself once it resets.".to_owned(),
                         },
                         lines: Vec::new(),
+                        menu: Some(NoticeMenu::AutoResume),
                     });
                 }
             }
@@ -542,6 +553,7 @@ fn ending_rows(outcome: &WireTurnOutcome, now_ms: u64, rows: &mut Vec<Row>) {
             title: "Interrupted: oneiricd stopped while this turn ran".to_owned(),
             detail: "Claude didn’t finish. Send a message to go on.".to_owned(),
             lines: Vec::new(),
+            menu: None,
         }),
         WireTurnOutcome::UsageLimited {
             resets_at_ms,
@@ -558,12 +570,14 @@ fn ending_rows(outcome: &WireTurnOutcome, now_ms: u64, rows: &mut Vec<Row>) {
                 (None, None) => "Send a message after it resets to go on.".to_owned(),
             },
             lines: Vec::new(),
+            menu: None,
         }),
         WireTurnOutcome::Failed { message, details } => rows.push(Row::Notice {
             tone: Some(Tone::Error),
             title: "Claude stopped with an error".to_owned(),
             detail: message.clone(),
             lines: details.clone(),
+            menu: None,
         }),
     }
 }
@@ -990,8 +1004,51 @@ mod tests {
                 title: "Claude stopped with an error".into(),
                 detail: "claude exited during the turn".into(),
                 lines: vec!["socket hang up".into()],
+                menu: None,
             }
         );
+    }
+
+    #[test]
+    fn a_wait_for_a_usage_limit_offers_the_threads_auto_resume() {
+        let wait = WireEntry::UsageLimitWait {
+            resets_at_ms: Some(2 * 60 * 60_000),
+            over: false,
+        };
+        let model = shown(vec![turn(header(1, Some("x"), None), vec![wait])], None);
+        let notice = model
+            .rows(0, None)
+            .into_iter()
+            .find(|row| matches!(row, Row::Notice { .. }))
+            .unwrap();
+        assert!(
+            matches!(
+                &notice,
+                Row::Notice { title, detail, menu: Some(NoticeMenu::AutoResume), .. }
+                    if title == "Waiting for your usage limit to reset"
+                        && detail == "Resets in 2h 0m. Claude goes on by itself then."
+            ),
+            "{notice:?}"
+        );
+        // A turn the limit stopped offers nothing: nothing waits.
+        let limited = shown(
+            vec![turn(
+                header(
+                    1,
+                    Some("x"),
+                    Some(WireTurnOutcome::UsageLimited {
+                        resets_at_ms: None,
+                        message: None,
+                    }),
+                ),
+                vec![],
+            )],
+            None,
+        );
+        assert!(matches!(
+            limited.rows(0, None).last(),
+            Some(Row::Notice { menu: None, .. })
+        ));
     }
 
     #[test]

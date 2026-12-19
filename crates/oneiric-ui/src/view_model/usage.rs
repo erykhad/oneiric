@@ -102,6 +102,29 @@ fn percent_text(percent: f32) -> String {
     format!("{:.0}%", shown_percent(percent))
 }
 
+impl UsageMeter {
+    /// The meter, its tooltip also saying how many threads wait for a
+    /// usage limit to reset (Claude's own wait, ADR 0012) when any do:
+    /// before when the values were read.
+    pub fn with_waiting_threads(mut self, threads: usize) -> Self {
+        if threads == 0 {
+            return self;
+        }
+        let line = if threads == 1 {
+            "1 thread waiting for the limit".to_owned()
+        } else {
+            format!("{threads} threads waiting for the limit")
+        };
+        let at = self.tooltip_lines.len().saturating_sub(1);
+        self.tooltip_lines.insert(at, line);
+        self.accessibility_label = std::iter::once(self.tooltip_title)
+            .chain(self.tooltip_lines.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(". ");
+        self
+    }
+}
+
 /// The tooltip's line for one window: `Session · 38% used · resets in 2h
 /// 14m`, without the reset when it is unknown, or `Session · reset,
 /// waiting for new data` once it has passed.

@@ -424,7 +424,16 @@ asks for the page before (`read_transcript`) as it comes near the view,
 and rows added above keep the view where it was. A thread with no turns
 shows Zed's empty panel ("Send a message to start Claude"). An approval
 still waiting keeps its card over the composer; an answered one shows in
-its tool call's row.
+its tool call's row. A wait for a usage limit's notice ends with
+"Auto-resume ▾" (`TriggerFace::Picker`), whose menu, "After a usage
+limit", offers the thread's auto-resume (ADR 0012): Follow setting (saying
+whether the setting is on, which `AppView` hands the workspace with each
+`settings` message), Resume at reset, Don't resume, each with what it means
+and the thread's own checked (`view_model::auto_resume`); a choice sends
+`set_auto_resume` (`WorkspaceModel::submit_auto_resume`), and the check
+moves when the row's `auto_resume` does. A thread's context menu has the
+same choices in an "Auto-resume" submenu, between Archive and Delete…,
+while it is not archived, so they can be set before a limit hits.
 Enter or its send button goes through `WorkspaceModel::submit_message`,
 which sends `send_message` to that thread exactly as typed, by the same
 path as above; the daemon decides whether it may be sent (not when empty;
@@ -533,7 +542,9 @@ and the button that shows or hides the right pane. The meter
 (`components::UsageIndicator`, after Zed's status-bar
 `ClaudeUsageIndicator`) draws Claude's mark, a 40px bar filled to the
 headline limit's share and a label (`38%`, `Limited · 2h 14m`); its
-tooltip names every limit, the plan and when it was checked. The daemon
+tooltip names every limit, how many threads wait for a usage limit to
+reset ("2 threads waiting for the limit", while any do), the plan and when
+it was checked. The daemon
 works out the usage (`oneiric_protocol::usage::WireUsage`: the limits,
 their labels, order and status); `view_model::usage::UsageMeter` only words
 it and picks the tone against the time the view hands the model every 30
