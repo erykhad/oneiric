@@ -43,8 +43,13 @@ pub use file::{footprint, remove, restore, snapshot};
 /// the `resume_turn` and `apply_auto_resume` effects, which a build at 8
 /// cannot read (`run_turn` rows gain an optional `auto_resume`, which a
 /// build at 8 ignores). 10 added retrying a turn: the `turn_retried`
-/// event, which a build at 9 cannot read.
-pub const SCHEMA_VERSION: u32 = 10;
+/// event, which a build at 9 cannot read. 11 added
+/// questions and plans to accept: requests with a `kind` and `tool_call`,
+/// answers with data (`answered`, `plan_approved`, `plan_sent_back`;
+/// `answer`, `approve_plan`, `keep_planning` in the `answer_approval`
+/// effect), which a build at 10 cannot read; what was stored before reads
+/// as it did.
+pub const SCHEMA_VERSION: u32 = 11;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

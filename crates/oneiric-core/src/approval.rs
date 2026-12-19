@@ -1,13 +1,14 @@
-//! Approvals: a provider asking, mid-turn, whether it may run one tool
-//! call (an edit, a command), and the user's answer. A pending approval
-//! belongs to its turn: the thread needs approval while any waits, and
-//! the turn's end cancels whatever is left, so nothing waits forever.
+//! Approvals: a provider asking, mid-turn, for the user's say before it
+//! goes on: whether it may run one tool call (an edit, a command), its
+//! questions to answer, or its plan to accept. A pending request belongs
+//! to its turn: the thread needs approval while any waits, and the
+//! turn's end cancels whatever is left, so nothing waits forever.
 
 use crate::Timestamp;
 
-/// What the provider asked to do, as a client shows it. The adapter
-/// works these words out from the provider's request; the input the
-/// provider gets back stays with the process.
+/// What the provider asked, as a client shows it. The adapter works these
+/// words out from the provider's request; the input the provider gets
+/// back stays with the process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRequest {
     /// The provider's id for the request; answers name it.
@@ -18,6 +19,68 @@ pub struct ApprovalRequest {
     pub subject: String,
     /// What the provider says the call does, if it says.
     pub description: Option<String>,
+    /// The tool call it asks about (the provider's id for it), if the
+    /// provider says: a question's or a plan's card stands for its call.
+    pub tool_call: Option<String>,
+    /// What kind of answer it wants.
+    pub kind: RequestKind,
+}
+
+/// What kind of answer a request wants.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RequestKind {
+    /// Allow or deny one tool call.
+    #[default]
+    Tool,
+    /// Answers to the provider's questions, one per question.
+    Question { questions: Vec<Question> },
+    /// Whether to accept its plan (Markdown) and leave plan mode.
+    Plan { plan: String },
+}
+
+/// One question the provider asks, with the options it offers. The user
+/// may also answer in words of their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    /// A short label for it ("Storage").
+    pub header: String,
+    /// The question itself.
+    pub question: String,
+    pub options: Vec<QuestionOption>,
+    /// Any number of options may be chosen, not just one.
+    pub multi_select: bool,
+}
+
+/// An option a question offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionOption {
+    pub label: String,
+    /// What choosing it means.
+    pub description: String,
+}
+
+/// The user's answer to one question: the options chosen (by label) and
+/// what they typed. Neither: the question was skipped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Answer {
+    pub chosen: Vec<String>,
+    pub other: Option<String>,
+}
+
+impl Answer {
+    /// The user skipped the question.
+    pub fn is_skipped(&self) -> bool {
+        self.chosen.is_empty() && self.other.is_none()
+    }
+}
+
+/// The permission mode an accepted plan leaves plan mode in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanMode {
+    /// Edits and commands that are not read-only ask first (supervised).
+    Default,
+    /// File edits go ahead without asking.
+    AcceptEdits,
 }
 
 /// A request waiting for the user's answer.
@@ -27,23 +90,45 @@ pub struct PendingApproval {
     pub requested_at: Timestamp,
 }
 
-/// The user's answer to an approval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The user's answer to a request. Which ones fit depends on its kind:
+/// a tool call takes allow or deny, questions take their answers (or a
+/// deny), a plan is accepted or sent back (or denied).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalDecision {
     /// Run the tool call, once.
     Allow,
     /// Do not run it; the provider is told the user declined.
     Deny,
+    /// The answers to the questions, in their order.
+    Answer { answers: Vec<Answer> },
+    /// Accept the plan and leave plan mode in `mode`.
+    ApprovePlan { mode: PlanMode },
+    /// Keep planning: with `feedback`, the provider is told what to
+    /// change and goes on planning in the same turn; without, the turn
+    /// stops (as Zed's "No, keep planning" does).
+    KeepPlanning { feedback: Option<String> },
 }
 
-/// How an approval ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How a request ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalOutcome {
     Allowed,
     Denied,
     /// Nobody answered it: the provider withdrew it, or its turn ended
     /// (finished, failed, or interrupted by the daemon stopping) first.
     Cancelled,
+    /// The questions were answered (some may have been skipped).
+    Answered {
+        answers: Vec<Answer>,
+    },
+    /// The plan was accepted, leaving plan mode in `mode`.
+    PlanApproved {
+        mode: PlanMode,
+    },
+    /// The plan was sent back, with what to change if the user said.
+    PlanSentBack {
+        feedback: Option<String>,
+    },
 }
 
 impl From<ApprovalDecision> for ApprovalOutcome {
@@ -51,6 +136,9 @@ impl From<ApprovalDecision> for ApprovalOutcome {
         match decision {
             ApprovalDecision::Allow => Self::Allowed,
             ApprovalDecision::Deny => Self::Denied,
+            ApprovalDecision::Answer { answers } => Self::Answered { answers },
+            ApprovalDecision::ApprovePlan { mode } => Self::PlanApproved { mode },
+            ApprovalDecision::KeepPlanning { feedback } => Self::PlanSentBack { feedback },
         }
     }
 }

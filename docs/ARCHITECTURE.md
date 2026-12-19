@@ -145,7 +145,7 @@ A thread runs turns on its provider, Claude, one at a time (ADR 0008):
    usage-limit wait (`system/api_retry` with `usage_limit`:
    `WaitForUsageLimit`, the row's `status: waiting_for_usage_limit` with
    `resets_at_ms`, until the next reply clears it), a tool approval (see
-   below), a question declined at once (`RecordToolDenied`), and the
+   below; questions and plans are approvals of their own kinds), and the
    turn's end (`EndTurn`): completed, failed, interrupted, or
    usage-limited (an error `result` after an `assistant` message with
    `error: "rate_limit"` whose text starts with one of the Agent SDK's
@@ -233,8 +233,7 @@ what it asks: `acceptEdits` stops asking for file edits, `auto` lets
 Claude decide which calls to ask about, `dontAsk` denies
 what Claude's own settings do not allow without asking, and
 `bypassPermissions` asks for nothing; `plan` keeps Claude from changing
-anything, and since plans to accept are declined for now, a thread in
-it stays in plan mode:
+anything until its plan is approved (see "Questions and plans" below):
 
 1. The adapter reports `RunEvent::ApprovalRequested` with what a person
    is shown: the tool (`display_name`), its subject (the input's
@@ -270,10 +269,38 @@ it stays in plan mode:
 Claude 2.1.352 sends (`permission_suggestions`) is `setMode acceptEdits`,
 a change of the thread's permission mode, which oneiric does not track
 yet; a rule suggestion (`addRules`) is for `localSettings`, a file in the
-project, not the session. A request that needs the user's input rather
-than a yes or no (`requires_user_interaction`: `AskUserQuestion`, a plan
-to accept with `ExitPlanMode`) is declined at once and recorded as
-`ToolCallDenied` until oneiric can show questions and plans.
+project, not the session.
+
+**Questions and plans.** A request that needs the user's input rather
+than a yes or no (`requires_user_interaction`) goes the same way, with a
+kind (`RequestKind`) and the tool call it is for (`tool_call`, Claude's
+`tool_use_id`): `AskUserQuestion`'s questions (each a header, the
+question, its options and whether several may be chosen) or
+`ExitPlanMode`'s plan (Markdown). The row lists them in `approvals` with
+their `kind`, and the transcript's approval entry carries them too
+(`request`). `resolve_approval` takes the answer that fits the kind, and
+`decide` refuses one that does not (`InvalidAnswer`): for questions,
+`answer` with one answer per question, each the options chosen (from
+those offered, at most one for a single choice) and what the user typed;
+for a plan, `approve_plan` with the mode to leave plan mode in (`default`
+or `accept_edits`) or `keep_planning` with what to change; `deny` fits
+either. The `Run` writes what Claude expects, as the recordings show:
+answers as the questions with `answers`, keyed by each question's text
+(several choices, and typed words with them, joined with ", "; for one
+choice, the option, with typed words as its note in `annotations`, or
+the words alone; `[No preference]` for a skipped question, which the
+Agent SDK says Claude reads as no answer); an approved plan as `allow`,
+then `set_permission_mode` with the mode chosen, as the plan-mode
+recording's host does; a plan sent back with words as `deny` with them,
+and Claude plans on in the same turn. A plan sent back with nothing to
+say stops the turn, as Zed's "No, keep planning" does: `decide` also
+commits `TurnStopRequested` (the turn ends "Stopped by you", the queue
+pauses), and the `Run` denies with `interrupt` and ends the turn
+interrupted. The mode an approved plan sets lasts while that `claude`
+runs: threads do not keep a mode of their own yet (ADR 0010), so one
+started again after it was idle uses the settings' mode. Any other
+request that needs the user is declined at once and recorded as
+`ToolCallDenied`.
 
 **Restarts.** A `claude` dies with the daemon, so a `RunTurn` effect a
 previous run left pending is reported interrupted at start (ADR 0009),
@@ -467,7 +494,8 @@ doing comes with its row (`WireThread::status`): its sidebar row's second
 line says it after the age, in its tone (`RowStatus`): "Running" in the
 accent, or "Waiting for limit · 2h 14m" in the warning tone, counting down
 to the reset against the time the view hands the model, or "Needs
-approval" in the warning tone; after a turn that failed, "Failed" in the
+approval" in the warning tone ("Needs answer" when it waits for answers
+to its questions); after a turn that failed, "Failed" in the
 error tone, and after one a usage limit stopped, "Limited · 2h 14m" in
 the warning tone ("Limited" with no reset ahead), until the next turn
 starts; nothing while idle. In the archive, a thread whose turn still
@@ -481,8 +509,28 @@ says it does, Deny and Allow) sits over the composer;
 `submit_approval` sends `resolve_approval`. A card's buttons wait while
 its answer is on its way, and the card goes when the row no longer lists
 it; a refusal shows in the notice. The canvas's key hints (Esc, Enter)
-are not drawn: the composer has the focus and takes those keys. While the selected thread runs a
-turn, Stop takes the send button's place (a filled button with a small
+are not drawn: the composer has the focus and takes those keys.
+Questions and plans have cards in the conversation instead (canvas
+boards 25–31, `view_model::cards`, drawn by `views::cards`). A question
+shows one at a time: its header as a chip, where it is among the others
+and what those were answered ("Question 2 of 2 · Storage: Redis"), its
+options (numbered for one choice, ticked for several), then Back, Skip,
+and Continue or, on the last, Send answers. A number typed into the
+empty composer chooses that option, and what is typed there is the
+question's answer in the user's words (placeholder "Or type your own
+answer…"), taken by Continue or Enter. Where the user is in answering
+is this window's own state (`TranscriptModel`'s `AskProgress`, by
+request) until the answers go as one `resolve_approval`. Once answered
+the card reads "Answered · 2 questions" with each header and answer, or
+"Skipped". A plan shows as Markdown with Keep planning, Approve, ask
+before edits and Approve, auto-accept edits (Enter, as is Enter in the
+empty composer); typed words and Enter send it back with them
+(placeholder "Or tell Claude what to change — it keeps planning…").
+Once answered it reads "Plan approved · auto-accept edits" or "Plan sent
+back" (with the user's words), the plan behind Show plan. The agent's
+header says "Needs answer" or "Plan ready" meanwhile, and the card
+stands for its tool call, which gets no row of its own. While the
+selected thread runs a turn, Stop takes the send button's place (a filled button with a small
 square, tooltip "Stop · Ctrl ."), and it or Ctrl+. (Cmd+. on macOS; the
 `StopTurn` action) sends `stop_turn` through `WorkspaceModel::submit_stop`;
 Enter still sends what is typed.
@@ -977,7 +1025,8 @@ events and UI that show it, come in a later slice.
 
 Pairing, per-install tokens and scoped auth (the daemon must stay on 127.0.0.1
 until they exist),
-questions and plans to accept (declined at once until then), "always
-allow", a subagents pane, purging a deleted thread's transcript,
+"always allow", a permission mode kept per thread (an approved plan's
+lasts while its `claude` runs), a subagents pane, purging a deleted
+thread's transcript,
 persisted projections, git, terminals, and auto-starting the daemon from
 the desktop app.

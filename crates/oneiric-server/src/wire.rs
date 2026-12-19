@@ -6,7 +6,8 @@
 //! of the protocol.
 
 use oneiric_core::{
-    ApprovalDecision, Command, Event, Project, ProjectId, Thread, ThreadId, ThreadStatus,
+    Answer, ApprovalDecision, Command, Event, PlanMode, Project, ProjectId, RequestKind, Thread,
+    ThreadId, ThreadStatus,
 };
 use oneiric_engine::{Change, CommittedEvent};
 use oneiric_protocol::providers::{
@@ -15,8 +16,9 @@ use oneiric_protocol::providers::{
 use oneiric_protocol::settings::{SettingOverride, SettingStatus};
 use oneiric_protocol::usage::{WireProvider, WireUsage, WireUsageStatus, WireUsageWindow};
 use oneiric_protocol::{
-    self as protocol, ServerMessage, WireApproval, WireApprovalDecision, WireCommand, WireMachine,
-    WireProject, WireQueuedMessage, WireThread, WireThreadStatus,
+    self as protocol, ServerMessage, WireAnswer, WireApproval, WireApprovalDecision, WireCommand,
+    WireMachine, WirePlanMode, WireProject, WireQuestion, WireQuestionOption, WireQueuedMessage,
+    WireRequestKind, WireThread, WireThreadStatus,
 };
 use oneiric_provider_claude::{
     FindError, FoundBy, PlanWindow, Program, SignIn, StatusReport, UsageReport, VersionError,
@@ -74,10 +76,7 @@ pub(crate) fn command(command: WireCommand) -> Command {
         } => Command::ResolveApproval {
             thread_id: thread_id_from_wire(thread_id),
             request_id,
-            decision: match decision {
-                WireApprovalDecision::Allow => ApprovalDecision::Allow,
-                WireApprovalDecision::Deny => ApprovalDecision::Deny,
-            },
+            decision: decision_from_wire(decision),
         },
         WireCommand::RetryTurn { thread_id, turn } => Command::RetryTurn {
             thread_id: thread_id_from_wire(thread_id),
@@ -185,6 +184,8 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
                 tool: pending.request.tool.clone(),
                 subject: pending.request.subject.clone(),
                 description: pending.request.description.clone(),
+                tool_call: pending.request.tool_call.clone(),
+                kind: request_kind(&pending.request.kind),
                 requested_at_ms: pending.requested_at.as_millis(),
             })
             .collect(),
@@ -200,6 +201,76 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
         queue_paused: thread.queue_paused,
         auto_resume: thread.auto_resume,
         retry_turns: thread.retryable.keys().copied().collect(),
+    }
+}
+
+/// What kind of answer a request wants, on the wire.
+pub(crate) fn request_kind(kind: &RequestKind) -> WireRequestKind {
+    match kind {
+        RequestKind::Tool => WireRequestKind::Tool,
+        RequestKind::Question { questions } => WireRequestKind::Question {
+            questions: questions
+                .iter()
+                .map(|question| WireQuestion {
+                    header: question.header.clone(),
+                    question: question.question.clone(),
+                    options: question
+                        .options
+                        .iter()
+                        .map(|option| WireQuestionOption {
+                            label: option.label.clone(),
+                            description: option.description.clone(),
+                        })
+                        .collect(),
+                    multi_select: question.multi_select,
+                })
+                .collect(),
+        },
+        RequestKind::Plan { plan } => WireRequestKind::Plan { plan: plan.clone() },
+    }
+}
+
+/// Answers to questions, on the wire.
+pub(crate) fn wire_answers(answers: &[Answer]) -> Vec<WireAnswer> {
+    answers
+        .iter()
+        .map(|answer| WireAnswer {
+            chosen: answer.chosen.clone(),
+            other: answer.other.clone(),
+        })
+        .collect()
+}
+
+pub(crate) fn wire_plan_mode(mode: PlanMode) -> WirePlanMode {
+    match mode {
+        PlanMode::Default => WirePlanMode::Default,
+        PlanMode::AcceptEdits => WirePlanMode::AcceptEdits,
+    }
+}
+
+/// A client's answer to a request, for `decide`.
+fn decision_from_wire(decision: WireApprovalDecision) -> ApprovalDecision {
+    match decision {
+        WireApprovalDecision::Allow => ApprovalDecision::Allow,
+        WireApprovalDecision::Deny => ApprovalDecision::Deny,
+        WireApprovalDecision::Answer { answers } => ApprovalDecision::Answer {
+            answers: answers
+                .into_iter()
+                .map(|answer| Answer {
+                    chosen: answer.chosen,
+                    other: answer.other,
+                })
+                .collect(),
+        },
+        WireApprovalDecision::ApprovePlan { mode } => ApprovalDecision::ApprovePlan {
+            mode: match mode {
+                WirePlanMode::Default => PlanMode::Default,
+                WirePlanMode::AcceptEdits => PlanMode::AcceptEdits,
+            },
+        },
+        WireApprovalDecision::KeepPlanning { feedback } => {
+            ApprovalDecision::KeepPlanning { feedback }
+        }
     }
 }
 
@@ -577,6 +648,8 @@ mod tests {
                         tool: "Edit".into(),
                         subject: "src/lib.rs".into(),
                         description: Some("lib.rs".into()),
+                        tool_call: None,
+                        kind: oneiric_core::RequestKind::Tool,
                     },
                     requested_at: Timestamp::from_millis(8),
                 }],
@@ -613,6 +686,8 @@ mod tests {
                 tool: "Edit".into(),
                 subject: "src/lib.rs".into(),
                 description: Some("lib.rs".into()),
+                tool_call: None,
+                kind: WireRequestKind::Tool,
                 requested_at_ms: 8,
             }]
         );

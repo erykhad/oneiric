@@ -150,10 +150,21 @@ fn entry(entry: &Entry) -> WireEntry {
             request_id: request.request_id.clone(),
             tool: request.tool.clone(),
             subject: request.subject.clone(),
-            outcome: outcome.map(|outcome| match outcome {
+            tool_call: request.tool_call.clone(),
+            request: super::request_kind(&request.kind),
+            outcome: outcome.as_ref().map(|outcome| match outcome {
                 ApprovalOutcome::Allowed => WireApprovalOutcome::Allowed,
                 ApprovalOutcome::Denied => WireApprovalOutcome::Denied,
                 ApprovalOutcome::Cancelled => WireApprovalOutcome::Cancelled,
+                ApprovalOutcome::Answered { answers } => WireApprovalOutcome::Answered {
+                    answers: super::wire_answers(answers),
+                },
+                ApprovalOutcome::PlanApproved { mode } => WireApprovalOutcome::PlanApproved {
+                    mode: super::wire_plan_mode(*mode),
+                },
+                ApprovalOutcome::PlanSentBack { feedback } => WireApprovalOutcome::PlanSentBack {
+                    feedback: feedback.clone(),
+                },
             }),
         },
         Entry::Denied { tool, reason } => WireEntry::Denied {

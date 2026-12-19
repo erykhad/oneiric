@@ -4,8 +4,9 @@
 //! arrive in [`DecideContext`], so deciding stays pure.
 
 use crate::{
-    ApprovalDecision, ApprovalOutcome, Command, CurrentTurn, Effect, Event, ProjectId, ProjectRoot,
-    QueuedMessage, State, Thread, ThreadId, Timestamp, TurnOutcome, WorkingFolder,
+    ApprovalDecision, ApprovalOutcome, ApprovalRequest, Command, CurrentTurn, Effect, Event,
+    ProjectId, ProjectRoot, QueuedMessage, RequestKind, State, Thread, ThreadId, Timestamp,
+    TurnOutcome, WorkingFolder,
 };
 
 /// How long after a usage limit's reset a turn that was waiting for it
@@ -60,6 +61,8 @@ pub enum DecideError {
     NotCurrentTurn { thread_id: ThreadId, turn: u64 },
     #[error("turn {turn} of {thread_id} cannot be retried")]
     NotRetryable { thread_id: ThreadId, turn: u64 },
+    #[error("that answer does not fit request {request_id}: {reason}")]
+    InvalidAnswer { request_id: String, reason: String },
     #[error("{thread_id} has no approval {request_id} waiting")]
     UnknownApproval {
         thread_id: ThreadId,
@@ -344,29 +347,37 @@ pub fn decide(
                 thread_id: *thread_id,
                 request_id: request_id.clone(),
             };
-            let current = existing_thread(state, *thread_id)?
-                .turn
-                .as_ref()
-                .ok_or_else(unknown)?;
-            if !current
+            let thread = existing_thread(state, *thread_id)?;
+            let current = thread.turn.as_ref().ok_or_else(unknown)?;
+            let pending = current
                 .approvals
                 .iter()
-                .any(|pending| pending.request.request_id == *request_id)
+                .find(|pending| pending.request.request_id == *request_id)
+                .ok_or_else(unknown)?;
+            let decision = fitting(&pending.request, decision)?;
+            let mut events = vec![Event::ApprovalResolved {
+                thread_id: *thread_id,
+                turn: current.turn,
+                request_id: request_id.clone(),
+                outcome: decision.clone().into(),
+            }];
+            // A plan sent back with nothing to say stops the turn: the
+            // provider is told to stop with the answer, as Zed's "No,
+            // keep planning" does, so no interrupt of its own is sent.
+            if decision == (ApprovalDecision::KeepPlanning { feedback: None }) && !current.stopping
             {
-                return Err(unknown());
-            }
-            Ok(Decision {
-                events: vec![Event::ApprovalResolved {
+                events.push(Event::TurnStopRequested {
                     thread_id: *thread_id,
                     turn: current.turn,
-                    request_id: request_id.clone(),
-                    outcome: (*decision).into(),
-                }],
+                });
+            }
+            Ok(Decision {
+                events,
                 effects: vec![Effect::AnswerApproval {
                     thread_id: *thread_id,
                     turn: current.turn,
                     request_id: request_id.clone(),
-                    decision: *decision,
+                    decision,
                 }],
             })
         }
@@ -804,6 +815,59 @@ fn stop_running(thread: &Thread, current: &CurrentTurn) -> Decision {
 
 fn existing_thread(state: &State, id: ThreadId) -> Result<&Thread, DecideError> {
     state.threads.get(&id).ok_or(DecideError::UnknownThread(id))
+}
+
+/// `decision` as an answer to `request`, if it fits the request's kind:
+/// allow or deny for a tool call; for questions, one answer per question
+/// from the options it offers (at most one for a single choice), or a
+/// deny; for a plan, accepted, sent back (feedback with nothing in it is
+/// none) or denied.
+fn fitting(
+    request: &ApprovalRequest,
+    decision: &ApprovalDecision,
+) -> Result<ApprovalDecision, DecideError> {
+    let invalid = |reason: &str| DecideError::InvalidAnswer {
+        request_id: request.request_id.clone(),
+        reason: reason.to_owned(),
+    };
+    match (&request.kind, decision) {
+        (RequestKind::Tool, ApprovalDecision::Allow | ApprovalDecision::Deny)
+        | (RequestKind::Question { .. } | RequestKind::Plan { .. }, ApprovalDecision::Deny)
+        | (RequestKind::Plan { .. }, ApprovalDecision::ApprovePlan { .. }) => Ok(decision.clone()),
+        (RequestKind::Plan { .. }, ApprovalDecision::KeepPlanning { feedback }) => {
+            Ok(ApprovalDecision::KeepPlanning {
+                feedback: feedback.as_deref().and_then(non_empty),
+            })
+        }
+        (RequestKind::Question { questions }, ApprovalDecision::Answer { answers }) => {
+            if answers.len() != questions.len() {
+                return Err(invalid("it needs one answer per question"));
+            }
+            let mut fitted = Vec::with_capacity(answers.len());
+            for (question, answer) in questions.iter().zip(answers) {
+                if answer
+                    .chosen
+                    .iter()
+                    .any(|label| !question.options.iter().any(|option| option.label == *label))
+                {
+                    return Err(invalid(
+                        "an answer chose an option its question does not offer",
+                    ));
+                }
+                if !question.multi_select && answer.chosen.len() > 1 {
+                    return Err(invalid("a question with one choice got several"));
+                }
+                fitted.push(crate::Answer {
+                    chosen: answer.chosen.clone(),
+                    other: answer.other.as_deref().and_then(non_empty),
+                });
+            }
+            Ok(ApprovalDecision::Answer { answers: fitted })
+        }
+        (RequestKind::Tool, _) => Err(invalid("a tool call is allowed or denied")),
+        (RequestKind::Question { .. }, _) => Err(invalid("questions take their answers")),
+        (RequestKind::Plan { .. }, _) => Err(invalid("a plan is approved or sent back")),
+    }
 }
 
 /// Thread `thread_id`'s running turn, which must be number `turn`.
@@ -2278,6 +2342,8 @@ mod tests {
             tool: "Edit".into(),
             subject: "src/lib.rs".into(),
             description: Some("lib.rs".into()),
+            tool_call: None,
+            kind: crate::RequestKind::Tool,
         }
     }
 
@@ -3271,5 +3337,192 @@ mod tests {
             decide(&State::default(), &retry(1), ctx(7)),
             Err(DecideError::UnknownThread(thread_id))
         );
+    }
+
+    // Questions and plans.
+
+    fn asking(id: &str, kind: crate::RequestKind) -> State {
+        let state = then(thread_in_no_project(), &send(1, "go"), 3);
+        let ask = Command::RequestApproval {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            request: crate::ApprovalRequest {
+                kind,
+                tool_call: Some("toolu_1".into()),
+                ..request(id)
+            },
+        };
+        then(state, &ask, 4)
+    }
+
+    fn questions() -> crate::RequestKind {
+        let option = |label: &str| crate::QuestionOption {
+            label: label.into(),
+            description: String::new(),
+        };
+        crate::RequestKind::Question {
+            questions: vec![
+                crate::Question {
+                    header: "Storage".into(),
+                    question: "Where should the counts live?".into(),
+                    options: vec![option("Redis"), option("In memory")],
+                    multi_select: false,
+                },
+                crate::Question {
+                    header: "Routes".into(),
+                    question: "Which routes?".into(),
+                    options: vec![option("/api/export"), option("/api/reports")],
+                    multi_select: true,
+                },
+            ],
+        }
+    }
+
+    fn answer(chosen: &[&str], other: Option<&str>) -> crate::Answer {
+        crate::Answer {
+            chosen: chosen.iter().map(|label| (*label).into()).collect(),
+            other: other.map(Into::into),
+        }
+    }
+
+    /// Questions are answered one answer per question, from the options
+    /// they offer or in the user's words; the answers go to the provider.
+    #[test]
+    fn questions_take_one_answer_each_from_their_options() {
+        let state = asking("q", questions());
+        assert_eq!(status(&state), crate::ThreadStatus::NeedsApproval);
+        let answers = vec![
+            answer(&["Redis"], None),
+            answer(&["/api/export", "/api/reports"], Some("and /api/files")),
+        ];
+        let decision = crate::ApprovalDecision::Answer {
+            answers: answers.clone(),
+        };
+        assert_eq!(
+            decide(&state, &resolve("q", decision.clone()), ctx(5)),
+            Ok(Decision {
+                events: vec![resolved("q", crate::ApprovalOutcome::Answered { answers })],
+                effects: vec![Effect::AnswerApproval {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                    request_id: "q".into(),
+                    decision,
+                }],
+            })
+        );
+        // A skipped question has neither; declining all of it is a deny.
+        let skipped = crate::ApprovalDecision::Answer {
+            answers: vec![answer(&[], None), answer(&["/api/export"], None)],
+        };
+        assert!(decide(&state, &resolve("q", skipped), ctx(5)).is_ok());
+        assert!(decide(&state, &resolve("q", crate::ApprovalDecision::Deny), ctx(5)).is_ok());
+        let invalid = |decision| {
+            matches!(
+                decide(&state, &resolve("q", decision), ctx(5)),
+                Err(DecideError::InvalidAnswer { .. })
+            )
+        };
+        // One answer per question, from its options, one for a single
+        // choice; a tool call's or a plan's answer does not fit.
+        assert!(invalid(crate::ApprovalDecision::Answer {
+            answers: vec![answer(&["Redis"], None)]
+        }));
+        assert!(invalid(crate::ApprovalDecision::Answer {
+            answers: vec![answer(&["Mongo"], None), answer(&[], None)]
+        }));
+        assert!(invalid(crate::ApprovalDecision::Answer {
+            answers: vec![answer(&["Redis", "In memory"], None), answer(&[], None)]
+        }));
+        assert!(invalid(crate::ApprovalDecision::Allow));
+        assert!(invalid(crate::ApprovalDecision::ApprovePlan {
+            mode: crate::PlanMode::Default
+        }));
+    }
+
+    /// A plan is accepted in the mode chosen, or sent back: with what to
+    /// change, the provider goes on planning; without, the turn stops.
+    #[test]
+    fn a_plan_is_approved_or_sent_back() {
+        let plan = || crate::RequestKind::Plan {
+            plan: "1. Add it".into(),
+        };
+        let state = asking("p", plan());
+        let effect = |decision| Effect::AnswerApproval {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            request_id: "p".into(),
+            decision,
+        };
+        let approve = crate::ApprovalDecision::ApprovePlan {
+            mode: crate::PlanMode::AcceptEdits,
+        };
+        assert_eq!(
+            decide(&state, &resolve("p", approve.clone()), ctx(5)),
+            Ok(Decision {
+                events: vec![resolved(
+                    "p",
+                    crate::ApprovalOutcome::PlanApproved {
+                        mode: crate::PlanMode::AcceptEdits
+                    }
+                )],
+                effects: vec![effect(approve)],
+            })
+        );
+        let feedback = crate::ApprovalDecision::KeepPlanning {
+            feedback: Some("No Redis.".into()),
+        };
+        assert_eq!(
+            decide(&state, &resolve("p", feedback.clone()), ctx(5)),
+            Ok(Decision {
+                events: vec![resolved(
+                    "p",
+                    crate::ApprovalOutcome::PlanSentBack {
+                        feedback: Some("No Redis.".into())
+                    }
+                )],
+                effects: vec![effect(feedback)],
+            })
+        );
+        // Nothing to say: the provider stops the turn, as for a stop.
+        for blank in [None, Some("  ".to_owned())] {
+            let back = crate::ApprovalDecision::KeepPlanning { feedback: blank };
+            assert_eq!(
+                decide(&state, &resolve("p", back), ctx(5)),
+                Ok(Decision {
+                    events: vec![
+                        resolved("p", crate::ApprovalOutcome::PlanSentBack { feedback: None }),
+                        Event::TurnStopRequested {
+                            thread_id: ThreadId::new(1),
+                            turn: 1
+                        },
+                    ],
+                    effects: vec![effect(crate::ApprovalDecision::KeepPlanning {
+                        feedback: None
+                    })],
+                })
+            );
+        }
+        for wrong in [
+            crate::ApprovalDecision::Allow,
+            crate::ApprovalDecision::Answer { answers: vec![] },
+        ] {
+            assert!(matches!(
+                decide(&state, &resolve("p", wrong), ctx(5)),
+                Err(DecideError::InvalidAnswer { .. })
+            ));
+        }
+        // A tool call takes allow or deny only.
+        let tool = asking("t", crate::RequestKind::Tool);
+        assert!(matches!(
+            decide(
+                &tool,
+                &resolve(
+                    "t",
+                    crate::ApprovalDecision::KeepPlanning { feedback: None }
+                ),
+                ctx(5)
+            ),
+            Err(DecideError::InvalidAnswer { .. })
+        ));
     }
 }

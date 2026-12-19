@@ -7,15 +7,16 @@
 //! order, and turns them into [`Row`]s: which verb a tool row reads, what
 //! is open, where a notice goes. What is open is this window's own state.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use oneiric_protocol::ThreadId;
 use oneiric_protocol::transcript::{
-    TranscriptChange, WireEntry, WireStreaming, WireTaskStatus, WireToolCall, WireToolKind,
-    WireToolStatus, WireTurn, WireTurnOutcome,
+    TranscriptChange, WireApprovalOutcome, WireEntry, WireStreaming, WireTaskStatus, WireToolCall,
+    WireToolKind, WireToolStatus, WireTurn, WireTurnOutcome,
 };
+use oneiric_protocol::{ThreadId, WireAnswer, WireQuestion, WireRequestKind};
 
 use super::Tone;
+use super::cards::{AnsweredCard, AskCard, AskProgress, PlanCard, PlanState};
 use super::usage::format_duration;
 
 /// What the conversation says while a thread has no turns yet.
@@ -64,6 +65,13 @@ pub enum Row {
     /// A line across the conversation: "Stopped by you", "Claude went on
     /// by itself".
     Marker { text: String },
+    /// A question Claude waits for an answer to (boards 25 and 26).
+    Ask(AskCard),
+    /// Claude's questions, once answered, skipped or left (board 27).
+    Answered(AnsweredCard),
+    /// Claude's plan, waiting or answered (boards 29–31); `key` opens an
+    /// answered one.
+    Plan { key: Key, card: PlanCard },
     /// A block that says how a turn stopped, or what it waits for.
     Notice {
         tone: Option<Tone>,
@@ -95,26 +103,34 @@ pub struct RetryButton {
     pub waiting: bool,
 }
 
-/// Which turns offer Retry, as the thread's row lists them, and which of
-/// those this window has asked to retry already.
+/// What the conversation's buttons act on: which turns offer Retry, as
+/// the thread's row lists them, which of those this window has asked to
+/// retry, and which requests it has sent an answer to (their buttons
+/// wait).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Retries<'a> {
-    pub turns: &'a [u64],
-    pub sending: &'a [u64],
+pub struct Actions<'a> {
+    pub retry_turns: &'a [u64],
+    pub retrying: &'a [u64],
+    pub answering: &'a [String],
 }
 
-impl Retries<'_> {
-    /// No turn offers Retry.
-    pub const NONE: Retries<'static> = Retries {
-        turns: &[],
-        sending: &[],
+impl Actions<'_> {
+    /// Nothing to act on.
+    pub const NONE: Actions<'static> = Actions {
+        retry_turns: &[],
+        retrying: &[],
+        answering: &[],
     };
 
     fn button(&self, turn: u64) -> Option<RetryButton> {
-        self.turns.contains(&turn).then(|| RetryButton {
+        self.retry_turns.contains(&turn).then(|| RetryButton {
             turn,
-            waiting: self.sending.contains(&turn),
+            waiting: self.retrying.contains(&turn),
         })
+    }
+
+    fn answering(&self, request_id: &str) -> bool {
+        self.answering.iter().any(|id| id == request_id)
     }
 }
 
@@ -184,6 +200,9 @@ pub struct TranscriptModel {
     streaming: Option<(u64, WireStreaming)>,
     /// Rows the user opened or closed, against how they start.
     toggled: HashSet<Key>,
+    /// Where the user is in answering each request's questions, until
+    /// the answers are sent.
+    asks: HashMap<String, AskProgress>,
 }
 
 impl TranscriptModel {
@@ -322,6 +341,73 @@ impl TranscriptModel {
         self.streaming = None;
     }
 
+    /// The questions request `request_id` asks, if a turn shown has it.
+    fn questions(&self, request_id: &str) -> Option<&[WireQuestion]> {
+        self.turns.iter().rev().find_map(|turn| {
+            turn.entries.iter().find_map(|entry| match entry {
+                WireEntry::Approval {
+                    request_id: id,
+                    request: WireRequestKind::Question { questions },
+                    ..
+                } if id == request_id => Some(questions.as_slice()),
+                _ => None,
+            })
+        })
+    }
+
+    /// Choose option `number` (from 1) of the question request
+    /// `request_id` shows: for one choice it replaces the last, for
+    /// several it is ticked or unticked. Nothing for a number it lacks.
+    pub fn choose(&mut self, request_id: &str, number: usize) {
+        let index = self
+            .asks
+            .get(request_id)
+            .map_or(0, |progress| progress.index);
+        let Some(question) = self
+            .questions(request_id)
+            .and_then(|questions| questions.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(option) = number
+            .checked_sub(1)
+            .and_then(|at| question.options.get(at))
+        {
+            let label = option.label.clone();
+            self.asks
+                .entry(request_id.to_owned())
+                .or_default()
+                .choose(&question, &label);
+        }
+    }
+
+    /// Go on from the question request `request_id` shows, with `typed`
+    /// as its answer in the user's words; every answer, once the last
+    /// question has one.
+    pub fn ask_next(&mut self, request_id: &str, typed: &str) -> Option<Vec<WireAnswer>> {
+        let count = self.questions(request_id)?.len();
+        self.asks
+            .entry(request_id.to_owned())
+            .or_default()
+            .next(count, typed)
+    }
+
+    /// Skip the question request `request_id` shows; every answer, once
+    /// that was the last.
+    pub fn ask_skip(&mut self, request_id: &str) -> Option<Vec<WireAnswer>> {
+        let count = self.questions(request_id)?.len();
+        self.asks
+            .entry(request_id.to_owned())
+            .or_default()
+            .skip(count)
+    }
+
+    /// Back to the question before; what was typed for it.
+    pub fn ask_back(&mut self, request_id: &str) -> Option<String> {
+        self.asks.get_mut(request_id)?.back()
+    }
+
     /// Open a closed row, or close an open one.
     pub fn toggle(&mut self, key: Key) {
         if !self.toggled.remove(&key) {
@@ -333,7 +419,7 @@ impl TranscriptModel {
     /// running turn waits for, as its row's status words it (approval, a
     /// usage limit), for the turn's header.
     /// `retries` says which turns offer Retry.
-    pub fn rows(&self, now_ms: u64, waiting: Option<(&str, Tone)>, retries: &Retries) -> Vec<Row> {
+    pub fn rows(&self, now_ms: u64, waiting: Option<(&str, Tone)>, retries: &Actions) -> Vec<Row> {
         let mut rows = Vec::new();
         if self.earlier.is_some() {
             rows.push(Row::LoadingEarlier);
@@ -360,7 +446,7 @@ impl TranscriptModel {
         streaming: Option<&WireStreaming>,
         now_ms: u64,
         waiting: Option<(&str, Tone)>,
-        retries: &Retries,
+        retries: &Actions,
         rows: &mut Vec<Row>,
     ) {
         let number = turn.header.turn;
@@ -408,11 +494,78 @@ impl TranscriptModel {
             rows.push(header);
         }
         let running = turn.header.ending.is_none();
+        // A question's or a plan's card stands for its tool call.
+        let asked_calls: Vec<&str> = turn
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                WireEntry::Approval {
+                    tool_call: Some(call),
+                    request: WireRequestKind::Question { .. } | WireRequestKind::Plan { .. },
+                    ..
+                } => Some(call.as_str()),
+                _ => None,
+            })
+            .collect();
         for (index, entry) in turn.entries.iter().enumerate().skip(skip) {
             let key = Key {
                 turn: number,
                 index: u32::try_from(index).unwrap_or(u32::MAX),
             };
+            match entry {
+                WireEntry::Tool(call) if asked_calls.contains(&call.id.as_str()) => continue,
+                WireEntry::Approval {
+                    request_id,
+                    request: WireRequestKind::Question { questions },
+                    outcome,
+                    ..
+                } => {
+                    rows.push(match outcome {
+                        None if running => {
+                            let progress = self.asks.get(request_id).cloned().unwrap_or_default();
+                            match AskCard::new(
+                                request_id,
+                                questions,
+                                &progress,
+                                retries.answering(request_id),
+                            ) {
+                                Some(card) => Row::Ask(card),
+                                None => continue,
+                            }
+                        }
+                        None => Row::Answered(AnsweredCard::new(
+                            questions,
+                            &WireApprovalOutcome::Cancelled,
+                        )),
+                        Some(outcome) => Row::Answered(AnsweredCard::new(questions, outcome)),
+                    });
+                    continue;
+                }
+                WireEntry::Approval {
+                    request_id,
+                    request: WireRequestKind::Plan { plan },
+                    outcome,
+                    ..
+                } => {
+                    let state = match outcome {
+                        None if !running => PlanState::NotReviewed,
+                        outcome => PlanState::of(outcome.as_ref()),
+                    };
+                    let pending = state == PlanState::Pending;
+                    rows.push(Row::Plan {
+                        key,
+                        card: PlanCard {
+                            request_id: request_id.clone(),
+                            plan: plan.clone(),
+                            open: pending || self.open(key, false),
+                            state,
+                            waiting: retries.answering(request_id),
+                        },
+                    });
+                    continue;
+                }
+                _ => {}
+            }
             self.entry_rows(
                 key,
                 entry,
@@ -775,7 +928,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            model.rows(0, None, &Retries::NONE),
+            model.rows(0, None, &Actions::NONE),
             [
                 Row::User {
                     text: "run the tests".into()
@@ -806,7 +959,7 @@ mod tests {
         );
         let outputs = |model: &TranscriptModel| {
             model
-                .rows(0, None, &Retries::NONE)
+                .rows(0, None, &Actions::NONE)
                 .into_iter()
                 .filter_map(|row| match row {
                     Row::Output { key, .. } => Some(key.index),
@@ -834,7 +987,7 @@ mod tests {
             None,
         );
         let verbs: Vec<_> = model
-            .rows(0, None, &Retries::NONE)
+            .rows(0, None, &Actions::NONE)
             .into_iter()
             .filter_map(|row| match row {
                 Row::Tool(tool) => Some((tool.verb, tool.state)),
@@ -874,11 +1027,11 @@ mod tests {
             )],
             None,
         );
-        let rows = model.rows(0, None, &Retries::NONE);
+        let rows = model.rows(0, None, &Actions::NONE);
         assert!(matches!(&rows[2], Row::Tool(t) if t.counts == Some((2, 1)) && !t.open));
         model.toggle(Key { turn: 1, index: 0 });
         assert_eq!(
-            model.rows(0, None, &Retries::NONE)[3],
+            model.rows(0, None, &Actions::NONE)[3],
             Row::Change {
                 key: Key { turn: 1, index: 0 },
                 removed: vec!["a".into()],
@@ -891,7 +1044,7 @@ mod tests {
     fn a_running_turn_says_how_long_it_has_worked_or_what_it_waits_for() {
         let model = shown(vec![turn(header(1, Some("x"), None), vec![])], None);
         assert_eq!(
-            model.rows(34_000, None, &Retries::NONE)[1],
+            model.rows(34_000, None, &Actions::NONE)[1],
             Row::AgentHeader {
                 meta: "Working · 24s".into(),
                 tone: Some(Tone::Accent),
@@ -902,7 +1055,7 @@ mod tests {
             model.rows(
                 34_000,
                 Some(("Needs approval", Tone::Warning)),
-                &Retries::NONE
+                &Actions::NONE
             )[1],
             Row::AgentHeader {
                 meta: "Needs approval".into(),
@@ -921,7 +1074,7 @@ mod tests {
         };
         model.streaming(THREAD, 1, Some(streaming("Hel")));
         assert_eq!(
-            model.rows(10_000, None, &Retries::NONE).last(),
+            model.rows(10_000, None, &Actions::NONE).last(),
             Some(&Row::Streaming { text: "Hel".into() })
         );
         model.changed(
@@ -938,7 +1091,7 @@ mod tests {
             },
         );
         assert_eq!(
-            model.rows(10_000, None, &Retries::NONE).last(),
+            model.rows(10_000, None, &Actions::NONE).last(),
             Some(&Row::Text {
                 text: "Hello".into()
             })
@@ -970,7 +1123,7 @@ mod tests {
         );
         assert!(
             !model
-                .rows(0, None, &Retries::NONE)
+                .rows(0, None, &Actions::NONE)
                 .iter()
                 .any(|row| matches!(row, Row::Streaming { .. }))
         );
@@ -1003,7 +1156,7 @@ mod tests {
             )],
             Some(40),
         );
-        assert_eq!(model.rows(0, None, &Retries::NONE)[0], Row::LoadingEarlier);
+        assert_eq!(model.rows(0, None, &Actions::NONE)[0], Row::LoadingEarlier);
         assert_eq!(model.read_earlier(), Some((THREAD, 40)));
         assert_eq!(model.read_earlier(), None);
         model.page(
@@ -1016,7 +1169,7 @@ mod tests {
             )],
             None,
         );
-        let rows = model.rows(0, None, &Retries::NONE);
+        let rows = model.rows(0, None, &Actions::NONE);
         assert_eq!(
             rows[0],
             Row::User {
@@ -1033,7 +1186,7 @@ mod tests {
                 vec![turn(header(1, Some("x"), Some(outcome)), vec![])],
                 None,
             )
-            .rows(0, None, &Retries::NONE)
+            .rows(0, None, &Actions::NONE)
             .last()
             .cloned()
             .unwrap()
@@ -1100,15 +1253,16 @@ mod tests {
                 })
                 .collect()
         };
-        let none = retry_of(model.rows(0, None, &Retries::NONE));
+        let none = retry_of(model.rows(0, None, &Actions::NONE));
         assert_eq!(none[0].1, None);
         assert_eq!(none[1].0, "Claude didn’t finish. Send a message to go on.");
         let offered = retry_of(model.rows(
             0,
             None,
-            &Retries {
-                turns: &[1, 2],
-                sending: &[2],
+            &Actions {
+                retry_turns: &[1, 2],
+                retrying: &[2],
+                answering: &[],
             },
         ));
         assert_eq!(
@@ -1141,7 +1295,7 @@ mod tests {
         };
         let model = shown(vec![turn(header(1, Some("x"), None), vec![wait])], None);
         let notice = model
-            .rows(0, None, &Retries::NONE)
+            .rows(0, None, &Actions::NONE)
             .into_iter()
             .find(|row| matches!(row, Row::Notice { .. }))
             .unwrap();
@@ -1170,7 +1324,7 @@ mod tests {
             None,
         );
         assert!(matches!(
-            limited.rows(0, None, &Retries::NONE).last(),
+            limited.rows(0, None, &Actions::NONE).last(),
             Some(Row::Notice { menu: None, .. })
         ));
     }
@@ -1188,7 +1342,7 @@ mod tests {
             )],
             None,
         );
-        let rows = model.rows(0, None, &Retries::NONE);
+        let rows = model.rows(0, None, &Actions::NONE);
         assert_eq!(
             rows[0],
             Row::Marker {
@@ -1213,7 +1367,7 @@ mod tests {
         );
         model.toggle(Key { turn: 1, index: 0 });
         assert_eq!(
-            model.rows(0, None, &Retries::NONE)[2],
+            model.rows(0, None, &Actions::NONE)[2],
             Row::Thinking {
                 key: Key { turn: 1, index: 0 },
                 label: "Thought for 8s".into(),
@@ -1228,7 +1382,7 @@ mod tests {
         let mut model = shown(vec![turn(header(1, Some("x"), None), vec![])], None);
         model.show(Some(ThreadId::new(2)));
         assert!(!model.loaded());
-        assert!(model.rows(0, None, &Retries::NONE).is_empty());
+        assert!(model.rows(0, None, &Actions::NONE).is_empty());
         // A late page for the old thread is dropped.
         model.page(
             THREAD,

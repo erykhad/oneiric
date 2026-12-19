@@ -17,8 +17,26 @@ expression: json_schema()
         "minimum": 0,
         "type": "integer"
       },
+      "WireAnswer": {
+        "description": "The answer to one question: the options chosen, by label, and what the\nuser typed. Neither: the question was skipped.",
+        "properties": {
+          "chosen": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "other": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "WireApprovalDecision": {
-        "description": "The answer to an approval.",
+        "description": "The answer to an approval. Which ones fit depends on the request's\n`kind`: a tool call takes `allow` or `deny`; questions take `answer`\n(or `deny`); a plan takes `approve_plan` or `keep_planning` (or\n`deny`).",
         "oneOf": [
           {
             "const": "allow",
@@ -29,6 +47,72 @@ expression: json_schema()
             "const": "deny",
             "description": "Do not run it.",
             "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "description": "The answers to the questions, one per question in their order.",
+            "properties": {
+              "answer": {
+                "properties": {
+                  "answers": {
+                    "items": {
+                      "$ref": "#/$defs/WireAnswer"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "answers"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "answer"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Accept the plan and leave plan mode in `mode`.",
+            "properties": {
+              "approve_plan": {
+                "properties": {
+                  "mode": {
+                    "$ref": "#/$defs/WirePlanMode"
+                  }
+                },
+                "required": [
+                  "mode"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "approve_plan"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Keep planning: with `feedback`, the agent is told what to change\nand plans on; without, its turn stops.",
+            "properties": {
+              "keep_planning": {
+                "properties": {
+                  "feedback": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "keep_planning"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -253,7 +337,7 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Answer the approval `request_id` the thread's row lists: the agent\nruns the tool call (`allow`, this once) or is told the user declined\nit (`deny`). Rejected if the thread does not list that request (it\nwas answered, or its turn ended).",
+            "description": "Answer the approval `request_id` the thread's row lists: the agent\nruns the tool call (`allow`, this once) or is told the user declined\nit (`deny`); its questions get their answers (`answer`); its plan\nis accepted (`approve_plan`) or sent back (`keep_planning`).\nRejected if the thread does not list that request (it was answered,\nor its turn ended), or if the answer does not fit its kind.",
             "properties": {
               "decision": {
                 "$ref": "#/$defs/WireApprovalDecision"
@@ -429,6 +513,21 @@ expression: json_schema()
               "thread_id"
             ],
             "type": "object"
+          }
+        ]
+      },
+      "WirePlanMode": {
+        "description": "The permission mode an accepted plan leaves plan mode in.",
+        "oneOf": [
+          {
+            "const": "default",
+            "description": "Supervised: edits and commands that are not read-only ask first.",
+            "type": "string"
+          },
+          {
+            "const": "accept_edits",
+            "description": "File edits go ahead without asking.",
+            "type": "string"
           }
         ]
       }
@@ -874,6 +973,24 @@ expression: json_schema()
         "minimum": 0,
         "type": "integer"
       },
+      "WireAnswer": {
+        "description": "The answer to one question: the options chosen, by label, and what the\nuser typed. Neither: the question was skipped.",
+        "properties": {
+          "chosen": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "other": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "WireApproval": {
         "description": "A tool call the agent asks to run, waiting for the user's answer, in\nthe words to show.",
         "properties": {
@@ -883,6 +1000,10 @@ expression: json_schema()
               "string",
               "null"
             ]
+          },
+          "kind": {
+            "$ref": "#/$defs/WireRequestKind",
+            "description": "What kind of answer it wants; left out for a tool call."
           },
           "request_id": {
             "description": "The agent's id for the request; `resolve_approval` names it.",
@@ -900,6 +1021,13 @@ expression: json_schema()
           "tool": {
             "description": "The tool, as the agent names it (`Bash`, `Edit`).",
             "type": "string"
+          },
+          "tool_call": {
+            "description": "The tool call it asks about, if the agent said; a question's or a\nplan's card stands for that call.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -924,6 +1052,72 @@ expression: json_schema()
             "const": "cancelled",
             "description": "Nobody answered it: the agent withdrew it, or the turn ended first.",
             "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "description": "The questions were answered, one answer per question (a skipped\none has neither choices nor words).",
+            "properties": {
+              "answered": {
+                "properties": {
+                  "answers": {
+                    "items": {
+                      "$ref": "#/$defs/WireAnswer"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "answers"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "answered"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "The plan was accepted, leaving plan mode in `mode`.",
+            "properties": {
+              "plan_approved": {
+                "properties": {
+                  "mode": {
+                    "$ref": "#/$defs/WirePlanMode"
+                  }
+                },
+                "required": [
+                  "mode"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "plan_approved"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "The plan was sent back, with what to change if the user said.",
+            "properties": {
+              "plan_sent_back": {
+                "properties": {
+                  "feedback": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "plan_sent_back"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -989,7 +1183,7 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "The agent asked whether it may run a tool call; `outcome` is left\nout while it waits (the thread's row lists it, to answer).",
+            "description": "The agent asked for the user's say: to run a tool call, its\nquestions, its plan (`request`). `outcome` is left out while it waits\n(the thread's row lists it, to answer).",
             "properties": {
               "kind": {
                 "const": "approval",
@@ -1005,6 +1199,10 @@ expression: json_schema()
                   }
                 ]
               },
+              "request": {
+                "$ref": "#/$defs/WireRequestKind",
+                "description": "What kind of answer it wants (as the row's `kind`); left out\nfor a tool call."
+              },
               "request_id": {
                 "type": "string"
               },
@@ -1013,6 +1211,13 @@ expression: json_schema()
               },
               "tool": {
                 "type": "string"
+              },
+              "tool_call": {
+                "description": "The tool call it asks about, if the agent said.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -1241,6 +1446,21 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WirePlanMode": {
+        "description": "The permission mode an accepted plan leaves plan mode in.",
+        "oneOf": [
+          {
+            "const": "default",
+            "description": "Supervised: edits and commands that are not read-only ask first.",
+            "type": "string"
+          },
+          {
+            "const": "accept_edits",
+            "description": "File edits go ahead without asking.",
+            "type": "string"
+          }
+        ]
+      },
       "WireProgram": {
         "description": "Where the provider's program is, or why there is none to run.",
         "oneOf": [
@@ -1396,6 +1616,50 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireQuestion": {
+        "description": "A question the agent asks, with the options it offers; the user may\nalso answer in words of their own.",
+        "properties": {
+          "header": {
+            "description": "A short label for it (\"Storage\").",
+            "type": "string"
+          },
+          "multi_select": {
+            "description": "Any number of options may be chosen. Left out while false.",
+            "type": "boolean"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/$defs/WireQuestionOption"
+            },
+            "type": "array"
+          },
+          "question": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "header",
+          "question",
+          "options"
+        ],
+        "type": "object"
+      },
+      "WireQuestionOption": {
+        "description": "An option a question offers.",
+        "properties": {
+          "description": {
+            "description": "What choosing it means; left out when empty.",
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label"
+        ],
+        "type": "object"
+      },
       "WireQueuedMessage": {
         "description": "A message waiting in a thread's queue.",
         "properties": {
@@ -1419,6 +1683,61 @@ expression: json_schema()
           "text"
         ],
         "type": "object"
+      },
+      "WireRequestKind": {
+        "description": "What kind of answer a request wants; left out for a tool call.",
+        "oneOf": [
+          {
+            "description": "Allow or deny one tool call.",
+            "properties": {
+              "type": {
+                "const": "tool",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The agent's questions, each to answer.",
+            "properties": {
+              "questions": {
+                "items": {
+                  "$ref": "#/$defs/WireQuestion"
+                },
+                "type": "array"
+              },
+              "type": {
+                "const": "question",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "questions"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The agent's plan (Markdown), to accept or send back.",
+            "properties": {
+              "plan": {
+                "type": "string"
+              },
+              "type": {
+                "const": "plan",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "plan"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "WireSignIn": {
         "description": "What the provider's program says about its sign-in.",

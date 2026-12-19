@@ -83,6 +83,20 @@ impl Submissions {
         })
     }
 
+    /// The requests of thread `thread_id` an answer to is in flight.
+    pub(super) fn answered(&self, thread_id: ThreadId) -> Vec<String> {
+        self.in_flight
+            .iter()
+            .filter_map(|(_, pending)| match pending {
+                Pending::Approval {
+                    thread_id: t,
+                    request_id,
+                } if *t == thread_id => Some(request_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The turns of thread `thread_id` whose retry is in flight.
     pub(super) fn retrying(&self, thread_id: ThreadId) -> Vec<u64> {
         self.in_flight

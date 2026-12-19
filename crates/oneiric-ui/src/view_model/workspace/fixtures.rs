@@ -218,6 +218,8 @@ impl WorkspaceModel {
                 tool: "Bash".into(),
                 subject: "cargo add gpui-component --features tree-sitter".into(),
                 description: Some("Add the component library to oneiric-ui".into()),
+                tool_call: None,
+                kind: Default::default(),
                 requested_at_ms: now,
             }],
             queue: Vec::new(),
@@ -282,7 +284,7 @@ fn fixture_machine() -> WireMachine {
 
 /// The conversation fixtures the gallery renders, one per scenario the
 /// design canvas's Conversation page draws.
-pub const CONVERSATION_FIXTURES: [&str; 14] = [
+pub const CONVERSATION_FIXTURES: [&str; 21] = [
     "conversation-empty",
     "conversation-history",
     "conversation-streaming",
@@ -294,9 +296,16 @@ pub const CONVERSATION_FIXTURES: [&str; 14] = [
     "conversation-limit-wait",
     "conversation-limited",
     "conversation-error",
+    "conversation-retried",
     "conversation-interrupted",
     "conversation-background",
     "conversation-offline",
+    "conversation-ask-single",
+    "conversation-ask-multi",
+    "conversation-ask-answered",
+    "conversation-plan",
+    "conversation-plan-approved",
+    "conversation-plan-feedback",
 ];
 
 mod conversation {
@@ -305,6 +314,7 @@ mod conversation {
         WireToolCall, WireToolKind, WireToolStatus, WireTurn, WireTurnEnding, WireTurnHeader,
         WireTurnOutcome,
     };
+    use oneiric_protocol::{WireApproval, WireQuestion, WireQuestionOption, WireRequestKind};
 
     pub(super) const MIN: u64 = 60_000;
 
@@ -407,7 +417,105 @@ mod conversation {
             request_id: "r0".into(),
             tool: "Bash".into(),
             subject: subject.into(),
+            tool_call: None,
+            request: Default::default(),
             outcome: Some(outcome),
+        }
+    }
+
+    /// The two questions the canvas's boards 25–27 ask.
+    pub(super) fn rate_limit_questions() -> Vec<WireQuestion> {
+        let option = |label: &str, description: &str| WireQuestionOption {
+            label: label.into(),
+            description: description.into(),
+        };
+        vec![
+            WireQuestion {
+                header: "Storage".into(),
+                question: "Where should the counts live?".into(),
+                options: vec![
+                    option("Redis", "Shared across instances. Adds ioredis."),
+                    option(
+                        "In memory",
+                        "No new dependency, but each instance counts on its own.",
+                    ),
+                    option(
+                        "Postgres",
+                        "Shared, uses the existing pool, slower under load.",
+                    ),
+                ],
+                multi_select: false,
+            },
+            WireQuestion {
+                header: "Routes".into(),
+                question: "Which routes should it cover?".into(),
+                options: vec![
+                    option("/api/export", "The route in the request."),
+                    option("/api/reports", "Builds the same CSVs, unthrottled today."),
+                    option("/api/search", "Cheap, but called on every keystroke."),
+                ],
+                multi_select: true,
+            },
+        ]
+    }
+
+    /// The plan board 29 shows, and the one board 31 revises it to.
+    pub(super) const PLAN: &str = "### Rate-limit the export routes\n\n1. Add `rateLimit()` middleware in `src/server/middleware/rateLimit.ts`, counting in Redis per org.\n2. Mount it before the cache in `app.ts`, on `/api/export` and `/api/reports`.\n3. Answer the 11th request in a minute with 429 and `Retry-After`.\n4. Test it in `rateLimit.test.ts`: 10 pass, the 11th gets 429.";
+    pub(super) const PLAN_IN_MEMORY: &str = "### Rate-limit the export routes, in memory\n\n1. Count requests per org in a `Map` that resets each minute; no new dependency.\n2. Mount it before the cache on `/api/export` and `/api/reports`.\n3. Test the 11th request gets 429.";
+
+    /// A request Claude asks: as the row lists it while it waits, and as
+    /// the turn's entry (with its tool call, which the card stands for).
+    pub(super) fn asked(
+        request_id: &str,
+        tool: &str,
+        kind: WireRequestKind,
+        outcome: Option<WireApprovalOutcome>,
+    ) -> [WireEntry; 2] {
+        let call = format!("toolu_{request_id}");
+        let WireEntry::Tool(mut hidden) = tool_entry(&call) else {
+            unreachable!("tool_entry makes a tool entry")
+        };
+        hidden.tool = tool.into();
+        [
+            WireEntry::Tool(hidden),
+            WireEntry::Approval {
+                request_id: request_id.into(),
+                tool: tool.into(),
+                subject: String::new(),
+                tool_call: Some(call),
+                request: kind,
+                outcome,
+            },
+        ]
+    }
+
+    fn tool_entry(id: &str) -> WireEntry {
+        WireEntry::Tool(WireToolCall {
+            id: id.into(),
+            tool: String::new(),
+            tool_kind: WireToolKind::Other,
+            target: String::new(),
+            change: None,
+            status: Some(WireToolStatus::Succeeded),
+            output: None,
+            background: false,
+        })
+    }
+
+    pub(super) fn pending(
+        request_id: &str,
+        tool: &str,
+        kind: WireRequestKind,
+        now: u64,
+    ) -> WireApproval {
+        WireApproval {
+            request_id: request_id.into(),
+            tool: tool.into(),
+            subject: String::new(),
+            description: None,
+            tool_call: Some(format!("toolu_{request_id}")),
+            kind,
+            requested_at_ms: now,
         }
     }
 
@@ -428,6 +536,17 @@ mod conversation {
 }
 
 impl WorkspaceModel {
+    /// What is typed in the selected thread's composer in conversation
+    /// fixture `name`: board 26's answer of one's own.
+    pub fn fixture_typed(name: &str) -> &'static str {
+        match name {
+            "conversation-ask-multi" => "Also the CSV download in /api/files",
+            _ => "",
+        }
+    }
+}
+
+impl WorkspaceModel {
     /// The selected thread's conversation in one of the scenarios of
     /// [`CONVERSATION_FIXTURES`], for the gallery and tests; `None` for a
     /// name that is not one.
@@ -437,6 +556,7 @@ impl WorkspaceModel {
             WireApprovalOutcome, WireEntry, WireToolKind as Kind, WireToolStatus as Status,
             WireTurnOutcome as Outcome,
         };
+        use oneiric_protocol::{WireAnswer, WirePlanMode, WireRequestKind};
 
         let now = unix_now_ms();
         let ago = |minutes: u64| now.saturating_sub(minutes * MIN);
@@ -450,6 +570,8 @@ impl WorkspaceModel {
         let mut streaming = None;
         let mut offline = false;
         let mut retry_turns = Vec::new();
+        // A question part-answered: the first chosen, the second ticked.
+        let mut progress: Option<&str> = None;
         let failed = || Outcome::Failed {
             message: "claude exited during the turn".into(),
             details: vec![
@@ -606,6 +728,8 @@ impl WorkspaceModel {
                     tool: "Bash".into(),
                     subject: "pnpm add ioredis".into(),
                     description: Some("Changes package.json, pnpm-lock.yaml".into()),
+                    tool_call: None,
+                    kind: Default::default(),
                     requested_at_ms: now,
                 });
                 vec![turn(
@@ -627,6 +751,8 @@ impl WorkspaceModel {
                             request_id: "r1".into(),
                             tool: "Bash".into(),
                             subject: "pnpm add ioredis".into(),
+                            tool_call: None,
+                            request: Default::default(),
                             outcome: None,
                         },
                     ],
@@ -876,6 +1002,123 @@ impl WorkspaceModel {
                     ],
                 ),
             ],
+            "conversation-ask-single" | "conversation-ask-multi" => {
+                status = WireThreadStatus::NeedsApproval;
+                let kind = WireRequestKind::Question {
+                    questions: rate_limit_questions(),
+                };
+                approvals.push(pending("q1", "AskUserQuestion", kind.clone(), now));
+                if name == "conversation-ask-multi" {
+                    progress = Some("q1");
+                }
+                let mut entries = vec![
+                    tool(Kind::Read, "src/server/app.ts", ok, None),
+                    text("Before I write the limiter, two things to settle."),
+                ];
+                entries.extend(asked("q1", "AskUserQuestion", kind, None));
+                vec![turn(1, Some(rate_limit), now - 42_000, None, entries)]
+            }
+            "conversation-ask-answered" => {
+                status = WireThreadStatus::Running;
+                let questions = rate_limit_questions();
+                let answers = vec![
+                    WireAnswer {
+                        chosen: vec!["Redis".into()],
+                        other: None,
+                    },
+                    WireAnswer {
+                        chosen: vec!["/api/export".into(), "/api/reports".into()],
+                        other: Some("Also the CSV download in /api/files".into()),
+                    },
+                ];
+                let mut entries = vec![
+                    tool(Kind::Read, "src/server/app.ts", ok, None),
+                    text("Before I write the limiter, two things to settle."),
+                ];
+                entries.extend(asked(
+                    "q1",
+                    "AskUserQuestion",
+                    WireRequestKind::Question {
+                        questions: questions.clone(),
+                    },
+                    Some(WireApprovalOutcome::Answered { answers }),
+                ));
+                entries.push(edit(
+                    "src/server/middleware/rateLimit.ts",
+                    "",
+                    "export const rateLimit = …",
+                ));
+                entries.extend(asked(
+                    "q2",
+                    "AskUserQuestion",
+                    WireRequestKind::Question {
+                        questions: questions[..1].to_vec(),
+                    },
+                    Some(WireApprovalOutcome::Answered {
+                        answers: vec![WireAnswer::default()],
+                    }),
+                ));
+                entries.push(tool(Kind::Edit, "src/server/app.ts", None, None));
+                vec![turn(1, Some(rate_limit), now - 91_000, None, entries)]
+            }
+            "conversation-plan" | "conversation-plan-approved" | "conversation-plan-feedback" => {
+                let plan = |plan: &str| WireRequestKind::Plan { plan: plan.into() };
+                let prompt =
+                    "Plan rate-limiting the export routes: 10 requests per minute per org.";
+                let mut entries = vec![
+                    tool(Kind::Read, "src/server/app.ts", ok, None),
+                    tool(Kind::Read, "src/server/routes/export.ts", ok, None),
+                ];
+                match name {
+                    "conversation-plan" => {
+                        status = WireThreadStatus::NeedsApproval;
+                        approvals.push(pending("p1", "ExitPlanMode", plan(PLAN), now));
+                        entries.extend(asked("p1", "ExitPlanMode", plan(PLAN), None));
+                    }
+                    "conversation-plan-approved" => {
+                        status = WireThreadStatus::Running;
+                        entries.extend(asked(
+                            "p1",
+                            "ExitPlanMode",
+                            plan(PLAN),
+                            Some(WireApprovalOutcome::PlanApproved {
+                                mode: WirePlanMode::AcceptEdits,
+                            }),
+                        ));
+                        entries.push(edit(
+                            "src/server/middleware/rateLimit.ts",
+                            "",
+                            "export const rateLimit = …",
+                        ));
+                        entries.push(edit(
+                            "src/server/app.ts",
+                            "app.use(cache)",
+                            "app.use(rateLimit())\napp.use(cache)",
+                        ));
+                        entries.push(tool(Kind::Command, "pnpm vitest rateLimit", None, None));
+                    }
+                    _ => {
+                        status = WireThreadStatus::NeedsApproval;
+                        entries.extend(asked(
+                            "p1",
+                            "ExitPlanMode",
+                            plan(PLAN),
+                            Some(WireApprovalOutcome::PlanSentBack {
+                                feedback: Some(
+                                    "No Redis for now. Keep it in memory, we run one instance."
+                                        .into(),
+                                ),
+                            }),
+                        ));
+                        entries.push(text(
+                            "Fair enough: one instance means an in-memory counter is enough, and nothing new to install.",
+                        ));
+                        approvals.push(pending("p2", "ExitPlanMode", plan(PLAN_IN_MEMORY), now));
+                        entries.extend(asked("p2", "ExitPlanMode", plan(PLAN_IN_MEMORY), None));
+                    }
+                }
+                vec![turn(1, Some(prompt), now - 72_000, None, entries)]
+            }
             "conversation-offline" => {
                 offline = true;
                 status = WireThreadStatus::Running;
@@ -924,6 +1167,12 @@ impl WorkspaceModel {
         model.follow_selected();
         let transcript = model.transcript_mut();
         transcript.page(thread_id, None, 100, turns, earlier);
+        if let Some(request_id) = progress {
+            transcript.choose(request_id, 1);
+            let _ = transcript.ask_next(request_id, "");
+            transcript.choose(request_id, 1);
+            transcript.choose(request_id, 2);
+        }
         if let Some((turn, streaming)) = streaming {
             transcript.streaming(thread_id, turn, Some(streaming));
         }

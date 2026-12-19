@@ -272,7 +272,7 @@ impl TurnTranscript {
                 })
                 .map_or(Changed::Nothing, |index| {
                     if let Entry::Approval { outcome: o, .. } = &mut self.entries[index] {
-                        *o = Some(*outcome);
+                        *o = Some(outcome.clone());
                     }
                     Changed::Entry(index)
                 }),
@@ -596,6 +596,8 @@ mod tests {
             tool: "Bash".into(),
             subject: "pnpm add ioredis".into(),
             description: None,
+            tool_call: None,
+            kind: crate::RequestKind::Tool,
         };
         let events = [
             started(1, Some("add redis")),

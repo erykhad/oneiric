@@ -144,6 +144,45 @@ pub mod selector {
         format!("conversation-toggle-{turn}-{index}")
     }
 
+    /// A question's card, its options by number, and its buttons; a
+    /// plan's card and its buttons; each by the request it answers.
+    pub fn ask_card(request_id: &str) -> String {
+        format!("ask-{request_id}")
+    }
+
+    pub fn ask_option(request_id: &str, number: usize) -> String {
+        format!("ask-option-{request_id}-{number}")
+    }
+
+    pub fn ask_next(request_id: &str) -> String {
+        format!("ask-next-{request_id}")
+    }
+
+    pub fn ask_skip(request_id: &str) -> String {
+        format!("ask-skip-{request_id}")
+    }
+
+    pub fn ask_back(request_id: &str) -> String {
+        format!("ask-back-{request_id}")
+    }
+
+    pub fn plan_card(request_id: &str) -> String {
+        format!("plan-{request_id}")
+    }
+
+    pub fn keep_planning(request_id: &str) -> String {
+        format!("keep-planning-{request_id}")
+    }
+
+    /// Approve with edits accepted (`accept_edits`), or asking first.
+    pub fn approve_plan(request_id: &str, accept_edits: bool) -> String {
+        if accept_edits {
+            format!("approve-plan-edits-{request_id}")
+        } else {
+            format!("approve-plan-{request_id}")
+        }
+    }
+
     /// A turn's Retry button, by the turn's number.
     pub fn retry_turn(turn: u64) -> String {
         format!("retry-turn-{turn}")

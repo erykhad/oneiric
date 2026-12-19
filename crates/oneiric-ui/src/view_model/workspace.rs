@@ -43,7 +43,8 @@ use oneiric_protocol::{
 
 use self::submissions::{Pending, Submissions};
 use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
-use super::transcript::{Retries, Row as TranscriptRow, TranscriptModel};
+use super::cards::PendingAsk;
+use super::transcript::{Actions, Row as TranscriptRow, TranscriptModel};
 use super::usage::UsageMeter;
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, composer_ready};
 
@@ -485,19 +486,28 @@ impl WorkspaceModel {
                 )
             })
             .and_then(|thread| RowStatus::of(thread.status, self.now_ms));
+        let asking = self.pending_ask();
         let selected = self.selected_thread();
-        let turns = selected
+        let retry_turns = selected
             .and_then(|id| self.thread(id))
             .map_or(&[][..], |thread| thread.retry_turns.as_slice());
-        let sending = selected.map_or_else(Vec::new, |id| self.submissions.retrying(id));
+        let retrying = selected.map_or_else(Vec::new, |id| self.submissions.retrying(id));
+        let answering = selected.map_or_else(Vec::new, |id| self.submissions.answered(id));
+        let header = waiting.as_ref().map(|status| {
+            (
+                asking
+                    .as_ref()
+                    .map_or(status.label.as_str(), |ask| ask.waiting_label()),
+                status.tone,
+            )
+        });
         self.transcript.rows(
             self.now_ms,
-            waiting
-                .as_ref()
-                .map(|status| (status.label.as_str(), status.tone)),
-            &Retries {
-                turns,
-                sending: &sending,
+            header,
+            &Actions {
+                retry_turns,
+                retrying: &retrying,
+                answering: &answering,
             },
         )
     }
@@ -834,6 +844,60 @@ impl WorkspaceModel {
         self.submit(Pending::Stop, WireCommand::StopTurn { thread_id })
     }
 
+    /// The question or plan the selected thread's agent waits for, if
+    /// any: the composer answers it meanwhile.
+    pub fn pending_ask(&self) -> Option<PendingAsk> {
+        PendingAsk::of(&self.thread(self.selected_thread()?)?.approvals)
+    }
+
+    /// Whether an answer to the selected thread's request `request_id` is
+    /// on its way.
+    pub fn answering(&self, request_id: &str) -> bool {
+        self.selected_thread()
+            .is_some_and(|id| self.submissions.answering(id, request_id))
+    }
+
+    /// Choose option `number` (from 1) of the question request
+    /// `request_id` shows (a click, or its number typed into an empty
+    /// composer).
+    pub fn choose(&mut self, request_id: &str, number: usize) {
+        self.transcript.choose(request_id, number);
+    }
+
+    /// Go on from the question request `request_id` shows, with `typed`
+    /// (the composer's text) as its answer in the user's words; after
+    /// the last question, the command that sends every answer. `None`
+    /// while those answers are on their way.
+    pub fn submit_ask_next(
+        &mut self,
+        request_id: &str,
+        typed: &str,
+    ) -> Option<(SubmissionId, WireCommand)> {
+        let thread_id = self.selected_thread()?;
+        if self.submissions.answering(thread_id, request_id) {
+            return None;
+        }
+        let answers = self.transcript.ask_next(request_id, typed)?;
+        self.submit_approval(request_id, WireApprovalDecision::Answer { answers })
+    }
+
+    /// Skip the question request `request_id` shows; after the last, the
+    /// command that sends every answer.
+    pub fn submit_ask_skip(&mut self, request_id: &str) -> Option<(SubmissionId, WireCommand)> {
+        let thread_id = self.selected_thread()?;
+        if self.submissions.answering(thread_id, request_id) {
+            return None;
+        }
+        let answers = self.transcript.ask_skip(request_id)?;
+        self.submit_approval(request_id, WireApprovalDecision::Answer { answers })
+    }
+
+    /// Back to the question before; what was typed for it, for the
+    /// composer.
+    pub fn ask_back(&mut self, request_id: &str) -> Option<String> {
+        self.transcript.ask_back(request_id)
+    }
+
     /// The command that retries the selected thread's turn `turn` (its
     /// Retry button): the daemon sends that turn's message again. `None`
     /// while that retry is already on its way.
@@ -860,6 +924,9 @@ impl WorkspaceModel {
     /// the thread is archived and finishing its turn (it takes no
     /// messages then).
     pub fn message_placeholder(&self) -> &'static str {
+        if let Some(asking) = self.pending_ask() {
+            return asking.placeholder();
+        }
         let archived = self.selected_thread().is_some_and(|id| self.in_archive(id));
         if self.selected_running() && !archived {
             QUEUE_PLACEHOLDER
@@ -2274,6 +2341,130 @@ mod tests {
         assert!(model.submit_retry(1).is_some());
     }
 
+    /// While Claude asks questions, the composer answers them: numbers
+    /// choose, Continue goes on with what is typed, and the last sends
+    /// every answer; the card stands for its tool call, and no card over
+    /// the composer asks it again.
+    #[test]
+    fn claudes_questions_are_answered_in_the_conversation() {
+        use super::super::cards::{ASK_PLACEHOLDER, PendingAsk};
+        use oneiric_protocol::WireAnswer;
+        let mut model = WorkspaceModel::fixture_conversation("conversation-ask-single").unwrap();
+        assert_eq!(model.pending_ask(), Some(PendingAsk::Question("q1".into())));
+        assert_eq!(model.message_placeholder(), ASK_PLACEHOLDER);
+        assert_eq!(model.approvals(), []);
+        let asking = |model: &WorkspaceModel| {
+            model
+                .transcript_rows()
+                .into_iter()
+                .find_map(|row| match row {
+                    TranscriptRow::Ask(card) => Some(card),
+                    _ => None,
+                })
+        };
+        let rows = model.transcript_rows();
+        assert!(
+            !rows
+                .iter()
+                .any(|row| matches!(row, TranscriptRow::Tool(tool) if tool.target.is_empty()))
+        );
+        assert!(rows.iter().any(
+            |row| matches!(row, TranscriptRow::AgentHeader { meta, .. } if meta == "Needs answer")
+        ));
+        model.choose("q1", 2);
+        assert!(asking(&model).unwrap().options[1].chosen);
+        assert_eq!(model.submit_ask_next("q1", ""), None);
+        assert_eq!(asking(&model).unwrap().header, "Routes");
+        model.choose("q1", 1);
+        let (id, command) = model.submit_ask_next("q1", "and /api/files").unwrap();
+        assert_eq!(
+            command,
+            WireCommand::ResolveApproval {
+                thread_id: ThreadId::new(4),
+                request_id: "q1".into(),
+                decision: WireApprovalDecision::Answer {
+                    answers: vec![
+                        WireAnswer {
+                            chosen: vec!["In memory".into()],
+                            other: None,
+                        },
+                        WireAnswer {
+                            chosen: vec!["/api/export".into()],
+                            other: Some("and /api/files".into()),
+                        },
+                    ],
+                },
+            }
+        );
+        // The buttons wait while the answers are on their way.
+        assert!(asking(&model).unwrap().waiting);
+        assert_eq!(model.submit_ask_next("q1", ""), None);
+        assert_eq!(
+            model.command_outcome(id, CommandOutcome::Accepted, ""),
+            None
+        );
+    }
+
+    /// A plan's card waits for approval; Enter in the composer approves it
+    /// with edits accepted, or, with words typed, sends it back with them.
+    #[test]
+    fn a_plan_is_answered_from_its_card_or_the_composer() {
+        use super::super::cards::{PLAN_PLACEHOLDER, PendingAsk, PlanState, plan_answer};
+        use oneiric_protocol::WirePlanMode;
+        let model = WorkspaceModel::fixture_conversation("conversation-plan").unwrap();
+        assert_eq!(model.pending_ask(), Some(PendingAsk::Plan("p1".into())));
+        assert_eq!(model.message_placeholder(), PLAN_PLACEHOLDER);
+        let plans = |model: &WorkspaceModel| -> Vec<(PlanState, bool)> {
+            model
+                .transcript_rows()
+                .into_iter()
+                .filter_map(|row| match row {
+                    TranscriptRow::Plan { card, .. } => Some((card.state, card.open)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(plans(&model), [(PlanState::Pending, true)]);
+        assert_eq!(
+            plan_answer("  "),
+            WireApprovalDecision::ApprovePlan {
+                mode: WirePlanMode::AcceptEdits
+            }
+        );
+        assert_eq!(
+            plan_answer(" No Redis. "),
+            WireApprovalDecision::KeepPlanning {
+                feedback: Some("No Redis.".into())
+            }
+        );
+        let mut back = WorkspaceModel::fixture_conversation("conversation-plan-feedback").unwrap();
+        assert_eq!(
+            plans(&back),
+            [
+                (
+                    PlanState::SentBack {
+                        feedback: Some(
+                            "No Redis for now. Keep it in memory, we run one instance.".into()
+                        )
+                    },
+                    false
+                ),
+                (PlanState::Pending, true),
+            ]
+        );
+        // Show plan opens the answered one.
+        let key = back
+            .transcript_rows()
+            .into_iter()
+            .find_map(|row| match row {
+                TranscriptRow::Plan { key, .. } => Some(key),
+                _ => None,
+            })
+            .unwrap();
+        back.transcript_mut().toggle(key);
+        assert!(plans(&back)[0].1);
+    }
+
     /// Thread 1, running a turn with "a" and "b" queued (`a` on its way if
     /// `sending`), selected.
     fn with_queue(sending: bool) -> WorkspaceModel {
@@ -2530,6 +2721,8 @@ mod tests {
             tool: "Bash".into(),
             subject: command.into(),
             description: Some("Run the tests".into()),
+            tool_call: None,
+            kind: Default::default(),
             requested_at_ms: 0,
         }
     }

@@ -45,13 +45,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use oneiric_core::{
-    ApprovalDecision, ApprovalRequest, Command, Effect, Event, ThreadId, Timestamp, TurnOutcome,
-    TurnUsage, WorkingFolder,
+    ApprovalDecision, ApprovalRequest, Command, Effect, Event, PlanMode, Question, QuestionOption,
+    RequestKind, ThreadId, Timestamp, TurnOutcome, TurnUsage, WorkingFolder,
 };
 use oneiric_engine::{EffectContext, EffectFuture, Executor};
 use oneiric_provider_claude::{
-    ApprovalAnswer, ClaudeConfig, ConfigFeed, Launcher, Outcome, Run, RunEvent, RunOptions,
-    StartError, ToolApproval, TurnEnd, fixed_config,
+    ApprovalAnswer, AskKind, ClaudeConfig, ConfigFeed, GivenAnswer, Launcher, Outcome,
+    PermissionMode, Run, RunEvent, RunOptions, StartError, ToolApproval, TurnEnd, fixed_config,
 };
 use serde_json::Map;
 use tokio::sync::{mpsc, watch};
@@ -243,10 +243,7 @@ impl Executor for ClaudeExecutor {
             } => {
                 let answer = Inbox::Answer {
                     request_id: request_id.clone(),
-                    answer: match decision {
-                        ApprovalDecision::Allow => ApprovalAnswer::Allow,
-                        ApprovalDecision::Deny => ApprovalAnswer::Deny,
-                    },
+                    answer: answer_for(decision),
                 };
                 // To the process that asked, if it still runs; if not, the
                 // request went with it, and its turn ended with it.
@@ -547,7 +544,7 @@ impl Owner {
                             self.tell_auto_resume(&mut run).await;
                         }
                         Some(Inbox::Answer { request_id, answer }) => {
-                            match run.answer(&request_id, answer) {
+                            match run.answer(&request_id, answer).await {
                                 Ok(true) => {}
                                 // Withdrawn, or its turn ended: nothing waits.
                                 Ok(false) => tracing::debug!(
@@ -804,6 +801,8 @@ impl Owner {
                         tool: approval.tool,
                         subject: approval.subject,
                         description: approval.description,
+                        tool_call: approval.tool_call,
+                        kind: request_kind(approval.kind),
                     },
                 };
                 match self.ctx.report(command).await {
@@ -819,6 +818,7 @@ impl Owner {
         if !recorded
             && run
                 .answer(&approval.request_id, ApprovalAnswer::Deny)
+                .await
                 .is_err()
         {
             tracing::debug!(thread = %self.thread_id, "claude's input closed before it was answered");
@@ -1004,6 +1004,54 @@ fn with_stderr(message: String, stderr: &[String]) -> String {
         message
     } else {
         format!("{message}:\n{}", tail.join("\n"))
+    }
+}
+
+/// The adapter's answer for a decision: an accepted plan leaves plan mode
+/// in Claude's mode of that name.
+fn answer_for(decision: &ApprovalDecision) -> ApprovalAnswer {
+    match decision {
+        ApprovalDecision::Allow => ApprovalAnswer::Allow,
+        ApprovalDecision::Deny => ApprovalAnswer::Deny,
+        ApprovalDecision::Answer { answers } => ApprovalAnswer::Answer(
+            answers
+                .iter()
+                .map(|answer| GivenAnswer {
+                    chosen: answer.chosen.clone(),
+                    other: answer.other.clone(),
+                })
+                .collect(),
+        ),
+        ApprovalDecision::ApprovePlan { mode } => ApprovalAnswer::ApprovePlan(match mode {
+            PlanMode::Default => PermissionMode::Default,
+            PlanMode::AcceptEdits => PermissionMode::AcceptEdits,
+        }),
+        ApprovalDecision::KeepPlanning { feedback } => {
+            ApprovalAnswer::KeepPlanning(feedback.clone())
+        }
+    }
+}
+
+/// What kind of answer the adapter says a request wants, for the core.
+fn request_kind(kind: AskKind) -> RequestKind {
+    match kind {
+        AskKind::Tool => RequestKind::Tool,
+        AskKind::Questions(questions) => RequestKind::Question {
+            questions: questions
+                .into_iter()
+                .map(|question| Question {
+                    header: question.header,
+                    question: question.question,
+                    options: question
+                        .options
+                        .into_iter()
+                        .map(|(label, description)| QuestionOption { label, description })
+                        .collect(),
+                    multi_select: question.multi_select,
+                })
+                .collect(),
+        },
+        AskKind::Plan(plan) => RequestKind::Plan { plan },
     }
 }
 

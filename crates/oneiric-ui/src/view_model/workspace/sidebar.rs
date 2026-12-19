@@ -53,6 +53,18 @@ impl RowStatus {
         Some(Self { label, tone })
     }
 
+    /// "Needs answer" rather than "Needs approval" while the agent waits
+    /// for answers to its questions (board 25).
+    pub fn asking(mut self, approvals: &[oneiric_protocol::WireApproval]) -> Self {
+        if matches!(
+            approvals.first().map(|approval| &approval.kind),
+            Some(oneiric_protocol::WireRequestKind::Question { .. })
+        ) {
+            self.label = "Needs answer".to_owned();
+        }
+        self
+    }
+
     /// What a thread listed in the archive says: "Finishing…" while the
     /// turn it was archived in still runs (the daemon archives it at once
     /// and lets that turn end; it is fully archived then), else as
@@ -270,6 +282,7 @@ fn thread_entry(
             RowStatus::in_archive(thread.status, shown.now_ms)
         } else {
             RowStatus::of(thread.status, shown.now_ms)
+                .map(|status| status.asking(&thread.approvals))
         },
         selected: shown.selection == Selection::Thread(thread.id),
         renaming: shown.renaming == Some(Target::Thread(thread.id)),
