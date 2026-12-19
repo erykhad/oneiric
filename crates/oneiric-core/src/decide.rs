@@ -4,8 +4,8 @@
 //! arrive in [`DecideContext`], so deciding stays pure.
 
 use crate::{
-    Command, CurrentTurn, Effect, Event, ProjectId, ProjectRoot, State, Thread, ThreadId,
-    Timestamp, TurnOutcome, WorkingFolder,
+    Command, CurrentTurn, Effect, Event, ProjectId, ProjectRoot, QueuedMessage, State, Thread,
+    ThreadId, Timestamp, TurnOutcome, WorkingFolder,
 };
 
 /// Inputs that would otherwise make [`decide`] impure.
@@ -38,8 +38,15 @@ pub enum DecideError {
     ProjectHasUnseenThreads { name: String },
     #[error("message must not be empty")]
     EmptyMessage,
-    #[error("{0} is still running a turn; wait for it to end")]
-    TurnRunning(ThreadId),
+    #[error("{thread_id} has no queued message {message_id}")]
+    UnknownQueuedMessage {
+        thread_id: ThreadId,
+        message_id: u64,
+    },
+    #[error("queued message {message_id} is already being sent")]
+    QueuedMessageSending { message_id: u64 },
+    #[error("another queued message of {0} is already being sent")]
+    AlreadySending(ThreadId),
     #[error("{thread_id} is not running turn {turn}")]
     NotCurrentTurn { thread_id: ThreadId, turn: u64 },
 }
@@ -202,6 +209,55 @@ pub fn decide(
             .into())
         }
         Command::SendMessage { thread_id, text } => send_message(state, *thread_id, text, ctx),
+        Command::EditQueuedMessage {
+            thread_id,
+            message_id,
+            text,
+        } => {
+            let message = waiting_message(state, *thread_id, *message_id)?;
+            if text.trim().is_empty() {
+                return Err(DecideError::EmptyMessage);
+            }
+            Ok(
+                unless(message.text == *text, || Event::QueuedMessageEdited {
+                    thread_id: *thread_id,
+                    message_id: *message_id,
+                    text: text.clone(),
+                })
+                .into(),
+            )
+        }
+        Command::RemoveQueuedMessage {
+            thread_id,
+            message_id,
+        } => {
+            let thread = existing_thread(state, *thread_id)?;
+            // One sent or removed meanwhile (the click raced it) is gone.
+            if *message_id <= thread.queued && queued(thread, *message_id).is_none() {
+                return Ok(Decision::default());
+            }
+            waiting_message(state, *thread_id, *message_id)?;
+            Ok(vec![Event::QueuedMessageRemoved {
+                thread_id: *thread_id,
+                message_id: *message_id,
+            }]
+            .into())
+        }
+        Command::SendQueuedMessageNow {
+            thread_id,
+            message_id,
+        } => send_queued_now(state, *thread_id, *message_id, ctx),
+        Command::ClearQueue { thread_id } => {
+            let thread = existing_thread(state, *thread_id)?;
+            Ok(
+                unless(thread.queue.iter().all(|message| message.sending), || {
+                    Event::QueueCleared {
+                        thread_id: *thread_id,
+                    }
+                })
+                .into(),
+            )
+        }
         Command::StopTurn { thread_id } => stop_turn(state, *thread_id),
         Command::RecordProviderSession {
             thread_id,
@@ -276,41 +332,45 @@ pub fn decide(
             usage,
         } => {
             current_turn(state, *thread_id, *turn)?;
-            Ok(vec![Event::TurnEnded {
+            let thread = existing_thread(state, *thread_id)?;
+            let ended = Event::TurnEnded {
                 thread_id: *thread_id,
                 turn: *turn,
                 outcome: outcome.clone(),
                 reply: reply.clone(),
                 usage: *usage,
                 ended_at: ctx.now,
-            }]
-            .into())
+            };
+            Ok(end_turn(state, thread, ended, outcome, ctx))
         }
         Command::EndInterruptedTurn { thread_id } => {
             let thread = existing_thread(state, *thread_id)?;
             // Not run again: whether to is still open (a later slice may
             // re-run it); the next message resumes the provider session.
-            Ok(thread
-                .turn
-                .as_ref()
-                .map(|current| Event::TurnEnded {
-                    thread_id: *thread_id,
-                    turn: current.turn,
-                    outcome: TurnOutcome::Interrupted,
-                    reply: None,
-                    usage: None,
-                    ended_at: ctx.now,
-                })
-                .into_iter()
-                .collect::<Vec<_>>()
-                .into())
+            let Some(current) = &thread.turn else {
+                return Ok(Decision::default());
+            };
+            let ended = Event::TurnEnded {
+                thread_id: *thread_id,
+                turn: current.turn,
+                outcome: TurnOutcome::Interrupted,
+                reply: None,
+                usage: None,
+                ended_at: ctx.now,
+            };
+            Ok(end_turn(
+                state,
+                thread,
+                ended,
+                &TurnOutcome::Interrupted,
+                ctx,
+            ))
         }
     }
 }
 
-/// Start the thread's next turn with `text`, and ask for the effect that
-/// runs it on the provider: in the thread's working folder, resuming its
-/// provider session if it has one.
+/// Send `text` to the thread: start its next turn with it, or, while a
+/// turn runs, queue it.
 fn send_message(
     state: &State,
     thread_id: ThreadId,
@@ -324,14 +384,111 @@ fn send_message(
         return Err(DecideError::EmptyMessage);
     }
     if thread.turn.is_some() {
-        return Err(DecideError::TurnRunning(thread_id));
+        return Ok(vec![Event::MessageQueued {
+            thread_id,
+            message_id: thread.queued + 1,
+            text: text.to_owned(),
+        }]
+        .into());
     }
+    Ok(start_turn(state, thread, text, ctx))
+}
+
+/// Send queued message `message_id` now: at once if no turn runs; else
+/// interrupt the running turn (Zed's "Send Now" cancels, then sends), and
+/// [`end_turn`] sends it when that turn ends, whatever its outcome.
+fn send_queued_now(
+    state: &State,
+    thread_id: ThreadId,
+    message_id: u64,
+    ctx: DecideContext,
+) -> Result<Decision, DecideError> {
+    let thread = existing_thread(state, thread_id)?;
+    let message = queued(thread, message_id).ok_or(DecideError::UnknownQueuedMessage {
+        thread_id,
+        message_id,
+    })?;
+    // Asked twice (a second click): it is on its way.
+    if message.sending {
+        return Ok(Decision::default());
+    }
+    if thread.queue.iter().any(|message| message.sending) {
+        return Err(DecideError::AlreadySending(thread_id));
+    }
+    let Some(current) = &thread.turn else {
+        let mut decision = start_turn(state, thread, &message.text, ctx);
+        decision.events.insert(
+            0,
+            Event::QueuedMessageSent {
+                thread_id,
+                message_id,
+            },
+        );
+        return Ok(decision);
+    };
+    let mut events = vec![Event::QueuedMessageSteered {
+        thread_id,
+        message_id,
+    }];
+    if !current.stopping {
+        events.push(Event::TurnStopRequested {
+            thread_id,
+            turn: current.turn,
+        });
+    }
+    Ok(Decision {
+        events,
+        effects: vec![Effect::StopTurn {
+            thread_id,
+            turn: current.turn,
+        }],
+    })
+}
+
+/// The decision a turn's end makes: `ended` (a [`Event::TurnEnded`] of
+/// `thread`'s running turn, which ended with `outcome`), then the next
+/// turn if a queued message is due: the one the user asked to send now,
+/// whatever the outcome (Zed's absorbed cancel: the turn it interrupted
+/// sends nothing else), or else the queue's first, if the turn completed
+/// and the queue is not paused.
+fn end_turn(
+    state: &State,
+    thread: &Thread,
+    ended: Event,
+    outcome: &TurnOutcome,
+    ctx: DecideContext,
+) -> Decision {
+    let paused = thread.queue_paused || *outcome != TurnOutcome::Completed;
+    let next = thread
+        .queue
+        .iter()
+        .find(|message| message.sending)
+        .or_else(|| thread.queue.first().filter(|_| !paused));
+    let mut decision = Decision::from(vec![ended]);
+    if let Some(message) = next {
+        decision.events.push(Event::QueuedMessageSent {
+            thread_id: thread.id,
+            message_id: message.id,
+        });
+        // Ending a turn changes nothing the next one is started from.
+        let started = start_turn(state, thread, &message.text, ctx);
+        decision.events.extend(started.events);
+        decision.effects.extend(started.effects);
+    }
+    decision
+}
+
+/// Start `thread`'s next turn with `text`, and ask for the effect that
+/// runs it on the provider: in the thread's working folder, resuming its
+/// provider session if it has one.
+fn start_turn(state: &State, thread: &Thread, text: &str, ctx: DecideContext) -> Decision {
+    let thread_id = thread.id;
     let turn = thread.turns + 1;
     let folder = match thread.project_id.and_then(|id| state.projects.get(&id)) {
         Some(project) => WorkingFolder::Project(project.root.clone()),
         None => WorkingFolder::Home,
     };
-    Ok(Decision {
+    Decision {
         events: vec![Event::TurnStarted {
             thread_id,
             turn,
@@ -345,7 +502,31 @@ fn send_message(
             folder,
             resume: thread.provider_session.clone(),
         }],
-    })
+    }
+}
+
+/// Thread `thread`'s queued message `message_id`, if it is queued.
+fn queued(thread: &Thread, message_id: u64) -> Option<&QueuedMessage> {
+    thread.queue.iter().find(|message| message.id == message_id)
+}
+
+/// Thread `thread_id`'s queued message `message_id`, which must be queued
+/// and not on its way already (it can no longer be changed).
+fn waiting_message(
+    state: &State,
+    thread_id: ThreadId,
+    message_id: u64,
+) -> Result<&QueuedMessage, DecideError> {
+    let message = queued(existing_thread(state, thread_id)?, message_id).ok_or(
+        DecideError::UnknownQueuedMessage {
+            thread_id,
+            message_id,
+        },
+    )?;
+    if message.sending {
+        return Err(DecideError::QueuedMessageSending { message_id });
+    }
+    Ok(message)
 }
 
 /// Ask the provider to interrupt the thread's running turn. A turn that
@@ -1160,7 +1341,7 @@ mod tests {
     }
 
     #[test]
-    fn a_message_needs_a_thread_text_and_no_running_turn() {
+    fn a_message_needs_a_thread_and_text() {
         let state = thread_in_no_project();
         assert_eq!(
             decide(&state, &send(9, "hi"), ctx(2)),
@@ -1172,9 +1353,277 @@ mod tests {
         );
         let state = then(state, &send(1, "hi"), 3);
         assert_eq!(
-            decide(&state, &send(1, "again"), ctx(4)),
-            Err(DecideError::TurnRunning(ThreadId::new(1)))
+            decide(&state, &send(1, " "), ctx(4)),
+            Err(DecideError::EmptyMessage)
         );
+    }
+
+    // The queue.
+
+    fn queue_of(state: &State) -> Vec<(u64, &str, bool)> {
+        state.threads[&ThreadId::new(1)]
+            .queue
+            .iter()
+            .map(|m| (m.id, m.text.as_str(), m.sending))
+            .collect()
+    }
+
+    fn paused(state: &State) -> bool {
+        state.threads[&ThreadId::new(1)].queue_paused
+    }
+
+    fn run_turn(turn: u64, text: &str) -> Effect {
+        Effect::RunTurn {
+            thread_id: ThreadId::new(1),
+            turn,
+            text: text.into(),
+            folder: WorkingFolder::Home,
+            resume: None,
+        }
+    }
+
+    /// A thread running turn 1, with "a" and "b" queued.
+    fn with_two_queued() -> State {
+        let state = then(thread_in_no_project(), &send(1, "hi"), 3);
+        let state = then(state, &send(1, "a"), 4);
+        then(state, &send(1, "b"), 5)
+    }
+
+    fn queued_command(id: u64) -> (Command, Command) {
+        let thread_id = ThreadId::new(1);
+        (
+            Command::SendQueuedMessageNow {
+                thread_id,
+                message_id: id,
+            },
+            Command::RemoveQueuedMessage {
+                thread_id,
+                message_id: id,
+            },
+        )
+    }
+
+    #[test]
+    fn a_message_sent_while_a_turn_runs_is_queued() {
+        let state = then(thread_in_no_project(), &send(1, "hi"), 3);
+        assert_eq!(
+            decide(&state, &send(1, " next\n"), ctx(4)),
+            Ok(Decision::from(vec![Event::MessageQueued {
+                thread_id: ThreadId::new(1),
+                message_id: 1,
+                text: " next\n".into(),
+            }]))
+        );
+        let state = with_two_queued();
+        assert_eq!(queue_of(&state), [(1, "a", false), (2, "b", false)]);
+        assert_eq!(status(&state), crate::ThreadStatus::Running);
+    }
+
+    /// When a turn completes, the queue's first message starts the next
+    /// turn in the same decision; the rest wait for that one.
+    #[test]
+    fn a_completed_turn_sends_the_next_queued_message() {
+        let state = with_two_queued();
+        let decision = decide(&state, &end(1, TurnOutcome::Completed), ctx_at(6)).unwrap();
+        assert_eq!(
+            decision,
+            Decision {
+                events: vec![
+                    Event::TurnEnded {
+                        thread_id: ThreadId::new(1),
+                        turn: 1,
+                        outcome: TurnOutcome::Completed,
+                        reply: None,
+                        usage: None,
+                        ended_at: Timestamp::from_millis(6),
+                    },
+                    Event::QueuedMessageSent {
+                        thread_id: ThreadId::new(1),
+                        message_id: 1,
+                    },
+                    Event::TurnStarted {
+                        thread_id: ThreadId::new(1),
+                        turn: 2,
+                        text: Some("a".into()),
+                        started_at: Timestamp::from_millis(6),
+                    },
+                ],
+                effects: vec![run_turn(2, "a")],
+            }
+        );
+        let state = then(state, &end(1, TurnOutcome::Completed), 6);
+        assert_eq!(queue_of(&state), [(2, "b", false)]);
+        let state = then(state, &end(2, TurnOutcome::Completed), 7);
+        assert_eq!(queue_of(&state), []);
+        assert_eq!(state.threads[&ThreadId::new(1)].turns, 3);
+        // An empty queue sends nothing.
+        let ended = decide(&state, &end(3, TurnOutcome::Completed), ctx(8)).unwrap();
+        assert_eq!(ended.events.len(), 1);
+        assert_eq!(ended.effects, []);
+    }
+
+    /// A turn that fails, hits a usage limit or is interrupted pauses the
+    /// queue, and so does a stop (even if the turn then completes);
+    /// sending a message resumes it.
+    #[test]
+    fn a_turn_that_does_not_complete_or_a_stop_pauses_the_queue() {
+        for outcome in [
+            TurnOutcome::Failed {
+                message: "x".into(),
+            },
+            TurnOutcome::UsageLimited { resets_at: None },
+            TurnOutcome::Interrupted,
+        ] {
+            let state = with_two_queued();
+            let decision = decide(&state, &end(1, outcome.clone()), ctx(6)).unwrap();
+            assert_eq!(decision.events.len(), 1, "{outcome:?}");
+            assert_eq!(decision.effects, []);
+            let state = then(state, &end(1, outcome), 6);
+            assert!(paused(&state));
+            // A new message goes at once, ahead of the queue, and resumes it.
+            let state = then(state, &send(1, "now"), 7);
+            assert!(!paused(&state));
+            let next = decide(&state, &end(2, TurnOutcome::Completed), ctx(8)).unwrap();
+            assert!(next.events.contains(&Event::QueuedMessageSent {
+                thread_id: ThreadId::new(1),
+                message_id: 1,
+            }));
+        }
+        let stop = Command::StopTurn {
+            thread_id: ThreadId::new(1),
+        };
+        let state = then(with_two_queued(), &stop, 6);
+        assert!(paused(&state));
+        let stopped = then(state.clone(), &end(1, TurnOutcome::Completed), 7);
+        assert_eq!(queue_of(&stopped).len(), 2);
+        // Queueing another message is engaging again: it resumes.
+        let state = then(state, &send(1, "c"), 8);
+        assert!(!paused(&state));
+        let state = then(state, &end(1, TurnOutcome::Completed), 9);
+        assert_eq!(queue_of(&state), [(2, "b", false), (3, "c", false)]);
+    }
+
+    /// Send Now while a turn runs interrupts it and sends that message
+    /// when it ends, however it ends, and nothing else (Zed's absorbed
+    /// cancel); the queue goes on after it.
+    #[test]
+    fn send_now_interrupts_the_turn_and_sends_that_message_next() {
+        let state = with_two_queued();
+        let (now, _) = queued_command(2);
+        assert_eq!(
+            decide(&state, &now, ctx(6)),
+            Ok(Decision {
+                events: vec![
+                    Event::QueuedMessageSteered {
+                        thread_id: ThreadId::new(1),
+                        message_id: 2,
+                    },
+                    Event::TurnStopRequested {
+                        thread_id: ThreadId::new(1),
+                        turn: 1,
+                    },
+                ],
+                effects: vec![Effect::StopTurn {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                }],
+            })
+        );
+        let state = then(state, &now, 6);
+        assert_eq!(queue_of(&state), [(1, "a", false), (2, "b", true)]);
+        // Asked again: it is on its way. Another: one at a time.
+        assert_eq!(decide(&state, &now, ctx(7)), Ok(Decision::default()));
+        let (other, _) = queued_command(1);
+        assert_eq!(
+            decide(&state, &other, ctx(7)),
+            Err(DecideError::AlreadySending(ThreadId::new(1)))
+        );
+        let decision = decide(&state, &end(1, TurnOutcome::Interrupted), ctx_at(8)).unwrap();
+        assert_eq!(decision.effects, [run_turn(2, "b")]);
+        let state = then(state, &end(1, TurnOutcome::Interrupted), 8);
+        assert_eq!(queue_of(&state), [(1, "a", false)]);
+        assert!(!paused(&state));
+        let state = then(state, &end(2, TurnOutcome::Completed), 9);
+        assert_eq!(queue_of(&state), []);
+    }
+
+    #[test]
+    fn send_now_with_no_turn_running_sends_at_once_and_resumes_the_queue() {
+        let failed = TurnOutcome::Failed {
+            message: "x".into(),
+        };
+        let state = then(with_two_queued(), &end(1, failed), 6);
+        assert!(paused(&state));
+        let (now, _) = queued_command(2);
+        let decision = decide(&state, &now, ctx_at(7)).unwrap();
+        assert_eq!(
+            decision.events[..2],
+            [
+                Event::QueuedMessageSent {
+                    thread_id: ThreadId::new(1),
+                    message_id: 2,
+                },
+                Event::TurnStarted {
+                    thread_id: ThreadId::new(1),
+                    turn: 2,
+                    text: Some("b".into()),
+                    started_at: Timestamp::from_millis(7),
+                },
+            ]
+        );
+        assert_eq!(decision.effects, [run_turn(2, "b")]);
+        let state = then(state, &now, 7);
+        assert!(!paused(&state));
+        assert_eq!(queue_of(&state), [(1, "a", false)]);
+    }
+
+    #[test]
+    fn a_queued_message_can_be_edited_removed_or_cleared() {
+        let state = with_two_queued();
+        let edit = |id: u64, text: &str| Command::EditQueuedMessage {
+            thread_id: ThreadId::new(1),
+            message_id: id,
+            text: text.into(),
+        };
+        let state = then(state, &edit(1, "a2"), 6);
+        assert_eq!(queue_of(&state)[0], (1, "a2", false));
+        assert_eq!(
+            decide(&state, &edit(1, "a2"), ctx(7)),
+            Ok(Decision::default())
+        );
+        assert_eq!(
+            decide(&state, &edit(1, " "), ctx(7)),
+            Err(DecideError::EmptyMessage)
+        );
+        let unknown = Err(DecideError::UnknownQueuedMessage {
+            thread_id: ThreadId::new(1),
+            message_id: 9,
+        });
+        assert_eq!(decide(&state, &edit(9, "x"), ctx(7)), unknown);
+        let (_, remove) = queued_command(1);
+        let state = then(state, &remove, 7);
+        assert_eq!(queue_of(&state), [(2, "b", false)]);
+        // Gone already (a race with its sending): nothing to do. Never
+        // queued: unknown.
+        assert_eq!(decide(&state, &remove, ctx(8)), Ok(Decision::default()));
+        assert_eq!(decide(&state, &queued_command(9).1, ctx(8)), unknown);
+        // One on its way can no longer change; clearing leaves it.
+        let state = then(state, &send(1, "c"), 8);
+        let state = then(state, &queued_command(2).0, 9);
+        assert_eq!(
+            decide(&state, &edit(2, "x"), ctx(10)),
+            Err(DecideError::QueuedMessageSending { message_id: 2 })
+        );
+        assert_eq!(
+            decide(&state, &queued_command(2).1, ctx(10)),
+            Err(DecideError::QueuedMessageSending { message_id: 2 })
+        );
+        let clear = Command::ClearQueue {
+            thread_id: ThreadId::new(1),
+        };
+        let state = then(state, &clear, 10);
+        assert_eq!(queue_of(&state), [(2, "b", true)]);
+        assert_eq!(decide(&state, &clear, ctx(11)), Ok(Decision::default()));
     }
 
     #[test]
@@ -1472,6 +1921,11 @@ mod tests {
             },
             Event::UsageLimitWaitEnded { thread_id, turn: 1 },
             Event::TurnStopRequested { thread_id, turn: 1 },
+            Event::QueueCleared { thread_id },
+            Event::QueuedMessageSent {
+                thread_id,
+                message_id: 1,
+            },
             Event::ToolCallDenied {
                 thread_id,
                 turn: 1,

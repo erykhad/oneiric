@@ -261,8 +261,9 @@ pub enum WireCommand {
     },
     /// Send `text` to the thread's agent, starting a turn: its row's
     /// `status` goes to `running` and back to `idle` when the turn ends.
-    /// Sent as typed; one with nothing but whitespace is rejected, and so
-    /// is one sent while the thread is running a turn.
+    /// While a turn runs it is queued instead (the row's `queue`), and
+    /// sent when the turn completes. Sent as typed; one with nothing but
+    /// whitespace is rejected. Either way a paused queue resumes.
     SendMessage {
         thread_id: ThreadId,
         text: String,
@@ -271,6 +272,32 @@ pub enum WireCommand {
     /// it, and its row goes back to `idle` when it has. Accepted, and
     /// nothing changes, when no turn is running.
     StopTurn {
+        thread_id: ThreadId,
+    },
+    /// Change a queued message's text. Rejected for one no longer queued,
+    /// or one being sent now.
+    EditQueuedMessage {
+        thread_id: ThreadId,
+        message_id: u64,
+        text: String,
+    },
+    /// Take a message out of the queue unsent. One already gone (sent, or
+    /// removed) is accepted and changes nothing; one being sent now is
+    /// rejected.
+    RemoveQueuedMessage {
+        thread_id: ThreadId,
+        message_id: u64,
+    },
+    /// Send a queued message now: at once if no turn runs, or else the
+    /// running turn is stopped and the message goes as soon as it has
+    /// ended (and nothing else does). The queue resumes after it.
+    /// Rejected while another queued message is being sent now.
+    SendQueuedMessageNow {
+        thread_id: ThreadId,
+        message_id: u64,
+    },
+    /// Take every queued message out unsent, but one being sent now.
+    ClearQueue {
         thread_id: ThreadId,
     },
 }
@@ -350,6 +377,29 @@ pub struct WireThread {
     /// What it is doing; left out while it is idle.
     #[serde(default, skip_serializing_if = "WireThreadStatus::is_idle")]
     pub status: WireThreadStatus,
+    /// Messages sent while a turn ran, in the order they will go: the
+    /// first when a turn completes, unless `queue_paused`. Left out while
+    /// empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queue: Vec<WireQueuedMessage>,
+    /// The queue waits for the user: the last turn did not complete, or
+    /// the user stopped it. Sending a message resumes it. Left out while
+    /// false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queue_paused: bool,
+}
+
+/// A message waiting in a thread's queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireQueuedMessage {
+    /// Its number in the thread's queue, never used again in it.
+    pub message_id: u64,
+    /// The message, as typed.
+    pub text: String,
+    /// It is being sent now: the running turn is being stopped, and it
+    /// goes once that turn has ended. Left out while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sending: bool,
 }
 
 /// What a thread is doing; while it runs no turn, how its last turn
@@ -452,6 +502,8 @@ mod tests {
             created_at_ms: 0,
             archived_at_ms: None,
             status,
+            queue: Vec::new(),
+            queue_paused: false,
         };
         let running = thread(WireThreadStatus::Running);
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"}}"#;
@@ -487,6 +539,40 @@ mod tests {
     }
 
     #[test]
+    fn a_threads_queue_is_on_its_row_unless_empty() {
+        let thread = WireThread {
+            thread_id: ThreadId::new(7),
+            project_id: None,
+            title: "t".into(),
+            created_at_ms: 0,
+            archived_at_ms: None,
+            status: WireThreadStatus::Running,
+            queue: vec![
+                WireQueuedMessage {
+                    message_id: 1,
+                    text: "a".into(),
+                    sending: true,
+                },
+                WireQueuedMessage {
+                    message_id: 2,
+                    text: "b".into(),
+                    sending: false,
+                },
+            ],
+            queue_paused: true,
+        };
+        let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"},"queue":[{"message_id":1,"text":"a","sending":true},{"message_id":2,"text":"b"}],"queue_paused":true}"#;
+        assert_eq!(serde_json::to_string(&thread).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
+        let command = WireCommand::SendQueuedMessageNow {
+            thread_id: ThreadId::new(7),
+            message_id: 2,
+        };
+        let json = r#"{"type":"send_queued_message_now","thread_id":7,"message_id":2}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+    }
+
+    #[test]
     fn stop_turn_wire_format() {
         let command = WireCommand::StopTurn {
             thread_id: ThreadId::new(7),
@@ -506,6 +592,8 @@ mod tests {
             created_at_ms: 0,
             archived_at_ms: None,
             status: WireThreadStatus::Idle,
+            queue: Vec::new(),
+            queue_paused: false,
         };
         let json =
             r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;

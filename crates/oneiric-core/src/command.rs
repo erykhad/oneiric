@@ -50,11 +50,35 @@ pub enum Command {
     DeleteThread {
         thread_id: ThreadId,
     },
-    /// Send `text` to the thread's provider, starting a turn. Refused
-    /// while a turn is running (queueing a message mid-turn comes later).
+    /// Send `text` to the thread's provider, starting a turn, or, while a
+    /// turn runs, queue it to be sent when the turn completes. Either way
+    /// a paused queue resumes.
     SendMessage {
         thread_id: ThreadId,
         text: String,
+    },
+    /// Change the text of a queued message.
+    EditQueuedMessage {
+        thread_id: ThreadId,
+        message_id: u64,
+        text: String,
+    },
+    /// Take a message out of the queue unsent. One already gone (sent, or
+    /// removed) is accepted with nothing to do.
+    RemoveQueuedMessage {
+        thread_id: ThreadId,
+        message_id: u64,
+    },
+    /// Send a queued message now ("steering"): at once if no turn runs,
+    /// else the running turn is interrupted and the message goes as soon
+    /// as it ends. Either way the queue resumes after it.
+    SendQueuedMessageNow {
+        thread_id: ThreadId,
+        message_id: u64,
+    },
+    /// Take every queued message out unsent (one being sent now stays).
+    ClearQueue {
+        thread_id: ThreadId,
     },
 
     /// Stop the thread's running turn: its provider is asked to interrupt

@@ -18,7 +18,9 @@
 //! A thread runs turns on its provider one at a time: a message starts
 //! one, with an [`Effect::RunTurn`], and what the provider's executor finds
 //! out while it runs comes back as commands that move the thread's status
-//! ([`ThreadStatus`]) and end the turn ([`TurnOutcome`]).
+//! ([`ThreadStatus`]) and end the turn ([`TurnOutcome`]). A message sent
+//! while a turn runs waits in the thread's queue ([`QueuedMessage`]) and
+//! is sent when the turn completes.
 
 mod command;
 mod decide;
@@ -36,4 +38,4 @@ pub use event::{Event, Subject};
 pub use ids::{ProjectId, ThreadId, Timestamp};
 pub use root::ProjectRoot;
 pub use state::{Project, State, Thread};
-pub use turn::{CurrentTurn, ThreadStatus, TurnOutcome, TurnUsage, WorkingFolder};
+pub use turn::{CurrentTurn, QueuedMessage, ThreadStatus, TurnOutcome, TurnUsage, WorkingFolder};

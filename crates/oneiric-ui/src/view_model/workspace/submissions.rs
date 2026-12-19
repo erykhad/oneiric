@@ -22,6 +22,8 @@ pub(super) enum Pending {
     Delete,
     /// A stop of the selected thread's turn: nothing to put back.
     Stop,
+    /// A change to the selected thread's queue: nothing to put back.
+    Queue,
     /// A rename: the name goes back into its row if it fails.
     Rename { target: Target, name: String },
 }

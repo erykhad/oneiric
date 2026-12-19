@@ -31,8 +31,9 @@ pub use file::{footprint, remove, restore, snapshot};
 /// build at 2 could not read such an outbox row, so it must refuse the
 /// database (see `encoding`). 4 added stopping a turn: the `stop_turn`
 /// effect and the `turn_stop_requested` event, which a build at 3 cannot
-/// read.
-pub const SCHEMA_VERSION: u32 = 4;
+/// read. 5 added the queue's events (`message_queued` and the rest), which
+/// a build at 4 cannot read.
+pub const SCHEMA_VERSION: u32 = 5;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

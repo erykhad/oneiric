@@ -185,6 +185,8 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
                 created_at_ms: 0,
                 archived_at_ms: None,
                 status: Default::default(),
+                queue: Vec::new(),
+                queue_paused: false,
             };
             view.upsert_thread(&thread, window, cx);
         });

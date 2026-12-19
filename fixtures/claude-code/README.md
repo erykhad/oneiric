@@ -175,8 +175,11 @@ values), and `claude_fixtures.rs` checks them like the recordings.
 | `usage-limit-wait.jsonl` | `usage-limit-wait`, ending the way it would if the limit reset within the cap: a rejected `rate_limit_event`, an `api_retry` with `usage_limit`, a retry refused again, then an allowed `rate_limit_event`, the reply and a success `result` |
 | `usage-limit-resume.jsonl` | `usage-limit-resume`, the limit reset by the time the second process re-runs the turn (`resume_reason: "interrupted_turn"` on its reply and `result`) |
 | `usage-limit-stop.jsonl` | `usage-limit-stop` |
+| `steer.jsonl` | `steer`: a turn interrupted mid-tool, then the next message to the same process: `2.1.352/interrupt.jsonl`'s process up to its `idle`, then `2.1.352/two-turns.jsonl`'s second turn (its ids renumbered after the first part's), as steering a turn (interrupt, then send) would record it |
 
-What they cannot know and guess: the usage-limit message's wording after
+What they cannot know and guess (and `steer.jsonl`: whether `claude` takes
+the next message as promptly after an interrupt, and what it sends between
+the two turns): the usage-limit message's wording after
 the `You've hit your` prefix, `api_retry`'s `attempt`, `max_retries` and
 `retry_delay_ms` during a usage-limit wait, whether a retry repeats the
 `rate_limit_event`, which frames the resumed process sends before its

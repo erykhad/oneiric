@@ -9,8 +9,8 @@ use oneiric_engine::{Change, CommittedEvent};
 use oneiric_protocol::settings::{SettingOverride, SettingStatus};
 use oneiric_protocol::usage::{WireProvider, WireUsage, WireUsageStatus, WireUsageWindow};
 use oneiric_protocol::{
-    self as protocol, ServerMessage, WireCommand, WireMachine, WireProject, WireThread,
-    WireThreadStatus,
+    self as protocol, ServerMessage, WireCommand, WireMachine, WireProject, WireQueuedMessage,
+    WireThread, WireThreadStatus,
 };
 use oneiric_provider_claude::{PlanWindow, UsageReport, WindowStatus};
 use oneiric_settings::Loaded;
@@ -57,6 +57,32 @@ pub(crate) fn command(command: WireCommand) -> Command {
             text,
         },
         WireCommand::StopTurn { thread_id } => Command::StopTurn {
+            thread_id: thread_id_from_wire(thread_id),
+        },
+        WireCommand::EditQueuedMessage {
+            thread_id,
+            message_id,
+            text,
+        } => Command::EditQueuedMessage {
+            thread_id: thread_id_from_wire(thread_id),
+            message_id,
+            text,
+        },
+        WireCommand::RemoveQueuedMessage {
+            thread_id,
+            message_id,
+        } => Command::RemoveQueuedMessage {
+            thread_id: thread_id_from_wire(thread_id),
+            message_id,
+        },
+        WireCommand::SendQueuedMessageNow {
+            thread_id,
+            message_id,
+        } => Command::SendQueuedMessageNow {
+            thread_id: thread_id_from_wire(thread_id),
+            message_id,
+        },
+        WireCommand::ClearQueue { thread_id } => Command::ClearQueue {
             thread_id: thread_id_from_wire(thread_id),
         },
     }
@@ -111,6 +137,16 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
                 resets_at_ms: resets_at.map(|at| at.as_millis()),
             },
         },
+        queue: thread
+            .queue
+            .iter()
+            .map(|message| WireQueuedMessage {
+                message_id: message.id,
+                text: message.text.clone(),
+                sending: message.sending,
+            })
+            .collect(),
+        queue_paused: thread.queue_paused,
     }
 }
 
@@ -300,6 +336,9 @@ mod tests {
             turns: 0,
             turn: None,
             last_outcome: None,
+            queue: Vec::new(),
+            queued: 0,
+            queue_paused: false,
             provider_session: None,
         };
         assert_eq!(
@@ -316,6 +355,8 @@ mod tests {
                     created_at_ms: 5,
                     archived_at_ms: Some(7),
                     status: WireThreadStatus::Idle,
+                    queue: Vec::new(),
+                    queue_paused: false,
                 },
             }
         );
@@ -337,6 +378,9 @@ mod tests {
                 stopping: false,
             }),
             last_outcome: None,
+            queue: Vec::new(),
+            queued: 0,
+            queue_paused: false,
             provider_session: Some("s".into()),
         };
         assert_eq!(

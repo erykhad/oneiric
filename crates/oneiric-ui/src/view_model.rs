@@ -11,6 +11,7 @@ pub use workspace::{
     NO_PROJECT, PaletteThread, ProjectRow, Restore, RightTab, RowMenu, RowStatus, Selection,
     SidebarBody, SidebarEntry, SidebarHeader, Target, ThreadRow, WorkspaceModel,
 };
+pub use workspace::{MESSAGE_PLACEHOLDER, QUEUE_PLACEHOLDER, QueueEntry, QueueList};
 
 pub mod settings;
 pub mod usage;

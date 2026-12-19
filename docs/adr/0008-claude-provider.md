@@ -201,3 +201,10 @@ worktree. Zed falls back to the home folder when a thread has no project
   so, and recorded. The replay of the recordings is behind
   `oneiric-provider-claude`'s `test-support` until a second provider
   needs `oneiric-provider-replay`.
+- Turn control (2026-12-19): a stop is the `interrupt` control request,
+  routed to the thread's process by `Effect::StopTurn` and sent once
+  `claude` has begun the turn. Messages sent mid-turn are queued by the
+  daemon, in the log, and sent when the turn ends (after Zed's queue, not
+  `claude`'s own: its `interrupt` answer lists `still_queued` messages,
+  which oneiric never has, since it hands `claude` a message only between
+  turns); steering is interrupt, then send.

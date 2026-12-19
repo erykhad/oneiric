@@ -122,6 +122,27 @@ pub mod selector {
         format!("delete-thread-{}", id.get())
     }
 
+    /// The queue over the selected thread's composer, its Clear All, and
+    /// each queued message's row and buttons, by its number in the queue.
+    pub const QUEUE_LIST: &str = "queue-list";
+    pub const CLEAR_QUEUE_BUTTON: &str = "clear-queue-button";
+
+    pub fn queued_message(id: u64) -> String {
+        format!("queued-message-{id}")
+    }
+
+    pub fn edit_queued(id: u64) -> String {
+        format!("edit-queued-{id}")
+    }
+
+    pub fn send_queued_now(id: u64) -> String {
+        format!("send-queued-now-{id}")
+    }
+
+    pub fn remove_queued(id: u64) -> String {
+        format!("remove-queued-{id}")
+    }
+
     /// "No threads yet", under a project that has none.
     pub fn no_threads(group: Group) -> String {
         format!("no-threads-in-project-{}", group_id(group))

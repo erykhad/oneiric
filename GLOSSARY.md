@@ -22,6 +22,12 @@
 - **Turn outcome**: how a turn ended: completed, interrupted (the user
   stopped it, or the daemon stopped or died while it ran), usage-limited (a plan's limit stopped it)
   or failed (the provider reported an error, could not start, or exited).
+- **Queue**: a thread's messages sent while a turn ran, waiting to be
+  sent: the first goes when a turn completes. Kept by the daemon, in the
+  log. **Paused**: a queue that waits for the user, after a turn that did
+  not complete or a stop; sending a message resumes it.
+- **Send now (steering)**: sending a queued message at once: the running
+  turn is stopped, and that message goes as soon as it has ended.
 - **Thread status**: what a thread is doing, from its current turn: idle,
   running, or waiting for a usage limit (a turn the provider holds until
   the plan's limit resets, then goes on with). While no turn runs, it says
