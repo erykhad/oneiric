@@ -18,8 +18,18 @@
 //!             settings-providers-ask-failed, settings-providers-version-unknown,
 //!             settings-providers-defaults, settings-providers-bypass,
 //!             workspace-usage, workspace-usage-limited,
-//!             tokens, usage-meter, approval
+//!             tokens, usage-meter, approval,
+//!             conversation-empty, conversation-history, conversation-streaming,
+//!             conversation-streaming-text, conversation-tools,
+//!             conversation-approval, conversation-denied, conversation-queue,
+//!             conversation-limit-wait, conversation-limited, conversation-error,
+//!             conversation-interrupted, conversation-background,
+//!             conversation-offline
 //! ```
+//!
+//! The `conversation-*` components are the selected thread's conversation
+//! in each scenario the design canvas's Conversation page draws
+//! (`WorkspaceModel::fixture_conversation`).
 //!
 //! `tokens` is the theme's token sheet (`oneiric_ui::theme::preview`);
 //! `usage-meter` is the status bar's usage meter in every state, each
@@ -67,7 +77,12 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           settings-providers-checking, settings-providers-disconnected, \
                           settings-providers-ask-failed, settings-providers-version-unknown, \
                           settings-providers-defaults, settings-providers-bypass, \
-                          workspace-usage, workspace-usage-limited, tokens, usage-meter, approval";
+                          workspace-usage, workspace-usage-limited, tokens, usage-meter, approval, \
+                          conversation-empty, conversation-history, conversation-streaming, \
+                          conversation-streaming-text, conversation-tools, conversation-approval, \
+                          conversation-denied, conversation-queue, conversation-limit-wait, \
+                          conversation-limited, conversation-error, conversation-interrupted, \
+                          conversation-background, conversation-offline";
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
@@ -466,7 +481,9 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
             let _ = model.submit_create_thread("Fix the login redirect");
             Some((model, "Fix the login redirect"))
         }
-        _ => None,
+        // The selected thread's conversation in each scenario of the
+        // design canvas's Conversation page.
+        _ => WorkspaceModel::fixture_conversation(component).map(|model| (model, "")),
     }
 }
 

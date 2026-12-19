@@ -376,8 +376,29 @@ accepted, the new thread takes its draft's place as the selection, with
 focus, when its row arrives (unless the user left the draft by then), as
 Zed's sidebar turns a draft into its thread.
 
-A selected thread has a composer of its own at the foot of its pane
-(placeholder "Message", as the design has it; there is no transcript yet).
+A selected thread shows its conversation over a composer of its own at
+the foot of its pane (placeholder "Message", as the design has it).
+Whatever selects a thread, `AppView` (observing the workspace) has the
+connection thread follow its transcript (`watch_transcript`, sent again
+after every reconnect); the pages and changes that come back go to
+`view_model::transcript::TranscriptModel`, which keeps them in order and
+lays them out as rows: the user's message, the agent's header (how long
+the turn took, or "Working · 24s", "Needs approval", "Waiting for limit ·
+2h 14m" while it runs), its text (Markdown), thoughts ("Thought for 8s";
+one with text opens), tool rows (an icon for how the call went, a verb
+from its kind and state: "Read", "Ran", "Running", "Denied", "Stopped";
+its target; `+N −N` for an edit), a tool's output or an edit's change
+under its row (open for a failed call, otherwise on a click), the reply
+streaming with a caret, and how the turn ended ("Stopped by you" across
+the conversation; a notice for a restart, a usage limit, or a failure with
+`claude`'s stderr lines). The view (`views::conversation`) lists the rows
+in gpui's variable-height `list`, which follows the newest row while it
+is scrolled to the end; the earliest row, "Loading earlier messages",
+asks for the page before (`read_transcript`) as it comes near the view,
+and rows added above keep the view where it was. A thread with no turns
+shows Zed's empty panel ("Send a message to start Claude"). An approval
+still waiting keeps its card over the composer; an answered one shows in
+its tool call's row.
 Enter or its send button goes through `WorkspaceModel::submit_message`,
 which sends `send_message` to that thread exactly as typed, by the same
 path as above; the daemon decides whether it may be sent (not when empty;

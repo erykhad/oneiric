@@ -5,7 +5,9 @@
 //! of each command and setting write) and sends what the UI hands to
 //! [`CommandSender`], selecting over both. Every connection watches the
 //! daemon's settings, the plan usage and the providers' setup, so they
-//! arrive after each (re)connect and on change.
+//! arrive after each (re)connect and on change, and follows the transcript
+//! of the thread the UI last asked for ([`CommandSender::watch_transcript`]),
+//! again after each reconnect.
 //! It reconnects every second, resuming from the last change it saw. A
 //! daemon that does not complete the handshake within [`CONNECT_TIMEOUT`]
 //! counts as a failed connection attempt.
@@ -28,6 +30,7 @@ use std::time::Duration;
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{SettingStatus, Settings};
+use oneiric_protocol::transcript::{TranscriptChange, WireStreaming, WireTurn};
 use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
     ProjectId, ServerMessage, ThreadId, WireCommand, WireMachine, WireProject, WireThread,
@@ -89,6 +92,27 @@ pub enum Update {
     /// The providers the daemon has, each with its setup as it last
     /// checked it: the whole list.
     Providers(Vec<WireProviderStatus>),
+    /// A page of the followed thread's turns: the newest (`before` is
+    /// `None`) or one asked for with [`CommandSender::read_transcript`].
+    TranscriptPage {
+        thread_id: ThreadId,
+        before: Option<u64>,
+        seq: u64,
+        turns: Vec<WireTurn>,
+        earlier: Option<u64>,
+    },
+    /// The event at `seq` changed a turn of the followed thread.
+    TranscriptChanged {
+        thread_id: ThreadId,
+        seq: u64,
+        change: Box<TranscriptChange>,
+    },
+    /// What the followed thread's agent is writing for turn `turn`.
+    TranscriptStreaming {
+        thread_id: ThreadId,
+        turn: u64,
+        streaming: Option<WireStreaming>,
+    },
 }
 
 /// What the UI hands to the connection thread.
@@ -98,6 +122,13 @@ enum Submission {
     Setting(SubmissionId, SettingWrite),
     /// Check the providers again; nothing replies but their statuses.
     CheckProviders,
+    /// Follow this thread's transcript (or none); kept across reconnects.
+    Follow(Option<ThreadId>),
+    /// Read the page of a thread's turns before `before`.
+    ReadTranscript {
+        thread_id: ThreadId,
+        before: u64,
+    },
 }
 
 /// Whose request a reply answers: the workspace and the settings window
@@ -114,7 +145,9 @@ impl Submission {
         match self {
             Submission::Command(id, _) => Some(Origin::Command(*id)),
             Submission::Setting(id, _) => Some(Origin::Setting(*id)),
-            Submission::CheckProviders => None,
+            Submission::CheckProviders
+            | Submission::Follow(_)
+            | Submission::ReadTranscript { .. } => None,
         }
     }
 }
@@ -150,6 +183,19 @@ impl CommandSender {
     /// their statuses. Dropped while not connected.
     pub fn check_providers(&self) -> Result<(), String> {
         self.submit(Submission::CheckProviders)
+    }
+
+    /// Follow `thread_id`'s transcript (`None`: stop): its pages and
+    /// changes arrive as [`Update::TranscriptPage`] and the rest, now and
+    /// after every reconnect. Nothing to report if the thread has stopped.
+    pub fn watch_transcript(&self, thread_id: Option<ThreadId>) {
+        let _ = self.submit(Submission::Follow(thread_id));
+    }
+
+    /// Ask for the page of `thread_id`'s turns before `before`; it arrives
+    /// as [`Update::TranscriptPage`], if the connection holds.
+    pub fn read_transcript(&self, thread_id: ThreadId, before: u64) {
+        let _ = self.submit(Submission::ReadTranscript { thread_id, before });
     }
 
     fn submit(&self, submission: Submission) -> Result<(), String> {
@@ -201,6 +247,9 @@ async fn run(
 ) {
     // First connection loads the whole log; later ones resume where we left off.
     let mut resume = Resume::FromStart;
+    // The thread whose transcript the UI follows, followed again on every
+    // connection.
+    let mut following = None;
     loop {
         if updates.send(Update::Connecting).is_err() {
             return;
@@ -209,7 +258,9 @@ async fn run(
             CONNECT_TIMEOUT,
             Client::connect(&url, "oneiric-desktop", resume.clone()),
         );
-        let Some(connected) = refusing_commands(connect, &mut commands, &updates).await else {
+        let Some(connected) =
+            refusing_commands(connect, &mut commands, &mut following, &updates).await
+        else {
             return;
         };
         let connected = match connected {
@@ -230,7 +281,7 @@ async fn run(
                 if updates.send(connected).is_err() {
                     return;
                 }
-                match serve(client, &mut resume, &mut commands, &updates).await {
+                match serve(client, &mut resume, &mut commands, &mut following, &updates).await {
                     Stop::Shutdown => return,
                     Stop::Lost(reason) => reason,
                 }
@@ -241,7 +292,7 @@ async fn run(
             return;
         }
         let retry = tokio::time::sleep(RETRY_AFTER);
-        if refusing_commands(retry, &mut commands, &updates)
+        if refusing_commands(retry, &mut commands, &mut following, &updates)
             .await
             .is_none()
         {
@@ -250,12 +301,14 @@ async fn run(
     }
 }
 
-/// Watch the settings and the plan usage, then stream messages and send
-/// commands until the connection fails.
+/// Watch the settings and the plan usage and follow the transcript the UI
+/// follows, then stream messages and send commands until the connection
+/// fails.
 async fn serve(
     mut client: Client<Origin>,
     resume: &mut Resume,
     commands: &mut UnboundedReceiver<Submission>,
+    following: &mut Option<ThreadId>,
     updates: &UnboundedSender<Update>,
 ) -> Stop {
     if let Err(err) = client.watch_settings().await {
@@ -265,6 +318,11 @@ async fn serve(
         return Stop::Lost(err.to_string());
     }
     if let Err(err) = client.watch_providers().await {
+        return Stop::Lost(err.to_string());
+    }
+    if following.is_some()
+        && let Err(err) = client.watch_transcript(*following).await
+    {
         return Stop::Lost(err.to_string());
     }
     let stop = loop {
@@ -301,6 +359,23 @@ async fn serve(
                     Ok(Incoming::Message(ServerMessage::Providers { providers })) => {
                         Update::Providers(providers)
                     }
+                    Ok(Incoming::Message(ServerMessage::TranscriptPage {
+                        thread_id,
+                        before,
+                        seq,
+                        turns,
+                        earlier,
+                    })) => Update::TranscriptPage { thread_id, before, seq, turns, earlier },
+                    Ok(Incoming::Message(ServerMessage::TranscriptChanged {
+                        thread_id,
+                        seq,
+                        change,
+                    })) => Update::TranscriptChanged { thread_id, seq, change },
+                    Ok(Incoming::Message(ServerMessage::TranscriptStreaming {
+                        thread_id,
+                        turn,
+                        streaming,
+                    })) => Update::TranscriptStreaming { thread_id, turn, streaming },
                     // The daemon is about to close the connection.
                     Ok(Incoming::Message(ServerMessage::Error { message })) => break Stop::Lost(message),
                     // Nothing else is sent once connected.
@@ -320,6 +395,13 @@ async fn serve(
                 };
                 let origin = submission.origin();
                 let sent = match submission {
+                    Submission::Follow(thread_id) => {
+                        *following = thread_id;
+                        client.watch_transcript(thread_id).await
+                    }
+                    Submission::ReadTranscript { thread_id, before } => {
+                        client.read_transcript(thread_id, before).await
+                    }
                     Submission::Command(id, command) => {
                         client.send_command(command, Origin::Command(id)).await
                     }
@@ -380,25 +462,31 @@ fn outcome(reply: Reply) -> CommandOutcome {
 }
 
 /// Wait for `future` while answering every command with
-/// [`CommandOutcome::NotSent`]. `None` if the UI went away meanwhile.
+/// [`CommandOutcome::NotSent`]; the thread to follow is kept for the next
+/// connection, and an earlier page asked for is not read. `None` if the UI
+/// went away meanwhile.
 async fn refusing_commands<T>(
     future: impl Future<Output = T>,
     commands: &mut UnboundedReceiver<Submission>,
+    following: &mut Option<ThreadId>,
     updates: &UnboundedSender<Update>,
 ) -> Option<T> {
     tokio::pin!(future);
     loop {
         tokio::select! {
             output = &mut future => return Some(output),
-            command = commands.recv() => {
-                // A check of the providers is dropped: the settings window
-                // offers Check again only while connected, so one comes
-                // here only if the connection went down as it was clicked.
-                if let Some(origin) = command?.origin() {
-                    let outcome = CommandOutcome::NotSent(NOT_CONNECTED.to_owned());
-                    updates.send(origin.outcome(outcome)).ok()?;
+            command = commands.recv() => match command? {
+                Submission::Follow(thread_id) => *following = thread_id,
+                // An earlier page and a check of the providers are dropped:
+                // the next connection sends the newest page, and the
+                // settings window offers Check again only while connected.
+                submission => {
+                    if let Some(origin) = submission.origin() {
+                        let outcome = CommandOutcome::NotSent(NOT_CONNECTED.to_owned());
+                        updates.send(origin.outcome(outcome)).ok()?;
+                    }
                 }
-            }
+            },
         }
     }
 }

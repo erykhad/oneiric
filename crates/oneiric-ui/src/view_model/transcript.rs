@@ -1,0 +1,1110 @@
+//! The selected thread's conversation (ADR 0011): the turns the daemon
+//! sends ([`WireTurn`]), laid out as rows for a virtualized list.
+//!
+//! The daemon folds each turn into entries and words what it knows (a
+//! tool call's kind, target and status, a turn's outcome, whether the user
+//! stopped it). This model only keeps the pages and changes it is sent, in
+//! order, and turns them into [`Row`]s: which verb a tool row reads, what
+//! is open, where a notice goes. What is open is this window's own state.
+
+use std::collections::HashSet;
+
+use oneiric_protocol::ThreadId;
+use oneiric_protocol::transcript::{
+    TranscriptChange, WireEntry, WireStreaming, WireTaskStatus, WireToolCall, WireToolKind,
+    WireToolStatus, WireTurn, WireTurnOutcome,
+};
+
+use super::Tone;
+use super::usage::format_duration;
+
+/// What the conversation says while a thread has no turns yet.
+pub const EMPTY_LABEL: &str = "Send a message to start Claude";
+
+/// One row of the conversation, top to bottom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row {
+    /// Earlier turns are being read (or will be, once this row shows).
+    LoadingEarlier,
+    /// The user's message.
+    User { text: String },
+    /// The agent's line over what it showed in a turn: how long it took,
+    /// or what it is doing now.
+    AgentHeader {
+        meta: String,
+        tone: Option<Tone>,
+        working: bool,
+    },
+    /// A block of the agent's reply (Markdown).
+    Text { text: String },
+    /// The reply the agent is writing now.
+    Streaming { text: String },
+    /// A thought: "Thought for 8s", or "Thinking" while it streams. With
+    /// text, it opens.
+    Thinking {
+        key: Key,
+        label: String,
+        text: Option<String>,
+        open: bool,
+    },
+    /// A tool call, an answered approval, or a call refused at once.
+    Tool(ToolRow),
+    /// An open tool row's output.
+    Output {
+        key: Key,
+        text: String,
+        tone: Option<Tone>,
+    },
+    /// An open edit's change: the lines it removes, then those it adds.
+    Change {
+        key: Key,
+        removed: Vec<String>,
+        added: Vec<String>,
+    },
+    /// A line across the conversation: "Stopped by you", "Claude went on
+    /// by itself".
+    Marker { text: String },
+    /// A block that says how a turn stopped, or what it waits for.
+    Notice {
+        tone: Option<Tone>,
+        title: String,
+        detail: String,
+        /// Lines shown under it in a code well (the agent's stderr).
+        lines: Vec<String>,
+    },
+}
+
+/// Which entry a row shows: its turn and its index in the turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Key {
+    pub turn: u64,
+    pub index: u32,
+}
+
+/// What a tool row shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolRow {
+    pub key: Key,
+    pub state: ToolState,
+    /// What it did, in one word ("Read", "Ran", "Denied").
+    pub verb: String,
+    /// What it acted on.
+    pub target: String,
+    /// Shown in code type (a path, a command) rather than prose.
+    pub code: bool,
+    /// After the target: lines added and removed.
+    pub counts: Option<(u32, u32)>,
+    /// After the target: a word, in its tone ("6 passed", "background").
+    pub meta: Option<(String, Option<Tone>)>,
+    /// It has output or a change to open.
+    pub opens: bool,
+    pub open: bool,
+}
+
+/// How a tool row's call stands, for its icon and tone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolState {
+    Running,
+    Done,
+    Failed,
+    /// Not allowed (by the user, or a rule).
+    Denied,
+    Stopped,
+}
+
+impl ToolState {
+    /// The verb's tone: running and failed calls are coloured.
+    pub fn tone(self) -> Option<Tone> {
+        match self {
+            ToolState::Running => Some(Tone::Accent),
+            ToolState::Failed => Some(Tone::Error),
+            ToolState::Done | ToolState::Denied | ToolState::Stopped => None,
+        }
+    }
+}
+
+/// The selected thread's turns, as the daemon sent them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TranscriptModel {
+    thread_id: Option<ThreadId>,
+    /// The newest page has come.
+    loaded: bool,
+    /// Oldest first.
+    turns: Vec<WireTurn>,
+    /// The log's event the turns are up to date with.
+    seq: u64,
+    /// Where the page before the oldest turn ends, if there is one.
+    earlier: Option<u64>,
+    /// An earlier page was asked for and has not come.
+    reading_earlier: bool,
+    streaming: Option<(u64, WireStreaming)>,
+    /// Rows the user opened or closed, against how they start.
+    toggled: HashSet<Key>,
+}
+
+impl TranscriptModel {
+    /// The thread shown, if any.
+    pub fn thread_id(&self) -> Option<ThreadId> {
+        self.thread_id
+    }
+
+    /// Show `thread_id` (or none): what was shown goes, until its page
+    /// comes. Showing the same thread again keeps it.
+    pub fn show(&mut self, thread_id: Option<ThreadId>) {
+        if self.thread_id != thread_id {
+            *self = Self {
+                thread_id,
+                ..Self::default()
+            };
+        }
+    }
+
+    /// The newest page has come and nothing it holds is missing: it says
+    /// whether the thread has no turns yet.
+    pub fn loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.loaded && self.turns.is_empty()
+    }
+
+    /// A page of `thread_id`'s turns came: the newest (`before` is `None`),
+    /// which replaces what is shown, or an earlier one, which goes first.
+    pub fn page(
+        &mut self,
+        thread_id: ThreadId,
+        before: Option<u64>,
+        seq: u64,
+        turns: Vec<WireTurn>,
+        earlier: Option<u64>,
+    ) {
+        if self.thread_id != Some(thread_id) {
+            return;
+        }
+        match before {
+            None => {
+                self.turns = turns;
+                self.seq = seq;
+                self.earlier = earlier;
+                self.loaded = true;
+                self.reading_earlier = false;
+            }
+            Some(before) if self.loaded && self.earlier == Some(before) => {
+                // Turns it holds that this one also has (none, unless a
+                // turn was split) stay as they are.
+                let first = self.turns.first().map(|turn| turn.header.turn);
+                let older = turns
+                    .into_iter()
+                    .filter(|turn| first.is_none_or(|first| turn.header.turn < first));
+                self.turns.splice(0..0, older);
+                self.earlier = earlier;
+                self.reading_earlier = false;
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// The event at `seq` changed a turn of `thread_id`.
+    pub fn changed(&mut self, thread_id: ThreadId, seq: u64, change: TranscriptChange) {
+        if self.thread_id != Some(thread_id) || !self.loaded || seq <= self.seq {
+            return;
+        }
+        self.seq = seq;
+        let number = change.turn.turn;
+        let turn = match self.turns.iter_mut().rposition(|t| t.header.turn == number) {
+            Some(index) => &mut self.turns[index],
+            None if self
+                .turns
+                .last()
+                .is_none_or(|last| last.header.turn < number) =>
+            {
+                self.turns.push(WireTurn {
+                    header: change.turn.clone(),
+                    entries: Vec::new(),
+                });
+                // Nothing streams for a turn that has just begun.
+                self.streaming = None;
+                let last = self.turns.len() - 1;
+                &mut self.turns[last]
+            }
+            // A turn older than the oldest shown: an earlier page has it.
+            None => return,
+        };
+        turn.header = change.turn;
+        // Nothing streams for a turn that has ended (stopped mid-reply,
+        // say): what streamed is not kept.
+        if turn.header.ending.is_some()
+            && self.streaming.as_ref().is_some_and(|(t, _)| *t == number)
+        {
+            self.streaming = None;
+        }
+        if let Some(at) = change.entry {
+            let index = at.index as usize;
+            if index < turn.entries.len() {
+                turn.entries[index] = at.entry;
+            } else if index == turn.entries.len() {
+                turn.entries.push(at.entry);
+            }
+            // The piece that streamed is now an entry.
+            if self.streaming.as_ref().is_some_and(|(t, _)| *t == number) {
+                self.streaming = None;
+            }
+        }
+    }
+
+    /// What the agent is writing for `turn` of `thread_id` now.
+    pub fn streaming(&mut self, thread_id: ThreadId, turn: u64, streaming: Option<WireStreaming>) {
+        if self.thread_id == Some(thread_id) {
+            self.streaming = streaming.map(|streaming| (turn, streaming));
+        }
+    }
+
+    /// The page to ask for next, once the earliest row shows: the thread
+    /// and where that page ends. `None` if it was asked for already or
+    /// there is none.
+    pub fn read_earlier(&mut self) -> Option<(ThreadId, u64)> {
+        let thread_id = self.thread_id?;
+        let before = self
+            .earlier
+            .filter(|_| self.loaded && !self.reading_earlier)?;
+        self.reading_earlier = true;
+        Some((thread_id, before))
+    }
+
+    /// The connection was lost: an earlier page asked for will not come.
+    pub fn disconnected(&mut self) {
+        self.reading_earlier = false;
+        self.streaming = None;
+    }
+
+    /// Open a closed row, or close an open one.
+    pub fn toggle(&mut self, key: Key) {
+        if !self.toggled.remove(&key) {
+            self.toggled.insert(key);
+        }
+    }
+
+    /// The rows to show, as of `now_ms`. `waiting` says what the thread's
+    /// running turn waits for, as its row's status words it (approval, a
+    /// usage limit), for the turn's header.
+    pub fn rows(&self, now_ms: u64, waiting: Option<(&str, Tone)>) -> Vec<Row> {
+        let mut rows = Vec::new();
+        if self.earlier.is_some() {
+            rows.push(Row::LoadingEarlier);
+        }
+        let last = self.turns.len().saturating_sub(1);
+        for (position, turn) in self.turns.iter().enumerate() {
+            let streaming = self
+                .streaming
+                .as_ref()
+                .filter(|(number, _)| position == last && *number == turn.header.turn)
+                .map(|(_, streaming)| streaming);
+            self.turn_rows(turn, streaming, now_ms, waiting, &mut rows);
+        }
+        rows
+    }
+
+    fn open(&self, key: Key, opens_at_first: bool) -> bool {
+        opens_at_first != self.toggled.contains(&key)
+    }
+
+    fn turn_rows(
+        &self,
+        turn: &WireTurn,
+        streaming: Option<&WireStreaming>,
+        now_ms: u64,
+        waiting: Option<(&str, Tone)>,
+        rows: &mut Vec<Row>,
+    ) {
+        let number = turn.header.turn;
+        // A turn the agent began itself opens with what it went on with:
+        // the background task that ended, if that was it.
+        let mut skip = 0;
+        match (&turn.header.prompt, turn.entries.first()) {
+            (Some(prompt), _) => rows.push(Row::User {
+                text: prompt.clone(),
+            }),
+            (None, Some(first @ WireEntry::TaskEnded { .. })) => {
+                let key = Key {
+                    turn: number,
+                    index: 0,
+                };
+                self.entry_rows(key, first, false, true, now_ms, rows);
+                skip = 1;
+            }
+            (None, _) => rows.push(Row::Marker {
+                text: WENT_ON.to_owned(),
+            }),
+        }
+        let started = turn.header.started_at_ms;
+        let header = match &turn.header.ending {
+            Some(ending) => Row::AgentHeader {
+                meta: elapsed(ending.ended_at_ms.saturating_sub(started)),
+                tone: None,
+                working: false,
+            },
+            None => match waiting {
+                Some((status, tone)) => Row::AgentHeader {
+                    meta: status.to_owned(),
+                    tone: Some(tone),
+                    working: false,
+                },
+                None => Row::AgentHeader {
+                    meta: format!("Working · {}", elapsed(now_ms.saturating_sub(started))),
+                    tone: Some(Tone::Accent),
+                    working: true,
+                },
+            },
+        };
+        let has_content = !turn.entries.is_empty() || streaming.is_some();
+        if has_content || turn.header.ending.is_none() {
+            rows.push(header);
+        }
+        let running = turn.header.ending.is_none();
+        for (index, entry) in turn.entries.iter().enumerate().skip(skip) {
+            let key = Key {
+                turn: number,
+                index: u32::try_from(index).unwrap_or(u32::MAX),
+            };
+            self.entry_rows(
+                key,
+                entry,
+                running,
+                turn.header.prompt.is_none(),
+                now_ms,
+                rows,
+            );
+        }
+        match streaming {
+            Some(streaming) if streaming.thinking => rows.push(Row::Thinking {
+                key: Key {
+                    turn: number,
+                    index: u32::MAX,
+                },
+                label: "Thinking".to_owned(),
+                text: (!streaming.text.is_empty()).then(|| streaming.text.clone()),
+                open: true,
+            }),
+            Some(streaming) => rows.push(Row::Streaming {
+                text: streaming.text.clone(),
+            }),
+            None => {}
+        }
+        if let Some(ending) = &turn.header.ending {
+            ending_rows(&ending.outcome, now_ms, rows);
+        }
+    }
+
+    fn entry_rows(
+        &self,
+        key: Key,
+        entry: &WireEntry,
+        running: bool,
+        by_itself: bool,
+        now_ms: u64,
+        rows: &mut Vec<Row>,
+    ) {
+        match entry {
+            WireEntry::Text { text } => rows.push(Row::Text { text: text.clone() }),
+            WireEntry::Thinking { text, duration_ms } => rows.push(Row::Thinking {
+                key,
+                label: match duration_ms {
+                    Some(ms) => format!("Thought for {}", elapsed(*ms)),
+                    None => "Thought".to_owned(),
+                },
+                open: text.is_some() && self.open(key, false),
+                text: text.clone(),
+            }),
+            WireEntry::Tool(call) => self.tool_rows(key, call, running, rows),
+            // One still waiting has its card over the composer; once
+            // answered, its tool call's row says how it went (allowed and
+            // run, or denied).
+            WireEntry::Approval { .. } => {}
+            WireEntry::Denied { tool, reason } => rows.push(Row::Tool(ToolRow {
+                key,
+                state: ToolState::Denied,
+                verb: "Denied".to_owned(),
+                target: tool.clone(),
+                code: false,
+                counts: None,
+                meta: Some((first_line(reason), None)),
+                opens: false,
+                open: false,
+            })),
+            WireEntry::UsageLimitWait { resets_at_ms, over } => {
+                if !*over && running {
+                    rows.push(Row::Notice {
+                        tone: Some(Tone::Warning),
+                        title: "Waiting for your usage limit to reset".to_owned(),
+                        detail: match resets_at_ms {
+                            Some(at) => format!(
+                                "Resets in {}. Claude goes on by itself then.",
+                                format_duration(at.saturating_sub(now_ms))
+                            ),
+                            None => "Claude goes on by itself once it resets.".to_owned(),
+                        },
+                        lines: Vec::new(),
+                    });
+                }
+            }
+            WireEntry::TaskEnded {
+                description,
+                status,
+                ..
+            } => {
+                let ended = match status {
+                    WireTaskStatus::Completed => "finished",
+                    WireTaskStatus::Stopped => "stopped",
+                    WireTaskStatus::Failed => "failed",
+                };
+                let task = description
+                    .as_deref()
+                    .map_or_else(|| "Background task".to_owned(), str::to_owned);
+                let text = if by_itself {
+                    format!("{task} {ended} · {WENT_ON}")
+                } else {
+                    format!("{task} {ended}")
+                };
+                rows.push(Row::Marker { text });
+            }
+        }
+    }
+
+    fn tool_rows(&self, key: Key, call: &WireToolCall, running: bool, rows: &mut Vec<Row>) {
+        let state = match call.status {
+            None if running => ToolState::Running,
+            // Its turn ended before its result came.
+            None => ToolState::Stopped,
+            Some(WireToolStatus::Succeeded) => ToolState::Done,
+            Some(WireToolStatus::Failed) => ToolState::Failed,
+            Some(WireToolStatus::Denied) => ToolState::Denied,
+            Some(WireToolStatus::Stopped) => ToolState::Stopped,
+        };
+        let verb = match state {
+            ToolState::Denied => "Denied".to_owned(),
+            ToolState::Stopped => "Stopped".to_owned(),
+            ToolState::Running => running_verb(call),
+            ToolState::Done | ToolState::Failed => done_verb(call),
+        };
+        let change = call.change.as_ref().filter(|_| state != ToolState::Denied);
+        let opens = call.output.is_some() || change.is_some();
+        let open = opens && self.open(key, state == ToolState::Failed);
+        let meta = if state == ToolState::Failed {
+            Some(("failed".to_owned(), Some(Tone::Error)))
+        } else if call.background {
+            Some(("background".to_owned(), None))
+        } else {
+            None
+        };
+        rows.push(Row::Tool(ToolRow {
+            key,
+            state,
+            verb,
+            target: call.target.clone(),
+            code: !matches!(call.tool_kind, WireToolKind::Agent | WireToolKind::Plan),
+            counts: change.map(|change| (change.lines_added, change.lines_removed)),
+            meta,
+            opens,
+            open,
+        }));
+        if !open {
+            return;
+        }
+        if let Some(change) = change {
+            rows.push(Row::Change {
+                key,
+                removed: lines(&change.removed),
+                added: lines(&change.added),
+            });
+        } else if let Some(output) = &call.output {
+            rows.push(Row::Output {
+                key,
+                text: output.clone(),
+                tone: (state == ToolState::Failed).then_some(Tone::Error),
+            });
+        }
+    }
+}
+
+/// What a turn the agent began by itself says.
+const WENT_ON: &str = "Claude went on by itself";
+
+/// What comes after a turn's entries for how it ended.
+fn ending_rows(outcome: &WireTurnOutcome, now_ms: u64, rows: &mut Vec<Row>) {
+    match outcome {
+        WireTurnOutcome::Completed => {}
+        WireTurnOutcome::Interrupted { by_user: true } => rows.push(Row::Marker {
+            text: "Stopped by you".to_owned(),
+        }),
+        WireTurnOutcome::Interrupted { by_user: false } => rows.push(Row::Notice {
+            tone: None,
+            title: "Interrupted: oneiricd stopped while this turn ran".to_owned(),
+            detail: "Claude didn’t finish. Send a message to go on.".to_owned(),
+            lines: Vec::new(),
+        }),
+        WireTurnOutcome::UsageLimited {
+            resets_at_ms,
+            message,
+        } => rows.push(Row::Notice {
+            tone: Some(Tone::Warning),
+            title: "Stopped by your usage limit".to_owned(),
+            detail: match (message, resets_at_ms) {
+                (Some(message), _) => message.clone(),
+                (None, Some(at)) => format!(
+                    "Resets in {}. Send a message after it to go on.",
+                    format_duration(at.saturating_sub(now_ms))
+                ),
+                (None, None) => "Send a message after it resets to go on.".to_owned(),
+            },
+            lines: Vec::new(),
+        }),
+        WireTurnOutcome::Failed { message, details } => rows.push(Row::Notice {
+            tone: Some(Tone::Error),
+            title: "Claude stopped with an error".to_owned(),
+            detail: message.clone(),
+            lines: details.clone(),
+        }),
+    }
+}
+
+fn running_verb(call: &WireToolCall) -> String {
+    match call.tool_kind {
+        WireToolKind::Read => "Reading",
+        WireToolKind::Edit => "Editing",
+        WireToolKind::Write => "Writing",
+        WireToolKind::Search => "Searching",
+        WireToolKind::Command => "Running",
+        WireToolKind::Fetch => "Fetching",
+        WireToolKind::Agent => "Agent",
+        WireToolKind::Plan => "Planning",
+        WireToolKind::Other => return call.tool.clone(),
+    }
+    .to_owned()
+}
+
+fn done_verb(call: &WireToolCall) -> String {
+    match call.tool_kind {
+        WireToolKind::Read => "Read",
+        WireToolKind::Edit => "Edited",
+        WireToolKind::Write => "Wrote",
+        WireToolKind::Search => "Searched",
+        WireToolKind::Command => "Ran",
+        WireToolKind::Fetch => "Fetched",
+        WireToolKind::Agent => "Agent",
+        WireToolKind::Plan => "Planned",
+        WireToolKind::Other => return call.tool.clone(),
+    }
+    .to_owned()
+}
+
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or_default().to_owned()
+}
+
+fn lines(text: &str) -> Vec<String> {
+    text.lines().map(str::to_owned).collect()
+}
+
+/// What changed between the rows a list was told of and the rows now:
+/// the rows from `start` to `old_end` were replaced by `new_count` rows.
+/// Rows before and after are the same, so a list keeps their heights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Splice {
+    pub start: usize,
+    pub old_end: usize,
+    pub new_count: usize,
+}
+
+impl Splice {
+    /// The splice that turns `old` into `new`: the longest common start
+    /// and end kept.
+    pub fn between(old: &[Row], new: &[Row]) -> Self {
+        let start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let room = old.len().min(new.len()) - start;
+        let kept_end = old
+            .iter()
+            .rev()
+            .zip(new.iter().rev())
+            .take(room)
+            .take_while(|(a, b)| a == b)
+            .count();
+        Self {
+            start,
+            old_end: old.len() - kept_end,
+            new_count: new.len() - start - kept_end,
+        }
+    }
+
+    /// How far the rows after the splice moved.
+    pub fn moved(self) -> isize {
+        self.new_count as isize - (self.old_end - self.start) as isize
+    }
+}
+
+/// A turn's length as the design says it: `46s`, `1m 48s`, `2h 14m`.
+pub fn elapsed(ms: u64) -> String {
+    let seconds = ms / 1_000;
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3_600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {}m", seconds / 3_600, seconds % 3_600 / 60),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oneiric_protocol::transcript::{
+        WireEntryAt, WireFileChange, WireTurnEnding, WireTurnHeader,
+    };
+
+    use super::*;
+
+    const THREAD: ThreadId = ThreadId::new(1);
+
+    fn header(turn: u64, prompt: Option<&str>, ended: Option<WireTurnOutcome>) -> WireTurnHeader {
+        WireTurnHeader {
+            turn,
+            prompt: prompt.map(str::to_owned),
+            started_at_ms: 10_000,
+            ending: ended.map(|outcome| WireTurnEnding {
+                outcome,
+                ended_at_ms: 10_000 + 108_000,
+                usage: None,
+            }),
+        }
+    }
+
+    fn tool(id: &str, kind: WireToolKind, status: Option<WireToolStatus>) -> WireEntry {
+        WireEntry::Tool(WireToolCall {
+            id: id.into(),
+            tool: "Bash".into(),
+            tool_kind: kind,
+            target: "cargo test".into(),
+            change: None,
+            status,
+            output: Some("1 failed".into()),
+            background: false,
+        })
+    }
+
+    fn shown(turns: Vec<WireTurn>, earlier: Option<u64>) -> TranscriptModel {
+        let mut model = TranscriptModel::default();
+        model.show(Some(THREAD));
+        model.page(THREAD, None, 10, turns, earlier);
+        model
+    }
+
+    fn turn(header: WireTurnHeader, entries: Vec<WireEntry>) -> WireTurn {
+        WireTurn { header, entries }
+    }
+
+    #[test]
+    fn a_finished_turn_is_its_message_header_and_entries() {
+        let model = shown(
+            vec![turn(
+                header(1, Some("run the tests"), Some(WireTurnOutcome::Completed)),
+                vec![WireEntry::Text {
+                    text: "Done.".into(),
+                }],
+            )],
+            None,
+        );
+        assert_eq!(
+            model.rows(0, None),
+            [
+                Row::User {
+                    text: "run the tests".into()
+                },
+                Row::AgentHeader {
+                    meta: "1m 48s".into(),
+                    tone: None,
+                    working: false
+                },
+                Row::Text {
+                    text: "Done.".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_tool_opens_and_others_open_when_toggled() {
+        let mut model = shown(
+            vec![turn(
+                header(1, Some("x"), Some(WireTurnOutcome::Completed)),
+                vec![
+                    tool("a", WireToolKind::Command, Some(WireToolStatus::Succeeded)),
+                    tool("b", WireToolKind::Command, Some(WireToolStatus::Failed)),
+                ],
+            )],
+            None,
+        );
+        let outputs = |model: &TranscriptModel| {
+            model
+                .rows(0, None)
+                .into_iter()
+                .filter_map(|row| match row {
+                    Row::Output { key, .. } => Some(key.index),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(outputs(&model), [1]);
+        model.toggle(Key { turn: 1, index: 0 });
+        model.toggle(Key { turn: 1, index: 1 });
+        assert_eq!(outputs(&model), [0]);
+    }
+
+    #[test]
+    fn a_tool_row_reads_as_its_state() {
+        let model = shown(
+            vec![turn(
+                header(1, Some("x"), None),
+                vec![
+                    tool("a", WireToolKind::Command, None),
+                    tool("b", WireToolKind::Read, Some(WireToolStatus::Succeeded)),
+                    tool("c", WireToolKind::Edit, Some(WireToolStatus::Denied)),
+                ],
+            )],
+            None,
+        );
+        let verbs: Vec<_> = model
+            .rows(0, None)
+            .into_iter()
+            .filter_map(|row| match row {
+                Row::Tool(tool) => Some((tool.verb, tool.state)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            verbs,
+            [
+                ("Running".into(), ToolState::Running),
+                ("Read".into(), ToolState::Done),
+                ("Denied".into(), ToolState::Denied),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_edit_opens_to_its_change_with_its_counts() {
+        let mut model = shown(
+            vec![turn(
+                header(1, Some("x"), Some(WireTurnOutcome::Completed)),
+                vec![WireEntry::Tool(WireToolCall {
+                    id: "e".into(),
+                    tool: "Edit".into(),
+                    tool_kind: WireToolKind::Edit,
+                    target: "src/lib.rs".into(),
+                    change: Some(WireFileChange {
+                        removed: "a".into(),
+                        added: "b\nc".into(),
+                        lines_removed: 1,
+                        lines_added: 2,
+                    }),
+                    status: Some(WireToolStatus::Succeeded),
+                    output: None,
+                    background: false,
+                })],
+            )],
+            None,
+        );
+        let rows = model.rows(0, None);
+        assert!(matches!(&rows[2], Row::Tool(t) if t.counts == Some((2, 1)) && !t.open));
+        model.toggle(Key { turn: 1, index: 0 });
+        assert_eq!(
+            model.rows(0, None)[3],
+            Row::Change {
+                key: Key { turn: 1, index: 0 },
+                removed: vec!["a".into()],
+                added: vec!["b".into(), "c".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn a_running_turn_says_how_long_it_has_worked_or_what_it_waits_for() {
+        let model = shown(vec![turn(header(1, Some("x"), None), vec![])], None);
+        assert_eq!(
+            model.rows(34_000, None)[1],
+            Row::AgentHeader {
+                meta: "Working · 24s".into(),
+                tone: Some(Tone::Accent),
+                working: true
+            }
+        );
+        assert_eq!(
+            model.rows(34_000, Some(("Needs approval", Tone::Warning)))[1],
+            Row::AgentHeader {
+                meta: "Needs approval".into(),
+                tone: Some(Tone::Warning),
+                working: false
+            }
+        );
+    }
+
+    #[test]
+    fn what_streams_follows_the_last_turn_until_its_entry_comes() {
+        let mut model = shown(vec![turn(header(1, Some("x"), None), vec![])], None);
+        let streaming = |text: &str| WireStreaming {
+            thinking: false,
+            text: text.into(),
+        };
+        model.streaming(THREAD, 1, Some(streaming("Hel")));
+        assert_eq!(
+            model.rows(10_000, None).last(),
+            Some(&Row::Streaming { text: "Hel".into() })
+        );
+        model.changed(
+            THREAD,
+            11,
+            TranscriptChange {
+                turn: header(1, Some("x"), None),
+                entry: Some(WireEntryAt {
+                    index: 0,
+                    entry: WireEntry::Text {
+                        text: "Hello".into(),
+                    },
+                }),
+            },
+        );
+        assert_eq!(
+            model.rows(10_000, None).last(),
+            Some(&Row::Text {
+                text: "Hello".into()
+            })
+        );
+    }
+
+    #[test]
+    fn what_streamed_goes_when_its_turn_ends_without_an_entry() {
+        let mut model = shown(vec![turn(header(1, Some("x"), None), vec![])], None);
+        model.streaming(
+            THREAD,
+            1,
+            Some(WireStreaming {
+                thinking: false,
+                text: "Half a rep".into(),
+            }),
+        );
+        model.changed(
+            THREAD,
+            11,
+            TranscriptChange {
+                turn: header(
+                    1,
+                    Some("x"),
+                    Some(WireTurnOutcome::Interrupted { by_user: true }),
+                ),
+                entry: None,
+            },
+        );
+        assert!(
+            !model
+                .rows(0, None)
+                .iter()
+                .any(|row| matches!(row, Row::Streaming { .. }))
+        );
+    }
+
+    #[test]
+    fn a_change_no_newer_than_the_page_is_ignored_and_a_new_turn_is_added() {
+        let mut model = shown(vec![turn(header(1, Some("x"), None), vec![])], None);
+        let text = |text: &str| WireEntryAt {
+            index: 0,
+            entry: WireEntry::Text { text: text.into() },
+        };
+        let change = |turn, entry| TranscriptChange {
+            turn: header(turn, Some("y"), None),
+            entry: Some(entry),
+        };
+        model.changed(THREAD, 10, change(1, text("stale")));
+        assert!(model.turns[0].entries.is_empty());
+        model.changed(THREAD, 12, change(2, text("second")));
+        assert_eq!(model.turns.len(), 2);
+        assert_eq!(model.turns[1].entries.len(), 1);
+    }
+
+    #[test]
+    fn earlier_turns_are_asked_for_once_and_go_first() {
+        let mut model = shown(
+            vec![turn(
+                header(5, Some("five"), Some(WireTurnOutcome::Completed)),
+                vec![],
+            )],
+            Some(40),
+        );
+        assert_eq!(model.rows(0, None)[0], Row::LoadingEarlier);
+        assert_eq!(model.read_earlier(), Some((THREAD, 40)));
+        assert_eq!(model.read_earlier(), None);
+        model.page(
+            THREAD,
+            Some(40),
+            50,
+            vec![turn(
+                header(4, Some("four"), Some(WireTurnOutcome::Completed)),
+                vec![],
+            )],
+            None,
+        );
+        let rows = model.rows(0, None);
+        assert_eq!(
+            rows[0],
+            Row::User {
+                text: "four".into()
+            }
+        );
+        assert!(!rows.contains(&Row::LoadingEarlier));
+    }
+
+    #[test]
+    fn how_a_turn_ended_follows_its_entries() {
+        let ended = |outcome| {
+            shown(
+                vec![turn(header(1, Some("x"), Some(outcome)), vec![])],
+                None,
+            )
+            .rows(0, None)
+            .last()
+            .cloned()
+            .unwrap()
+        };
+        assert_eq!(
+            ended(WireTurnOutcome::Interrupted { by_user: true }),
+            Row::Marker {
+                text: "Stopped by you".into()
+            }
+        );
+        assert!(matches!(
+            ended(WireTurnOutcome::Interrupted { by_user: false }),
+            Row::Notice { tone: None, title, .. } if title.contains("oneiricd stopped")
+        ));
+        assert_eq!(
+            ended(WireTurnOutcome::Failed {
+                message: "claude exited during the turn".into(),
+                details: vec!["socket hang up".into()],
+            }),
+            Row::Notice {
+                tone: Some(Tone::Error),
+                title: "Claude stopped with an error".into(),
+                detail: "claude exited during the turn".into(),
+                lines: vec!["socket hang up".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn a_turn_claude_began_after_a_background_task_says_so() {
+        let model = shown(
+            vec![turn(
+                header(2, None, Some(WireTurnOutcome::Completed)),
+                vec![WireEntry::TaskEnded {
+                    description: Some("Count project files".into()),
+                    status: WireTaskStatus::Completed,
+                    summary: None,
+                }],
+            )],
+            None,
+        );
+        let rows = model.rows(0, None);
+        assert_eq!(
+            rows[0],
+            Row::Marker {
+                text: "Count project files finished · Claude went on by itself".into()
+            }
+        );
+        assert!(matches!(rows[1], Row::AgentHeader { .. }));
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn a_thought_with_no_text_does_not_open() {
+        let mut model = shown(
+            vec![turn(
+                header(1, Some("x"), Some(WireTurnOutcome::Completed)),
+                vec![WireEntry::Thinking {
+                    text: None,
+                    duration_ms: Some(8_000),
+                }],
+            )],
+            None,
+        );
+        model.toggle(Key { turn: 1, index: 0 });
+        assert_eq!(
+            model.rows(0, None)[2],
+            Row::Thinking {
+                key: Key { turn: 1, index: 0 },
+                label: "Thought for 8s".into(),
+                text: None,
+                open: false,
+            }
+        );
+    }
+
+    #[test]
+    fn showing_another_thread_forgets_the_last_one() {
+        let mut model = shown(vec![turn(header(1, Some("x"), None), vec![])], None);
+        model.show(Some(ThreadId::new(2)));
+        assert!(!model.loaded());
+        assert!(model.rows(0, None).is_empty());
+        // A late page for the old thread is dropped.
+        model.page(
+            THREAD,
+            None,
+            3,
+            vec![turn(header(1, Some("x"), None), vec![])],
+            None,
+        );
+        assert!(!model.loaded());
+    }
+
+    #[test]
+    fn a_splice_keeps_the_rows_that_did_not_change() {
+        let text = |t: &str| Row::Text { text: t.into() };
+        let old = [Row::LoadingEarlier, text("a"), text("b")];
+        // An earlier page: rows added after the loading row.
+        let new = [
+            Row::LoadingEarlier,
+            text("y"),
+            text("z"),
+            text("a"),
+            text("b"),
+        ];
+        let splice = Splice::between(&old, &new);
+        assert_eq!(
+            splice,
+            Splice {
+                start: 1,
+                old_end: 1,
+                new_count: 2
+            }
+        );
+        assert_eq!(splice.moved(), 2);
+        // A row changed at the end, and one added.
+        let new = [Row::LoadingEarlier, text("a"), text("B"), text("c")];
+        assert_eq!(
+            Splice::between(&old, &new),
+            Splice {
+                start: 2,
+                old_end: 3,
+                new_count: 2
+            }
+        );
+        assert_eq!(
+            Splice::between(&old, &old),
+            Splice {
+                start: 3,
+                old_end: 3,
+                new_count: 0
+            }
+        );
+    }
+
+    #[test]
+    fn durations_read_as_the_design_has_them() {
+        assert_eq!(elapsed(46_000), "46s");
+        assert_eq!(elapsed(108_000), "1m 48s");
+        assert_eq!(elapsed(8_040_000), "2h 14m");
+    }
+}

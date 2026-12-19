@@ -1,0 +1,610 @@
+//! The selected thread's conversation, as the design canvas's
+//! "Conversation" boards draw it: the rows of
+//! [`crate::view_model::transcript`], in a virtualized list (gpui's
+//! variable-height `list`, as Zed's thread view uses) that follows the
+//! newest row while it is scrolled to the end, centred and as wide as the
+//! composer.
+//!
+//! The view only draws rows; what each says and what is open comes from
+//! the view-model.
+
+use gpui::{
+    AnyElement, App, Context, FollowMode, InteractiveElement as _, IntoElement, ListOffset,
+    ParentElement, Pixels, Role, StatefulInteractiveElement as _, Styled, div, list,
+    prelude::FluentBuilder as _, px, svg,
+};
+use gpui_component::text::TextView;
+
+use super::{COMPOSER_MAX_WIDTH, WorkspaceEvent, WorkspaceView};
+use crate::components::{AgentMark, EmptyState};
+use crate::elements::{Accessible as _, Tag, selector};
+use crate::theme::{ActiveColors as _, Color, IconSize, Radius, StyledTypography as _, TextSize};
+use crate::view_model::transcript::{EMPTY_LABEL, Key, Row, Splice, ToolRow, ToolState};
+use crate::view_model::{AgentKind, Tone};
+
+const CHECK_ICON: &str = "icons/check.svg";
+const X_ICON: &str = "icons/x.svg";
+const BAN_ICON: &str = "icons/ban.svg";
+const SQUARE_ICON: &str = "icons/square.svg";
+const SPINNER_ICON: &str = "icons/loader-circle.svg";
+const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
+const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
+
+/// The design's gaps: 22 between a message and the turn under it, 12
+/// between what a turn shows; tool rows 26 tall. The design's verb column
+/// is 48, which "Searched" and "Searching" overflow; 64 holds them.
+const TURN_GAP: Pixels = px(22.);
+const ENTRY_GAP: Pixels = px(12.);
+const TOOL_ROW_HEIGHT: Pixels = px(26.);
+const VERB_WIDTH: Pixels = px(64.);
+/// How far past the viewport the list lays rows out, so the earliest row
+/// asks for an earlier page before it scrolls into view.
+pub(super) const OVERDRAW: Pixels = px(1000.);
+/// The agent's name over its turns.
+const AGENT_NAME: &str = "Claude Code";
+
+impl WorkspaceView {
+    /// Bring the list up to date with the rows the model has now: rows
+    /// that changed are measured again, and rows added over the ones in
+    /// view keep the view where it was.
+    pub(super) fn sync_conversation(&mut self) {
+        // Another thread starts at its newest row.
+        let thread_id = self.model.transcript().thread_id();
+        if thread_id != self.conversation_thread {
+            self.conversation_thread = thread_id;
+            self.conversation.reset(0);
+            self.conversation_rows.clear();
+            self.conversation.set_follow_mode(FollowMode::Tail);
+        }
+        let rows = self.model.transcript_rows();
+        if rows == self.conversation_rows {
+            return;
+        }
+        let splice = Splice::between(&self.conversation_rows, &rows);
+        let top = self.conversation.logical_scroll_top();
+        self.conversation
+            .splice(splice.start..splice.old_end, splice.new_count);
+        // Rows added above what is shown (an earlier page): keep showing
+        // the same rows.
+        if !self.conversation.is_following_tail()
+            && top.item_ix >= splice.old_end
+            && splice.old_end > 0
+        {
+            self.conversation.scroll_to(ListOffset {
+                item_ix: top.item_ix.saturating_add_signed(splice.moved()),
+                offset_in_item: top.offset_in_item,
+            });
+        }
+        self.conversation_rows = rows;
+    }
+
+    /// The conversation's list, or what stands in for it: nothing until
+    /// the thread's turns come, or the empty state for a thread with none.
+    pub(super) fn render_conversation(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.sync_conversation();
+        let transcript = self.model.transcript();
+        if transcript.is_empty() {
+            return EmptyState::new(EMPTY_LABEL).into_any_element();
+        }
+        if !transcript.loaded() {
+            return div().flex_1().into_any_element();
+        }
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                list(
+                    self.conversation.clone(),
+                    cx.processor(|this, index: usize, _window, cx| this.render_row(index, cx)),
+                )
+                .flex_1()
+                .min_h_0(),
+            )
+            .tagged(Tag::new(selector::CONVERSATION, Role::List, "Conversation"))
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .into_any_element()
+    }
+
+    /// Row `index`, centred and as wide as the composer, with the gap the
+    /// design puts over it.
+    fn render_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(row) = self.conversation_rows.get(index).cloned() else {
+            return div().into_any_element();
+        };
+        let previous = index
+            .checked_sub(1)
+            .and_then(|i| self.conversation_rows.get(i));
+        let gap = match (&row, previous) {
+            (_, None) => px(24.),
+            // A message, and what follows a turn, stand apart.
+            (Row::User { .. } | Row::Marker { .. }, _) | (_, Some(Row::User { .. })) => TURN_GAP,
+            // Tool rows sit together; their output under them.
+            (Row::Tool(_), Some(Row::Tool(_))) => px(0.),
+            (Row::Output { .. } | Row::Change { .. }, Some(Row::Tool(_))) => px(4.),
+            _ => ENTRY_GAP,
+        };
+        let last = index + 1 == self.conversation_rows.len();
+        let content = match row {
+            Row::LoadingEarlier => {
+                if let Some((thread_id, before)) = self.model.transcript_mut().read_earlier() {
+                    cx.emit(WorkspaceEvent::ReadTranscript { thread_id, before });
+                }
+                loading_earlier(cx)
+            }
+            Row::User { text } => user_message(text, cx),
+            Row::AgentHeader {
+                meta,
+                tone,
+                working,
+            } => agent_header(meta, tone, working, cx),
+            Row::Text { text } => prose(index, text, cx),
+            Row::Streaming { text } => streaming(text, cx),
+            Row::Thinking {
+                key,
+                label,
+                text,
+                open,
+            } => self.thinking(key, label, text, open, cx),
+            Row::Tool(tool) => self.tool_row(tool, cx),
+            Row::Output { text, tone, .. } => output(text, tone, cx),
+            Row::Change { removed, added, .. } => change(removed, added, cx),
+            Row::Marker { text } => marker(text, cx),
+            Row::Notice {
+                tone,
+                title,
+                detail,
+                lines,
+            } => notice(tone, title, detail, lines, cx),
+        };
+        div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .px_6()
+            .pt(gap)
+            .when(last, |row| row.pb_5())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .max_w(COMPOSER_MAX_WIDTH)
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
+    fn thinking(
+        &self,
+        key: Key,
+        label: String,
+        text: Option<String>,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.colors();
+        let opens = text.is_some() && key.index != u32::MAX;
+        let head = div()
+            .id(selector::conversation_toggle(key.turn, key.index))
+            .h(px(24.))
+            .ml(px(-8.))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .rounded(Radius::Control.px())
+            .typography(TextSize::Meta, cx)
+            .text_color(colors.color(Color::Muted))
+            .when(opens, |head| {
+                head.hover(|style| style.bg(colors.ghost_element_hover))
+                    .cursor_pointer()
+                    .child(icon(
+                        if open {
+                            CHEVRON_DOWN_ICON
+                        } else {
+                            CHEVRON_RIGHT_ICON
+                        },
+                        IconSize::XSmall,
+                        colors.color(Color::Muted),
+                    ))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.model.transcript_mut().toggle(key);
+                        cx.notify();
+                    }))
+            })
+            .child(label.clone());
+        let head = if opens {
+            head.tagged(Tag::new(
+                selector::conversation_toggle(key.turn, key.index),
+                Role::Button,
+                label,
+            ))
+        } else {
+            div().child(head)
+        };
+        let body = text.filter(|_| open).map(|text| {
+            div()
+                .mt_1()
+                .ml(px(5.))
+                .pl(px(14.))
+                .border_l_1()
+                .border_color(colors.border_variant)
+                .typography(TextSize::Ui, cx)
+                .text_color(colors.color(Color::Muted))
+                .child(text)
+        });
+        div()
+            .flex()
+            .flex_col()
+            .child(head)
+            .children(body)
+            .into_any_element()
+    }
+
+    fn tool_row(&self, tool: ToolRow, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.colors();
+        let (icon_path, icon_color) = match tool.state {
+            ToolState::Running => (SPINNER_ICON, colors.tone(Tone::Accent)),
+            ToolState::Done => (CHECK_ICON, colors.tone(Tone::Success)),
+            ToolState::Failed => (X_ICON, colors.tone(Tone::Error)),
+            ToolState::Denied => (BAN_ICON, colors.color(Color::Muted)),
+            ToolState::Stopped => (SQUARE_ICON, colors.color(Color::Muted)),
+        };
+        let verb_color = tool
+            .state
+            .tone()
+            .map_or(colors.color(Color::Muted), |tone| colors.tone(tone));
+        let target = div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .text_ellipsis()
+            .whitespace_nowrap()
+            .typography(
+                if tool.code {
+                    TextSize::CodeSmall
+                } else {
+                    TextSize::Ui
+                },
+                cx,
+            )
+            .text_color(colors.color(Color::Secondary))
+            .child(tool.target.clone());
+        let counts = tool.counts.map(|(added, removed)| {
+            div()
+                .flex_none()
+                .flex()
+                .gap_1()
+                .typography(TextSize::Meta, cx)
+                .child(
+                    div()
+                        .text_color(colors.tone(Tone::Added))
+                        .child(format!("+{added}")),
+                )
+                .child(
+                    div()
+                        .text_color(colors.tone(Tone::Deleted))
+                        .child(format!("−{removed}")),
+                )
+        });
+        let meta = tool.meta.clone().map(|(text, tone)| {
+            div()
+                .flex_none()
+                .max_w(px(260.))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .typography(TextSize::Meta, cx)
+                .text_color(tone.map_or(colors.color(Color::Placeholder), |t| colors.tone(t)))
+                .child(text)
+        });
+        let key = tool.key;
+        let row = div()
+            .id(selector::conversation_toggle(key.turn, key.index))
+            .h(TOOL_ROW_HEIGHT)
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .typography(TextSize::Ui, cx)
+            .child(
+                div()
+                    .w(px(14.))
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .child(icon(icon_path, IconSize::XSmall, icon_color)),
+            )
+            .child(
+                div()
+                    .w(VERB_WIDTH)
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_color(verb_color)
+                    .child(tool.verb.clone()),
+            )
+            .child(target)
+            .children(counts)
+            .children(meta)
+            .when(tool.opens, |row| {
+                row.cursor_pointer()
+                    .rounded(Radius::Control.px())
+                    .hover(|style| style.bg(colors.ghost_element_hover))
+                    .child(icon(
+                        if tool.open {
+                            CHEVRON_DOWN_ICON
+                        } else {
+                            CHEVRON_RIGHT_ICON
+                        },
+                        IconSize::XSmall,
+                        colors.color(Color::Placeholder),
+                    ))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.model.transcript_mut().toggle(key);
+                        cx.notify();
+                    }))
+            });
+        if tool.opens {
+            row.tagged(Tag::new(
+                selector::conversation_toggle(key.turn, key.index),
+                Role::Button,
+                format!("{} {}", tool.verb, tool.target),
+            ))
+            .into_any_element()
+        } else {
+            row.into_any_element()
+        }
+    }
+}
+
+fn icon(path: &'static str, size: IconSize, color: gpui::Hsla) -> impl IntoElement {
+    svg()
+        .flex_none()
+        .path(path)
+        .size(size.px())
+        .text_color(color)
+}
+
+fn loading_earlier(cx: &App) -> AnyElement {
+    let colors = cx.colors();
+    div()
+        .h(TOOL_ROW_HEIGHT)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .typography(TextSize::Meta, cx)
+        .text_color(colors.color(Color::Muted))
+        .child(icon(
+            SPINNER_ICON,
+            IconSize::XSmall,
+            colors.tone(Tone::Accent),
+        ))
+        .child("Loading earlier messages")
+        .into_any_element()
+}
+
+/// The user's message: a bubble at the right, at most 86% as wide.
+fn user_message(text: String, cx: &App) -> AnyElement {
+    let colors = cx.colors();
+    div()
+        .flex()
+        .justify_end()
+        .child(
+            div()
+                .max_w(gpui::relative(0.86))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded_tl(Radius::Bubble.px())
+                .rounded_tr(Radius::Bubble.px())
+                .rounded_bl(Radius::Bubble.px())
+                .rounded_br(Radius::Control.px())
+                .bg(colors.surface_raised)
+                .typography(TextSize::Prose, cx)
+                .text_color(colors.color(Color::Default))
+                .child(text),
+        )
+        .into_any_element()
+}
+
+/// The agent's mark and name, then how long the turn took or what it is
+/// doing now.
+fn agent_header(meta: String, tone: Option<Tone>, working: bool, cx: &App) -> AnyElement {
+    let colors = cx.colors();
+    let meta_color = tone.map_or(colors.color(Color::Placeholder), |tone| colors.tone(tone));
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .typography(TextSize::Ui, cx)
+        .text_color(colors.color(Color::Default))
+        .child(AgentMark::new(AgentKind::ClaudeCode))
+        .child(AGENT_NAME)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .typography(TextSize::Meta, cx)
+                .text_color(meta_color)
+                .when(working, |meta| {
+                    meta.child(icon(SPINNER_ICON, IconSize::XSmall, meta_color))
+                })
+                .child(meta),
+        )
+        .into_any_element()
+}
+
+/// A block of the reply, as Markdown.
+fn prose(index: usize, text: String, cx: &App) -> AnyElement {
+    let colors = cx.colors();
+    div()
+        .typography(TextSize::Prose, cx)
+        .text_color(colors.color(Color::Default))
+        .child(TextView::markdown(("conversation-text", index), text))
+        .into_any_element()
+}
+
+/// The reply as it is written, with a caret at its end.
+fn streaming(text: String, cx: &App) -> AnyElement {
+    let colors = cx.colors();
+    div()
+        .typography(TextSize::Prose, cx)
+        .text_color(colors.color(Color::Default))
+        .child(text)
+        .child(
+            div()
+                .w(px(1.5))
+                .h(px(17.))
+                .ml(px(2.))
+                .bg(colors.color(Color::Default)),
+        )
+        .flex()
+        .flex_wrap()
+        .items_end()
+        .into_any_element()
+}
+
+/// A tool's output, in a code well.
+fn output(text: String, tone: Option<Tone>, cx: &App) -> AnyElement {
+    let colors = cx.colors();
+    let color = tone.map_or(colors.color(Color::Secondary), |tone| colors.tone(tone));
+    well(cx)
+        .children(text.lines().map(|line| {
+            div()
+                .px_3()
+                .whitespace_nowrap()
+                .text_color(color)
+                .child(if line.is_empty() { " " } else { line }.to_owned())
+        }))
+        .into_any_element()
+}
+
+/// An edit's change: the lines it removes, then those it adds, tinted.
+fn change(removed: Vec<String>, added: Vec<String>, cx: &App) -> AnyElement {
+    let colors = cx.colors();
+    let line = |text: String, sign: &'static str, background, color| {
+        div()
+            .px_3()
+            .flex()
+            .gap_2()
+            .bg(background)
+            .whitespace_nowrap()
+            .child(div().w(px(10.)).flex_none().text_color(color).child(sign))
+            .child(
+                div()
+                    .text_color(colors.text_code)
+                    .child(if text.is_empty() {
+                        " ".to_owned()
+                    } else {
+                        text
+                    }),
+            )
+    };
+    well(cx)
+        .children(
+            removed
+                .into_iter()
+                .map(|text| line(text, "−", colors.deleted_background, colors.deleted_gutter)),
+        )
+        .children(
+            added
+                .into_iter()
+                .map(|text| line(text, "+", colors.added_background, colors.added_gutter)),
+        )
+        .into_any_element()
+}
+
+fn well(cx: &App) -> gpui::Div {
+    let colors = cx.colors();
+    div()
+        .py_2()
+        .overflow_hidden()
+        .rounded(Radius::Block.px())
+        .border_1()
+        .border_color(colors.border_variant)
+        .bg(colors.window_background)
+        .typography(TextSize::CodeSmall, cx)
+}
+
+/// A line across the conversation, with what it marks in the middle.
+fn marker(text: String, cx: &App) -> AnyElement {
+    let colors = cx.colors();
+    let rule = || div().flex_1().h(px(1.)).bg(colors.border_variant);
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .typography(TextSize::Meta, cx)
+        .text_color(colors.color(Color::Muted))
+        .child(rule())
+        .child(text)
+        .child(rule())
+        .into_any_element()
+}
+
+/// How a turn stopped, or what it waits for: a dot in its tone, a title,
+/// what it means, and the lines under it in a code well.
+fn notice(
+    tone: Option<Tone>,
+    title: String,
+    detail: String,
+    lines: Vec<String>,
+    cx: &App,
+) -> AnyElement {
+    let colors = cx.colors();
+    let dot_color = tone.map_or(colors.color(Color::Muted), |tone| colors.tone(tone));
+    let well = (!lines.is_empty()).then(|| {
+        div()
+            .px_3()
+            .pb_3()
+            .child(well(cx).children(lines.into_iter().map(|line| {
+                div()
+                    .px_3()
+                    .whitespace_nowrap()
+                    .text_color(colors.color(Color::Muted))
+                    .child(line)
+            })))
+    });
+    div()
+        .flex()
+        .flex_col()
+        .rounded(Radius::Block.px())
+        .border_1()
+        .border_color(colors.border_variant)
+        .child(
+            div()
+                .px_3()
+                .py(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(div().size(px(8.)).flex_none().rounded_full().bg(dot_color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .typography(TextSize::Ui, cx)
+                                .text_color(colors.color(Color::Default))
+                                .child(title),
+                        )
+                        .when(!detail.is_empty(), |text| {
+                            text.child(
+                                div()
+                                    .typography(TextSize::Meta, cx)
+                                    .text_color(colors.color(Color::Muted))
+                                    .child(detail),
+                            )
+                        }),
+                ),
+        )
+        .children(well)
+        .into_any_element()
+}

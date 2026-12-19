@@ -100,6 +100,12 @@ impl AppView {
         let settings = cx.new(|_| SettingsModel::default());
         let subscriptions = vec![
             cx.subscribe_in(&workspace, window, Self::on_workspace_event),
+            // Whatever selected another thread, the daemon follows it.
+            cx.observe(&workspace, |this, workspace, cx| {
+                if let Some(thread_id) = workspace.update(cx, |view, cx| view.follow_selected(cx)) {
+                    this.commands.watch_transcript(thread_id);
+                }
+            }),
             // Quitting waits for the last save (within GPUI's shutdown
             // timeout), so a theme chosen just before is kept.
             cx.on_app_quit(|this: &mut Self, _| finish(this.saving.take())),
@@ -313,6 +319,29 @@ impl AppView {
                 model.show_providers(providers);
                 cx.notify();
             }),
+            Update::TranscriptPage {
+                thread_id,
+                before,
+                seq,
+                turns,
+                earlier,
+            } => self.workspace.update(cx, |view, cx| {
+                view.transcript_page(thread_id, before, seq, turns, earlier, cx);
+            }),
+            Update::TranscriptChanged {
+                thread_id,
+                seq,
+                change,
+            } => self.workspace.update(cx, |view, cx| {
+                view.transcript_changed(thread_id, seq, *change, cx);
+            }),
+            Update::TranscriptStreaming {
+                thread_id,
+                turn,
+                streaming,
+            } => self.workspace.update(cx, |view, cx| {
+                view.transcript_streaming(thread_id, turn, streaming, cx);
+            }),
         }
     }
 
@@ -343,6 +372,9 @@ impl AppView {
                         view.command_outcome(*id, CommandOutcome::NotSent(reason), window, cx);
                     });
                 }
+            }
+            WorkspaceEvent::ReadTranscript { thread_id, before } => {
+                self.commands.read_transcript(*thread_id, *before);
             }
         }
     }
