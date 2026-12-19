@@ -31,6 +31,9 @@ pub(crate) enum Request {
     LatestSeq {
         reply: oneshot::Sender<Result<u64, EngineError>>,
     },
+    Projects {
+        reply: oneshot::Sender<Vec<Project>>,
+    },
     Transcript {
         thread_id: ThreadId,
         before: Option<u64>,
@@ -167,6 +170,9 @@ impl<C: Clock> Actor<C> {
             }
             Request::LatestSeq { reply } => {
                 let _ = reply.send(self.store.latest_seq().map_err(EngineError::from));
+            }
+            Request::Projects { reply } => {
+                let _ = reply.send(self.state.projects.values().cloned().collect());
             }
             Request::Transcript {
                 thread_id,

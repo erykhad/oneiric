@@ -12,7 +12,7 @@ jiff.workspace = true
 oneiric-process.workspace = true
 semver.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

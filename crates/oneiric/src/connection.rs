@@ -28,7 +28,7 @@
 use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
-use oneiric_protocol::providers::WireProviderStatus;
+use oneiric_protocol::providers::{WireAllowRules, WireProviderStatus};
 use oneiric_protocol::settings::{SettingStatus, Settings};
 use oneiric_protocol::transcript::{
     TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
@@ -94,6 +94,9 @@ pub enum Update {
     /// The providers the daemon has, each with its setup as it last
     /// checked it: the whole list.
     Providers(Vec<WireProviderStatus>),
+    /// The allow rules Claude keeps, as the daemon read them now (on every
+    /// connection, on Check again, and after a removal).
+    AllowRules(WireAllowRules),
     /// A page of the followed thread's turns: the newest (`before` is
     /// `None`) or one asked for with [`CommandSender::read_transcript`].
     TranscriptPage {
@@ -149,8 +152,14 @@ pub enum Update {
 enum Submission {
     Command(SubmissionId, WireCommand),
     Setting(SubmissionId, SettingWrite),
-    /// Check the providers again; nothing replies but their statuses.
+    /// Check the providers again (and read the allow rules again);
+    /// nothing replies but their statuses and the rules.
     CheckProviders,
+    /// Take `rule` out of `folder`'s allow rules; the rules come back.
+    RemoveAllowRule {
+        folder: String,
+        rule: String,
+    },
     /// Follow this thread's transcript (or none); kept across reconnects.
     Follow(Option<ThreadId>),
     /// Follow this subagent (thread and task), or none; kept across
@@ -178,6 +187,7 @@ impl Submission {
             Submission::Command(id, _) => Some(Origin::Command(*id)),
             Submission::Setting(id, _) => Some(Origin::Setting(*id)),
             Submission::CheckProviders
+            | Submission::RemoveAllowRule { .. }
             | Submission::Follow(_)
             | Submission::FollowSubagent(_)
             | Submission::ReadTranscript { .. } => None,
@@ -216,6 +226,13 @@ impl CommandSender {
     /// their statuses. Dropped while not connected.
     pub fn check_providers(&self) -> Result<(), String> {
         self.submit(Submission::CheckProviders)
+    }
+
+    /// Ask the daemon to take `rule` out of `folder`'s allow rules; the
+    /// rules come back as [`Update::AllowRules`]. Dropped while not
+    /// connected (the settings window offers Remove only while connected).
+    pub fn remove_allow_rule(&self, folder: String, rule: String) -> Result<(), String> {
+        self.submit(Submission::RemoveAllowRule { folder, rule })
     }
 
     /// Follow `thread_id`'s transcript (`None`: stop): its pages and
@@ -368,6 +385,9 @@ async fn serve(
     if let Err(err) = client.watch_providers().await {
         return Stop::Lost(err.to_string());
     }
+    if let Err(err) = client.read_allow_rules().await {
+        return Stop::Lost(err.to_string());
+    }
     if following.thread.is_some()
         && let Err(err) = client.watch_transcript(following.thread).await
     {
@@ -411,6 +431,9 @@ async fn serve(
                     Ok(Incoming::Message(ServerMessage::Usage(usage))) => Update::Usage(usage),
                     Ok(Incoming::Message(ServerMessage::Providers { providers })) => {
                         Update::Providers(providers)
+                    }
+                    Ok(Incoming::Message(ServerMessage::AllowRules(rules))) => {
+                        Update::AllowRules(rules)
                     }
                     Ok(Incoming::Message(ServerMessage::TranscriptPage {
                         thread_id,
@@ -506,7 +529,13 @@ async fn serve(
                             }
                         }
                     }
-                    Submission::CheckProviders => client.check_providers().await,
+                    Submission::CheckProviders => match client.check_providers().await {
+                        Ok(()) => client.read_allow_rules().await,
+                        failed => failed,
+                    },
+                    Submission::RemoveAllowRule { folder, rule } => {
+                        client.remove_allow_rule(&folder, &rule).await
+                    }
                 };
                 if let Err(err) = sent {
                     // The frame may have gone out before the send failed:

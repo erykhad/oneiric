@@ -18,6 +18,7 @@
 //!             settings-providers-checking, settings-providers-disconnected,
 //!             settings-providers-ask-failed, settings-providers-version-unknown,
 //!             settings-providers-defaults, settings-providers-bypass,
+//!             settings-providers-rules,
 //!             workspace-usage, workspace-usage-limited,
 //!             tokens, usage-meter, approval,
 //!             conversation-empty, conversation-history, conversation-streaming,
@@ -86,6 +87,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           settings-providers-checking, settings-providers-disconnected, \
                           settings-providers-ask-failed, settings-providers-version-unknown, \
                           settings-providers-defaults, settings-providers-bypass, \
+                          settings-providers-rules, \
                           workspace-usage, workspace-usage-limited, tokens, usage-meter, approval, \
                           conversation-empty, conversation-history, conversation-streaming, \
                           conversation-streaming-text, conversation-tools, conversation-approval, \
@@ -414,6 +416,43 @@ fn providers_fixture(component: &str) -> Option<SettingsModel> {
                     pro(),
                 )),
             ))
+        }
+        // Board 36: what Claude does without asking, one flat list.
+        "settings-providers-rules" => {
+            use oneiric_protocol::ProjectId;
+            use oneiric_protocol::providers::{WireAllowRule, WireAllowRules};
+            let mut model = SettingsModel::fixture_with_claude(
+                ClaudeSettings::default(),
+                Some(status(
+                    found(installed, WireFoundBy::InstallFolder, tested()),
+                    pro(),
+                )),
+            );
+            let rule =
+                |project: Option<(u64, &str, &str)>, rule: &str, label: &str| WireAllowRule {
+                    project_id: project.map(|(id, _, _)| ProjectId::new(id)),
+                    project_name: project.map(|(_, name, _)| name.to_owned()),
+                    folder: project.map_or("C:\\Users\\eryk".to_owned(), |(_, _, folder)| {
+                        folder.to_owned()
+                    }),
+                    rule: rule.into(),
+                    label: label.into(),
+                };
+            let api = Some((1, "api-server", "C:\\work\\api-server"));
+            model.show_allow_rules(WireAllowRules {
+                rules: vec![
+                    rule(api, "Bash(pnpm add:*)", "pnpm add"),
+                    rule(api, "Bash(cargo test *)", "cargo test"),
+                    rule(
+                        Some((2, "oneiric", "C:\\work\\oneiric")),
+                        "Bash(just check:*)",
+                        "just check",
+                    ),
+                    rule(None, "WebFetch(domain:docs.rs)", "docs.rs"),
+                ],
+                problems: Vec::new(),
+            });
+            Some(model)
         }
         "settings-providers-disconnected" => {
             let mut model = SettingsModel::default();

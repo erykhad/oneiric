@@ -12,7 +12,39 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::ProjectId;
 use crate::usage::WireProvider;
+
+/// The allow rules Claude keeps in the folders oneiric's threads run in
+/// (each project's root, and the home folder for threads in no project):
+/// what "always allow" had Claude save (ADR 0013), with any rules the
+/// user added there themselves.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireAllowRules {
+    /// Every rule, project by project in the order they were created,
+    /// the home folder last, each folder's in its file's order.
+    pub rules: Vec<WireAllowRule>,
+    /// A folder whose settings could not be read, or a removal that did
+    /// not happen, in words to show. Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
+}
+
+/// One allow rule Claude keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireAllowRule {
+    /// The project whose folder holds it; `null` for the home folder,
+    /// where threads in no project run.
+    pub project_id: Option<ProjectId>,
+    /// That project's name; `null` for the home folder.
+    pub project_name: Option<String>,
+    /// The folder, as `remove_allow_rule` names it.
+    pub folder: String,
+    /// The rule as Claude wrote it (`Bash(pnpm add:*)`).
+    pub rule: String,
+    /// What it covers, in a few words (`pnpm add`).
+    pub label: String,
+}
 
 /// One provider's setup, as last checked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

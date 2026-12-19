@@ -18,13 +18,13 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::switch::Switch;
 use gpui_component::{Disableable as _, Icon, Sizable as _};
 
-use crate::components::{AgentMark, TRAFFIC_LIGHTS, WindowCaptions};
+use crate::components::{ActionButton, AgentMark, TRAFFIC_LIGHTS, WindowCaptions};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
     ActiveColors as _, BarHeight, ControlSize, HEADING_WEIGHT, IconSize, OneiricColors, Radius,
     RowHeight, StyledTypography as _, TextSize, active_theme, colors_of,
 };
-use crate::view_model::settings::providers::{ProviderCard, ProviderList};
+use crate::view_model::settings::providers::{AllowRulesView, ProviderCard, ProviderList};
 use crate::view_model::settings::{
     ChoiceOption, ClientPreferences, Page, PathValue, Row, RowControl, SectionId, SectionItem,
     SettingsChange, SettingsModel, ThemeOption,
@@ -196,6 +196,16 @@ impl SettingsView {
         .detach();
     }
 
+    fn remove_allow_rule(&mut self, folder: &str, rule: &str, cx: &mut Context<Self>) {
+        let change = self.model.update(cx, |model, cx| {
+            cx.notify();
+            model.remove_allow_rule(folder, rule)
+        });
+        if let Some(change) = change {
+            cx.emit(SettingsEvent::Change(change));
+        }
+    }
+
     fn check_providers(&mut self, cx: &mut Context<Self>) {
         if let Some(change) = self.model.read(cx).check_providers() {
             cx.emit(SettingsEvent::Change(change));
@@ -355,6 +365,7 @@ impl SettingsView {
             problems,
             notice,
             providers,
+            allow_rules,
             rows,
         } = model.page(self.section, query, client_preferences(cx));
         let header = div()
@@ -386,6 +397,7 @@ impl SettingsView {
                 .collect(),
             Some(ProviderList::Placeholder(why)) => vec![providers_placeholder(why, colors, cx)],
         };
+        let allow_rules = allow_rules.map(|view| self.allow_rules(view, colors, cx));
         div()
             .id("settings-content")
             .flex_1()
@@ -414,6 +426,7 @@ impl SettingsView {
                         )
                     })
                     .children(providers)
+                    .children(allow_rules)
                     .children(rows),
             )
             .into_any_element()
@@ -477,6 +490,128 @@ impl SettingsView {
             .border_color(colors.border)
             .child(header)
             .children(lines)
+            .into_any_element()
+    }
+
+    /// What Claude does without asking (board 36): a heading and what the
+    /// list is, then a box with a line per rule (what it covers in code
+    /// type, the rule as Claude wrote it, its project, Remove), or why
+    /// there are none, then a note and any problems.
+    fn allow_rules(
+        &self,
+        view: AllowRulesView,
+        colors: &OneiricColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let count = view.rows.len();
+        let rows = view.rows.into_iter().enumerate().map(|(index, row)| {
+            let (folder, rule) = (row.folder.clone(), row.rule.clone());
+            let remove = ActionButton::new(Tag::new(
+                selector::settings_allow_rule_remove(index),
+                Role::Button,
+                format!("Remove {} in {}", row.label, row.place),
+            ))
+            .text("Remove")
+            .subtle()
+            .control_size(ControlSize::Small)
+            .disabled(!row.can_remove)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.remove_allow_rule(&folder, &rule, cx);
+            }));
+            div()
+                .h(px(36.))
+                .pl_3()
+                .pr_1p5()
+                .flex()
+                .items_center()
+                .gap_3()
+                .when(index + 1 < count, |line| {
+                    line.border_b_1().border_color(colors.border)
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .typography(TextSize::CodeSmall, cx)
+                        .text_color(colors.text)
+                        .child(row.label),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(px(220.))
+                        .truncate()
+                        .typography(TextSize::CodeSmall, cx)
+                        .text_color(colors.text_muted)
+                        .child(row.rule),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(120.))
+                        .truncate()
+                        .typography(TextSize::Meta, cx)
+                        .text_color(colors.text_muted)
+                        .child(row.place),
+                )
+                .child(remove)
+        });
+        let list = div()
+            .mt_3()
+            .flex()
+            .flex_col()
+            .rounded(Radius::Block.px())
+            .border_1()
+            .border_color(colors.border)
+            .children(rows)
+            .when_some(view.empty, |list, empty| {
+                list.child(
+                    div()
+                        .px_3()
+                        .py_2p5()
+                        .typography(TextSize::Meta, cx)
+                        .text_color(colors.text_muted)
+                        .child(empty),
+                )
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .py_3p5()
+            .border_t_1()
+            .border_color(colors.border)
+            .child(
+                div()
+                    .typography(TextSize::Ui, cx)
+                    .child(view.title)
+                    .tagged(Tag::new(
+                        selector::SETTINGS_ALLOW_RULES,
+                        Role::Heading,
+                        view.title,
+                    )),
+            )
+            .child(
+                div()
+                    .typography(TextSize::Ui, cx)
+                    .text_color(colors.text_muted)
+                    .child(view.intro),
+            )
+            .child(list)
+            .child(
+                div()
+                    .pt_2()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.text_muted)
+                    .child(view.note),
+            )
+            .children(view.problems.into_iter().map(|problem| {
+                div()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.error)
+                    .child(problem)
+            }))
             .into_any_element()
     }
 

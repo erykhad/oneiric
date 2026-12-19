@@ -876,7 +876,7 @@ fn rules_label(rules: &[Value]) -> Option<String> {
 /// What one rule (`tool`, and its content if it has one) covers: the
 /// content without its trailing wildcard (`npm test:*`, `cargo test *`,
 /// `src/**`) or `domain:` prefix, else the tool's name.
-fn rule_label(tool: &str, content: Option<&str>) -> String {
+pub(crate) fn rule_label(tool: &str, content: Option<&str>) -> String {
     let tool = tool.trim();
     let Some(content) = content.map(str::trim).filter(|c| !c.is_empty()) else {
         return tool.to_owned();

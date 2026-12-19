@@ -83,6 +83,9 @@
 //! program, version and sign-in, as the daemon checked them), at once and
 //! again whenever any of it changes. The daemon checks when first asked, when a provider's settings
 //! change, and when a client sends [`ClientMessage::CheckProviders`].
+//! [`ClientMessage::ReadAllowRules`] gets the allow rules Claude keeps in
+//! the folders threads run in ([`ServerMessage::AllowRules`]), and
+//! [`ClientMessage::RemoveAllowRule`] takes one out (ADR 0013).
 //!
 //! Changes are additive within a [`PROTOCOL_VERSION`]; anything else bumps it.
 //! Version 1 is unreleased and may still change incompatibly.
@@ -134,6 +137,14 @@ pub enum ClientMessage {
     /// result as it changes (first with `checking: true`). Nothing else
     /// replies.
     CheckProviders,
+    /// Send the allow rules Claude keeps in the folders threads run in
+    /// ([`ServerMessage::AllowRules`]), read now.
+    ReadAllowRules,
+    /// Take `rule` out of the allow rules Claude keeps in `folder` (a
+    /// project's root or the home folder, as `allow_rules` names it),
+    /// keeping the rest of its file; then send the rules again. A folder
+    /// threads do not run in is refused, in the reply's `problems`.
+    RemoveAllowRule { folder: String, rule: String },
     /// Follow thread `thread_id`'s transcript: its newest page now, then
     /// each change and what its agent is writing. One thread at a time:
     /// another stops the last; `null` stops following.
@@ -258,6 +269,9 @@ pub enum ServerMessage {
     Providers {
         providers: Vec<providers::WireProviderStatus>,
     },
+    /// The allow rules Claude keeps, as read now, in reply to
+    /// `read_allow_rules` or `remove_allow_rule`.
+    AllowRules(providers::WireAllowRules),
     /// Some of a thread's turns, oldest first, as of the event at `seq`:
     /// the newest (`before` left out), or those before `before`. `earlier`
     /// is where the page before this one ends, left out when this one
@@ -1371,5 +1385,36 @@ mod tests {
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"permission_mode":"accept_edits"}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
         assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
+    }
+
+    /// Rules are read and removed by folder; problems are left out when
+    /// there are none.
+    #[test]
+    fn allow_rules_wire_format_is_stable() {
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::ReadAllowRules).unwrap(),
+            r#"{"type":"read_allow_rules"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::RemoveAllowRule {
+                folder: "C:\\work\\api".into(),
+                rule: "Bash(pnpm add:*)".into(),
+            })
+            .unwrap(),
+            r#"{"type":"remove_allow_rule","folder":"C:\\work\\api","rule":"Bash(pnpm add:*)"}"#
+        );
+        let rules = ServerMessage::AllowRules(providers::WireAllowRules {
+            rules: vec![providers::WireAllowRule {
+                project_id: Some(ProjectId::new(1)),
+                project_name: Some("api".into()),
+                folder: "C:\\work\\api".into(),
+                rule: "Bash(pnpm add:*)".into(),
+                label: "pnpm add".into(),
+            }],
+            problems: Vec::new(),
+        });
+        let json = r#"{"type":"allow_rules","rules":[{"project_id":1,"project_name":"api","folder":"C:\\work\\api","rule":"Bash(pnpm add:*)","label":"pnpm add"}]}"#;
+        assert_eq!(serde_json::to_string(&rules).unwrap(), json);
+        assert_eq!(serde_json::from_str::<ServerMessage>(json).unwrap(), rules);
     }
 }

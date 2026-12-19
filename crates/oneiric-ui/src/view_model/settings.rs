@@ -23,7 +23,7 @@
 //! or changes them, so each lives in one place. Each one's row, choices and
 //! reset are its [`ClientPreference`] variant's.
 
-use oneiric_protocol::providers::WireProviderStatus;
+use oneiric_protocol::providers::{WireAllowRules, WireProviderStatus};
 use oneiric_protocol::settings::{
     ClaudeSettings, LogLevel, SettingControl, SettingDefinition, SettingOverride, SettingStatus,
     Settings, definitions,
@@ -58,9 +58,13 @@ pub enum SettingsChange {
     /// Apply this theme and keep it, a client preference; how keeping it
     /// went comes back through [`SettingsModel::theme_saved`].
     Theme(ThemeId),
-    /// Ask the daemon to check every provider's setup again; the result
-    /// comes back as the providers' list ([`SettingsModel::show_providers`]).
+    /// Ask the daemon to check every provider's setup again (and read the
+    /// allow rules again); the result comes back as the providers' list
+    /// ([`SettingsModel::show_providers`]).
     CheckProviders,
+    /// Ask the daemon to take `rule` out of `folder`'s allow rules; the
+    /// rules come back ([`SettingsModel::show_allow_rules`]).
+    RemoveAllowRule { folder: String, rule: String },
 }
 
 /// One change to send: set a setting, or reset it to its default.
@@ -355,6 +359,9 @@ pub struct Page {
     /// The providers the daemon has, with their setup, or why there is no
     /// list, above the rows; `None` on every page but Providers.
     pub providers: Option<ProviderList>,
+    /// What Claude does without asking, under the providers; `None` on
+    /// every page but Providers, and until the daemon has sent the rules.
+    pub allow_rules: Option<providers::AllowRulesView>,
     pub rows: Vec<Row>,
 }
 
@@ -386,6 +393,11 @@ pub struct SettingsModel {
     /// Each provider's setup, as the daemon last sent it on this
     /// connection.
     providers: Option<Vec<WireProviderStatus>>,
+    /// The allow rules Claude keeps, as the daemon last sent them on this
+    /// connection.
+    allow_rules: Option<WireAllowRules>,
+    /// A removal sent and not yet answered (the rules come back with it).
+    removing: bool,
     next_submission: u64,
 }
 
@@ -399,6 +411,8 @@ impl Default for SettingsModel {
             notice: None,
             theme_notice: None,
             providers: None,
+            allow_rules: None,
+            removing: false,
             next_submission: 1,
         }
     }
@@ -415,6 +429,8 @@ impl SettingsModel {
             self.shown = None;
             self.pending = None;
             self.providers = None;
+            self.allow_rules = None;
+            self.removing = false;
         }
         self.status = status;
     }
@@ -442,6 +458,27 @@ impl SettingsModel {
     /// them: the whole list, which replaces the last.
     pub fn show_providers(&mut self, providers: Vec<WireProviderStatus>) {
         self.providers = Some(providers);
+    }
+
+    /// The allow rules Claude keeps, as the daemon now sent them; a
+    /// removal on its way has been answered.
+    pub fn show_allow_rules(&mut self, rules: WireAllowRules) {
+        self.allow_rules = Some(rules);
+        self.removing = false;
+    }
+
+    /// The change that asks the daemon to take `rule` out of `folder`'s
+    /// allow rules; `None` while not connected or another removal is on
+    /// its way.
+    pub fn remove_allow_rule(&mut self, folder: &str, rule: &str) -> Option<SettingsChange> {
+        if self.status != ConnectionStatus::Connected || self.removing {
+            return None;
+        }
+        self.removing = true;
+        Some(SettingsChange::RemoveAllowRule {
+            folder: folder.to_owned(),
+            rule: rule.to_owned(),
+        })
     }
 
     /// The change that asks the daemon to check the providers again;
@@ -555,6 +592,11 @@ impl SettingsModel {
             let mut page = self.page_of(section.label.to_owned(), section.intro.to_owned(), rows);
             if section.id == SectionId::Providers {
                 page.providers = Some(providers::list(self.providers.as_deref(), &self.status));
+                page.allow_rules = providers::allow_rules(
+                    self.allow_rules.as_ref(),
+                    self.removing,
+                    self.status == ConnectionStatus::Connected,
+                );
             }
             return page;
         }
@@ -615,6 +657,7 @@ impl SettingsModel {
             notice: (!notices.is_empty()).then(|| notices.join("\n")),
             providers: None,
             rows,
+            allow_rules: None,
         }
     }
 
@@ -996,7 +1039,46 @@ mod tests {
             SettingsChange::Write { id, write } => (id, write),
             SettingsChange::Theme(theme) => panic!("a theme change: {theme:?}"),
             SettingsChange::CheckProviders => panic!("a check of the providers"),
+            SettingsChange::RemoveAllowRule { .. } => panic!("a rule's removal"),
         }
+    }
+
+    /// One removal at a time, until the rules come back; none while not
+    /// connected.
+    #[test]
+    fn a_rule_is_removed_one_at_a_time() {
+        let mut model = SettingsModel::fixture(LogLevel::Info);
+        model.show_allow_rules(WireAllowRules::default());
+        assert_eq!(
+            model.remove_allow_rule("C:\\work\\api", "Bash(ls:*)"),
+            Some(SettingsChange::RemoveAllowRule {
+                folder: "C:\\work\\api".into(),
+                rule: "Bash(ls:*)".into(),
+            })
+        );
+        assert_eq!(
+            model.remove_allow_rule("C:\\work\\api", "Bash(cat:*)"),
+            None
+        );
+        let page = model.page(SectionId::Providers, "", ClientPreferences::default());
+        assert!(page.allow_rules.is_some());
+        model.show_allow_rules(WireAllowRules::default());
+        assert!(
+            model
+                .remove_allow_rule("C:\\work\\api", "Bash(cat:*)")
+                .is_some()
+        );
+        model.set_status(ConnectionStatus::Disconnected("x".into()));
+        assert_eq!(
+            model.remove_allow_rule("C:\\work\\api", "Bash(cat:*)"),
+            None
+        );
+        assert_eq!(
+            model
+                .page(SectionId::Providers, "", ClientPreferences::default())
+                .allow_rules,
+            None
+        );
     }
 
     fn selected(row: &Row) -> Vec<String> {

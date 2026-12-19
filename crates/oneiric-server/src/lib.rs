@@ -32,6 +32,8 @@
 //! So every upgrade carrying an `Origin` header (all browsers send one) or a
 //! non-loopback `Host` is refused with 403 ([`oneiric_loopback`]).
 
+use std::path::PathBuf;
+
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -66,6 +68,9 @@ struct Shared {
     usage: UsageFeed,
     providers: StatusFeed,
     streaming: StreamingFeed,
+    /// The home folder, where threads in no project run, whose allow rules
+    /// are listed with the projects'; `None` lists the projects' alone.
+    home: Option<PathBuf>,
     /// Becomes `true` when the server shuts down.
     shutdown: watch::Receiver<bool>,
 }
@@ -156,6 +161,16 @@ fn claude_config(mut changes: watch::Receiver<Loaded>) -> ConfigFeed {
     feed
 }
 
+/// What the daemon serves about its providers: each one's setup as its
+/// monitor checks it, and the home folder (where threads in no project
+/// run), whose allow rules are listed with the projects' (`None` lists
+/// the projects' alone).
+#[derive(Clone)]
+pub struct ProviderSources {
+    pub status: StatusFeed,
+    pub home: Option<PathBuf>,
+}
+
 /// Serve until the listener fails. `streaming` is what the executor's
 /// turns stream ([`ClaudeExecutor::streaming`]).
 pub async fn serve(
@@ -163,7 +178,7 @@ pub async fn serve(
     engine: EngineHandle,
     settings: DaemonSettings,
     usage: UsageFeed,
-    providers: StatusFeed,
+    providers: ProviderSources,
     streaming: StreamingFeed,
 ) -> std::io::Result<()> {
     serve_until(
@@ -186,7 +201,7 @@ pub async fn serve_until(
     engine: EngineHandle,
     settings: DaemonSettings,
     usage: UsageFeed,
-    providers: StatusFeed,
+    providers: ProviderSources,
     streaming: StreamingFeed,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
@@ -195,8 +210,9 @@ pub async fn serve_until(
         engine,
         settings,
         usage,
-        providers,
+        providers: providers.status,
         streaming,
+        home: providers.home,
         shutdown: closed,
     });
     axum::serve(listener, app)
@@ -205,6 +221,23 @@ pub async fn serve_until(
             let _ = closing.send(true);
         })
         .await
+}
+
+/// The folders threads run in, whose allow rules are listed: each
+/// project's root, in the order they were created, then the home folder.
+async fn rule_folders(
+    engine: &EngineHandle,
+    home: Option<PathBuf>,
+) -> Result<Vec<(Option<oneiric_core::Project>, PathBuf)>, ConnectionError> {
+    let projects = engine.projects().await.map_err(ConnectionError::Engine)?;
+    Ok(projects
+        .into_iter()
+        .map(|project| {
+            let root = PathBuf::from(project.root.as_str());
+            (Some(project), root)
+        })
+        .chain(home.map(|home| (None, home)))
+        .collect())
 }
 
 /// Completes once the server shuts down (never, if it cannot any more).
@@ -268,6 +301,7 @@ struct Connection {
     transcript: Option<Following>,
     /// The subagent the client follows, if any.
     subagent: Option<FollowingSubagent>,
+    home: Option<PathBuf>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -309,6 +343,7 @@ impl Connection {
             streaming_feed: shared.streaming,
             transcript: None,
             subagent: None,
+            home: shared.home,
             shutdown: shared.shutdown,
         }
     }
@@ -483,6 +518,34 @@ impl Connection {
                 self.providers_feed.check_again();
                 Ok(())
             }
+            Ok(ClientMessage::ReadAllowRules) => self.send_allow_rules(Vec::new()).await,
+            Ok(ClientMessage::RemoveAllowRule { folder, rule }) => {
+                let folders = rule_folders(&self.engine, self.home.clone()).await?;
+                let problems = match folders
+                    .into_iter()
+                    .find(|(_, held)| held.display().to_string() == folder)
+                {
+                    Some((_, folder)) => {
+                        let removing = rule.clone();
+                        let removed = tokio::task::spawn_blocking(move || {
+                            oneiric_provider_claude::remove_allow_rule(&folder, &removing)
+                        })
+                        .await;
+                        match removed {
+                            Ok(Ok(true)) => Vec::new(),
+                            Ok(Ok(false)) => vec![format!(
+                                "{rule} was no longer in that folder's settings, so nothing was removed"
+                            )],
+                            Ok(Err(err)) => vec![format!("The rule was not removed: {err}")],
+                            Err(err) => vec![format!("The rule was not removed: {err}")],
+                        }
+                    }
+                    None => vec![format!(
+                        "{folder} is not a folder threads run in, so its rules are not oneiric's to change"
+                    )],
+                };
+                self.send_allow_rules(problems).await
+            }
             Ok(ClientMessage::WatchTranscript { thread_id }) => match thread_id {
                 Some(thread_id) => self.follow(wire::thread_from_wire(thread_id)).await,
                 None => {
@@ -555,6 +618,33 @@ impl Connection {
             Some(message) => self.send(&message).await,
             None => Ok(()),
         }
+    }
+
+    /// Read the allow rules of every folder threads run in and send them,
+    /// with `problems` before any reading finds.
+    async fn send_allow_rules(&mut self, problems: Vec<String>) -> Result<(), ConnectionError> {
+        let folders = rule_folders(&self.engine, self.home.clone()).await?;
+        let read = tokio::task::spawn_blocking(move || {
+            folders
+                .into_iter()
+                .map(|(project, folder)| {
+                    let rules = oneiric_provider_claude::allow_rules(&folder);
+                    (project, folder, rules)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await;
+        let message = match read {
+            Ok(read) => wire::allow_rules(read, problems),
+            Err(err) => wire::allow_rules(
+                Vec::new(),
+                problems
+                    .into_iter()
+                    .chain([format!("The rules could not be read: {err}")])
+                    .collect(),
+            ),
+        };
+        self.send(&message).await
     }
 
     /// Send the providers, each with its setup, as they now are; a change

@@ -654,6 +654,40 @@ expression: json_schema()
         "type": "object"
       },
       {
+        "description": "Send the allow rules Claude keeps in the folders threads run in\n([`ServerMessage::AllowRules`]), read now.",
+        "properties": {
+          "type": {
+            "const": "read_allow_rules",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Take `rule` out of the allow rules Claude keeps in `folder` (a\nproject's root or the home folder, as `allow_rules` names it),\nkeeping the rest of its file; then send the rules again. A folder\nthreads do not run in is refused, in the reply's `problems`.",
+        "properties": {
+          "folder": {
+            "type": "string"
+          },
+          "rule": {
+            "type": "string"
+          },
+          "type": {
+            "const": "remove_allow_rule",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "folder",
+          "rule"
+        ],
+        "type": "object"
+      },
+      {
         "description": "Follow thread `thread_id`'s transcript: its newest page now, then\neach change and what its agent is writing. One thread at a time:\nanother stops the last; `null` stops following.",
         "properties": {
           "thread_id": {
@@ -1000,6 +1034,70 @@ expression: json_schema()
         "format": "uint64",
         "minimum": 0,
         "type": "integer"
+      },
+      "WireAllowRule": {
+        "description": "One allow rule Claude keeps.",
+        "properties": {
+          "folder": {
+            "description": "The folder, as `remove_allow_rule` names it.",
+            "type": "string"
+          },
+          "label": {
+            "description": "What it covers, in a few words (`pnpm add`).",
+            "type": "string"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The project whose folder holds it; `null` for the home folder,\nwhere threads in no project run."
+          },
+          "project_name": {
+            "description": "That project's name; `null` for the home folder.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rule": {
+            "description": "The rule as Claude wrote it (`Bash(pnpm add:*)`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "folder",
+          "rule",
+          "label"
+        ],
+        "type": "object"
+      },
+      "WireAllowRules": {
+        "description": "The allow rules Claude keeps in the folders oneiric's threads run in\n(each project's root, and the home folder for threads in no project):\nwhat \"always allow\" had Claude save (ADR 0013), with any rules the\nuser added there themselves.",
+        "properties": {
+          "problems": {
+            "description": "A folder whose settings could not be read, or a removal that did\nnot happen, in words to show. Left out when there are none.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "rules": {
+            "description": "Every rule, project by project in the order they were created,\nthe home folder last, each folder's in its file's order.",
+            "items": {
+              "$ref": "#/$defs/WireAllowRule"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "rules"
+        ],
+        "type": "object"
       },
       "WireAlwaysAllow": {
         "description": "What \"always allow\" grants for a request, as the agent suggests it.",
@@ -3122,6 +3220,20 @@ expression: json_schema()
         "required": [
           "type",
           "providers"
+        ],
+        "type": "object"
+      },
+      {
+        "$ref": "#/$defs/WireAllowRules",
+        "description": "The allow rules Claude keeps, as read now, in reply to\n`read_allow_rules` or `remove_allow_rule`.",
+        "properties": {
+          "type": {
+            "const": "allow_rules",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
         ],
         "type": "object"
       },

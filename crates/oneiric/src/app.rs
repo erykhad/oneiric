@@ -330,6 +330,10 @@ impl AppView {
                 model.show_providers(providers);
                 cx.notify();
             }),
+            Update::AllowRules(rules) => self.settings.update(cx, |model, cx| {
+                model.show_allow_rules(rules);
+                cx.notify();
+            }),
             Update::TranscriptPage {
                 thread_id,
                 before,
@@ -439,6 +443,15 @@ impl AppView {
                 // disconnected, which the card says.
                 if let Err(reason) = self.commands.check_providers() {
                     tracing::debug!(reason, "check again not sent");
+                }
+            }
+            SettingsEvent::Change(SettingsChange::RemoveAllowRule { folder, rule }) => {
+                // Not sent: the connection is lost, which resets the list.
+                if let Err(reason) = self
+                    .commands
+                    .remove_allow_rule(folder.clone(), rule.clone())
+                {
+                    tracing::debug!(reason, "removing a rule not sent");
                 }
             }
             SettingsEvent::Close => self.close_settings(cx),

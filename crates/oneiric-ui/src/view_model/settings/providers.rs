@@ -7,7 +7,8 @@
 //! that reports no plan is signed in to in its own program, in a terminal.
 
 use oneiric_protocol::providers::{
-    WireFoundBy, WireMissing, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
+    WireAllowRules, WireFoundBy, WireMissing, WireProgram, WireProviderStatus, WireSignIn,
+    WireVersion,
 };
 use oneiric_protocol::usage::WireProvider;
 
@@ -44,6 +45,81 @@ pub fn list(
             ProviderList::Cards(providers.iter().map(card).collect())
         }
     }
+}
+
+/// What Claude does without asking, under its card (board 36): the allow
+/// rules Claude keeps in the folders threads run in, one flat list, each
+/// naming its project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowRulesView {
+    pub title: &'static str,
+    pub intro: &'static str,
+    pub rows: Vec<AllowRuleRow>,
+    /// Why the list is empty, when it is.
+    pub empty: Option<&'static str>,
+    /// Under the list.
+    pub note: &'static str,
+    /// Folders whose settings could not be read, or a removal that did
+    /// not happen, in the error tone.
+    pub problems: Vec<String>,
+}
+
+/// One rule in the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowRuleRow {
+    /// What it covers, in code type (`pnpm add`).
+    pub label: String,
+    /// The rule as Claude wrote it, muted (`Bash(pnpm add:*)`).
+    pub rule: String,
+    /// The project whose folder holds it, or "No project" for the home
+    /// folder.
+    pub place: String,
+    /// Where it is, as Remove names it.
+    pub folder: String,
+    /// Remove can be pressed: connected, and no removal on its way.
+    pub can_remove: bool,
+}
+
+/// The heading and words of the list of rules.
+pub const ALLOW_RULES_TITLE: &str = "Always allowed";
+const ALLOW_RULES_INTRO: &str = "What Claude does without asking: the rules Always allow on an approval had it save, and any added by hand. Claude keeps each in its project’s .claude/settings.local.json, which claude in a terminal uses too.";
+const ALLOW_RULES_EMPTY: &str = "Nothing yet. Always allow on an approval adds Claude’s rule here.";
+const ALLOW_RULES_NOTE: &str =
+    "Allow rules from the projects oneiric knows. Remove takes the rule out of that file.";
+/// Where a rule in the home folder is, for threads in no project.
+pub const NO_PROJECT_PLACE: &str = "No project";
+
+/// The list of rules, from what the daemon last sent on this connection;
+/// `None` until it has. `removing` says a removal is on its way, so no
+/// Remove can be pressed until the rules come back.
+pub fn allow_rules(
+    rules: Option<&WireAllowRules>,
+    removing: bool,
+    connected: bool,
+) -> Option<AllowRulesView> {
+    let rules = rules.filter(|_| connected)?;
+    let rows: Vec<AllowRuleRow> = rules
+        .rules
+        .iter()
+        .map(|rule| AllowRuleRow {
+            label: rule.label.clone(),
+            rule: rule.rule.clone(),
+            place: rule
+                .project_name
+                .clone()
+                .unwrap_or_else(|| NO_PROJECT_PLACE.to_owned()),
+            folder: rule.folder.clone(),
+            can_remove: !removing,
+        })
+        .collect();
+    Some(AllowRulesView {
+        title: ALLOW_RULES_TITLE,
+        intro: ALLOW_RULES_INTRO,
+        empty: rows.is_empty().then_some(ALLOW_RULES_EMPTY),
+        rows,
+        note: ALLOW_RULES_NOTE,
+        problems: rules.problems.clone(),
+    })
 }
 
 /// A provider as the section shows it.
@@ -453,6 +529,66 @@ mod tests {
         assert_eq!(
             list(Some(&[]), &ConnectionStatus::Connected),
             ProviderList::Placeholder("oneiricd has no providers.")
+        );
+    }
+
+    #[test]
+    fn the_rules_are_one_list_each_naming_its_project() {
+        use oneiric_protocol::ProjectId;
+        use oneiric_protocol::providers::WireAllowRule;
+        let rules = WireAllowRules {
+            rules: vec![
+                WireAllowRule {
+                    project_id: Some(ProjectId::new(1)),
+                    project_name: Some("api-server".into()),
+                    folder: "C:\\work\\api-server".into(),
+                    rule: "Bash(pnpm add:*)".into(),
+                    label: "pnpm add".into(),
+                },
+                WireAllowRule {
+                    project_id: None,
+                    project_name: None,
+                    folder: "C:\\Users\\eryk".into(),
+                    rule: "WebFetch(domain:docs.rs)".into(),
+                    label: "docs.rs".into(),
+                },
+            ],
+            problems: vec!["could not read C:\\work\\x".into()],
+        };
+        let view = allow_rules(Some(&rules), false, true).unwrap();
+        assert_eq!(view.title, "Always allowed");
+        assert_eq!(view.empty, None);
+        assert_eq!(
+            view.rows,
+            [
+                AllowRuleRow {
+                    label: "pnpm add".into(),
+                    rule: "Bash(pnpm add:*)".into(),
+                    place: "api-server".into(),
+                    folder: "C:\\work\\api-server".into(),
+                    can_remove: true,
+                },
+                AllowRuleRow {
+                    label: "docs.rs".into(),
+                    rule: "WebFetch(domain:docs.rs)".into(),
+                    place: "No project".into(),
+                    folder: "C:\\Users\\eryk".into(),
+                    can_remove: true,
+                },
+            ]
+        );
+        assert_eq!(view.problems, ["could not read C:\\work\\x"]);
+        // While a removal is on its way, Remove waits.
+        let view = allow_rules(Some(&rules), true, true).unwrap();
+        assert!(view.rows.iter().all(|row| !row.can_remove));
+        // None read yet, or not connected: no list.
+        assert_eq!(allow_rules(None, false, true), None);
+        assert_eq!(allow_rules(Some(&rules), false, false), None);
+        // None at all: says how one gets there.
+        let view = allow_rules(Some(&WireAllowRules::default()), false, true).unwrap();
+        assert_eq!(
+            view.empty,
+            Some("Nothing yet. Always allow on an approval adds Claude’s rule here.")
         );
     }
 }

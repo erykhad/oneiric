@@ -380,7 +380,12 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
         engine.clone(),
         settings,
         usage,
-        providers,
+        oneiric_server::ProviderSources {
+            status: providers,
+            // Threads in no project run in the home folder; its allow
+            // rules are listed with the projects' (ADR 0013).
+            home: dirs::home_dir(),
+        },
         streaming,
         stop_signal(),
     )

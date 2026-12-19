@@ -127,7 +127,10 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
             // before it was read is in it.
             Update::Snapshot { threads, .. } => created |= !threads.is_empty(),
             // Every connection watches the daemon's settings and usage.
-            Update::Settings { .. } | Update::Usage(_) | Update::Providers(_) => {}
+            Update::Settings { .. }
+            | Update::Usage(_)
+            | Update::Providers(_)
+            | Update::AllowRules(_) => {}
             other => panic!("unexpected update {other:?}"),
         }
     }
@@ -170,19 +173,23 @@ async fn daemon_that_hangs_up_after_a_command() -> (String, tokio::task::JoinHan
             .await
             .unwrap();
         // Every connection watches the settings, the usage and the
-        // providers before it sends a command.
+        // providers, and reads the allow rules, before it sends a command.
+        let mut read_rules = false;
         let command = loop {
             let message = socket.next().await.unwrap().unwrap();
             let message: ClientMessage = serde_json::from_str(message.to_text().unwrap()).unwrap();
+            read_rules |= message == ClientMessage::ReadAllowRules;
             if !matches!(
                 message,
                 ClientMessage::WatchSettings
                     | ClientMessage::WatchUsage
                     | ClientMessage::WatchProviders
+                    | ClientMessage::ReadAllowRules
             ) {
                 break message;
             }
         };
+        assert!(read_rules, "the connection never read the allow rules");
         assert!(
             matches!(command, ClientMessage::Command { .. }),
             "{command:?}"
@@ -253,7 +260,7 @@ async fn welcomed(updates: &mut UnboundedReceiver<Update>) -> bool {
             | Update::Usage(_) => {}
             // A check of the providers the last connection asked for can
             // end at any time, so its result may still be on its way.
-            Update::Providers(_) => {}
+            Update::Providers(_) | Update::AllowRules(_) => {}
             other => panic!("unexpected update before the welcome: {other:?}"),
         }
     }
@@ -266,7 +273,10 @@ async fn thread_list(updates: &mut UnboundedReceiver<Update>) -> Vec<WireThread>
     loop {
         match next(updates).await {
             Update::Snapshot { threads, .. } => return threads,
-            Update::Settings { .. } | Update::Usage(_) | Update::Providers(_) => {}
+            Update::Settings { .. }
+            | Update::Usage(_)
+            | Update::Providers(_)
+            | Update::AllowRules(_) => {}
             other => panic!("expected a snapshot, got {other:?}"),
         }
     }
@@ -288,7 +298,10 @@ async fn create_and_collect(connection: &mut connection::Connection, id: u64) ->
             Update::ThreadUpserted(thread) => ids.push(thread.thread_id),
             // Every connection watches the daemon's settings, usage and
             // providers, again after each reconnect.
-            Update::Settings { .. } | Update::Usage(_) | Update::Providers(_) => {}
+            Update::Settings { .. }
+            | Update::Usage(_)
+            | Update::Providers(_)
+            | Update::AllowRules(_) => {}
             other => panic!("unexpected update {other:?}"),
         }
     }

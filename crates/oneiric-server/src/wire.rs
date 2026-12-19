@@ -11,7 +11,8 @@ use oneiric_core::{
 };
 use oneiric_engine::{Change, CommittedEvent};
 use oneiric_protocol::providers::{
-    WireFoundBy, WireMissing, WireModel, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
+    WireAllowRule, WireAllowRules, WireFoundBy, WireMissing, WireModel, WireProgram,
+    WireProviderStatus, WireSignIn, WireVersion,
 };
 use oneiric_protocol::settings::{SettingOverride, SettingStatus};
 use oneiric_protocol::usage::{WireProvider, WireUsage, WireUsageStatus, WireUsageWindow};
@@ -386,6 +387,38 @@ pub(crate) fn providers(claude: &StatusReport) -> ServerMessage {
     ServerMessage::Providers {
         providers: vec![provider_status(claude)],
     }
+}
+
+/// One folder threads run in, as read for its allow rules: the project
+/// whose root it is (none for the home folder), the folder, and its rules
+/// or why they could not be read.
+pub(crate) type FolderRules = (
+    Option<Project>,
+    std::path::PathBuf,
+    Result<Vec<oneiric_provider_claude::AllowRule>, oneiric_provider_claude::RulesError>,
+);
+
+/// The allow rules read from each folder threads run in, after
+/// `problems`.
+pub(crate) fn allow_rules(read: Vec<FolderRules>, mut problems: Vec<String>) -> ServerMessage {
+    let mut rules = Vec::new();
+    for (project, folder, read) in read {
+        match read {
+            Ok(read) => rules.extend(read.into_iter().map(|rule| {
+                WireAllowRule {
+                    project_id: project
+                        .as_ref()
+                        .map(|project| project_id_to_wire(project.id)),
+                    project_name: project.as_ref().map(|project| project.name.clone()),
+                    folder: folder.display().to_string(),
+                    rule: rule.rule,
+                    label: rule.label,
+                }
+            })),
+            Err(err) => problems.push(err.to_string()),
+        }
+    }
+    ServerMessage::AllowRules(WireAllowRules { rules, problems })
 }
 
 /// Claude's setup, as the status monitor last checked it.

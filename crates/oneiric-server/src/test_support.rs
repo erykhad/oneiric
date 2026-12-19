@@ -249,6 +249,7 @@ impl TestDaemon {
             daemon.daemon_settings(),
             (daemon.usage.clone(), daemon.providers.clone()),
             None,
+            daemon.home(),
         );
         daemon
     }
@@ -301,6 +302,13 @@ impl TestDaemon {
         format!("ws://{}/ws", self.addr)
     }
 
+    /// The folder the daemon takes for the home folder, whose allow rules
+    /// it lists with the projects': a temporary one beside its settings,
+    /// never the user's. It need not exist.
+    pub fn home(&self) -> std::path::PathBuf {
+        self.config.path().join("home")
+    }
+
     /// The daemon's `settings.json` (absent until a test writes it). The
     /// daemon follows changes to it, as `oneiricd` does.
     pub fn settings_file(&self) -> std::path::PathBuf {
@@ -346,6 +354,7 @@ impl TestDaemon {
             self.daemon_settings(),
             (self.usage.clone(), self.providers.clone()),
             self.executor.clone(),
+            self.home(),
         );
     }
 }
@@ -366,6 +375,7 @@ impl Running {
         settings: crate::DaemonSettings,
         (usage, providers): (UsageFeed, StatusFeed),
         executor: Option<crate::ClaudeExecutor>,
+        home: std::path::PathBuf,
     ) -> Self {
         let clock = FixedClock(Timestamp::from_millis(FIXED_NOW_MS));
         let streaming = executor
@@ -384,7 +394,16 @@ impl Running {
                 let _ = stopped.await;
             };
             let _ = crate::serve_until(
-                listener, served, settings, usage, providers, streaming, shutdown,
+                listener,
+                served,
+                settings,
+                usage,
+                crate::ProviderSources {
+                    status: providers,
+                    home: Some(home),
+                },
+                streaming,
+                shutdown,
             )
             .await;
         });
