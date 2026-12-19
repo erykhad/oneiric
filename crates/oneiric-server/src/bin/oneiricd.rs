@@ -351,6 +351,7 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
         UsersClaude::new(claude_config.clone()),
         claude_config.clone(),
     );
+    let streaming = executor.streaming();
     let engine = oneiric_engine::spawn(store, SystemClock, executor).context("starting engine")?;
     let listener = TcpListener::bind(args.listen)
         .await
@@ -380,6 +381,7 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
         settings,
         usage,
         providers,
+        streaming,
         stop_signal(),
     )
     .await;

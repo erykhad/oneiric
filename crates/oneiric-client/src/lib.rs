@@ -249,6 +249,29 @@ impl<K> Client<K> {
         self.send(&ClientMessage::CheckProviders).await
     }
 
+    /// Follow thread `thread_id`'s transcript (`None`: stop following):
+    /// its newest page arrives as [`ServerMessage::TranscriptPage`], then
+    /// [`ServerMessage::TranscriptChanged`] and
+    /// [`ServerMessage::TranscriptStreaming`] as its turns run.
+    pub async fn watch_transcript(
+        &mut self,
+        thread_id: Option<ThreadId>,
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::WatchTranscript { thread_id })
+            .await
+    }
+
+    /// Ask for the page of thread `thread_id`'s turns before `before` (a
+    /// page's `earlier`); it arrives as [`ServerMessage::TranscriptPage`].
+    pub async fn read_transcript(
+        &mut self,
+        thread_id: ThreadId,
+        before: u64,
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::ReadTranscript { thread_id, before })
+            .await
+    }
+
     /// The keys of commands sent on this connection that got no reply, in
     /// the order they were sent: once the connection is lost, whether they
     /// were committed is not known here.

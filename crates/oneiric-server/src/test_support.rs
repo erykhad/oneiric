@@ -368,6 +368,10 @@ impl Running {
         executor: Option<crate::ClaudeExecutor>,
     ) -> Self {
         let clock = FixedClock(Timestamp::from_millis(FIXED_NOW_MS));
+        let streaming = executor
+            .as_ref()
+            .map(crate::ClaudeExecutor::streaming)
+            .unwrap_or_default();
         let engine = match executor {
             Some(executor) => oneiric_engine::spawn(store, clock, executor),
             None => oneiric_engine::spawn(store, clock, NoExecutor),
@@ -379,8 +383,10 @@ impl Running {
             let shutdown = async move {
                 let _ = stopped.await;
             };
-            let _ =
-                crate::serve_until(listener, served, settings, usage, providers, shutdown).await;
+            let _ = crate::serve_until(
+                listener, served, settings, usage, providers, streaming, shutdown,
+            )
+            .await;
         });
         Self {
             task,

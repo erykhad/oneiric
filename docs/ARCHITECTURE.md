@@ -316,6 +316,17 @@ conversation (`docs/adr/0011-transcripts.md`):
    next page ends). As each event is committed it folds the change into
    the thread's latest turn and publishes the turn's fields with the one
    entry it touched (`EngineHandle::transcript_changes`).
+5. A client sends `watch_transcript { thread_id }` (one thread per
+   connection; `null` stops). The connection listens for the engine's
+   changes and the executor's `StreamingFeed` first, then sends the
+   newest page (`transcript_page`, with its `seq`), then each change to
+   that thread newer than the page (`transcript_changed`: the turn's
+   fields and the entry it touched, by index) and what streams
+   (`transcript_streaming`). One that falls behind gets the page again.
+   `read_transcript { thread_id, before }` sends the page before
+   `before`. `oneiric-server`'s `wire::transcript` is the one mapping:
+   an interrupted turn says whether the user stopped it, and a failure's
+   first line comes apart from the lines under it (`claude`'s stderr).
 
 ## The desktop app, end to end
 

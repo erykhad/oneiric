@@ -1,0 +1,238 @@
+//! A thread's transcript, as clients show its conversation (ADR 0011).
+//!
+//! The daemon folds each turn into entries and sends them as data: what a
+//! tool call does (its kind) and acts on (its target), how it went, a
+//! turn's outcome and whether the user stopped it. A client lays the
+//! entries out; it decides only what is open and what is scrolled to.
+//!
+//! An entry's index in its turn never changes: a change names the one
+//! entry it added or changed ([`TranscriptChange`]).
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// One turn of a thread: the user's message, what the agent showed, and
+/// how it ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireTurn {
+    #[serde(flatten)]
+    pub header: WireTurnHeader,
+    pub entries: Vec<WireEntry>,
+}
+
+/// A turn's own fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireTurnHeader {
+    /// Its number in the thread, from 1.
+    pub turn: u64,
+    /// The user's message; left out for a turn the agent began itself
+    /// (going on with a background task that ended).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    pub started_at_ms: u64,
+    /// How it ended; left out while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ending: Option<WireTurnEnding>,
+}
+
+/// How a turn ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireTurnEnding {
+    pub outcome: WireTurnOutcome,
+    pub ended_at_ms: u64,
+    /// What it used, if the agent said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<WireTurnUsage>,
+}
+
+/// How a turn ended, in the words a client shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireTurnOutcome {
+    Completed,
+    /// Stopped before it finished: by the user (`by_user`), or because
+    /// the daemon stopped while it ran.
+    Interrupted {
+        by_user: bool,
+    },
+    /// A plan's usage limit stopped it; it resets at `resets_at_ms` if
+    /// known. `message` is the agent's own words, if it gave any.
+    UsageLimited {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// It failed: `message` says why, and `details` are the lines under
+    /// it (the last lines the agent wrote to stderr), if any.
+    Failed {
+        message: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        details: Vec<String>,
+    },
+}
+
+/// What a turn used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireTurnUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    /// In millionths of a US dollar, if the agent said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micro_usd: Option<u64>,
+}
+
+/// One thing a turn shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireEntry {
+    /// A block of the agent's reply, in Markdown.
+    Text { text: String },
+    /// The agent thought: what it showed of it (often nothing), and how
+    /// long it took, if known.
+    Thinking {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
+    /// A tool call, with its result once there is one.
+    Tool(WireToolCall),
+    /// The agent asked whether it may run a tool call; `outcome` is left
+    /// out while it waits (the thread's row lists it, to answer).
+    Approval {
+        request_id: String,
+        tool: String,
+        subject: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<WireApprovalOutcome>,
+    },
+    /// A tool call refused at once, without asking, for `reason`.
+    Denied { tool: String, reason: String },
+    /// The turn waited for a plan's usage limit to reset, at
+    /// `resets_at_ms` if known; `over` once it went on.
+    UsageLimitWait {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        over: bool,
+    },
+    /// A background task, started in an earlier turn, ended.
+    TaskEnded {
+        /// What it did, if this page or an earlier change said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        status: WireTaskStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+}
+
+/// A tool call and how it went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireToolCall {
+    /// The agent's id for the call.
+    pub id: String,
+    /// The tool, as the agent names it (`Bash`, `Edit`).
+    pub tool: String,
+    pub tool_kind: WireToolKind,
+    /// What it acts on, in one line: a file, a command, a pattern.
+    pub target: String,
+    /// For a change to a file: what it replaces and with what.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<WireFileChange>,
+    /// How it went; left out while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<WireToolStatus>,
+    /// What it printed or returned, shortened by the daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// It started a task that runs in the background.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
+}
+
+/// What kind of thing a tool call does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireToolKind {
+    Read,
+    Edit,
+    Write,
+    Search,
+    Command,
+    Fetch,
+    /// Starts a subagent.
+    Agent,
+    /// Updates the agent's plan or to-do list.
+    Plan,
+    Other,
+}
+
+/// A change to a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireFileChange {
+    /// The text it replaces (empty for a new file), shortened.
+    pub removed: String,
+    /// The text it puts there, shortened.
+    pub added: String,
+    pub lines_removed: u32,
+    pub lines_added: u32,
+}
+
+/// How a tool call went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireToolStatus {
+    Succeeded,
+    Failed,
+    /// The user (or a rule) did not allow it.
+    Denied,
+    /// It was stopped while it ran.
+    Stopped,
+}
+
+/// How an approval was answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireApprovalOutcome {
+    Allowed,
+    Denied,
+    /// Nobody answered it: the agent withdrew it, or the turn ended first.
+    Cancelled,
+}
+
+/// How a task ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireTaskStatus {
+    Completed,
+    Stopped,
+    Failed,
+}
+
+/// One change to a turn: its fields as they now are, and the entry it
+/// added or changed, if it did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TranscriptChange {
+    pub turn: WireTurnHeader,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<WireEntryAt>,
+}
+
+/// An entry and its index in its turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireEntryAt {
+    pub index: u32,
+    pub entry: WireEntry,
+}
+
+/// What the agent is writing now, as far as it has got.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireStreaming {
+    /// A thought (`true`) or the reply.
+    pub thinking: bool,
+    pub text: String,
+}

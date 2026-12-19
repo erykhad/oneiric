@@ -14,8 +14,10 @@
 //! the daemon has, each with its setup, at once and after every change
 //! ([`oneiric_provider_claude::StatusFeed`], which checks when first
 //! watched, when the provider's settings change, and when a client asks).
-//! The connection only translates frames; [`wire`] maps domain types to
-//! wire types.
+//! One that follows a thread's transcript gets its newest page of turns,
+//! then each change the engine publishes and what the executor streams for
+//! it ([`StreamingFeed`]). The connection only translates frames; [`wire`]
+//! maps domain types to wire types.
 //!
 //! Effects run on [`ClaudeExecutor`]: a thread's turns on the user's own
 //! `claude` (`oneiric-provider-claude`).
@@ -34,7 +36,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use oneiric_engine::{EngineError, EngineHandle};
+use oneiric_engine::{EngineError, EngineHandle, TranscriptChange};
 use oneiric_protocol::settings::{ClaudePermissionMode, SettingOverride};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
 use oneiric_provider_claude::{
@@ -42,7 +44,7 @@ use oneiric_provider_claude::{
 };
 use oneiric_settings::{Loaded, SettingsWriter, WriteError};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 mod claude;
 #[cfg(feature = "test-support")]
@@ -61,6 +63,7 @@ struct Shared {
     settings: DaemonSettings,
     usage: UsageFeed,
     providers: StatusFeed,
+    streaming: StreamingFeed,
     /// Becomes `true` when the server shuts down.
     shutdown: watch::Receiver<bool>,
 }
@@ -150,13 +153,15 @@ fn claude_config(mut changes: watch::Receiver<Loaded>) -> ConfigFeed {
     feed
 }
 
-/// Serve until the listener fails.
+/// Serve until the listener fails. `streaming` is what the executor's
+/// turns stream ([`ClaudeExecutor::streaming`]).
 pub async fn serve(
     listener: TcpListener,
     engine: EngineHandle,
     settings: DaemonSettings,
     usage: UsageFeed,
     providers: StatusFeed,
+    streaming: StreamingFeed,
 ) -> std::io::Result<()> {
     serve_until(
         listener,
@@ -164,6 +169,7 @@ pub async fn serve(
         settings,
         usage,
         providers,
+        streaming,
         std::future::pending(),
     )
     .await
@@ -178,6 +184,7 @@ pub async fn serve_until(
     settings: DaemonSettings,
     usage: UsageFeed,
     providers: StatusFeed,
+    streaming: StreamingFeed,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let (closing, closed) = watch::channel(false);
@@ -186,6 +193,7 @@ pub async fn serve_until(
         settings,
         usage,
         providers,
+        streaming,
         shutdown: closed,
     });
     axum::serve(listener, app)
@@ -252,7 +260,20 @@ struct Connection {
     providers_feed: StatusFeed,
     /// Claude's setup and its changes, once the client asked for them.
     providers: Option<watch::Receiver<StatusReport>>,
+    streaming_feed: StreamingFeed,
+    /// The thread whose transcript the client follows, if any.
+    transcript: Option<Following>,
     shutdown: watch::Receiver<bool>,
+}
+
+/// A thread's transcript a connection follows.
+struct Following {
+    thread_id: oneiric_core::ThreadId,
+    /// The log's last event when its page was read: changes up to it are
+    /// in the page.
+    seq: u64,
+    changes: broadcast::Receiver<TranscriptChange>,
+    streaming: broadcast::Receiver<LiveStreaming>,
 }
 
 impl Connection {
@@ -268,6 +289,8 @@ impl Connection {
             usage: None,
             providers_feed: shared.providers,
             providers: None,
+            streaming_feed: shared.streaming,
+            transcript: None,
             shutdown: shared.shutdown,
         }
     }
@@ -320,6 +343,9 @@ impl Connection {
                         // The monitor stopped.
                         Err(_) => self.providers = None,
                     }
+                }
+                followed = transcript_changed(&mut self.transcript) => {
+                    self.transcript_changed(followed).await?;
                 }
                 change = stream.next() => {
                     match change.map_err(ConnectionError::Engine)? {
@@ -436,6 +462,22 @@ impl Connection {
                 self.providers_feed.check_again();
                 Ok(())
             }
+            Ok(ClientMessage::WatchTranscript { thread_id }) => match thread_id {
+                Some(thread_id) => self.follow(wire::thread_from_wire(thread_id)).await,
+                None => {
+                    self.transcript = None;
+                    Ok(())
+                }
+            },
+            Ok(ClientMessage::ReadTranscript { thread_id, before }) => {
+                let page = self
+                    .engine
+                    .transcript(wire::thread_from_wire(thread_id), Some(before))
+                    .await
+                    .map_err(ConnectionError::Engine)?;
+                self.send(&wire::transcript::page(&page, Some(before)))
+                    .await
+            }
             Ok(ClientMessage::Hello { .. }) => {
                 self.send(&ServerMessage::Error {
                     message: "hello may only be sent once".into(),
@@ -497,6 +539,50 @@ impl Connection {
         }
     }
 
+    /// Follow `thread_id`'s transcript: listen for its changes first, so
+    /// none falls between, then send its newest page.
+    async fn follow(&mut self, thread_id: oneiric_core::ThreadId) -> Result<(), ConnectionError> {
+        let changes = self.engine.transcript_changes();
+        let streaming = self.streaming_feed.subscribe();
+        let page = self
+            .engine
+            .transcript(thread_id, None)
+            .await
+            .map_err(ConnectionError::Engine)?;
+        self.transcript = Some(Following {
+            thread_id,
+            seq: page.seq,
+            changes,
+            streaming,
+        });
+        self.send(&wire::transcript::page(&page, None)).await
+    }
+
+    /// Send on what changed in the followed thread's transcript; one
+    /// that fell behind reads its page again.
+    async fn transcript_changed(&mut self, followed: Followed) -> Result<(), ConnectionError> {
+        let Some(following) = &self.transcript else {
+            return Ok(());
+        };
+        let thread_id = following.thread_id;
+        match followed {
+            Followed::Change(change)
+                if change.thread_id == thread_id && change.seq > following.seq =>
+            {
+                self.send(&wire::transcript::change(&change)).await
+            }
+            Followed::Streaming(live) if live.thread_id == thread_id => {
+                self.send(&wire::transcript::streaming(&live)).await
+            }
+            Followed::Lagged => self.follow(thread_id).await,
+            Followed::Closed => {
+                self.transcript = None;
+                Ok(())
+            }
+            Followed::Change(_) | Followed::Streaming(_) => Ok(()),
+        }
+    }
+
     async fn send(&mut self, message: &ServerMessage) -> Result<(), ConnectionError> {
         let text = serde_json::to_string(message)
             .map_err(|err| ConnectionError::Protocol(err.to_string()))?;
@@ -504,6 +590,43 @@ impl Connection {
             .send(Message::Text(text.into()))
             .await
             .map_err(ConnectionError::Socket)
+    }
+}
+
+/// What came for a followed transcript.
+enum Followed {
+    Change(Box<TranscriptChange>),
+    Streaming(LiveStreaming),
+    /// The connection fell behind and missed changes.
+    Lagged,
+    /// The engine or the executor stopped.
+    Closed,
+}
+
+/// Completes when something comes for the followed transcript (never,
+/// while none is followed). What streams may be skipped when behind: each
+/// says all that streams so far.
+async fn transcript_changed(following: &mut Option<Following>) -> Followed {
+    let Some(following) = following else {
+        return std::future::pending().await;
+    };
+    loop {
+        // What streamed is sent on before the change committed after it
+        // (the executor sends it first), so a stale frame never follows
+        // the finished piece that replaced it.
+        tokio::select! {
+            biased;
+            live = following.streaming.recv() => match live {
+                Ok(live) => return Followed::Streaming(live),
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return Followed::Closed,
+            },
+            change = following.changes.recv() => return match change {
+                Ok(change) => Followed::Change(Box::new(change)),
+                Err(broadcast::error::RecvError::Lagged(_)) => Followed::Lagged,
+                Err(broadcast::error::RecvError::Closed) => Followed::Closed,
+            },
+        }
     }
 }
 
