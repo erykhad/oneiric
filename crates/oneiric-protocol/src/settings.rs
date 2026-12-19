@@ -92,29 +92,6 @@ pub enum ClaudePermissionMode {
     BypassPermissions,
 }
 
-impl ClaudePermissionMode {
-    /// The mode's name, as the file and claude spell it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::AcceptEdits => "acceptEdits",
-            Self::Plan => "plan",
-            Self::Auto => "auto",
-            Self::DontAsk => "dontAsk",
-            Self::BypassPermissions => "bypassPermissions",
-        }
-    }
-
-    pub const ALL: [ClaudePermissionMode; 6] = [
-        Self::Default,
-        Self::AcceptEdits,
-        Self::Plan,
-        Self::Auto,
-        Self::DontAsk,
-        Self::BypassPermissions,
-    ];
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct LogSettings {
@@ -407,7 +384,14 @@ mod tests {
         let values: Vec<&str> = mode.choices.iter().map(|c| c.value.as_str()).collect();
         assert_eq!(
             values,
-            ClaudePermissionMode::ALL.map(ClaudePermissionMode::as_str)
+            [
+                "default",
+                "acceptEdits",
+                "plan",
+                "auto",
+                "dontAsk",
+                "bypassPermissions"
+            ]
         );
         let titles: Vec<&str> = mode
             .choices
@@ -433,10 +417,15 @@ mod tests {
             .collect();
         assert_eq!(dangerous, ["bypassPermissions"]);
         assert!(mode.choices.iter().all(|c| c.description.is_some()));
-        for mode in ClaudePermissionMode::ALL {
-            let json = serde_json::to_string(&mode).unwrap();
-            assert_eq!(json, format!("\"{}\"", mode.as_str()));
-        }
+        // As the file spells them.
+        assert_eq!(
+            serde_json::to_string(&ClaudePermissionMode::BypassPermissions).unwrap(),
+            r#""bypassPermissions""#
+        );
+        assert_eq!(
+            ClaudePermissionMode::default(),
+            ClaudePermissionMode::Default
+        );
     }
 
     #[test]

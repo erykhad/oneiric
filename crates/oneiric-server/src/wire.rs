@@ -301,6 +301,7 @@ fn provider_status(report: &StatusReport) -> WireProviderStatus {
                 value: model.value.clone(),
                 label: model.display_name.clone(),
                 description: model.description.clone(),
+                default: model.default,
             })
             .collect(),
     }

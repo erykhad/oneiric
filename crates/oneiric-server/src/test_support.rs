@@ -155,6 +155,8 @@ pub struct TestDaemon {
     usage: UsageFeed,
     /// Claude's setup; kept across restarts.
     providers: StatusFeed,
+    /// The settings for Claude its executor follows, once it has one.
+    claude_config: Option<oneiric_provider_claude::ConfigFeed>,
 }
 
 struct Running {
@@ -239,6 +241,7 @@ impl TestDaemon {
             executor: None,
             usage,
             providers,
+            claude_config: None,
         };
         daemon.running = Running::serve(
             listener,
@@ -273,10 +276,25 @@ impl TestDaemon {
         let mut daemon = Self::start_on_disk().await;
         // Threads start with the model and mode its settings file gives.
         let config = crate::DaemonSettings::of(&daemon.settings).claude_config();
+        daemon.claude_config = Some(config.clone());
         daemon.executor = Some(crate::ClaudeExecutor::with_config(claude, config));
         // Started again on the same log with the executor in place.
         daemon.restart().await;
         daemon
+    }
+
+    /// Wait (up to 10 s) until the settings for Claude the executor of a
+    /// daemon started with a fake `claude` follows satisfy `done`: a
+    /// change to the settings file has reached it.
+    pub async fn until_claude_config(&self, done: impl Fn(&ClaudeConfig) -> bool) {
+        let mut config = self
+            .claude_config
+            .clone()
+            .expect("a daemon started with a fake claude");
+        tokio::time::timeout(Duration::from_secs(10), config.wait_for(|c| done(c)))
+            .await
+            .expect("the settings for Claude never changed so")
+            .expect("the settings are followed");
     }
 
     pub fn url(&self) -> String {

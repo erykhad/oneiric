@@ -201,12 +201,17 @@ impl Initialized {
                 Some(ModelInfo {
                     display_name: text("displayName").unwrap_or_else(|| value.clone()),
                     description: text("description"),
+                    default: value == DEFAULT_MODEL,
                     value,
                 })
             })
             .collect()
     }
 }
+
+/// The name `claude` gives the model it picks itself, listed first as
+/// "Default (recommended)": what it runs with no `--model`.
+const DEFAULT_MODEL: &str = "default";
 
 /// A model `claude` offers (`initialize`'s `models`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +221,8 @@ pub struct ModelInfo {
     /// What `claude` calls it (`Opus`).
     pub display_name: String,
     pub description: Option<String>,
+    /// It is `claude`'s own pick, used when no model is given.
+    pub default: bool,
 }
 
 impl Usage {
@@ -351,17 +358,17 @@ pub(crate) mod tests {
             {"displayName": "no value"},
         ]}))
         .unwrap();
-        let models: Vec<(String, String)> = init
+        let models: Vec<(String, String, bool)> = init
             .model_list()
             .into_iter()
-            .map(|m| (m.value, m.display_name))
+            .map(|m| (m.value, m.display_name, m.default))
             .collect();
         assert_eq!(
             models,
             [
-                ("default".into(), "Default (recommended)".into()),
-                ("opus".into(), "Opus".into()),
-                ("haiku".into(), "haiku".into()),
+                ("default".into(), "Default (recommended)".into(), true),
+                ("opus".into(), "Opus".into(), false),
+                ("haiku".into(), "haiku".into(), false),
             ]
         );
         assert!(

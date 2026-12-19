@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_core::{ApprovalOutcome, Event, TurnOutcome};
-use oneiric_protocol::settings::ClaudePermissionMode;
 use oneiric_protocol::{
     ServerMessage, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireThread,
     WireThreadStatus,
@@ -711,27 +710,14 @@ async fn a_thread_starts_with_the_model_and_mode_the_settings_give() {
     let claude = FakeClaude::playing([Recorded::new(VERSION, "plain-turn", 0)]);
     let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
     let mut client = connect(&daemon).await;
-    client.watch_settings().await.unwrap();
     std::fs::write(
         daemon.settings_file(),
         r#"{ "providers": { "claude": { "model": "haiku", "permissionMode": "acceptEdits" } } }"#,
     )
     .unwrap();
-    let wait = async {
-        loop {
-            if let Incoming::Message(ServerMessage::Settings { settings, .. }) =
-                client.next_message().await.unwrap()
-                && settings.providers.claude.permission_mode == ClaudePermissionMode::AcceptEdits
-            {
-                return;
-            }
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), wait)
-        .await
-        .unwrap_or_else(|_| panic!("the settings never arrived"));
-    // The executor follows the same file on its own task.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    daemon
+        .until_claude_config(|config| config.permission_mode == PermissionMode::AcceptEdits)
+        .await;
 
     let id = create_thread(&mut client).await;
     let reply = send(

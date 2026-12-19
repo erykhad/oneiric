@@ -126,12 +126,11 @@ pub async fn check_claude(config: &ClaudeConfig) -> ClaudeStatus {
     let version = claude.check_version().await;
     let asked = match (&version, dirs::home_dir()) {
         (Ok(version), Some(home)) => answered(probe_account(&claude, version.clone(), &home).await),
-        (Ok(_), None) => (
-            SignIn::Failed("the home folder is not known".into()),
-            Vec::new(),
-        ),
+        (Ok(_), None) => {
+            Answer::without_models(SignIn::Failed("the home folder is not known".into()))
+        }
         // Not asked: its version is one the adapter does not run.
-        (Err(_), _) => (SignIn::Unknown, Vec::new()),
+        (Err(_), _) => Answer::without_models(SignIn::Unknown),
     };
     found(&claude, version, asked)
 }
@@ -147,22 +146,36 @@ fn missing(error: FindError, explicit: Option<&Path>) -> ClaudeStatus {
     }
 }
 
-/// What asking `claude` about its account gave: its sign-in, and the
-/// models it offers.
-fn answered(asked: Result<Initialized, ProbeError>) -> (SignIn, Vec<ModelInfo>) {
+/// What `claude` said when asked about its account: its sign-in, and the
+/// models it offers (none when it was not asked, or asking failed).
+struct Answer {
+    sign_in: SignIn,
+    models: Vec<ModelInfo>,
+}
+
+impl Answer {
+    fn without_models(sign_in: SignIn) -> Self {
+        Self {
+            sign_in,
+            models: Vec::new(),
+        }
+    }
+}
+
+/// What asking `claude` about its account gave.
+fn answered(asked: Result<Initialized, ProbeError>) -> Answer {
     match asked {
-        Ok(initialized) => (
-            SignIn::from_account(initialized.account.as_ref()),
-            initialized.model_list(),
-        ),
-        Err(ProbeError::Control { error, stderr }) => (
-            SignIn::Failed(match stderr.last() {
+        Ok(initialized) => Answer {
+            sign_in: SignIn::from_account(initialized.account.as_ref()),
+            models: initialized.model_list(),
+        },
+        Err(ProbeError::Control { error, stderr }) => {
+            Answer::without_models(SignIn::Failed(match stderr.last() {
                 Some(last) => format!("{error}: {last}"),
                 None => error.to_string(),
-            }),
-            Vec::new(),
-        ),
-        Err(err) => (SignIn::Failed(err.to_string()), Vec::new()),
+            }))
+        }
+        Err(err) => Answer::without_models(SignIn::Failed(err.to_string())),
     }
 }
 
@@ -170,7 +183,7 @@ fn answered(asked: Result<Initialized, ProbeError>) -> (SignIn, Vec<ModelInfo>) 
 fn found(
     claude: &Claude,
     version: Result<VersionStatus, VersionError>,
-    (sign_in, models): (SignIn, Vec<ModelInfo>),
+    Answer { sign_in, models }: Answer,
 ) -> ClaudeStatus {
     ClaudeStatus {
         program: Program::Found {
@@ -224,7 +237,7 @@ struct Shared {
     /// one setting a check depends on): a follower that arrives when the
     /// path differs starts a check.
     config: ConfigFeed,
-    checked: Mutex<Option<Option<PathBuf>>>,
+    checked_path: Mutex<Option<Option<PathBuf>>>,
     /// Woken when a follower arrives or a check is asked for.
     wake: Notify,
     /// A check was asked for.
@@ -241,7 +254,7 @@ impl StatusFeed {
         let stale = {
             let checked = self
                 .shared
-                .checked
+                .checked_path
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             checked.as_ref() != Some(&self.shared.config.borrow().path)
@@ -291,7 +304,7 @@ pub fn monitor_status(
     let shared = Arc::new(Shared {
         latest: watch::channel(StatusReport::default()).0,
         config: config.clone(),
-        checked: Mutex::default(),
+        checked_path: Mutex::default(),
         wake: Notify::new(),
         asked: AtomicBool::new(false),
     });
@@ -321,7 +334,7 @@ async fn run(
         let asked = shared.asked.swap(false, Ordering::SeqCst);
         let followed = shared.latest.receiver_count() > 0;
         let stale = shared
-            .checked
+            .checked_path
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
@@ -336,7 +349,7 @@ async fn run(
         shared.latest.send_modify(|report| report.checking = true);
         let status = source.check(&current).await;
         *shared
-            .checked
+            .checked_path
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(current.path);
         let checked_at_ms = (options.now_ms)();
@@ -417,7 +430,7 @@ mod tests {
         let status = found(
             &claude_at(FoundBy::Path),
             Err(too_old.clone()),
-            (SignIn::Unknown, Vec::new()),
+            Answer::without_models(SignIn::Unknown),
         );
         assert_eq!(status.sign_in, SignIn::Unknown);
         assert!(matches!(

@@ -38,6 +38,7 @@ fn ready(plan: &str) -> ClaudeStatus {
             value: "opus".into(),
             display_name: "Opus".into(),
             description: Some("Opus 5.5 · For complex work".into()),
+            default: false,
         }],
     }
 }
@@ -112,6 +113,7 @@ async fn a_watching_client_gets_claudes_setup_as_checked() {
             value: "opus".into(),
             label: "Opus".into(),
             description: Some("Opus 5.5 · For complex work".into()),
+            default: false,
         }]
     );
     assert_eq!(fake.checks(), [ClaudeConfig::default()]);

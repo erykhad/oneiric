@@ -117,8 +117,9 @@ struct Message {
 }
 
 impl ClaudeExecutor {
-    /// Threads' `claude`s start with the default model and the supervised
-    /// mode.
+    /// Threads' `claude`s start with `claude`'s own model and the
+    /// supervised mode, whatever the settings say: for tests. The daemon
+    /// uses [`Self::with_config`].
     pub fn new(launcher: impl Launcher) -> Self {
         Self::with_idle_stop(launcher, IDLE_STOP_AFTER)
     }
@@ -314,9 +315,7 @@ impl Inner {
             ..RunOptions::default()
         }
     }
-}
 
-impl Inner {
     fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, Slot>> {
         self.threads.lock().unwrap_or_else(PoisonError::into_inner)
     }

@@ -28,6 +28,7 @@ use oneiric_protocol::settings::{
     ClaudeSettings, LogLevel, SettingControl, SettingDefinition, SettingOverride, SettingStatus,
     Settings, definitions,
 };
+use oneiric_protocol::usage::WireProvider;
 
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, ThemeId, Tone};
 
@@ -36,10 +37,6 @@ pub mod providers;
 use providers::ProviderList;
 
 pub use oneiric_protocol::settings::Scope;
-
-/// The name Claude gives the model it picks itself (`initialize` lists it
-/// first, "Default (recommended)"): choosing it unsets the model setting.
-pub const DEFAULT_MODEL: &str = "default";
 
 /// What a write is called in the page's notice.
 const SUBJECT: &str = "Setting";
@@ -683,39 +680,54 @@ impl SettingsModel {
     /// the provider's program offers, as the daemon last sent them, the
     /// one set (or, unset, the program's own default) selected.
     fn model_control(&self, key: &str, value: Option<&str>) -> RowControl {
-        let id = key.split('.').nth(1);
-        let models = self
-            .providers
-            .iter()
-            .flatten()
-            .find(|status| Some(providers::names(status.provider).1) == id)
+        if self.shown.is_none() {
+            return RowControl::Note("Unknown".to_owned());
+        }
+        let status = self.provider_of(key);
+        let models = status
             .map(|status| status.models.as_slice())
             .unwrap_or_default();
         if models.is_empty() {
-            return RowControl::Note(match (&self.shown, value) {
-                (None, _) => "Unknown".to_owned(),
-                (Some(_), Some(model)) => model.to_owned(),
-                (Some(_), None) => "The models show once claude is checked".to_owned(),
+            let name = status.map_or("its program", |status| providers::names(status.provider).0);
+            return RowControl::Note(match (status, value) {
+                (_, Some(model)) => model.to_owned(),
+                (None, None) => "The models show once oneiricd has checked its provider".to_owned(),
+                (Some(_), None) => {
+                    format!("None to choose from: {name} was not found or not asked")
+                }
             });
         }
-        let current = value.unwrap_or(DEFAULT_MODEL);
         let mut options: Vec<ChoiceOption> = models
             .iter()
             .map(|model| ChoiceOption {
                 value: model.value.clone(),
                 label: model.label.clone(),
-                selected: model.value == current,
+                selected: match value {
+                    Some(value) => model.value == value,
+                    None => model.default,
+                },
             })
             .collect();
         // One set by hand that the program does not list still shows.
-        if !options.iter().any(|option| option.selected) {
+        if let Some(value) = value.filter(|_| !options.iter().any(|option| option.selected)) {
             options.push(ChoiceOption {
-                value: current.to_owned(),
-                label: current.to_owned(),
+                value: value.to_owned(),
+                label: value.to_owned(),
                 selected: true,
             });
         }
         RowControl::Choice(options)
+    }
+
+    /// The setup of the provider whose settings group (`providers.<id>.*`)
+    /// holds the setting at `key`, as the daemon last sent it.
+    fn provider_of(&self, key: &str) -> Option<&WireProviderStatus> {
+        let id = key.strip_prefix("providers.")?.split('.').next()?;
+        let provider: WireProvider = serde_json::from_value(id.into()).ok()?;
+        self.providers
+            .iter()
+            .flatten()
+            .find(|status| status.provider == provider)
     }
 
     /// The change for choosing `value` (as the file spells it; a theme by
@@ -731,11 +743,18 @@ impl SettingsModel {
         if let Some(preference) = ClientPreference::at(key) {
             return preference.choose(value, current);
         }
-        // A provider's own default model is the setting unset.
-        let model = self
+        // The provider's own pick is the model setting unset.
+        let own_pick = self
             .definition(key)
-            .is_some_and(|def| def.control == SettingControl::Model);
-        if model && value == DEFAULT_MODEL {
+            .filter(|def| def.control == SettingControl::Model)
+            .and_then(|_| self.provider_of(key))
+            .is_some_and(|status| {
+                status
+                    .models
+                    .iter()
+                    .any(|model| model.default && model.value == value)
+            });
+        if own_pick {
             return self.reset(key, current);
         }
         if self.can_change() && self.value_of(key).and_then(|v| v.as_str()) == Some(value) {
@@ -1356,6 +1375,7 @@ mod tests {
                     value: value.into(),
                     label: label(value),
                     description: None,
+                    default: value == "default",
                 })
                 .into(),
         }
@@ -1626,7 +1646,15 @@ mod tests {
         let unchecked = SettingsModel::fixture_with_claude(ClaudeSettings::default(), None);
         assert_eq!(
             row_at(&unchecked, CLAUDE_MODEL).control,
-            RowControl::Note("The models show once claude is checked".into())
+            RowControl::Note("The models show once oneiricd has checked its provider".into())
+        );
+        let mut not_found = claude(false, "Claude Pro");
+        not_found.models.clear();
+        let not_found =
+            SettingsModel::fixture_with_claude(ClaudeSettings::default(), Some(not_found));
+        assert_eq!(
+            row_at(&not_found, CLAUDE_MODEL).control,
+            RowControl::Note("None to choose from: Claude was not found or not asked".into())
         );
     }
 }

@@ -1412,6 +1412,48 @@ mod tests {
         ));
     }
 
+    /// A mode `claude` refuses (`auto` where it is not offered) fails the
+    /// start, saying what `claude` said; nothing is tried in its place.
+    #[tokio::test]
+    async fn a_mode_claude_refuses_fails_the_start_with_its_reason() {
+        let (session_end, mut claude) = crate::transport::Transport::pair();
+        let fake = async move {
+            let mut asked = Vec::new();
+            for _ in 0..2 {
+                let line: Value =
+                    serde_json::from_str(&claude.incoming.recv().await.unwrap()).unwrap();
+                asked.push(line["request"].clone());
+                let id = line["request_id"].clone();
+                let response = if line["request"]["subtype"] == "initialize" {
+                    json!({"subtype": "success", "request_id": id, "response": {}})
+                } else {
+                    json!({"subtype": "error", "request_id": id,
+                           "error": "auto mode is not available for this account"})
+                };
+                claude
+                    .outgoing
+                    .send(json!({"type": "control_response", "response": response}).to_string())
+                    .unwrap();
+            }
+            (asked, claude)
+        };
+        let (started, (asked, mut claude)) = tokio::join!(
+            Run::begin(Session::over(session_end), PermissionMode::Auto),
+            fake
+        );
+        let Err(err) = started else {
+            panic!("the start went on");
+        };
+        assert!(
+            err.to_string()
+                .contains("auto mode is not available for this account"),
+            "{err}"
+        );
+        assert_eq!(asked[1]["mode"], "auto");
+        // Nothing more was asked: no other mode was tried.
+        assert!(claude.incoming.try_recv().is_err());
+    }
+
     /// The path comes from the settings as they are at each launch. Both
     /// paths here fail before anything is spawned.
     #[tokio::test]

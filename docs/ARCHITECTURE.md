@@ -227,7 +227,8 @@ desktop archive words a thread whose turn still runs as "Finishing…".
 
 **Approvals.** In the supervised mode Claude asks (`can_use_tool`) before
 an edit or a command it does not treat as read-only. Other modes change
-what it asks: `acceptEdits` stops asking for file edits, `dontAsk` denies
+what it asks: `acceptEdits` stops asking for file edits, `auto` lets
+Claude decide which calls to ask about, `dontAsk` denies
 what Claude's own settings do not allow without asking, and
 `bypassPermissions` asks for nothing; `plan` keeps Claude from changing
 anything, and since plans to accept are declined for now, a thread in

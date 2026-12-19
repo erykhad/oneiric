@@ -215,6 +215,7 @@ fn providers_fixture(component: &str) -> Option<SettingsModel> {
             value: value.into(),
             label: label.into(),
             description: None,
+            default: value == "default",
         });
         WireProviderStatus {
             provider: WireProvider::Claude,

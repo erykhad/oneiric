@@ -875,6 +875,11 @@ expression: json_schema()
       "WireModel": {
         "description": "A model a provider's program offers.",
         "properties": {
+          "default": {
+            "default": false,
+            "description": "It is the program's own pick, what it uses when no model is set:\nchoosing it is the model setting unset.",
+            "type": "boolean"
+          },
           "description": {
             "description": "What the program says about it (`Opus 5.5 · For complex work`).",
             "type": [

@@ -779,12 +779,13 @@ mod tests {
                 value: "opus".into(),
                 label: "Opus".into(),
                 description: None,
+                default: false,
             }],
         };
         let message = ServerMessage::Providers {
             providers: vec![claude],
         };
-        let json = r#"{"type":"providers","providers":[{"provider":"claude","checking":false,"checked_at_ms":1000,"program":{"state":"found","path":"C:/claude.exe","found_by":"install_folder","version":{"status":"newer","version":"2.2.0","newest_tested":"2.1.352"}},"sign_in":{"state":"plan","plan":"Claude Pro"},"models":[{"value":"opus","label":"Opus","description":null}]}]}"#;
+        let json = r#"{"type":"providers","providers":[{"provider":"claude","checking":false,"checked_at_ms":1000,"program":{"state":"found","path":"C:/claude.exe","found_by":"install_folder","version":{"status":"newer","version":"2.2.0","newest_tested":"2.1.352"}},"sign_in":{"state":"plan","plan":"Claude Pro"},"models":[{"value":"opus","label":"Opus","description":null,"default":false}]}]}"#;
         assert_eq!(serde_json::to_string(&message).unwrap(), json);
         assert_eq!(
             serde_json::from_str::<ServerMessage>(json).unwrap(),

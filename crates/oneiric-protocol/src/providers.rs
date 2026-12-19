@@ -43,6 +43,10 @@ pub struct WireModel {
     pub label: String,
     /// What the program says about it (`Opus 5.5 · For complex work`).
     pub description: Option<String>,
+    /// It is the program's own pick, what it uses when no model is set:
+    /// choosing it is the model setting unset.
+    #[serde(default)]
+    pub default: bool,
 }
 
 /// Where the provider's program is, or why there is none to run.
