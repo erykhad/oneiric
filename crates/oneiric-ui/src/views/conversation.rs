@@ -40,8 +40,9 @@ const VERB_WIDTH: Pixels = px(64.);
 /// How far past the viewport the list lays rows out, so the earliest row
 /// asks for an earlier page before it scrolls into view.
 pub(super) const OVERDRAW: Pixels = px(1000.);
-/// The agent's name over its turns.
-const AGENT_NAME: &str = "Claude Code";
+/// The agent's name over its turns: "Claude", as ADR 0008 keeps "Claude
+/// Code" out of oneiric's product and feature names.
+const AGENT_NAME: &str = "Claude";
 
 impl WorkspaceView {
     /// Bring the list up to date with the rows the model has now: rows
