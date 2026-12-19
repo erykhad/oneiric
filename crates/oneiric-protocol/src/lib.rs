@@ -58,6 +58,14 @@
 //! A client watching the settings gets the settings a write left before
 //! its reply, so its next write can name their version.
 //!
+//! A client that sends [`ClientMessage::WatchTranscript`] for a thread
+//! gets the newest page of its turns ([`ServerMessage::TranscriptPage`]),
+//! then each change to its turns ([`ServerMessage::TranscriptChanged`])
+//! and what its agent is writing ([`ServerMessage::TranscriptStreaming`]),
+//! until it watches another thread or none. Earlier pages come with
+//! [`ClientMessage::ReadTranscript`]. A page holds whole turns, oldest
+//! first; a change no newer than the page (by `seq`) is already in it.
+//!
 //! A client that sends [`ClientMessage::WatchUsage`] gets each provider's
 //! plan usage ([`ServerMessage::Usage`]) at once, if the daemon has read it
 //! yet, and again whenever it changes, for as long as the connection
@@ -79,6 +87,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod providers;
 pub mod settings;
+pub mod transcript;
 pub mod usage;
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -118,6 +127,13 @@ pub enum ClientMessage {
     /// result as it changes (first with `checking: true`). Nothing else
     /// replies.
     CheckProviders,
+    /// Follow thread `thread_id`'s transcript: its newest page now, then
+    /// each change and what its agent is writing. One thread at a time:
+    /// another stops the last; `null` stops following.
+    WatchTranscript { thread_id: Option<ThreadId> },
+    /// Send the page of thread `thread_id`'s turns that ends before
+    /// `before` (a page's `earlier`).
+    ReadTranscript { thread_id: ThreadId, before: u64 },
     /// Set one setting in the daemon's settings file. The reply is
     /// `accepted`, `conflict` (the file changed since `expected_version`),
     /// `rejected` (no such setting, a value it cannot take, or a file that
@@ -227,6 +243,35 @@ pub enum ServerMessage {
     /// which replaces what the client knew of the providers.
     Providers {
         providers: Vec<providers::WireProviderStatus>,
+    },
+    /// Some of a thread's turns, oldest first, as of the event at `seq`:
+    /// the newest (`before` left out), or those before `before`. `earlier`
+    /// is where the page before this one ends, left out when this one
+    /// starts with the thread's first turn.
+    TranscriptPage {
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<u64>,
+        seq: u64,
+        turns: Vec<transcript::WireTurn>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        earlier: Option<u64>,
+    },
+    /// The event at `seq` changed a turn of the thread a client follows.
+    TranscriptChanged {
+        thread_id: ThreadId,
+        seq: u64,
+        // Boxed: an entry is far larger than any other message.
+        #[serde(flatten)]
+        change: Box<transcript::TranscriptChange>,
+    },
+    /// What the agent of the thread a client follows is writing for turn
+    /// `turn`, as far as it has got; left out once nothing streams.
+    TranscriptStreaming {
+        thread_id: ThreadId,
+        turn: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        streaming: Option<transcript::WireStreaming>,
     },
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },
@@ -805,5 +850,94 @@ mod tests {
             serde_json::to_string(&missing).unwrap(),
             r#"{"state":"missing","reason":"not_at_path","path":"D:/tools/claude.exe"}"#
         );
+    }
+
+    #[test]
+    fn transcript_wire_format_is_stable() {
+        use transcript::*;
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::WatchTranscript {
+                thread_id: Some(ThreadId::new(4))
+            })
+            .unwrap(),
+            r#"{"type":"watch_transcript","thread_id":4}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::ReadTranscript {
+                thread_id: ThreadId::new(4),
+                before: 17
+            })
+            .unwrap(),
+            r#"{"type":"read_transcript","thread_id":4,"before":17}"#
+        );
+        let page = ServerMessage::TranscriptPage {
+            thread_id: ThreadId::new(4),
+            before: None,
+            seq: 30,
+            turns: vec![WireTurn {
+                header: WireTurnHeader {
+                    turn: 2,
+                    prompt: Some("run the tests".into()),
+                    started_at_ms: 1_000,
+                    ending: Some(WireTurnEnding {
+                        outcome: WireTurnOutcome::Interrupted { by_user: true },
+                        ended_at_ms: 2_000,
+                        usage: None,
+                    }),
+                },
+                entries: vec![
+                    WireEntry::Thinking {
+                        text: None,
+                        duration_ms: Some(8_000),
+                    },
+                    WireEntry::Tool(WireToolCall {
+                        id: "toolu_1".into(),
+                        tool: "Bash".into(),
+                        tool_kind: WireToolKind::Command,
+                        target: "cargo test".into(),
+                        change: None,
+                        status: Some(WireToolStatus::Stopped),
+                        output: None,
+                        background: false,
+                    }),
+                ],
+            }],
+            earlier: Some(12),
+        };
+        let json = r#"{"type":"transcript_page","thread_id":4,"seq":30,"turns":[{"turn":2,"prompt":"run the tests","started_at_ms":1000,"ending":{"outcome":{"kind":"interrupted","by_user":true},"ended_at_ms":2000},"entries":[{"kind":"thinking","duration_ms":8000},{"kind":"tool","id":"toolu_1","tool":"Bash","tool_kind":"command","target":"cargo test","status":"stopped"}]}],"earlier":12}"#;
+        assert_eq!(serde_json::to_string(&page).unwrap(), json);
+        assert_eq!(serde_json::from_str::<ServerMessage>(json).unwrap(), page);
+        let changed = ServerMessage::TranscriptChanged {
+            thread_id: ThreadId::new(4),
+            seq: 31,
+            change: Box::new(TranscriptChange {
+                turn: WireTurnHeader {
+                    turn: 3,
+                    prompt: None,
+                    started_at_ms: 3_000,
+                    ending: None,
+                },
+                entry: Some(WireEntryAt {
+                    index: 0,
+                    entry: WireEntry::Text { text: "hi".into() },
+                }),
+            }),
+        };
+        let json = r#"{"type":"transcript_changed","thread_id":4,"seq":31,"turn":{"turn":3,"started_at_ms":3000},"entry":{"index":0,"entry":{"kind":"text","text":"hi"}}}"#;
+        assert_eq!(serde_json::to_string(&changed).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(json).unwrap(),
+            changed
+        );
+        let streaming = ServerMessage::TranscriptStreaming {
+            thread_id: ThreadId::new(4),
+            turn: 3,
+            streaming: Some(WireStreaming {
+                thinking: false,
+                text: "Hel".into(),
+            }),
+        };
+        let json = r#"{"type":"transcript_streaming","thread_id":4,"turn":3,"streaming":{"thinking":false,"text":"Hel"}}"#;
+        assert_eq!(serde_json::to_string(&streaming).unwrap(), json);
     }
 }

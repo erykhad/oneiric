@@ -1,7 +1,7 @@
 //! The one place domain types meet wire types: commands arrive as
 //! [`WireCommand`], and what clients show leaves as [`WireProject`] and
-//! [`WireThread`] rows, settings with their problems, the plan usage and
-//! each provider's setup.
+//! [`WireThread`] rows, threads' transcripts, settings with their
+//! problems, the plan usage and each provider's setup.
 //! The protocol crate knows nothing of the domain, and the domain nothing
 //! of the protocol.
 
@@ -23,6 +23,8 @@ use oneiric_provider_claude::{
     VersionStatus, WindowStatus, platform_label,
 };
 use oneiric_settings::Loaded;
+
+pub(crate) mod transcript;
 
 pub(crate) fn command(command: WireCommand) -> Command {
     match command {
@@ -122,6 +124,10 @@ fn project_id_to_wire(id: ProjectId) -> protocol::ProjectId {
 
 fn thread_id_from_wire(id: protocol::ThreadId) -> ThreadId {
     ThreadId::new(id.get())
+}
+
+pub(crate) fn thread_from_wire(id: protocol::ThreadId) -> ThreadId {
+    thread_id_from_wire(id)
 }
 
 fn thread_id_to_wire(id: ThreadId) -> protocol::ThreadId {

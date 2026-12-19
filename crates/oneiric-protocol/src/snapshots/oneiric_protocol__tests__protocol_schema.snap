@@ -504,6 +504,52 @@ expression: json_schema()
         "type": "object"
       },
       {
+        "description": "Follow thread `thread_id`'s transcript: its newest page now, then\neach change and what its agent is writing. One thread at a time:\nanother stops the last; `null` stops following.",
+        "properties": {
+          "thread_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": {
+            "const": "watch_transcript",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Send the page of thread `thread_id`'s turns that ends before\n`before` (a page's `earlier`).",
+        "properties": {
+          "before": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "read_transcript",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "before"
+        ],
+        "type": "object"
+      },
+      {
         "description": "Set one setting in the daemon's settings file. The reply is\n`accepted`, `conflict` (the file changed since `expected_version`),\n`rejected` (no such setting, a value it cannot take, or a file that\nmust be fixed by hand) or `failed` (the file could not be written).",
         "properties": {
           "expected_version": {
@@ -806,6 +852,244 @@ expression: json_schema()
           "tool",
           "subject",
           "requested_at_ms"
+        ],
+        "type": "object"
+      },
+      "WireApprovalOutcome": {
+        "description": "How an approval was answered.",
+        "oneOf": [
+          {
+            "enum": [
+              "allowed",
+              "denied"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "cancelled",
+            "description": "Nobody answered it: the agent withdrew it, or the turn ended first.",
+            "type": "string"
+          }
+        ]
+      },
+      "WireEntry": {
+        "description": "One thing a turn shows.",
+        "oneOf": [
+          {
+            "description": "A block of the agent's reply, in Markdown.",
+            "properties": {
+              "kind": {
+                "const": "text",
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The agent thought: what it showed of it (often nothing), and how\nlong it took, if known.",
+            "properties": {
+              "duration_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "thinking",
+                "type": "string"
+              },
+              "text": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "$ref": "#/$defs/WireToolCall",
+            "description": "A tool call, with its result once there is one.",
+            "properties": {
+              "kind": {
+                "const": "tool",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The agent asked whether it may run a tool call; `outcome` is left\nout while it waits (the thread's row lists it, to answer).",
+            "properties": {
+              "kind": {
+                "const": "approval",
+                "type": "string"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WireApprovalOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "request_id": {
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "request_id",
+              "tool",
+              "subject"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A tool call refused at once, without asking, for `reason`.",
+            "properties": {
+              "kind": {
+                "const": "denied",
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "tool",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The turn waited for a plan's usage limit to reset, at\n`resets_at_ms` if known; `over` once it went on.",
+            "properties": {
+              "kind": {
+                "const": "usage_limit_wait",
+                "type": "string"
+              },
+              "over": {
+                "type": "boolean"
+              },
+              "resets_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A background task, started in an earlier turn, ended.",
+            "properties": {
+              "description": {
+                "description": "What it did, if this page or an earlier change said.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "task_ended",
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/$defs/WireTaskStatus"
+              },
+              "summary": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireEntryAt": {
+        "description": "An entry and its index in its turn.",
+        "properties": {
+          "entry": {
+            "$ref": "#/$defs/WireEntry"
+          },
+          "index": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "index",
+          "entry"
+        ],
+        "type": "object"
+      },
+      "WireFileChange": {
+        "description": "A change to a file.",
+        "properties": {
+          "added": {
+            "description": "The text it puts there, shortened.",
+            "type": "string"
+          },
+          "lines_added": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lines_removed": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "removed": {
+            "description": "The text it replaces (empty for a new file), shortened.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "removed",
+          "added",
+          "lines_removed",
+          "lines_added"
         ],
         "type": "object"
       },
@@ -1167,6 +1451,32 @@ expression: json_schema()
           }
         ]
       },
+      "WireStreaming": {
+        "description": "What the agent is writing now, as far as it has got.",
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "thinking": {
+            "description": "A thought (`true`) or the reply.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "thinking",
+          "text"
+        ],
+        "type": "object"
+      },
+      "WireTaskStatus": {
+        "description": "How a task ended.",
+        "enum": [
+          "completed",
+          "stopped",
+          "failed"
+        ],
+        "type": "string"
+      },
       "WireThread": {
         "description": "A thread as clients show it.",
         "properties": {
@@ -1330,6 +1640,354 @@ expression: json_schema()
             "type": "object"
           }
         ]
+      },
+      "WireToolCall": {
+        "description": "A tool call and how it went.",
+        "properties": {
+          "background": {
+            "description": "It started a task that runs in the background.",
+            "type": "boolean"
+          },
+          "change": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireFileChange"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a change to a file: what it replaces and with what."
+          },
+          "id": {
+            "description": "The agent's id for the call.",
+            "type": "string"
+          },
+          "output": {
+            "description": "What it printed or returned, shortened by the daemon.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireToolStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How it went; left out while it runs."
+          },
+          "target": {
+            "description": "What it acts on, in one line: a file, a command, a pattern.",
+            "type": "string"
+          },
+          "tool": {
+            "description": "The tool, as the agent names it (`Bash`, `Edit`).",
+            "type": "string"
+          },
+          "tool_kind": {
+            "$ref": "#/$defs/WireToolKind"
+          }
+        },
+        "required": [
+          "id",
+          "tool",
+          "tool_kind",
+          "target"
+        ],
+        "type": "object"
+      },
+      "WireToolKind": {
+        "description": "What kind of thing a tool call does.",
+        "oneOf": [
+          {
+            "enum": [
+              "read",
+              "edit",
+              "write",
+              "search",
+              "command",
+              "fetch",
+              "other"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "agent",
+            "description": "Starts a subagent.",
+            "type": "string"
+          },
+          {
+            "const": "plan",
+            "description": "Updates the agent's plan or to-do list.",
+            "type": "string"
+          }
+        ]
+      },
+      "WireToolStatus": {
+        "description": "How a tool call went.",
+        "oneOf": [
+          {
+            "enum": [
+              "succeeded",
+              "failed"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "denied",
+            "description": "The user (or a rule) did not allow it.",
+            "type": "string"
+          },
+          {
+            "const": "stopped",
+            "description": "It was stopped while it ran.",
+            "type": "string"
+          }
+        ]
+      },
+      "WireTurn": {
+        "description": "One turn of a thread: the user's message, what the agent showed, and\nhow it ended.",
+        "properties": {
+          "ending": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireTurnEnding"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How it ended; left out while it runs."
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/$defs/WireEntry"
+            },
+            "type": "array"
+          },
+          "prompt": {
+            "description": "The user's message; left out for a turn the agent began itself\n(going on with a background task that ended).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "turn": {
+            "description": "Its number in the thread, from 1.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "turn",
+          "started_at_ms",
+          "entries"
+        ],
+        "type": "object"
+      },
+      "WireTurnEnding": {
+        "description": "How a turn ended.",
+        "properties": {
+          "ended_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "outcome": {
+            "$ref": "#/$defs/WireTurnOutcome"
+          },
+          "usage": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireTurnUsage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What it used, if the agent said."
+          }
+        },
+        "required": [
+          "outcome",
+          "ended_at_ms"
+        ],
+        "type": "object"
+      },
+      "WireTurnHeader": {
+        "description": "A turn's own fields.",
+        "properties": {
+          "ending": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireTurnEnding"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How it ended; left out while it runs."
+          },
+          "prompt": {
+            "description": "The user's message; left out for a turn the agent began itself\n(going on with a background task that ended).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "turn": {
+            "description": "Its number in the thread, from 1.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "turn",
+          "started_at_ms"
+        ],
+        "type": "object"
+      },
+      "WireTurnOutcome": {
+        "description": "How a turn ended, in the words a client shows.",
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Stopped before it finished: by the user (`by_user`), or because\nthe daemon stopped while it ran.",
+            "properties": {
+              "by_user": {
+                "type": "boolean"
+              },
+              "kind": {
+                "const": "interrupted",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "by_user"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A plan's usage limit stopped it; it resets at `resets_at_ms` if\nknown. `message` is the agent's own words, if it gave any.",
+            "properties": {
+              "kind": {
+                "const": "usage_limited",
+                "type": "string"
+              },
+              "message": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "resets_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It failed: `message` says why, and `details` are the lines under\nit (the last lines the agent wrote to stderr), if any.",
+            "properties": {
+              "details": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "const": "failed",
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "message"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireTurnUsage": {
+        "description": "What a turn used.",
+        "properties": {
+          "cache_creation_input_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cache_read_input_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cost_micro_usd": {
+            "description": "In millionths of a US dollar, if the agent said.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "input_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "output_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "input_tokens",
+          "output_tokens",
+          "cache_creation_input_tokens",
+          "cache_read_input_tokens"
+        ],
+        "type": "object"
       },
       "WireUsage": {
         "description": "One provider's plan usage, as last known.",
@@ -1844,6 +2502,122 @@ expression: json_schema()
         "required": [
           "type",
           "providers"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Some of a thread's turns, oldest first, as of the event at `seq`:\nthe newest (`before` left out), or those before `before`. `earlier`\nis where the page before this one ends, left out when this one\nstarts with the thread's first turn.",
+        "properties": {
+          "before": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "earlier": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "turns": {
+            "items": {
+              "$ref": "#/$defs/WireTurn"
+            },
+            "type": "array"
+          },
+          "type": {
+            "const": "transcript_page",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "seq",
+          "turns"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The event at `seq` changed a turn of the thread a client follows.",
+        "properties": {
+          "entry": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireEntryAt"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "turn": {
+            "$ref": "#/$defs/WireTurnHeader"
+          },
+          "type": {
+            "const": "transcript_changed",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "seq",
+          "turn"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "What the agent of the thread a client follows is writing for turn\n`turn`, as far as it has got; left out once nothing streams.",
+        "properties": {
+          "streaming": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireStreaming"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "turn": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "transcript_streaming",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "turn"
         ],
         "type": "object"
       },

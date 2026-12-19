@@ -189,6 +189,8 @@ pub enum Entry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnEnding {
     pub outcome: TurnOutcome,
+    /// The provider's final words (for a usage limit, its message).
+    pub reply: Option<String>,
     pub ended_at: Timestamp,
     pub usage: Option<TurnUsage>,
 }
@@ -313,6 +315,7 @@ impl TurnTranscript {
                 }
                 self.ending = Some(TurnEnding {
                     outcome: outcome.clone(),
+                    reply: reply.clone(),
                     ended_at: *ended_at,
                     usage: *usage,
                 });

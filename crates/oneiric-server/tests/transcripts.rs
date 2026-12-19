@@ -12,7 +12,13 @@ use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_core::{Event, ItemKind, TaskStatus, ToolKind, ToolStatus, TranscriptItem};
-use oneiric_protocol::{ServerMessage, ThreadId, WireCommand, WireThreadStatus};
+use oneiric_protocol::transcript::{
+    WireApprovalOutcome, WireEntry, WireStreaming, WireToolKind, WireToolStatus, WireTurn,
+    WireTurnOutcome,
+};
+use oneiric_protocol::{
+    ServerMessage, ThreadId, WireApprovalDecision, WireCommand, WireThread, WireThreadStatus,
+};
 use oneiric_server::test_support::{FakeClaude, Recorded, TestDaemon};
 
 const VERSION: &str = "2.1.352";
@@ -127,4 +133,192 @@ async fn a_turns_reply_tool_calls_and_subagent_are_kept_in_the_log() {
             .any(|i| i.parent.as_deref() == Some(call.id.as_str())
                 && matches!(&i.kind, ItemKind::ToolCall(c) if c.kind == ToolKind::Search))
     );
+}
+
+/// Follow thread `id`'s transcript and wait for its newest page.
+async fn watch(client: &mut Client<()>, id: ThreadId) -> (u64, Vec<WireTurn>) {
+    client.watch_transcript(Some(id)).await.unwrap();
+    let wait = async {
+        loop {
+            if let Incoming::Message(ServerMessage::TranscriptPage {
+                thread_id,
+                before: None,
+                seq,
+                turns,
+                ..
+            }) = client.next_message().await.unwrap()
+                && thread_id == id
+            {
+                return (seq, turns);
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap_or_else(|_| panic!("the page never came"))
+}
+
+#[tokio::test]
+async fn a_watched_thread_gets_its_turns_as_a_page() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "plain-turn", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    run_turn(&mut client, id, "Reply with exactly the word: hello").await;
+
+    let (_, turns) = watch(&mut client, id).await;
+    assert_eq!(turns.len(), 1);
+    let turn = &turns[0];
+    assert_eq!(
+        turn.header.prompt.as_deref(),
+        Some("Reply with exactly the word: hello")
+    );
+    assert_eq!(
+        turn.entries,
+        [WireEntry::Text {
+            text: "hello".into()
+        }]
+    );
+    let ending = turn.header.ending.as_ref().unwrap();
+    assert_eq!(ending.outcome, WireTurnOutcome::Completed);
+    assert_eq!(ending.usage.unwrap().output_tokens, 4);
+}
+
+#[tokio::test]
+async fn a_running_turn_streams_then_changes_in_place() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "plain-turn", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    let (page_seq, turns) = watch(&mut client, id).await;
+    assert!(turns.is_empty());
+
+    let command = WireCommand::SendMessage {
+        thread_id: id,
+        text: "hi".into(),
+    };
+    client.send_command(command, ()).await.unwrap();
+    let mut streamed = Vec::new();
+    let mut entries = Vec::new();
+    let wait = async {
+        loop {
+            match client.next_message().await.unwrap() {
+                Incoming::Message(ServerMessage::TranscriptStreaming {
+                    thread_id,
+                    streaming,
+                    ..
+                }) if thread_id == id => streamed.push(streaming),
+                Incoming::Message(ServerMessage::TranscriptChanged {
+                    thread_id,
+                    seq,
+                    change,
+                }) if thread_id == id => {
+                    assert!(seq > page_seq);
+                    if let Some(at) = change.entry {
+                        entries.push((at.index, at.entry));
+                    }
+                    if change.turn.ending.is_some() {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap_or_else(|_| panic!("the turn never ended"));
+    assert_eq!(
+        streamed,
+        [
+            Some(WireStreaming {
+                thinking: false,
+                text: "hello".into()
+            }),
+            None
+        ]
+    );
+    assert_eq!(
+        entries,
+        [(
+            0,
+            WireEntry::Text {
+                text: "hello".into()
+            }
+        )]
+    );
+}
+
+async fn until_asked(client: &mut Client<()>, id: ThreadId) -> WireThread {
+    let wait = async {
+        loop {
+            if let Incoming::Message(ServerMessage::ThreadUpserted { thread, .. }) =
+                client.next_message().await.unwrap()
+                && thread.thread_id == id
+                && thread.status == WireThreadStatus::NeedsApproval
+            {
+                return thread;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap_or_else(|_| panic!("thread {id:?} never needed approval"))
+}
+
+#[tokio::test]
+async fn a_denied_approval_shows_as_answered_and_its_tool_as_denied() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "tool-denied", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    let command = WireCommand::SendMessage {
+        thread_id: id,
+        text: "Use the Edit tool".into(),
+    };
+    assert_eq!(send(&mut client, command).await, Reply::Accepted);
+    let row = until_asked(&mut client, id).await;
+    let request_id = row.approvals[0].request_id.clone();
+    let deny = WireCommand::ResolveApproval {
+        thread_id: id,
+        request_id: request_id.clone(),
+        decision: WireApprovalDecision::Deny,
+    };
+    assert_eq!(send(&mut client, deny).await, Reply::Accepted);
+    let ended = async {
+        loop {
+            if let Incoming::Message(ServerMessage::ThreadUpserted { thread, .. }) =
+                client.next_message().await.unwrap()
+                && thread.thread_id == id
+                && thread.status == WireThreadStatus::Idle
+            {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), ended)
+        .await
+        .unwrap();
+
+    let (_, turns) = watch(&mut client, id).await;
+    let entries = &turns[0].entries;
+    assert!(entries.iter().any(|entry| matches!(
+        entry,
+        WireEntry::Tool(call) if call.tool_kind == WireToolKind::Edit
+            && call.target == "README.md"
+            && call.status == Some(WireToolStatus::Denied)
+    )));
+    assert!(entries.contains(&WireEntry::Approval {
+        request_id,
+        tool: "Edit".into(),
+        subject: row.approvals[0].subject.clone(),
+        outcome: Some(WireApprovalOutcome::Denied),
+    }));
+    assert!(entries.contains(&WireEntry::Thinking {
+        text: None,
+        duration_ms: entries.iter().find_map(|e| match e {
+            WireEntry::Thinking { duration_ms, .. } => *duration_ms,
+            _ => None,
+        }),
+    }));
 }
