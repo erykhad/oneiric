@@ -3,34 +3,46 @@
 //!
 //! 1. [`oneiric_core::decide`] turns the command into events (no IO),
 //! 2. the store commits them in one transaction,
-//! 3. the projection applies them and subscribers are notified.
+//! 3. the projection applies them and subscribers are notified,
+//! 4. the effects the decision asked for, committed in the same
+//!    transaction (the outbox), start ([`Executor`]).
 //!
-//! Side effects (provider turns, git, terminals) will run from an outbox after
-//! commit and feed their results back as commands; they never run inside a
-//! decision or a transaction.
+//! Effects (provider turns, git, terminals) never run inside a decision or
+//! a transaction. What they find out comes back as commands, decided and
+//! committed like any other; an effect's result is committed in the same
+//! transaction that takes it out of the outbox. Effects a previous run left
+//! unfinished are reported interrupted when the engine starts, and a
+//! stopping engine tells running effects and waits a grace period for
+//! their results (ADR 0009).
 //!
-//! The actor runs on a dedicated OS thread because SQLite calls block.
+//! The actor runs on a dedicated OS thread because SQLite calls block; the
+//! effects run on the runtime that started the engine.
 //!
 //! Clients see the projection through a resume stream
 //! ([`EngineHandle::open_stream`]): a snapshot of every project and thread,
 //! then each one as it changes. It decides where each client starts and
 //! sends each change once.
 //!
-//! Modules: `actor` is the engine thread, `history` remembers where in
-//! the log each row last changed, `resume` turns that into each client's
-//! stream, and `clock` is where time comes from.
+//! Modules: `actor` is the engine thread, `effects` runs effects,
+//! `history` remembers where in the log each row last changed, `resume`
+//! turns that into each client's stream, and `clock` is where time comes
+//! from.
 
 mod actor;
 mod clock;
+mod effects;
 mod history;
 mod resume;
 
 pub use clock::{Clock, SystemClock};
+pub use effects::{EffectContext, EffectFuture, Executor, NoExecutor};
 pub use resume::{Change, Opened, ResumeStream};
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use actor::{Actor, CaughtUp, Request};
+use effects::Worker;
 use oneiric_core::{Command, DecideError, Event};
 use oneiric_store::{Store, StoreError};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -43,6 +55,18 @@ pub enum EngineError {
     Store(#[from] StoreError),
     #[error("engine has stopped")]
     Stopped,
+}
+
+/// Why the engine did not start.
+#[derive(Debug, thiserror::Error)]
+pub enum SpawnError {
+    #[error("could not load the event log: {0}")]
+    Load(#[from] StoreError),
+    #[error("the engine must be started from inside a Tokio runtime, which runs its effects")]
+    NoRuntime,
+    /// The engine thread, or the runtime it runs on, could not be built.
+    #[error("could not start the engine thread or its runtime: {0}")]
+    Thread(std::io::Error),
 }
 
 /// An event with its position in the log.
@@ -81,6 +105,23 @@ impl EngineHandle {
         self.call(Request::LatestSeq { reply }, rx).await?
     }
 
+    /// Stop the engine, even while other handles remain: tell running
+    /// effects, commit what they send for up to the grace period, then
+    /// close the store. Resolves once the engine has stopped; requests sent
+    /// after it fail with [`EngineError::Stopped`]. Dropping every handle
+    /// stops the engine the same way, without waiting for it.
+    pub async fn shutdown(&self) {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .requests
+            .send(Request::Shutdown { reply })
+            .await
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+    }
+
     /// Each project and thread as it changes, from this call on.
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Change> {
         self.changes.subscribe()
@@ -95,29 +136,63 @@ impl EngineHandle {
     }
 }
 
-/// How many live changes a stream may fall behind before it catches up
-/// from the store instead.
-const LIVE_CAPACITY: usize = 1_024;
-
-/// Start the engine thread. It stops when every handle is dropped.
-pub fn spawn(store: Store, clock: impl Clock) -> Result<EngineHandle, EngineError> {
-    spawn_with_capacity(store, clock, LIVE_CAPACITY)
+/// How the engine is tuned; tests shorten what would make them slow.
+struct Config {
+    /// How many live changes a stream may fall behind before it catches
+    /// up from the store instead.
+    live_capacity: usize,
+    /// How long a stopping engine waits for its effects' results: an
+    /// agent asked to stop gets 5 s to end its turn and 5 s more to exit
+    /// before it is killed.
+    grace: Duration,
 }
 
-fn spawn_with_capacity(
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            live_capacity: 1_024,
+            grace: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Start the engine thread, with `executor` running the effects decisions
+/// ask for. Call it from inside a Tokio runtime: the effects run there.
+/// It stops when every handle is dropped or on
+/// [`EngineHandle::shutdown`].
+pub fn spawn(
     store: Store,
     clock: impl Clock,
-    live_capacity: usize,
-) -> Result<EngineHandle, EngineError> {
+    executor: impl Executor,
+) -> Result<EngineHandle, SpawnError> {
+    spawn_with(store, clock, Arc::new(executor), Config::default())
+}
+
+fn spawn_with(
+    store: Store,
+    clock: impl Clock,
+    executor: Arc<dyn Executor>,
+    config: Config,
+) -> Result<EngineHandle, SpawnError> {
+    let effects_runtime =
+        tokio::runtime::Handle::try_current().map_err(|_| SpawnError::NoRuntime)?;
+    // The engine thread's own: it waits for requests and effects, and
+    // blocks on SQLite, which the daemon's runtime must never do.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .map_err(SpawnError::Thread)?;
     let log_id: Arc<str> = store.log_id().into();
-    let (changes, _) = broadcast::channel(live_capacity);
-    let actor = Actor::new(store, clock, changes.clone())?;
+    let (changes, _) = broadcast::channel(config.live_capacity);
+    let (internal, internal_rx) = mpsc::channel(256);
+    let worker = Worker::new(executor, effects_runtime, internal);
+    let actor = Actor::new(store, clock, changes.clone(), worker, config.grace)?;
     let (requests, rx) = mpsc::channel::<Request>(256);
 
     std::thread::Builder::new()
         .name("oneiric-engine".into())
-        .spawn(move || actor.run(rx))
-        .map_err(|_| EngineError::Stopped)?;
+        .spawn(move || runtime.block_on(actor.run(rx, internal_rx)))
+        .map_err(SpawnError::Thread)?;
 
     Ok(EngineHandle {
         requests,
@@ -141,7 +216,7 @@ mod tests {
     }
 
     fn engine() -> EngineHandle {
-        spawn(Store::open_in_memory().unwrap(), FixedClock).unwrap()
+        spawn(Store::open_in_memory().unwrap(), FixedClock, NoExecutor).unwrap()
     }
 
     #[tokio::test]

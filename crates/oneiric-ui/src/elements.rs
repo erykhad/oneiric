@@ -48,6 +48,9 @@ pub mod selector {
 
     pub const COMPOSER_INPUT: &str = "composer-input";
     pub const NEW_THREAD_BUTTON: &str = "new-thread-button";
+    /// The selected thread's composer, and the button that sends it.
+    pub const MESSAGE_INPUT: &str = "message-input";
+    pub const SEND_MESSAGE_BUTTON: &str = "send-message-button";
     pub const STATUS_LINE: &str = "status-line";
     /// The sidebar's empty state's button, on the first run: the same
     /// action as [`ADD_PROJECT_FOOTER_BUTTON`].
@@ -61,6 +64,8 @@ pub mod selector {
     /// Shows what is archived in the sidebar in place of the projects, or
     /// the projects again, from the sidebar's footer.
     pub const ARCHIVED_BUTTON: &str = "archived-button";
+    /// The Claude usage meter, at the end of the status bar.
+    pub const USAGE_METER: &str = "usage-meter";
     /// Shows or hides the right pane, at the end of the status bar.
     pub const RIGHT_PANEL_TOGGLE: &str = "right-panel-toggle";
     /// The right pane's full-screen button and its "More" menu, after its
@@ -122,6 +127,20 @@ pub mod selector {
     /// "No threads yet", under a project that has none.
     pub fn no_threads(group: Group) -> String {
         format!("no-threads-in-project-{}", group_id(group))
+    }
+
+    /// An approval card, and its Allow and Deny buttons, by the request
+    /// it answers.
+    pub fn approval(request_id: &str) -> String {
+        format!("approval-{request_id}")
+    }
+
+    pub fn allow_approval(request_id: &str) -> String {
+        format!("allow-approval-{request_id}")
+    }
+
+    pub fn deny_approval(request_id: &str) -> String {
+        format!("deny-approval-{request_id}")
     }
 
     pub fn new_thread_in(group: Group) -> String {

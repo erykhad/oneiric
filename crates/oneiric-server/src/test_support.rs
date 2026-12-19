@@ -2,7 +2,11 @@
 //! `test-support` feature: enable it only from `[dev-dependencies]` (or
 //! another crate's `test-support` feature), never in a shipped build. It
 //! wires the engine and the server as `oneiricd` does, with a settings
-//! file of its own in a temporary directory ([`TestDaemon::settings_file`]).
+//! file of its own in a temporary directory ([`TestDaemon::settings_file`]),
+//! and the plan usage read from a [`FakeUsage`], never from the real
+//! `claude`. By default it runs no effects; one started with
+//! [`TestDaemon::start_on_disk_with_claude`] runs turns on a fake `claude`
+//! that plays recordings ([`FakeClaude`]).
 
 // Tests may panic on setup failure; that is the point of a test helper.
 #![allow(clippy::expect_used)]
@@ -10,10 +14,15 @@
 #![allow(clippy::disallowed_types)]
 
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use oneiric_core::Timestamp;
-use oneiric_engine::Clock;
+use oneiric_engine::{Clock, EngineHandle, NoExecutor};
 use oneiric_protocol::settings::SettingOverride;
+pub use oneiric_provider_claude::testing::{FakeClaude, Recorded};
+use oneiric_provider_claude::{MonitorOptions, UsageFeed, UsageSource};
+pub use oneiric_provider_claude::{PlanUsage, PlanWindow, WindowStatus};
 use oneiric_settings::Watched;
 use oneiric_store::Store;
 use tokio::net::TcpListener;
@@ -26,6 +35,40 @@ pub struct FixedClock(pub Timestamp);
 impl Clock for FixedClock {
     fn now(&self) -> Timestamp {
         self.0
+    }
+}
+
+/// How often a test daemon reads a [`FakeUsage`] while a client watches:
+/// quickly, so a test sees a change without waiting minutes.
+pub const FAKE_USAGE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// The test daemon's time, in milliseconds since the Unix epoch: every
+/// event and every usage read is at this instant.
+const FIXED_NOW_MS: u64 = 1_000;
+
+/// Plan usage for a test daemon, in place of asking the real `claude`
+/// (which would use the person's own login). Clones share the value; the
+/// daemon reads it again every [`FAKE_USAGE_INTERVAL`] while watched.
+#[derive(Clone)]
+pub struct FakeUsage(Arc<Mutex<Result<PlanUsage, String>>>);
+
+impl FakeUsage {
+    pub fn new(usage: PlanUsage) -> Self {
+        Self(Arc::new(Mutex::new(Ok(usage))))
+    }
+
+    /// What the next reads give: the usage, or a failed read and why.
+    pub fn set(&self, next: Result<PlanUsage, String>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = next;
+    }
+}
+
+impl UsageSource for FakeUsage {
+    async fn probe(&self) -> Result<PlanUsage, String> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -45,11 +88,18 @@ pub struct TestDaemon {
     settings: Watched,
     /// What outranks the settings file, as `RUST_LOG` does in `oneiricd`.
     overrides: Vec<(String, SettingOverride)>,
+    /// What runs effects, kept across restarts; none without one.
+    executor: Option<crate::ClaudeExecutor>,
+    /// The plan usage; kept across restarts.
+    usage: UsageFeed,
 }
 
 struct Running {
     task: JoinHandle<()>,
     stop: Option<oneshot::Sender<()>>,
+    /// Stopped after the server, so the store is closed before the next
+    /// daemon opens it.
+    engine: Option<EngineHandle>,
 }
 
 impl TestDaemon {
@@ -62,6 +112,12 @@ impl TestDaemon {
         Self::start_overridden(store, Vec::new()).await
     }
 
+    /// An in-memory daemon whose plan usage is `usage`'s.
+    pub async fn start_with_usage(usage: FakeUsage) -> Self {
+        let store = Store::open_in_memory().expect("in-memory store");
+        Self::start_full(store, Vec::new(), usage).await
+    }
+
     /// An in-memory daemon where `overrides` outrank its settings file, as
     /// `RUST_LOG` outranks `log.level` in `oneiricd`.
     pub async fn start_with_overrides(overrides: Vec<(String, SettingOverride)>) -> Self {
@@ -69,7 +125,27 @@ impl TestDaemon {
         Self::start_overridden(store, overrides).await
     }
 
+    /// Without a usage of its own a daemon has no plan limits to show, as
+    /// for an API key.
     async fn start_overridden(store: Store, overrides: Vec<(String, SettingOverride)>) -> Self {
+        let usage = FakeUsage::new(PlanUsage::unavailable());
+        Self::start_full(store, overrides, usage).await
+    }
+
+    async fn start_full(
+        store: Store,
+        overrides: Vec<(String, SettingOverride)>,
+        usage: FakeUsage,
+    ) -> Self {
+        // A fixed clock, as for the engine: a read that finds what the last
+        // one found changes nothing, so clients hear only of real changes.
+        let usage = oneiric_provider_claude::monitor_usage(
+            usage,
+            MonitorOptions {
+                interval: FAKE_USAGE_INTERVAL,
+                now_ms: || FIXED_NOW_MS,
+            },
+        );
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
         let config = tempfile::tempdir().expect("temporary directory");
@@ -82,8 +158,16 @@ impl TestDaemon {
             config,
             settings,
             overrides,
+            executor: None,
+            usage,
         };
-        daemon.running = Running::serve(listener, store, daemon.daemon_settings());
+        daemon.running = Running::serve(
+            listener,
+            store,
+            daemon.daemon_settings(),
+            daemon.usage.clone(),
+            None,
+        );
         daemon
     }
 
@@ -103,6 +187,17 @@ impl TestDaemon {
         daemon
     }
 
+    /// A daemon on disk whose turns run on `claude`, a fake that plays
+    /// recordings (it keeps the options of every launch, so a test can see
+    /// what was resumed).
+    pub async fn start_on_disk_with_claude(claude: FakeClaude) -> Self {
+        let mut daemon = Self::start_on_disk().await;
+        daemon.executor = Some(crate::ClaudeExecutor::new(claude));
+        // Started again on the same log with the executor in place.
+        daemon.restart().await;
+        daemon
+    }
+
     pub fn url(&self) -> String {
         format!("ws://{}/ws", self.addr)
     }
@@ -111,6 +206,16 @@ impl TestDaemon {
     /// daemon follows changes to it, as `oneiricd` does.
     pub fn settings_file(&self) -> std::path::PathBuf {
         self.config.path().join(oneiric_settings::FILE_NAME)
+    }
+
+    /// Every event in an on-disk daemon's log, read beside it.
+    pub fn events(&self) -> Vec<oneiric_core::Event> {
+        let store = self.reopen(self.generation);
+        let latest = store.latest_seq().expect("latest seq");
+        let read = store
+            .read_after(0, usize::try_from(latest).expect("a small log"))
+            .expect("read the log");
+        read.into_iter().map(|stored| stored.event).collect()
     }
 
     /// Stop the daemon (closing every connection) and start it again on the
@@ -136,7 +241,13 @@ impl TestDaemon {
     async fn run_again(&mut self, store: Store) {
         self.running.stop().await;
         let listener = TcpListener::bind(self.addr).await.expect("bind again");
-        self.running = Running::serve(listener, store, self.daemon_settings());
+        self.running = Running::serve(
+            listener,
+            store,
+            self.daemon_settings(),
+            self.usage.clone(),
+            self.executor.clone(),
+        );
     }
 }
 
@@ -146,22 +257,35 @@ impl Running {
         Self {
             task: tokio::spawn(async {}),
             stop: None,
+            engine: None,
         }
     }
 
-    fn serve(listener: TcpListener, store: Store, settings: crate::DaemonSettings) -> Self {
-        let engine = oneiric_engine::spawn(store, FixedClock(Timestamp::from_millis(1_000)))
-            .expect("engine");
+    fn serve(
+        listener: TcpListener,
+        store: Store,
+        settings: crate::DaemonSettings,
+        usage: UsageFeed,
+        executor: Option<crate::ClaudeExecutor>,
+    ) -> Self {
+        let clock = FixedClock(Timestamp::from_millis(FIXED_NOW_MS));
+        let engine = match executor {
+            Some(executor) => oneiric_engine::spawn(store, clock, executor),
+            None => oneiric_engine::spawn(store, clock, NoExecutor),
+        }
+        .expect("engine");
         let (stop, stopped) = oneshot::channel::<()>();
+        let served = engine.clone();
         let task = tokio::spawn(async move {
             let shutdown = async move {
                 let _ = stopped.await;
             };
-            let _ = crate::serve_until(listener, engine, settings, shutdown).await;
+            let _ = crate::serve_until(listener, served, settings, usage, shutdown).await;
         });
         Self {
             task,
             stop: Some(stop),
+            engine: Some(engine),
         }
     }
 
@@ -170,6 +294,9 @@ impl Running {
             let _ = stop.send(());
         }
         let _ = (&mut self.task).await;
+        if let Some(engine) = self.engine.take() {
+            engine.shutdown().await;
+        }
     }
 }
 

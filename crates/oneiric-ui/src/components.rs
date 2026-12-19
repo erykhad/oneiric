@@ -17,10 +17,11 @@
 //!   bar (crust) or a pane's footer.
 //! - [`WindowCaptions`]: Windows' minimize, maximize and close buttons, as
 //!   a window that draws its own title bar shows them.
-//! - [`ListRow`]: a 30px sidebar row: a chevron (a project) or a nested
-//!   row's marker column (a thread), a label (or a field editing it), meta
-//!   and actions shown on hover, hover and selected fills, and a context
-//!   menu (gpui-component's [`ContextMenuExt`]).
+//! - [`ListRow`]: a 30px sidebar row: a marker column (a thread's agent
+//!   mark, a project's folder), a label (or a field editing it) with a chevron after it on
+//!   hover (a project), meta, actions (always or on hover), hover and
+//!   selected fills, and a context menu (gpui-component's
+//!   [`ContextMenuExt`]).
 //! - [`IconButton`]: a ghost square button with an icon, on or off when it
 //!   toggles a panel.
 //! - [`SendButton`]: the composer's send button: a dim fill while there is
@@ -29,10 +30,14 @@
 //! - [`Notice`]: a bordered block that says what is wrong (the daemon is
 //!   out of reach, a command did not go through).
 //! - [`AgentMark`]: the mark of the agent that runs a thread.
+//! - [`UsageIndicator`]: the status bar's Claude usage meter, with a
+//!   tooltip naming every limit (in `usage`, with its gallery sheet).
 //! - [`PanelTabs`]: a pane's tabs (the right pane's Changes and History).
 //! - [`EmptyState`]: an empty panel's muted line and next step, as Zed's.
 //! - [`PlaceholderRow`]: a list row that says the list part is empty.
 //! - [`ActionButton`]: a filled button with a label, an icon and keys.
+//! - [`Approval`]: the card that asks whether the agent may run a tool
+//!   call, with Deny and Allow (in `approval`, with its gallery sheet).
 //! - [`MenuTrigger`]: a button that opens a menu: a title-bar menu's name,
 //!   an icon, or the account's avatar.
 //!
@@ -57,6 +62,11 @@ use crate::theme::{
     StyledTypography as _, TextSize,
 };
 use crate::view_model::{AgentKind, Tone};
+
+pub mod approval;
+pub mod usage;
+pub use approval::Approval;
+pub use usage::UsageIndicator;
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
@@ -140,20 +150,23 @@ const CONTENT_HEADER_RIGHT: Pixels = px(8.);
 const STRIP_INSET: Pixels = px(6.);
 /// The gap between buttons in a bar.
 const BUTTON_GAP: Pixels = px(2.);
-/// A top-level row's insets and the gap after its chevron.
+/// A row's left inset (a nested row's too, so a thread's mark starts where
+/// its project's name does), a top-level row's right inset and the gap
+/// between its parts.
 const ROW_LEFT: Pixels = px(8.);
 const ROW_RIGHT: Pixels = px(6.);
 const ROW_GAP: Pixels = px(7.);
-/// A nested row's inset, the width of its marker column (where a thread's
-/// agent mark goes) and the gap after it: the marker sits under its
-/// project's name.
-const NESTED_LEFT: Pixels = px(26.);
+/// The gap between a row's label and the chevron after it: Zed's `gap_1`.
+const DISCLOSURE_GAP: Pixels = px(4.);
+/// A nested row's right inset, the width of the marker column (where a
+/// thread's agent mark or a project's folder goes) and the gap after it,
+/// on any row, so a project's name starts where its threads' titles do.
 const NESTED_RIGHT: Pixels = px(10.);
 const MARKER_WIDTH: Pixels = px(15.);
+const NESTED_GAP: Pixels = px(10.);
 /// A two-line row's padding over and under its lines (5 + 20 + 18 + 5 =
 /// [`RowHeight::Thread`]).
 const TWO_LINE_Y: Pixels = px(5.);
-const NESTED_GAP: Pixels = px(10.);
 /// A notice's margins, padding and dot.
 const NOTICE_GAP: Pixels = px(10.);
 const DOT: Pixels = px(6.);
@@ -724,12 +737,12 @@ impl RenderOnce for WindowCaptions {
     }
 }
 
-/// A sidebar row, [`ListRow::height`] tall and as wide as the sidebar: a
-/// leading icon (a project's chevron) or, for a nested row, an inset and a
-/// marker column (a thread's agent mark), its label, then meta and
-/// actions. With [`ListRow::detail`] it is two lines (give it
-/// [`RowHeight::Thread`]): the label over a quieter line (when, and what
-/// state). Filled on hover and when selected; square, as everything set into a pane is. Its [`Tag`]
+/// A sidebar row, [`ListRow::height`] tall and as wide as the sidebar:
+/// a marker column (a thread's agent mark, a project's folder), its label
+/// with, right after it, an icon shown on hover (a project's chevron, as
+/// Zed's threads sidebar has it), then meta and actions. With
+/// [`ListRow::detail`] it is two lines (give it [`RowHeight::Thread`]): the
+/// label over a quieter line (when, and what state). Filled on hover and when selected; square, as everything set into a pane is. Its [`Tag`]
 /// names it (the selector is also its element id) and, with
 /// [`ListRow::on_click`], the whole row is the click target. With
 /// [`ListRow::editor`] a field takes the label's place (a rename) and the
@@ -739,14 +752,16 @@ impl RenderOnce for WindowCaptions {
 pub struct ListRow {
     tag: Tag,
     height: RowHeight,
-    icon: Option<Icon>,
+    disclosure: Option<Icon>,
     nested: bool,
+    marker_column: bool,
     marker: Option<AnyElement>,
     detail: Option<AnyElement>,
     label: SharedString,
     emphasis: bool,
     editor: Option<AnyElement>,
     meta: Option<SharedString>,
+    end: Vec<AnyElement>,
     end_on_hover: Vec<AnyElement>,
     reserve_end: bool,
     selected: bool,
@@ -764,13 +779,15 @@ impl ListRow {
             label: tag.label.clone(),
             tag,
             height: RowHeight::Row,
-            icon: None,
+            disclosure: None,
             nested: false,
+            marker_column: false,
             marker: None,
             detail: None,
             emphasis: false,
             editor: None,
             meta: None,
+            end: Vec::new(),
             end_on_hover: Vec::new(),
             reserve_end: false,
             selected: false,
@@ -792,8 +809,10 @@ impl ListRow {
         self
     }
 
-    /// Keep the room a small hover action takes at the end, though the row
-    /// has none, so its meta lines up with rows that do.
+    /// Keep the room a small end action ([`ListRow::end`] or
+    /// [`ListRow::end_on_hover`]) takes, though the row has none, so its
+    /// meta lines up with rows that do: an archived project, which takes no
+    /// new threads, beside projects with their `+`.
     pub fn reserve_end(mut self) -> Self {
         self.reserve_end = true;
         self
@@ -815,23 +834,35 @@ impl ListRow {
         self
     }
 
-    /// The icon before the label: a chevron, [`IconSize::Small`], muted.
-    pub fn icon(mut self, icon: impl Into<Icon>) -> Self {
-        self.icon = Some(icon.into());
+    /// The disclosure icon right after the label, shown while the pointer
+    /// is over the row (and not while [`ListRow::editor`] is): a chevron,
+    /// [`IconSize::Small`], muted.
+    pub fn disclosure(mut self, icon: impl Into<Icon>) -> Self {
+        self.disclosure = Some(icon.into());
         self
     }
 
-    /// A row under another (a thread under its project): inset, with a
-    /// marker column for [`ListRow::marker`].
+    /// A row under another (a thread under its project): a marker column
+    /// for [`ListRow::marker`] where its project's name starts.
     pub fn nested(mut self) -> Self {
         self.nested = true;
         self
     }
 
-    /// What a nested row shows in its marker column, level with its label:
-    /// the agent's mark.
+    /// What the row shows in its marker column, level with its label: a
+    /// thread's agent mark, or a project's folder, which so sits over its
+    /// threads' marks.
     pub fn marker(mut self, marker: impl IntoElement) -> Self {
         self.marker = Some(marker.into_any_element());
+        self.marker_column = true;
+        self
+    }
+
+    /// The marker column with nothing in it, so the label lines up with
+    /// rows that have a marker: "No project" among projects with their
+    /// folder. A nested row has it anyway.
+    pub fn marker_column(mut self) -> Self {
+        self.marker_column = true;
         self
     }
 
@@ -845,6 +876,12 @@ impl ListRow {
     /// Text at the end, quiet: a count, or where an archived thread was.
     pub fn meta(mut self, meta: impl Into<SharedString>) -> Self {
         self.meta = Some(meta.into());
+        self
+    }
+
+    /// An action at the end, always shown: a project's new thread button.
+    pub fn end(mut self, element: impl IntoElement) -> Self {
+        self.end.push(element.into_any_element());
         self
     }
 
@@ -883,11 +920,33 @@ impl RenderOnce for ListRow {
         let label = match self.editor {
             Some(editor) => div().flex_1().min_w_0().child(editor),
             None => div()
-                .flex_1()
+                .when(self.disclosure.is_none(), |label| label.flex_1())
                 .min_w_0()
                 .truncate()
                 .when(self.emphasis, |label| label.font_weight(HEADING_WEIGHT))
                 .child(self.label),
+        };
+        // The disclosure right after the label's text, shown on hover, as Zed's
+        // project header shows its chevron; a field editing the label takes
+        // its room, so none then.
+        let label = match self.disclosure.filter(|_| !editing) {
+            Some(icon) => div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(DISCLOSURE_GAP)
+                .child(label)
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .text_color(muted)
+                        .opacity(0.)
+                        .group_hover(group.clone(), |style| style.opacity(1.))
+                        .child(icon.size(IconSize::Small.px())),
+                ),
+            None => label,
         };
         let two_lines = self.detail.is_some();
         // The label, with the detail under it on a two-line row.
@@ -924,7 +983,7 @@ impl RenderOnce for ListRow {
             })
             .map(|row| {
                 if self.nested {
-                    row.pl(NESTED_LEFT).pr(NESTED_RIGHT).gap(NESTED_GAP)
+                    row.pl(ROW_LEFT).pr(NESTED_RIGHT).gap(NESTED_GAP)
                 } else {
                     row.pl(ROW_LEFT).pr(ROW_RIGHT).gap(ROW_GAP)
                 }
@@ -932,11 +991,14 @@ impl RenderOnce for ListRow {
             .flex()
             .when(self.selected, |row| row.bg(selected))
             .when(!self.selected, |row| row.hover(|style| style.bg(hover)))
-            .when(self.nested, |row| {
+            .when(self.nested || self.marker_column, |row| {
                 row.child(
                     div()
                         .flex_none()
                         .w(MARKER_WIDTH)
+                        // A top row's parts are ROW_GAP apart; the column
+                        // is NESTED_GAP from the label on every row.
+                        .when(!self.nested, |column| column.mr(NESTED_GAP - ROW_GAP))
                         .h(TextSize::Ui.line_height())
                         .flex()
                         .items_center()
@@ -944,13 +1006,6 @@ impl RenderOnce for ListRow {
                         .children(self.marker),
                 )
             })
-            .children(self.icon.map(|icon| {
-                div()
-                    .flex_none()
-                    .flex()
-                    .text_color(muted)
-                    .child(icon.size(IconSize::Small.px()))
-            }))
             .child(label)
             .children(self.meta.map(|meta| {
                 div()
@@ -959,8 +1014,19 @@ impl RenderOnce for ListRow {
                     .text_color(colors.color(Color::Placeholder))
                     .child(meta)
             }))
-            .when(self.reserve_end && self.end_on_hover.is_empty(), |row| {
-                row.child(div().flex_none().w(ControlSize::Small.height()))
+            .when(
+                self.reserve_end && self.end.is_empty() && self.end_on_hover.is_empty(),
+                |row| row.child(div().flex_none().w(ControlSize::Small.height())),
+            )
+            .when(!self.end.is_empty(), |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(BUTTON_GAP)
+                        .children(self.end),
+                )
             })
             .when(!self.end_on_hover.is_empty(), |row| {
                 let actions = div()
@@ -1372,7 +1438,7 @@ impl RenderOnce for PlaceholderRow {
             .flex_none()
             .w_full()
             .h(RowHeight::Row.height())
-            .pl(NESTED_LEFT)
+            .pl(ROW_LEFT)
             .pr(NESTED_RIGHT)
             .flex()
             .items_center()
@@ -1419,6 +1485,7 @@ pub struct ActionButton {
     keys: Option<SharedString>,
     size: ControlSize,
     full_width: bool,
+    disabled: bool,
     on_click: Option<ClickHandler>,
 }
 
@@ -1432,8 +1499,16 @@ impl ActionButton {
             keys: None,
             size: ControlSize::Control,
             full_width: false,
+            disabled: false,
             on_click: None,
         }
+    }
+
+    /// Its label dimmed, as a disabled [`IconButton`]'s icon is, taking no
+    /// clicks.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
     }
 
     /// Nothing behind it until the pointer is over it.
@@ -1484,7 +1559,8 @@ impl RenderOnce for ActionButton {
                 colors.text_strong,
             )
         };
-        let handler = self.on_click;
+        let handler = self.on_click.filter(|_| !self.disabled);
+        let disabled = self.disabled;
         div()
             .id(ElementId::Name(self.tag.selector.clone()))
             .flex_none()
@@ -1501,8 +1577,12 @@ impl RenderOnce for ActionButton {
             .when_some(fill, |button, fill| button.bg(fill))
             .text_color(text)
             .typography(TextSize::Meta, cx)
-            .cursor_pointer()
-            .hover(move |style| style.bg(hover))
+            .when(disabled, |button| {
+                button.text_color(colors.color(Color::Disabled))
+            })
+            .when(!disabled, |button| {
+                button.cursor_pointer().hover(move |style| style.bg(hover))
+            })
             .on_click(move |event, window, cx| {
                 if let Some(handler) = &handler {
                     handler(event, window, cx);

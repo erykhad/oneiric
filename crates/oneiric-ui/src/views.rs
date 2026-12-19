@@ -33,10 +33,15 @@
 //!   deletes it, after a dialog that says what goes and what stays
 //!   ([`crate::view_model::DeletePrompt`]), as Del ([`Delete`]) does for
 //!   the selected thread.
-//! - Centre: the selected thread, or a draft of a new thread with the
-//!   composer that creates it, under no header (the title bar names it); a
-//!   notice at its top while the daemon is out of reach or a command did
-//!   not go through.
+//! - Centre: the selected thread, with the composer that sends it a
+//!   message at the bottom (no transcript yet) and, over it, a card for
+//!   each tool call its agent asks to run, with Deny and Allow
+//!   ([`crate::components::Approval`]), or a draft of a new thread with
+//!   the composer that creates it, under no header (the title bar names
+//!   it); a notice at its top while the daemon is out of reach or a
+//!   command did not go through. A thread's sidebar row says what it is
+//!   doing after its age (running, waiting for a usage limit, needing
+//!   approval), as the design's two-line rows do.
 //! - Right: Changes and History tabs ([`crate::view_model::RightTab`]),
 //!   each saying it has nothing yet, as Zed's empty panels do; after them,
 //!   a button that lets the pane fill the window and a "More" menu.
@@ -64,13 +69,17 @@ use gpui_component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_component::{
     Icon, IconName, Sizable as _, VirtualListScrollHandle, WindowExt as _, v_virtual_list,
 };
-use oneiric_protocol::{ProjectId, ThreadId, WireCommand, WireMachine, WireProject, WireThread};
+use oneiric_protocol::usage::WireUsage;
+use oneiric_protocol::{
+    ProjectId, ThreadId, WireApprovalDecision, WireCommand, WireMachine, WireProject, WireThread,
+};
 
 use self::settings::OpenSettings;
 use crate::clock::unix_now_ms;
 use crate::components::{
-    ActionButton, AgentMark, Bar, Dot, EmptyState, IconButton, ListRow, MenuTrigger, Notice, Pane,
-    PanelTabs, PlaceholderRow, SearchBox, SendButton, StatusBar, TitleBar, TriggerFace, key_text,
+    ActionButton, AgentMark, Approval, Bar, Dot, EmptyState, IconButton, ListRow, MenuTrigger,
+    Notice, Pane, PanelTabs, PlaceholderRow, SearchBox, SendButton, StatusBar, TitleBar,
+    TriggerFace, UsageIndicator, key_text,
 };
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
@@ -304,6 +313,9 @@ const ARCHIVED_LABEL: &str = "Archived";
 /// The account menu's item that opens the settings window.
 const SETTINGS_ITEM: &str = "Settings…";
 const COMPOSER_PLACEHOLDER: &str = "New thread title";
+/// The selected thread's composer's placeholder, as the design labels it.
+const MESSAGE_PLACEHOLDER: &str = "Message";
+const SEND_MESSAGE_LABEL: &str = "Send message";
 const ADD_PROJECT_LABEL: &str = "Add project";
 const SIDEBAR_EMPTY: &str = "No projects or threads yet";
 /// The menu item and palette command that add a project (they ask for a
@@ -397,6 +409,8 @@ const COMPOSER_HINT_HEIGHT: Pixels = px(20.);
 pub struct WorkspaceView {
     model: WorkspaceModel,
     composer: Entity<InputState>,
+    /// The selected thread's composer: what is typed there is a message.
+    message: Entity<InputState>,
     /// The field in the row being renamed; one rename at a time.
     rename: Entity<InputState>,
     /// Focused when a sidebar row is clicked, so F2 reaches the workspace.
@@ -407,7 +421,8 @@ pub struct WorkspaceView {
     /// Whether the sidebar's list was the archive when last drawn: when it
     /// switches, the list scrolls to the selection (or the top).
     sidebar_shows_archive: bool,
-    /// Redraws now and then, so the sidebar's ages stay true.
+    /// Redraws now and then, so the sidebar's ages and the usage meter's
+    /// countdowns stay true.
     _ticks: Task<()>,
     /// Which of the title bar's menus is open.
     menu_bar: MenuBar,
@@ -442,8 +457,17 @@ impl WorkspaceView {
     pub fn new(mut model: WorkspaceModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
         model.set_now(unix_now_ms());
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder(COMPOSER_PLACEHOLDER));
+        let message = cx.new(|cx| InputState::new(window, cx).placeholder(MESSAGE_PLACEHOLDER));
         let rename = cx.new(|cx| InputState::new(window, cx));
         let subscriptions = vec![
+            cx.subscribe_in(
+                &message,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.submit_message(window, cx),
+                    InputEvent::Change | InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                },
+            ),
             cx.subscribe_in(
                 &composer,
                 window,
@@ -471,6 +495,7 @@ impl WorkspaceView {
         Self {
             model,
             composer,
+            message,
             rename,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -553,6 +578,12 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// The plan usage the daemon sent, for the status bar's meter.
+    pub fn set_usage(&mut self, usage: WireUsage, cx: &mut Context<Self>) {
+        self.model.set_usage(Some(usage));
+        cx.notify();
+    }
+
     pub fn composer_text(&self, cx: &gpui::App) -> String {
         self.composer.read(cx).value().to_string()
     }
@@ -563,10 +594,21 @@ impl WorkspaceView {
             .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
-    /// Show what became of submission `id`. If a new thread did not go
-    /// through, its title goes back into the composer (unless the user has
-    /// typed since); if a rename did not, it opens again with the name
-    /// typed (unless another one is open).
+    /// What the selected thread's composer holds.
+    pub fn message_text(&self, cx: &gpui::App) -> String {
+        self.message.read(cx).value().to_string()
+    }
+
+    /// Put text in the selected thread's composer, as if typed.
+    pub fn set_message_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.message
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+    }
+
+    /// Show what became of submission `id`. If a new thread or a message
+    /// did not go through, its text goes back into its composer (unless
+    /// the user has typed there since); if a rename did not, it opens
+    /// again with the name typed (unless another one is open).
     pub fn command_outcome(
         &mut self,
         id: SubmissionId,
@@ -574,11 +616,16 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let composer = self.composer_text(cx);
+        let composer = if self.model.is_message(id) {
+            self.message_text(cx)
+        } else {
+            self.composer_text(cx)
+        };
         let restore = self.model.command_outcome(id, outcome, &composer);
         self.focus_opened(window, cx);
         match restore {
             Some(Restore::Composer(title)) => self.set_composer_text(&title, window, cx),
+            Some(Restore::Message(text)) => self.set_message_text(&text, window, cx),
             Some(Restore::Rename(name)) => self.edit_name(&name, window, cx),
             None => {}
         }
@@ -876,6 +923,32 @@ impl WorkspaceView {
         let title = self.composer_text(cx);
         if let Some((id, command)) = self.model.submit_create_thread(&title) {
             self.set_composer_text("", window, cx);
+            cx.emit(WorkspaceEvent::Submit { id, command });
+        }
+        cx.notify();
+    }
+
+    /// Emit the selected thread's composer's text as a message to it and
+    /// clear the composer; [`Self::command_outcome`] restores the text if
+    /// the daemon refuses it (a turn is running, say).
+    fn submit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.message_text(cx);
+        if let Some((id, command)) = self.model.submit_message(&text) {
+            self.set_message_text("", window, cx);
+            cx.emit(WorkspaceEvent::Submit { id, command });
+        }
+        cx.notify();
+    }
+
+    /// Emit the answer to the selected thread's approval `request_id`; its
+    /// card goes when the daemon's row says it no longer waits.
+    fn answer_approval(
+        &mut self,
+        request_id: &str,
+        decision: WireApprovalDecision,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((id, command)) = self.model.submit_approval(request_id, decision) {
             cx.emit(WorkspaceEvent::Submit { id, command });
         }
         cx.notify();
@@ -1183,11 +1256,52 @@ impl WorkspaceView {
         match self.model.center() {
             Center::Thread { .. } => Pane::new()
                 .body(div().children(notice))
-                .body(div().flex_1()),
+                .body(div().flex_1())
+                .body(
+                    // The design's composer, at the foot of the
+                    // conversation, as wide as the draft's, with what the
+                    // agent waits for an answer to over it.
+                    div()
+                        .flex_none()
+                        .flex()
+                        .justify_center()
+                        .px_6()
+                        .pb_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .max_w(COMPOSER_MAX_WIDTH)
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .children(self.render_approvals(cx))
+                                .child(self.render_composer(ComposerKind::Message, window, cx)),
+                        ),
+                ),
             Center::Draft { project, root } => Pane::new()
                 .body(div().children(notice))
                 .body(self.render_draft(project, root, window, cx)),
         }
+    }
+
+    /// The selected thread's approval cards, oldest first.
+    fn render_approvals(&self, cx: &mut Context<Self>) -> Vec<Approval> {
+        self.model
+            .approvals()
+            .into_iter()
+            .map(|card| {
+                let allow = card.request_id.clone();
+                let deny = card.request_id.clone();
+                Approval::new(card)
+                    .on_allow(cx.listener(move |this, _, _window, cx| {
+                        this.answer_approval(&allow, WireApprovalDecision::Allow, cx);
+                    }))
+                    .on_deny(cx.listener(move |this, _, _window, cx| {
+                        this.answer_approval(&deny, WireApprovalDecision::Deny, cx);
+                    }))
+            })
+            .collect()
     }
 
     /// A new thread, as the canvas's "new thread" screen has it: a heading
@@ -1248,7 +1362,7 @@ impl WorkspaceView {
                                 .child(div().typography(TextSize::Title, cx).child(DRAFT_HEADING))
                                 .child(place),
                         )
-                        .child(self.render_composer(window, cx)),
+                        .child(self.render_composer(ComposerKind::Draft, window, cx)),
                 ),
             )
     }
@@ -1311,7 +1425,10 @@ impl WorkspaceView {
 
     /// The window's status bar: while the sidebar is collapsed, the button
     /// that brings it back; what is wrong, in its tone, when anything is;
-    /// the button that shows or hides the right pane at its end.
+    /// the Claude usage meter, while there is usage to show; the button
+    /// that shows or hides the right pane at its end. The meter's
+    /// countdowns stay true because the view hands the model the time
+    /// every [`AGE_TICK`].
     fn render_status_bar(&self, cx: &mut Context<Self>) -> StatusBar {
         let expand = (!self.model.sidebar_open()).then(|| {
             IconButton::new(
@@ -1330,16 +1447,19 @@ impl WorkspaceView {
                 .child(Dot::new(banner.tone))
                 .child(div().min_w_0().truncate().child(banner.title))
         });
-        StatusBar::window()
-            .start(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .children(expand)
-                    .children(problem),
-            )
-            .end(self.right_panel_toggle(cx))
+        let bar = StatusBar::window().start(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .children(expand)
+                .children(problem),
+        );
+        let bar = match self.model.usage_meter() {
+            Some(meter) => bar.end(UsageIndicator::new(meter)),
+            None => bar,
+        };
+        bar.end(self.right_panel_toggle(cx))
     }
 
     /// Open the command palette over the window: the threads not archived
@@ -1448,32 +1568,57 @@ impl WorkspaceView {
     /// The composer: a raised box with the field over a toolbar that sends
     /// it, its edge in the accent while it has focus; under it, which key
     /// sends.
-    fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_composer(
+        &self,
+        kind: ComposerKind,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let colors = cx.colors();
-        let composer = self.composer.read(cx);
+        let (input, input_tag, send_tag) = match kind {
+            ComposerKind::Draft => (
+                &self.composer,
+                Tag::new(
+                    selector::COMPOSER_INPUT,
+                    Role::TextInput,
+                    COMPOSER_PLACEHOLDER,
+                ),
+                Tag::new(selector::NEW_THREAD_BUTTON, Role::Button, NEW_THREAD_LABEL),
+            ),
+            ComposerKind::Message => (
+                &self.message,
+                Tag::new(
+                    selector::MESSAGE_INPUT,
+                    Role::TextInput,
+                    MESSAGE_PLACEHOLDER,
+                ),
+                Tag::new(
+                    selector::SEND_MESSAGE_BUTTON,
+                    Role::Button,
+                    SEND_MESSAGE_LABEL,
+                ),
+            ),
+        };
+        let composer = input.read(cx);
         let ready = composer_ready(&composer.value());
         let focused = composer.focus_handle(cx).is_focused(window);
-        let send = SendButton::new(
-            Tag::new(selector::NEW_THREAD_BUTTON, Role::Button, NEW_THREAD_LABEL),
-            Icon::empty().path(SEND_ICON),
-        )
-        .ready(ready)
-        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
+        let send = SendButton::new(send_tag, Icon::empty().path(SEND_ICON))
+            .ready(ready)
+            .on_click(cx.listener(move |this, _, window, cx| match kind {
+                ComposerKind::Draft => this.submit(window, cx),
+                ComposerKind::Message => this.submit_message(window, cx),
+            }));
         let field = div()
             .px(COMPOSER_FIELD_X)
             .pt(COMPOSER_FIELD_TOP)
             .pb(COMPOSER_FIELD_BOTTOM)
             .child(
-                Input::new(&self.composer)
+                Input::new(input)
                     .appearance(false)
                     // Its text lines up with the box's inset.
                     .px_0()
                     .typography(TextSize::Prose, cx)
-                    .tagged(Tag::new(
-                        selector::COMPOSER_INPUT,
-                        Role::TextInput,
-                        COMPOSER_PLACEHOLDER,
-                    )),
+                    .tagged(input_tag),
             );
         let toolbar = div()
             .h(COMPOSER_TOOLBAR_HEIGHT)
@@ -1519,6 +1664,14 @@ impl WorkspaceView {
     }
 }
 
+/// Which of the two composers: the draft's, whose text is a new thread's
+/// title, or the selected thread's, whose text is a message to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposerKind {
+    Draft,
+    Message,
+}
+
 /// How tall a sidebar row is drawn, and measured by the virtual list: two
 /// lines for a thread ([`SidebarEntry::is_two_line`]), one otherwise.
 fn entry_height(entry: &SidebarEntry) -> RowHeight {
@@ -1530,13 +1683,13 @@ fn entry_height(entry: &SidebarEntry) -> RowHeight {
 }
 
 /// One sidebar row: "No threads yet" under a project with none, a project
-/// (click to show or hide its threads; `+`, on hover, to start a thread in
-/// it unless it is archived), a thread (click to show it, unarchiving it
-/// first if it is in the archive; on hover, buttons that rename and
-/// archive it, or, in the archive, one that deletes it). A project
-/// or thread renames and archives (or unarchives) from its context menu,
-/// and while it is being renamed shows the `rename` field in its label's
-/// place.
+/// (its folder, unless it is "No project", then its name, its chevron after
+/// the name on hover; click to show or hide its threads; `+`, always shown,
+/// to start a thread in it unless it is archived), a thread (click to show
+/// it, unarchiving it first if it is in the archive; on hover, buttons that
+/// rename and archive it, or, in the archive, one that deletes it). A project or thread renames
+/// and archives (or unarchives) from its context menu, and while it is
+/// being renamed shows the `rename` field in its label's place.
 fn sidebar_row(
     entry: SidebarEntry,
     rename: &Entity<InputState>,
@@ -1574,7 +1727,18 @@ fn sidebar_row(
             .on_click(cx.listener(move |this, _, window, cx| this.start_draft(group, window, cx)));
             let row = ListRow::new(Tag::new(selector::group_row(group), Role::ListItem, &name))
                 .height(height)
-                .icon(chevron(collapsed))
+                // A project's folder; "No project" is no folder, but its
+                // name lines up with theirs.
+                .map(|row| match group.project_id() {
+                    Some(_) => row.marker(
+                        Icon::empty()
+                            .path(FOLDER_ICON)
+                            .size(IconSize::XSmall.px())
+                            .text_color(cx.colors().color(Color::Muted)),
+                    ),
+                    None => row.marker_column(),
+                })
+                .disclosure(chevron(collapsed))
                 .emphasis()
                 .meta(thread_count.to_string())
                 // An archived project takes no new threads.
@@ -1582,7 +1746,7 @@ fn sidebar_row(
                     if archived {
                         row.reserve_end()
                     } else {
-                        row.end_on_hover(new_thread)
+                        row.end(new_thread)
                     }
                 })
                 .selected(drafting)
@@ -1608,17 +1772,26 @@ fn sidebar_row(
             title,
             agent,
             age,
+            status,
             selected,
             renaming,
             archived,
             meta,
         } => {
-            // When it was created, then, for an archived thread listed on
-            // its own, where it was.
+            // When it was created, what it is doing (in its tone), then,
+            // for an archived thread listed on its own, where it was.
+            let separator = cx.colors().separator;
             let detail = div()
                 .flex()
                 .gap_1p5()
                 .child(age)
+                .when_some(status, |detail, status| {
+                    detail.child(div().text_color(separator).child("·")).child(
+                        div()
+                            .text_color(cx.colors().tone(status.tone))
+                            .child(status.label),
+                    )
+                })
                 .when_some(meta, |detail, meta| {
                     detail
                         .child(div().text_color(cx.colors().separator).child("·"))
@@ -1788,10 +1961,14 @@ fn chevron(collapsed: bool) -> Icon {
 }
 
 /// The field that edits `name` in its row: borderless, in the row's own
-/// text size, so the name stays where it was.
+/// text size and one line tall, so the name stays where it was and a
+/// thread's second line stays under it.
 fn rename_field(rename: &Entity<InputState>, name: &str, cx: &gpui::App) -> impl IntoElement {
     Input::new(rename)
         .appearance(false)
+        // XSmall is gpui-component's one-line field: a line tall, no
+        // padding over or under it.
+        .xsmall()
         .px_0()
         .typography(TextSize::Ui, cx)
         .tagged(Tag::new(

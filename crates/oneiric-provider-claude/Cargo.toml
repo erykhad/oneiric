@@ -1,0 +1,31 @@
+[package]
+name = "oneiric-provider-claude"
+description = "The Claude adapter: finds the user's own claude, checks its version, and speaks stream-json and its control protocol."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dirs.workspace = true
+jiff.workspace = true
+oneiric-process.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[features]
+# A fake claude that plays recordings (testing::FakeClaude), for other
+# crates' tests. Enable it only from [dev-dependencies] or another crate's
+# test-support feature, never in a shipped build.
+test-support = []
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

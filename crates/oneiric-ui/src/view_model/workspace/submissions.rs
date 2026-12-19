@@ -1,6 +1,8 @@
 //! [`Submissions`]: the commands this window sent whose outcome has not
 //! arrived yet, each under the [`SubmissionId`] its outcome comes back with.
 
+use oneiric_protocol::ThreadId;
+
 use super::{Group, Target};
 use crate::view_model::SubmissionId;
 
@@ -11,6 +13,9 @@ pub(super) enum Pending {
     /// in the composer if it fails, and if it goes through the thread is
     /// opened in the draft's place, unless the draft was left.
     Thread { title: String, draft: Group },
+    /// A message to the selected thread: it goes back in the thread's
+    /// composer if it fails.
+    Message { text: String },
     /// A new project.
     Project,
     /// An archive or unarchive: nothing to put back.
@@ -19,6 +24,12 @@ pub(super) enum Pending {
     Delete,
     /// A rename: the name goes back into its row if it fails.
     Rename { target: Target, name: String },
+    /// An answer to a thread's approval: nothing to put back; its card's
+    /// buttons wait meanwhile.
+    Approval {
+        thread_id: ThreadId,
+        request_id: String,
+    },
 }
 
 /// Submissions in flight, and the id the next one gets. Ids start at 1 and
@@ -45,6 +56,22 @@ impl Submissions {
         self.next += 1;
         self.in_flight.push((id, pending));
         id
+    }
+
+    /// Whether submission `id`, in flight, is a message to a thread.
+    pub(super) fn is_message(&self, id: SubmissionId) -> bool {
+        self.in_flight
+            .iter()
+            .any(|(at, pending)| *at == id && matches!(pending, Pending::Message { .. }))
+    }
+
+    /// Whether an answer to thread `thread_id`'s approval `request_id` is
+    /// in flight.
+    pub(super) fn answering(&self, thread_id: ThreadId, request_id: &str) -> bool {
+        self.in_flight.iter().any(|(_, pending)| {
+            matches!(pending, Pending::Approval { thread_id: t, request_id: r }
+                if *t == thread_id && r == request_id)
+        })
     }
 
     /// The submission `id`, no longer in flight, if it was: each outcome

@@ -15,3 +15,8 @@ tracing.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# Writing an outbox row no build can read, and breaking appends.
+oneiric-store = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true

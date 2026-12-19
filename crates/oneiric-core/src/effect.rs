@@ -1,0 +1,100 @@
+//! What a decision asks the world to do: [`Effect`]s. They are data here;
+//! the engine commits them with the decision's events (the outbox) and
+//! runs them after the commit, and whatever they find out comes back as a
+//! [`Command`], decided like any other.
+
+use crate::{ApprovalDecision, Command, ThreadId, WorkingFolder};
+
+/// A side effect a decision asks for, committed with its events so it
+/// exists if and only if they do, and run after the commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// Run the thread's turn number `turn` on its provider, starting with
+    /// `text`. If the thread's provider process is running, the executor
+    /// hands it the message and this effect ends at once; if not, it
+    /// starts one in `folder` (resuming the provider session `resume`, if
+    /// any) and this effect owns it, reporting what it does (for this
+    /// turn and the next ones it is handed) until it stops: idle for a
+    /// while, exited, or the daemon stopping. Whether a process runs is
+    /// the executor's to know, not the log's, so one effect covers both.
+    RunTurn {
+        thread_id: ThreadId,
+        turn: u64,
+        text: String,
+        folder: WorkingFolder,
+        resume: Option<String>,
+    },
+    /// Give the thread's provider process the user's answer to its
+    /// approval `request_id`, asked during turn `turn`. The executor routes
+    /// it to the process that asked (as it routes a later turn's
+    /// message), which has held the request since; if that process is
+    /// gone, so is the request, and there is nothing to answer.
+    AnswerApproval {
+        thread_id: ThreadId,
+        turn: u64,
+        request_id: String,
+        decision: ApprovalDecision,
+    },
+}
+
+impl Effect {
+    /// The command that records this effect ending without its result:
+    /// the daemon stopped (or died) while it ran, or it could not run at
+    /// all. The engine decides it for every effect a previous run left
+    /// unfinished, so what happens next (giving up, or asking for the
+    /// effect again) is a decision, not a blind retry.
+    pub fn interrupted(&self) -> Command {
+        match self {
+            // The process it owned (whichever turn it was running by then)
+            // is gone, so the thread's running turn ends with it. It is
+            // not run again: the next message reopens the session.
+            Self::RunTurn { thread_id, .. } => Command::EndInterruptedTurn {
+                thread_id: *thread_id,
+            },
+            // An answer that never reached the provider leaves it waiting
+            // for one: after a restart the process is gone anyway, and if
+            // the executor failed to deliver it, the turn cannot go on.
+            Self::AnswerApproval { thread_id, .. } => Command::EndInterruptedTurn {
+                thread_id: *thread_id,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_interrupted_turn_ends_the_threads_running_turn() {
+        let run = Effect::RunTurn {
+            thread_id: ThreadId::new(2),
+            turn: 1,
+            text: "hi".into(),
+            folder: WorkingFolder::Home,
+            resume: None,
+        };
+        assert_eq!(
+            run.interrupted(),
+            Command::EndInterruptedTurn {
+                thread_id: ThreadId::new(2),
+            }
+        );
+    }
+
+    #[test]
+    fn an_answer_that_never_arrived_ends_the_turn_waiting_for_it() {
+        let answer = Effect::AnswerApproval {
+            thread_id: ThreadId::new(2),
+            turn: 1,
+            request_id: "r".into(),
+            decision: ApprovalDecision::Allow,
+        };
+        assert_eq!(
+            answer.interrupted(),
+            Command::EndInterruptedTurn {
+                thread_id: ThreadId::new(2),
+            }
+        );
+    }
+}

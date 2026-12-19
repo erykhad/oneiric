@@ -16,9 +16,13 @@ thiserror.workspace = true
 uuid.workspace = true
 
 [features]
-# Test-only helpers (writing a log a daemon cannot replay). Enabled by
-# other crates' dev-dependencies, never by a release build.
+# Test-only helpers (writing a log or an outbox row a daemon cannot read,
+# breaking appends). Enabled by other crates' dev-dependencies, never by a
+# release build.
 test-support = []
+
+[dev-dependencies]
+oneiric-store = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

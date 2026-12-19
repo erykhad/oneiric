@@ -3,11 +3,20 @@
 //! what existing databases hold, so every event is mapped to and from this
 //! format explicitly, and each variant's JSON is pinned by a test.
 //!
+//! Effects in the outbox are mapped the same way ([`encode_effect`],
+//! [`decode_effect`]). Adding an `Effect` variant bumps `SCHEMA_VERSION`:
+//! an older build cannot decode the new variant and would leave such a
+//! pending effect unreported, so it must refuse the database
+//! (`StoreError::NewerSchema`) and let the updater restore its snapshot.
+//!
 //! A change here is a migration: databases written by earlier builds must
 //! still read (or the schema version is bumped and the update path
 //! restores the snapshot instead of migrating down).
 
-use oneiric_core::{Event, ProjectId, ProjectRoot, ThreadId, Timestamp};
+use oneiric_core::{
+    ApprovalDecision, ApprovalOutcome, ApprovalRequest, Effect, Event, ProjectId, ProjectRoot,
+    ThreadId, Timestamp, TurnOutcome, TurnUsage, WorkingFolder,
+};
 use serde::{Deserialize, Serialize};
 
 /// An event as stored in the `payload` column.
@@ -61,6 +70,198 @@ enum Stored {
     ThreadDeleted {
         thread_id: u64,
     },
+    TurnStarted {
+        thread_id: u64,
+        turn: u64,
+        /// Absent when the provider began the turn itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        /// Milliseconds since the Unix epoch.
+        started_at: u64,
+    },
+    ProviderSessionStarted {
+        thread_id: u64,
+        session_id: String,
+    },
+    UsageLimitWaitStarted {
+        thread_id: u64,
+        turn: u64,
+        /// Milliseconds since the Unix epoch; absent when not known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at: Option<u64>,
+    },
+    UsageLimitWaitEnded {
+        thread_id: u64,
+        turn: u64,
+    },
+    ApprovalRequested {
+        thread_id: u64,
+        turn: u64,
+        request_id: String,
+        tool: String,
+        subject: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        /// Milliseconds since the Unix epoch.
+        requested_at: u64,
+    },
+    ApprovalResolved {
+        thread_id: u64,
+        turn: u64,
+        request_id: String,
+        outcome: StoredApprovalOutcome,
+    },
+    ToolCallDenied {
+        thread_id: u64,
+        turn: u64,
+        tool: String,
+        reason: String,
+    },
+    TurnEnded {
+        thread_id: u64,
+        turn: u64,
+        outcome: StoredOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<StoredUsage>,
+        /// Milliseconds since the Unix epoch.
+        ended_at: u64,
+    },
+}
+
+/// How a turn ended, as stored in `turn_ended`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum StoredOutcome {
+    Completed,
+    Interrupted,
+    UsageLimited {
+        /// Milliseconds since the Unix epoch; absent when not known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at: Option<u64>,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+/// How an approval ended, as stored in `approval_resolved`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredApprovalOutcome {
+    Allowed,
+    Denied,
+    Cancelled,
+}
+
+impl From<ApprovalOutcome> for StoredApprovalOutcome {
+    fn from(outcome: ApprovalOutcome) -> Self {
+        match outcome {
+            ApprovalOutcome::Allowed => Self::Allowed,
+            ApprovalOutcome::Denied => Self::Denied,
+            ApprovalOutcome::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+impl From<StoredApprovalOutcome> for ApprovalOutcome {
+    fn from(outcome: StoredApprovalOutcome) -> Self {
+        match outcome {
+            StoredApprovalOutcome::Allowed => Self::Allowed,
+            StoredApprovalOutcome::Denied => Self::Denied,
+            StoredApprovalOutcome::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+/// The user's answer, as stored in an `answer_approval` effect.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredDecision {
+    Allow,
+    Deny,
+}
+
+impl From<ApprovalDecision> for StoredDecision {
+    fn from(decision: ApprovalDecision) -> Self {
+        match decision {
+            ApprovalDecision::Allow => Self::Allow,
+            ApprovalDecision::Deny => Self::Deny,
+        }
+    }
+}
+
+impl From<StoredDecision> for ApprovalDecision {
+    fn from(decision: StoredDecision) -> Self {
+        match decision {
+            StoredDecision::Allow => Self::Allow,
+            StoredDecision::Deny => Self::Deny,
+        }
+    }
+}
+
+/// What a turn used, as stored in `turn_ended`.
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_creation_input_tokens: u64,
+    cache_read_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cost_micro_usd: Option<u64>,
+}
+
+impl From<&TurnOutcome> for StoredOutcome {
+    fn from(outcome: &TurnOutcome) -> Self {
+        match outcome {
+            TurnOutcome::Completed => Self::Completed,
+            TurnOutcome::Interrupted => Self::Interrupted,
+            TurnOutcome::UsageLimited { resets_at } => Self::UsageLimited {
+                resets_at: resets_at.map(Timestamp::as_millis),
+            },
+            TurnOutcome::Failed { message } => Self::Failed {
+                message: message.clone(),
+            },
+        }
+    }
+}
+
+impl From<StoredOutcome> for TurnOutcome {
+    fn from(outcome: StoredOutcome) -> Self {
+        match outcome {
+            StoredOutcome::Completed => Self::Completed,
+            StoredOutcome::Interrupted => Self::Interrupted,
+            StoredOutcome::UsageLimited { resets_at } => Self::UsageLimited {
+                resets_at: resets_at.map(Timestamp::from_millis),
+            },
+            StoredOutcome::Failed { message } => Self::Failed { message },
+        }
+    }
+}
+
+impl From<&TurnUsage> for StoredUsage {
+    fn from(usage: &TurnUsage) -> Self {
+        Self {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            cache_read_input_tokens: usage.cache_read_input_tokens,
+            cost_micro_usd: usage.cost_micro_usd,
+        }
+    }
+}
+
+impl From<StoredUsage> for TurnUsage {
+    fn from(usage: StoredUsage) -> Self {
+        Self {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            cache_read_input_tokens: usage.cache_read_input_tokens,
+            cost_micro_usd: usage.cost_micro_usd,
+        }
+    }
 }
 
 pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
@@ -120,6 +321,88 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
         },
         Event::ThreadDeleted { thread_id } => Stored::ThreadDeleted {
             thread_id: thread_id.get(),
+        },
+        Event::TurnStarted {
+            thread_id,
+            turn,
+            text,
+            started_at,
+        } => Stored::TurnStarted {
+            thread_id: thread_id.get(),
+            turn: *turn,
+            text: text.clone(),
+            started_at: started_at.as_millis(),
+        },
+        Event::ProviderSessionStarted {
+            thread_id,
+            session_id,
+        } => Stored::ProviderSessionStarted {
+            thread_id: thread_id.get(),
+            session_id: session_id.clone(),
+        },
+        Event::UsageLimitWaitStarted {
+            thread_id,
+            turn,
+            resets_at,
+        } => Stored::UsageLimitWaitStarted {
+            thread_id: thread_id.get(),
+            turn: *turn,
+            resets_at: resets_at.map(Timestamp::as_millis),
+        },
+        Event::UsageLimitWaitEnded { thread_id, turn } => Stored::UsageLimitWaitEnded {
+            thread_id: thread_id.get(),
+            turn: *turn,
+        },
+        Event::ApprovalRequested {
+            thread_id,
+            turn,
+            request,
+            requested_at,
+        } => Stored::ApprovalRequested {
+            thread_id: thread_id.get(),
+            turn: *turn,
+            request_id: request.request_id.clone(),
+            tool: request.tool.clone(),
+            subject: request.subject.clone(),
+            description: request.description.clone(),
+            requested_at: requested_at.as_millis(),
+        },
+        Event::ApprovalResolved {
+            thread_id,
+            turn,
+            request_id,
+            outcome,
+        } => Stored::ApprovalResolved {
+            thread_id: thread_id.get(),
+            turn: *turn,
+            request_id: request_id.clone(),
+            outcome: (*outcome).into(),
+        },
+        Event::ToolCallDenied {
+            thread_id,
+            turn,
+            tool,
+            reason,
+        } => Stored::ToolCallDenied {
+            thread_id: thread_id.get(),
+            turn: *turn,
+            tool: tool.clone(),
+            reason: reason.clone(),
+        },
+        Event::TurnEnded {
+            thread_id,
+            turn,
+            outcome,
+            reply,
+            usage,
+            ended_at,
+        } => Stored::TurnEnded {
+            thread_id: thread_id.get(),
+            turn: *turn,
+            outcome: outcome.into(),
+            reply: reply.clone(),
+            usage: usage.as_ref().map(StoredUsage::from),
+            ended_at: ended_at.as_millis(),
         },
     };
     serde_json::to_string(&stored)
@@ -182,6 +465,179 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
         },
         Stored::ThreadDeleted { thread_id } => Event::ThreadDeleted {
             thread_id: ThreadId::new(thread_id),
+        },
+        Stored::TurnStarted {
+            thread_id,
+            turn,
+            text,
+            started_at,
+        } => Event::TurnStarted {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+            text,
+            started_at: Timestamp::from_millis(started_at),
+        },
+        Stored::ProviderSessionStarted {
+            thread_id,
+            session_id,
+        } => Event::ProviderSessionStarted {
+            thread_id: ThreadId::new(thread_id),
+            session_id,
+        },
+        Stored::UsageLimitWaitStarted {
+            thread_id,
+            turn,
+            resets_at,
+        } => Event::UsageLimitWaitStarted {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+            resets_at: resets_at.map(Timestamp::from_millis),
+        },
+        Stored::UsageLimitWaitEnded { thread_id, turn } => Event::UsageLimitWaitEnded {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+        },
+        Stored::ApprovalRequested {
+            thread_id,
+            turn,
+            request_id,
+            tool,
+            subject,
+            description,
+            requested_at,
+        } => Event::ApprovalRequested {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+            request: ApprovalRequest {
+                request_id,
+                tool,
+                subject,
+                description,
+            },
+            requested_at: Timestamp::from_millis(requested_at),
+        },
+        Stored::ApprovalResolved {
+            thread_id,
+            turn,
+            request_id,
+            outcome,
+        } => Event::ApprovalResolved {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+            request_id,
+            outcome: outcome.into(),
+        },
+        Stored::ToolCallDenied {
+            thread_id,
+            turn,
+            tool,
+            reason,
+        } => Event::ToolCallDenied {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+            tool,
+            reason,
+        },
+        Stored::TurnEnded {
+            thread_id,
+            turn,
+            outcome,
+            reply,
+            usage,
+            ended_at,
+        } => Event::TurnEnded {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+            outcome: outcome.into(),
+            reply,
+            usage: usage.map(TurnUsage::from),
+            ended_at: Timestamp::from_millis(ended_at),
+        },
+    })
+}
+
+/// An effect as stored in the outbox's `payload` column.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum StoredEffect {
+    RunTurn {
+        thread_id: u64,
+        turn: u64,
+        text: String,
+        /// The project root it runs in; absent for the home folder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_root: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<String>,
+    },
+    AnswerApproval {
+        thread_id: u64,
+        turn: u64,
+        request_id: String,
+        decision: StoredDecision,
+    },
+}
+
+pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error> {
+    let stored = match effect {
+        Effect::RunTurn {
+            thread_id,
+            turn,
+            text,
+            folder,
+            resume,
+        } => StoredEffect::RunTurn {
+            thread_id: thread_id.get(),
+            turn: *turn,
+            text: text.clone(),
+            project_root: match folder {
+                WorkingFolder::Project(root) => Some(root.as_str().to_owned()),
+                WorkingFolder::Home => None,
+            },
+            resume: resume.clone(),
+        },
+        Effect::AnswerApproval {
+            thread_id,
+            turn,
+            request_id,
+            decision,
+        } => StoredEffect::AnswerApproval {
+            thread_id: thread_id.get(),
+            turn: *turn,
+            request_id: request_id.clone(),
+            decision: (*decision).into(),
+        },
+    };
+    serde_json::to_string(&stored)
+}
+
+pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> {
+    Ok(match serde_json::from_str(payload)? {
+        StoredEffect::RunTurn {
+            thread_id,
+            turn,
+            text,
+            project_root,
+            resume,
+        } => Effect::RunTurn {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+            text,
+            folder: project_root.map_or(WorkingFolder::Home, |root| {
+                WorkingFolder::Project(ProjectRoot::from_stored(root))
+            }),
+            resume,
+        },
+        StoredEffect::AnswerApproval {
+            thread_id,
+            turn,
+            request_id,
+            decision,
+        } => Effect::AnswerApproval {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+            request_id,
+            decision: decision.into(),
         },
     })
 }
@@ -273,6 +729,172 @@ mod tests {
                 },
                 r#"{"type":"thread_deleted","thread_id":3}"#,
             ),
+            (
+                Event::TurnStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    text: Some("Reply with: hello".into()),
+                    started_at: Timestamp::from_millis(2_000),
+                },
+                r#"{"type":"turn_started","thread_id":3,"turn":1,"text":"Reply with: hello","started_at":2000}"#,
+            ),
+            (
+                Event::TurnStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    text: None,
+                    started_at: Timestamp::from_millis(2_000),
+                },
+                r#"{"type":"turn_started","thread_id":3,"turn":2,"started_at":2000}"#,
+            ),
+            (
+                Event::ProviderSessionStarted {
+                    thread_id: ThreadId::new(3),
+                    session_id: "0f8c".into(),
+                },
+                r#"{"type":"provider_session_started","thread_id":3,"session_id":"0f8c"}"#,
+            ),
+            (
+                Event::UsageLimitWaitStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    resets_at: Some(Timestamp::from_millis(946_684_800_000)),
+                },
+                r#"{"type":"usage_limit_wait_started","thread_id":3,"turn":1,"resets_at":946684800000}"#,
+            ),
+            (
+                Event::UsageLimitWaitStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    resets_at: None,
+                },
+                r#"{"type":"usage_limit_wait_started","thread_id":3,"turn":1}"#,
+            ),
+            (
+                Event::UsageLimitWaitEnded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                },
+                r#"{"type":"usage_limit_wait_ended","thread_id":3,"turn":1}"#,
+            ),
+            (
+                Event::ApprovalRequested {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request: ApprovalRequest {
+                        request_id: "r-7".into(),
+                        tool: "Bash".into(),
+                        subject: "cargo test".into(),
+                        description: Some("Run the tests".into()),
+                    },
+                    requested_at: Timestamp::from_millis(2_500),
+                },
+                r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"r-7","tool":"Bash","subject":"cargo test","description":"Run the tests","requested_at":2500}"#,
+            ),
+            (
+                Event::ApprovalRequested {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request: ApprovalRequest {
+                        request_id: "r-8".into(),
+                        tool: "Write".into(),
+                        subject: "C:\\work\\a.txt".into(),
+                        description: None,
+                    },
+                    requested_at: Timestamp::from_millis(2_500),
+                },
+                r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"r-8","tool":"Write","subject":"C:\\work\\a.txt","requested_at":2500}"#,
+            ),
+            (
+                Event::ApprovalResolved {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "r-7".into(),
+                    outcome: ApprovalOutcome::Allowed,
+                },
+                r#"{"type":"approval_resolved","thread_id":3,"turn":1,"request_id":"r-7","outcome":"allowed"}"#,
+            ),
+            (
+                Event::ApprovalResolved {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "r-7".into(),
+                    outcome: ApprovalOutcome::Denied,
+                },
+                r#"{"type":"approval_resolved","thread_id":3,"turn":1,"request_id":"r-7","outcome":"denied"}"#,
+            ),
+            (
+                Event::ApprovalResolved {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "r-8".into(),
+                    outcome: ApprovalOutcome::Cancelled,
+                },
+                r#"{"type":"approval_resolved","thread_id":3,"turn":1,"request_id":"r-8","outcome":"cancelled"}"#,
+            ),
+            (
+                Event::ToolCallDenied {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    tool: "Edit".into(),
+                    reason: "no approvals yet".into(),
+                },
+                r#"{"type":"tool_call_denied","thread_id":3,"turn":1,"tool":"Edit","reason":"no approvals yet"}"#,
+            ),
+            (
+                Event::TurnEnded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    outcome: TurnOutcome::Completed,
+                    reply: Some("hello".into()),
+                    usage: Some(TurnUsage {
+                        input_tokens: 2,
+                        output_tokens: 4,
+                        cache_creation_input_tokens: 19_223,
+                        cache_read_input_tokens: 7,
+                        cost_micro_usd: Some(3_847),
+                    }),
+                    ended_at: Timestamp::from_millis(3_000),
+                },
+                r#"{"type":"turn_ended","thread_id":3,"turn":1,"outcome":{"kind":"completed"},"reply":"hello","usage":{"input_tokens":2,"output_tokens":4,"cache_creation_input_tokens":19223,"cache_read_input_tokens":7,"cost_micro_usd":3847},"ended_at":3000}"#,
+            ),
+            (
+                Event::TurnEnded {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    outcome: TurnOutcome::Interrupted,
+                    reply: None,
+                    usage: None,
+                    ended_at: Timestamp::from_millis(3_000),
+                },
+                r#"{"type":"turn_ended","thread_id":3,"turn":2,"outcome":{"kind":"interrupted"},"ended_at":3000}"#,
+            ),
+            (
+                Event::TurnEnded {
+                    thread_id: ThreadId::new(3),
+                    turn: 3,
+                    outcome: TurnOutcome::UsageLimited {
+                        resets_at: Some(Timestamp::from_millis(946_684_800_000)),
+                    },
+                    reply: Some("You've hit your session limit".into()),
+                    usage: Some(TurnUsage::default()),
+                    ended_at: Timestamp::from_millis(3_000),
+                },
+                r#"{"type":"turn_ended","thread_id":3,"turn":3,"outcome":{"kind":"usage_limited","resets_at":946684800000},"reply":"You've hit your session limit","usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"ended_at":3000}"#,
+            ),
+            (
+                Event::TurnEnded {
+                    thread_id: ThreadId::new(3),
+                    turn: 4,
+                    outcome: TurnOutcome::Failed {
+                        message: "claude exited".into(),
+                    },
+                    reply: None,
+                    usage: None,
+                    ended_at: Timestamp::from_millis(3_000),
+                },
+                r#"{"type":"turn_ended","thread_id":3,"turn":4,"outcome":{"kind":"failed","message":"claude exited"},"ended_at":3000}"#,
+            ),
         ]
     }
 
@@ -299,9 +921,82 @@ mod tests {
                 | Event::ThreadArchived { .. }
                 | Event::ThreadUnarchived { .. }
                 | Event::ProjectDeleted { .. }
-                | Event::ThreadDeleted { .. } => {}
+                | Event::ThreadDeleted { .. }
+                | Event::TurnStarted { .. }
+                | Event::ProviderSessionStarted { .. }
+                | Event::UsageLimitWaitStarted { .. }
+                | Event::UsageLimitWaitEnded { .. }
+                | Event::ApprovalRequested { .. }
+                | Event::ApprovalResolved { .. }
+                | Event::ToolCallDenied { .. }
+                | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 11);
+        assert_eq!(pinned().len(), 27);
+    }
+
+    /// Every effect variant and exactly the JSON it is stored as, as
+    /// [`pinned`] is for events. A failure here means pending effects in
+    /// existing databases would no longer read.
+    #[test]
+    fn every_effect_is_stored_as_pinned() {
+        let pinned = [
+            (
+                Effect::RunTurn {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    text: "Reply with: hello".into(),
+                    folder: WorkingFolder::Project(ProjectRoot::from_stored(
+                        "C:\\work\\app".into(),
+                    )),
+                    resume: Some("0f8c".into()),
+                },
+                r#"{"type":"run_turn","thread_id":3,"turn":2,"text":"Reply with: hello","project_root":"C:\\work\\app","resume":"0f8c"}"#,
+            ),
+            (
+                Effect::RunTurn {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    text: "hi".into(),
+                    folder: WorkingFolder::Home,
+                    resume: None,
+                },
+                r#"{"type":"run_turn","thread_id":3,"turn":1,"text":"hi"}"#,
+            ),
+            (
+                Effect::AnswerApproval {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "r-7".into(),
+                    decision: ApprovalDecision::Allow,
+                },
+                r#"{"type":"answer_approval","thread_id":3,"turn":1,"request_id":"r-7","decision":"allow"}"#,
+            ),
+            (
+                Effect::AnswerApproval {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "r-7".into(),
+                    decision: ApprovalDecision::Deny,
+                },
+                r#"{"type":"answer_approval","thread_id":3,"turn":1,"request_id":"r-7","decision":"deny"}"#,
+            ),
+        ];
+        for (effect, json) in pinned {
+            // A new variant fails to compile here: pin its format, and bump
+            // SCHEMA_VERSION so older builds refuse a log that holds it.
+            match effect {
+                Effect::RunTurn { .. } | Effect::AnswerApproval { .. } => {}
+            }
+            assert_eq!(encode_effect(&effect).unwrap(), json);
+            assert_eq!(decode_effect(json).unwrap(), effect);
+        }
+    }
+
+    /// The probe effect of schema 2's test builds never reached a real
+    /// database; a row like it is unreadable, not misread.
+    #[test]
+    fn an_unknown_effect_does_not_decode() {
+        assert!(decode_effect(r#"{"type":"probe","thread_id":3}"#).is_err());
     }
 }

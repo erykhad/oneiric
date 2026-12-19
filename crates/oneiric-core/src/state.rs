@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::{Event, ProjectId, ProjectRoot, ThreadId, Timestamp};
+use crate::{
+    CurrentTurn, Event, PendingApproval, ProjectId, ProjectRoot, ThreadId, ThreadStatus, Timestamp,
+};
 
 /// Projection of all projects and threads, rebuilt by folding events.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -37,6 +39,30 @@ pub struct Thread {
     pub created_at: Timestamp,
     /// When it was archived; `None` while it is not.
     pub archived_at: Option<Timestamp>,
+    /// How many turns it has started; the next is number `turns + 1`.
+    pub turns: u64,
+    /// The turn running now, if any.
+    pub turn: Option<CurrentTurn>,
+    /// The provider session its next provider process resumes, once one
+    /// is known.
+    pub provider_session: Option<String>,
+}
+
+impl Thread {
+    /// What it is doing, from its current turn.
+    pub fn status(&self) -> ThreadStatus {
+        match &self.turn {
+            None => ThreadStatus::Idle,
+            Some(current) if !current.approvals.is_empty() => ThreadStatus::NeedsApproval,
+            Some(CurrentTurn {
+                waiting: Some(resets_at),
+                ..
+            }) => ThreadStatus::WaitingForUsageLimit {
+                resets_at: *resets_at,
+            },
+            Some(_) => ThreadStatus::Running,
+        }
+    }
 }
 
 impl State {
@@ -80,6 +106,9 @@ impl State {
                         title: title.clone(),
                         created_at: *created_at,
                         archived_at: None,
+                        turns: 0,
+                        turn: None,
+                        provider_session: None,
                     },
                 );
             }
@@ -120,7 +149,91 @@ impl State {
             Event::ThreadDeleted { thread_id } => {
                 self.threads.remove(thread_id);
             }
+            Event::TurnStarted {
+                thread_id,
+                turn,
+                started_at,
+                ..
+            } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.turns = thread.turns.max(*turn);
+                    thread.turn = Some(CurrentTurn {
+                        turn: *turn,
+                        started_at: *started_at,
+                        waiting: None,
+                        approvals: Vec::new(),
+                    });
+                }
+            }
+            Event::ProviderSessionStarted {
+                thread_id,
+                session_id,
+            } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.provider_session = Some(session_id.clone());
+                }
+            }
+            Event::UsageLimitWaitStarted {
+                thread_id,
+                turn,
+                resets_at,
+            } => {
+                if let Some(current) = self.current_turn_mut(*thread_id, *turn) {
+                    current.waiting = Some(*resets_at);
+                }
+            }
+            Event::UsageLimitWaitEnded { thread_id, turn } => {
+                if let Some(current) = self.current_turn_mut(*thread_id, *turn) {
+                    current.waiting = None;
+                }
+            }
+            Event::ApprovalRequested {
+                thread_id,
+                turn,
+                request,
+                requested_at,
+            } => {
+                if let Some(current) = self.current_turn_mut(*thread_id, *turn) {
+                    current.approvals.push(PendingApproval {
+                        request: request.clone(),
+                        requested_at: *requested_at,
+                    });
+                }
+            }
+            Event::ApprovalResolved {
+                thread_id,
+                turn,
+                request_id,
+                ..
+            } => {
+                if let Some(current) = self.current_turn_mut(*thread_id, *turn) {
+                    current
+                        .approvals
+                        .retain(|pending| pending.request.request_id != *request_id);
+                }
+            }
+            // Recorded for the thread's history; nothing in the projection
+            // depends on it.
+            Event::ToolCallDenied { .. } => {}
+            Event::TurnEnded {
+                thread_id, turn, ..
+            } => {
+                if let Some(thread) = self.threads.get_mut(thread_id)
+                    && thread.turn.as_ref().is_some_and(|t| t.turn == *turn)
+                {
+                    thread.turn = None;
+                }
+            }
         }
+    }
+
+    /// Thread `thread_id`'s running turn, if it is number `turn`.
+    fn current_turn_mut(&mut self, thread_id: ThreadId, turn: u64) -> Option<&mut CurrentTurn> {
+        self.threads
+            .get_mut(&thread_id)?
+            .turn
+            .as_mut()
+            .filter(|current| current.turn == turn)
     }
 
     /// The id the next project gets: after every project ever created, so

@@ -17,6 +17,21 @@ expression: json_schema()
         "minimum": 0,
         "type": "integer"
       },
+      "WireApprovalDecision": {
+        "description": "The answer to an approval.",
+        "oneOf": [
+          {
+            "const": "allow",
+            "description": "Run the tool call, this once.",
+            "type": "string"
+          },
+          {
+            "const": "deny",
+            "description": "Do not run it.",
+            "type": "string"
+          }
+        ]
+      },
       "WireCommand": {
         "oneOf": [
           {
@@ -215,6 +230,52 @@ expression: json_schema()
               "thread_id"
             ],
             "type": "object"
+          },
+          {
+            "description": "Send `text` to the thread's agent, starting a turn: its row's\n`status` goes to `running` and back to `idle` when the turn ends.\nSent as typed; one with nothing but whitespace is rejected, and so\nis one sent while the thread is running a turn.",
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "send_message",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Answer the approval `request_id` the thread's row lists: the agent\nruns the tool call (`allow`, this once) or is told the user declined\nit (`deny`). Rejected if the thread does not list that request (it\nwas answered, or its turn ended).",
+            "properties": {
+              "decision": {
+                "$ref": "#/$defs/WireApprovalDecision"
+              },
+              "request_id": {
+                "type": "string"
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "resolve_approval",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id",
+              "request_id",
+              "decision"
+            ],
+            "type": "object"
           }
         ]
       }
@@ -288,6 +349,19 @@ expression: json_schema()
         "properties": {
           "type": {
             "const": "watch_settings",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Send each provider's plan usage now (if it has been read) and\nwhenever it changes. Sending it again sends it again.",
+        "properties": {
+          "type": {
+            "const": "watch_usage",
             "type": "string"
           }
         },
@@ -465,6 +539,42 @@ expression: json_schema()
         "minimum": 0,
         "type": "integer"
       },
+      "WireApproval": {
+        "description": "A tool call the agent asks to run, waiting for the user's answer, in\nthe words to show.",
+        "properties": {
+          "description": {
+            "description": "What the agent says the call does, if it says.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_id": {
+            "description": "The agent's id for the request; `resolve_approval` names it.",
+            "type": "string"
+          },
+          "requested_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "subject": {
+            "description": "What it acts on: a command, a file, a URL (may span lines).",
+            "type": "string"
+          },
+          "tool": {
+            "description": "The tool, as the agent names it (`Bash`, `Edit`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "tool",
+          "subject",
+          "requested_at_ms"
+        ],
+        "type": "object"
+      },
       "WireMachine": {
         "description": "The machine a daemon runs on and the user it runs as. Not an account:\nit names the daemon, for people.",
         "properties": {
@@ -520,9 +630,23 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireProvider": {
+        "description": "A provider whose plan usage the daemon reports.",
+        "enum": [
+          "claude"
+        ],
+        "type": "string"
+      },
       "WireThread": {
         "description": "A thread as clients show it.",
         "properties": {
+          "approvals": {
+            "description": "The tool calls its agent waits for an answer to, oldest first; left\nout when there are none. While there are any, `status` is\n`needs_approval`.",
+            "items": {
+              "$ref": "#/$defs/WireApproval"
+            },
+            "type": "array"
+          },
           "archived_at_ms": {
             "default": null,
             "description": "When it was archived; `null` while it is not.",
@@ -549,6 +673,10 @@ expression: json_schema()
             ],
             "description": "The project the thread belongs to; `null` for none."
           },
+          "status": {
+            "$ref": "#/$defs/WireThreadStatus",
+            "description": "What it is doing; left out while it is idle."
+          },
           "thread_id": {
             "$ref": "#/$defs/ThreadId"
           },
@@ -560,6 +688,172 @@ expression: json_schema()
           "thread_id",
           "title",
           "created_at_ms"
+        ],
+        "type": "object"
+      },
+      "WireThreadStatus": {
+        "description": "What a thread is doing.",
+        "oneOf": [
+          {
+            "description": "No turn is running.",
+            "properties": {
+              "state": {
+                "const": "idle",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A turn is running.",
+            "properties": {
+              "state": {
+                "const": "running",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A turn is running and waiting for a plan's usage limit to reset,\nat `resets_at_ms` (milliseconds since the Unix epoch) if known; the\nagent goes on by itself then.",
+            "properties": {
+              "resets_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "state": {
+                "const": "waiting_for_usage_limit",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A turn is running and its agent waits for the user to answer an\napproval (the row's `approvals`). It outranks waiting for a usage\nlimit, which ends by itself.",
+            "properties": {
+              "state": {
+                "const": "needs_approval",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireUsage": {
+        "description": "One provider's plan usage, as last known.",
+        "properties": {
+          "available": {
+            "description": "Whether plan limits apply and are known. `false` for a login whose\nplan has no limits to show (an API key), or before the provider has\nsaid; `windows` is then empty.",
+            "type": "boolean"
+          },
+          "checked_at_ms": {
+            "description": "When these values were read, in milliseconds since the Unix epoch.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "plan": {
+            "description": "The plan, as the provider names it (`Claude Pro`); `null` when it\ndoes not say.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "$ref": "#/$defs/WireProvider"
+          },
+          "stale": {
+            "description": "The last refresh failed, so the values are those read at\n`checked_at_ms`.",
+            "type": "boolean"
+          },
+          "windows": {
+            "description": "The limits, in the order to show them: the headline first.",
+            "items": {
+              "$ref": "#/$defs/WireUsageWindow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "provider",
+          "available",
+          "windows",
+          "checked_at_ms",
+          "stale"
+        ],
+        "type": "object"
+      },
+      "WireUsageStatus": {
+        "description": "Where a limit stands, as the provider reports it.",
+        "oneOf": [
+          {
+            "const": "allowed",
+            "description": "Within the limit.",
+            "type": "string"
+          },
+          {
+            "const": "warning",
+            "description": "Close to the limit.",
+            "type": "string"
+          },
+          {
+            "const": "limited",
+            "description": "The limit is reached: requests are refused until it resets.",
+            "type": "string"
+          }
+        ]
+      },
+      "WireUsageWindow": {
+        "description": "One limit of a plan: how much of it is used and when it resets.",
+        "properties": {
+          "id": {
+            "description": "A stable key for the limit, as the daemon names it: `five_hour`,\n`seven_day`, `seven_day_opus`, or a model's bucket.",
+            "type": "string"
+          },
+          "label": {
+            "description": "What people call it, as the daemon words it: `Session`, `Weekly`,\n`Weekly · Opus`.",
+            "type": "string"
+          },
+          "resets_at_ms": {
+            "description": "When it resets, in milliseconds since the Unix epoch; `null` when\nthe provider does not say.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/$defs/WireUsageStatus"
+          },
+          "used_percent": {
+            "description": "How much is used, from 0 to 100.",
+            "format": "float",
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "used_percent",
+          "status"
         ],
         "type": "object"
       }
@@ -860,6 +1154,20 @@ expression: json_schema()
           "version",
           "status",
           "problems"
+        ],
+        "type": "object"
+      },
+      {
+        "$ref": "#/$defs/WireUsage",
+        "description": "One provider's plan usage as it now is, to a client watching it:\nit replaces what the client knew of that provider's usage.",
+        "properties": {
+          "type": {
+            "const": "usage",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
         ],
         "type": "object"
       },

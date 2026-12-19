@@ -10,37 +10,49 @@
 //!   flattens its project groups the same way), or, while the archive is
 //!   open, what is archived in their place (as Zed's sidebar swaps its
 //!   thread list for its history);
-//! - the centre pane ([`Center`]): the selected thread, or a draft of a new
-//!   thread in a project, whose composer sends `create_thread`;
+//! - the centre pane ([`Center`]): the selected thread, whose composer
+//!   sends it a message (`send_message`) and whose approval cards
+//!   ([`ApprovalCard`]) answer what its agent asks (`resolve_approval`),
+//!   or a draft of a new thread in a project, whose composer sends
+//!   `create_thread`;
 //! - a rename of a project or thread, edited in its sidebar row, which
 //!   sends `rename_project` or `rename_thread`, and archiving or
 //!   unarchiving one, or deleting it once its [`DeletePrompt`] is
 //!   confirmed;
 //! - the status banner over the centre pane, while the daemon is out of
-//!   reach or the last command did not go through.
+//!   reach or the last command did not go through;
+//! - the status bar's usage meter ([`UsageMeter`]), from the plan usage
+//!   the daemon last sent.
 //!
 //! Which groups are collapsed, whether the sidebar is, and what is
 //! selected are this window's own state, never sent to the daemon.
 //!
 //! The model keeps the state and answers for it; how the sidebar is laid
-//! out (`sidebar`), how the status line and banner word things (`status`)
-//! and which submissions are in flight (`submissions`) are worked out in
+//! out (`sidebar`), how the status line and banner word things (`status`),
+//! what the approval cards say (`approvals`) and which submissions are in flight (`submissions`) are worked out in
 //! modules of their own. Fixtures for the gallery and tests are in
 //! `fixtures`.
 
 use std::collections::HashSet;
 
-use oneiric_protocol::{ProjectId, ThreadId, WireCommand, WireMachine, WireProject, WireThread};
+use oneiric_protocol::usage::WireUsage;
+use oneiric_protocol::{
+    ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireMachine, WireProject,
+    WireThread, WireThreadStatus,
+};
 
 use self::submissions::{Pending, Submissions};
+use super::usage::UsageMeter;
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId};
 
+mod approvals;
 mod fixtures;
 mod sidebar;
 mod status;
 mod submissions;
 
-pub use self::sidebar::SidebarEntry;
+pub use self::approvals::ApprovalCard;
+pub use self::sidebar::{RowStatus, SidebarEntry};
 pub use self::status::Banner;
 
 /// The label of the group of threads that belong to no project.
@@ -67,6 +79,10 @@ pub struct ThreadRow {
     pub created_at_ms: u64,
     /// Archived: listed in the archive.
     pub archived: bool,
+    /// What it is doing, as the daemon says.
+    pub status: WireThreadStatus,
+    /// The tool calls its agent waits for an answer to, oldest first.
+    pub approvals: Vec<WireApproval>,
 }
 
 impl ThreadRow {
@@ -111,6 +127,8 @@ pub enum Target {
 pub enum Restore {
     /// A new thread's title, into the composer.
     Composer(String),
+    /// A message, into the selected thread's composer.
+    Message(String),
     /// A name, into the rename that opened again.
     Rename(String),
 }
@@ -347,6 +365,8 @@ pub struct WorkspaceModel {
     submissions: Submissions,
     /// Where the daemon runs, as it last said.
     machine: Option<WireMachine>,
+    /// The plan usage the daemon last sent, for the usage meter.
+    usage: Option<WireUsage>,
     /// The time the sidebar's ages are worked out at, in milliseconds since
     /// the Unix epoch, as the view last said ([`Self::set_now`]).
     now_ms: u64,
@@ -373,6 +393,7 @@ impl Default for WorkspaceModel {
             notice: None,
             submissions: Submissions::default(),
             machine: None,
+            usage: None,
             now_ms: 0,
         }
     }
@@ -410,7 +431,13 @@ impl WorkspaceModel {
         &self.status
     }
 
+    /// The connection's state. Once it is lost the plan usage is dropped
+    /// (the meter hides): it can no longer be kept up to date, and the
+    /// next daemon sends its own.
     pub fn set_status(&mut self, status: ConnectionStatus) {
+        if status != ConnectionStatus::Connected {
+            self.usage = None;
+        }
         self.status = status;
     }
 
@@ -620,8 +647,8 @@ impl WorkspaceModel {
     }
 
     /// The time it is, in milliseconds since the Unix epoch: the sidebar's
-    /// ages are worked out against it. The model never reads the clock; the
-    /// view tells it now and then.
+    /// ages and the usage meter's countdowns are worked out against it.
+    /// The model never reads the clock; the view tells it now and then.
     pub fn set_now(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
         self.rebuild();
@@ -675,6 +702,79 @@ impl WorkspaceModel {
             self.rebuild();
         }
         submitted
+    }
+
+    /// The command for the selected thread's composer: `text`, sent as
+    /// typed, to the thread, with the id its outcome will be reported
+    /// under. `None` if no thread is selected or there is no connection
+    /// (the status line says so). Whether it may be sent (it is empty, or
+    /// the thread is running a turn) is the daemon's decision; a refusal
+    /// comes back as [`CommandOutcome::Rejected`] and the text with it.
+    pub fn submit_message(&mut self, text: &str) -> Option<(SubmissionId, WireCommand)> {
+        let Selection::Thread(thread_id) = self.selection else {
+            return None;
+        };
+        let command = WireCommand::SendMessage {
+            thread_id,
+            text: text.to_owned(),
+        };
+        self.submit(
+            Pending::Message {
+                text: text.to_owned(),
+            },
+            command,
+        )
+    }
+
+    /// The approval cards over the selected thread's composer: what its
+    /// agent waits for an answer to, oldest first. None for a draft.
+    pub fn approvals(&self) -> Vec<ApprovalCard> {
+        let Selection::Thread(id) = self.selection else {
+            return Vec::new();
+        };
+        self.thread(id).map_or_else(Vec::new, |thread| {
+            approvals::cards(&thread.approvals, |request_id| {
+                self.submissions.answering(id, request_id)
+            })
+        })
+    }
+
+    /// The command that answers the selected thread's approval
+    /// `request_id` with `decision`, with the id its outcome will be
+    /// reported under. `None` if no thread is selected, an answer to it is
+    /// already on its way, or there is no connection (the status line says
+    /// so). Whether it is still waiting is the daemon's to say: a refusal
+    /// shows in the notice, and its card goes when the row says so.
+    pub fn submit_approval(
+        &mut self,
+        request_id: &str,
+        decision: WireApprovalDecision,
+    ) -> Option<(SubmissionId, WireCommand)> {
+        let Selection::Thread(thread_id) = self.selection else {
+            return None;
+        };
+        if self.submissions.answering(thread_id, request_id) {
+            return None;
+        }
+        let command = WireCommand::ResolveApproval {
+            thread_id,
+            request_id: request_id.to_owned(),
+            decision,
+        };
+        self.submit(
+            Pending::Approval {
+                thread_id,
+                request_id: request_id.to_owned(),
+            },
+            command,
+        )
+    }
+
+    /// Whether submission `id`, still in flight, is a message to a thread:
+    /// its outcome is weighed against the thread's composer, not the
+    /// draft's.
+    pub fn is_message(&self, id: SubmissionId) -> bool {
+        self.submissions.is_message(id)
     }
 
     /// What is selected, as a project or thread a command can act on (F2
@@ -885,12 +985,13 @@ impl WorkspaceModel {
         Some((self.submissions.start(pending), command))
     }
 
-    /// Record what became of submission `id`, given what the composer holds
-    /// now. When it did not go through (or may not have), returns what to
-    /// put back so the user's text is never lost, unless something typed
-    /// since would be overwritten:
+    /// Record what became of submission `id`, given what the composer it
+    /// came from holds now. When it did not go through (or may not have),
+    /// returns what to put back so the user's text is never lost, unless
+    /// something typed since would be overwritten:
     ///
     /// - a new thread's title, into the composer, if it is empty;
+    /// - a message, into the thread's composer, if it is empty;
     /// - a name, into its row's rename, which opens again, unless another
     ///   rename is open or the row is gone.
     ///
@@ -925,6 +1026,9 @@ impl WorkspaceModel {
             Pending::Thread { title, .. } if composer.is_empty() && !title.is_empty() => {
                 Some(Restore::Composer(title))
             }
+            Pending::Message { text } if composer.is_empty() && !text.is_empty() => {
+                Some(Restore::Message(text))
+            }
             Pending::Rename { target, name } if self.renaming.is_none() => {
                 self.start_rename(target)?;
                 Some(Restore::Rename(name))
@@ -934,6 +1038,21 @@ impl WorkspaceModel {
     }
 
     /// Where the daemon says it runs (its `welcome`).
+    /// The plan usage the daemon sent; `None` when there is none to show.
+    pub fn set_usage(&mut self, usage: Option<WireUsage>) {
+        self.usage = usage;
+    }
+
+    pub fn usage(&self) -> Option<&WireUsage> {
+        self.usage.as_ref()
+    }
+
+    /// The status bar's usage meter as of now ([`Self::set_now`]), or
+    /// `None` to hide it.
+    pub fn usage_meter(&self) -> Option<UsageMeter> {
+        UsageMeter::new(self.usage.as_ref(), self.now_ms)
+    }
+
     pub fn set_machine(&mut self, machine: WireMachine) {
         self.machine = Some(machine);
     }
@@ -1191,6 +1310,8 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         title: thread.title.clone(),
         created_at_ms: thread.created_at_ms,
         archived: thread.archived_at_ms.is_some(),
+        status: thread.status,
+        approvals: thread.approvals.clone(),
     }
 }
 
@@ -1251,6 +1372,8 @@ mod tests {
             title: title.into(),
             created_at_ms: 0,
             archived_at_ms: None,
+            status: Default::default(),
+            approvals: Vec::new(),
         }
     }
 
@@ -1722,6 +1845,251 @@ mod tests {
         assert_eq!(model.status_label(), "1 threads");
     }
 
+    // Messages and thread status.
+
+    /// Thread 1, in no project, with `status`, selected.
+    fn selected_thread_with(status: WireThreadStatus) -> WorkspaceModel {
+        let mut model = WorkspaceModel::fixture(0);
+        model.show_snapshot(
+            &[],
+            &[WireThread {
+                status,
+                ..thread(1, None, "t")
+            }],
+        );
+        model.select_thread(ThreadId::new(1));
+        model
+    }
+
+    #[test]
+    fn the_composer_of_a_selected_thread_sends_it_the_message_as_typed() {
+        let mut model = selected_thread_with(WireThreadStatus::Idle);
+        let (_, command) = model.submit_message(" fix it\n").unwrap();
+        assert_eq!(
+            command,
+            WireCommand::SendMessage {
+                thread_id: ThreadId::new(1),
+                text: " fix it\n".into(),
+            }
+        );
+        // Whether it may be sent (empty, a turn running) is the daemon's
+        // call; nothing changes until its row says so.
+        assert!(model.submit_message("").is_some());
+        assert_eq!(model.threads()[0].status, WireThreadStatus::Idle);
+    }
+
+    #[test]
+    fn a_message_needs_a_selected_thread_and_a_connection() {
+        let mut model = WorkspaceModel::fixture(0);
+        model.start_draft(Group::NoProject);
+        assert_eq!(model.submit_message("hi"), None);
+        let mut model = selected_thread_with(WireThreadStatus::Idle);
+        model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
+        assert_eq!(model.submit_message("hi"), None);
+        assert!(
+            model
+                .status_label()
+                .ends_with("command not sent: not connected to oneiricd")
+        );
+    }
+
+    #[test]
+    fn a_message_that_did_not_go_through_comes_back_unless_something_was_typed() {
+        let mut model = selected_thread_with(WireThreadStatus::Running);
+        let (id, _) = model.submit_message("again").unwrap();
+        let rejected = CommandOutcome::Rejected("thread-1 is still running a turn".into());
+        assert_eq!(
+            model.command_outcome(id, rejected.clone(), ""),
+            Some(Restore::Message("again".into()))
+        );
+        assert_eq!(
+            model.status_label(),
+            "1 threads · command rejected: thread-1 is still running a turn"
+        );
+        let (id, _) = model.submit_message("again").unwrap();
+        assert_eq!(model.command_outcome(id, rejected, "typed since"), None);
+        let (id, _) = model.submit_message("ok").unwrap();
+        assert_eq!(
+            model.command_outcome(id, CommandOutcome::Accepted, ""),
+            None
+        );
+    }
+
+    /// The thread's row's second line: its age, then what it is doing.
+    fn row_status(model: &WorkspaceModel) -> Option<RowStatus> {
+        model.entries().iter().find_map(|entry| match entry {
+            SidebarEntry::Thread { status, .. } => status.clone(),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_thread_row_says_what_the_thread_is_doing() {
+        let model = selected_thread_with(WireThreadStatus::Idle);
+        assert_eq!(row_status(&model), None);
+        let model = selected_thread_with(WireThreadStatus::Running);
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "Running".into(),
+                tone: Tone::Accent,
+            })
+        );
+    }
+
+    #[test]
+    fn a_thread_waiting_for_a_usage_limit_says_how_long_until_it_resets() {
+        let mut model = selected_thread_with(WireThreadStatus::WaitingForUsageLimit {
+            resets_at_ms: Some(10 * 60 * 60_000),
+        });
+        model.set_now(10 * 60 * 60_000 - (2 * 60 + 14) * 60_000);
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "Waiting for limit · 2h 14m".into(),
+                tone: Tone::Warning,
+            })
+        );
+        // Past the reset (claude retries by itself), or with no reset known.
+        model.set_now(10 * 60 * 60_000 + 1);
+        assert_eq!(row_status(&model).unwrap().label, "Waiting for limit");
+        let model =
+            selected_thread_with(WireThreadStatus::WaitingForUsageLimit { resets_at_ms: None });
+        assert_eq!(row_status(&model).unwrap().label, "Waiting for limit");
+    }
+
+    // Approvals.
+
+    fn bash(id: &str, command: &str) -> WireApproval {
+        WireApproval {
+            request_id: id.into(),
+            tool: "Bash".into(),
+            subject: command.into(),
+            description: Some("Run the tests".into()),
+            requested_at_ms: 0,
+        }
+    }
+
+    /// Thread 1 selected, its agent asking `approvals`; thread 2 asking too.
+    fn asking(approvals: Vec<WireApproval>) -> WorkspaceModel {
+        let mut model = WorkspaceModel::fixture(0);
+        model.show_snapshot(
+            &[],
+            &[
+                WireThread {
+                    status: WireThreadStatus::NeedsApproval,
+                    approvals,
+                    ..thread(1, None, "t")
+                },
+                WireThread {
+                    status: WireThreadStatus::NeedsApproval,
+                    approvals: vec![bash("other", "rm -rf build")],
+                    ..thread(2, None, "u")
+                },
+            ],
+        );
+        model.select_thread(ThreadId::new(1));
+        model
+    }
+
+    #[test]
+    fn a_thread_that_needs_approval_says_so_in_the_warning_tone() {
+        let model = selected_thread_with(WireThreadStatus::NeedsApproval);
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "Needs approval".into(),
+                tone: Tone::Warning,
+            })
+        );
+    }
+
+    #[test]
+    fn the_selected_thread_shows_a_card_for_each_approval_it_waits_for() {
+        let mut model = asking(vec![bash("r1", "cargo test"), bash("r2", "cargo fmt")]);
+        let cards = model.approvals();
+        assert_eq!(
+            cards
+                .iter()
+                .map(|c| c.request_id.as_str())
+                .collect::<Vec<_>>(),
+            ["r1", "r2"]
+        );
+        assert_eq!(cards[0].tool, "Bash");
+        assert_eq!(cards[0].subject, "cargo test");
+        assert_eq!(cards[0].detail.as_deref(), Some("Run the tests"));
+        // Another thread's are its own; a draft has none.
+        model.select_thread(ThreadId::new(2));
+        assert_eq!(model.approvals()[0].request_id, "other");
+        model.start_draft(Group::NoProject);
+        assert_eq!(model.approvals(), []);
+    }
+
+    #[test]
+    fn an_answer_goes_to_the_selected_thread_once_and_its_card_waits_for_it() {
+        let mut model = asking(vec![bash("r1", "cargo test")]);
+        let (id, command) = model
+            .submit_approval("r1", WireApprovalDecision::Allow)
+            .unwrap();
+        assert_eq!(
+            command,
+            WireCommand::ResolveApproval {
+                thread_id: ThreadId::new(1),
+                request_id: "r1".into(),
+                decision: WireApprovalDecision::Allow,
+            }
+        );
+        assert!(model.approvals()[0].answering);
+        // A second click while the first is on its way sends nothing.
+        assert_eq!(
+            model.submit_approval("r1", WireApprovalDecision::Deny),
+            None
+        );
+        // Refused (answered elsewhere first): the notice says so, nothing
+        // to put back, and the card can be answered again until its row
+        // says it is gone.
+        let rejected = CommandOutcome::Rejected("thread-1 has no approval r1 waiting".into());
+        assert_eq!(model.command_outcome(id, rejected, ""), None);
+        assert_eq!(
+            model.status_label(),
+            "2 threads · command rejected: thread-1 has no approval r1 waiting"
+        );
+        assert!(!model.approvals()[0].answering);
+        model.upsert_thread(&WireThread {
+            status: WireThreadStatus::Running,
+            ..thread(1, None, "t")
+        });
+        assert_eq!(model.approvals(), []);
+    }
+
+    #[test]
+    fn an_answer_needs_a_connection() {
+        let mut model = asking(vec![bash("r1", "cargo test")]);
+        model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
+        assert_eq!(
+            model.submit_approval("r1", WireApprovalDecision::Deny),
+            None
+        );
+        assert!(!model.approvals()[0].answering);
+        assert!(
+            model
+                .status_label()
+                .ends_with("command not sent: not connected to oneiricd")
+        );
+    }
+
+    #[test]
+    fn a_threads_status_follows_its_row() {
+        let mut model = selected_thread_with(WireThreadStatus::Idle);
+        model.upsert_thread(&WireThread {
+            status: WireThreadStatus::Running,
+            ..thread(1, None, "t")
+        });
+        assert_eq!(row_status(&model).unwrap().label, "Running");
+        model.upsert_thread(&thread(1, None, "t"));
+        assert_eq!(row_status(&model), None);
+    }
+
     /// A thread's row says how long ago it was created, as of the time the
     /// view last gave; only threads are two lines.
     #[test]
@@ -1746,6 +2114,45 @@ mod tests {
             .map(SidebarEntry::is_two_line)
             .collect();
         assert_eq!(two_line, [false, true]);
+    }
+
+    /// The meter shows the usage last set, counting down to its reset as
+    /// of the time the view last gave.
+    #[test]
+    fn the_usage_meter_counts_down_as_of_now() {
+        use oneiric_protocol::usage::WireUsageStatus;
+
+        let mut model = WorkspaceModel::default();
+        assert_eq!(model.usage_meter(), None);
+        let usage = crate::view_model::usage::fixture(100., WireUsageStatus::Limited, 0);
+        model.set_usage(Some(usage));
+        let label = |model: &WorkspaceModel| model.usage_meter().map(|meter| meter.label);
+        assert_eq!(label(&model).as_deref(), Some("Limited · 2h 14m"));
+        model.set_now(60 * 60_000);
+        assert_eq!(label(&model).as_deref(), Some("Limited · 1h 14m"));
+        model.set_usage(None);
+        assert_eq!(model.usage_meter(), None);
+    }
+
+    /// Losing the daemon hides the meter: its usage may be out of date,
+    /// and the next daemon sends its own.
+    #[test]
+    fn the_usage_is_dropped_when_the_connection_is_lost() {
+        use oneiric_protocol::usage::WireUsageStatus;
+
+        let usage = crate::view_model::usage::fixture(38., WireUsageStatus::Allowed, 0);
+        for lost in [
+            ConnectionStatus::Disconnected("gone".into()),
+            ConnectionStatus::Connecting,
+        ] {
+            let mut model = WorkspaceModel::default();
+            model.connected(false);
+            model.set_usage(Some(usage.clone()));
+            model.set_status(ConnectionStatus::Connected);
+            assert!(model.usage_meter().is_some());
+            model.set_status(lost);
+            assert_eq!(model.usage(), None);
+        }
     }
 
     #[test]

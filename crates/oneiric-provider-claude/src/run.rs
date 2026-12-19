@@ -1,0 +1,1316 @@
+//! A thread's `claude` across turns (ADR 0008): one process, started in
+//! the thread's working folder (resuming its provider session if it has
+//! one), set to the supervised permission mode before its first turn,
+//! taking user messages as stream-json and turning what it writes into
+//! [`RunEvent`]s, the adapter's canonical events.
+//!
+//! A `can_use_tool` request (Claude asking whether it may run a tool
+//! call) is reported as [`RunEvent::ApprovalRequested`] and held, its
+//! input kept, until [`Run::answer`] gives the user's answer: allowed, the
+//! input goes back as `updatedInput`; denied, Claude gets
+//! [`DENIED_MESSAGE`]. A request Claude withdraws
+//! (`control_cancel_request`) is reported as [`RunEvent::ApprovalWithdrawn`],
+//! and those still held when the turn ends are dropped. A request that
+//! needs the user's input rather than a yes or no
+//! (`requires_user_interaction`: a question, a plan to accept) is denied
+//! at once with [`QUESTIONS_NOT_BUILT`] and reported as
+//! [`RunEvent::ToolDenied`], until oneiric can show those.
+//!
+//! What is worked out from `claude`'s messages lives in a [`Tracker`],
+//! which does no IO, so recordings can drive it line by line.
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+
+use serde_json::{Map, Value, json};
+
+use crate::binary::{Claude, FindError};
+use crate::message::{Message, SessionState};
+use crate::session::{Closed, ControlError, Session, SpawnError};
+use crate::spawn::SessionOptions;
+
+/// The permission mode every thread starts in: Claude's `default`,
+/// supervised (edits, and commands it does not treat as read-only, ask for
+/// approval; ADR 0008).
+pub const PERMISSION_MODE: &str = "default";
+
+/// What Claude is told when the user denies a tool call.
+pub const DENIED_MESSAGE: &str = "The user denied this tool call.";
+
+/// What Claude is told when it asks the user something oneiric cannot
+/// show yet (a question, a plan to accept), which is denied at once.
+pub const QUESTIONS_NOT_BUILT: &str = "oneiric can't show this to the user yet, so it was declined. Do not retry it; say in your reply what you wanted to ask or propose.";
+
+/// The fields of a tool's input that say what it acts on, in the order
+/// they are looked for: a command, a file, a notebook, a path, a URL, a
+/// search.
+const SUBJECT_FIELDS: [&str; 7] = [
+    "command",
+    "file_path",
+    "notebook_path",
+    "path",
+    "url",
+    "query",
+    "pattern",
+];
+
+/// The texts of the messages that mean a plan's usage limit was reached
+/// (`USAGE_LIMIT_ERROR_PREFIXES` in `@anthropic-ai/claude-agent-sdk`
+/// 0.3.352's `sdk.d.ts`, marked alpha there). A turn that ends in error
+/// after an `assistant` message with `error: "rate_limit"` whose text
+/// starts with one of these was stopped by a usage limit.
+pub const USAGE_LIMIT_ERROR_PREFIXES: [&str; 12] = [
+    "You've hit your",
+    "You've reached your",
+    "You're out of usage credits",
+    "Your org is out of usage · add funds to continue",
+    "Your org is out of usage · contact your admin",
+    "Your seat type doesn't include usage credits",
+    "Your seat type doesn't include usage",
+    "Your usage allocation has been disabled by your admin",
+    "Your group's usage limit is set to $0",
+    "Fable 5 requires usage credits",
+    "You're out of extra usage",
+    "Your seat type doesn't include extra usage",
+];
+
+/// How to start a thread's `claude`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunOptions {
+    /// The working folder: the project's root, or `None` for the user's
+    /// home folder (a thread in no project, ADR 0008).
+    pub cwd: Option<PathBuf>,
+    /// The provider session to resume (`--resume`), if the thread has one.
+    pub resume: Option<String>,
+    /// Passed as the one `--settings` JSON object (a later slice adds
+    /// `autoContinueAtUsageLimit` here). Empty is fine.
+    pub settings: Map<String, Value>,
+}
+
+impl RunOptions {
+    /// The flags after the base ones: partial messages, approvals over the
+    /// control protocol, the settings, and the session to resume.
+    pub fn args(&self) -> Vec<OsString> {
+        let mut args: Vec<OsString> = [
+            "--include-partial-messages",
+            "--permission-prompt-tool",
+            "stdio",
+            "--settings",
+        ]
+        .map(OsString::from)
+        .into();
+        args.push(Value::Object(self.settings.clone()).to_string().into());
+        if let Some(session) = &self.resume {
+            args.push("--resume".into());
+            args.push(session.into());
+        }
+        args
+    }
+}
+
+/// What a thread's `claude` did, as the adapter reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunEvent {
+    /// The provider session is `session_id` (the first one seen, or a new
+    /// one).
+    SessionStarted { session_id: String },
+    /// `claude` began a turn: after a message it was sent, or on its own.
+    TurnStarted,
+    /// The turn waits for a plan's usage limit to reset, at `resets_at`
+    /// (Unix seconds) if `claude` said when.
+    WaitingForUsageLimit { resets_at: Option<i64> },
+    /// The turn went on after waiting for a usage limit.
+    UsageLimitCleared,
+    /// `claude` asks whether it may run a tool call; it waits for
+    /// [`Run::answer`].
+    ApprovalRequested(ToolApproval),
+    /// `claude` withdrew its request `request_id`: nobody need answer it.
+    ApprovalWithdrawn { request_id: String },
+    /// `claude` asked to run `tool` and was told no at once, for `reason`.
+    ToolDenied { tool: String, reason: String },
+    /// The turn ended.
+    TurnEnded(TurnEnd),
+    /// `claude` is idle: no turn and no background task. The process may
+    /// be stopped and later resumed with `--resume`.
+    Idle,
+}
+
+/// A tool call `claude` asks to run, in the words a person is shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolApproval {
+    /// `claude`'s id for the request; the answer names it.
+    pub request_id: String,
+    /// The tool, as `claude` shows it (`display_name`, else `tool_name`).
+    pub tool: String,
+    /// What it acts on: the input's command, file, path, URL or search,
+    /// else the whole input as JSON.
+    pub subject: String,
+    /// What `claude` says the call does (`description`), if it says.
+    pub description: Option<String>,
+}
+
+/// The user's answer to a [`ToolApproval`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalAnswer {
+    /// Run it, with the input `claude` asked with.
+    Allow,
+    /// Do not run it; `claude` is told [`DENIED_MESSAGE`].
+    Deny,
+}
+
+/// How a turn ended, with its final reply and what it used.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnEnd {
+    pub outcome: Outcome,
+    /// The last `result`'s text: the final reply, or the error.
+    pub reply: Option<String>,
+    pub usage: Option<TurnUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Completed,
+    /// Stopped by [`Run::interrupt`].
+    Interrupted,
+    /// A plan's usage limit stopped it; it resets at `resets_at` (Unix
+    /// seconds) if `claude` said when.
+    UsageLimited {
+        resets_at: Option<i64>,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+/// What a turn used, summed over its `result`s.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TurnUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    /// In US dollars: the sum of `model_usage_since_last_result`'s
+    /// `costUSD` (a `result`'s `total_cost_usd` is the session's running
+    /// total, not the turn's).
+    pub cost_usd: Option<f64>,
+}
+
+/// What the tracker needs done on `claude`'s pipe.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Reply {
+    /// Answer control request `request_id`.
+    Answer {
+        request_id: String,
+        answer: Result<Value, String>,
+    },
+}
+
+/// Works out [`RunEvent`]s from `claude`'s messages, one at a time.
+#[derive(Debug, Default)]
+pub(crate) struct Tracker {
+    session_id: Option<String>,
+    /// `claude` reports `session_state_changed` (it does with
+    /// `CLAUDE_CODE_SDK_READS_SESSION_STATE=1`, which the adapter sets).
+    /// Without it, a turn ends at its `result`.
+    reports_state: bool,
+    state: Option<SessionState>,
+    in_turn: bool,
+    /// How many background tasks run (`system/background_tasks_changed`).
+    background: usize,
+    turn: TurnSoFar,
+    /// [`Run::interrupt`] was asked during this turn.
+    interrupted: bool,
+    /// The tool approvals waiting for an answer: each request's input,
+    /// sent back when it is allowed.
+    pending: HashMap<String, Value>,
+}
+
+/// What the current turn has shown so far.
+#[derive(Debug, Default)]
+struct TurnSoFar {
+    waiting: bool,
+    /// When the usage limit resets, from `rate_limit_event` or
+    /// `api_retry`, Unix seconds.
+    resets_at: Option<i64>,
+    /// An `assistant` message said a usage limit was reached.
+    usage_limit_reached: bool,
+    /// The last `result`: whether it was an error, and its text.
+    result: Option<(bool, Option<String>, Option<String>)>,
+    usage: Option<TurnUsage>,
+}
+
+impl Tracker {
+    /// Take one message; returns what it means and what to answer.
+    pub(crate) fn observe(&mut self, message: &Message) -> (Vec<RunEvent>, Vec<Reply>) {
+        let mut events = Vec::new();
+        let mut replies = Vec::new();
+        if let Some(session_id) = session_of(message)
+            && self.session_id.as_deref() != Some(session_id)
+        {
+            self.session_id = Some(session_id.to_owned());
+            events.push(RunEvent::SessionStarted {
+                session_id: session_id.to_owned(),
+            });
+        }
+        match message {
+            Message::SessionStateChanged(changed) => {
+                self.reports_state = true;
+                self.state = changed.state.clone();
+                match changed.state {
+                    Some(SessionState::Running) if !self.in_turn => {
+                        self.in_turn = true;
+                        events.push(RunEvent::TurnStarted);
+                    }
+                    Some(SessionState::Idle) => {
+                        if self.in_turn {
+                            events.push(self.end_turn());
+                        }
+                        if self.background == 0 {
+                            events.push(RunEvent::Idle);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Message::ApiRetry(retry) => {
+                if let Some(limit) = &retry.usage_limit {
+                    self.turn.resets_at = limit.resets_at.or(self.turn.resets_at);
+                    if !self.turn.waiting {
+                        self.turn.waiting = true;
+                        events.push(RunEvent::WaitingForUsageLimit {
+                            resets_at: self.turn.resets_at,
+                        });
+                    }
+                }
+            }
+            Message::RateLimit(event) => {
+                if let Some(info) = &event.rate_limit_info
+                    && info.status == Some(crate::RateLimitStatus::Rejected)
+                    && info.resets_at.is_some()
+                {
+                    self.turn.resets_at = info.resets_at;
+                }
+            }
+            Message::Assistant(assistant) => {
+                if assistant.error.as_deref() == Some("rate_limit") {
+                    let text = assistant_text(&assistant.raw);
+                    if USAGE_LIMIT_ERROR_PREFIXES
+                        .iter()
+                        .any(|prefix| text.starts_with(prefix))
+                    {
+                        self.turn.usage_limit_reached = true;
+                    }
+                } else if self.turn.waiting && assistant.error.is_none() {
+                    self.turn.waiting = false;
+                    events.push(RunEvent::UsageLimitCleared);
+                }
+            }
+            Message::Result(result) => {
+                let text = result.raw["result"].as_str().map(str::to_owned);
+                self.turn.result = Some((result.is_error, text, result.subtype.clone()));
+                if let Some(usage) = usage_of(&result.raw) {
+                    let sum = self.turn.usage.get_or_insert_with(TurnUsage::default);
+                    sum.input_tokens += usage.input_tokens;
+                    sum.output_tokens += usage.output_tokens;
+                    sum.cache_creation_input_tokens += usage.cache_creation_input_tokens;
+                    sum.cache_read_input_tokens += usage.cache_read_input_tokens;
+                    sum.cost_usd = match (sum.cost_usd, usage.cost_usd) {
+                        (Some(a), Some(b)) => Some(a + b),
+                        (a, b) => a.or(b),
+                    };
+                }
+                if !self.reports_state {
+                    events.push(self.end_turn());
+                    events.push(RunEvent::Idle);
+                }
+            }
+            Message::ControlRequest(request) => {
+                let Some(request_id) = request.request_id.clone() else {
+                    return (events, replies);
+                };
+                match request.subtype() {
+                    Some("can_use_tool") => {
+                        let asked = &request.raw["request"];
+                        if asked["requires_user_interaction"] == true {
+                            replies.push(Reply::Answer {
+                                request_id,
+                                answer: Ok(
+                                    json!({"behavior": "deny", "message": QUESTIONS_NOT_BUILT}),
+                                ),
+                            });
+                            events.push(RunEvent::ToolDenied {
+                                tool: tool_of(asked),
+                                reason: QUESTIONS_NOT_BUILT.to_owned(),
+                            });
+                        } else {
+                            let input = asked["input"].clone();
+                            events.push(RunEvent::ApprovalRequested(ToolApproval {
+                                request_id: request_id.clone(),
+                                tool: tool_of(asked),
+                                subject: subject_of(&input),
+                                description: asked["description"]
+                                    .as_str()
+                                    .filter(|d| !d.is_empty())
+                                    .map(str::to_owned),
+                            }));
+                            self.pending.insert(request_id, input);
+                        }
+                    }
+                    // The adapter registers no hooks and no SDK MCP
+                    // servers, so nothing else should come; say so rather
+                    // than leave claude waiting.
+                    subtype => replies.push(Reply::Answer {
+                        request_id,
+                        answer: Err(format!(
+                            "oneiric does not handle {} requests",
+                            subtype.unwrap_or("these")
+                        )),
+                    }),
+                }
+            }
+            Message::Unknown(value) if value["type"] == "control_cancel_request" => {
+                if let Some(request_id) = value["request_id"].as_str()
+                    && self.pending.remove(request_id).is_some()
+                {
+                    events.push(RunEvent::ApprovalWithdrawn {
+                        request_id: request_id.to_owned(),
+                    });
+                }
+            }
+            Message::Unknown(value)
+                if value["type"] == "system" && value["subtype"] == "background_tasks_changed" =>
+            {
+                self.background = value["tasks"].as_array().map_or(0, Vec::len);
+                if self.background == 0 && self.state == Some(SessionState::Idle) && !self.in_turn {
+                    events.push(RunEvent::Idle);
+                }
+            }
+            _ => {}
+        }
+        (events, replies)
+    }
+
+    /// Whether `claude` is in a turn.
+    pub(crate) fn in_turn(&self) -> bool {
+        self.in_turn
+    }
+
+    /// The reply that answers held request `request_id`, if it is held.
+    pub(crate) fn answer(&mut self, request_id: &str, answer: ApprovalAnswer) -> Option<Reply> {
+        let input = self.pending.remove(request_id)?;
+        let payload = match answer {
+            ApprovalAnswer::Allow => json!({"behavior": "allow", "updatedInput": input}),
+            ApprovalAnswer::Deny => json!({"behavior": "deny", "message": DENIED_MESSAGE}),
+        };
+        Some(Reply::Answer {
+            request_id: request_id.to_owned(),
+            answer: Ok(payload),
+        })
+    }
+
+    /// The turn is being interrupted: however it ends, it ends interrupted.
+    pub(crate) fn interrupting(&mut self) {
+        self.interrupted = true;
+    }
+
+    /// End the current turn, from what it showed.
+    fn end_turn(&mut self) -> RunEvent {
+        let turn = std::mem::take(&mut self.turn);
+        let interrupted = std::mem::take(&mut self.interrupted);
+        // Nobody can answer them now: claude has gone on without them.
+        self.pending.clear();
+        self.in_turn = false;
+        let (is_error, reply, subtype) = turn.result.unwrap_or((true, None, None));
+        let outcome = if interrupted {
+            Outcome::Interrupted
+        } else if is_error && turn.usage_limit_reached {
+            Outcome::UsageLimited {
+                resets_at: turn.resets_at,
+            }
+        } else if is_error {
+            Outcome::Failed {
+                message: reply
+                    .clone()
+                    .or(subtype)
+                    .unwrap_or_else(|| "claude ended the turn without a result".to_owned()),
+            }
+        } else {
+            Outcome::Completed
+        };
+        RunEvent::TurnEnded(TurnEnd {
+            outcome,
+            reply,
+            usage: turn.usage,
+        })
+    }
+}
+
+/// The provider session a message names, if it is one of `claude`'s own
+/// (the user messages the adapter writes say `default`).
+fn session_of(message: &Message) -> Option<&str> {
+    match message {
+        Message::SystemInit(init) => init.session_id.as_deref(),
+        Message::SessionStateChanged(changed) => changed.session_id.as_deref(),
+        Message::Result(result) => result.session_id.as_deref(),
+        _ => None,
+    }
+}
+
+/// The tool a `can_use_tool` request names, as `claude` shows it.
+fn tool_of(request: &Value) -> String {
+    request["display_name"]
+        .as_str()
+        .or_else(|| request["tool_name"].as_str())
+        .unwrap_or("a tool")
+        .to_owned()
+}
+
+/// What a tool call acts on: the first of [`SUBJECT_FIELDS`] its input
+/// has, else the input as JSON.
+fn subject_of(input: &Value) -> String {
+    SUBJECT_FIELDS
+        .iter()
+        .find_map(|field| input[*field].as_str().filter(|value| !value.is_empty()))
+        .map_or_else(|| input.to_string(), str::to_owned)
+}
+
+/// The text blocks of an `assistant` message, joined.
+fn assistant_text(raw: &Value) -> String {
+    raw["message"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|block| block["text"].as_str())
+        .collect()
+}
+
+/// A `result`'s usage: its token counts, and the turn's cost from
+/// `model_usage_since_last_result`.
+fn usage_of(result: &Value) -> Option<TurnUsage> {
+    let usage = result.get("usage").filter(|u| u.is_object())?;
+    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+    let cost_usd = result["model_usage_since_last_result"]
+        .as_object()
+        .map(|models| {
+            models
+                .values()
+                .filter_map(|model| model["costUSD"].as_f64())
+                .sum()
+        });
+    Some(TurnUsage {
+        input_tokens: count("input_tokens"),
+        output_tokens: count("output_tokens"),
+        cache_creation_input_tokens: count("cache_creation_input_tokens"),
+        cache_read_input_tokens: count("cache_read_input_tokens"),
+        cost_usd,
+    })
+}
+
+/// Why a thread's `claude` did not start.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StartError {
+    #[error(transparent)]
+    Find(#[from] FindError),
+    #[error(transparent)]
+    Spawn(#[from] SpawnError),
+    /// `initialize` or `set_permission_mode` failed; `stderr` is what
+    /// `claude` last wrote there.
+    #[error("{error}")]
+    Control {
+        error: ControlError,
+        stderr: Vec<String>,
+    },
+    /// No working folder: a thread in no project, and no home folder.
+    #[error("there is no home folder to run claude in")]
+    NoHome,
+}
+
+/// A thread's `claude`, across turns. Dropping it kills the process tree;
+/// [`Run::shutdown`] lets it exit first.
+#[derive(Debug)]
+pub struct Run {
+    session: Session,
+    tracker: Tracker,
+    events: VecDeque<RunEvent>,
+}
+
+impl Run {
+    /// Start `claude` for a thread: in its working folder, resuming its
+    /// session if it has one, with the turn flags, then `initialize` and
+    /// the supervised permission mode.
+    pub async fn start(claude: &Claude, options: &RunOptions) -> Result<Self, StartError> {
+        let cwd = match &options.cwd {
+            Some(cwd) => cwd.clone(),
+            None => dirs::home_dir().ok_or(StartError::NoHome)?,
+        };
+        let session = Session::spawn(
+            claude,
+            &SessionOptions {
+                cwd,
+                args: options.args(),
+                env: Vec::new(),
+            },
+        )
+        .await?;
+        Self::begin(session).await
+    }
+
+    /// `initialize`, then set the permission mode, before any turn.
+    pub(crate) async fn begin(session: Session) -> Result<Self, StartError> {
+        let control = |error| StartError::Control {
+            error,
+            stderr: session.stderr_tail(),
+        };
+        let initialized = session.initialize().await.map_err(control)?;
+        tracing::debug!(
+            mode = ?initialized.current_permission_mode,
+            "claude initialized; setting the thread's permission mode"
+        );
+        session
+            .request(json!({"subtype": "set_permission_mode", "mode": PERMISSION_MODE}))
+            .await
+            .map_err(control)?;
+        Ok(Self {
+            session,
+            tracker: Tracker::default(),
+            events: VecDeque::new(),
+        })
+    }
+
+    /// Write a user message, as the Agent SDKs do.
+    pub fn send(&self, text: &str) -> Result<(), Closed> {
+        self.session.write(&json!({
+            "type": "user",
+            "message": {"role": "user", "content": text},
+            "parent_tool_use_id": null,
+            "session_id": "default",
+        }))
+    }
+
+    /// The next thing `claude` did; `None` once it has exited (its stdout
+    /// closed). Refuses on the way what it asks that oneiric cannot
+    /// answer (questions, hooks).
+    pub async fn next_event(&mut self) -> Option<RunEvent> {
+        loop {
+            if let Some(event) = self.events.pop_front() {
+                return Some(event);
+            }
+            let message = self.session.next_message().await?;
+            let (events, replies) = self.tracker.observe(&message);
+            for Reply::Answer { request_id, answer } in replies {
+                if self.session.respond(&request_id, answer).is_err() {
+                    tracing::debug!(%request_id, "claude's input closed before it was answered");
+                }
+            }
+            self.events.extend(events);
+        }
+    }
+
+    /// Give the user's answer to held request `request_id`. `Ok(false)`
+    /// if it is not held (it was answered, withdrawn, or its turn ended).
+    pub fn answer(&mut self, request_id: &str, answer: ApprovalAnswer) -> Result<bool, Closed> {
+        let Some(Reply::Answer { request_id, answer }) = self.tracker.answer(request_id, answer)
+        else {
+            return Ok(false);
+        };
+        self.session.respond(&request_id, answer).map(|()| true)
+    }
+
+    /// Whether `claude` is in a turn.
+    pub fn in_turn(&self) -> bool {
+        self.tracker.in_turn()
+    }
+
+    /// Ask `claude` to stop its turn; the turn then ends
+    /// [`Outcome::Interrupted`]. Keep reading [`Run::next_event`] for it.
+    pub async fn interrupt(&mut self) -> Result<(), ControlError> {
+        self.tracker.interrupting();
+        self.session
+            .request(json!({"subtype": "interrupt"}))
+            .await
+            .map(|_| ())
+    }
+
+    /// The last lines `claude` wrote to stderr.
+    pub fn stderr_tail(&self) -> Vec<String> {
+        self.session.stderr_tail()
+    }
+
+    /// The process's PID, if this run has one.
+    pub fn pid(&self) -> Option<u32> {
+        self.session.pid()
+    }
+
+    /// Close stdin, give `claude` its grace period to exit, then kill
+    /// what is left of its tree.
+    pub async fn shutdown(self) {
+        if let Err(err) = self.session.shutdown().await {
+            tracing::warn!(%err, "stopping claude failed");
+        }
+    }
+}
+
+/// What a boxed launch resolves to.
+pub type Launch = Pin<Box<dyn Future<Output = Result<Run, StartError>> + Send>>;
+
+/// Starts a thread's `claude`: the user's own ([`UsersClaude`]), or a fake
+/// in tests.
+pub trait Launcher: Send + Sync + 'static {
+    fn launch(&self, options: RunOptions) -> Launch;
+}
+
+/// The user's own `claude`, found again at every launch (so one installed
+/// or updated after the daemon started is used), its version checked
+/// every time (ADR 0008).
+#[derive(Debug, Clone, Default)]
+pub struct UsersClaude {
+    /// A path to use instead of looking on `PATH`.
+    pub explicit: Option<PathBuf>,
+}
+
+impl Launcher for UsersClaude {
+    fn launch(&self, options: RunOptions) -> Launch {
+        let explicit = self.explicit.clone();
+        Box::pin(async move {
+            let claude = Claude::find(explicit.as_deref())?;
+            Run::start(&claude, &options).await
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::message;
+    use crate::replay::{self, Report, Step};
+
+    const VERSION: &str = "2.1.352";
+
+    /// The `out` lines of process `process` of a recording (or of a
+    /// synthetic stand-in: `version` "synthetic").
+    fn outs(version: &str, name: &str, process: usize) -> Vec<Message> {
+        replay::load(version, name, process)
+            .into_iter()
+            .filter_map(|step| match step {
+                Step::Out(line) => Some(message::decode(&line)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Everything a tracker makes of `messages`, and what it answered.
+    fn track(tracker: &mut Tracker, messages: &[Message]) -> (Vec<RunEvent>, Vec<Reply>) {
+        let mut events = Vec::new();
+        let mut replies = Vec::new();
+        for message in messages {
+            let (e, r) = tracker.observe(message);
+            events.extend(e);
+            replies.extend(r);
+        }
+        (events, replies)
+    }
+
+    fn ended(events: &[RunEvent]) -> Vec<&TurnEnd> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                RunEvent::TurnEnded(end) => Some(end),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const SESSION: &str = "00000000-0000-0000-0000-000000000003";
+
+    #[test]
+    fn a_plain_turn_starts_ends_with_its_reply_and_usage_and_goes_idle() {
+        let (events, replies) = track(&mut Tracker::default(), &outs(VERSION, "plain-turn", 0));
+        assert_eq!(replies, []);
+        assert_eq!(
+            events,
+            [
+                RunEvent::SessionStarted {
+                    session_id: SESSION.into()
+                },
+                RunEvent::TurnStarted,
+                RunEvent::TurnEnded(TurnEnd {
+                    outcome: Outcome::Completed,
+                    reply: Some("hello".into()),
+                    usage: Some(TurnUsage {
+                        input_tokens: 2,
+                        output_tokens: 4,
+                        cache_creation_input_tokens: 19_223,
+                        cache_read_input_tokens: 0,
+                        cost_usd: Some(0.0038468),
+                    }),
+                }),
+                RunEvent::Idle,
+            ]
+        );
+    }
+
+    #[test]
+    fn each_of_two_turns_ends_with_its_own_reply_and_cost() {
+        let (events, _) = track(&mut Tracker::default(), &outs(VERSION, "two-turns", 0));
+        let ends = ended(&events);
+        let replies: Vec<_> = ends.iter().map(|end| end.reply.as_deref()).collect();
+        assert_eq!(replies, [Some("one"), Some("two")]);
+        // The second result's total_cost_usd is the session's running
+        // total; the turn's own cost is what it added.
+        let cost = ends[1].usage.unwrap().cost_usd.unwrap();
+        assert!((cost - 0.000_202_15).abs() < 1e-9, "{cost}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| **e == RunEvent::TurnStarted)
+                .count(),
+            2
+        );
+        assert_eq!(events.last(), Some(&RunEvent::Idle));
+    }
+
+    #[test]
+    fn an_interrupted_turn_ends_interrupted() {
+        let messages = outs(VERSION, "interrupt", 0);
+        let mut tracker = Tracker::default();
+        // Up to the moment the host interrupts: a tool is running.
+        let before = messages
+            .iter()
+            .position(|m| matches!(m, Message::ControlResponse(_)) && m != &messages[0])
+            .unwrap();
+        let (events, _) = track(&mut tracker, &messages[..before]);
+        assert!(ended(&events).is_empty());
+        assert!(tracker.in_turn());
+        tracker.interrupting();
+        let (events, _) = track(&mut tracker, &messages[before..]);
+        let ends = ended(&events);
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].outcome, Outcome::Interrupted);
+        assert_eq!(events.last(), Some(&RunEvent::Idle));
+    }
+
+    #[test]
+    fn an_error_result_nobody_asked_for_is_a_failure() {
+        let (events, _) = track(&mut Tracker::default(), &outs(VERSION, "interrupt", 0));
+        assert_eq!(
+            ended(&events)[0].outcome,
+            Outcome::Failed {
+                message: "error_during_execution".into()
+            }
+        );
+    }
+
+    /// The messages of a recording up to and including its first
+    /// `can_use_tool` request, and the rest.
+    fn split_at_approval(messages: &[Message]) -> (&[Message], &[Message]) {
+        let at = messages
+            .iter()
+            .position(
+                |m| matches!(m, Message::ControlRequest(r) if r.subtype() == Some("can_use_tool")),
+            )
+            .unwrap();
+        messages.split_at(at + 1)
+    }
+
+    const WRITE_REQUEST: &str = "00000000-0000-0000-0000-000000000032";
+
+    #[test]
+    fn a_tool_approval_is_reported_and_held_until_it_is_answered() {
+        let messages = outs(VERSION, "tool-allowed", 0);
+        let (asking, rest) = split_at_approval(&messages);
+        let mut tracker = Tracker::default();
+        let (events, replies) = track(&mut tracker, asking);
+        assert_eq!(replies, []);
+        assert_eq!(
+            events.last(),
+            Some(&RunEvent::ApprovalRequested(ToolApproval {
+                request_id: WRITE_REQUEST.into(),
+                tool: "Write".into(),
+                subject: "<project>\\hello.txt".into(),
+                description: Some("hello.txt".into()),
+            }))
+        );
+        assert_eq!(
+            tracker.answer(WRITE_REQUEST, ApprovalAnswer::Allow),
+            Some(Reply::Answer {
+                request_id: WRITE_REQUEST.into(),
+                answer: Ok(json!({"behavior": "allow", "updatedInput":
+                    {"file_path": "<project>\\hello.txt", "content": "hi"}})),
+            })
+        );
+        // Answered once only.
+        assert_eq!(tracker.answer(WRITE_REQUEST, ApprovalAnswer::Deny), None);
+        let (events, _) = track(&mut tracker, rest);
+        assert_eq!(ended(&events)[0].outcome, Outcome::Completed);
+    }
+
+    #[test]
+    fn a_denial_tells_claude_the_user_declined() {
+        let messages = outs(VERSION, "tool-denied", 0);
+        let (asking, _) = split_at_approval(&messages);
+        let mut tracker = Tracker::default();
+        track(&mut tracker, asking);
+        assert_eq!(
+            tracker.answer("00000000-0000-0000-0000-000000000037", ApprovalAnswer::Deny),
+            Some(Reply::Answer {
+                request_id: "00000000-0000-0000-0000-000000000037".into(),
+                answer: Ok(json!({"behavior": "deny", "message": DENIED_MESSAGE})),
+            })
+        );
+    }
+
+    #[test]
+    fn a_commands_approval_shows_the_command_and_what_claude_says_it_does() {
+        let (events, _) = track(&mut Tracker::default(), &outs(VERSION, "plan-mode", 0));
+        let bash = events
+            .iter()
+            .find_map(|e| match e {
+                RunEvent::ApprovalRequested(approval) if approval.tool == "Bash" => Some(approval),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            bash.subject,
+            "cd \"<project>\" && cargo test 2>&1 | tail -n 30"
+        );
+        assert_eq!(
+            bash.description.as_deref(),
+            Some("Run cargo test in project directory")
+        );
+    }
+
+    #[test]
+    fn a_tool_without_a_known_subject_shows_its_input() {
+        assert_eq!(subject_of(&json!({"command": "ls"})), "ls");
+        assert_eq!(
+            subject_of(&json!({"url": "https://example.com"})),
+            "https://example.com"
+        );
+        assert_eq!(subject_of(&json!({"a": 1})), r#"{"a":1}"#);
+        // An empty field says nothing: the input instead (one key, so the
+        // order of keys does not depend on serde_json's features).
+        assert_eq!(subject_of(&json!({"command": ""})), r#"{"command":""}"#);
+    }
+
+    #[test]
+    fn a_question_is_declined_at_once_until_oneiric_can_show_it() {
+        let (events, replies) = track(
+            &mut Tracker::default(),
+            &outs(VERSION, "ask-user-question", 0),
+        );
+        assert!(matches!(
+            &replies[..],
+            [Reply::Answer { answer: Ok(answer), .. }]
+                if *answer == json!({"behavior": "deny", "message": QUESTIONS_NOT_BUILT})
+        ));
+        assert!(events.contains(&RunEvent::ToolDenied {
+            tool: "AskUserQuestion".into(),
+            reason: QUESTIONS_NOT_BUILT.into(),
+        }));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, RunEvent::ApprovalRequested(_)))
+        );
+    }
+
+    #[test]
+    fn a_withdrawn_request_is_reported_once_and_no_longer_answered() {
+        let mut tracker = Tracker::default();
+        let lines = [
+            json!({"type": "system", "subtype": "session_state_changed", "state": "running"}),
+            json!({"type": "control_request", "request_id": "r1", "request": {
+                "subtype": "can_use_tool", "tool_name": "Bash",
+                "input": {"command": "rm -rf build"}, "tool_use_id": "t1"}}),
+            json!({"type": "control_cancel_request", "request_id": "r1"}),
+            json!({"type": "control_cancel_request", "request_id": "r1"}),
+        ];
+        let messages: Vec<_> = lines
+            .iter()
+            .map(|l| message::decode(&l.to_string()))
+            .collect();
+        let (events, _) = track(&mut tracker, &messages);
+        let withdrawn: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, RunEvent::ApprovalWithdrawn { .. }))
+            .collect();
+        assert_eq!(
+            withdrawn,
+            [&RunEvent::ApprovalWithdrawn {
+                request_id: "r1".into()
+            }]
+        );
+        assert_eq!(tracker.answer("r1", ApprovalAnswer::Allow), None);
+    }
+
+    #[test]
+    fn requests_still_held_when_the_turn_ends_are_dropped() {
+        let mut tracker = Tracker::default();
+        let (events, _) = track(&mut tracker, &outs(VERSION, "tool-allowed", 0));
+        assert!(!ended(&events).is_empty());
+        assert_eq!(tracker.answer(WRITE_REQUEST, ApprovalAnswer::Allow), None);
+    }
+
+    #[test]
+    fn a_turn_a_usage_limit_stops_is_usage_limited_until_its_reset() {
+        let (events, _) = track(
+            &mut Tracker::default(),
+            &outs("synthetic", "usage-limit-stop", 0),
+        );
+        let ends = ended(&events);
+        assert_eq!(
+            ends[0].outcome,
+            Outcome::UsageLimited {
+                resets_at: Some(946_684_800)
+            }
+        );
+        assert!(
+            ends[0]
+                .reply
+                .as_deref()
+                .unwrap()
+                .starts_with("You've hit your")
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_error_that_is_not_a_usage_limit_is_a_failure() {
+        let mut tracker = Tracker::default();
+        let lines = [
+            json!({"type": "system", "subtype": "session_state_changed", "state": "running"}),
+            json!({"type": "assistant", "error": "rate_limit", "message": {"content": [
+                {"type": "text", "text": "API Error: 429 too many requests"}]}}),
+            json!({"type": "result", "subtype": "success", "is_error": true,
+                   "result": "API Error: 429 too many requests"}),
+            json!({"type": "system", "subtype": "session_state_changed", "state": "idle"}),
+        ];
+        let messages: Vec<_> = lines
+            .iter()
+            .map(|l| message::decode(&l.to_string()))
+            .collect();
+        let (events, _) = track(&mut tracker, &messages);
+        assert_eq!(
+            ended(&events)[0].outcome,
+            Outcome::Failed {
+                message: "API Error: 429 too many requests".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_turn_waits_for_a_usage_limit_once_then_goes_on() {
+        let (events, _) = track(
+            &mut Tracker::default(),
+            &outs("synthetic", "usage-limit-wait", 0),
+        );
+        let waits: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, RunEvent::WaitingForUsageLimit { .. }))
+            .collect();
+        assert_eq!(
+            waits,
+            [&RunEvent::WaitingForUsageLimit {
+                resets_at: Some(946_684_800)
+            }]
+        );
+        let cleared = events
+            .iter()
+            .position(|e| *e == RunEvent::UsageLimitCleared)
+            .unwrap();
+        let end = events
+            .iter()
+            .position(|e| matches!(e, RunEvent::TurnEnded(_)))
+            .unwrap();
+        assert!(cleared < end);
+        assert_eq!(ended(&events)[0].outcome, Outcome::Completed);
+    }
+
+    #[test]
+    fn a_background_subagent_keeps_the_turn_running_until_claude_is_idle() {
+        let (events, _) = track(
+            &mut Tracker::default(),
+            &outs(VERSION, "subagent-background", 0),
+        );
+        // Two results (the reply, then claude going on with the subagent's
+        // answer) and one idle: one turn.
+        let ends = ended(&events);
+        assert_eq!(ends.len(), 1, "{events:?}");
+        assert_eq!(events.last(), Some(&RunEvent::Idle));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| **e == RunEvent::TurnStarted)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn idle_waits_for_background_tasks_to_finish() {
+        let mut tracker = Tracker::default();
+        let lines = [
+            json!({"type": "system", "subtype": "session_state_changed", "state": "running"}),
+            json!({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "a"}]}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "ok"}),
+            json!({"type": "system", "subtype": "session_state_changed", "state": "idle"}),
+        ];
+        let messages: Vec<_> = lines
+            .iter()
+            .map(|l| message::decode(&l.to_string()))
+            .collect();
+        let (events, _) = track(&mut tracker, &messages);
+        assert!(matches!(events.last(), Some(RunEvent::TurnEnded(_))));
+        let done = json!({"type": "system", "subtype": "background_tasks_changed", "tasks": []});
+        let (events, _) = tracker.observe(&message::decode(&done.to_string()));
+        assert_eq!(events, [RunEvent::Idle]);
+    }
+
+    #[test]
+    fn without_session_state_a_turn_ends_at_its_result() {
+        let mut tracker = Tracker::default();
+        let result = json!({"type": "result", "subtype": "success", "is_error": false,
+                            "result": "hi", "session_id": "s"});
+        let (events, _) = tracker.observe(&message::decode(&result.to_string()));
+        assert!(matches!(
+            &events[..],
+            [
+                RunEvent::SessionStarted { .. },
+                RunEvent::TurnEnded(TurnEnd {
+                    outcome: Outcome::Completed,
+                    ..
+                }),
+                RunEvent::Idle
+            ]
+        ));
+    }
+
+    #[test]
+    fn other_requests_from_claude_are_refused_not_left_waiting() {
+        let request = json!({"type": "control_request", "request_id": "r1",
+                             "request": {"subtype": "hook_callback"}});
+        let (_, replies) = Tracker::default().observe(&message::decode(&request.to_string()));
+        assert!(matches!(
+            &replies[..],
+            [Reply::Answer { request_id, answer: Err(_) }] if request_id == "r1"
+        ));
+    }
+
+    #[test]
+    fn a_run_asks_for_partial_messages_approvals_over_stdio_one_settings_object_and_its_session() {
+        let mut settings = Map::new();
+        settings.insert("autoContinueAtUsageLimit".into(), json!(true));
+        let options = RunOptions {
+            cwd: None,
+            resume: Some("s-1".into()),
+            settings,
+        };
+        assert_eq!(
+            options.args(),
+            [
+                "--include-partial-messages",
+                "--permission-prompt-tool",
+                "stdio",
+                "--settings",
+                r#"{"autoContinueAtUsageLimit":true}"#,
+                "--resume",
+                "s-1"
+            ]
+            .map(OsString::from)
+        );
+        let fresh = RunOptions::default().args();
+        assert_eq!(fresh.len(), 5);
+        assert_eq!(fresh[4], "{}");
+    }
+
+    /// `steps` with the permission mode the run sets after `initialize`
+    /// (no recording has it), answered as `claude` answers a request it
+    /// takes.
+    fn with_permission_mode(mut steps: Vec<Step>) -> Vec<Step> {
+        let after_initialize = steps
+            .iter()
+            .position(|step| matches!(step, Step::Out(line) if line.contains("\"req_1\"")))
+            .unwrap()
+            + 1;
+        let request = json!({"type": "control_request", "request_id": "req_2",
+                             "request": {"subtype": "set_permission_mode", "mode": "default"}});
+        let answer = json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": "req_2", "response": {}}});
+        steps.splice(
+            after_initialize..after_initialize,
+            [Step::In(request), Step::Out(answer.to_string())],
+        );
+        steps
+    }
+
+    /// Read `run`'s events until it is idle.
+    async fn until_idle(run: &mut Run) -> Vec<RunEvent> {
+        let mut events = Vec::new();
+        while let Some(event) = run.next_event().await {
+            let idle = event == RunEvent::Idle;
+            events.push(event);
+            if idle {
+                break;
+            }
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn a_run_sets_supervised_mode_and_writes_a_turn_as_the_sdk_does() {
+        let steps = with_permission_mode(replay::load(VERSION, "plain-turn", 0));
+        let (transport, player) = replay::play(steps);
+        let mut run = Run::begin(Session::over(transport)).await.unwrap();
+        run.send("Reply with exactly the word: hello").unwrap();
+        let events = until_idle(&mut run).await;
+        assert!(matches!(
+            ended(&events)[..],
+            [TurnEnd {
+                outcome: Outcome::Completed,
+                ..
+            }]
+        ));
+        run.shutdown().await;
+        let report = player.await.unwrap();
+        assert_eq!(report.mismatch, None);
+        assert_eq!(report.matched, 3);
+        assert_eq!(report.unreached, 0);
+    }
+
+    /// The prompt a recording's host wrote.
+    fn prompt_of(steps: &[Step]) -> String {
+        steps
+            .iter()
+            .find_map(|step| match step {
+                Step::In(line) if line["type"] == "user" => {
+                    line["message"]["content"].as_str().map(str::to_owned)
+                }
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    /// Run a recording that asks one approval, answering it with `answer`
+    /// as soon as it is asked; the events until idle.
+    async fn answering(steps: Vec<Step>, answer: ApprovalAnswer) -> (Vec<RunEvent>, Report) {
+        let prompt = prompt_of(&steps);
+        let (transport, player) = replay::play(steps);
+        let mut run = Run::begin(Session::over(transport)).await.unwrap();
+        run.send(&prompt).unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = run.next_event().await {
+            if let RunEvent::ApprovalRequested(approval) = &event {
+                assert!(run.answer(&approval.request_id, answer).unwrap());
+            }
+            let idle = event == RunEvent::Idle;
+            events.push(event);
+            if idle {
+                break;
+            }
+        }
+        run.shutdown().await;
+        (events, player.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_run_writes_an_allowed_approval_as_claude_expects_it() {
+        let steps = with_permission_mode(replay::load(VERSION, "tool-allowed", 0));
+        let (events, report) = answering(steps, ApprovalAnswer::Allow).await;
+        assert_eq!(ended(&events)[0].reply.as_deref(), Some("done"));
+        assert_eq!(report.mismatch, None);
+        assert_eq!(report.unreached, 0);
+    }
+
+    #[tokio::test]
+    async fn a_run_writes_a_denied_approval_as_claude_expects_it() {
+        let mut steps = with_permission_mode(replay::load(VERSION, "tool-denied", 0));
+        // The recorder declined with words of its own.
+        for step in &mut steps {
+            if let Step::In(line) = step
+                && line["response"]["response"]["behavior"] == "deny"
+            {
+                line["response"]["response"]["message"] = json!(DENIED_MESSAGE);
+            }
+        }
+        let (events, report) = answering(steps, ApprovalAnswer::Deny).await;
+        assert_eq!(ended(&events)[0].reply.as_deref(), Some("denied"));
+        assert_eq!(report.mismatch, None);
+        assert_eq!(report.unreached, 0);
+    }
+
+    #[tokio::test]
+    async fn a_run_interrupts_its_turn() {
+        let (transport, _player) = replay::play_leniently(replay::load(VERSION, "interrupt", 0));
+        let mut run = Run::begin(Session::over(transport)).await.unwrap();
+        run.send("Run this exact Bash command and nothing else: sleep 60")
+            .unwrap();
+        // Until claude reports the tool running.
+        while run.next_event().await != Some(RunEvent::TurnStarted) {}
+        run.interrupt().await.unwrap();
+        let events = until_idle(&mut run).await;
+        assert_eq!(ended(&events)[0].outcome, Outcome::Interrupted);
+        run.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_resumed_run_goes_on_in_the_same_session() {
+        let (transport, player) = replay::play_leniently(replay::load(VERSION, "resume", 1));
+        let mut run = Run::begin(Session::over(transport)).await.unwrap();
+        run.send("What was the code word? Reply with only the word.")
+            .unwrap();
+        let events = until_idle(&mut run).await;
+        assert_eq!(
+            events[0],
+            RunEvent::SessionStarted {
+                session_id: SESSION.into()
+            }
+        );
+        assert_eq!(ended(&events)[0].reply.as_deref(), Some("pineapple"));
+        run.shutdown().await;
+        let written = player.await.unwrap();
+        let kinds: Vec<_> = written
+            .iter()
+            .map(|line| {
+                line["request"]["subtype"]
+                    .as_str()
+                    .unwrap_or(line["type"].as_str().unwrap_or("?"))
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(kinds, ["initialize", "set_permission_mode", "user"]);
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_permission_mode_is_refused_does_not_start() {
+        let (session_end, mut claude) = crate::transport::Transport::pair();
+        let fake = async move {
+            for _ in 0..2 {
+                let line: Value =
+                    serde_json::from_str(&claude.incoming.recv().await.unwrap()).unwrap();
+                let id = line["request_id"].clone();
+                let response = if line["request"]["subtype"] == "initialize" {
+                    json!({"subtype": "success", "request_id": id, "response": {}})
+                } else {
+                    json!({"subtype": "error", "request_id": id, "error": "not allowed"})
+                };
+                claude
+                    .outgoing
+                    .send(json!({"type": "control_response", "response": response}).to_string())
+                    .unwrap();
+            }
+            claude
+        };
+        let (started, _claude) = tokio::join!(Run::begin(Session::over(session_end)), fake);
+        assert!(matches!(
+            started,
+            Err(StartError::Control {
+                error: ControlError::Refused { .. },
+                ..
+            })
+        ));
+    }
+}

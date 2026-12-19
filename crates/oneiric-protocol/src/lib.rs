@@ -33,6 +33,14 @@
 //! [`ServerMessage::Welcome`] with `reset: true` and sends a snapshot;
 //! the client must discard what it had.
 //!
+//! A thread runs turns on its agent: [`WireCommand::SendMessage`] starts
+//! one, and the thread's row says what it is doing
+//! ([`WireThread::status`]) as it changes. When the agent asks whether it
+//! may run a tool call, the row lists the request
+//! ([`WireThread::approvals`]) and its status is `needs_approval` until a
+//! client answers it with [`WireCommand::ResolveApproval`] (or the turn
+//! ends, which cancels it).
+//!
 //! Every command gets exactly one reply on the connection that sent it:
 //! [`ServerMessage::Accepted`], [`ServerMessage::Rejected`] or
 //! [`ServerMessage::Failed`]. If the daemon cannot tell whether a command
@@ -49,6 +57,11 @@
 //! A client watching the settings gets the settings a write left before
 //! its reply, so its next write can name their version.
 //!
+//! A client that sends [`ClientMessage::WatchUsage`] gets each provider's
+//! plan usage ([`ServerMessage::Usage`]) at once, if the daemon has read it
+//! yet, and again whenever it changes, for as long as the connection
+//! lasts. The daemon reads it only while some client watches it.
+//!
 //! Changes are additive within a [`PROTOCOL_VERSION`]; anything else bumps it.
 //! Version 1 is unreleased and may still change incompatibly.
 //! The JSON Schema from [`json_schema`] is the contract for non-Rust clients
@@ -58,6 +71,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub mod settings;
+pub mod usage;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -84,6 +98,9 @@ pub enum ClientMessage {
     /// Send the settings now and whenever they change. Sending it again
     /// sends them again.
     WatchSettings,
+    /// Send each provider's plan usage now (if it has been read) and
+    /// whenever it changes. Sending it again sends it again.
+    WatchUsage,
     /// Set one setting in the daemon's settings file. The reply is
     /// `accepted`, `conflict` (the file changed since `expected_version`),
     /// `rejected` (no such setting, a value it cannot take, or a file that
@@ -111,7 +128,7 @@ pub enum ClientMessage {
 }
 
 /// Messages the daemon sends to a client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
     Welcome {
@@ -185,6 +202,9 @@ pub enum ServerMessage {
         /// not parse, cannot be read, or is not watched), for people.
         problems: Vec<String>,
     },
+    /// One provider's plan usage as it now is, to a client watching it:
+    /// it replaces what the client knew of that provider's usage.
+    Usage(usage::WireUsage),
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },
 }
@@ -243,6 +263,33 @@ pub enum WireCommand {
     DeleteThread {
         thread_id: ThreadId,
     },
+    /// Send `text` to the thread's agent, starting a turn: its row's
+    /// `status` goes to `running` and back to `idle` when the turn ends.
+    /// Sent as typed; one with nothing but whitespace is rejected, and so
+    /// is one sent while the thread is running a turn.
+    SendMessage {
+        thread_id: ThreadId,
+        text: String,
+    },
+    /// Answer the approval `request_id` the thread's row lists: the agent
+    /// runs the tool call (`allow`, this once) or is told the user declined
+    /// it (`deny`). Rejected if the thread does not list that request (it
+    /// was answered, or its turn ended).
+    ResolveApproval {
+        thread_id: ThreadId,
+        request_id: String,
+        decision: WireApprovalDecision,
+    },
+}
+
+/// The answer to an approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireApprovalDecision {
+    /// Run the tool call, this once.
+    Allow,
+    /// Do not run it.
+    Deny,
 }
 
 /// A project's id on the wire: a bare number, allocated by the daemon,
@@ -317,6 +364,55 @@ pub struct WireThread {
     /// When it was archived; `null` while it is not.
     #[serde(default)]
     pub archived_at_ms: Option<u64>,
+    /// What it is doing; left out while it is idle.
+    #[serde(default, skip_serializing_if = "WireThreadStatus::is_idle")]
+    pub status: WireThreadStatus,
+    /// The tool calls its agent waits for an answer to, oldest first; left
+    /// out when there are none. While there are any, `status` is
+    /// `needs_approval`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvals: Vec<WireApproval>,
+}
+
+/// A tool call the agent asks to run, waiting for the user's answer, in
+/// the words to show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireApproval {
+    /// The agent's id for the request; `resolve_approval` names it.
+    pub request_id: String,
+    /// The tool, as the agent names it (`Bash`, `Edit`).
+    pub tool: String,
+    /// What it acts on: a command, a file, a URL (may span lines).
+    pub subject: String,
+    /// What the agent says the call does, if it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub requested_at_ms: u64,
+}
+
+/// What a thread is doing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WireThreadStatus {
+    /// No turn is running.
+    #[default]
+    Idle,
+    /// A turn is running.
+    Running,
+    /// A turn is running and waiting for a plan's usage limit to reset,
+    /// at `resets_at_ms` (milliseconds since the Unix epoch) if known; the
+    /// agent goes on by itself then.
+    WaitingForUsageLimit { resets_at_ms: Option<u64> },
+    /// A turn is running and its agent waits for the user to answer an
+    /// approval (the row's `approvals`). It outranks waiting for a usage
+    /// limit, which ends by itself.
+    NeedsApproval,
+}
+
+impl WireThreadStatus {
+    pub fn is_idle(&self) -> bool {
+        *self == Self::Idle
+    }
 }
 
 /// JSON Schema for both message directions, the contract for non-Rust clients.
@@ -368,6 +464,88 @@ mod tests {
         assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
     }
 
+    /// A message to a thread names it and carries the text as typed.
+    #[test]
+    fn send_message_wire_format() {
+        let command = WireCommand::SendMessage {
+            thread_id: ThreadId::new(7),
+            text: " hi\n".into(),
+        };
+        let json = r#"{"type":"send_message","thread_id":7,"text":" hi\n"}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+    }
+
+    /// A running thread says so; an idle one's row is as it always was.
+    #[test]
+    fn a_threads_status_is_on_its_row_unless_idle() {
+        let thread = |status| WireThread {
+            thread_id: ThreadId::new(7),
+            project_id: None,
+            title: "t".into(),
+            created_at_ms: 0,
+            archived_at_ms: None,
+            status,
+            approvals: Vec::new(),
+        };
+        let running = thread(WireThreadStatus::Running);
+        let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"}}"#;
+        assert_eq!(serde_json::to_string(&running).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), running);
+        let waiting = thread(WireThreadStatus::WaitingForUsageLimit {
+            resets_at_ms: Some(946_684_800_000),
+        });
+        assert!(serde_json::to_string(&waiting).unwrap().ends_with(
+            r#""status":{"state":"waiting_for_usage_limit","resets_at_ms":946684800000}}"#
+        ));
+        let idle = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;
+        assert_eq!(
+            serde_json::to_string(&thread(WireThreadStatus::Idle)).unwrap(),
+            idle
+        );
+        assert_eq!(
+            serde_json::from_str::<WireThread>(idle).unwrap().status,
+            WireThreadStatus::Idle
+        );
+    }
+
+    /// A thread whose agent waits for an answer says so and lists what it
+    /// asks; without one, `approvals` is left out.
+    #[test]
+    fn a_thread_needing_approval_lists_its_requests() {
+        let thread = WireThread {
+            thread_id: ThreadId::new(7),
+            project_id: None,
+            title: "t".into(),
+            created_at_ms: 0,
+            archived_at_ms: None,
+            status: WireThreadStatus::NeedsApproval,
+            approvals: vec![WireApproval {
+                request_id: "r1".into(),
+                tool: "Bash".into(),
+                subject: "cargo test".into(),
+                description: None,
+                requested_at_ms: 5,
+            }],
+        };
+        let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"needs_approval"},"approvals":[{"request_id":"r1","tool":"Bash","subject":"cargo test","requested_at_ms":5}]}"#;
+        assert_eq!(serde_json::to_string(&thread).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
+    }
+
+    #[test]
+    fn resolve_approval_wire_format() {
+        let command = WireCommand::ResolveApproval {
+            thread_id: ThreadId::new(7),
+            request_id: "r1".into(),
+            decision: WireApprovalDecision::Deny,
+        };
+        let json =
+            r#"{"type":"resolve_approval","thread_id":7,"request_id":"r1","decision":"deny"}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+    }
+
     /// Ids are typed in Rust and bare numbers on the wire.
     #[test]
     fn ids_are_bare_numbers_on_the_wire() {
@@ -377,10 +555,36 @@ mod tests {
             title: "t".into(),
             created_at_ms: 0,
             archived_at_ms: None,
+            status: WireThreadStatus::Idle,
+            approvals: Vec::new(),
         };
         let json =
             r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
         assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
+    }
+
+    /// Usage is watched with a bare message, and arrives as the usage's
+    /// own fields beside the tag.
+    #[test]
+    fn usage_wire_format_is_stable() {
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::WatchUsage).unwrap(),
+            r#"{"type":"watch_usage"}"#
+        );
+        let message = ServerMessage::Usage(usage::WireUsage {
+            provider: usage::WireProvider::Claude,
+            available: false,
+            plan: None,
+            windows: Vec::new(),
+            checked_at_ms: 1_000,
+            stale: false,
+        });
+        let json = r#"{"type":"usage","provider":"claude","available":false,"plan":null,"windows":[],"checked_at_ms":1000,"stale":false}"#;
+        assert_eq!(serde_json::to_string(&message).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(json).unwrap(),
+            message
+        );
     }
 }

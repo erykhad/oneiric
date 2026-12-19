@@ -7,8 +7,14 @@
 //! then live changes; see [`oneiric_engine::ResumeStream`]) while it
 //! handles commands, until the socket closes. A client that asks to watch
 //! the settings gets them at once and after every change of the settings
-//! file ([`oneiric_settings::Watched`]). The connection only translates
-//! frames; [`wire`] maps domain types to wire types.
+//! file ([`oneiric_settings::Watched`]); one that asks to watch the plan
+//! usage gets it at once (once read) and after every change
+//! ([`oneiric_provider_claude::UsageFeed`], which reads it only while
+//! someone watches). The connection only translates frames; [`wire`] maps
+//! domain types to wire types.
+//!
+//! Effects run on [`ClaudeExecutor`]: a thread's turns on the user's own
+//! `claude` (`oneiric-provider-claude`).
 //!
 //! Binds to loopback by default. Pairing and scoped auth for remote clients
 //! are not implemented yet; do not expose this port beyond 127.0.0.1.
@@ -27,20 +33,25 @@ use axum::routing::get;
 use oneiric_engine::{EngineError, EngineHandle};
 use oneiric_protocol::settings::SettingOverride;
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
+use oneiric_provider_claude::{UsageFeed, UsageReport};
 use oneiric_settings::{Loaded, SettingsWriter, WriteError};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+mod claude;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 mod wire;
 
-/// What every connection shares: the engine, the settings, and the signal
-/// to close.
+pub use claude::{ClaudeExecutor, IDLE_STOP_AFTER};
+
+/// What every connection shares: the engine, the settings, the plan usage,
+/// and the signal to close.
 #[derive(Clone)]
 struct Shared {
     engine: EngineHandle,
     settings: DaemonSettings,
+    usage: UsageFeed,
     /// Becomes `true` when the server shuts down.
     shutdown: watch::Receiver<bool>,
 }
@@ -77,23 +88,26 @@ pub async fn serve(
     listener: TcpListener,
     engine: EngineHandle,
     settings: DaemonSettings,
+    usage: UsageFeed,
 ) -> std::io::Result<()> {
-    serve_until(listener, engine, settings, std::future::pending()).await
+    serve_until(listener, engine, settings, usage, std::future::pending()).await
 }
 
 /// Serve until `shutdown` completes: then stop accepting and close every
 /// open connection (clients reconnect and resume, as from any lost
 /// connection).
-pub(crate) async fn serve_until(
+pub async fn serve_until(
     listener: TcpListener,
     engine: EngineHandle,
     settings: DaemonSettings,
+    usage: UsageFeed,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let (closing, closed) = watch::channel(false);
     let app = Router::new().route("/ws", get(upgrade)).with_state(Shared {
         engine,
         settings,
+        usage,
         shutdown: closed,
     });
     axum::serve(listener, app)
@@ -154,6 +168,9 @@ struct Connection {
     settings_overrides: Vec<(String, SettingOverride)>,
     /// The client asked for the settings and their changes.
     watching_settings: bool,
+    usage_feed: UsageFeed,
+    /// The plan usage and its changes, once the client asked for them.
+    usage: Option<watch::Receiver<Option<UsageReport>>>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -166,6 +183,8 @@ impl Connection {
             settings_writer: shared.settings.writer,
             settings_overrides: shared.settings.overrides,
             watching_settings: false,
+            usage_feed: shared.usage,
+            usage: None,
             shutdown: shared.shutdown,
         }
     }
@@ -203,6 +222,13 @@ impl Connection {
                         Ok(()) => self.send_settings().await?,
                         // The daemon stopped following its settings.
                         Err(_) => self.watching_settings = false,
+                    }
+                }
+                changed = usage_changed(&mut self.usage) => {
+                    match changed {
+                        Ok(()) => self.send_usage().await?,
+                        // The monitor stopped.
+                        Err(_) => self.usage = None,
                     }
                 }
                 change = stream.next() => {
@@ -308,6 +334,10 @@ impl Connection {
                 self.watching_settings = true;
                 self.send_settings().await
             }
+            Ok(ClientMessage::WatchUsage) => {
+                self.usage = Some(self.usage_feed.watch());
+                self.send_usage().await
+            }
             Ok(ClientMessage::Hello { .. }) => {
                 self.send(&ServerMessage::Error {
                     message: "hello may only be sent once".into(),
@@ -343,6 +373,19 @@ impl Connection {
         self.send(&message).await
     }
 
+    /// Send the plan usage as it now is, if it has been read; a change
+    /// before this is covered.
+    async fn send_usage(&mut self) -> Result<(), ConnectionError> {
+        let message = self
+            .usage
+            .as_mut()
+            .and_then(|usage| usage.borrow_and_update().as_ref().map(wire::usage));
+        match message {
+            Some(message) => self.send(&message).await,
+            None => Ok(()),
+        }
+    }
+
     async fn send(&mut self, message: &ServerMessage) -> Result<(), ConnectionError> {
         let text = serde_json::to_string(message)
             .map_err(|err| ConnectionError::Protocol(err.to_string()))?;
@@ -350,6 +393,16 @@ impl Connection {
             .send(Message::Text(text.into()))
             .await
             .map_err(ConnectionError::Socket)
+    }
+}
+
+/// Completes when the watched usage changes (never, while not watched).
+async fn usage_changed(
+    usage: &mut Option<watch::Receiver<Option<UsageReport>>>,
+) -> Result<(), watch::error::RecvError> {
+    match usage {
+        Some(usage) => usage.changed().await,
+        None => std::future::pending().await,
     }
 }
 

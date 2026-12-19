@@ -4,16 +4,22 @@
 //! gallery <component> [--out <file.png>]
 //! components: workspace, workspace-empty, workspace-long,
 //!             workspace-collapsed, sidebar-collapsed, thread-selected,
+//!             thread-running, thread-needs-approval,
 //!             project-renaming, thread-renaming, sidebar-archived,
 //!             delete-project, delete-thread,
 //!             composer-in-project,
 //!             composer-typed, composer-rejected, composer-not-sent,
 //!             settings, settings-modified, settings-overridden, settings-problems,
 //!             settings-disconnected, settings-search, settings-appearance,
-//!             tokens
+//!             workspace-usage, workspace-usage-limited,
+//!             tokens, usage-meter, approval
 //! ```
 //!
-//! `tokens` is the theme's token sheet (`oneiric_ui::theme::preview`).
+//! `tokens` is the theme's token sheet (`oneiric_ui::theme::preview`);
+//! `usage-meter` is the status bar's usage meter in every state, each
+//! with its tooltip drawn open (`oneiric_ui::components::usage::preview`);
+//! `approval` is the approval card in each state
+//! (`oneiric_ui::components::approval::preview`).
 //!
 //! With `--out` the window is captured after it has rendered, saved as
 //! PNG, and the process exits. Capturing needs GPUI's `test-support`
@@ -27,10 +33,13 @@ use gpui::{
 };
 use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
+use oneiric_protocol::usage::WireUsageStatus;
 use oneiric_protocol::{ProjectId, ThreadId, WireProject};
+use oneiric_ui::clock::unix_now_ms;
 use oneiric_ui::view_model::settings::{
     ClientPreferences, SETTINGS_CHANGED, SectionId, SettingsChange, SettingsModel,
 };
+use oneiric_ui::view_model::usage;
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, Group, Target, WorkspaceModel};
 use oneiric_ui::views::WorkspaceView;
 use oneiric_ui::views::settings::{SETTINGS_WINDOW, SettingsView};
@@ -38,12 +47,14 @@ use std::path::PathBuf;
 
 const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without-threads, workspace-long, workspace-collapsed, \
                           sidebar-collapsed, \
-                          thread-selected, project-renaming, thread-renaming, \
+                          thread-selected, thread-running, thread-needs-approval, \
+                          project-renaming, thread-renaming, \
                           sidebar-archived, delete-project, delete-thread, command-palette, \
                           composer-in-project, composer-typed, \
                           composer-rejected, composer-not-sent, \
                           settings, settings-modified, settings-overridden, settings-problems, \
-                          settings-disconnected, settings-search, settings-appearance, tokens";
+                          settings-disconnected, settings-search, settings-appearance, \
+                          workspace-usage, workspace-usage-limited, tokens, usage-meter, approval";
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
@@ -68,6 +79,10 @@ enum Component {
 fn component(name: &str) -> Option<Component> {
     match name {
         "tokens" => Some(Component::Preview(oneiric_ui::theme::preview::tokens)),
+        "usage-meter" => Some(Component::Preview(oneiric_ui::components::usage::preview)),
+        "approval" => Some(Component::Preview(
+            oneiric_ui::components::approval::preview,
+        )),
         "settings-search" => Some(Component::Settings(
             Box::new(SettingsModel::fixture(LogLevel::Info)),
             "level",
@@ -200,7 +215,18 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
             model.select_thread(ThreadId::new(4));
             Some((model, ""))
         }
+        "thread-running" => Some((WorkspaceModel::fixture_with_turns(), "")),
+        "thread-needs-approval" => Some((WorkspaceModel::fixture_with_approval(), "")),
         "sidebar-archived" => Some((WorkspaceModel::fixture_with_archived(), "")),
+        "workspace-usage" | "workspace-usage-limited" => {
+            let (percent, status) = match component {
+                "workspace-usage" => (38., WireUsageStatus::Allowed),
+                _ => (100., WireUsageStatus::Limited),
+            };
+            let mut model = WorkspaceModel::fixture_with_projects();
+            model.set_usage(Some(usage::fixture(percent, status, unix_now_ms())));
+            Some((model, ""))
+        }
         "composer-in-project" => {
             let mut model = WorkspaceModel::fixture_with_projects();
             model.start_draft(Group::Project(ProjectId::new(2)));

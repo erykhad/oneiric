@@ -9,12 +9,13 @@ mod workspace;
 
 pub use menu_bar::MenuBar;
 pub use workspace::{
-    Account, Banner, Center, DELETE_THREAD_LABEL, DeletePrompt, FullScreenToggle, Group,
-    NEW_THREAD_LABEL, NO_PROJECT, PaletteThread, ProjectRow, Restore, RightTab, RowMenu, Selection,
-    SidebarBody, SidebarEntry, Target, ThreadRow, WorkspaceModel,
+    Account, ApprovalCard, Banner, Center, DELETE_THREAD_LABEL, DeletePrompt, FullScreenToggle,
+    Group, NEW_THREAD_LABEL, NO_PROJECT, PaletteThread, ProjectRow, Restore, RightTab, RowMenu,
+    RowStatus, Selection, SidebarBody, SidebarEntry, Target, ThreadRow, WorkspaceModel,
 };
 
 pub mod settings;
+pub mod usage;
 
 use oneiric_protocol::ThreadId;
 

@@ -11,18 +11,34 @@
 //!
 //! Modules follow the event-sourcing loop (ADR 0003): [`Command`]s go into
 //! [`decide`], which yields [`Event`]s, which [`State::apply`] folds into the
-//! projection. Ids, timestamps and project roots are value types of their own.
+//! projection. A decision may also ask for [`Effect`]s, side effects the
+//! engine runs after it commits; what they find out comes back as commands.
+//! Ids, timestamps and project roots are value types of their own.
+//!
+//! A thread runs turns on its provider one at a time: a message starts
+//! one, with an [`Effect::RunTurn`], and what the provider's executor finds
+//! out while it runs comes back as commands that move the thread's status
+//! ([`ThreadStatus`]) and end the turn ([`TurnOutcome`]). A provider may
+//! ask, mid-turn, to run a tool call: the request waits as a
+//! [`PendingApproval`] until the user answers it ([`ApprovalDecision`]),
+//! and an [`Effect::AnswerApproval`] takes the answer to the provider.
 
+mod approval;
 mod command;
 mod decide;
+mod effect;
 mod event;
 mod ids;
 mod root;
 mod state;
+mod turn;
 
+pub use approval::{ApprovalDecision, ApprovalOutcome, ApprovalRequest, PendingApproval};
 pub use command::Command;
-pub use decide::{DecideContext, DecideError, decide};
+pub use decide::{DecideContext, DecideError, Decision, decide};
+pub use effect::Effect;
 pub use event::{Event, Subject};
 pub use ids::{ProjectId, ThreadId, Timestamp};
 pub use root::ProjectRoot;
 pub use state::{Project, State, Thread};
+pub use turn::{CurrentTurn, ThreadStatus, TurnOutcome, TurnUsage, WorkingFolder};

@@ -1,8 +1,12 @@
-//! The rules: [`decide`] turns a [`Command`] into [`Event`]s against the
-//! current [`State`], or rejects it with a [`DecideError`]. Time and fresh
-//! ids arrive in [`DecideContext`], so deciding stays pure.
+//! The rules: [`decide`] turns a [`Command`] into a [`Decision`] (events,
+//! and effects to run once they are committed) against the current
+//! [`State`], or rejects it with a [`DecideError`]. Time and fresh ids
+//! arrive in [`DecideContext`], so deciding stays pure.
 
-use crate::{Command, Event, ProjectId, ProjectRoot, State, Thread, ThreadId, Timestamp};
+use crate::{
+    ApprovalOutcome, Command, CurrentTurn, Effect, Event, ProjectId, ProjectRoot, State, Thread,
+    ThreadId, Timestamp, TurnOutcome, WorkingFolder,
+};
 
 /// Inputs that would otherwise make [`decide`] impure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,14 +36,43 @@ pub enum DecideError {
     ArchivedProject { name: String },
     #[error("the project {name:?} has threads that were not shown when deleting it was confirmed")]
     ProjectHasUnseenThreads { name: String },
+    #[error("message must not be empty")]
+    EmptyMessage,
+    #[error("{0} is still running a turn; wait for it to end")]
+    TurnRunning(ThreadId),
+    #[error("{thread_id} is not running turn {turn}")]
+    NotCurrentTurn { thread_id: ThreadId, turn: u64 },
+    #[error("{thread_id} has no approval {request_id} waiting")]
+    UnknownApproval {
+        thread_id: ThreadId,
+        request_id: String,
+    },
 }
 
-/// Decide which events a command produces against the current state.
+/// What a command commits: its events, and the effects to run once they
+/// are committed. Both or neither are committed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Decision {
+    pub events: Vec<Event>,
+    pub effects: Vec<Effect>,
+}
+
+impl From<Vec<Event>> for Decision {
+    /// Events, and no effect.
+    fn from(events: Vec<Event>) -> Self {
+        Self {
+            events,
+            effects: Vec::new(),
+        }
+    }
+}
+
+/// Decide what a command commits against the current state.
 pub fn decide(
     state: &State,
     command: &Command,
     ctx: DecideContext,
-) -> Result<Vec<Event>, DecideError> {
+) -> Result<Decision, DecideError> {
     match command {
         Command::CreateProject { root, name } => {
             let root = ProjectRoot::parse(root)?;
@@ -58,7 +91,8 @@ pub fn decide(
                 name,
                 root,
                 created_at: ctx.now,
-            }])
+            }]
+            .into())
         }
         Command::RenameProject { project_id, name } => {
             if !state.projects.contains_key(project_id) {
@@ -67,7 +101,8 @@ pub fn decide(
             Ok(vec![Event::ProjectRenamed {
                 project_id: *project_id,
                 name: validated_project_name(name)?,
-            }])
+            }]
+            .into())
         }
         Command::CreateThread { title, project_id } => {
             if let Some(project_id) = project_id {
@@ -87,7 +122,8 @@ pub fn decide(
                 project_id: *project_id,
                 title,
                 created_at: ctx.now,
-            }])
+            }]
+            .into())
         }
         Command::RenameThread { thread_id, title } => {
             if !state.threads.contains_key(thread_id) {
@@ -97,7 +133,8 @@ pub fn decide(
             Ok(vec![Event::ThreadRenamed {
                 thread_id: *thread_id,
                 title,
-            }])
+            }]
+            .into())
         }
         // Archiving what is archived (or the reverse) changes nothing: a
         // second click or a retry is accepted with no event.
@@ -106,35 +143,38 @@ pub fn decide(
                 .projects
                 .get(project_id)
                 .ok_or(DecideError::UnknownProject(*project_id))?;
-            Ok(unless(project.archived_at.is_some(), || {
-                Event::ProjectArchived {
+            Ok(
+                unless(project.archived_at.is_some(), || Event::ProjectArchived {
                     project_id: *project_id,
                     archived_at: ctx.now,
-                }
-            }))
+                })
+                .into(),
+            )
         }
         Command::UnarchiveProject { project_id } => {
             let project = state
                 .projects
                 .get(project_id)
                 .ok_or(DecideError::UnknownProject(*project_id))?;
-            Ok(unless(project.archived_at.is_none(), || {
-                Event::ProjectUnarchived {
+            Ok(
+                unless(project.archived_at.is_none(), || Event::ProjectUnarchived {
                     project_id: *project_id,
-                }
-            }))
+                })
+                .into(),
+            )
         }
         Command::ArchiveThread { thread_id } => {
             let thread = state
                 .threads
                 .get(thread_id)
                 .ok_or(DecideError::UnknownThread(*thread_id))?;
-            Ok(unless(thread.archived_at.is_some(), || {
-                Event::ThreadArchived {
+            Ok(
+                unless(thread.archived_at.is_some(), || Event::ThreadArchived {
                     thread_id: *thread_id,
                     archived_at: ctx.now,
-                }
-            }))
+                })
+                .into(),
+            )
         }
         Command::UnarchiveThread { thread_id } => {
             let thread = state
@@ -147,25 +187,276 @@ pub fn decide(
                     thread_id: *thread_id,
                 });
             }
-            Ok(events)
+            Ok(events.into())
         }
         Command::DeleteProject {
             project_id,
             thread_ids,
-        } => delete_project(state, *project_id, thread_ids),
+        } => delete_project(state, *project_id, thread_ids).map(Decision::from),
         Command::DeleteThread { thread_id } => {
             // A retry of a delete that went through changes nothing.
             if state.thread_deleted(*thread_id) {
-                return Ok(Vec::new());
+                return Ok(Decision::default());
             }
             if !state.threads.contains_key(thread_id) {
                 return Err(DecideError::UnknownThread(*thread_id));
             }
             Ok(vec![Event::ThreadDeleted {
                 thread_id: *thread_id,
-            }])
+            }]
+            .into())
+        }
+        Command::SendMessage { thread_id, text } => send_message(state, *thread_id, text, ctx),
+        Command::ResolveApproval {
+            thread_id,
+            request_id,
+            decision,
+        } => {
+            let unknown = || DecideError::UnknownApproval {
+                thread_id: *thread_id,
+                request_id: request_id.clone(),
+            };
+            let current = existing_thread(state, *thread_id)?
+                .turn
+                .as_ref()
+                .ok_or_else(unknown)?;
+            if !current
+                .approvals
+                .iter()
+                .any(|pending| pending.request.request_id == *request_id)
+            {
+                return Err(unknown());
+            }
+            Ok(Decision {
+                events: vec![Event::ApprovalResolved {
+                    thread_id: *thread_id,
+                    turn: current.turn,
+                    request_id: request_id.clone(),
+                    outcome: (*decision).into(),
+                }],
+                effects: vec![Effect::AnswerApproval {
+                    thread_id: *thread_id,
+                    turn: current.turn,
+                    request_id: request_id.clone(),
+                    decision: *decision,
+                }],
+            })
+        }
+        Command::RecordProviderSession {
+            thread_id,
+            session_id,
+        } => {
+            let thread = existing_thread(state, *thread_id)?;
+            Ok(unless(
+                thread.provider_session.as_deref() == Some(session_id),
+                || Event::ProviderSessionStarted {
+                    thread_id: *thread_id,
+                    session_id: session_id.clone(),
+                },
+            )
+            .into())
+        }
+        Command::StartProviderTurn { thread_id } => {
+            let thread = existing_thread(state, *thread_id)?;
+            Ok(unless(thread.turn.is_some(), || Event::TurnStarted {
+                thread_id: *thread_id,
+                turn: thread.turns + 1,
+                text: None,
+                started_at: ctx.now,
+            })
+            .into())
+        }
+        Command::WaitForUsageLimit {
+            thread_id,
+            turn,
+            resets_at,
+        } => {
+            let current = current_turn(state, *thread_id, *turn)?;
+            // The provider says so again on every retry; once is enough.
+            Ok(unless(current.waiting == Some(*resets_at), || {
+                Event::UsageLimitWaitStarted {
+                    thread_id: *thread_id,
+                    turn: *turn,
+                    resets_at: *resets_at,
+                }
+            })
+            .into())
+        }
+        Command::EndUsageLimitWait { thread_id, turn } => {
+            let current = current_turn(state, *thread_id, *turn)?;
+            Ok(
+                unless(current.waiting.is_none(), || Event::UsageLimitWaitEnded {
+                    thread_id: *thread_id,
+                    turn: *turn,
+                })
+                .into(),
+            )
+        }
+        Command::RequestApproval {
+            thread_id,
+            turn,
+            request,
+        } => {
+            let current = current_turn(state, *thread_id, *turn)?;
+            Ok(unless(waits(current, &request.request_id), || {
+                Event::ApprovalRequested {
+                    thread_id: *thread_id,
+                    turn: *turn,
+                    request: request.clone(),
+                    requested_at: ctx.now,
+                }
+            })
+            .into())
+        }
+        Command::WithdrawApproval {
+            thread_id,
+            turn,
+            request_id,
+        } => {
+            let current = current_turn(state, *thread_id, *turn)?;
+            Ok(
+                unless(!waits(current, request_id), || Event::ApprovalResolved {
+                    thread_id: *thread_id,
+                    turn: *turn,
+                    request_id: request_id.clone(),
+                    outcome: ApprovalOutcome::Cancelled,
+                })
+                .into(),
+            )
+        }
+        Command::RecordToolDenied {
+            thread_id,
+            turn,
+            tool,
+            reason,
+        } => {
+            current_turn(state, *thread_id, *turn)?;
+            Ok(vec![Event::ToolCallDenied {
+                thread_id: *thread_id,
+                turn: *turn,
+                tool: tool.clone(),
+                reason: reason.clone(),
+            }]
+            .into())
+        }
+        Command::EndTurn {
+            thread_id,
+            turn,
+            outcome,
+            reply,
+            usage,
+        } => {
+            let current = current_turn(state, *thread_id, *turn)?;
+            let mut events = cancel_approvals(*thread_id, current);
+            events.push(Event::TurnEnded {
+                thread_id: *thread_id,
+                turn: *turn,
+                outcome: outcome.clone(),
+                reply: reply.clone(),
+                usage: *usage,
+                ended_at: ctx.now,
+            });
+            Ok(events.into())
+        }
+        Command::EndInterruptedTurn { thread_id } => {
+            let thread = existing_thread(state, *thread_id)?;
+            // Not run again: whether to is still open (a later slice may
+            // re-run it); the next message resumes the provider session.
+            let Some(current) = &thread.turn else {
+                return Ok(Decision::default());
+            };
+            let mut events = cancel_approvals(*thread_id, current);
+            events.push(Event::TurnEnded {
+                thread_id: *thread_id,
+                turn: current.turn,
+                outcome: TurnOutcome::Interrupted,
+                reply: None,
+                usage: None,
+                ended_at: ctx.now,
+            });
+            Ok(events.into())
         }
     }
+}
+
+/// Start the thread's next turn with `text`, and ask for the effect that
+/// runs it on the provider: in the thread's working folder, resuming its
+/// provider session if it has one.
+fn send_message(
+    state: &State,
+    thread_id: ThreadId,
+    text: &str,
+    ctx: DecideContext,
+) -> Result<Decision, DecideError> {
+    let thread = existing_thread(state, thread_id)?;
+    // Sent as typed (leading spaces may matter in a message), unless there
+    // is nothing in it.
+    if text.trim().is_empty() {
+        return Err(DecideError::EmptyMessage);
+    }
+    if thread.turn.is_some() {
+        return Err(DecideError::TurnRunning(thread_id));
+    }
+    let turn = thread.turns + 1;
+    let folder = match thread.project_id.and_then(|id| state.projects.get(&id)) {
+        Some(project) => WorkingFolder::Project(project.root.clone()),
+        None => WorkingFolder::Home,
+    };
+    Ok(Decision {
+        events: vec![Event::TurnStarted {
+            thread_id,
+            turn,
+            text: Some(text.to_owned()),
+            started_at: ctx.now,
+        }],
+        effects: vec![Effect::RunTurn {
+            thread_id,
+            turn,
+            text: text.to_owned(),
+            folder,
+            resume: thread.provider_session.clone(),
+        }],
+    })
+}
+
+fn existing_thread(state: &State, id: ThreadId) -> Result<&Thread, DecideError> {
+    state.threads.get(&id).ok_or(DecideError::UnknownThread(id))
+}
+
+/// Thread `thread_id`'s running turn, which must be number `turn`.
+fn current_turn(
+    state: &State,
+    thread_id: ThreadId,
+    turn: u64,
+) -> Result<&CurrentTurn, DecideError> {
+    existing_thread(state, thread_id)?
+        .turn
+        .as_ref()
+        .filter(|current| current.turn == turn)
+        .ok_or(DecideError::NotCurrentTurn { thread_id, turn })
+}
+
+/// Whether request `request_id` waits for an answer in `current`.
+fn waits(current: &CurrentTurn, request_id: &str) -> bool {
+    current
+        .approvals
+        .iter()
+        .any(|pending| pending.request.request_id == request_id)
+}
+
+/// The events that cancel every approval still waiting in `current`, as
+/// its turn ends: nobody can answer them once it has.
+fn cancel_approvals(thread_id: ThreadId, current: &CurrentTurn) -> Vec<Event> {
+    current
+        .approvals
+        .iter()
+        .map(|pending| Event::ApprovalResolved {
+            thread_id,
+            turn: current.turn,
+            request_id: pending.request.request_id.clone(),
+            outcome: ApprovalOutcome::Cancelled,
+        })
+        .collect()
 }
 
 /// Delete `project_id` and its threads (see [`Command::DeleteProject`]).
@@ -256,6 +547,19 @@ mod tests {
     use crate::Subject;
     use crate::root::abs;
 
+    /// What `decide` commits for `command`: its events. None of the
+    /// commands these tests send asks for an effect.
+    fn events_of(
+        state: &State,
+        command: &Command,
+        ctx: DecideContext,
+    ) -> Result<Vec<Event>, DecideError> {
+        decide(state, command, ctx).map(|decision| {
+            assert_eq!(decision.effects, [], "{command:?} asked for an effect");
+            decision.events
+        })
+    }
+
     fn ctx(id: u64) -> DecideContext {
         DecideContext {
             now: Timestamp::from_millis(1_000),
@@ -268,7 +572,7 @@ mod tests {
     fn after(commands: &[Command]) -> State {
         let mut state = State::default();
         for (index, command) in commands.iter().enumerate() {
-            for event in decide(&state, command, ctx(index as u64 + 1)).unwrap() {
+            for event in events_of(&state, command, ctx(index as u64 + 1)).unwrap() {
                 state.apply(&event);
             }
         }
@@ -284,7 +588,7 @@ mod tests {
 
     #[test]
     fn create_thread_emits_created_event_with_trimmed_title() {
-        let events = decide(
+        let events = events_of(
             &State::default(),
             &Command::CreateThread {
                 title: "  Fix login  ".into(),
@@ -307,7 +611,7 @@ mod tests {
 
     #[test]
     fn empty_title_is_rejected() {
-        let result = decide(
+        let result = events_of(
             &State::default(),
             &Command::CreateThread {
                 title: "   ".into(),
@@ -320,7 +624,7 @@ mod tests {
 
     #[test]
     fn renaming_unknown_thread_is_rejected() {
-        let result = decide(
+        let result = events_of(
             &State::default(),
             &Command::RenameThread {
                 thread_id: ThreadId::new(9),
@@ -348,7 +652,7 @@ mod tests {
 
     #[test]
     fn a_project_is_named_after_its_folder_unless_named() {
-        let events = decide(
+        let events = events_of(
             &State::default(),
             &create_project(&format!(" {} ", abs("work/oneiric/"))),
             ctx(3),
@@ -368,7 +672,7 @@ mod tests {
             name: Some("  Oneiric app ".into()),
         };
         let [Event::ProjectCreated { ref name, .. }] =
-            decide(&State::default(), &named, ctx(1)).unwrap()[..]
+            events_of(&State::default(), &named, ctx(1)).unwrap()[..]
         else {
             panic!("expected one ProjectCreated");
         };
@@ -377,7 +681,7 @@ mod tests {
 
     #[test]
     fn a_project_needs_an_absolute_folder_and_a_name() {
-        let refused = |command: Command| decide(&State::default(), &command, ctx(1));
+        let refused = |command: Command| events_of(&State::default(), &command, ctx(1));
         assert_eq!(
             refused(create_project("oneiric")),
             Err(DecideError::RelativeRoot("oneiric".into()))
@@ -397,7 +701,7 @@ mod tests {
     fn a_folder_is_one_project() {
         let state = after(&[create_project(&abs("work/oneiric"))]);
         let again = format!("{}/", abs("work/oneiric"));
-        let refused = decide(&state, &create_project(&again), ctx(2));
+        let refused = events_of(&state, &create_project(&again), ctx(2));
         assert_eq!(
             refused,
             Err(DecideError::DuplicateRoot {
@@ -410,7 +714,7 @@ mod tests {
             refused.unwrap_err().to_string(),
             format!("{} is already the project \"oneiric\"", abs("work/oneiric"))
         );
-        assert!(decide(&state, &create_project(&abs("work/other")), ctx(2)).is_ok());
+        assert!(events_of(&state, &create_project(&abs("work/other")), ctx(2)).is_ok());
     }
 
     #[test]
@@ -428,11 +732,11 @@ mod tests {
             name: name.into(),
         };
         assert_eq!(
-            decide(&state, &rename(1, ""), ctx(3)),
+            events_of(&state, &rename(1, ""), ctx(3)),
             Err(DecideError::EmptyProjectName)
         );
         assert_eq!(
-            decide(&state, &rename(4, "x"), ctx(3)),
+            events_of(&state, &rename(4, "x"), ctx(3)),
             Err(DecideError::UnknownProject(ProjectId::new(4)))
         );
     }
@@ -445,13 +749,13 @@ mod tests {
             project_id: Some(ProjectId::new(id)),
         };
         let [Event::ThreadCreated { project_id, .. }] =
-            decide(&state, &in_project(1), ctx(2)).unwrap()[..]
+            events_of(&state, &in_project(1), ctx(2)).unwrap()[..]
         else {
             panic!("expected one ThreadCreated");
         };
         assert_eq!(project_id, Some(ProjectId::new(1)));
         assert_eq!(
-            decide(&state, &in_project(2), ctx(2)),
+            events_of(&state, &in_project(2), ctx(2)),
             Err(DecideError::UnknownProject(ProjectId::new(2)))
         );
     }
@@ -499,7 +803,7 @@ mod tests {
             title: "t".into(),
             project_id: None,
         }]);
-        let events = decide(&state, &archive_thread(1), ctx(2)).unwrap();
+        let events = events_of(&state, &archive_thread(1), ctx(2)).unwrap();
         assert_eq!(
             events,
             vec![Event::ThreadArchived {
@@ -516,7 +820,7 @@ mod tests {
         let unarchive = Command::UnarchiveThread {
             thread_id: ThreadId::new(1),
         };
-        let events = decide(&state, &unarchive, ctx(3)).unwrap();
+        let events = events_of(&state, &unarchive, ctx(3)).unwrap();
         assert_eq!(
             events,
             vec![Event::ThreadUnarchived {
@@ -540,31 +844,31 @@ mod tests {
             archive_project(1),
             archive_thread(2),
         ]);
-        assert_eq!(decide(&state, &archive_project(1), ctx(5)), Ok(vec![]));
-        assert_eq!(decide(&state, &archive_thread(2), ctx(5)), Ok(vec![]));
+        assert_eq!(events_of(&state, &archive_project(1), ctx(5)), Ok(vec![]));
+        assert_eq!(events_of(&state, &archive_thread(2), ctx(5)), Ok(vec![]));
         let fresh = after(&[create_project(&abs("work/oneiric"))]);
         let unarchive = Command::UnarchiveProject {
             project_id: ProjectId::new(1),
         };
-        assert_eq!(decide(&fresh, &unarchive, ctx(2)), Ok(vec![]));
+        assert_eq!(events_of(&fresh, &unarchive, ctx(2)), Ok(vec![]));
     }
 
     #[test]
     fn only_existing_projects_and_threads_are_archived() {
         let state = State::default();
         assert_eq!(
-            decide(&state, &archive_thread(4), ctx(1)),
+            events_of(&state, &archive_thread(4), ctx(1)),
             Err(DecideError::UnknownThread(ThreadId::new(4)))
         );
         assert_eq!(
-            decide(&state, &archive_project(4), ctx(1)),
+            events_of(&state, &archive_project(4), ctx(1)),
             Err(DecideError::UnknownProject(ProjectId::new(4)))
         );
         let unarchive = Command::UnarchiveThread {
             thread_id: ThreadId::new(4),
         };
         assert_eq!(
-            decide(&state, &unarchive, ctx(1)),
+            events_of(&state, &unarchive, ctx(1)),
             Err(DecideError::UnknownThread(ThreadId::new(4)))
         );
     }
@@ -595,7 +899,7 @@ mod tests {
             thread_id: ThreadId::new(id),
         };
 
-        let events = decide(&state, &unarchive(2), later).unwrap();
+        let events = events_of(&state, &unarchive(2), later).unwrap();
         assert_eq!(
             events,
             vec![
@@ -610,7 +914,7 @@ mod tests {
         );
 
         // An archived thread there comes back too.
-        let events = decide(&state, &unarchive(4), later).unwrap();
+        let events = events_of(&state, &unarchive(4), later).unwrap();
         assert_eq!(
             events,
             vec![
@@ -654,7 +958,7 @@ mod tests {
             title: "new".into(),
             project_id: Some(ProjectId::new(1)),
         };
-        let refused = decide(&state, &create, ctx(4));
+        let refused = events_of(&state, &create, ctx(4));
         assert_eq!(
             refused,
             Err(DecideError::ArchivedProject {
@@ -668,11 +972,11 @@ mod tests {
         let unarchive = Command::UnarchiveProject {
             project_id: ProjectId::new(1),
         };
-        for event in decide(&state, &unarchive, ctx(4)).unwrap() {
+        for event in events_of(&state, &unarchive, ctx(4)).unwrap() {
             assert_eq!(event.subject(), Subject::Project(ProjectId::new(1)));
             state.apply(&event);
         }
-        assert!(decide(&state, &create, ctx(5)).is_ok());
+        assert!(events_of(&state, &create, ctx(5)).is_ok());
     }
 
     fn delete_thread(id: u64) -> Command {
@@ -696,7 +1000,7 @@ mod tests {
             title: "t".into(),
             project_id: None,
         }]);
-        let events = decide(&state, &delete_thread(1), ctx(2)).unwrap();
+        let events = events_of(&state, &delete_thread(1), ctx(2)).unwrap();
         assert_eq!(
             events,
             vec![Event::ThreadDeleted {
@@ -706,19 +1010,19 @@ mod tests {
         assert_eq!(events[0].subject(), Subject::Thread(ThreadId::new(1)));
         state.apply(&events[0]);
         assert!(state.threads.is_empty());
-        assert_eq!(decide(&state, &delete_thread(1), ctx(3)), Ok(vec![]));
+        assert_eq!(events_of(&state, &delete_thread(1), ctx(3)), Ok(vec![]));
         // A deleted thread takes no other command.
         let rename = Command::RenameThread {
             thread_id: ThreadId::new(1),
             title: "x".into(),
         };
         assert_eq!(
-            decide(&state, &rename, ctx(3)),
+            events_of(&state, &rename, ctx(3)),
             Err(DecideError::UnknownThread(ThreadId::new(1)))
         );
         // A thread that never existed is not "already deleted".
         assert_eq!(
-            decide(&state, &delete_thread(2), ctx(3)),
+            events_of(&state, &delete_thread(2), ctx(3)),
             Err(DecideError::UnknownThread(ThreadId::new(2)))
         );
     }
@@ -735,10 +1039,10 @@ mod tests {
             },
         ]);
         assert_eq!(state.next_thread_id(), ThreadId::new(3));
-        for event in decide(&state, &delete_thread(2), ctx(3)).unwrap() {
+        for event in events_of(&state, &delete_thread(2), ctx(3)).unwrap() {
             state.apply(&event);
         }
-        for event in decide(&state, &delete_project(1, &[]), ctx(3)).unwrap() {
+        for event in events_of(&state, &delete_project(1, &[]), ctx(3)).unwrap() {
             state.apply(&event);
         }
         assert!(state.projects.is_empty() && state.threads.is_empty());
@@ -767,7 +1071,7 @@ mod tests {
             },
             archive_thread(4),
         ]);
-        let events = decide(&state, &delete_project(1, &[2, 4]), ctx(6)).unwrap();
+        let events = events_of(&state, &delete_project(1, &[2, 4]), ctx(6)).unwrap();
         assert_eq!(
             events,
             vec![
@@ -787,7 +1091,10 @@ mod tests {
             state.apply(event);
         }
         assert_eq!(state.threads.len(), 1, "the thread in no project stays");
-        assert_eq!(decide(&state, &delete_project(1, &[]), ctx(7)), Ok(vec![]));
+        assert_eq!(
+            events_of(&state, &delete_project(1, &[]), ctx(7)),
+            Ok(vec![])
+        );
     }
 
     /// The delete names the threads the user was shown; a thread started
@@ -805,7 +1112,7 @@ mod tests {
                 project_id: Some(ProjectId::new(1)),
             },
         ]);
-        let refused = decide(&state, &delete_project(1, &[2]), ctx(4));
+        let refused = events_of(&state, &delete_project(1, &[2]), ctx(4));
         assert_eq!(
             refused,
             Err(DecideError::ProjectHasUnseenThreads { name: "a".into() })
@@ -815,10 +1122,553 @@ mod tests {
             "the project \"a\" has threads that were not shown when deleting it was confirmed"
         );
         // Naming threads that are elsewhere or gone is harmless.
-        assert!(decide(&state, &delete_project(1, &[2, 3, 9]), ctx(4)).is_ok());
+        assert!(events_of(&state, &delete_project(1, &[2, 3, 9]), ctx(4)).is_ok());
         assert_eq!(
-            decide(&state, &delete_project(5, &[]), ctx(4)),
+            events_of(&state, &delete_project(5, &[]), ctx(4)),
             Err(DecideError::UnknownProject(ProjectId::new(5)))
         );
+    }
+
+    // Turns.
+
+    fn thread_in_no_project() -> State {
+        after(&[Command::CreateThread {
+            title: "t".into(),
+            project_id: None,
+        }])
+    }
+
+    fn send(thread: u64, text: &str) -> Command {
+        Command::SendMessage {
+            thread_id: ThreadId::new(thread),
+            text: text.into(),
+        }
+    }
+
+    fn end(turn: u64, outcome: TurnOutcome) -> Command {
+        Command::EndTurn {
+            thread_id: ThreadId::new(1),
+            turn,
+            outcome,
+            reply: None,
+            usage: None,
+        }
+    }
+
+    /// `state` after `command`, which must be accepted.
+    fn then(mut state: State, command: &Command, at: u64) -> State {
+        let decision = decide(&state, command, ctx_at(at)).unwrap();
+        for event in &decision.events {
+            state.apply(event);
+        }
+        state
+    }
+
+    fn ctx_at(millis: u64) -> DecideContext {
+        DecideContext {
+            now: Timestamp::from_millis(millis),
+            ..ctx(99)
+        }
+    }
+
+    fn status(state: &State) -> crate::ThreadStatus {
+        state.threads[&ThreadId::new(1)].status()
+    }
+
+    #[test]
+    fn a_message_starts_a_turn_and_asks_for_its_run_in_the_home_folder() {
+        let state = thread_in_no_project();
+        let decision = decide(&state, &send(1, "  hello\n"), ctx_at(5)).unwrap();
+        assert_eq!(
+            decision,
+            Decision {
+                events: vec![Event::TurnStarted {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                    text: Some("  hello\n".into()),
+                    started_at: Timestamp::from_millis(5),
+                }],
+                effects: vec![Effect::RunTurn {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                    text: "  hello\n".into(),
+                    folder: WorkingFolder::Home,
+                    resume: None,
+                }],
+            }
+        );
+        let state = then(state, &send(1, "  hello\n"), 5);
+        assert_eq!(status(&state), crate::ThreadStatus::Running);
+    }
+
+    #[test]
+    fn a_thread_in_a_project_runs_in_its_root_and_resumes_its_session() {
+        let state = after(&[
+            create_project(&abs("work/app")),
+            Command::CreateThread {
+                title: "t".into(),
+                project_id: Some(ProjectId::new(1)),
+            },
+        ]);
+        let state = then(
+            state,
+            &Command::RecordProviderSession {
+                thread_id: ThreadId::new(2),
+                session_id: "s-1".into(),
+            },
+            1,
+        );
+        let decision = decide(&state, &send(2, "hi"), ctx_at(2)).unwrap();
+        assert_eq!(
+            decision.effects,
+            vec![Effect::RunTurn {
+                thread_id: ThreadId::new(2),
+                turn: 1,
+                text: "hi".into(),
+                folder: WorkingFolder::Project(ProjectRoot::from_stored(abs("work/app"))),
+                resume: Some("s-1".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_message_needs_a_thread_text_and_no_running_turn() {
+        let state = thread_in_no_project();
+        assert_eq!(
+            decide(&state, &send(9, "hi"), ctx(2)),
+            Err(DecideError::UnknownThread(ThreadId::new(9)))
+        );
+        assert_eq!(
+            decide(&state, &send(1, " \n\t"), ctx(2)),
+            Err(DecideError::EmptyMessage)
+        );
+        let state = then(state, &send(1, "hi"), 3);
+        assert_eq!(
+            decide(&state, &send(1, "again"), ctx(4)),
+            Err(DecideError::TurnRunning(ThreadId::new(1)))
+        );
+    }
+
+    #[test]
+    fn a_turn_ends_with_its_outcome_reply_and_usage_and_the_next_is_numbered_after_it() {
+        let state = then(thread_in_no_project(), &send(1, "hi"), 3);
+        let usage = crate::TurnUsage {
+            input_tokens: 2,
+            output_tokens: 4,
+            cache_creation_input_tokens: 19_223,
+            cache_read_input_tokens: 0,
+            cost_micro_usd: Some(3_847),
+        };
+        let ended = Command::EndTurn {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            outcome: TurnOutcome::Completed,
+            reply: Some("hello".into()),
+            usage: Some(usage),
+        };
+        assert_eq!(
+            events_of(&state, &ended, ctx_at(7)).unwrap(),
+            vec![Event::TurnEnded {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                outcome: TurnOutcome::Completed,
+                reply: Some("hello".into()),
+                usage: Some(usage),
+                ended_at: Timestamp::from_millis(7),
+            }]
+        );
+        let state = then(state, &ended, 7);
+        assert_eq!(status(&state), crate::ThreadStatus::Idle);
+        let next = decide(&state, &send(1, "more"), ctx(8)).unwrap();
+        assert!(matches!(
+            next.events[..],
+            [Event::TurnStarted { turn: 2, .. }]
+        ));
+    }
+
+    #[test]
+    fn reports_about_a_turn_that_is_not_running_are_refused() {
+        let state = thread_in_no_project();
+        let not_current = Err(DecideError::NotCurrentTurn {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+        });
+        assert_eq!(
+            decide(&state, &end(1, TurnOutcome::Completed), ctx(2)),
+            not_current
+        );
+        let state = then(state, &send(1, "hi"), 3);
+        let state = then(state, &end(1, TurnOutcome::Completed), 4);
+        // A second end of the same turn (a late report) changes nothing.
+        assert_eq!(
+            decide(&state, &end(1, TurnOutcome::Completed), ctx(5)),
+            not_current
+        );
+        let deny = Command::RecordToolDenied {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            tool: "Edit".into(),
+            reason: "no".into(),
+        };
+        assert_eq!(decide(&state, &deny, ctx(5)), not_current);
+        let wait = Command::WaitForUsageLimit {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            resets_at: None,
+        };
+        assert_eq!(decide(&state, &wait, ctx(5)), not_current);
+    }
+
+    #[test]
+    fn a_turn_waits_for_a_usage_limit_once_and_goes_on() {
+        let state = then(thread_in_no_project(), &send(1, "hi"), 3);
+        let resets_at = Some(Timestamp::from_millis(946_684_800_000));
+        let wait = Command::WaitForUsageLimit {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            resets_at,
+        };
+        assert_eq!(
+            events_of(&state, &wait, ctx(4)).unwrap(),
+            vec![Event::UsageLimitWaitStarted {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                resets_at,
+            }]
+        );
+        let state = then(state, &wait, 4);
+        assert_eq!(
+            status(&state),
+            crate::ThreadStatus::WaitingForUsageLimit { resets_at }
+        );
+        // Every retry says so again: nothing new.
+        assert_eq!(events_of(&state, &wait, ctx(5)).unwrap(), vec![]);
+        let goes_on = Command::EndUsageLimitWait {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+        };
+        let state = then(state, &goes_on, 6);
+        assert_eq!(status(&state), crate::ThreadStatus::Running);
+        assert_eq!(events_of(&state, &goes_on, ctx(7)).unwrap(), vec![]);
+        // Ending the turn while it waits ends the wait with it.
+        let state = then(state, &wait, 8);
+        let state = then(state, &end(1, TurnOutcome::UsageLimited { resets_at }), 9);
+        assert_eq!(status(&state), crate::ThreadStatus::Idle);
+    }
+
+    #[test]
+    fn a_denied_tool_call_is_recorded() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let deny = Command::RecordToolDenied {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            tool: "Edit".into(),
+            reason: "oneiric can't ask for approval yet".into(),
+        };
+        assert_eq!(
+            events_of(&state, &deny, ctx(4)).unwrap(),
+            vec![Event::ToolCallDenied {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                tool: "Edit".into(),
+                reason: "oneiric can't ask for approval yet".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn the_provider_session_is_recorded_when_it_changes() {
+        let state = thread_in_no_project();
+        let session = |id: &str| Command::RecordProviderSession {
+            thread_id: ThreadId::new(1),
+            session_id: id.into(),
+        };
+        let state = then(state, &session("a"), 1);
+        assert_eq!(
+            state.threads[&ThreadId::new(1)].provider_session.as_deref(),
+            Some("a")
+        );
+        assert_eq!(events_of(&state, &session("a"), ctx(2)).unwrap(), vec![]);
+        assert_eq!(events_of(&state, &session("b"), ctx(2)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_provider_can_start_a_turn_of_its_own() {
+        let start = Command::StartProviderTurn {
+            thread_id: ThreadId::new(1),
+        };
+        let state = thread_in_no_project();
+        assert_eq!(
+            events_of(&state, &start, ctx_at(4)).unwrap(),
+            vec![Event::TurnStarted {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                text: None,
+                started_at: Timestamp::from_millis(4),
+            }]
+        );
+        // While one runs, it is that one.
+        let state = then(state, &send(1, "hi"), 5);
+        assert_eq!(events_of(&state, &start, ctx(6)).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn an_interrupted_run_ends_the_running_turn_and_does_not_run_it_again() {
+        let interrupted = Command::EndInterruptedTurn {
+            thread_id: ThreadId::new(1),
+        };
+        let state = thread_in_no_project();
+        assert_eq!(events_of(&state, &interrupted, ctx(2)).unwrap(), vec![]);
+        let state = then(state, &send(1, "hi"), 3);
+        assert_eq!(
+            events_of(&state, &interrupted, ctx_at(4)).unwrap(),
+            vec![Event::TurnEnded {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                outcome: TurnOutcome::Interrupted,
+                reply: None,
+                usage: None,
+                ended_at: Timestamp::from_millis(4),
+            }]
+        );
+        let deleted = then(state, &delete_thread(1), 5);
+        assert_eq!(
+            decide(&deleted, &interrupted, ctx(6)),
+            Err(DecideError::UnknownThread(ThreadId::new(1)))
+        );
+    }
+
+    // Approvals.
+
+    fn request(id: &str) -> crate::ApprovalRequest {
+        crate::ApprovalRequest {
+            request_id: id.into(),
+            tool: "Edit".into(),
+            subject: "src/lib.rs".into(),
+            description: Some("lib.rs".into()),
+        }
+    }
+
+    fn ask(turn: u64, id: &str) -> Command {
+        Command::RequestApproval {
+            thread_id: ThreadId::new(1),
+            turn,
+            request: request(id),
+        }
+    }
+
+    fn resolve(id: &str, decision: crate::ApprovalDecision) -> Command {
+        Command::ResolveApproval {
+            thread_id: ThreadId::new(1),
+            request_id: id.into(),
+            decision,
+        }
+    }
+
+    fn resolved(id: &str, outcome: crate::ApprovalOutcome) -> Event {
+        Event::ApprovalResolved {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            request_id: id.into(),
+            outcome,
+        }
+    }
+
+    fn pending_ids(state: &State) -> Vec<String> {
+        state.threads[&ThreadId::new(1)]
+            .turn
+            .as_ref()
+            .map(|turn| {
+                turn.approvals
+                    .iter()
+                    .map(|pending| pending.request.request_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_request_waits_for_the_user_and_the_thread_needs_approval() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        assert_eq!(
+            events_of(&state, &ask(1, "r1"), ctx_at(4)).unwrap(),
+            vec![Event::ApprovalRequested {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                request: request("r1"),
+                requested_at: Timestamp::from_millis(4),
+            }]
+        );
+        let state = then(state, &ask(1, "r1"), 4);
+        assert_eq!(status(&state), crate::ThreadStatus::NeedsApproval);
+        assert_eq!(pending_ids(&state), ["r1"]);
+        // Asked again (a report repeated): nothing new.
+        assert_eq!(events_of(&state, &ask(1, "r1"), ctx(5)).unwrap(), vec![]);
+        // Only during the running turn.
+        assert_eq!(
+            decide(&state, &ask(2, "r2"), ctx(5)),
+            Err(DecideError::NotCurrentTurn {
+                thread_id: ThreadId::new(1),
+                turn: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn allowing_resolves_the_request_and_asks_for_the_answer_to_reach_the_provider() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let state = then(state, &ask(1, "r1"), 4);
+        let state = then(state, &ask(1, "r2"), 4);
+        let allow = resolve("r1", crate::ApprovalDecision::Allow);
+        assert_eq!(
+            decide(&state, &allow, ctx(5)).unwrap(),
+            Decision {
+                events: vec![resolved("r1", crate::ApprovalOutcome::Allowed)],
+                effects: vec![Effect::AnswerApproval {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                    request_id: "r1".into(),
+                    decision: crate::ApprovalDecision::Allow,
+                }],
+            }
+        );
+        let state = then(state, &allow, 5);
+        // Still one waiting.
+        assert_eq!(status(&state), crate::ThreadStatus::NeedsApproval);
+        let deny = resolve("r2", crate::ApprovalDecision::Deny);
+        let decision = decide(&state, &deny, ctx(6)).unwrap();
+        assert_eq!(
+            decision.events,
+            vec![resolved("r2", crate::ApprovalOutcome::Denied)]
+        );
+        let state = then(state, &deny, 6);
+        assert_eq!(status(&state), crate::ThreadStatus::Running);
+    }
+
+    #[test]
+    fn an_unknown_or_answered_request_cannot_be_resolved() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let allow = resolve("r1", crate::ApprovalDecision::Allow);
+        let unknown = Err(DecideError::UnknownApproval {
+            thread_id: ThreadId::new(1),
+            request_id: "r1".into(),
+        });
+        assert_eq!(decide(&state, &allow, ctx(4)), unknown);
+        let state = then(state, &ask(1, "r1"), 4);
+        let state = then(state, &allow, 5);
+        assert_eq!(decide(&state, &allow, ctx(6)), unknown);
+        assert_eq!(
+            DecideError::UnknownApproval {
+                thread_id: ThreadId::new(1),
+                request_id: "r1".into(),
+            }
+            .to_string(),
+            "thread-1 has no approval r1 waiting"
+        );
+        assert_eq!(
+            decide(
+                &state,
+                &Command::ResolveApproval {
+                    thread_id: ThreadId::new(9),
+                    request_id: "r1".into(),
+                    decision: crate::ApprovalDecision::Deny,
+                },
+                ctx(6)
+            ),
+            Err(DecideError::UnknownThread(ThreadId::new(9)))
+        );
+    }
+
+    #[test]
+    fn a_withdrawn_request_is_cancelled_once() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let state = then(state, &ask(1, "r1"), 4);
+        let withdraw = Command::WithdrawApproval {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            request_id: "r1".into(),
+        };
+        assert_eq!(
+            events_of(&state, &withdraw, ctx(5)).unwrap(),
+            vec![resolved("r1", crate::ApprovalOutcome::Cancelled)]
+        );
+        let state = then(state, &withdraw, 5);
+        assert_eq!(status(&state), crate::ThreadStatus::Running);
+        assert_eq!(events_of(&state, &withdraw, ctx(6)).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn a_turns_end_cancels_what_still_waits() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let state = then(state, &ask(1, "r1"), 4);
+        let events = events_of(&state, &end(1, TurnOutcome::Completed), ctx_at(5)).unwrap();
+        assert_eq!(events[0], resolved("r1", crate::ApprovalOutcome::Cancelled));
+        assert!(matches!(events[1], Event::TurnEnded { turn: 1, .. }));
+        assert_eq!(events.len(), 2);
+
+        let interrupted = Command::EndInterruptedTurn {
+            thread_id: ThreadId::new(1),
+        };
+        let events = events_of(&state, &interrupted, ctx_at(5)).unwrap();
+        assert_eq!(events[0], resolved("r1", crate::ApprovalOutcome::Cancelled));
+        assert!(matches!(
+            events[1],
+            Event::TurnEnded {
+                outcome: TurnOutcome::Interrupted,
+                ..
+            }
+        ));
+        let state = then(state, &interrupted, 5);
+        assert_eq!(status(&state), crate::ThreadStatus::Idle);
+    }
+
+    #[test]
+    fn needing_approval_outranks_waiting_for_a_usage_limit() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let wait = Command::WaitForUsageLimit {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            resets_at: None,
+        };
+        let state = then(state, &wait, 4);
+        let state = then(state, &ask(1, "r1"), 5);
+        assert_eq!(status(&state), crate::ThreadStatus::NeedsApproval);
+        let state = then(state, &resolve("r1", crate::ApprovalDecision::Allow), 6);
+        assert_eq!(
+            status(&state),
+            crate::ThreadStatus::WaitingForUsageLimit { resets_at: None }
+        );
+    }
+
+    #[test]
+    fn every_turn_event_is_about_its_thread() {
+        let thread_id = ThreadId::new(3);
+        for event in [
+            Event::ProviderSessionStarted {
+                thread_id,
+                session_id: "s".into(),
+            },
+            Event::UsageLimitWaitEnded { thread_id, turn: 1 },
+            Event::ApprovalRequested {
+                thread_id,
+                turn: 1,
+                request: request("r"),
+                requested_at: Timestamp::from_millis(1),
+            },
+            Event::ApprovalResolved {
+                thread_id,
+                turn: 1,
+                request_id: "r".into(),
+                outcome: crate::ApprovalOutcome::Cancelled,
+            },
+            Event::ToolCallDenied {
+                thread_id,
+                turn: 1,
+                tool: "Bash".into(),
+                reason: "no".into(),
+            },
+        ] {
+            assert_eq!(event.subject(), Subject::Thread(thread_id));
+        }
     }
 }
