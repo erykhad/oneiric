@@ -106,6 +106,10 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
                     resets_at_ms: resets_at.map(|at| at.as_millis()),
                 }
             }
+            ThreadStatus::Failed => WireThreadStatus::Failed,
+            ThreadStatus::UsageLimited { resets_at } => WireThreadStatus::UsageLimited {
+                resets_at_ms: resets_at.map(|at| at.as_millis()),
+            },
         },
     }
 }
@@ -295,6 +299,7 @@ mod tests {
             archived_at: Some(Timestamp::from_millis(7)),
             turns: 0,
             turn: None,
+            last_outcome: None,
             provider_session: None,
         };
         assert_eq!(
@@ -331,6 +336,7 @@ mod tests {
                 waiting: Some(Some(Timestamp::from_millis(9_000))),
                 stopping: false,
             }),
+            last_outcome: None,
             provider_session: Some("s".into()),
         };
         assert_eq!(
@@ -349,6 +355,26 @@ mod tests {
             ..waiting
         };
         assert_eq!(thread(&running).status, WireThreadStatus::Running);
+        let limited = Thread {
+            turn: None,
+            last_outcome: Some(oneiric_core::TurnOutcome::UsageLimited {
+                resets_at: Some(Timestamp::from_millis(9_000)),
+            }),
+            ..running
+        };
+        assert_eq!(
+            thread(&limited).status,
+            WireThreadStatus::UsageLimited {
+                resets_at_ms: Some(9_000)
+            }
+        );
+        let failed = Thread {
+            last_outcome: Some(oneiric_core::TurnOutcome::Failed {
+                message: "x".into(),
+            }),
+            ..limited
+        };
+        assert_eq!(thread(&failed).status, WireThreadStatus::Failed);
     }
 
     #[test]

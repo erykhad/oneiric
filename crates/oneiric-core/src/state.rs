@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::{CurrentTurn, Event, ProjectId, ProjectRoot, ThreadId, ThreadStatus, Timestamp};
+use crate::{
+    CurrentTurn, Event, ProjectId, ProjectRoot, ThreadId, ThreadStatus, Timestamp, TurnOutcome,
+};
 
 /// Projection of all projects and threads, rebuilt by folding events.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -41,16 +43,27 @@ pub struct Thread {
     pub turns: u64,
     /// The turn running now, if any.
     pub turn: Option<CurrentTurn>,
+    /// How the last turn ended, until the next one starts.
+    pub last_outcome: Option<TurnOutcome>,
     /// The provider session its next provider process resumes, once one
     /// is known.
     pub provider_session: Option<String>,
 }
 
 impl Thread {
-    /// What it is doing, from its current turn.
+    /// What it is doing, from its current turn; while none runs, how the
+    /// last one ended, if it failed or a usage limit stopped it.
     pub fn status(&self) -> ThreadStatus {
         match &self.turn {
-            None => ThreadStatus::Idle,
+            None => match &self.last_outcome {
+                Some(TurnOutcome::Failed { .. }) => ThreadStatus::Failed,
+                Some(TurnOutcome::UsageLimited { resets_at }) => ThreadStatus::UsageLimited {
+                    resets_at: *resets_at,
+                },
+                Some(TurnOutcome::Completed | TurnOutcome::Interrupted) | None => {
+                    ThreadStatus::Idle
+                }
+            },
             Some(CurrentTurn {
                 waiting: Some(resets_at),
                 ..
@@ -105,6 +118,7 @@ impl State {
                         archived_at: None,
                         turns: 0,
                         turn: None,
+                        last_outcome: None,
                         provider_session: None,
                     },
                 );
@@ -154,6 +168,7 @@ impl State {
             } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.turns = thread.turns.max(*turn);
+                    thread.last_outcome = None;
                     thread.turn = Some(CurrentTurn {
                         turn: *turn,
                         started_at: *started_at,
@@ -193,12 +208,16 @@ impl State {
                 }
             }
             Event::TurnEnded {
-                thread_id, turn, ..
+                thread_id,
+                turn,
+                outcome,
+                ..
             } => {
                 if let Some(thread) = self.threads.get_mut(thread_id)
                     && thread.turn.as_ref().is_some_and(|t| t.turn == *turn)
                 {
                     thread.turn = None;
+                    thread.last_outcome = Some(outcome.clone());
                 }
             }
         }

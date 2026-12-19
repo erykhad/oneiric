@@ -24,7 +24,9 @@
   or failed (the provider reported an error, could not start, or exited).
 - **Thread status**: what a thread is doing, from its current turn: idle,
   running, or waiting for a usage limit (a turn the provider holds until
-  the plan's limit resets, then goes on with).
+  the plan's limit resets, then goes on with). While no turn runs, it says
+  how the last one ended if that needs the user, until the next turn
+  starts: failed, or usage-limited (with when the limit resets).
 - **Provider**: a coding agent backend (Claude Code, Codex, an ACP agent).
 - **Adapter**: code that maps one provider's protocol onto canonical provider events.
 - **Capability**: something a provider can really do (interrupt, approvals,

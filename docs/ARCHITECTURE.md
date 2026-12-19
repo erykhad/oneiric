@@ -145,7 +145,11 @@ A thread runs turns on its provider, Claude, one at a time (ADR 0008):
    and the turn's usage (tokens, and its cost from
    `model_usage_since_last_result`); streamed deltas are not kept. A turn
    `claude` begins by itself (going on with a finished background task)
-   is recorded as one with no text.
+   is recorded as one with no text. A failed or usage-limited turn stays
+   on the thread's row until its next turn starts (`status: failed`, or
+   `usage_limited` with `resets_at_ms`); the core keeps the last outcome
+   (`Thread::last_outcome`) and works the status out from it, so clients
+   only show it. A completed or interrupted turn leaves the row idle.
 5. When the turn has ended and no background task runs, `claude` is idle.
    After `IDLE_STOP_AFTER` (10 minutes) idle, the executor stops it
    (close stdin, a grace period, then the process tree is killed) and its
@@ -245,8 +249,10 @@ composer still creates threads (its text is a title). What a thread is
 doing comes with its row (`WireThread::status`): its sidebar row's second
 line says it after the age, in its tone (`RowStatus`): "Running" in the
 accent, or "Waiting for limit · 2h 14m" in the warning tone, counting down
-to the reset against the time the view hands the model; nothing while
-idle. While the selected thread runs a turn, Stop takes the send button's
+to the reset against the time the view hands the model; after a turn that
+failed, "Failed" in the error tone, and after one a usage limit stopped,
+"Limited · 2h 14m" in the warning tone ("Limited" with no reset ahead),
+until the next turn starts; nothing while idle. While the selected thread runs a turn, Stop takes the send button's
 place (a filled button with a small square, tooltip "Stop · Ctrl ."), and
 it or Ctrl+. (Cmd+. on macOS; the `StopTurn` action) sends `stop_turn`
 through `WorkspaceModel::submit_stop`; Enter still sends what is typed.

@@ -1252,7 +1252,9 @@ fn group_name(projects: &[ProjectRow], group: Group) -> String {
 fn runs_turn(status: WireThreadStatus) -> bool {
     match status {
         WireThreadStatus::Running | WireThreadStatus::WaitingForUsageLimit { .. } => true,
-        WireThreadStatus::Idle => false,
+        WireThreadStatus::Idle
+        | WireThreadStatus::Failed
+        | WireThreadStatus::UsageLimited { .. } => false,
     }
 }
 
@@ -1906,6 +1908,36 @@ mod tests {
         let model =
             selected_thread_with(WireThreadStatus::WaitingForUsageLimit { resets_at_ms: None });
         assert_eq!(row_status(&model).unwrap().label, "Waiting for limit");
+    }
+
+    #[test]
+    fn a_thread_whose_last_turn_failed_or_hit_a_limit_says_so() {
+        let model = selected_thread_with(WireThreadStatus::Failed);
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "Failed".into(),
+                tone: Tone::Error,
+            })
+        );
+        assert!(!model.selected_running());
+        let mut model = selected_thread_with(WireThreadStatus::UsageLimited {
+            resets_at_ms: Some(10 * 60 * 60_000),
+        });
+        model.set_now(10 * 60 * 60_000 - (2 * 60 + 14) * 60_000);
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "Limited · 2h 14m".into(),
+                tone: Tone::Warning,
+            })
+        );
+        assert!(!model.selected_running());
+        // Past the reset, or with none known.
+        model.set_now(10 * 60 * 60_000);
+        assert_eq!(row_status(&model).unwrap().label, "Limited");
+        let model = selected_thread_with(WireThreadStatus::UsageLimited { resets_at_ms: None });
+        assert_eq!(row_status(&model).unwrap().label, "Limited");
     }
 
     #[test]

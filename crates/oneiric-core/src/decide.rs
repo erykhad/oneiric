@@ -1278,10 +1278,54 @@ mod tests {
         let state = then(state, &goes_on, 6);
         assert_eq!(status(&state), crate::ThreadStatus::Running);
         assert_eq!(events_of(&state, &goes_on, ctx(7)).unwrap(), vec![]);
-        // Ending the turn while it waits ends the wait with it.
+        // Ending the turn while it waits ends the wait with it; the thread
+        // then says the limit stopped it.
         let state = then(state, &wait, 8);
         let state = then(state, &end(1, TurnOutcome::UsageLimited { resets_at }), 9);
-        assert_eq!(status(&state), crate::ThreadStatus::Idle);
+        assert_eq!(
+            status(&state),
+            crate::ThreadStatus::UsageLimited { resets_at }
+        );
+    }
+
+    /// A failed or usage-limited turn says so on the thread until its next
+    /// turn starts; a completed or interrupted one leaves it idle.
+    #[test]
+    fn a_thread_shows_how_its_last_turn_ended_if_that_needs_the_user() {
+        let resets_at = Some(Timestamp::from_millis(946_684_800_000));
+        for (outcome, shown) in [
+            (TurnOutcome::Completed, crate::ThreadStatus::Idle),
+            (TurnOutcome::Interrupted, crate::ThreadStatus::Idle),
+            (
+                TurnOutcome::Failed {
+                    message: "claude exited".into(),
+                },
+                crate::ThreadStatus::Failed,
+            ),
+            (
+                TurnOutcome::UsageLimited { resets_at },
+                crate::ThreadStatus::UsageLimited { resets_at },
+            ),
+        ] {
+            let state = then(thread_in_no_project(), &send(1, "hi"), 3);
+            let state = then(state, &end(1, outcome), 4);
+            assert_eq!(status(&state), shown);
+            let state = then(state, &send(1, "again"), 5);
+            assert_eq!(status(&state), crate::ThreadStatus::Running);
+        }
+        // A turn the provider starts itself clears it too.
+        let state = then(thread_in_no_project(), &send(1, "hi"), 3);
+        let failed = TurnOutcome::Failed {
+            message: "x".into(),
+        };
+        let state = then(state, &end(1, failed), 4);
+        let start = Command::StartProviderTurn {
+            thread_id: ThreadId::new(1),
+        };
+        assert_eq!(
+            status(&then(state, &start, 5)),
+            crate::ThreadStatus::Running
+        );
     }
 
     #[test]
