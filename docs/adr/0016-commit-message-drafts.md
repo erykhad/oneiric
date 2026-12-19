@@ -17,7 +17,8 @@ What `claude` 2.1.352 offers for a one-shot call (`claude --help`, tried
 by hand): print mode with `--output-format json` prints one `result`
 object (`result` is the reply; `is_error`, with `api_error` naming the
 cause: `no_credential` and the text "Not logged in · Please run /login"
-when it has no login); `--model claude-haiku-5-5`; `--tools ""` for no
+when it has no login); `--model haiku`, the alias for the latest Haiku
+(it ran as `claude-haiku-5-5` on 2026-12-20); `--tools ""` for no
 tools at all; `--no-session-persistence`; `--strict-mcp-config` with no
 `--mcp-config` for no MCP servers; `--disable-slash-commands`;
 `--system-prompt` to replace Claude Code's own. `--bare` would skip more,
@@ -92,7 +93,13 @@ nothing: it reads git and asks a model.
   slice) calls it; the desktop app sends none yet.
 - `serve`/`serve_until` take the services the daemon asks of `claude`
   besides turns as one `ClaudeServices` (usage, setup, drafter).
-- The model is fixed (`DRAFT_MODEL`); a setting for it, and drafting a
+- The model is the CLI's `haiku` alias (`DRAFT_MODEL`), so a new Haiku
+  is used without a release of ours; a setting for it, and drafting a
   pull request's text the same way, can come later.
+- The model is shown the repository's ten latest commit subjects
+  (`git log --format=%s`) before the changes and told to follow their
+  conventions, so a repository that uses prefixes such as `feat:` gets
+  them; a project's `CLAUDE.md` applies too, as `claude` runs in the
+  working folder.
 - A huge diff is read whole from git before it is cut; a cap on what is
   read can come if that shows up.

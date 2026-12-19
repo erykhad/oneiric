@@ -209,8 +209,9 @@ impl Git {
     /// to describe it in a commit message: staged and unstaged changes to
     /// tracked files against `HEAD` (against nothing in a repository with
     /// no commit yet), and the names of untracked files that are not
-    /// ignored. The diff is cut after the last whole line that fits in
-    /// `limit` bytes; the summary of changed files is always whole.
+    /// ignored, with the latest commit subjects. The diff is cut after the
+    /// last whole line that fits in `limit` bytes; the summary of changed
+    /// files is always whole.
     pub fn changes_to_describe(&self, dir: &Path, limit: usize) -> Result<Changes, GitError> {
         // Readable paths, no colour, no external diff or text conversion
         // the user configured for their terminal.
@@ -259,15 +260,28 @@ impl Git {
             .filter(|entry| !entry.is_empty())
             .map(|entry| String::from_utf8_lossy(entry).into_owned())
             .collect();
+        let recent_subjects = if has_head {
+            let log = self.run(dir, ["log", "-n", RECENT_SUBJECTS, "--format=%s"])?;
+            String::from_utf8_lossy(&log)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let (diff, truncated) = cut_at_line(full, limit);
         Ok(Changes {
             stat,
             diff,
             truncated,
             untracked,
+            recent_subjects,
         })
     }
 }
+
+/// How many of the latest commit subjects come with [`Changes`].
+pub const RECENT_SUBJECTS: &str = "10";
 
 /// What a commit of a working folder would hold ([`Git::changes_to_describe`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,6 +295,9 @@ pub struct Changes {
     /// Untracked files that are not ignored, relative to the repository's
     /// root, with `/` between folders.
     pub untracked: Vec<String>,
+    /// The subjects of the latest commits on `HEAD`, newest first, at
+    /// most [`RECENT_SUBJECTS`]: the repository's own style for a message.
+    pub recent_subjects: Vec<String>,
 }
 
 impl Changes {
@@ -432,6 +449,25 @@ mod tests {
         assert!(!changes.is_empty());
     }
 
+    /// The repository's own style is shown to whoever writes the message:
+    /// its latest commit subjects, newest first.
+    #[test]
+    fn the_latest_commit_subjects_come_with_the_changes() {
+        let (repo, git) = repo();
+        let root = repo.path();
+        for subject in ["fix(ui): second", "feat: third"] {
+            git.run(root, ["commit", "-q", "--allow-empty", "-m", subject])
+                .unwrap();
+        }
+        fs::write(root.join("README.md"), "changed\n").unwrap();
+
+        let changes = git.changes_to_describe(root, 100_000).unwrap();
+        assert_eq!(
+            changes.recent_subjects,
+            ["feat: third", "fix(ui): second", "first"]
+        );
+    }
+
     #[test]
     fn a_long_diff_is_cut_at_a_line_and_the_summary_kept_whole() {
         let (repo, git) = repo();
@@ -470,6 +506,7 @@ mod tests {
         assert!(changes.diff.contains("+first"), "{}", changes.diff);
         assert!(changes.stat.contains("first.txt"), "{}", changes.stat);
         assert_eq!(changes.untracked, ["loose.txt"]);
+        assert!(changes.recent_subjects.is_empty(), "no commit, no subjects");
     }
 
     #[test]

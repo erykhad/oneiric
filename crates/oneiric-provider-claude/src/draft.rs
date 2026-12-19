@@ -17,9 +17,10 @@ use crate::binary::{Claude, FindError, RunError, VersionError, run_tree};
 use crate::config::ConfigFeed;
 use crate::spawn::with_env;
 
-/// The model that drafts: the current Haiku, small and cheap, which is
-/// enough to summarise a diff.
-pub const DRAFT_MODEL: &str = "claude-haiku-5-5";
+/// The model that drafts: the CLI's alias for the latest Haiku, small and
+/// cheap, which is enough to summarise a diff; the alias follows new
+/// releases without a change here.
+pub const DRAFT_MODEL: &str = "haiku";
 
 /// How long a draft may take before its `claude` is killed.
 pub const DRAFT_TIMEOUT: Duration = Duration::from_secs(90);
@@ -36,7 +37,8 @@ the end; then a blank line; then a short body of one to a few sentences, wrapped
 characters, saying why the change was made and what a reviewer should know. Leave the body out \
 only for a trivial change. Use no Markdown, code fences, quotes or labels such as \"Subject:\". \
 Add no trailers such as Co-Authored-By or Signed-off-by, and do not mention AI or who wrote the \
-change.";
+change. When recent commit subjects of the repository are given, follow their conventions, such \
+as a prefix like \"feat:\" or a scope, and their capitalisation, within the same limits.";
 
 /// What a commit would hold, as the daemon read it from git.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -49,6 +51,9 @@ pub struct ChangesToDescribe {
     pub truncated: bool,
     /// Untracked files that are not ignored.
     pub untracked: Vec<String>,
+    /// The repository's latest commit subjects, newest first, for its
+    /// style.
+    pub recent_subjects: Vec<String>,
 }
 
 /// A drafted commit message.
@@ -149,10 +154,18 @@ pub(crate) fn command_args() -> Vec<OsString> {
     .collect()
 }
 
-/// What a draft's `claude` reads on stdin: the changes, the summary of
-/// files first so a cut diff still names every file.
+/// What a draft's `claude` reads on stdin: the repository's recent
+/// subjects, then the changes, the summary of files first so a cut diff
+/// still names every file.
 pub(crate) fn prompt(changes: &ChangesToDescribe) -> String {
     let mut prompt = String::from("Write the commit message for these changes.\n");
+    if !changes.recent_subjects.is_empty() {
+        prompt.push_str("\nRecent commit subjects in this repository, newest first:\n");
+        for subject in &changes.recent_subjects {
+            prompt.push_str(subject);
+            prompt.push('\n');
+        }
+    }
     if !changes.stat.trim().is_empty() {
         prompt.push_str("\nChanged files:\n");
         prompt.push_str(changes.stat.trim_end());
@@ -313,6 +326,7 @@ mod tests {
         };
         assert_eq!(args[0], "-p");
         assert_eq!(after("--model"), DRAFT_MODEL);
+        assert_eq!(DRAFT_MODEL, "haiku", "the alias follows new Haiku releases");
         assert_eq!(after("--output-format"), "json");
         assert_eq!(after("--tools"), "", "no tools at all");
         assert_eq!(after("--system-prompt"), INSTRUCTIONS);
@@ -335,6 +349,7 @@ mod tests {
             "plain text",
             "Co-Authored-By",
             "AI",
+            "recent commit subjects",
         ] {
             assert!(INSTRUCTIONS.contains(asked), "{asked}");
         }
@@ -347,6 +362,7 @@ mod tests {
             diff: "diff --git a/src/a.rs b/src/a.rs\n-old\n+new\n".into(),
             truncated: false,
             untracked: vec!["notes.md".into()],
+            recent_subjects: Vec::new(),
         });
         assert_eq!(
             prompt,
@@ -357,6 +373,26 @@ mod tests {
         );
     }
 
+    /// The repository's latest subjects come first, so the model can
+    /// match its style (prefixes, capitals) before reading the changes.
+    #[test]
+    fn the_prompt_starts_with_the_repositorys_recent_subjects() {
+        let prompt = prompt(&ChangesToDescribe {
+            stat: " a.rs | 1 +\n".into(),
+            diff: String::new(),
+            truncated: false,
+            untracked: Vec::new(),
+            recent_subjects: vec!["feat(ui): show status".into(), "fix: retry".into()],
+        });
+        assert_eq!(
+            prompt,
+            "Write the commit message for these changes.\n\
+             \nRecent commit subjects in this repository, newest first:\n\
+             feat(ui): show status\nfix: retry\n\
+             \nChanged files:\n a.rs | 1 +\n"
+        );
+    }
+
     #[test]
     fn a_cut_diff_says_so_and_a_long_list_of_new_files_is_counted() {
         let prompt = prompt(&ChangesToDescribe {
@@ -364,6 +400,7 @@ mod tests {
             diff: "+a\n".into(),
             truncated: true,
             untracked: (0..UNTRACKED_LISTED + 3).map(|i| format!("f{i}")).collect(),
+            recent_subjects: Vec::new(),
         });
         assert!(prompt.contains("[The diff was cut to fit;"), "{prompt}");
         assert!(prompt.contains("f199\nand 3 more\n"), "{prompt}");
@@ -485,6 +522,7 @@ mod tests {
             diff: "+x\n".repeat(100_000),
             truncated: false,
             untracked: Vec::new(),
+            recent_subjects: Vec::new(),
         };
         let input = prompt(&changes);
         let length = input.len();

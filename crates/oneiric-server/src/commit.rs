@@ -56,6 +56,7 @@ pub(crate) async fn draft(
         diff: changes.diff,
         truncated: changes.truncated,
         untracked: changes.untracked,
+        recent_subjects: changes.recent_subjects,
     };
     drafter
         .draft(dir, changes)

@@ -123,9 +123,10 @@ impl Thread {
 }
 
 impl State {
-    /// Where thread `thread_id`'s provider runs, and its git status is
-    /// read: its worktree once ready, else its project's root, else the
-    /// home folder; `None` if there is no such thread.
+    /// Where thread `thread_id`'s provider runs, its git status is read
+    /// and its commit message drafted: its worktree once ready, else its
+    /// project's root, else the home folder; `None` if there is no such
+    /// thread.
     pub fn working_folder(&self, thread_id: ThreadId) -> Option<crate::WorkingFolder> {
         let thread = self.threads.get(&thread_id)?;
         Some(crate::decide::working_folder(self, thread))

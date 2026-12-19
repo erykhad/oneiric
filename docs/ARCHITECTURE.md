@@ -139,8 +139,9 @@ event or effect. The connection asks the engine for the thread's working
 folder (its worktree once ready, else its project's root; a thread in no
 project is refused), reads there through `oneiric-git` what a commit
 would hold (`git diff HEAD`, cut at 100 KB after a whole line, its stat
-always whole, and the untracked files' names), and has the user's own
-`claude` draft the message: `claude -p --model claude-haiku-5-5
+always whole, the untracked files' names and the ten latest commit
+subjects, for the repository's style), and has the user's own
+`claude` draft the message: `claude -p --model haiku
 --output-format json --tools "" --no-session-persistence
 --strict-mcp-config --disable-slash-commands --system-prompt <rules>`,
 the changes on stdin, killed after 90 s. The reply,
