@@ -39,7 +39,10 @@ mod state;
 mod transcript;
 mod turn;
 
-pub use approval::{ApprovalDecision, ApprovalOutcome, ApprovalRequest, PendingApproval};
+pub use approval::{
+    Answer, ApprovalDecision, ApprovalOutcome, ApprovalRequest, PendingApproval, PlanMode,
+    Question, QuestionOption, RequestKind,
+};
 pub use command::Command;
 pub use decide::{DecideContext, DecideError, Decision, RESUME_WITHIN_MS, decide};
 pub use effect::Effect;

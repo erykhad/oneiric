@@ -12,8 +12,8 @@ use std::time::Duration;
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_core::{ApprovalOutcome, Event, TurnOutcome};
 use oneiric_protocol::{
-    ServerMessage, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireThread,
-    WireThreadStatus,
+    ServerMessage, ThreadId, WireAnswer, WireApproval, WireApprovalDecision, WireCommand,
+    WirePlanMode, WireRequestKind, WireThread, WireThreadStatus,
 };
 use oneiric_server::test_support::{FakeClaude, PermissionMode, Recorded, TestDaemon};
 
@@ -330,7 +330,7 @@ fn approvals_resolved(events: &[Event]) -> Vec<(String, ApprovalOutcome)> {
                 request_id,
                 outcome,
                 ..
-            } => Some((request_id.clone(), *outcome)),
+            } => Some((request_id.clone(), outcome.clone())),
             _ => None,
         })
         .collect()
@@ -355,6 +355,8 @@ async fn a_tool_call_waits_for_approval_and_once_allowed_the_turn_finishes() {
             tool: "Write".into(),
             subject: "<project>\\hello.txt".into(),
             description: Some("hello.txt".into()),
+            tool_call: Some("toolu_000000000000000000000002".into()),
+            kind: Default::default(),
             requested_at_ms: row.approvals[0].requested_at_ms,
         }]
     );
@@ -478,22 +480,117 @@ async fn an_approval_still_waiting_when_claude_exits_is_cancelled_with_the_turn(
     assert!(matches!(late, Reply::Rejected(_)), "{late:?}");
 }
 
+/// Claude's question waits for the user's answers, which go back to it;
+/// the turn then finishes with what it made of them.
 #[tokio::test]
-async fn a_question_claude_asks_is_declined_at_once_until_it_can_be_shown() {
+async fn a_question_claude_asks_waits_for_the_users_answers() {
     let claude = FakeClaude::playing([Recorded::new(VERSION, "ask-user-question", 0)]);
     let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
     let mut client = connect(&daemon).await;
     let id = create_thread(&mut client).await;
     send(&mut client, message(id, "Ask me which language I prefer")).await;
-    until_status(&mut client, id, WireThreadStatus::Running).await;
+    let row = until_asked(&mut client, id).await;
+    let asked = &row.approvals[0];
+    let WireRequestKind::Question { questions } = &asked.kind else {
+        panic!("not a question: {asked:?}");
+    };
+    assert_eq!(questions[0].question, "Which language do you prefer?");
+    assert_eq!(questions[0].options.len(), 2);
+    // An answer that does not fit is refused, and the question still waits.
+    let allow = send(
+        &mut client,
+        resolve(id, &asked.request_id, WireApprovalDecision::Allow),
+    )
+    .await;
+    assert!(matches!(allow, Reply::Rejected(_)), "{allow:?}");
+    let answers = vec![WireAnswer {
+        chosen: vec!["Rust".into()],
+        other: None,
+    }];
+    let reply = send(
+        &mut client,
+        resolve(
+            id,
+            &asked.request_id,
+            WireApprovalDecision::Answer { answers },
+        ),
+    )
+    .await;
+    assert_eq!(reply, Reply::Accepted);
     until_status(&mut client, id, WireThreadStatus::Idle).await;
     let events = daemon.events();
-    assert!(events.iter().any(|event| matches!(
-        event,
-        Event::ToolCallDenied { tool, reason, .. }
-            if tool == "AskUserQuestion" && reason.starts_with("oneiric can't show this")
-    )));
-    assert!(approvals_resolved(&events).is_empty());
+    assert_eq!(
+        approvals_resolved(&events),
+        [(
+            asked.request_id.clone(),
+            ApprovalOutcome::Answered {
+                answers: vec![oneiric_core::Answer {
+                    chosen: vec!["Rust".into()],
+                    other: None,
+                }]
+            }
+        )]
+    );
+    assert_eq!(
+        turn_ends(&events),
+        [(TurnOutcome::Completed, Some("Rust".into()))]
+    );
+}
+
+/// Claude's plan waits to be accepted; accepted, Claude goes on (here
+/// asking to run a command, which is allowed) and the turn finishes.
+#[tokio::test]
+async fn an_accepted_plan_lets_claude_go_on() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "plan-mode", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(&mut client, message(id, "Plan adding a function")).await;
+    let row = until_asked(&mut client, id).await;
+    let plan = &row.approvals[0];
+    assert!(
+        matches!(&plan.kind, WireRequestKind::Plan { plan } if plan.contains("pub fn add")),
+        "{plan:?}"
+    );
+    let approve = WireApprovalDecision::ApprovePlan {
+        mode: WirePlanMode::AcceptEdits,
+    };
+    assert_eq!(
+        send(&mut client, resolve(id, &plan.request_id, approve)).await,
+        Reply::Accepted
+    );
+    // Then the command it asks to run.
+    let command = loop {
+        let row = until_asked(&mut client, id).await;
+        if let Some(asked) = row
+            .approvals
+            .iter()
+            .find(|asked| asked.request_id != plan.request_id)
+        {
+            break asked.clone();
+        }
+    };
+    assert_eq!(command.kind, WireRequestKind::Tool);
+    send(
+        &mut client,
+        resolve(id, &command.request_id, WireApprovalDecision::Allow),
+    )
+    .await;
+    until_status(&mut client, id, WireThreadStatus::Idle).await;
+    let events = daemon.events();
+    assert_eq!(
+        approvals_resolved(&events)[0],
+        (
+            plan.request_id.clone(),
+            ApprovalOutcome::PlanApproved {
+                mode: oneiric_core::PlanMode::AcceptEdits
+            }
+        )
+    );
+    assert!(matches!(
+        &turn_ends(&events)[..],
+        [(TurnOutcome::Completed, _)]
+    ));
 }
 
 #[tokio::test]

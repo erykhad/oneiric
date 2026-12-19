@@ -350,8 +350,10 @@ pub enum WireCommand {
     },
     /// Answer the approval `request_id` the thread's row lists: the agent
     /// runs the tool call (`allow`, this once) or is told the user declined
-    /// it (`deny`). Rejected if the thread does not list that request (it
-    /// was answered, or its turn ended).
+    /// it (`deny`); its questions get their answers (`answer`); its plan
+    /// is accepted (`approve_plan`) or sent back (`keep_planning`).
+    /// Rejected if the thread does not list that request (it was answered,
+    /// or its turn ended), or if the answer does not fit its kind.
     ResolveApproval {
         thread_id: ThreadId,
         request_id: String,
@@ -408,14 +410,88 @@ pub enum WireCommand {
     },
 }
 
-/// The answer to an approval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// The answer to an approval. Which ones fit depends on the request's
+/// `kind`: a tool call takes `allow` or `deny`; questions take `answer`
+/// (or `deny`); a plan takes `approve_plan` or `keep_planning` (or
+/// `deny`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WireApprovalDecision {
     /// Run the tool call, this once.
     Allow,
     /// Do not run it.
     Deny,
+    /// The answers to the questions, one per question in their order.
+    Answer { answers: Vec<WireAnswer> },
+    /// Accept the plan and leave plan mode in `mode`.
+    ApprovePlan { mode: WirePlanMode },
+    /// Keep planning: with `feedback`, the agent is told what to change
+    /// and plans on; without, its turn stops.
+    KeepPlanning {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
+    },
+}
+
+/// What kind of answer a request wants; left out for a tool call.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireRequestKind {
+    /// Allow or deny one tool call.
+    #[default]
+    Tool,
+    /// The agent's questions, each to answer.
+    Question { questions: Vec<WireQuestion> },
+    /// The agent's plan (Markdown), to accept or send back.
+    Plan { plan: String },
+}
+
+impl WireRequestKind {
+    pub fn is_tool(&self) -> bool {
+        *self == Self::Tool
+    }
+}
+
+/// A question the agent asks, with the options it offers; the user may
+/// also answer in words of their own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireQuestion {
+    /// A short label for it ("Storage").
+    pub header: String,
+    pub question: String,
+    pub options: Vec<WireQuestionOption>,
+    /// Any number of options may be chosen. Left out while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multi_select: bool,
+}
+
+/// An option a question offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireQuestionOption {
+    pub label: String,
+    /// What choosing it means; left out when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+/// The answer to one question: the options chosen, by label, and what the
+/// user typed. Neither: the question was skipped.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireAnswer {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chosen: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<String>,
+}
+
+/// The permission mode an accepted plan leaves plan mode in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WirePlanMode {
+    /// Supervised: edits and commands that are not read-only ask first.
+    Default,
+    /// File edits go ahead without asking.
+    AcceptEdits,
 }
 
 /// A project's id on the wire: a bare number, allocated by the daemon,
@@ -533,6 +609,13 @@ pub struct WireApproval {
     /// What the agent says the call does, if it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The tool call it asks about, if the agent said; a question's or a
+    /// plan's card stands for that call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call: Option<String>,
+    /// What kind of answer it wants; left out for a tool call.
+    #[serde(default, skip_serializing_if = "WireRequestKind::is_tool")]
+    pub kind: WireRequestKind,
     pub requested_at_ms: u64,
 }
 
@@ -708,6 +791,8 @@ mod tests {
                 tool: "Bash".into(),
                 subject: "cargo test".into(),
                 description: None,
+                tool_call: None,
+                kind: WireRequestKind::Tool,
                 requested_at_ms: 5,
             }],
             queue: Vec::new(),
@@ -718,6 +803,65 @@ mod tests {
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"needs_approval"},"approvals":[{"request_id":"r1","tool":"Bash","subject":"cargo test","requested_at_ms":5}]}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
         assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
+    }
+
+    /// A question's and a plan's request say what they ask; their
+    /// answers carry data, while allow and deny stay words.
+    #[test]
+    fn questions_and_plans_and_their_answers_wire_format() {
+        let question = WireApproval {
+            request_id: "q".into(),
+            tool: "AskUserQuestion".into(),
+            subject: "Which?".into(),
+            description: None,
+            tool_call: Some("toolu_2".into()),
+            kind: WireRequestKind::Question {
+                questions: vec![WireQuestion {
+                    header: "Lang".into(),
+                    question: "Which?".into(),
+                    options: vec![WireQuestionOption {
+                        label: "Rust".into(),
+                        description: String::new(),
+                    }],
+                    multi_select: false,
+                }],
+            },
+            requested_at_ms: 5,
+        };
+        let json = r#"{"request_id":"q","tool":"AskUserQuestion","subject":"Which?","tool_call":"toolu_2","kind":{"type":"question","questions":[{"header":"Lang","question":"Which?","options":[{"label":"Rust"}]}]},"requested_at_ms":5}"#;
+        assert_eq!(serde_json::to_string(&question).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<WireApproval>(json).unwrap(),
+            question
+        );
+        for (decision, json) in [
+            (WireApprovalDecision::Allow, r#""allow""#),
+            (
+                WireApprovalDecision::Answer {
+                    answers: vec![WireAnswer {
+                        chosen: vec!["Rust".into()],
+                        other: Some("and Go".into()),
+                    }],
+                },
+                r#"{"answer":{"answers":[{"chosen":["Rust"],"other":"and Go"}]}}"#,
+            ),
+            (
+                WireApprovalDecision::ApprovePlan {
+                    mode: WirePlanMode::AcceptEdits,
+                },
+                r#"{"approve_plan":{"mode":"accept_edits"}}"#,
+            ),
+            (
+                WireApprovalDecision::KeepPlanning { feedback: None },
+                r#"{"keep_planning":{}}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&decision).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<WireApprovalDecision>(json).unwrap(),
+                decision
+            );
+        }
     }
 
     #[test]

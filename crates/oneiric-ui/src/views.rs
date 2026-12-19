@@ -50,6 +50,7 @@
 //!   back; the problem the notice names, in its tone; and the button that
 //!   shows or hides the right pane.
 
+mod cards;
 mod conversation;
 pub mod settings;
 use crate::view_model::auto_resume::{
@@ -93,6 +94,7 @@ use crate::theme::{
     ActiveColors as _, Color, ControlSize, HEADING_WEIGHT, IconSize, Radius, RowHeight,
     StyledTypography as _, TextSize,
 };
+use crate::view_model::cards::{PendingAsk, plan_answer};
 use crate::view_model::transcript::Row as TranscriptRow;
 use crate::view_model::{
     Center, CommandOutcome, ConnectionStatus, DELETE_THREAD_LABEL, DeletePrompt, EDIT_MENU,
@@ -1091,6 +1093,27 @@ impl WorkspaceView {
     /// clear the composer; [`Self::command_outcome`] restores the text if
     /// the daemon refuses it (a turn is running, say).
     fn submit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // While Claude waits for answers or a plan's approval, the
+        // composer answers it (boards 25, 26 and 29).
+        match self.model.pending_ask() {
+            Some(PendingAsk::Question(request_id)) => {
+                self.ask_next(&request_id, window, cx);
+                return;
+            }
+            Some(PendingAsk::Plan(request_id)) => {
+                if self.model.answering(&request_id) {
+                    return;
+                }
+                let decision = plan_answer(&self.message_text(cx));
+                if let Some((id, command)) = self.model.submit_approval(&request_id, decision) {
+                    self.set_message_text("", window, cx);
+                    cx.emit(WorkspaceEvent::Submit { id, command });
+                }
+                cx.notify();
+                return;
+            }
+            None => {}
+        }
         let text = self.message_text(cx);
         if let Some((id, command)) = self.model.submit_message(&text) {
             self.set_message_text("", window, cx);
@@ -1785,6 +1808,16 @@ impl WorkspaceView {
             .px(COMPOSER_FIELD_X)
             .pt(COMPOSER_FIELD_TOP)
             .pb(COMPOSER_FIELD_BOTTOM)
+            // A number typed into the empty composer while a question
+            // waits chooses that option (board 25's "Press 1–3").
+            .when(kind == ComposerKind::Message, |field| {
+                field.capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                    let plain = !event.keystroke.modifiers.modified();
+                    if plain && this.choose_by_key(&event.keystroke.key, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+            })
             .child(
                 Input::new(input)
                     .appearance(false)

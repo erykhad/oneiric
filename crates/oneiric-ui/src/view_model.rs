@@ -20,6 +20,7 @@ pub use workspace::{
 };
 
 pub mod auto_resume;
+pub mod cards;
 pub mod settings;
 pub mod transcript;
 pub mod usage;

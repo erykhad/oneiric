@@ -10,11 +10,19 @@
 //! input goes back as `updatedInput`; denied, Claude gets
 //! [`DENIED_MESSAGE`]. A request Claude withdraws
 //! (`control_cancel_request`) is reported as [`RunEvent::ApprovalWithdrawn`],
-//! and those still held when the turn ends are dropped. A request that
+//! and those still held when the turn ends are dropped.
+//!
+//! Claude's questions (`AskUserQuestion`) and its plan to accept
+//! (`ExitPlanMode`) are held the same way, as [`AskKind::Questions`] and
+//! [`AskKind::Plan`]: the answers go back in `updatedInput` (as the Agent
+//! SDK's `AskUserQuestionInput.answers`, keyed by the question's text);
+//! an accepted plan is allowed and then the mode it leaves plan mode in is
+//! set (`set_permission_mode`), as the plan-mode recording's host does; a
+//! plan sent back is denied, with the user's words, or with `interrupt`
+//! when they had none (Zed's "No, keep planning"). Any other request that
 //! needs the user's input rather than a yes or no
-//! (`requires_user_interaction`: a question, a plan to accept) is denied
-//! at once with [`QUESTIONS_NOT_BUILT`] and reported as
-//! [`RunEvent::ToolDenied`], until oneiric can show those.
+//! (`requires_user_interaction`) is denied at once with
+//! [`QUESTIONS_NOT_BUILT`] and reported as [`RunEvent::ToolDenied`].
 //!
 //! What is worked out from `claude`'s messages lives in a [`Tracker`],
 //! which does no IO, so recordings can drive it line by line.
@@ -38,8 +46,21 @@ use crate::transcript::{Streaming, Transcribed, Transcriber, TranscriptPiece};
 pub const DENIED_MESSAGE: &str = "The user denied this tool call.";
 
 /// What Claude is told when it asks the user something oneiric cannot
-/// show yet (a question, a plan to accept), which is denied at once.
+/// show (a request that needs the user's input, other than questions and
+/// a plan), which is denied at once.
 pub const QUESTIONS_NOT_BUILT: &str = "oneiric can't show this to the user yet, so it was declined. Do not retry it; say in your reply what you wanted to ask or propose.";
+
+/// What Claude is told when the user declines to answer its questions.
+pub const QUESTIONS_DECLINED: &str = "The user declined to answer these questions.";
+
+/// The answer Claude reads for a question the user skipped (the Agent
+/// SDK: with this text in `answers`, "the model reads that the question
+/// got no answer").
+pub const NO_PREFERENCE: &str = "[No preference]";
+
+/// What Claude is told when the user sends its plan back without saying
+/// what to change; its turn stops (`interrupt`).
+pub const KEEP_PLANNING: &str = "The user chose to keep planning.";
 
 /// The fields of a tool's input that say what it acts on, in the order
 /// they are looked for: a command, a file, a notebook, a path, a URL, a
@@ -198,15 +219,63 @@ pub struct ToolApproval {
     pub subject: String,
     /// What `claude` says the call does (`description`), if it says.
     pub description: Option<String>,
+    /// The tool call it asks about (`tool_use_id`), if `claude` says.
+    pub tool_call: Option<String>,
+    /// What kind of answer it wants.
+    pub kind: AskKind,
+}
+
+/// What kind of answer a [`ToolApproval`] wants.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AskKind {
+    /// Allow or deny the tool call.
+    #[default]
+    Tool,
+    /// `AskUserQuestion`'s questions, each to answer.
+    Questions(Vec<AskedQuestion>),
+    /// `ExitPlanMode`'s plan (Markdown), to accept or send back.
+    Plan(String),
+}
+
+/// One of `AskUserQuestion`'s questions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedQuestion {
+    pub header: String,
+    pub question: String,
+    pub options: Vec<AskedOption>,
+    pub multi_select: bool,
+}
+
+/// An option one of `AskUserQuestion`'s questions offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedOption {
+    pub label: String,
+    pub description: String,
+}
+
+/// The user's answer to one question: the options chosen (by label) and
+/// the words they typed; neither, it was skipped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GivenAnswer {
+    pub chosen: Vec<String>,
+    pub other: Option<String>,
 }
 
 /// The user's answer to a [`ToolApproval`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalAnswer {
     /// Run it, with the input `claude` asked with.
     Allow,
-    /// Do not run it; `claude` is told [`DENIED_MESSAGE`].
+    /// Do not run it; `claude` is told [`DENIED_MESSAGE`] (or, for
+    /// questions, [`QUESTIONS_DECLINED`]).
     Deny,
+    /// The answers to the questions, one per question in their order.
+    Answer(Vec<GivenAnswer>),
+    /// Accept the plan and leave plan mode in this mode.
+    ApprovePlan(PermissionMode),
+    /// Send the plan back: with the user's words `claude` plans on; with
+    /// none its turn stops.
+    KeepPlanning(Option<String>),
 }
 
 /// How a turn ended, with its final reply and what it used.
@@ -275,9 +344,24 @@ pub(crate) struct Tracker {
     /// auto-resume went off: it ends usage-limited, as it would have had
     /// `claude` not waited.
     stopped_waiting: bool,
-    /// The tool approvals waiting for an answer: each request's input,
-    /// sent back when it is allowed.
-    pending: HashMap<String, Value>,
+    /// The requests waiting for an answer: each one's input, sent back
+    /// when it is allowed, and whether it holds questions.
+    pending: HashMap<String, Held>,
+}
+
+/// A request held until the user answers it.
+#[derive(Debug)]
+struct Held {
+    input: Value,
+    questions: bool,
+}
+
+/// How to answer a held request: the reply, then the permission mode to
+/// set (an accepted plan's).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Answering {
+    pub(crate) reply: Reply,
+    pub(crate) then_mode: Option<PermissionMode>,
 }
 
 /// What the current turn has shown so far.
@@ -386,7 +470,8 @@ impl Tracker {
                 match request.subtype() {
                     Some("can_use_tool") => {
                         let asked = &request.raw["request"];
-                        if asked["requires_user_interaction"] == true {
+                        let kind = ask_kind(asked);
+                        if asked["requires_user_interaction"] == true && kind.is_none() {
                             replies.push(Reply::Answer {
                                 request_id,
                                 answer: Ok(
@@ -399,16 +484,27 @@ impl Tracker {
                             });
                         } else {
                             let input = asked["input"].clone();
+                            let kind = kind.unwrap_or_default();
+                            let questions = matches!(kind, AskKind::Questions(_));
                             events.push(RunEvent::ApprovalRequested(ToolApproval {
                                 request_id: request_id.clone(),
                                 tool: tool_of(asked),
-                                subject: subject_of(&input),
+                                subject: match &kind {
+                                    AskKind::Questions(asked) => asked
+                                        .first()
+                                        .map(|q| q.question.clone())
+                                        .unwrap_or_default(),
+                                    AskKind::Plan(_) => "Plan".to_owned(),
+                                    AskKind::Tool => subject_of(&input),
+                                },
                                 description: asked["description"]
                                     .as_str()
                                     .filter(|d| !d.is_empty())
                                     .map(str::to_owned),
+                                tool_call: asked["tool_use_id"].as_str().map(str::to_owned),
+                                kind,
                             }));
-                            self.pending.insert(request_id, input);
+                            self.pending.insert(request_id, Held { input, questions });
                         }
                     }
                     // The adapter registers no hooks and no SDK MCP
@@ -450,16 +546,39 @@ impl Tracker {
         self.in_turn
     }
 
-    /// The reply that answers held request `request_id`, if it is held.
-    pub(crate) fn answer(&mut self, request_id: &str, answer: ApprovalAnswer) -> Option<Reply> {
-        let input = self.pending.remove(request_id)?;
+    /// How to answer held request `request_id`, if it is held. A plan
+    /// sent back without words stops the turn: it ends interrupted.
+    pub(crate) fn answer(&mut self, request_id: &str, answer: ApprovalAnswer) -> Option<Answering> {
+        let Held { input, questions } = self.pending.remove(request_id)?;
+        let mut then_mode = None;
         let payload = match answer {
             ApprovalAnswer::Allow => json!({"behavior": "allow", "updatedInput": input}),
+            ApprovalAnswer::Deny if questions => {
+                json!({"behavior": "deny", "message": QUESTIONS_DECLINED})
+            }
             ApprovalAnswer::Deny => json!({"behavior": "deny", "message": DENIED_MESSAGE}),
+            ApprovalAnswer::Answer(answers) => {
+                json!({"behavior": "allow", "updatedInput": answered(input, &answers)})
+            }
+            ApprovalAnswer::ApprovePlan(mode) => {
+                then_mode = Some(mode);
+                json!({"behavior": "allow", "updatedInput": input})
+            }
+            ApprovalAnswer::KeepPlanning(Some(feedback)) => json!({
+                "behavior": "deny",
+                "message": format!("The user kept planning and said:\n{feedback}"),
+            }),
+            ApprovalAnswer::KeepPlanning(None) => {
+                self.interrupting();
+                json!({"behavior": "deny", "message": KEEP_PLANNING, "interrupt": true})
+            }
         };
-        Some(Reply::Answer {
-            request_id: request_id.to_owned(),
-            answer: Ok(payload),
+        Some(Answering {
+            reply: Reply::Answer {
+                request_id: request_id.to_owned(),
+                answer: Ok(payload),
+            },
+            then_mode,
         })
     }
 
@@ -536,6 +655,111 @@ fn session_of(message: &Message) -> Option<&str> {
         Message::Result(result) => result.session_id.as_deref(),
         _ => None,
     }
+}
+
+/// What kind of answer a `can_use_tool` request wants, if it is one
+/// oneiric shows: `AskUserQuestion`'s questions (when they read), or
+/// `ExitPlanMode`'s plan. `None` for anything else that needs the user.
+fn ask_kind(request: &Value) -> Option<AskKind> {
+    match request["tool_name"].as_str()? {
+        "AskUserQuestion" => {
+            let questions: Vec<AskedQuestion> = request["input"]["questions"]
+                .as_array()?
+                .iter()
+                .map(|q| {
+                    Some(AskedQuestion {
+                        header: q["header"].as_str().unwrap_or_default().to_owned(),
+                        question: q["question"].as_str()?.to_owned(),
+                        options: q["options"]
+                            .as_array()?
+                            .iter()
+                            .map(|o| {
+                                Some(AskedOption {
+                                    label: o["label"].as_str()?.to_owned(),
+                                    description: o["description"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                })
+                            })
+                            .collect::<Option<_>>()?,
+                        multi_select: q["multiSelect"].as_bool().unwrap_or(false),
+                    })
+                })
+                .collect::<Option<_>>()?;
+            (!questions.is_empty()).then_some(AskKind::Questions(questions))
+        }
+        "ExitPlanMode" => Some(AskKind::Plan(
+            request["input"]["plan"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )),
+        _ => None,
+    }
+}
+
+/// `AskUserQuestion`'s input with the user's answers, as the Agent SDK
+/// sends them (`answers`, keyed by each question's text). Several
+/// choices, and what was typed with them, are joined with ", " (an item
+/// holding ", " or a quote is quoted, as Zed's adapter does); for one
+/// choice, the option chosen, with what was typed as its note
+/// (`annotations`), or else what was typed; [`NO_PREFERENCE`] for a
+/// skipped question.
+fn answered(mut input: Value, answers: &[GivenAnswer]) -> Value {
+    let mut by_question = Map::new();
+    let mut notes = Map::new();
+    let questions = input["questions"].as_array().cloned().unwrap_or_default();
+    for (question, answer) in questions.iter().zip(answers) {
+        let Some(text) = question["question"].as_str() else {
+            continue;
+        };
+        let other = answer
+            .other
+            .as_deref()
+            .map(str::trim)
+            .filter(|o| !o.is_empty());
+        let value = if question["multiSelect"].as_bool().unwrap_or(false) {
+            answer
+                .chosen
+                .iter()
+                .map(String::as_str)
+                .chain(other)
+                .map(|item| {
+                    if item.contains(", ") || item.contains('"') {
+                        Value::String(item.to_owned()).to_string()
+                    } else {
+                        item.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            match (answer.chosen.first(), other) {
+                (Some(chosen), note) => {
+                    if let Some(note) = note {
+                        notes.insert(text.to_owned(), json!({"notes": note}));
+                    }
+                    chosen.clone()
+                }
+                (None, Some(other)) => other.to_owned(),
+                (None, None) => String::new(),
+            }
+        };
+        let value = if value.is_empty() {
+            NO_PREFERENCE.to_owned()
+        } else {
+            value
+        };
+        by_question.insert(text.to_owned(), Value::String(value));
+    }
+    if let Some(object) = input.as_object_mut() {
+        object.insert("answers".to_owned(), Value::Object(by_question));
+        if !notes.is_empty() {
+            object.insert("annotations".to_owned(), Value::Object(notes));
+        }
+    }
+    input
 }
 
 /// The tool a `can_use_tool` request names, as `claude` shows it.
@@ -721,12 +945,30 @@ impl Run {
 
     /// Give the user's answer to held request `request_id`. `Ok(false)`
     /// if it is not held (it was answered, withdrawn, or its turn ended).
-    pub fn answer(&mut self, request_id: &str, answer: ApprovalAnswer) -> Result<bool, Closed> {
-        let Some(Reply::Answer { request_id, answer }) = self.tracker.answer(request_id, answer)
+    /// An accepted plan then sets the mode it leaves plan mode in; one
+    /// `claude` refuses is logged, and the plan stays accepted.
+    pub async fn answer(
+        &mut self,
+        request_id: &str,
+        answer: ApprovalAnswer,
+    ) -> Result<bool, Closed> {
+        let Some(Answering {
+            reply: Reply::Answer { request_id, answer },
+            then_mode,
+        }) = self.tracker.answer(request_id, answer)
         else {
             return Ok(false);
         };
-        self.session.respond(&request_id, answer).map(|()| true)
+        self.session.respond(&request_id, answer)?;
+        if let Some(mode) = then_mode
+            && let Err(err) = self
+                .session
+                .request(json!({"subtype": "set_permission_mode", "mode": mode.as_str()}))
+                .await
+        {
+            tracing::warn!(%err, mode = mode.as_str(), "claude did not leave plan mode");
+        }
+        Ok(true)
     }
 
     /// Whether `claude` is in a turn.
@@ -980,10 +1222,12 @@ mod tests {
                 tool: "Write".into(),
                 subject: "<project>\\hello.txt".into(),
                 description: Some("hello.txt".into()),
+                tool_call: Some("toolu_000000000000000000000002".into()),
+                kind: AskKind::Tool,
             }))
         );
         assert_eq!(
-            tracker.answer(WRITE_REQUEST, ApprovalAnswer::Allow),
+            reply_of(tracker.answer(WRITE_REQUEST, ApprovalAnswer::Allow)),
             Some(Reply::Answer {
                 request_id: WRITE_REQUEST.into(),
                 answer: Ok(json!({"behavior": "allow", "updatedInput":
@@ -996,6 +1240,11 @@ mod tests {
         assert_eq!(ended(&events)[0].outcome, Outcome::Completed);
     }
 
+    /// The reply an answer writes, if the request was held.
+    fn reply_of(answering: Option<Answering>) -> Option<Reply> {
+        answering.map(|answering| answering.reply)
+    }
+
     #[test]
     fn a_denial_tells_claude_the_user_declined() {
         let messages = outs(VERSION, "tool-denied", 0);
@@ -1003,7 +1252,7 @@ mod tests {
         let mut tracker = Tracker::default();
         track(&mut tracker, asking);
         assert_eq!(
-            tracker.answer("00000000-0000-0000-0000-000000000037", ApprovalAnswer::Deny),
+            reply_of(tracker.answer("00000000-0000-0000-0000-000000000037", ApprovalAnswer::Deny)),
             Some(Reply::Answer {
                 request_id: "00000000-0000-0000-0000-000000000037".into(),
                 answer: Ok(json!({"behavior": "deny", "message": DENIED_MESSAGE})),
@@ -1044,25 +1293,219 @@ mod tests {
         assert_eq!(subject_of(&json!({"command": ""})), r#"{"command":""}"#);
     }
 
+    /// The request a recording's host answered, and its answer as the
+    /// host wrote it.
+    fn host_answer(steps: &[Step], tool: &str) -> (String, Value) {
+        let request_id = steps
+            .iter()
+            .find_map(|step| match step {
+                Step::Out(line) => serde_json::from_str::<Value>(line).ok().filter(|line| {
+                    line["request"]["subtype"] == "can_use_tool"
+                        && line["request"]["tool_name"] == tool
+                }),
+                _ => None,
+            })
+            .and_then(|line| line["request_id"].as_str().map(str::to_owned))
+            .unwrap();
+        let answer = steps
+            .iter()
+            .find_map(|step| match step {
+                Step::In(line) if line["response"]["request_id"] == request_id.as_str() => {
+                    Some(line["response"]["response"].clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        (request_id, answer)
+    }
+
+    /// Claude's questions are held, not declined, and the answer goes
+    /// back as the recording's host wrote it: the questions with
+    /// `answers`, keyed by each question's text.
     #[test]
-    fn a_question_is_declined_at_once_until_oneiric_can_show_it() {
+    fn a_question_is_held_and_answered_with_its_answers() {
+        let messages = outs(VERSION, "ask-user-question", 0);
+        let (asking, _) = split_at_approval(&messages);
+        let mut tracker = Tracker::default();
+        let (events, replies) = track(&mut tracker, asking);
+        assert_eq!(replies, []);
+        let Some(RunEvent::ApprovalRequested(asked)) = events.last() else {
+            panic!("no request: {events:?}");
+        };
+        assert_eq!(asked.subject, "Which language do you prefer?");
+        assert_eq!(
+            asked.tool_call.as_deref(),
+            Some("toolu_000000000000000000000002")
+        );
+        let AskKind::Questions(questions) = &asked.kind else {
+            panic!("not questions: {asked:?}");
+        };
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].header, "Language");
+        assert!(!questions[0].multi_select);
+        assert_eq!(
+            questions[0]
+                .options
+                .iter()
+                .map(|option| option.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Rust", "Go"]
+        );
+        let (request_id, wanted) = host_answer(
+            &replay::load(VERSION, "ask-user-question", 0),
+            "AskUserQuestion",
+        );
+        let answer = ApprovalAnswer::Answer(vec![GivenAnswer {
+            chosen: vec!["Rust".into()],
+            other: None,
+        }]);
+        assert_eq!(
+            reply_of(tracker.answer(&request_id, answer)),
+            Some(Reply::Answer {
+                request_id,
+                answer: Ok(wanted),
+            })
+        );
+    }
+
+    /// Several choices join with ", " (quoting one that holds ", "); one
+    /// choice keeps what was typed as its note; typed words alone are the
+    /// answer; a skipped question reads [`NO_PREFERENCE`].
+    #[test]
+    fn answers_are_worded_as_the_agent_sdk_sends_them() {
+        let question = |text: &str, multi: bool| json!({"question": text, "header": "h", "options": [], "multiSelect": multi});
+        let input = json!({"questions": [
+            question("Which routes?", true),
+            question("Where?", false),
+            question("Why?", false),
+            question("When?", false),
+        ]});
+        let given = |chosen: &[&str], other: Option<&str>| GivenAnswer {
+            chosen: chosen.iter().map(|c| (*c).to_owned()).collect(),
+            other: other.map(str::to_owned),
+        };
+        let out = answered(
+            input,
+            &[
+                given(&["/a", "b, c"], Some("also /d")),
+                given(&["Redis"], Some("cluster mode")),
+                given(&[], Some("speed")),
+                given(&[], Some("  ")),
+            ],
+        );
+        assert_eq!(
+            out["answers"],
+            json!({
+                "Which routes?": "/a, \"b, c\", also /d",
+                "Where?": "Redis",
+                "Why?": "speed",
+                "When?": NO_PREFERENCE,
+            })
+        );
+        assert_eq!(
+            out["annotations"],
+            json!({"Where?": {"notes": "cluster mode"}})
+        );
+    }
+
+    /// A plan is held; sent back with words, claude is told them and plans
+    /// on; without, the deny stops the turn (`interrupt`) and it ends
+    /// interrupted; declined questions say so.
+    #[test]
+    fn a_plan_is_held_and_sent_back_with_or_without_words() {
+        let messages = outs(VERSION, "plan-mode", 0);
+        let at = messages
+            .iter()
+            .position(|m| matches!(m, Message::ControlRequest(r) if r.raw["request"]["tool_name"] == "ExitPlanMode"))
+            .unwrap();
+        let mut tracker = Tracker::default();
+        let (events, replies) = track(&mut tracker, &messages[..=at]);
+        assert_eq!(replies, []);
+        let Some(RunEvent::ApprovalRequested(asked)) = events.last() else {
+            panic!("no request: {events:?}");
+        };
+        let AskKind::Plan(plan) = &asked.kind else {
+            panic!("not a plan: {asked:?}");
+        };
+        assert!(plan.starts_with("Add `pub fn add(a: i32, b: i32) -> i32"));
+        let id = asked.request_id.clone();
+        let held = || {
+            let mut copy = Tracker::default();
+            track(&mut copy, &messages[..=at]);
+            copy
+        };
+        let mut back = held();
+        assert_eq!(
+            reply_of(back.answer(&id, ApprovalAnswer::KeepPlanning(Some("No Redis.".into())))),
+            Some(Reply::Answer {
+                request_id: id.clone(),
+                answer: Ok(
+                    json!({"behavior": "deny", "message": "The user kept planning and said:\nNo Redis."})
+                ),
+            })
+        );
+        assert!(!back.interrupted);
+        let mut stop = held();
+        let answering = stop
+            .answer(&id, ApprovalAnswer::KeepPlanning(None))
+            .unwrap();
+        assert_eq!(
+            answering.reply,
+            Reply::Answer {
+                request_id: id.clone(),
+                answer: Ok(
+                    json!({"behavior": "deny", "message": KEEP_PLANNING, "interrupt": true})
+                ),
+            }
+        );
+        assert!(stop.interrupted);
+        let approve = held().answer(
+            &id,
+            ApprovalAnswer::ApprovePlan(PermissionMode::AcceptEdits),
+        );
+        assert_eq!(
+            approve.unwrap().then_mode,
+            Some(PermissionMode::AcceptEdits)
+        );
+        // Questions declined as a whole.
+        let messages = outs(VERSION, "ask-user-question", 0);
+        let (asking, _) = split_at_approval(&messages);
+        let mut questions = Tracker::default();
+        track(&mut questions, asking);
+        let (request_id, _) = host_answer(
+            &replay::load(VERSION, "ask-user-question", 0),
+            "AskUserQuestion",
+        );
+        assert_eq!(
+            reply_of(questions.answer(&request_id, ApprovalAnswer::Deny)),
+            Some(Reply::Answer {
+                request_id,
+                answer: Ok(json!({"behavior": "deny", "message": QUESTIONS_DECLINED})),
+            })
+        );
+    }
+
+    /// Anything else that needs the user's input is declined at once.
+    #[test]
+    fn another_request_that_needs_the_user_is_declined_at_once() {
+        let line = json!({"type": "control_request", "request_id": "r1", "request": {
+            "subtype": "can_use_tool", "tool_name": "SomethingNew", "input": {},
+            "requires_user_interaction": true}});
         let (events, replies) = track(
             &mut Tracker::default(),
-            &outs(VERSION, "ask-user-question", 0),
+            &[message::decode(&line.to_string())],
         );
         assert!(matches!(
             &replies[..],
             [Reply::Answer { answer: Ok(answer), .. }]
                 if *answer == json!({"behavior": "deny", "message": QUESTIONS_NOT_BUILT})
         ));
-        assert!(events.contains(&RunEvent::ToolDenied {
-            tool: "AskUserQuestion".into(),
-            reason: QUESTIONS_NOT_BUILT.into(),
-        }));
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e, RunEvent::ApprovalRequested(_)))
+        assert_eq!(
+            events,
+            [RunEvent::ToolDenied {
+                tool: "SomethingNew".into(),
+                reason: QUESTIONS_NOT_BUILT.into(),
+            }]
         );
     }
 
@@ -1624,7 +2067,11 @@ mod tests {
         let mut events = Vec::new();
         while let Some(event) = run.next_event().await {
             if let RunEvent::ApprovalRequested(approval) = &event {
-                assert!(run.answer(&approval.request_id, answer).unwrap());
+                assert!(
+                    run.answer(&approval.request_id, answer.clone())
+                        .await
+                        .unwrap()
+                );
             }
             let idle = event == RunEvent::Idle;
             events.push(event);
@@ -1658,6 +2105,52 @@ mod tests {
         }
         let (events, report) = answering(steps, ApprovalAnswer::Deny).await;
         assert_eq!(ended(&events)[0].reply.as_deref(), Some("denied"));
+        assert_eq!(report.mismatch, None);
+        assert_eq!(report.unreached, 0);
+    }
+
+    #[tokio::test]
+    async fn a_run_writes_its_answers_to_claudes_questions_as_claude_expects_them() {
+        let steps = with_permission_mode(replay::load(VERSION, "ask-user-question", 0));
+        let answer = ApprovalAnswer::Answer(vec![GivenAnswer {
+            chosen: vec!["Rust".into()],
+            other: None,
+        }]);
+        let (events, report) = answering(steps, answer).await;
+        assert_eq!(ended(&events)[0].reply.as_deref(), Some("Rust"));
+        assert_eq!(report.mismatch, None);
+        assert_eq!(report.unreached, 0);
+    }
+
+    /// Accepting a plan allows it, then sets the mode it leaves plan mode
+    /// in, as the recording's host did; claude goes on in that mode.
+    #[tokio::test]
+    async fn a_run_leaves_plan_mode_in_the_mode_the_plan_was_accepted_in() {
+        let steps = replay::load(VERSION, "plan-mode", 0);
+        let prompt = prompt_of(&steps);
+        let (transport, player) = replay::play(steps);
+        let mut run = Run::begin(Session::over(transport), PermissionMode::Plan)
+            .await
+            .unwrap();
+        run.send(&prompt).unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = run.next_event().await {
+            if let RunEvent::ApprovalRequested(approval) = &event {
+                let answer = match approval.kind {
+                    AskKind::Plan(_) => ApprovalAnswer::ApprovePlan(PermissionMode::AcceptEdits),
+                    _ => ApprovalAnswer::Allow,
+                };
+                assert!(run.answer(&approval.request_id, answer).await.unwrap());
+            }
+            let idle = event == RunEvent::Idle;
+            events.push(event);
+            if idle {
+                break;
+            }
+        }
+        run.shutdown().await;
+        let report = player.await.unwrap();
+        assert_eq!(ended(&events)[0].outcome, Outcome::Completed);
         assert_eq!(report.mismatch, None);
         assert_eq!(report.unreached, 0);
     }

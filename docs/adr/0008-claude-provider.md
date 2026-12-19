@@ -209,8 +209,19 @@ worktree. Zed falls back to the home folder when a thread has no project
   has it. The turn's end cancels what is still pending. "Always allow"
   waits for permission modes: 2.1.352's only session-scoped suggestion
   is `setMode acceptEdits`. Questions and plans to accept
-  (`requires_user_interaction`) are still declined at once, until
-  oneiric can show them.
+  (`requires_user_interaction`) were still declined at once.
+- Questions and plans (2026-12-19) are approvals of their own kinds:
+  `AskUserQuestion`'s answers go back as `updatedInput.answers` (the
+  Agent SDK's `AskUserQuestionInput`, keyed by each question's text, as
+  the ask-user-question recording's host wrote them), and an approved
+  `ExitPlanMode` is allowed and then `set_permission_mode` leaves plan
+  mode (`default` or `acceptEdits`, the user's choice), as the plan-mode
+  recording's host did, rather than through `updatedPermissions`, which
+  no recording shows. Sent back with words, the plan is denied with them
+  and Claude plans on; without, it is denied with `interrupt`, as Zed's
+  adapter does for "No, keep planning". Zed also offers auto mode or
+  bypass there when they are available (`auto_mode_offered`); oneiric
+  offers the two the user chose.
 - Turn control (2026-12-19): a stop is the `interrupt` control request,
   routed to the thread's process by `Effect::StopTurn` and sent once
   `claude` has begun the turn. Messages sent mid-turn are queued by the

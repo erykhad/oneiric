@@ -25,7 +25,9 @@
 //!             conversation-approval, conversation-denied, conversation-queue,
 //!             conversation-limit-wait, conversation-limited, conversation-error,
 //!             conversation-retried, conversation-interrupted, conversation-background,
-//!             conversation-offline
+//!             conversation-offline, conversation-ask-single, conversation-ask-multi,
+//!             conversation-ask-answered, conversation-plan,
+//!             conversation-plan-approved, conversation-plan-feedback
 //! ```
 //!
 //! The `conversation-*` components are the selected thread's conversation
@@ -85,7 +87,9 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           conversation-denied, conversation-queue, conversation-limit-wait, \
                           conversation-limited, conversation-error, conversation-retried, \
                           conversation-interrupted, \
-                          conversation-background, conversation-offline";
+                          conversation-background, conversation-offline, conversation-ask-single, \
+                          conversation-ask-multi, conversation-ask-answered, conversation-plan, \
+                          conversation-plan-approved, conversation-plan-feedback";
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
@@ -501,7 +505,8 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
         }
         // The selected thread's conversation in each scenario of the
         // design canvas's Conversation page.
-        _ => WorkspaceModel::fixture_conversation(component).map(|model| (model, "")),
+        _ => WorkspaceModel::fixture_conversation(component)
+            .map(|model| (model, WorkspaceModel::fixture_typed(component))),
     }
 }
 
@@ -569,9 +574,16 @@ fn main() {
                     }
                     match component {
                         Component::Workspace(model, composer_text) => {
+                            // With a thread selected, the text is typed in
+                            // its composer; else in the draft's.
+                            let in_thread = model.selected_thread().is_some();
                             let view = cx.new(|cx| {
                                 let mut view = WorkspaceView::new(*model, window, cx);
-                                view.set_composer_text(composer_text, window, cx);
+                                if in_thread {
+                                    view.set_message_text(composer_text, window, cx);
+                                } else {
+                                    view.set_composer_text(composer_text, window, cx);
+                                }
                                 view
                             });
                             cx.new(|cx| Root::new(view, window, cx))

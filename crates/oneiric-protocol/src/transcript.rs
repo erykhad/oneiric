@@ -11,6 +11,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::{WireAnswer, WirePlanMode, WireRequestKind};
+
 /// One turn of a thread: the user's message, what the agent showed, and
 /// how it ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -100,12 +102,20 @@ pub enum WireEntry {
     },
     /// A tool call, with its result once there is one.
     Tool(WireToolCall),
-    /// The agent asked whether it may run a tool call; `outcome` is left
-    /// out while it waits (the thread's row lists it, to answer).
+    /// The agent asked for the user's say: to run a tool call, its
+    /// questions, its plan (`request`). `outcome` is left out while it waits
+    /// (the thread's row lists it, to answer).
     Approval {
         request_id: String,
         tool: String,
         subject: String,
+        /// The tool call it asks about, if the agent said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call: Option<String>,
+        /// What kind of answer it wants (as the row's `kind`); left out
+        /// for a tool call.
+        #[serde(default, skip_serializing_if = "WireRequestKind::is_tool")]
+        request: WireRequestKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outcome: Option<WireApprovalOutcome>,
     },
@@ -195,13 +205,27 @@ pub enum WireToolStatus {
 }
 
 /// How an approval was answered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WireApprovalOutcome {
     Allowed,
     Denied,
     /// Nobody answered it: the agent withdrew it, or the turn ended first.
     Cancelled,
+    /// The questions were answered, one answer per question (a skipped
+    /// one has neither choices nor words).
+    Answered {
+        answers: Vec<WireAnswer>,
+    },
+    /// The plan was accepted, leaving plan mode in `mode`.
+    PlanApproved {
+        mode: WirePlanMode,
+    },
+    /// The plan was sent back, with what to change if the user said.
+    PlanSentBack {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
+    },
 }
 
 /// How a task ended.

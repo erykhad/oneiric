@@ -312,6 +312,8 @@ async fn a_denied_approval_shows_as_answered_and_its_tool_as_denied() {
         request_id,
         tool: "Edit".into(),
         subject: row.approvals[0].subject.clone(),
+        tool_call: row.approvals[0].tool_call.clone(),
+        request: Default::default(),
         outcome: Some(WireApprovalOutcome::Denied),
     }));
     assert!(entries.contains(&WireEntry::Thinking {

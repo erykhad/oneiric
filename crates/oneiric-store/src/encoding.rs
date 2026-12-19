@@ -14,13 +14,15 @@
 //! restores the snapshot instead of migrating down).
 
 use oneiric_core::{
-    ApprovalDecision, ApprovalOutcome, ApprovalRequest, Effect, Event, ProjectId, ProjectRoot,
-    ThreadId, Timestamp, TurnOutcome, TurnUsage, WorkingFolder,
+    ApprovalRequest, Effect, Event, ProjectId, ProjectRoot, ThreadId, Timestamp, TurnOutcome,
+    TurnUsage, WorkingFolder,
 };
 use serde::{Deserialize, Serialize};
 
+mod approval;
 mod transcript;
 
+use approval::{StoredApprovalOutcome, StoredDecision, StoredRequestKind};
 use transcript::StoredItem;
 
 /// An event as stored in the `payload` column.
@@ -111,6 +113,13 @@ enum Stored {
         subject: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
+        /// The tool call it asks about; absent if unknown, and before
+        /// schema 10.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call: Option<String>,
+        /// Absent for a tool call, as in every request before schema 10.
+        #[serde(default, skip_serializing_if = "StoredRequestKind::is_tool")]
+        kind: StoredRequestKind,
         /// Milliseconds since the Unix epoch.
         requested_at: u64,
     },
@@ -192,61 +201,6 @@ enum StoredOutcome {
     Failed {
         message: String,
     },
-}
-
-/// How an approval ended, as stored in `approval_resolved`.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum StoredApprovalOutcome {
-    Allowed,
-    Denied,
-    Cancelled,
-}
-
-impl From<ApprovalOutcome> for StoredApprovalOutcome {
-    fn from(outcome: ApprovalOutcome) -> Self {
-        match outcome {
-            ApprovalOutcome::Allowed => Self::Allowed,
-            ApprovalOutcome::Denied => Self::Denied,
-            ApprovalOutcome::Cancelled => Self::Cancelled,
-        }
-    }
-}
-
-impl From<StoredApprovalOutcome> for ApprovalOutcome {
-    fn from(outcome: StoredApprovalOutcome) -> Self {
-        match outcome {
-            StoredApprovalOutcome::Allowed => Self::Allowed,
-            StoredApprovalOutcome::Denied => Self::Denied,
-            StoredApprovalOutcome::Cancelled => Self::Cancelled,
-        }
-    }
-}
-
-/// The user's answer, as stored in an `answer_approval` effect.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum StoredDecision {
-    Allow,
-    Deny,
-}
-
-impl From<ApprovalDecision> for StoredDecision {
-    fn from(decision: ApprovalDecision) -> Self {
-        match decision {
-            ApprovalDecision::Allow => Self::Allow,
-            ApprovalDecision::Deny => Self::Deny,
-        }
-    }
-}
-
-impl From<StoredDecision> for ApprovalDecision {
-    fn from(decision: StoredDecision) -> Self {
-        match decision {
-            StoredDecision::Allow => Self::Allow,
-            StoredDecision::Deny => Self::Deny,
-        }
-    }
 }
 
 /// What a turn used, as stored in `turn_ended`.
@@ -420,6 +374,8 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             tool: request.tool.clone(),
             subject: request.subject.clone(),
             description: request.description.clone(),
+            tool_call: request.tool_call.clone(),
+            kind: (&request.kind).into(),
             requested_at: requested_at.as_millis(),
         },
         Event::ApprovalResolved {
@@ -431,7 +387,7 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             thread_id: thread_id.get(),
             turn: *turn,
             request_id: request_id.clone(),
-            outcome: (*outcome).into(),
+            outcome: outcome.into(),
         },
         Event::ToolCallDenied {
             thread_id,
@@ -625,6 +581,8 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             tool,
             subject,
             description,
+            tool_call,
+            kind,
             requested_at,
         } => Event::ApprovalRequested {
             thread_id: ThreadId::new(thread_id),
@@ -634,6 +592,8 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
                 tool,
                 subject,
                 description,
+                tool_call,
+                kind: kind.into(),
             },
             requested_at: Timestamp::from_millis(requested_at),
         },
@@ -829,7 +789,7 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             thread_id: thread_id.get(),
             turn: *turn,
             request_id: request_id.clone(),
-            decision: (*decision).into(),
+            decision: decision.into(),
         },
         Effect::StopTurn { thread_id, turn } => StoredEffect::StopTurn {
             thread_id: thread_id.get(),
@@ -919,8 +879,9 @@ fn folder_of(project_root: Option<String>) -> WorkingFolder {
 mod tests {
     use super::*;
     use oneiric_core::{
-        FileChange, ItemKind, TaskEnded, TaskStarted, TaskStatus, ToolCall, ToolKind, ToolStatus,
-        TranscriptItem,
+        Answer, ApprovalDecision, ApprovalOutcome, FileChange, ItemKind, PlanMode, Question,
+        QuestionOption, RequestKind, TaskEnded, TaskStarted, TaskStatus, ToolCall, ToolKind,
+        ToolStatus, TranscriptItem,
     };
 
     /// Every event variant and exactly the JSON it is stored as. A failure
@@ -1077,6 +1038,8 @@ mod tests {
                         tool: "Bash".into(),
                         subject: "cargo test".into(),
                         description: Some("Run the tests".into()),
+                        tool_call: None,
+                        kind: RequestKind::Tool,
                     },
                     requested_at: Timestamp::from_millis(2_500),
                 },
@@ -1091,6 +1054,8 @@ mod tests {
                         tool: "Write".into(),
                         subject: "C:\\work\\a.txt".into(),
                         description: None,
+                        tool_call: None,
+                        kind: RequestKind::Tool,
                     },
                     requested_at: Timestamp::from_millis(2_500),
                 },
@@ -1122,6 +1087,104 @@ mod tests {
                     outcome: ApprovalOutcome::Cancelled,
                 },
                 r#"{"type":"approval_resolved","thread_id":3,"turn":1,"request_id":"r-8","outcome":"cancelled"}"#,
+            ),
+            (
+                Event::ApprovalRequested {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request: ApprovalRequest {
+                        request_id: "q-1".into(),
+                        tool: "AskUserQuestion".into(),
+                        subject: "Where should the counts live?".into(),
+                        description: None,
+                        tool_call: Some("toolu_2".into()),
+                        kind: RequestKind::Question {
+                            questions: vec![Question {
+                                header: "Storage".into(),
+                                question: "Where should the counts live?".into(),
+                                options: vec![
+                                    QuestionOption {
+                                        label: "Redis".into(),
+                                        description: "Shared".into(),
+                                    },
+                                    QuestionOption {
+                                        label: "Memory".into(),
+                                        description: String::new(),
+                                    },
+                                ],
+                                multi_select: true,
+                            }],
+                        },
+                    },
+                    requested_at: Timestamp::from_millis(2_500),
+                },
+                r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"q-1","tool":"AskUserQuestion","subject":"Where should the counts live?","tool_call":"toolu_2","kind":{"type":"question","questions":[{"header":"Storage","question":"Where should the counts live?","options":[{"label":"Redis","description":"Shared"},{"label":"Memory"}],"multi_select":true}]},"requested_at":2500}"#,
+            ),
+            (
+                Event::ApprovalRequested {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request: ApprovalRequest {
+                        request_id: "p-1".into(),
+                        tool: "ExitPlanMode".into(),
+                        subject: "Plan".into(),
+                        description: None,
+                        tool_call: None,
+                        kind: RequestKind::Plan {
+                            plan: "1. Add it".into(),
+                        },
+                    },
+                    requested_at: Timestamp::from_millis(2_500),
+                },
+                r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"p-1","tool":"ExitPlanMode","subject":"Plan","kind":{"type":"plan","plan":"1. Add it"},"requested_at":2500}"#,
+            ),
+            (
+                Event::ApprovalResolved {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "q-1".into(),
+                    outcome: ApprovalOutcome::Answered {
+                        answers: vec![
+                            Answer {
+                                chosen: vec!["Redis".into()],
+                                other: Some("and Memcached".into()),
+                            },
+                            Answer::default(),
+                        ],
+                    },
+                },
+                r#"{"type":"approval_resolved","thread_id":3,"turn":1,"request_id":"q-1","outcome":{"answered":{"answers":[{"chosen":["Redis"],"other":"and Memcached"},{}]}}}"#,
+            ),
+            (
+                Event::ApprovalResolved {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "p-1".into(),
+                    outcome: ApprovalOutcome::PlanApproved {
+                        mode: PlanMode::AcceptEdits,
+                    },
+                },
+                r#"{"type":"approval_resolved","thread_id":3,"turn":1,"request_id":"p-1","outcome":{"plan_approved":{"mode":"accept_edits"}}}"#,
+            ),
+            (
+                Event::ApprovalResolved {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "p-1".into(),
+                    outcome: ApprovalOutcome::PlanSentBack {
+                        feedback: Some("No Redis.".into()),
+                    },
+                },
+                r#"{"type":"approval_resolved","thread_id":3,"turn":1,"request_id":"p-1","outcome":{"plan_sent_back":{"feedback":"No Redis."}}}"#,
+            ),
+            (
+                Event::ApprovalResolved {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "p-1".into(),
+                    outcome: ApprovalOutcome::PlanSentBack { feedback: None },
+                },
+                r#"{"type":"approval_resolved","thread_id":3,"turn":1,"request_id":"p-1","outcome":{"plan_sent_back":{}}}"#,
             ),
             (
                 Event::ToolCallDenied {
@@ -1386,7 +1449,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 43);
+        assert_eq!(pinned().len(), 49);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as
@@ -1483,6 +1546,42 @@ mod tests {
                     decision: ApprovalDecision::Deny,
                 },
                 r#"{"type":"answer_approval","thread_id":3,"turn":1,"request_id":"r-7","decision":"deny"}"#,
+            ),
+            (
+                Effect::AnswerApproval {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "q-1".into(),
+                    decision: ApprovalDecision::Answer {
+                        answers: vec![Answer {
+                            chosen: vec!["A".into(), "B".into()],
+                            other: None,
+                        }],
+                    },
+                },
+                r#"{"type":"answer_approval","thread_id":3,"turn":1,"request_id":"q-1","decision":{"answer":{"answers":[{"chosen":["A","B"]}]}}}"#,
+            ),
+            (
+                Effect::AnswerApproval {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "p-1".into(),
+                    decision: ApprovalDecision::ApprovePlan {
+                        mode: PlanMode::Default,
+                    },
+                },
+                r#"{"type":"answer_approval","thread_id":3,"turn":1,"request_id":"p-1","decision":{"approve_plan":{"mode":"default"}}}"#,
+            ),
+            (
+                Effect::AnswerApproval {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "p-1".into(),
+                    decision: ApprovalDecision::KeepPlanning {
+                        feedback: Some("Smaller.".into()),
+                    },
+                },
+                r#"{"type":"answer_approval","thread_id":3,"turn":1,"request_id":"p-1","decision":{"keep_planning":{"feedback":"Smaller."}}}"#,
             ),
             (
                 Effect::StopTurn {

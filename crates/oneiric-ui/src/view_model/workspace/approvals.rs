@@ -31,6 +31,8 @@ pub(super) fn cards(
 ) -> Vec<ApprovalCard> {
     approvals
         .iter()
+        // Questions and plans have cards of their own, in the conversation.
+        .filter(|approval| approval.kind.is_tool())
         .map(|approval| {
             let subject = one_line(&approval.subject);
             ApprovalCard {
@@ -69,6 +71,8 @@ mod tests {
             tool: "Bash".into(),
             subject: subject.into(),
             description: description.map(Into::into),
+            tool_call: None,
+            kind: Default::default(),
             requested_at_ms: 0,
         }
     }

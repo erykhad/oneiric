@@ -164,6 +164,9 @@ impl WorkspaceView {
             Row::Output { text, tone, .. } => output(text, tone, cx),
             Row::Change { removed, added, .. } => change(removed, added, cx),
             Row::Marker { text } => marker(text, cx),
+            Row::Ask(card) => self.ask_card(card, cx),
+            Row::Answered(card) => self.answered_card(card, cx),
+            Row::Plan { key, card } => self.plan_card(key, card, cx),
             Row::Notice {
                 tone,
                 title,

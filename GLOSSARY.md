@@ -93,8 +93,19 @@
   command), answered allow (this once) or deny. The thread's row lists
   each with the tool, what it acts on (its subject: a command, a file)
   and what the provider says it does; the desktop shows each as a card
-  over the composer. Questions and plans to accept are not shown yet:
-  the adapter declines them at once.
+  over the composer. A request's kind says which answer it takes
+  (`RequestKind`): allow or deny, answers, or a plan's approval.
+- **Question (request)**: a pending request with the provider's
+  questions (Claude's `AskUserQuestion`), each with options (one to
+  choose, or several to tick) and room for an answer in the user's own
+  words. Answered with one answer per question (a skipped one has none);
+  the desktop shows it as a card in the conversation, one question at a
+  time, and the composer takes an answer of one's own.
+- **Plan to accept**: a pending request with the provider's plan
+  (Claude's `ExitPlanMode`), shown as a card in the conversation.
+  Approved, leaving plan mode in the permission mode chosen (supervised,
+  or edits accepted), or sent back: with words, the provider plans on
+  with them; without, its turn stops.
 - **Permission mode**: a thread's rule for which tool calls need an
   approval. Threads start in the mode the settings choose
   (`providers.claude.permissionMode`), supervised by default (edits and
