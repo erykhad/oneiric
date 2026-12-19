@@ -5,9 +5,9 @@
 //! ([`Color`], [`Tone`], the size enums), never raw colours.
 //!
 //! - [`TitleBar`]: the window's top bar across every pane (Zed's 32px on
-//!   Windows), in crust: the logo and the menus ([`MenuTrigger`]), the
-//!   [`SearchBox`] in the middle, then actions and the window's caption
-//!   buttons; its empty space moves the window.
+//!   Windows), in crust: the [`SearchBox`] over the sidebar, then the app's
+//!   menu, the title of what the centre shows, actions and the window's
+//!   caption buttons; its empty space moves the window.
 //! - [`KeyCap`]: keys as a key cap.
 //! - [`Pane`]: a panel's surface: an optional [`Bar`] on top, a body that
 //!   takes the rest, an optional footer.
@@ -40,8 +40,6 @@
 //! - [`ActionButton`]: a filled button with a label, an icon and keys.
 //! - [`Approval`]: the card that asks whether the agent may run a tool
 //!   call, with Deny and Allow (in `approval`, with its gallery sheet).
-//! - [`Logo`]: Oneiric's mark, a full moon with a crescent cut out of it
-//!   (the canvas's "Oneiric logo" artboard).
 //! - [`MenuTrigger`]: a button that opens a menu: a title-bar menu's name,
 //!   an icon, or the account's avatar.
 //!
@@ -133,11 +131,16 @@ fn icon_square<E: Styled + ParentElement>(
 pub const TRAFFIC_LIGHTS: Pixels = px(78.);
 /// The width of one of Windows' caption buttons.
 const CAPTION_WIDTH: Pixels = px(46.);
-/// The title bar's left inset, the slot the logo is centred in, and the
-/// gap between its parts.
-const TITLE_BAR_LEFT: Pixels = px(8.);
-const LOGO_SLOT: Pixels = px(26.);
-const TITLE_BAR_GAP: Pixels = px(4.);
+/// Where the title bar's part after the sidebar starts its content: a
+/// button at 6, text at 14 (the canvas's 14 with the menu button pulled
+/// back by 8), and the gap between its parts.
+const TITLE_BAR_BUTTON_LEFT: Pixels = px(6.);
+const TITLE_BAR_TEXT_LEFT: Pixels = px(14.);
+const TITLE_BAR_GAP: Pixels = px(6.);
+/// The insets of the title bar's part over the sidebar, as the canvas's:
+/// 12 on the left, 6 on the right.
+const TITLE_BAR_SIDEBAR_LEFT: Pixels = px(12.);
+const TITLE_BAR_SIDEBAR_RIGHT: Pixels = px(6.);
 /// A pane header's insets: a sidebar's 12 and 6, a content pane's 20 and 8.
 const SIDEBAR_HEADER_LEFT: Pixels = px(12.);
 const SIDEBAR_HEADER_RIGHT: Pixels = px(6.);
@@ -232,15 +235,26 @@ impl RenderOnce for Pane {
 }
 
 /// The window's title bar, [`BarHeight::TitleBar`] tall across the whole
-/// window, in crust with a 1px edge under it: the logo, then empty space
-/// that moves the window (a double-click maximizes it), then actions, then
-/// (on Windows) the caption buttons flush with the right edge. On macOS it
-/// leaves room for the traffic lights.
+/// window, in crust with a 1px edge under it, as the canvas's Page 3
+/// conversation artboards draw it: over the sidebar, a part as wide as the
+/// sidebar on the sidebar's surface (the [`SearchBox`]); then the app's
+/// menu, the title of what the centre shows in empty space that moves the
+/// window (a double-click maximizes it), then actions and (on Windows) the
+/// caption buttons flush with the right edge. On macOS it leaves room for
+/// the traffic lights.
 #[derive(IntoElement, Default)]
 pub struct TitleBar {
+    sidebar: Option<TitleBarSidebar>,
     start: Vec<AnyElement>,
-    center: Option<AnyElement>,
+    title: Option<SharedString>,
     end: Vec<AnyElement>,
+}
+
+/// The title bar's part over the sidebar: as wide as the sidebar, holding
+/// what goes there.
+struct TitleBarSidebar {
+    width: Pixels,
+    content: AnyElement,
 }
 
 impl TitleBar {
@@ -248,16 +262,26 @@ impl TitleBar {
         Self::default()
     }
 
-    /// Something at the left, after the logo.
+    /// The part over the sidebar, `width` wide (the sidebar's own width),
+    /// holding `element`; left out while the sidebar is hidden.
+    pub fn sidebar(mut self, width: Pixels, element: impl IntoElement) -> Self {
+        self.sidebar = Some(TitleBarSidebar {
+            width,
+            content: element.into_any_element(),
+        });
+        self
+    }
+
+    /// Something at the left of the rest, such as the app's menu.
     pub fn start(mut self, element: impl IntoElement) -> Self {
         self.start.push(element.into_any_element());
         self
     }
 
-    /// Something in the middle, such as the [`SearchBox`], with space that
-    /// moves the window on both sides.
-    pub fn center(mut self, element: impl IntoElement) -> Self {
-        self.center = Some(element.into_any_element());
+    /// The title of what the centre shows, after the start, truncated to
+    /// fit.
+    pub fn title(mut self, title: impl Into<SharedString>) -> Self {
+        self.title = Some(title.into());
         self
     }
 
@@ -271,66 +295,94 @@ impl TitleBar {
 impl RenderOnce for TitleBar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.colors();
-        let has_center = self.center.is_some();
-        let drag = |id: &'static str| {
-            div()
-                .id(id)
-                .flex_1()
-                .min_w(TITLE_BAR_GAP * 4.)
-                .h_full()
-                .window_control_area(WindowControlArea::Drag)
+        let has_sidebar = self.sidebar.is_some();
+        // A button at the start sits closer to the edge than text does, so
+        // their content lines up.
+        let inset = if self.start.is_empty() {
+            TITLE_BAR_TEXT_LEFT
+        } else {
+            TITLE_BAR_BUTTON_LEFT
         };
-        let left = if cfg!(target_os = "macos") {
+        let inset = if cfg!(target_os = "macos") && !has_sidebar {
             TRAFFIC_LIGHTS
         } else {
-            TITLE_BAR_LEFT
+            inset
+        };
+        let sidebar_left = if cfg!(target_os = "macos") {
+            TRAFFIC_LIGHTS
+        } else {
+            TITLE_BAR_SIDEBAR_LEFT
         };
         div()
             .flex_none()
             .h(BarHeight::TitleBar.height())
-            .pl(left)
             .flex()
-            .items_center()
-            .gap(TITLE_BAR_GAP)
             .bg(colors.window_background)
             .border_b_1()
             .border_color(colors.border)
-            .child(
+            .children(self.sidebar.map(|sidebar| {
                 div()
                     .flex_none()
-                    .w(LOGO_SLOT)
+                    .w(sidebar.width)
+                    .h_full()
+                    .pl(sidebar_left)
+                    .pr(TITLE_BAR_SIDEBAR_RIGHT)
                     .flex()
-                    .justify_center()
-                    .child(Logo::new(IconSize::Small)),
-            )
-            .children(self.start)
-            // What moves the window: the empty space between the parts (a
-            // drag area under a button would take its clicks).
-            .child(drag("title-bar-drag-start"))
-            .children(self.center)
-            .when(has_center, |bar| bar.child(drag("title-bar-drag-end")))
+                    .items_center()
+                    .bg(colors.background)
+                    .border_r_1()
+                    .border_color(colors.border)
+                    .child(sidebar.content)
+            }))
             .child(
                 div()
-                    .flex_none()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .pl(inset)
                     .flex()
                     .items_center()
                     .gap(TITLE_BAR_GAP)
-                    .children(self.end),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .h_full()
-                    .ml(TITLE_BAR_GAP)
-                    .child(WindowCaptions::new()),
+                    .children(self.start)
+                    // What moves the window: the empty space after the
+                    // menu, with the title in it (a drag area under a
+                    // button would take its clicks).
+                    .child(
+                        div()
+                            .id("title-bar-drag")
+                            .flex_1()
+                            .min_w(TITLE_BAR_GAP * 4.)
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .window_control_area(WindowControlArea::Drag)
+                            .children(self.title.map(|title| {
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .typography(TextSize::Ui, cx)
+                                    .text_color(colors.text)
+                                    .child(title)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(BUTTON_GAP)
+                            .children(self.end),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .h_full()
+                            .ml(TITLE_BAR_GAP)
+                            .child(WindowCaptions::new()),
+                    ),
             )
     }
 }
-
-/// The width the title bar's search box grows to, and the narrowest it
-/// gets.
-const SEARCH_BOX_WIDTH: Pixels = px(440.);
-const SEARCH_BOX_MIN_WIDTH: Pixels = px(160.);
 
 /// The horizontal padding of a [`MenuTrigger`] with a label (Zed's button
 /// padding).
@@ -338,23 +390,22 @@ const MENU_LABEL_X: Pixels = px(6.);
 /// The inset of the buttons after a pane's tabs.
 const PANE_FOOTER_X: Pixels = px(4.);
 
-/// The title bar's search box: a well with a search icon, what it searches
-/// and the keys that open it. It opens the command palette when clicked.
-/// Its [`Tag`] names it and its label is what it says.
+/// The title bar's search box, over the sidebar: a search icon and what it
+/// searches, borderless on the sidebar's surface, filling its part of the
+/// bar. It opens the command palette when clicked. Its [`Tag`] names it
+/// and its label is what it says.
 #[derive(IntoElement)]
 pub struct SearchBox {
     tag: Tag,
     icon: Icon,
-    keys: SharedString,
     on_click: Option<ClickHandler>,
 }
 
 impl SearchBox {
-    pub fn new(tag: Tag, icon: impl Into<Icon>, keys: impl Into<SharedString>) -> Self {
+    pub fn new(tag: Tag, icon: impl Into<Icon>) -> Self {
         Self {
             tag,
             icon: icon.into(),
-            keys: keys.into(),
             on_click: None,
         }
     }
@@ -371,33 +422,27 @@ impl SearchBox {
 impl RenderOnce for SearchBox {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.colors();
-        let hover = colors.element_hover;
+        let hover = colors.color(Color::Muted);
         let handler = self.on_click;
         div()
             .id(ElementId::Name(self.tag.selector.clone()))
-            .flex_shrink(1.)
-            .w(SEARCH_BOX_WIDTH)
-            .min_w(SEARCH_BOX_MIN_WIDTH)
-            .h(ControlSize::Small.height())
-            .px_2()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
             .items_center()
             .gap_2()
             .overflow_hidden()
-            .rounded(Radius::Control.px())
-            .bg(colors.element_background)
-            .border_1()
-            .border_color(colors.border_variant)
-            .typography(TextSize::Meta, cx)
-            .text_color(colors.color(Color::Muted))
+            .typography(TextSize::Ui, cx)
+            .text_color(colors.color(Color::Placeholder))
             .cursor_pointer()
-            .hover(move |style| style.bg(hover))
+            .hover(move |style| style.text_color(hover))
             .on_click(move |event, window, cx| {
                 if let Some(handler) = &handler {
                     handler(event, window, cx);
                 }
             })
-            .child(self.icon.size(IconSize::XSmall.px()))
+            .child(self.icon.size(IconSize::Small.px()))
             .child(
                 div()
                     .flex_1()
@@ -405,7 +450,6 @@ impl RenderOnce for SearchBox {
                     .truncate()
                     .child(self.tag.label.clone()),
             )
-            .child(KeyCap::new(self.keys))
             .tagged(self.tag)
     }
 }
@@ -1793,33 +1837,6 @@ impl RenderOnce for AgentMark {
     }
 }
 
-/// The mark in `assets/brand`.
-const MARK: &str = "brand/mark.svg";
-
-/// Oneiric's mark: a full moon with a crescent cut out of it (the canvas's
-/// "Oneiric logo" artboard), solid in the text colour. Drawn at an
-/// [`IconSize`].
-#[derive(IntoElement)]
-pub struct Logo {
-    size: IconSize,
-}
-
-impl Logo {
-    pub fn new(size: IconSize) -> Self {
-        Self { size }
-    }
-}
-
-impl RenderOnce for Logo {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        svg()
-            .flex_none()
-            .path(MARK)
-            .size(self.size.px())
-            .text_color(cx.colors().text)
-    }
-}
-
 /// The avatar's diameter: Zed's `Avatar` default (`rems(1.)`).
 const AVATAR: Pixels = px(16.);
 
@@ -1881,6 +1898,9 @@ impl InteractiveElement for MenuTrigger {
         self.base.interactivity()
     }
 }
+
+/// So a title-bar menu can open as the pointer moves onto it.
+impl StatefulInteractiveElement for MenuTrigger {}
 
 impl DropdownMenu for MenuTrigger {}
 

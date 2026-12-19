@@ -4,12 +4,14 @@
 //! threads, what is selected, and what became of this UI's commands. The
 //! rest of this module is what it is made of and what views share.
 
+mod menu_bar;
 mod workspace;
 
+pub use menu_bar::MenuBar;
 pub use workspace::{
     Account, ApprovalCard, Banner, Center, DELETE_THREAD_LABEL, DeletePrompt, FullScreenToggle,
-    Group, NO_PROJECT, PaletteThread, ProjectRow, Restore, RightTab, RowMenu, RowStatus, Selection,
-    SidebarBody, SidebarEntry, SidebarHeader, Target, ThreadRow, WorkspaceModel,
+    Group, NEW_THREAD_LABEL, NO_PROJECT, PaletteThread, ProjectRow, Restore, RightTab, RowMenu,
+    RowStatus, Selection, SidebarBody, SidebarEntry, Target, ThreadRow, WorkspaceModel,
 };
 pub use workspace::{MESSAGE_PLACEHOLDER, QUEUE_PLACEHOLDER, QueueEntry, QueueList};
 

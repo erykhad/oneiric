@@ -133,7 +133,6 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
         [
             (selector::SEARCH_BOX, Role::Button),
             (selector::ACCOUNT_BUTTON, Role::Button),
-            (selector::ADD_PROJECT_BUTTON, Role::Button),
             (
                 selector::new_thread_in(Group::NoProject).as_str(),
                 Role::Button

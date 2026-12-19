@@ -393,16 +393,23 @@ the daemon refuses it if the project has others by then.
 
 Both windows draw their own title bars (`TitlebarOptions::appears_transparent`).
 The main window's (`TitleBar`) runs across all three panes, as tall as
-Zed's (32px on Windows): the logo, the app's menus, the search box, then
-the account. Its empty space moves the window (a double-click maximizes
-it) through GPUI's window control areas; buttons stay outside the drag
-area, since on Windows a drag area under a button would take its clicks.
+Zed's (32px on Windows): over the sidebar, and as wide as it (it follows
+the sidebar's drag through the panel group's `ResizableState`), the
+search box; then the app's menu, the title of what the centre shows (the
+centre has no header of its own), then the account. Its empty space,
+title included, moves the window (a double-click maximizes it) through
+GPUI's window control areas; buttons stay outside the drag area, since
+on Windows a drag area under a button would take its clicks.
 On Windows it ends with the caption buttons (`WindowCaptions`, shared with
 the settings window); on macOS it leaves room for the traffic lights.
 
 The menus (File, Edit, View, Thread) are set once with `cx.set_menus`
 (`views::app_menus`), as Zed does: the title bar draws them from
-`cx.get_menus()` on Windows, and macOS's menu bar would show them. Every
+`cx.get_menus()` on Windows, and macOS's menu bar would show them. As in
+Zed's title bar they hide behind a hamburger button, which opens File;
+while a menu is open every menu's name shows, pointing at one opens it,
+and once none is open the names fold back (`view_model::MenuBar`, with
+gpui-component popovers whose open state the workspace controls). Every
 item is an action: the workspace's (`NewThread`, `ToggleSidebar`, …,
 handled on its root), the app's (`OpenSettings`, `Quit`), or a text
 field's (Edit's Undo, Copy, …, sent to where focus was when the menu

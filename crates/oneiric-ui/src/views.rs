@@ -7,22 +7,24 @@
 //! centre and right panes. The sidebars keep the width they are given when
 //! the window resizes; the centre takes the rest.
 //!
-//! - Title bar: the logo, the app's menus ([`app_menus`], drawn from
-//!   `cx.get_menus()` except on macOS, whose menu bar shows them), the
-//!   search box that opens the command palette ([`CommandPalette`]), the
-//!   account ([`crate::view_model::Account`]: who and where the daemon runs,
-//!   whose menu opens the settings), and Windows' caption buttons
+//! - Title bar: over the sidebar and as wide, the search box that opens
+//!   the command palette ([`CommandPalette`]); then the app's menus
+//!   ([`app_menus`], drawn from `cx.get_menus()` except on macOS, whose
+//!   menu bar shows them) behind a hamburger button that opens the first
+//!   and shows every menu's name while one is open, as Zed's title bar does
+//!   ([`MenuBar`]); the title of what the centre shows; the account
+//!   ([`crate::view_model::Account`]: who and where the daemon runs, whose
+//!   menu opens the settings), and Windows' caption buttons
 //!   ([`crate::components::WindowCaptions`]); its empty space moves the
 //!   window, and on macOS it leaves room for the traffic lights. The
 //!   canvas's Git and Help menus and its panel buttons are left out.
-//! - Left: "Projects" and its add button, then the projects with their
-//!   threads ([`SidebarEntry`]), virtualized, and a footer that collapses
-//!   the sidebar, shows what is archived and adds a project. With nothing
-//!   to list (the first run, or everything archived) a placeholder that
-//!   adds a project takes the header's and list's place (the canvas's "or
-//!   Clone a repository" is left out). A project's or thread's row renames
-//!   it from its context menu, or F2 ([`Rename`]) renames what is
-//!   selected; the name is edited in the row. A thread's row also renames
+//! - Left: the projects with their threads ([`SidebarEntry`]), virtualized,
+//!   and a footer that collapses the sidebar, shows what is archived and
+//!   adds a project. With nothing to list (the first run, or everything
+//!   archived) a placeholder that adds a project takes the list's place
+//!   (the canvas's "or Clone a repository" is left out). A project's or
+//!   thread's row renames it from its context menu, or F2 ([`Rename`])
+//!   renames what is selected; the name is edited in the row. A thread's row also renames
 //!   and archives from buttons it shows on hover (in the archive, deletes).
 //!   The menu archives it, or unarchives it; what is archived leaves the
 //!   list and is listed only while the footer's clock (or Ctrl+G,
@@ -34,11 +36,12 @@
 //! - Centre: the selected thread, with the composer that sends it a
 //!   message at the bottom (no transcript yet) and, over it, a card for
 //!   each tool call its agent asks to run, with Deny and Allow
-//!   ([`crate::components::Approval`]), or a draft of a new thread
-//!   with the composer that creates it; a notice under its header while the
-//!   daemon is out of reach or a command did not go through. A thread's
-//!   sidebar row says what it is doing after its age (running, waiting for
-//!   a usage limit, needing approval), as the design's two-line rows do.
+//!   ([`crate::components::Approval`]), or a draft of a new thread with
+//!   the composer that creates it, under no header (the title bar names
+//!   it); a notice at its top while the daemon is out of reach or a
+//!   command did not go through. A thread's sidebar row says what it is
+//!   doing after its age (running, waiting for a usage limit, needing
+//!   approval), as the design's two-line rows do.
 //! - Right: Changes and History tabs ([`crate::view_model::RightTab`]),
 //!   each saying it has nothing yet, as Zed's empty panels do; after them,
 //!   a button that lets the pane fill the window and a "More" menu.
@@ -48,11 +51,11 @@
 
 pub mod settings;
 use gpui::{
-    Action, Anchor, AnyElement, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, KeyBinding, Keystroke, Menu, MenuItem,
-    OsAction, OwnedMenu, OwnedMenuItem, ParentElement, PathPromptOptions, Pixels, Render, Role,
-    SharedString, Size, Styled, Subscription, Task, WeakEntity, Window, actions, div,
-    prelude::FluentBuilder as _, px, size,
+    Action, Anchor, AnyElement, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyBinding, Keystroke, Menu,
+    MenuItem, OsAction, OwnedMenu, OwnedMenuItem, ParentElement, PathPromptOptions, Pixels, Render,
+    Role, SharedString, Size, StatefulInteractiveElement as _, Styled, Subscription, Task,
+    WeakEntity, Window, actions, div, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::command::{Command, CommandGroup, CommandItem, CommandState};
@@ -61,7 +64,8 @@ use gpui_component::input::{
     Copy, Cut, Escape, Input, InputEvent, InputState, Paste, Redo, SelectAll, Undo,
 };
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_component::resizable::{h_resizable, resizable_panel};
+use gpui_component::popover::Popover;
+use gpui_component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_component::{
     Icon, IconName, Sizable as _, VirtualListScrollHandle, WindowExt as _, v_virtual_list,
 };
@@ -84,8 +88,9 @@ use crate::theme::{
 };
 use crate::view_model::{
     Center, CommandOutcome, ConnectionStatus, DELETE_THREAD_LABEL, DeletePrompt, EDIT_MENU,
-    FullScreenToggle, Group, MESSAGE_PLACEHOLDER, QueueList, Restore, RightTab, RowMenu,
-    SidebarBody, SidebarEntry, SidebarHeader, SubmissionId, Target, WorkspaceModel, composer_ready,
+    FullScreenToggle, Group, MESSAGE_PLACEHOLDER, MenuBar, NEW_THREAD_LABEL, QueueList, Restore,
+    RightTab, RowMenu, SidebarBody, SidebarEntry, SubmissionId, Target, WorkspaceModel,
+    composer_ready,
 };
 
 /// What the workspace asks of its owner. Views never talk to the daemon:
@@ -206,7 +211,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 }
 
 /// The app's menus, for `cx.set_menus`: the title bar draws them on
-/// Windows (as Zed's does), macOS shows them in its menu bar. Each item is
+/// Windows behind its hamburger (as Zed's does), macOS shows them in its
+/// menu bar. Each item is
 /// an action the app or the workspace handles; menus with nothing behind
 /// them yet (Git, Help) are left out.
 pub fn app_menus() -> Vec<Menu> {
@@ -330,9 +336,7 @@ const PAUSED_LABEL: &str = " · Paused";
 const X_ICON: &str = "icons/x.svg";
 /// A row of the queue over the composer, as the design's queued message.
 const QUEUE_ROW_HEIGHT: Pixels = px(32.);
-const NEW_THREAD_LABEL: &str = "New thread";
 const ADD_PROJECT_LABEL: &str = "Add project";
-const PROJECTS_LABEL: &str = "Projects";
 const SIDEBAR_EMPTY: &str = "No projects or threads yet";
 /// The menu item and palette command that add a project (they ask for a
 /// folder, hence the ellipsis).
@@ -372,6 +376,9 @@ const FOLDER_PLUS_ICON: &str = "icons/folder-plus.svg";
 const PANEL_LEFT_ICON: &str = "icons/panel-left.svg";
 const PANEL_RIGHT_ICON: &str = "icons/panel-right.svg";
 const SEARCH_ICON: &str = "icons/search.svg";
+const MENU_ICON: &str = "icons/menu.svg";
+/// The title bar's hamburger button, as Zed names its own.
+const APP_MENU_LABEL: &str = "Application menu";
 const MAXIMIZE_ICON: &str = "icons/maximize-2.svg";
 const MINIMIZE_ICON: &str = "icons/minimize-2.svg";
 const ELLIPSIS_ICON: &str = "icons/ellipsis.svg";
@@ -439,6 +446,25 @@ pub struct WorkspaceView {
     /// Redraws now and then, so the sidebar's ages and the usage meter's
     /// countdowns stay true.
     _ticks: Task<()>,
+    /// Which of the title bar's menus is open.
+    menu_bar: MenuBar,
+    /// The open menu's popup, built when the menu opens
+    /// ([`Self::change_menu_bar`]).
+    app_menu: Option<OpenAppMenu>,
+    /// The sidebar's and the rest's widths, so the title bar's part over
+    /// the sidebar is as wide as the sidebar.
+    panes: Entity<ResizableState>,
+}
+
+/// The title bar's open menu ([`MenuBar::open`]): the popup that shows its
+/// items and where they act; the popup's dismissal closes the menu.
+struct OpenAppMenu {
+    popup: Entity<PopupMenu>,
+    /// Where focus was in the workspace (or the workspace itself) when the
+    /// first menu opened; menus opened from there on act on it too, not on
+    /// the popup that had focus.
+    target: FocusHandle,
+    _dismissed: Subscription,
 }
 
 impl EventEmitter<WorkspaceEvent> for WorkspaceView {}
@@ -498,6 +524,9 @@ impl WorkspaceView {
             _subscriptions: subscriptions,
             sidebar_scroll: VirtualListScrollHandle::new(),
             sidebar_shows_archive: false,
+            menu_bar: MenuBar::default(),
+            app_menu: None,
+            panes: cx.new(|_| ResizableState::default()),
             _ticks: cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(AGE_TICK).await;
@@ -982,28 +1011,135 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// The window's title bar: the logo and the app's menus (on macOS the
-    /// system's menu bar has them), the search box that opens the command
-    /// palette, and the account.
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> TitleBar {
-        let menus = if cfg!(target_os = "macos") {
+    /// The window's title bar: over the sidebar (while it is shown) the
+    /// search box that opens the command palette, then the app's menu (on
+    /// macOS the system's menu bar has it), the title of what the centre
+    /// shows, and the account.
+    fn render_title_bar(&mut self, cx: &mut Context<Self>) -> TitleBar {
+        let bar = self
+            .render_app_menu(cx)
+            .into_iter()
+            .fold(TitleBar::new(), TitleBar::start)
+            .title(self.model.title())
+            .end(self.render_account());
+        // The sidebar's width as last laid out, which is zero on the frame
+        // it comes back on (the model then remembers the width it had).
+        let measured = self
+            .panes
+            .read(cx)
+            .sizes()
+            .first()
+            .map_or(0., |width| width.as_f32());
+        match self.model.sidebar_width(measured, LEFT_WIDTH.as_f32()) {
+            Some(width) => bar.sidebar(
+                px(width),
+                SearchBox::new(
+                    Tag::new(selector::SEARCH_BOX, Role::Button, SEARCH_LABEL),
+                    Icon::empty().path(SEARCH_ICON),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.open_command_palette(window, cx))),
+            ),
+            None => bar,
+        }
+    }
+
+    /// The app's menus as the title bar draws them: none on macOS, whose
+    /// menu bar shows them.
+    fn title_bar_menus(cx: &gpui::App) -> Vec<OwnedMenu> {
+        if cfg!(target_os = "macos") {
             Vec::new()
         } else {
             cx.get_menus().unwrap_or_default()
+        }
+    }
+
+    /// The app's menu in the title bar, as Zed's: a hamburger that opens
+    /// the first menu while none is open; while one is, every menu's name
+    /// ([`app_menu_button`]). Nothing without menus.
+    fn render_app_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let menus = Self::title_bar_menus(cx);
+        let Some(first) = menus.first().map(|menu| menu.name.clone()) else {
+            return Vec::new();
         };
-        let search = SearchBox::new(
-            Tag::new(selector::SEARCH_BOX, Role::Button, SEARCH_LABEL),
-            Icon::empty().path(SEARCH_ICON),
-            key_label(COMMAND_PALETTE_KEY),
-        )
-        .on_click(cx.listener(|this, _, window, cx| this.open_command_palette(window, cx)));
+        if !self.menu_bar.is_expanded() {
+            let hamburger = IconButton::new(
+                Tag::new(selector::APP_MENU, Role::Button, APP_MENU_LABEL),
+                Icon::empty().path(MENU_ICON),
+            )
+            .control_size(ControlSize::Control)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.change_menu_bar(|bar| bar.open_menu(&first), window, cx);
+            }));
+            return vec![hamburger.into_any_element()];
+        }
+        let view = cx.entity().downgrade();
         menus
             .into_iter()
-            .fold(TitleBar::new(), |bar, menu| {
-                bar.start(menu_button(menu, self.focus.clone()))
+            .map(|menu| {
+                let popup = self
+                    .app_menu
+                    .as_ref()
+                    .filter(|_| self.menu_bar.open() == Some(menu.name.as_ref()))
+                    .map(|open| open.popup.clone());
+                app_menu_button(menu.name, popup, view.clone(), cx).into_any_element()
             })
-            .center(search)
-            .end(self.render_account())
+            .collect()
+    }
+
+    /// Open, switch or close the title bar's menus with `change`, keeping
+    /// the open menu's popup in step: built when a menu opens, so its items
+    /// are greyed out as of then ([`app_menu_popup`]), and dropped when it
+    /// closes. A menu that is no longer among the app's menus closes.
+    fn change_menu_bar(
+        &mut self,
+        change: impl FnOnce(&mut MenuBar),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.menu_bar.open().map(str::to_owned);
+        change(&mut self.menu_bar);
+        cx.notify();
+        if self.menu_bar.open() != before.as_deref() {
+            self.rebuild_app_menu(window, cx);
+        }
+    }
+
+    /// Build the popup of the menu that has just opened, or drop it if
+    /// none is open now ([`Self::change_menu_bar`]).
+    fn rebuild_app_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.app_menu.take();
+        let Some(name) = self.menu_bar.open().map(str::to_owned) else {
+            return;
+        };
+        let Some(menu) = Self::title_bar_menus(cx)
+            .into_iter()
+            .find(|menu| menu.name.as_ref() == name)
+        else {
+            self.menu_bar.close(&name);
+            return;
+        };
+        // Where the first menu was opened from; the menus switched to
+        // from there act on it too, not on the popup that had focus.
+        let target = match previous {
+            Some(previous) => previous.target,
+            None => match window.focused(cx) {
+                Some(focus) if self.focus.contains_focused(window, cx) => focus,
+                _ => self.focus.clone(),
+            },
+        };
+        let popup = app_menu_popup(menu.items, target.clone(), window, cx);
+        let dismissed = cx.subscribe_in(
+            &popup,
+            window,
+            move |this, _, _: &DismissEvent, window, cx| {
+                this.change_menu_bar(|bar| bar.close(&name), window, cx);
+            },
+        );
+        self.app_menu = Some(OpenAppMenu {
+            popup,
+            target,
+            _dismissed: dismissed,
+        });
     }
 
     /// The account: an avatar whose menu says who and where the daemon
@@ -1133,19 +1269,15 @@ impl WorkspaceView {
         )
         .on_click(cx.listener(|this, _, window, cx| this.toggle_archived(window, cx)));
 
-        let pane = match self.model.sidebar_header() {
-            None => Pane::new(),
-            Some(SidebarHeader::Archived) => Pane::new().header(
+        // The archive says it is the archive; the projects need no header.
+        let pane = if self.model.archived_open() {
+            Pane::new().header(
                 Bar::header()
                     .title(ARCHIVED_LABEL)
                     .title_color(Color::Secondary),
-            ),
-            Some(SidebarHeader::Projects) => Pane::new().header(
-                Bar::header()
-                    .title(PROJECTS_LABEL)
-                    .title_color(Color::Secondary)
-                    .end(add_project(selector::ADD_PROJECT_BUTTON, cx)),
-            ),
+            )
+        } else {
+            Pane::new()
         };
         pane.body(
             div()
@@ -1177,11 +1309,9 @@ impl WorkspaceView {
                 banner.detail,
             ))
         });
-        // In crust, as the title and status bars are.
-        let header = Bar::header().content().chrome();
+        // No header: the title bar names what is shown.
         match self.model.center() {
-            Center::Thread { title, project } => Pane::new()
-                .header(header.title(title).meta(project))
+            Center::Thread { .. } => Pane::new()
                 .body(div().children(notice))
                 .body(div().flex_1())
                 .body(
@@ -1207,7 +1337,6 @@ impl WorkspaceView {
                         ),
                 ),
             Center::Draft { project, root } => Pane::new()
-                .header(header.title(NEW_THREAD_LABEL))
                 .body(div().children(notice))
                 .body(self.render_draft(project, root, window, cx)),
         }
@@ -1946,35 +2075,81 @@ fn sidebar_row(
     row.into_any_element()
 }
 
-/// One of the app's menus as a title-bar button that opens it. Its items
-/// act where focus is in the workspace (so Edit's reach the field being
-/// typed in), or else on the `workspace` itself, and are greyed out where
-/// nothing would handle them there (Thread › Delete thread… while a new
-/// thread is being written), as macOS's menu bar does by itself.
-fn menu_button(menu: OwnedMenu, workspace: FocusHandle) -> impl IntoElement {
-    let tag = Tag::new(selector::menu(&menu.name), Role::Button, menu.name.clone());
-    let items = menu.items;
-    MenuTrigger::new(tag, TriggerFace::Label).dropdown_menu_with_anchor(
-        Anchor::TopLeft,
-        move |popup, window, cx| {
-            let target = match window.focused(cx) {
-                Some(focus) if workspace.contains_focused(window, cx) => focus,
-                _ => workspace.clone(),
-            };
-            items.iter().fold(
-                popup.action_context(target.clone()),
-                |popup, item| match item {
-                    OwnedMenuItem::Separator => popup.separator(),
-                    OwnedMenuItem::Action { name, action, .. } => popup.menu_with_disabled(
-                        name.clone(),
-                        action.boxed_clone(),
-                        !window.is_action_available_in(action.as_ref(), &target, cx),
-                    ),
-                    OwnedMenuItem::Submenu(_) | OwnedMenuItem::SystemMenu(_) => popup,
-                },
-            )
-        },
-    )
+/// One of the app's menus by name, in the title bar while a menu is open:
+/// a button whose `popup` shows while the menu is open (it is then given
+/// focus). Pressing the button opens or closes the menu; while another
+/// menu is open, pointing at it opens it instead ([`MenuBar::hover`]).
+fn app_menu_button(
+    name: SharedString,
+    popup: Option<Entity<PopupMenu>>,
+    view: WeakEntity<WorkspaceView>,
+    cx: &gpui::App,
+) -> impl IntoElement {
+    let tag = Tag::new(selector::menu(&name), Role::Button, name.clone());
+    let trigger = MenuTrigger::new(tag, TriggerFace::Label).on_hover({
+        let view = view.clone();
+        let name = name.clone();
+        move |hovered, window, cx| {
+            if *hovered {
+                let _ = view.update(cx, |this, cx| {
+                    this.change_menu_bar(|bar| bar.hover(&name), window, cx);
+                });
+            }
+        }
+    });
+    let focus = popup.as_ref().map(|popup| popup.focus_handle(cx));
+    Popover::new(SharedString::from(format!("app-menu-{name}")))
+        .appearance(false)
+        .overlay_closable(false)
+        .anchor(Anchor::TopLeft)
+        .open(popup.is_some())
+        .on_open_change(move |open, window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.change_menu_bar(
+                    |bar| {
+                        if *open {
+                            bar.open_menu(&name);
+                        } else {
+                            bar.close(&name);
+                        }
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .when_some(focus, |popover, focus| popover.track_focus(&focus))
+        .when_some(popup, |popover, popup| {
+            popover.content(move |_, _, _| popup.clone())
+        })
+        .trigger(trigger)
+}
+
+/// The popup of one of the app's menus. Its items act on `target`, where
+/// focus was in the workspace (so Edit's reach the field being typed in) or
+/// the workspace itself, and are greyed out where nothing would handle
+/// them there (Thread › Delete thread… while a new thread is being
+/// written), as macOS's menu bar does by itself.
+fn app_menu_popup(
+    items: Vec<OwnedMenuItem>,
+    target: FocusHandle,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> Entity<PopupMenu> {
+    PopupMenu::build(window, cx, move |popup, window, cx| {
+        items.iter().fold(
+            popup.action_context(target.clone()),
+            |popup, item| match item {
+                OwnedMenuItem::Separator => popup.separator(),
+                OwnedMenuItem::Action { name, action, .. } => popup.menu_with_disabled(
+                    name.clone(),
+                    action.boxed_clone(),
+                    !window.is_action_available_in(action.as_ref(), &target, cx),
+                ),
+                OwnedMenuItem::Submenu(_) | OwnedMenuItem::SystemMenu(_) => popup,
+            },
+        )
+    })
 }
 
 /// A collapsible row's chevron: right while what it heads is hidden, down
@@ -2090,12 +2265,13 @@ impl Render for WorkspaceView {
             .child(div().flex_1().min_h_0().child(main))
             .child(self.render_status_bar(cx));
         let panes = h_resizable("workspace")
+            .with_state(&self.panes)
             .child(
                 resizable_panel()
                     .size(LEFT_WIDTH)
                     .size_range(LEFT_MIN_WIDTH..LEFT_MAX_WIDTH)
                     .fixed()
-                    .visible(self.model.sidebar_open() && !full_screen)
+                    .visible(self.model.sidebar_shown())
                     .child(self.render_sidebar(cx)),
             )
             .child(resizable_panel().child(main));

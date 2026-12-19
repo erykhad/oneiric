@@ -156,7 +156,11 @@ fn tagged_elements_are_exposed_to_assistive_technology(cx: &mut TestAppContext) 
             Role::Status,
             "Disconnected: connection refused",
         ),
-        (selector::ADD_PROJECT_BUTTON, Role::Button, "Add project"),
+        (
+            selector::ADD_PROJECT_FOOTER_BUTTON,
+            Role::Button,
+            "Add project",
+        ),
         ("project-row-none", Role::ListItem, "No project"),
         (
             selector::COMPOSER_INPUT,

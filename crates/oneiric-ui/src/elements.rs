@@ -54,11 +54,10 @@ pub mod selector {
     /// What takes the send button's place while the thread runs a turn.
     pub const STOP_TURN_BUTTON: &str = "stop-turn-button";
     pub const STATUS_LINE: &str = "status-line";
-    pub const ADD_PROJECT_BUTTON: &str = "add-project-button";
     /// The sidebar's empty state's button, on the first run: the same
-    /// action as [`ADD_PROJECT_BUTTON`].
+    /// action as [`ADD_PROJECT_FOOTER_BUTTON`].
     pub const EMPTY_ADD_PROJECT_BUTTON: &str = "empty-add-project-button";
-    /// The sidebar's foot: the same action as [`ADD_PROJECT_BUTTON`].
+    /// The sidebar's foot's button that adds a project.
     pub const ADD_PROJECT_FOOTER_BUTTON: &str = "add-project-footer-button";
     /// Brings the collapsed sidebar back, at the start of the status bar.
     pub const SIDEBAR_TOGGLE: &str = "sidebar-toggle";
@@ -75,8 +74,12 @@ pub mod selector {
     /// tabs.
     pub const RIGHT_PANEL_FULL_SCREEN: &str = "right-panel-full-screen";
     pub const RIGHT_PANEL_MORE: &str = "right-panel-more";
-    /// The title bar's search box, which opens the command palette.
+    /// The title bar's search box, over the sidebar, which opens the
+    /// command palette.
     pub const SEARCH_BOX: &str = "search-box";
+    /// The title bar's hamburger button, which opens the first of the
+    /// app's menus and shows the others' names.
+    pub const APP_MENU: &str = "app-menu";
     /// The title bar's avatar, whose menu names the account and opens the
     /// settings.
     pub const ACCOUNT_BUTTON: &str = "account-button";
@@ -103,7 +106,8 @@ pub mod selector {
         format!("right-tab-{}", name.to_lowercase())
     }
 
-    /// One of the title bar's menus, by its name: `menu-file`.
+    /// One of the title bar's menus, by its name, shown while a menu is
+    /// open: `menu-file`.
     pub fn menu(name: &str) -> String {
         format!("menu-{}", name.to_lowercase())
     }
