@@ -74,8 +74,8 @@ The user chose each of these (2026-12-19):
 - **Rules are Claude's, where Claude keeps them.** A command's rule goes
   to the project's `.claude/settings.local.json` (Claude writes it, and
   `claude` in a terminal in that folder uses it too); oneiric keeps no
-  copy of its own. Seeing and removing them comes with the settings
-  window's list (a later slice of this ADR).
+  copy of its own. The settings window lists them and removes them (see
+  "Seeing and removing the rules" below).
 - **Accepting edits is the thread's own mode.** "Allow all edits" also
   makes `acceptEdits` the thread's own permission mode, kept in the log
   (`PermissionModeSet`, `Thread::permission_mode`, the row's
@@ -126,3 +126,33 @@ The user chose each of these (2026-12-19):
   thread's own and is not recorded.
 - The setting `providers.claude.permissionMode` now applies to a thread
   only until it keeps a mode of its own.
+
+## Seeing and removing the rules (2026-12-19)
+
+The user chose to see them in Settings → Providers → Claude, as one list
+not grouped by project, each rule naming its project (board 36).
+
+- **Read from Claude's files, as asked.** A client sends
+  `read_allow_rules`; the daemon reads `permissions.allow` from
+  `.claude/settings.local.json` in each project's root (archived projects
+  too, in the order they were created) and in the home folder, where
+  threads in no project run, and answers `allow_rules`: each rule as
+  Claude wrote it, what it covers (the same words as the approval's
+  button), its project and folder, and a problem for a file it could not
+  read. The desktop asks on every connection and on Check again; a rule
+  Claude saves while the window is open shows after that. The rules are
+  not an event and not kept: Claude's file is where they live.
+- **Remove edits that file.** `remove_allow_rule { folder, rule }` takes
+  the one rule out of `permissions.allow`, keeping the rest of the file
+  and its keys in their order (written beside it and renamed over it),
+  then answers with the rules again. The daemon refuses a folder that is
+  not a project's root or the home folder, whatever a client names.
+- **What the adapter may read.** `oneiric-provider-claude` reads and
+  writes a folder's `.claude/settings.local.json` and nothing else of
+  Claude's: still no credentials, `~/.claude.json` or keychain entries
+  (ADR 0008). Its `serde_json` keeps maps in order (`preserve_order`) so
+  a removal changes only the rule. Tests point the daemon's home folder
+  at a temporary one; `oneiricd` uses the user's.
+- Whether a running `claude` takes a removed rule back at once, or only
+  when it is started again, is not recorded; the list says only that the
+  rule is out of the file.

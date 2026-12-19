@@ -35,7 +35,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries; `record-claude`, which records the real Claude Code CLI's protocol into `fixtures/claude-code/` | Be depended on by anything that ships |
-| `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, the status check (where `claude` is and how it was found, its version, the plan or platform `initialize` reports) and its monitor, the daemon's settings for Claude as what starts a `claude` reads them (`ClaudeConfig`), and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, requests held until answered (tool calls, Claude's questions, its plan, which leaves plan mode with `set_permission_mode` once approved), auto-resume told at start and with `apply_flag_settings`, a turn re-run after a restart, and `RunEvent`s, its canonical events); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
+| `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, the status check (where `claude` is and how it was found, its version, the plan or platform `initialize` reports) and its monitor, the daemon's settings for Claude as what starts a `claude` reads them (`ClaudeConfig`), and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, requests held until answered (tool calls, Claude's questions, its plan, which leaves plan mode with `set_permission_mode` once approved), auto-resume told at start and with `apply_flag_settings`, a turn re-run after a restart, and `RunEvent`s, its canonical events); the allow rules in a folder's `.claude/settings.local.json`, read and one removed (`rules`); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials, `~/.claude.json` or keychain entries, or touch any of Claude's files but a folder's `.claude/settings.local.json` (its allow rules, ADR 0013), emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
 | `oneiric-process` | Spawning, waiting for and killing processes; agent processes as process trees (piped stdio, a Windows job object or a Unix process group, killed whole on stop or drop); resolving a program on `PATH`, refusing `.cmd`/`.bat` | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater (and the desktop app, for its config directory): the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
@@ -691,7 +691,14 @@ version, where the program is and what to do, worded by
 `view_model::settings::providers` from the daemon's `providers` list, with
 Check again (`check_providers`), or, with no list from the daemon on this
 connection, one muted line saying why (not connected, connecting,
-asking); then Claude's path, shown in a well and
+asking); then what Claude does without asking (board 36, ADR 0013): the
+allow rules the daemon read from each project's and the home folder's
+`.claude/settings.local.json` (`allow_rules`, asked for on every
+connection and on Check again), one flat list, each with what it covers in
+code type, the rule as Claude wrote it, its project ("No project" for the
+home folder) and Remove (`remove_allow_rule`, one at a time, the list
+coming back with it), or "Nothing yet" when there are none; then Claude's
+path, shown in a well and
 chosen with the platform's file dialog (Change…), or Reset to look for it
 again; Claude's default model, chosen from the models `claude` offers as
 the daemon's status sends them (Claude's own default unsets it); and the
@@ -1090,8 +1097,7 @@ events and UI that show it, come in a later slice.
 
 Pairing, per-install tokens and scoped auth (the daemon must stay on 127.0.0.1
 until they exist),
-seeing and removing the rules "always allow" had Claude save, choosing a
-thread's permission mode from its composer, purging a deleted thread's
+choosing a thread's permission mode from its composer, purging a deleted thread's
 transcript,
 persisted projections, git, terminals, and auto-starting the daemon from
 the desktop app.

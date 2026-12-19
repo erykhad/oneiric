@@ -56,7 +56,7 @@ use std::time::Duration;
 
 use actor::{Actor, CaughtUp, Request};
 use effects::Worker;
-use oneiric_core::{Command, DecideError, Event, ThreadId};
+use oneiric_core::{Command, DecideError, Event, Project, ThreadId};
 use oneiric_store::{Store, StoreError};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -174,6 +174,13 @@ impl EngineHandle {
     /// misses changes (`Lagged`), and should read them again.
     pub fn task_changes(&self) -> broadcast::Receiver<TaskChange> {
         self.tasks.subscribe()
+    }
+
+    /// Every project as it stands, archived ones too, in the order they
+    /// were created.
+    pub async fn projects(&self) -> Result<Vec<Project>, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(Request::Projects { reply }, rx).await
     }
 
     pub(crate) async fn latest_seq(&self) -> Result<u64, EngineError> {
@@ -335,6 +342,35 @@ mod tests {
             }
         );
         assert_eq!(engine.latest_seq().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn projects_are_listed_in_the_order_they_were_created() {
+        let engine = engine();
+        assert_eq!(engine.projects().await.unwrap(), []);
+        for root in [abs("b"), abs("a")] {
+            engine
+                .execute(Command::CreateProject { root, name: None })
+                .await
+                .unwrap();
+        }
+        let names: Vec<String> = engine
+            .projects()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|project| project.name)
+            .collect();
+        assert_eq!(names, ["b", "a"]);
+    }
+
+    /// An absolute folder on this platform.
+    fn abs(name: &str) -> String {
+        if cfg!(windows) {
+            format!("C:\\work\\{name}")
+        } else {
+            format!("/work/{name}")
+        }
     }
 
     #[tokio::test]

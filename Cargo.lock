@@ -4643,6 +4643,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "dirs",
  "oneiric-client",
  "oneiric-core",
  "oneiric-engine",

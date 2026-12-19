@@ -125,7 +125,8 @@
   `.claude/settings.local.json` (`cargo test` commands), or accepting
   edits, which becomes the thread's own permission mode. Offered only
   when the provider suggests a grant oneiric can word and lets it be
-  kept.
+  kept. The settings window's Providers section lists the allow rules
+  Claude keeps in the folders threads run in, and removes one.
 - **Permission mode**: a thread's rule for which tool calls need an
   approval. Threads start in the mode the settings choose
   (`providers.claude.permissionMode`), supervised by default (edits and

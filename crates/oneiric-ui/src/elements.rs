@@ -53,6 +53,8 @@ pub mod selector {
     pub const SEND_MESSAGE_BUTTON: &str = "send-message-button";
     /// What takes the send button's place while the thread runs a turn.
     pub const STOP_TURN_BUTTON: &str = "stop-turn-button";
+    /// The Providers section's list of what Claude does without asking.
+    pub const SETTINGS_ALLOW_RULES: &str = "settings-allow-rules";
     /// The selected thread's own permission mode, on its composer.
     pub const MODE_CHIP: &str = "mode-chip";
     pub const STATUS_LINE: &str = "status-line";
@@ -305,6 +307,12 @@ pub mod selector {
     /// A provider's Check again button.
     pub fn settings_provider_check(id: &str) -> String {
         format!("settings-provider-check-{id}")
+    }
+
+    /// The Remove button of the `index`th rule in the Providers section's
+    /// list of what Claude does without asking.
+    pub fn settings_allow_rule_remove(index: usize) -> String {
+        format!("settings-allow-rule-remove-{index}")
     }
 }
 

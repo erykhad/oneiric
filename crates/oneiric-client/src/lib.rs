@@ -249,6 +249,22 @@ impl<K> Client<K> {
         self.send(&ClientMessage::CheckProviders).await
     }
 
+    /// Ask for the allow rules Claude keeps in the folders threads run in;
+    /// they arrive as [`ServerMessage::AllowRules`].
+    pub async fn read_allow_rules(&mut self) -> Result<(), ClientError> {
+        self.send(&ClientMessage::ReadAllowRules).await
+    }
+
+    /// Ask the daemon to take `rule` out of the allow rules Claude keeps
+    /// in `folder`; the rules come back as [`ServerMessage::AllowRules`].
+    pub async fn remove_allow_rule(&mut self, folder: &str, rule: &str) -> Result<(), ClientError> {
+        self.send(&ClientMessage::RemoveAllowRule {
+            folder: folder.to_owned(),
+            rule: rule.to_owned(),
+        })
+        .await
+    }
+
     /// Follow thread `thread_id`'s transcript (`None`: stop following):
     /// its newest page arrives as [`ServerMessage::TranscriptPage`], then
     /// [`ServerMessage::TranscriptChanged`] and
