@@ -10,6 +10,10 @@
 //!             composer-typed, composer-rejected, composer-not-sent,
 //!             settings, settings-modified, settings-overridden, settings-problems,
 //!             settings-disconnected, settings-search, settings-appearance,
+//!             settings-providers, settings-providers-path, settings-providers-newer,
+//!             settings-providers-too-old, settings-providers-not-found,
+//!             settings-providers-launcher, settings-providers-no-plan,
+//!             settings-providers-checking, settings-providers-disconnected,
 //!             workspace-usage, workspace-usage-limited,
 //!             tokens, usage-meter
 //! ```
@@ -50,6 +54,10 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           composer-rejected, composer-not-sent, \
                           settings, settings-modified, settings-overridden, settings-problems, \
                           settings-disconnected, settings-search, settings-appearance, \
+                          settings-providers, settings-providers-path, settings-providers-newer, \
+                          settings-providers-too-old, settings-providers-not-found, \
+                          settings-providers-launcher, settings-providers-no-plan, \
+                          settings-providers-checking, settings-providers-disconnected, \
                           workspace-usage, workspace-usage-limited, tokens, usage-meter";
 
 /// A stateless preview function (`preview` in a component's module).
@@ -90,9 +98,10 @@ fn component(name: &str) -> Option<Component> {
         | "settings-modified"
         | "settings-overridden"
         | "settings-problems"
-        | "settings-disconnected" => {
-            settings_fixture(name).map(|model| Component::Settings(Box::new(model), "", None))
-        }
+        | "settings-disconnected" => settings_fixture(name)
+            .map(|model| Component::Settings(Box::new(model), "", Some(SectionId::Logging))),
+        _ if name.starts_with("settings-providers") => providers_fixture(name)
+            .map(|model| Component::Settings(Box::new(model), "", Some(SectionId::Providers))),
         "project-renaming" => Some(Component::Renaming(
             Box::new(WorkspaceModel::fixture_with_projects()),
             Target::Project(ProjectId::new(2)),
@@ -161,6 +170,133 @@ fn settings_fixture(component: &str) -> Option<SettingsModel> {
             Some(model)
         }
         "settings-disconnected" => {
+            let mut model = SettingsModel::default();
+            model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
+            Some(model)
+        }
+        _ => None,
+    }
+}
+
+/// A settings window model for the Providers section: Claude's path, and
+/// its setup as the daemon would have checked it.
+fn providers_fixture(component: &str) -> Option<SettingsModel> {
+    use oneiric_protocol::providers::{
+        WireFoundBy, WireMissing, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
+    };
+    use oneiric_protocol::usage::WireProvider;
+
+    let status = |program, sign_in| WireProviderStatus {
+        provider: WireProvider::Claude,
+        checking: false,
+        checked_at_ms: Some(1),
+        program,
+        sign_in,
+    };
+    let found = |path: &str, found_by, version| WireProgram::Found {
+        path: path.into(),
+        found_by,
+        version,
+    };
+    let installed = r"C:\Users\eryk\.local\bin\claude.exe";
+    let tested = || WireVersion::Tested {
+        version: "2.1.352".into(),
+    };
+    let pro = || WireSignIn::Plan {
+        plan: "Claude Pro".into(),
+    };
+    let model =
+        |path: Option<&str>, status| SettingsModel::fixture_with_provider(path, Some(status));
+    match component {
+        "settings-providers" => Some(model(
+            None,
+            status(
+                found(installed, WireFoundBy::InstallFolder, tested()),
+                pro(),
+            ),
+        )),
+        "settings-providers-path" => {
+            let path = r"D:\tools\claude\claude.exe";
+            Some(model(
+                Some(path),
+                status(
+                    found(path, WireFoundBy::Setting, tested()),
+                    WireSignIn::Platform {
+                        id: "bedrock".into(),
+                        label: "Amazon Bedrock".into(),
+                    },
+                ),
+            ))
+        }
+        "settings-providers-newer" => Some(model(
+            None,
+            status(
+                found(
+                    installed,
+                    WireFoundBy::Path,
+                    WireVersion::Newer {
+                        version: "2.2.0".into(),
+                        newest_tested: "2.1.352".into(),
+                    },
+                ),
+                WireSignIn::Plan {
+                    plan: "Claude Max".into(),
+                },
+            ),
+        )),
+        "settings-providers-too-old" => Some(model(
+            None,
+            status(
+                found(
+                    installed,
+                    WireFoundBy::InstallFolder,
+                    WireVersion::TooOld {
+                        version: "2.0.14".into(),
+                        oldest_tested: "2.1.352".into(),
+                    },
+                ),
+                WireSignIn::Unknown,
+            ),
+        )),
+        "settings-providers-not-found" => {
+            let path = r"D:\tools\claude.exe";
+            Some(model(
+                Some(path),
+                status(
+                    WireProgram::Missing {
+                        reason: WireMissing::NotAtPath,
+                        path: Some(path.into()),
+                    },
+                    WireSignIn::Unknown,
+                ),
+            ))
+        }
+        "settings-providers-launcher" => Some(model(
+            None,
+            status(
+                WireProgram::Missing {
+                    reason: WireMissing::Launcher,
+                    path: Some(r"C:\Users\eryk\AppData\Roaming\npm\claude.cmd".into()),
+                },
+                WireSignIn::Unknown,
+            ),
+        )),
+        "settings-providers-no-plan" => Some(model(
+            None,
+            status(
+                found(installed, WireFoundBy::InstallFolder, tested()),
+                WireSignIn::NoPlan,
+            ),
+        )),
+        "settings-providers-checking" => {
+            let mut checking = status(
+                found(installed, WireFoundBy::InstallFolder, tested()),
+                pro(),
+            );
+            checking.checking = true;
+            Some(model(None, checking))
+        }
+        "settings-providers-disconnected" => {
             let mut model = SettingsModel::default();
             model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
             Some(model)

@@ -309,6 +309,10 @@ impl AppView {
             Update::Usage(usage) => self
                 .workspace
                 .update(cx, |view, cx| view.set_usage(usage, cx)),
+            Update::ProviderStatus(status) => self.settings.update(cx, |model, cx| {
+                model.show_provider(status);
+                cx.notify();
+            }),
         }
     }
 
@@ -356,6 +360,13 @@ impl AppView {
                 }
             }
             SettingsEvent::Change(SettingsChange::Theme(theme)) => self.choose_theme(*theme, cx),
+            SettingsEvent::Change(SettingsChange::CheckProviders) => {
+                // A stopped connection thread is already reported as
+                // disconnected, which the card says.
+                if let Err(reason) = self.commands.check_providers() {
+                    tracing::debug!(reason, "check again not sent");
+                }
+            }
             SettingsEvent::Close => self.close_settings(cx),
         }
     }

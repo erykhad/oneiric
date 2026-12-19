@@ -12,6 +12,10 @@
 //! be come from the settings schema ([`definitions`]); the window only
 //! arranges settings into sections.
 //!
+//! The Providers section also shows each provider's setup as the daemon
+//! checked it ([`providers`]), above the provider's settings, and asks the
+//! daemon to check again.
+//!
 //! The window also shows this app's client preferences, which are not
 //! settings (ADR 0006: appearance belongs to the client): today the theme.
 //! One takes effect as it is chosen. The model does not hold their values:
@@ -19,11 +23,16 @@
 //! or changes them, so each lives in one place. Each one's row, choices and
 //! reset are its [`ClientPreference`] variant's.
 
+use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{
     LogLevel, SettingDefinition, SettingOverride, SettingStatus, Settings, definitions,
 };
 
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, ThemeId, Tone};
+
+pub mod providers;
+
+use providers::{PROVIDERS, ProviderCard};
 
 pub use oneiric_protocol::settings::Scope;
 
@@ -47,6 +56,9 @@ pub enum SettingsChange {
     /// Apply this theme and keep it, a client preference; how keeping it
     /// went comes back through [`SettingsModel::theme_saved`].
     Theme(ThemeId),
+    /// Ask the daemon to check every provider's setup again; the result
+    /// comes back as provider statuses ([`SettingsModel::show_provider`]).
+    CheckProviders,
 }
 
 /// One change to send: set a setting, or reset it to its default.
@@ -65,6 +77,7 @@ pub struct SettingWrite {
 pub enum SectionId {
     /// The window opens on it.
     #[default]
+    Providers,
     Logging,
     Appearance,
 }
@@ -73,6 +86,7 @@ impl SectionId {
     /// As selectors and automation name it.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Providers => "providers",
             Self::Logging => "logging",
             Self::Appearance => "appearance",
         }
@@ -95,6 +109,13 @@ pub struct SectionDef {
 /// client preference belongs to exactly one.
 pub const SECTIONS: &[SectionDef] = &[
     SectionDef {
+        id: SectionId::Providers,
+        label: "Providers",
+        intro: "The coding agents oneiricd runs on this machine: each one’s own program, signed \
+                in on its own.",
+        keys: &["providers.claude.path"],
+    },
+    SectionDef {
         id: SectionId::Logging,
         label: "Logging",
         intro: "How much oneiricd records about what it does.",
@@ -107,6 +128,10 @@ pub const SECTIONS: &[SectionDef] = &[
         keys: &[THEME_KEY],
     },
 ];
+
+/// The settings that name a program on the daemon's machine: shown as a
+/// path, chosen with the system's file dialog.
+pub const PATH_SETTINGS: &[&str] = &["providers.claude.path"];
 
 /// The theme's key: the client preference the Appearance section shows.
 pub const THEME_KEY: &str = "theme";
@@ -284,6 +309,8 @@ pub enum RowControl {
     /// One of the bundled themes, in [`ThemeId::ALL`] order, each shown in
     /// its own colours.
     Theme(Vec<ThemeOption>),
+    /// A program's path, chosen with a file dialog; `None` while unset.
+    Path(Option<String>),
 }
 
 /// What the window's content shows.
@@ -296,6 +323,8 @@ pub struct Page {
     pub problems: Vec<String>,
     /// Why the last change of this page's rows did not go through.
     pub notice: Option<String>,
+    /// The providers' setup, above the rows (the Providers section only).
+    pub providers: Vec<ProviderCard>,
     pub rows: Vec<Row>,
 }
 
@@ -324,6 +353,9 @@ pub struct SettingsModel {
     notice: Option<String>,
     /// Why the last theme chosen could not be kept, until one is.
     theme_notice: Option<String>,
+    /// Each provider's setup, as the daemon last sent it on this
+    /// connection.
+    providers: Vec<WireProviderStatus>,
     next_submission: u64,
 }
 
@@ -336,6 +368,7 @@ impl Default for SettingsModel {
             pending: None,
             notice: None,
             theme_notice: None,
+            providers: Vec::new(),
             next_submission: 1,
         }
     }
@@ -351,6 +384,7 @@ impl SettingsModel {
         if status != ConnectionStatus::Connected {
             self.shown = None;
             self.pending = None;
+            self.providers.clear();
         }
         self.status = status;
     }
@@ -372,6 +406,42 @@ impl SettingsModel {
             status,
             problems,
         });
+    }
+
+    /// A provider's setup, as the daemon sent it: it replaces what was
+    /// known of that provider.
+    pub fn show_provider(&mut self, status: WireProviderStatus) {
+        match self
+            .providers
+            .iter_mut()
+            .find(|known| known.provider == status.provider)
+        {
+            Some(known) => *known = status,
+            None => self.providers.push(status),
+        }
+    }
+
+    /// The change that asks the daemon to check the providers again;
+    /// `None` while it cannot be asked (not connected) or a check runs.
+    pub fn check_providers(&self) -> Option<SettingsChange> {
+        let connected = self.status == ConnectionStatus::Connected;
+        let checking = self.providers.iter().any(|status| status.checking);
+        (connected && !checking).then_some(SettingsChange::CheckProviders)
+    }
+
+    /// The cards of the Providers section.
+    fn provider_cards(&self) -> Vec<ProviderCard> {
+        let connected = self.status == ConnectionStatus::Connected;
+        PROVIDERS
+            .iter()
+            .map(|provider| {
+                let status = self
+                    .providers
+                    .iter()
+                    .find(|status| status.provider == *provider);
+                providers::card(*provider, status, connected)
+            })
+            .collect()
     }
 
     /// How keeping the last theme chosen went: a failure is said on the
@@ -471,7 +541,11 @@ impl SettingsModel {
                 .iter()
                 .filter_map(|key| self.row(key, None, current))
                 .collect();
-            return self.page_of(section.label.to_owned(), section.intro.to_owned(), rows);
+            let mut page = self.page_of(section.label.to_owned(), section.intro.to_owned(), rows);
+            if section.id == SectionId::Providers {
+                page.providers = self.provider_cards();
+            }
+            return page;
         }
         let rows: Vec<Row> = SECTIONS
             .iter()
@@ -528,6 +602,7 @@ impl SettingsModel {
             intro,
             problems,
             notice: (!notices.is_empty()).then(|| notices.join("\n")),
+            providers: Vec::new(),
             rows,
         }
     }
@@ -545,16 +620,20 @@ impl SettingsModel {
         }
         let def = self.definition(key).cloned()?;
         let value = self.value_of(key).and_then(|value| value.as_str());
-        let control = RowControl::Choice(
-            def.choices
-                .iter()
-                .map(|choice| ChoiceOption {
-                    value: choice.clone(),
-                    label: label(choice),
-                    selected: value == Some(choice.as_str()),
-                })
-                .collect(),
-        );
+        let control = if PATH_SETTINGS.contains(&key) {
+            RowControl::Path(value.map(str::to_owned))
+        } else {
+            RowControl::Choice(
+                def.choices
+                    .iter()
+                    .map(|choice| ChoiceOption {
+                        value: choice.clone(),
+                        label: label(choice),
+                        selected: value == Some(choice.as_str()),
+                    })
+                    .collect(),
+            )
+        };
         let status = self.status_of(key);
         Some(Row {
             key: def.key,
@@ -664,6 +743,35 @@ impl SettingsModel {
         model.show(settings, "v1".into(), vec![level_status], file_problems);
         model
     }
+
+    /// [`Self::fixture`] at the default level, with Claude's path set to
+    /// `path` (in the file, when given) and its setup as `status` has it;
+    /// for the gallery and tests.
+    pub fn fixture_with_provider(path: Option<&str>, status: Option<WireProviderStatus>) -> Self {
+        let mut model = Self::default();
+        model.set_status(ConnectionStatus::Connected);
+        let mut settings = Settings::default();
+        settings.providers.claude.path = path.map(str::to_owned);
+        let status_of = |key: &str, set_in_file: bool| SettingStatus {
+            key: key.to_owned(),
+            set_in_file,
+            problems: Vec::new(),
+            overridden_by: None,
+        };
+        model.show(
+            settings,
+            "v1".into(),
+            vec![
+                status_of("log.level", false),
+                status_of("providers.claude.path", path.is_some()),
+            ],
+            Vec::new(),
+        );
+        if let Some(status) = status {
+            model.show_provider(status);
+        }
+        model
+    }
 }
 
 /// What the page says about a write's `outcome`: nothing if it went
@@ -697,14 +805,14 @@ mod tests {
     fn options(row: &Row) -> Vec<ChoiceOption> {
         match row.control.clone() {
             RowControl::Choice(options) => options,
-            RowControl::Theme(_) => panic!("{} is no choice", row.key),
+            RowControl::Theme(_) | RowControl::Path(_) => panic!("{} is no choice", row.key),
         }
     }
 
     fn themes(row: &Row) -> Vec<ThemeOption> {
         match row.control.clone() {
             RowControl::Theme(options) => options,
-            RowControl::Choice(_) => panic!("{} is no theme", row.key),
+            RowControl::Choice(_) | RowControl::Path(_) => panic!("{} is no theme", row.key),
         }
     }
 
@@ -740,6 +848,7 @@ mod tests {
         match change {
             SettingsChange::Write { id, write } => (id, write),
             SettingsChange::Theme(theme) => panic!("a theme change: {theme:?}"),
+            SettingsChange::CheckProviders => panic!("a check of the providers"),
         }
     }
 
@@ -1115,12 +1224,134 @@ mod tests {
     /// any of them; it opens on the first.
     #[test]
     fn every_section_id_has_one_section() {
-        for id in [SectionId::Logging, SectionId::Appearance] {
+        for id in [
+            SectionId::Providers,
+            SectionId::Logging,
+            SectionId::Appearance,
+        ] {
             let count = SECTIONS.iter().filter(|section| section.id == id).count();
             assert_eq!(count, 1, "{id:?}");
         }
         assert_eq!(SECTIONS[0].id, SectionId::default());
         let model = SettingsModel::fixture(LogLevel::Info);
         assert_eq!(page(&model, SectionId::Appearance, "").title, "Appearance");
+    }
+
+    fn claude(checking: bool, plan: &str) -> WireProviderStatus {
+        use oneiric_protocol::providers::{WireFoundBy, WireProgram, WireSignIn, WireVersion};
+        WireProviderStatus {
+            provider: oneiric_protocol::usage::WireProvider::Claude,
+            checking,
+            checked_at_ms: Some(1),
+            program: WireProgram::Found {
+                path: "C:/bin/claude.exe".into(),
+                found_by: WireFoundBy::Path,
+                version: WireVersion::Tested {
+                    version: "2.1.352".into(),
+                },
+            },
+            sign_in: WireSignIn::Plan { plan: plan.into() },
+        }
+    }
+
+    const CLAUDE_PATH: &str = "providers.claude.path";
+
+    fn path_row(model: &SettingsModel) -> Row {
+        page(model, SectionId::Providers, "")
+            .rows
+            .into_iter()
+            .find(|row| row.key == CLAUDE_PATH)
+            .unwrap()
+    }
+
+    #[test]
+    fn the_window_opens_on_the_providers() {
+        assert_eq!(SectionId::default(), SectionId::Providers);
+        let model = SettingsModel::fixture_with_provider(None, Some(claude(false, "Claude Pro")));
+        let page = page(&model, SectionId::default(), "");
+        assert_eq!(page.title, "Providers");
+        assert_eq!(page.providers.len(), 1);
+        assert_eq!(page.providers[0].headline, "Ready · Claude Pro");
+        assert_eq!(page.rows.len(), 1);
+    }
+
+    #[test]
+    fn claudes_path_is_a_path_unset_until_the_file_sets_it() {
+        let unset = SettingsModel::fixture_with_provider(None, None);
+        let row = path_row(&unset);
+        assert_eq!(row.control, RowControl::Path(None));
+        assert_eq!(row.title, "Claude path");
+        assert_eq!(row.scope, RowScope::Machine);
+        assert!(!row.modified);
+
+        let set = SettingsModel::fixture_with_provider(Some("D:/tools/claude.exe"), None);
+        let row = path_row(&set);
+        assert_eq!(
+            row.control,
+            RowControl::Path(Some("D:/tools/claude.exe".into()))
+        );
+        assert!(row.modified);
+    }
+
+    #[test]
+    fn choosing_a_path_writes_it_and_reset_looks_for_claude_again() {
+        let mut model = SettingsModel::fixture_with_provider(Some("D:/old/claude.exe"), None);
+        let current = ClientPreferences::default();
+        let Some(SettingsChange::Write { id, write }) =
+            model.choose(CLAUDE_PATH, "C:/new/claude.exe", current)
+        else {
+            panic!("expected a write");
+        };
+        assert_eq!(write.key, CLAUDE_PATH);
+        assert_eq!(write.value, Some("C:/new/claude.exe".into()));
+        assert_eq!(write.expected_version, "v1");
+        model.write_outcome(id, CommandOutcome::Accepted);
+        let Some(SettingsChange::Write { write, .. }) = model.reset(CLAUDE_PATH, current) else {
+            panic!("expected a reset");
+        };
+        assert_eq!(write.value, None);
+        // The path already set sends nothing.
+        let mut same = SettingsModel::fixture_with_provider(Some("D:/old/claude.exe"), None);
+        assert_eq!(same.choose(CLAUDE_PATH, "D:/old/claude.exe", current), None);
+    }
+
+    #[test]
+    fn a_provider_status_replaces_the_last_and_goes_with_the_connection() {
+        let mut model =
+            SettingsModel::fixture_with_provider(None, Some(claude(false, "Claude Pro")));
+        model.show_provider(claude(false, "Claude Max"));
+        let cards = page(&model, SectionId::Providers, "").providers;
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].headline, "Ready · Claude Max");
+
+        model.set_status(ConnectionStatus::Disconnected("gone".into()));
+        let cards = page(&model, SectionId::Providers, "").providers;
+        assert_eq!(cards[0].headline, "Not connected");
+    }
+
+    #[test]
+    fn checking_again_is_asked_for_only_when_it_can_be() {
+        let mut model =
+            SettingsModel::fixture_with_provider(None, Some(claude(false, "Claude Pro")));
+        assert_eq!(
+            model.check_providers(),
+            Some(SettingsChange::CheckProviders)
+        );
+        model.show_provider(claude(true, "Claude Pro"));
+        assert_eq!(model.check_providers(), None);
+        model.show_provider(claude(false, "Claude Pro"));
+        model.set_status(ConnectionStatus::Connecting);
+        assert_eq!(model.check_providers(), None);
+    }
+
+    #[test]
+    fn provider_cards_are_on_the_providers_page_alone() {
+        let model = SettingsModel::fixture_with_provider(None, Some(claude(false, "Claude Pro")));
+        assert!(page(&model, SectionId::Logging, "").providers.is_empty());
+        let search = page(&model, SectionId::Providers, "claude");
+        assert!(search.providers.is_empty());
+        assert_eq!(search.rows.len(), 1);
+        assert_eq!(search.rows[0].key, CLAUDE_PATH);
+        assert_eq!(search.rows[0].section, Some("Providers"));
     }
 }

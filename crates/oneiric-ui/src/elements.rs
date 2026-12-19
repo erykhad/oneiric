@@ -155,6 +155,21 @@ pub mod selector {
     pub fn settings_reset(key: &str) -> String {
         format!("settings-reset-{key}")
     }
+
+    /// The Change… button of the path setting at dotted `key`.
+    pub fn settings_change(key: &str) -> String {
+        format!("settings-change-{key}")
+    }
+
+    /// The card of a provider (`claude`) in the Providers section.
+    pub fn settings_provider(id: &str) -> String {
+        format!("settings-provider-{id}")
+    }
+
+    /// A provider's Check again button.
+    pub fn settings_provider_check(id: &str) -> String {
+        format!("settings-provider-check-{id}")
+    }
 }
 
 /// What an element is known by: its selector (also its accessibility id),

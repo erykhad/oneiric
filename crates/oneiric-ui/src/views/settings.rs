@@ -11,23 +11,25 @@
 
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
-    KeyBinding, ParentElement, Pixels, Render, Role, SharedString, Size, Styled, Subscription,
-    Window, WindowControlArea, actions, div, prelude::*, px,
+    KeyBinding, ParentElement, PathPromptOptions, Pixels, Render, Role, SharedString, Size, Styled,
+    Subscription, Window, WindowControlArea, actions, div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Icon, Sizable as _};
 
-use crate::components::{TRAFFIC_LIGHTS, WindowCaptions};
+use crate::components::{AgentMark, TRAFFIC_LIGHTS, WindowCaptions};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
     ActiveColors as _, BarHeight, ControlSize, HEADING_WEIGHT, IconSize, OneiricColors, Radius,
     RowHeight, StyledTypography as _, TextSize, active_theme, colors_of,
 };
+use crate::view_model::settings::providers::ProviderCard;
 use crate::view_model::settings::{
     ChoiceOption, ClientPreferences, Page, Row, RowControl, SectionId, SectionItem, SettingsChange,
     SettingsModel, ThemeOption,
 };
-use crate::view_model::{CommandOutcome, SubmissionId};
+use crate::view_model::{AgentKind, CommandOutcome, SubmissionId};
+use oneiric_protocol::usage::WireProvider;
 
 /// What the settings window asks of its owner, which sends changes to the
 /// daemon, applies and keeps the theme, and closes the window.
@@ -76,6 +78,9 @@ pub const SETTINGS_WINDOW_MIN: Size<Pixels> = Size {
 };
 
 const SEARCH_PLACEHOLDER: &str = "Search settings";
+/// The Change… button's label, and the file dialog's button.
+const CHANGE_LABEL: &str = "Change…";
+const CHOOSE_PROGRAM: &str = "Choose";
 const CHECK_ICON: &str = "icons/check.svg";
 /// The theme cards' columns, and the height of the window each draws.
 const THEME_COLUMNS: u16 = 3;
@@ -149,6 +154,39 @@ impl SettingsView {
             model.choose(key, value, current)
         });
         if let Some(change) = change {
+            cx.emit(SettingsEvent::Change(change));
+        }
+    }
+
+    /// Pick a program with the platform's dialog and set the path setting
+    /// at `key` to it. The program is on this machine, which is the
+    /// daemon's while the daemon serves loopback only.
+    fn pick_path(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(CHOOSE_PROGRAM.into()),
+        });
+        let key = key.to_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(path) = paths
+                .first()
+                .map(|path| path.to_string_lossy().into_owned())
+            else {
+                return;
+            };
+            // The window may be gone by the time the dialog closes.
+            let _ = this.update(cx, |this, cx| this.choose(&key, &path, cx));
+        })
+        .detach();
+    }
+
+    fn check_providers(&mut self, cx: &mut Context<Self>) {
+        if let Some(change) = self.model.read(cx).check_providers() {
             cx.emit(SettingsEvent::Change(change));
         }
     }
@@ -305,6 +343,7 @@ impl SettingsView {
             intro,
             problems,
             notice,
+            providers,
             rows,
         } = model.page(self.section, query, client_preferences(cx));
         let header = div()
@@ -327,6 +366,10 @@ impl SettingsView {
         let rows: Vec<AnyElement> = rows
             .into_iter()
             .map(|row| self.row(row, colors, cx))
+            .collect();
+        let providers: Vec<AnyElement> = providers
+            .into_iter()
+            .map(|card| self.provider_card(card, colors, cx))
             .collect();
         div()
             .id("settings-content")
@@ -355,8 +398,75 @@ impl SettingsView {
                                 .tagged(Tag::new(selector::SETTINGS_NOTICE, Role::Status, notice)),
                         )
                     })
+                    .children(providers)
                     .children(rows),
             )
+            .into_any_element()
+    }
+
+    /// A provider's setup: its mark, name and where it stands, with Check
+    /// again, and the lines under it, as the model words them.
+    fn provider_card(
+        &self,
+        card: ProviderCard,
+        colors: &OneiricColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let check_label = if card.checking {
+            "Checking…"
+        } else {
+            "Check again"
+        };
+        let check = tinted_button(
+            selector::settings_provider_check(card.id),
+            check_label,
+            card.can_check,
+            cx.listener(|this, _, _, cx| this.check_providers(cx)),
+            colors,
+            cx,
+        );
+        let mark = match card.provider {
+            WireProvider::Claude => AgentMark::new(AgentKind::ClaudeCode),
+        };
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(mark)
+            .child(div().typography(TextSize::Ui, cx).child(card.name))
+            .child(dot(colors.tone(card.tone)))
+            .child(
+                div()
+                    .typography(TextSize::Ui, cx)
+                    .text_color(colors.tone(card.tone))
+                    .child(card.headline.clone())
+                    .tagged(Tag::new(
+                        selector::settings_provider(card.id),
+                        Role::Status,
+                        format!("{}: {}", card.name, card.headline),
+                    )),
+            )
+            .child(div().flex_1())
+            .child(check);
+        let lines = card.details.into_iter().map(|line| {
+            div()
+                .pl(IconSize::Small.px() + px(8.))
+                .typography(TextSize::Meta, cx)
+                .text_color(
+                    line.tone
+                        .map_or(colors.text_muted, |tone| colors.tone(tone)),
+                )
+                .child(line.text)
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .py_3p5()
+            .border_t_1()
+            .border_color(colors.border)
+            .child(header)
+            .children(lines)
             .into_any_element()
     }
 
@@ -369,6 +479,10 @@ impl SettingsView {
                 None,
             ),
             RowControl::Theme(options) => (None, Some(self.themes(&row.key, options, colors, cx))),
+            RowControl::Path(value) => (
+                Some(self.path(&row.key, value.as_deref(), row.enabled, colors, cx)),
+                None,
+            ),
         };
         let controls = div()
             .flex()
@@ -426,6 +540,57 @@ impl SettingsView {
             })
             .child("Reset")
             .tagged(Tag::new(selector, Role::Button, "Reset"))
+    }
+
+    /// A path setting's control: the path in a well (or that it is unset),
+    /// and Change…, which picks the program with the platform's dialog.
+    fn path(
+        &self,
+        key: &str,
+        value: Option<&str>,
+        enabled: bool,
+        colors: &OneiricColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let well = div()
+            .max_w(PATH_WELL_WIDTH)
+            .h(ControlSize::Field.height())
+            .px_2p5()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .rounded(Radius::Control.px())
+            .bg(colors.window_background)
+            .border_1()
+            .border_color(colors.border_variant)
+            .child(match value {
+                Some(path) => div()
+                    .truncate()
+                    .typography(TextSize::CodeSmall, cx)
+                    .text_color(colors.text)
+                    .child(path.to_owned()),
+                None => div()
+                    .truncate()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.text_muted)
+                    .child("Not set"),
+            });
+        let key_owned = key.to_owned();
+        let change = tinted_button(
+            selector::settings_change(key),
+            CHANGE_LABEL,
+            enabled,
+            cx.listener(move |this, _, window, cx| this.pick_path(&key_owned, window, cx)),
+            colors,
+            cx,
+        );
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(well)
+            .child(change)
+            .into_any_element()
     }
 
     /// A card per theme, each drawing a small window in its own colours.
@@ -736,6 +901,44 @@ fn client_preferences(cx: &App) -> ClientPreferences {
     ClientPreferences {
         theme: active_theme(cx),
     }
+}
+
+/// The widest a path well grows before it truncates.
+const PATH_WELL_WIDTH: Pixels = px(240.);
+
+/// A button on a tinted ground, as the design canvas draws Change… and
+/// Check again; muted and inert while `enabled` is false.
+fn tinted_button(
+    selector: String,
+    label: &'static str,
+    enabled: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    colors: &OneiricColors,
+    cx: &App,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(selector.clone()))
+        .flex_none()
+        .h(ControlSize::Field.height())
+        .px_2p5()
+        .flex()
+        .items_center()
+        .rounded(Radius::Control.px())
+        .bg(colors.element_background)
+        .typography(TextSize::Meta, cx)
+        .text_color(if enabled {
+            colors.text
+        } else {
+            colors.text_disabled
+        })
+        .when(enabled, |button| {
+            button
+                .cursor_pointer()
+                .hover(|style| style.bg(colors.element_selected))
+                .on_click(on_click)
+        })
+        .child(label)
+        .tagged(Tag::new(selector, Role::Button, label))
 }
 
 fn dot(color: Hsla) -> impl IntoElement {
