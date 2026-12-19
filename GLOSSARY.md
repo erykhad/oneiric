@@ -17,7 +17,9 @@
   place of the projects while the clock in its footer is on.
 - **Deleted**: a project or thread that is gone for good: no client shows
   it and its id is never used again. Deleting a project deletes its threads;
-  its folder stays.
+  its folder stays. A deleted thread's transcript stays in the event log,
+  where no client can reach it, until ADR 0007's purge exists (decided,
+  ADR 0011).
 - **Turn**: one prompt to a provider and everything it produces until it
   ends. A thread runs one at a time, numbered from 1; a message starts
   one, and the provider can start one itself (going on with a background
