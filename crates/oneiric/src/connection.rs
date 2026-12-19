@@ -4,7 +4,8 @@
 //! project and thread rows and settings the daemon sends, and what became
 //! of each command and setting write) and sends what the UI hands to
 //! [`CommandSender`], selecting over both. Every connection watches the
-//! daemon's settings, so they arrive after each (re)connect and on change.
+//! daemon's settings and the plan usage, so they arrive after each
+//! (re)connect and on change.
 //! It reconnects every second, resuming from the last change it saw. A
 //! daemon that does not complete the handshake within [`CONNECT_TIMEOUT`]
 //! counts as a failed connection attempt.
@@ -26,6 +27,7 @@ use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_protocol::settings::{SettingStatus, Settings};
+use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
     ProjectId, ServerMessage, ThreadId, WireCommand, WireMachine, WireProject, WireThread,
 };
@@ -42,7 +44,7 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What the connection thread tells the UI: one variant per fact.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Update {
     /// Connecting (again).
     Connecting,
@@ -81,6 +83,8 @@ pub enum Update {
     },
     /// What became of a setting write the UI handed over.
     SettingOutcome(SubmissionId, CommandOutcome),
+    /// A provider's plan usage, as the daemon now reports it.
+    Usage(WireUsage),
 }
 
 /// What the UI hands to the connection thread.
@@ -232,8 +236,8 @@ async fn run(
     }
 }
 
-/// Watch the settings, then stream messages and send commands until the
-/// connection fails.
+/// Watch the settings and the plan usage, then stream messages and send
+/// commands until the connection fails.
 async fn serve(
     mut client: Client<Origin>,
     resume: &mut Resume,
@@ -241,6 +245,9 @@ async fn serve(
     updates: &UnboundedSender<Update>,
 ) -> Stop {
     if let Err(err) = client.watch_settings().await {
+        return Stop::Lost(err.to_string());
+    }
+    if let Err(err) = client.watch_usage().await {
         return Stop::Lost(err.to_string());
     }
     let stop = loop {
@@ -273,6 +280,7 @@ async fn serve(
                         status,
                         problems,
                     })) => Update::Settings { settings, version, status, problems },
+                    Ok(Incoming::Message(ServerMessage::Usage(usage))) => Update::Usage(usage),
                     // The daemon is about to close the connection.
                     Ok(Incoming::Message(ServerMessage::Error { message })) => break Stop::Lost(message),
                     // Nothing else is sent once connected.

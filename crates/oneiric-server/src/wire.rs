@@ -1,15 +1,18 @@
 //! The one place domain types meet wire types: commands arrive as
 //! [`WireCommand`], and what clients show leaves as [`WireProject`] and
-//! [`WireThread`] rows and settings with their problems. The protocol crate
-//! knows nothing of the domain, and the domain nothing of the protocol.
+//! [`WireThread`] rows, settings with their problems, and the plan usage.
+//! The protocol crate knows nothing of the domain, and the domain nothing
+//! of the protocol.
 
 use oneiric_core::{Command, Event, Project, ProjectId, Thread, ThreadId, ThreadStatus};
 use oneiric_engine::{Change, CommittedEvent};
 use oneiric_protocol::settings::{SettingOverride, SettingStatus};
+use oneiric_protocol::usage::{WireProvider, WireUsage, WireUsageStatus, WireUsageWindow};
 use oneiric_protocol::{
     self as protocol, ServerMessage, WireCommand, WireMachine, WireProject, WireThread,
     WireThreadStatus,
 };
+use oneiric_provider_claude::{PlanWindow, UsageReport, WindowStatus};
 use oneiric_settings::Loaded;
 
 pub(crate) fn command(command: WireCommand) -> Command {
@@ -170,6 +173,29 @@ pub(crate) fn settings(loaded: &Loaded, overrides: &[(String, SettingOverride)])
     }
 }
 
+/// Claude's plan usage as last read, as it is: the provider worked out the
+/// windows, their names, order and status.
+pub(crate) fn usage(report: &UsageReport) -> ServerMessage {
+    let window = |window: &PlanWindow| WireUsageWindow {
+        id: window.id.clone(),
+        label: window.label.clone(),
+        used_percent: window.used_percent,
+        resets_at_ms: window.resets_at_ms,
+        status: match window.status {
+            WindowStatus::Allowed => WireUsageStatus::Allowed,
+            WindowStatus::Limited => WireUsageStatus::Limited,
+        },
+    };
+    ServerMessage::Usage(WireUsage {
+        provider: WireProvider::Claude,
+        available: report.usage.available,
+        plan: report.usage.plan.clone(),
+        windows: report.usage.windows.iter().map(window).collect(),
+        checked_at_ms: report.checked_at_ms,
+        stale: report.stale,
+    })
+}
+
 /// The machine this daemon runs on and its user, as `welcome` names them.
 /// Read once: neither changes while the daemon runs.
 pub(crate) fn machine() -> WireMachine {
@@ -195,8 +221,53 @@ fn first_named<E, const N: usize>(names: [Result<String, E>; N]) -> String {
 #[cfg(test)]
 mod tests {
     use oneiric_core::{ProjectRoot, Timestamp};
+    use oneiric_provider_claude::PlanUsage;
 
     use super::*;
+
+    #[test]
+    fn usage_goes_out_as_the_provider_worked_it_out() {
+        let window = |id: &str, percent: f32, status| PlanWindow {
+            id: id.into(),
+            label: format!("{id} label"),
+            used_percent: percent,
+            resets_at_ms: Some(5),
+            status,
+        };
+        let report = UsageReport {
+            usage: PlanUsage {
+                available: true,
+                plan: Some("Claude Max".into()),
+                windows: vec![
+                    window("seven_day", 100., WindowStatus::Limited),
+                    window("Fable", 3., WindowStatus::Allowed),
+                ],
+            },
+            checked_at_ms: 9,
+            stale: true,
+        };
+        let wire_window = |id: &str, percent: f32, status| WireUsageWindow {
+            id: id.into(),
+            label: format!("{id} label"),
+            used_percent: percent,
+            resets_at_ms: Some(5),
+            status,
+        };
+        assert_eq!(
+            usage(&report),
+            ServerMessage::Usage(WireUsage {
+                provider: WireProvider::Claude,
+                available: true,
+                plan: Some("Claude Max".into()),
+                windows: vec![
+                    wire_window("seven_day", 100., WireUsageStatus::Limited),
+                    wire_window("Fable", 3., WireUsageStatus::Allowed),
+                ],
+                checked_at_ms: 9,
+                stale: true,
+            })
+        );
+    }
 
     #[test]
     fn a_machine_is_named_by_the_first_name_the_system_tells() {
