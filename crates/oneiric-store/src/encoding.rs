@@ -19,6 +19,10 @@ use oneiric_core::{
 };
 use serde::{Deserialize, Serialize};
 
+mod transcript;
+
+use transcript::StoredItem;
+
 /// An event as stored in the `payload` column.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -145,6 +149,12 @@ enum Stored {
     QueuedMessageSent {
         thread_id: u64,
         message_id: u64,
+    },
+    /// Schema 8.
+    TranscriptRecorded {
+        thread_id: u64,
+        turn: u64,
+        item: StoredItem,
     },
     TurnEnded {
         thread_id: u64,
@@ -464,6 +474,15 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             thread_id: thread_id.get(),
             message_id: *message_id,
         },
+        Event::TranscriptRecorded {
+            thread_id,
+            turn,
+            item,
+        } => Stored::TranscriptRecorded {
+            thread_id: thread_id.get(),
+            turn: *turn,
+            item: item.into(),
+        },
         Event::TurnEnded {
             thread_id,
             turn,
@@ -659,6 +678,15 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             thread_id: ThreadId::new(thread_id),
             message_id,
         },
+        Stored::TranscriptRecorded {
+            thread_id,
+            turn,
+            item,
+        } => Event::TranscriptRecorded {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+            item: item.into(),
+        },
         Stored::TurnEnded {
             thread_id,
             turn,
@@ -787,6 +815,10 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oneiric_core::{
+        FileChange, ItemKind, TaskEnded, TaskStarted, TaskStatus, ToolCall, ToolKind, ToolStatus,
+        TranscriptItem,
+    };
 
     /// Every event variant and exactly the JSON it is stored as. A failure
     /// here means existing databases would no longer read.
@@ -1051,6 +1083,102 @@ mod tests {
                 r#"{"type":"turn_ended","thread_id":3,"turn":1,"outcome":{"kind":"completed"},"reply":"hello","usage":{"input_tokens":2,"output_tokens":4,"cache_creation_input_tokens":19223,"cache_read_input_tokens":7,"cost_micro_usd":3847},"ended_at":3000}"#,
             ),
             (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    item: TranscriptItem {
+                        parent: None,
+                        kind: ItemKind::Text {
+                            text: "Done.".into(),
+                        },
+                    },
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"kind":"text","text":"Done."}}"#,
+            ),
+            (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    item: TranscriptItem {
+                        parent: None,
+                        kind: ItemKind::Thinking {
+                            text: None,
+                            duration_ms: Some(8_000),
+                        },
+                    },
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"kind":"thinking","duration_ms":8000}}"#,
+            ),
+            (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    item: TranscriptItem {
+                        parent: None,
+                        kind: ItemKind::ToolCall(ToolCall {
+                            id: "toolu_1".into(),
+                            tool: "Edit".into(),
+                            kind: ToolKind::Edit,
+                            target: "src/lib.rs".into(),
+                            change: Some(FileChange {
+                                removed: "a".into(),
+                                added: "b\nc".into(),
+                                lines_removed: 1,
+                                lines_added: 2,
+                            }),
+                        }),
+                    },
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"kind":"tool_call","id":"toolu_1","tool":"Edit","tool_kind":"edit","target":"src/lib.rs","change":{"removed":"a","added":"b\nc","lines_removed":1,"lines_added":2}}}"#,
+            ),
+            (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    item: TranscriptItem {
+                        parent: Some("toolu_0".into()),
+                        kind: ItemKind::ToolResult {
+                            id: "toolu_1".into(),
+                            status: ToolStatus::Denied,
+                            output: Some("declined".into()),
+                        },
+                    },
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"parent":"toolu_0","kind":"tool_result","id":"toolu_1","status":"denied","output":"declined"}}"#,
+            ),
+            (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    item: TranscriptItem {
+                        parent: None,
+                        kind: ItemKind::TaskStarted(TaskStarted {
+                            task_id: "k1".into(),
+                            tool_id: Some("toolu_0".into()),
+                            description: "Count files".into(),
+                            agent: true,
+                            background: true,
+                        }),
+                    },
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"kind":"task_started","task_id":"k1","tool_id":"toolu_0","description":"Count files","agent":true,"background":true}}"#,
+            ),
+            (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    item: TranscriptItem {
+                        parent: None,
+                        kind: ItemKind::TaskEnded(TaskEnded {
+                            task_id: "k1".into(),
+                            status: TaskStatus::Stopped,
+                            summary: None,
+                        }),
+                    },
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"kind":"task_ended","task_id":"k1","status":"stopped"}}"#,
+            ),
+            (
                 Event::TurnEnded {
                     thread_id: ThreadId::new(3),
                     turn: 2,
@@ -1128,10 +1256,11 @@ mod tests {
                 | Event::QueueCleared { .. }
                 | Event::QueuedMessageSteered { .. }
                 | Event::QueuedMessageSent { .. }
+                | Event::TranscriptRecorded { .. }
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 34);
+        assert_eq!(pinned().len(), 40);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as

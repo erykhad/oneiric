@@ -1,0 +1,249 @@
+//! How a transcript item (`transcript_recorded`, schema 8) is stored. Its
+//! own types, mapped explicitly, for the same reason as the events'.
+
+use oneiric_core::{
+    FileChange, ItemKind, TaskEnded, TaskStarted, TaskStatus, ToolCall, ToolKind, ToolStatus,
+    TranscriptItem,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct StoredItem {
+    /// The subagent's tool call it belongs to; absent for the thread's own
+    /// conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<String>,
+    #[serde(flatten)]
+    kind: StoredKind,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum StoredKind {
+    Text {
+        text: String,
+    },
+    Thinking {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
+    ToolCall {
+        id: String,
+        tool: String,
+        tool_kind: StoredToolKind,
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change: Option<StoredChange>,
+    },
+    ToolResult {
+        id: String,
+        status: StoredToolStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
+    TaskStarted {
+        task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_id: Option<String>,
+        description: String,
+        agent: bool,
+        background: bool,
+    },
+    TaskEnded {
+        task_id: String,
+        status: StoredTaskStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredToolKind {
+    Read,
+    Edit,
+    Write,
+    Search,
+    Command,
+    Fetch,
+    Agent,
+    Plan,
+    Other,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredChange {
+    removed: String,
+    added: String,
+    lines_removed: u32,
+    lines_added: u32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredToolStatus {
+    Succeeded,
+    Failed,
+    Denied,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredTaskStatus {
+    Completed,
+    Stopped,
+    Failed,
+}
+
+impl From<&TranscriptItem> for StoredItem {
+    fn from(item: &TranscriptItem) -> Self {
+        let kind = match &item.kind {
+            ItemKind::Text { text } => StoredKind::Text { text: text.clone() },
+            ItemKind::Thinking { text, duration_ms } => StoredKind::Thinking {
+                text: text.clone(),
+                duration_ms: *duration_ms,
+            },
+            ItemKind::ToolCall(call) => StoredKind::ToolCall {
+                id: call.id.clone(),
+                tool: call.tool.clone(),
+                tool_kind: call.kind.into(),
+                target: call.target.clone(),
+                change: call.change.as_ref().map(|change| StoredChange {
+                    removed: change.removed.clone(),
+                    added: change.added.clone(),
+                    lines_removed: change.lines_removed,
+                    lines_added: change.lines_added,
+                }),
+            },
+            ItemKind::ToolResult { id, status, output } => StoredKind::ToolResult {
+                id: id.clone(),
+                status: (*status).into(),
+                output: output.clone(),
+            },
+            ItemKind::TaskStarted(started) => StoredKind::TaskStarted {
+                task_id: started.task_id.clone(),
+                tool_id: started.tool_id.clone(),
+                description: started.description.clone(),
+                agent: started.agent,
+                background: started.background,
+            },
+            ItemKind::TaskEnded(ended) => StoredKind::TaskEnded {
+                task_id: ended.task_id.clone(),
+                status: ended.status.into(),
+                summary: ended.summary.clone(),
+            },
+        };
+        Self {
+            parent: item.parent.clone(),
+            kind,
+        }
+    }
+}
+
+impl From<StoredItem> for TranscriptItem {
+    fn from(stored: StoredItem) -> Self {
+        let kind = match stored.kind {
+            StoredKind::Text { text } => ItemKind::Text { text },
+            StoredKind::Thinking { text, duration_ms } => ItemKind::Thinking { text, duration_ms },
+            StoredKind::ToolCall {
+                id,
+                tool,
+                tool_kind,
+                target,
+                change,
+            } => ItemKind::ToolCall(ToolCall {
+                id,
+                tool,
+                kind: tool_kind.into(),
+                target,
+                change: change.map(|change| FileChange {
+                    removed: change.removed,
+                    added: change.added,
+                    lines_removed: change.lines_removed,
+                    lines_added: change.lines_added,
+                }),
+            }),
+            StoredKind::ToolResult { id, status, output } => ItemKind::ToolResult {
+                id,
+                status: status.into(),
+                output,
+            },
+            StoredKind::TaskStarted {
+                task_id,
+                tool_id,
+                description,
+                agent,
+                background,
+            } => ItemKind::TaskStarted(TaskStarted {
+                task_id,
+                tool_id,
+                description,
+                agent,
+                background,
+            }),
+            StoredKind::TaskEnded {
+                task_id,
+                status,
+                summary,
+            } => ItemKind::TaskEnded(TaskEnded {
+                task_id,
+                status: status.into(),
+                summary,
+            }),
+        };
+        Self {
+            parent: stored.parent,
+            kind,
+        }
+    }
+}
+
+macro_rules! same_variants {
+    ($stored:ident, $domain:ident { $($variant:ident),* }) => {
+        impl From<$domain> for $stored {
+            fn from(value: $domain) -> Self {
+                match value { $($domain::$variant => Self::$variant),* }
+            }
+        }
+        impl From<$stored> for $domain {
+            fn from(value: $stored) -> Self {
+                match value { $($stored::$variant => Self::$variant),* }
+            }
+        }
+    };
+}
+
+same_variants!(
+    StoredToolKind,
+    ToolKind {
+        Read,
+        Edit,
+        Write,
+        Search,
+        Command,
+        Fetch,
+        Agent,
+        Plan,
+        Other
+    }
+);
+same_variants!(
+    StoredToolStatus,
+    ToolStatus {
+        Succeeded,
+        Failed,
+        Denied,
+        Stopped
+    }
+);
+same_variants!(
+    StoredTaskStatus,
+    TaskStatus {
+        Completed,
+        Stopped,
+        Failed
+    }
+);

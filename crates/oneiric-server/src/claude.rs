@@ -47,6 +47,8 @@ use serde_json::Map;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+use crate::transcript::{self, LiveStreaming, StreamingFeed};
+
 /// How long a thread's `claude` may be idle (no turn, no background task)
 /// before it is stopped. A person reading a reply and writing the next
 /// message is usually back within minutes, and the process holds a few
@@ -76,6 +78,8 @@ struct Inner {
     /// thread's `claude` starts with, read as each one starts.
     config: ConfigFeed,
     idle_after: Duration,
+    /// Where what a turn streams goes, to the connections watching it.
+    streaming: StreamingFeed,
     threads: Mutex<HashMap<ThreadId, Slot>>,
     next_process: AtomicU64,
 }
@@ -141,10 +145,19 @@ impl ClaudeExecutor {
                 launcher: Box::new(launcher),
                 config,
                 idle_after,
+                streaming: StreamingFeed::default(),
                 threads: Mutex::default(),
                 next_process: AtomicU64::new(1),
             }),
         }
+    }
+}
+
+impl ClaudeExecutor {
+    /// What threads' turns stream as they run, for the connections that
+    /// watch them.
+    pub fn streaming(&self) -> StreamingFeed {
+        self.inner.streaming.clone()
     }
 }
 
@@ -300,6 +313,8 @@ impl ClaudeExecutor {
             ctx,
             current: None,
             stop_wanted: None,
+            thinking_since: None,
+            streamed_at: None,
         };
         Box::pin(owner.own(messages, previous, options))
     }
@@ -364,7 +379,16 @@ struct Owner {
     /// turn running would stop nothing, and the next turn would be taken
     /// for interrupted).
     stop_wanted: Option<u64>,
+    /// When the thought streaming now began, to say how long it took.
+    thinking_since: Option<Instant>,
+    /// When what streams was last sent on, so it goes at most every
+    /// [`STREAMING_EVERY`].
+    streamed_at: Option<Instant>,
 }
+
+/// How often what a turn streams is sent on, at most: often enough to
+/// read as it is written, without a frame for every few characters.
+const STREAMING_EVERY: Duration = Duration::from_millis(50);
 
 impl Owner {
     /// Start the process, then run it until it stops. The result ends the
@@ -556,6 +580,9 @@ impl Owner {
             }
             RunEvent::TurnEnded(end) => {
                 self.stop_wanted = None;
+                // A thought cut short is not timed into the next one.
+                self.thinking_since = None;
+                self.streamed_at = None;
                 let Some(turn) = self.current.take() else {
                     tracing::warn!(thread = %thread_id, "claude ended a turn no one started");
                     return;
@@ -563,10 +590,53 @@ impl Owner {
                 ended(thread_id, turn, end)
             }
             RunEvent::Idle => return,
+            RunEvent::Streaming(streaming) => {
+                self.stream(streaming);
+                return;
+            }
+            RunEvent::Transcript(piece) => {
+                let thinking_ms = match piece.kind {
+                    oneiric_provider_claude::PieceKind::Thinking { .. } => {
+                        self.thinking_since.take().map(|since| {
+                            u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+                        })
+                    }
+                    _ => None,
+                };
+                Command::RecordTranscript {
+                    thread_id,
+                    turn: self.current,
+                    item: transcript::item(piece, thinking_ms),
+                }
+            }
         };
         if let Err(err) = self.ctx.report(command).await {
             tracing::warn!(thread = %thread_id, %err, "could not record what claude did");
         }
+    }
+
+    /// Send on what `claude` is writing for the running turn, at most
+    /// every [`STREAMING_EVERY`] (its end always), and note when a thought
+    /// began.
+    fn stream(&mut self, streaming: Option<oneiric_provider_claude::Streaming>) {
+        let Some(turn) = self.current else { return };
+        let now = Instant::now();
+        if streaming.as_ref().is_some_and(|s| s.thinking) && self.thinking_since.is_none() {
+            self.thinking_since = Some(now);
+        }
+        if streaming.is_some()
+            && self
+                .streamed_at
+                .is_some_and(|at| now.duration_since(at) < STREAMING_EVERY)
+        {
+            return;
+        }
+        self.streamed_at = streaming.is_some().then_some(now);
+        self.inner.streaming.send(LiveStreaming {
+            thread_id: self.thread_id,
+            turn,
+            streaming,
+        });
     }
 
     /// Record that `claude` asks to run a tool call; it waits for the

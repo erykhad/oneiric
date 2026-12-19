@@ -23,7 +23,10 @@
 //! [`PendingApproval`] until the user answers it ([`ApprovalDecision`]),
 //! and an [`Effect::AnswerApproval`] takes the answer to the provider. A
 //! message sent while a turn runs waits in the thread's queue
-//! ([`QueuedMessage`]) and is sent when the turn completes.
+//! ([`QueuedMessage`]) and is sent when the turn completes. What a turn
+//! shows (its replies, thoughts and tool calls) is recorded piece by
+//! piece ([`TranscriptItem`]) and folded per turn into what a client
+//! shows ([`TurnTranscript`]).
 
 mod approval;
 mod command;
@@ -33,6 +36,7 @@ mod event;
 mod ids;
 mod root;
 mod state;
+mod transcript;
 mod turn;
 
 pub use approval::{ApprovalDecision, ApprovalOutcome, ApprovalRequest, PendingApproval};
@@ -43,4 +47,9 @@ pub use event::{Event, Subject};
 pub use ids::{ProjectId, ThreadId, Timestamp};
 pub use root::ProjectRoot;
 pub use state::{Project, State, Thread};
+pub use transcript::{
+    Changed, Entry, FileChange, ItemKind, KnownTask, TaskEnded, TaskNames, TaskStarted, TaskStatus,
+    ToolCall, ToolKind, ToolStatus, TranscriptItem, TurnEnding, TurnTranscript, fold_turns,
+    turn_of,
+};
 pub use turn::{CurrentTurn, QueuedMessage, ThreadStatus, TurnOutcome, TurnUsage, WorkingFolder};

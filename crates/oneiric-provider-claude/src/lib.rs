@@ -27,7 +27,9 @@
 //!   supervised permission mode, taking user messages and turning what
 //!   `claude` writes into [`RunEvent`]s, the adapter's canonical events.
 //!   It holds each tool approval `claude` asks for until [`Run::answer`]
-//!   gives the user's answer. A [`Launcher`] starts one: the user's own
+//!   gives the user's answer, and reports what each turn shows: its
+//!   finished pieces ([`TranscriptPiece`]) and what streams meanwhile
+//!   ([`Streaming`]). A [`Launcher`] starts one: the user's own
 //!   `claude` ([`UsersClaude`]), or, behind `test-support`, a fake that
 //!   plays recordings (`testing::FakeClaude`). The daemon's executor
 //!   (in `oneiric-server`, the one crate that may reach the engine) drives
@@ -52,6 +54,7 @@ mod spawn;
 mod status;
 #[cfg(feature = "test-support")]
 pub mod testing;
+mod transcript;
 mod transport;
 mod usage;
 
@@ -87,5 +90,9 @@ pub use spawn::SessionOptions;
 pub use status::{
     ClaudeChecker, ClaudeStatus, Program, SignIn, StatusFeed, StatusOptions, StatusReport,
     StatusSource, check_claude, monitor_status, platform_label,
+};
+pub use transcript::{
+    Change, OUTPUT_LIMIT, PieceKind, Streaming, TaskOutcome, ToolKind, ToolOutcome, ToolUse,
+    TranscriptPiece,
 };
 pub use usage::{PlanUsage, PlanWindow, WindowStatus};

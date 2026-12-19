@@ -1,12 +1,13 @@
 //! The event log and its outbox: [`Store`] commits a decision's events and
 //! effects in one transaction, reads events back in order, folds them into
-//! the projection, and lists the effects not yet finished. Every SQL
+//! the projection, reads one thread's events backwards (its transcript),
+//! and lists the effects not yet finished. Every SQL
 //! statement that touches the log or the outbox is here.
 
 use std::fmt;
 use std::path::Path;
 
-use oneiric_core::{Decision, Effect, Event, State, Timestamp};
+use oneiric_core::{Decision, Effect, Event, State, Subject, ThreadId, Timestamp};
 use rusqlite::{Connection, Transaction, params};
 
 use crate::{SCHEMA_VERSION, StoreError, encoding};
@@ -63,7 +64,10 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE TABLE IF NOT EXISTS events (
     seq         INTEGER PRIMARY KEY AUTOINCREMENT,
     recorded_at INTEGER NOT NULL,
-    payload     TEXT    NOT NULL
+    payload     TEXT    NOT NULL,
+    -- The thread the event is about, or NULL (schema 8), so a thread's
+    -- transcript is read without the rest of the log.
+    thread_id   INTEGER
 );
 -- Effects committed and not yet finished (schema 2). A row is deleted in
 -- the transaction that commits the effect's result.
@@ -74,7 +78,11 @@ CREATE TABLE IF NOT EXISTS outbox (
 );
 ";
 
-const INSERT_EVENT: &str = "INSERT INTO events (recorded_at, payload) VALUES (?1, ?2)";
+const INSERT_EVENT: &str =
+    "INSERT INTO events (recorded_at, payload, thread_id) VALUES (?1, ?2, ?3)";
+
+/// Indexes events by thread; created once the column exists (schema 8).
+const THREAD_INDEX: &str = "CREATE INDEX IF NOT EXISTS events_by_thread ON events (thread_id, seq)";
 
 impl Store {
     /// Open or create the database at `path`.
@@ -99,6 +107,10 @@ impl Store {
             });
         }
         conn.execute_batch(SCHEMA)?;
+        if found < 8 {
+            add_thread_ids(&conn)?;
+        }
+        conn.execute_batch(THREAD_INDEX)?;
         if found < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -159,7 +171,7 @@ impl Store {
             let mut insert = tx.prepare_cached(INSERT_EVENT)?;
             for event in &decision.events {
                 let payload = encoding::encode(event).map_err(StoreError::Encode)?;
-                insert.execute(params![at, payload])?;
+                insert.execute(params![at, payload, thread_of(event)])?;
                 seqs.push(to_u64(tx.last_insert_rowid()));
             }
         }
@@ -209,8 +221,11 @@ impl Store {
     /// file) fails here rather than on the first command.
     pub fn probe_write(&mut self) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
-        tx.prepare_cached(INSERT_EVENT)?
-            .execute(params![0_i64, "{\"write_probe\":true}"])?;
+        tx.prepare_cached(INSERT_EVENT)?.execute(params![
+            0_i64,
+            "{\"write_probe\":true}",
+            None::<i64>
+        ])?;
         tx.rollback()?;
         Ok(())
     }
@@ -227,19 +242,42 @@ impl Store {
                 row.get::<_, String>(2)?,
             ))
         })?;
-        let mut out = Vec::new();
-        for row in rows {
+        rows.map(|row| {
             let (seq, recorded_at, payload) = row?;
-            let seq = to_u64(seq);
-            let event =
-                encoding::decode(&payload).map_err(|source| StoreError::Payload { seq, source })?;
-            out.push(StoredEvent {
-                seq,
-                recorded_at: Timestamp::from_millis(to_u64(recorded_at)),
-                event,
-            });
-        }
-        Ok(out)
+            stored(seq, recorded_at, &payload)
+        })
+        .collect()
+    }
+
+    /// Thread `thread_id`'s events with `seq < before` (every one, with
+    /// `None`), newest first, at most `limit` of them: a thread's
+    /// transcript, read backwards a page at a time.
+    pub fn thread_events_before(
+        &self,
+        thread_id: ThreadId,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, recorded_at, payload FROM events \
+             WHERE thread_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
+        )?;
+        let before = before.map_or(i64::MAX, to_i64);
+        let rows = stmt.query_map(
+            params![to_i64(thread_id.get()), before, to_i64(limit as u64)],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        rows.map(|row| {
+            let (seq, recorded_at, payload) = row?;
+            stored(seq, recorded_at, &payload)
+        })
+        .collect()
     }
 
     pub fn latest_seq(&self) -> Result<u64, StoreError> {
@@ -276,6 +314,53 @@ fn finish(tx: &Transaction<'_>, id: EffectId) -> Result<(), StoreError> {
     if removed == 0 {
         return Err(StoreError::EffectNotPending(id));
     }
+    Ok(())
+}
+
+/// A row of the event log, decoded.
+fn stored(seq: i64, recorded_at: i64, payload: &str) -> Result<StoredEvent, StoreError> {
+    let seq = to_u64(seq);
+    let event = encoding::decode(payload).map_err(|source| StoreError::Payload { seq, source })?;
+    Ok(StoredEvent {
+        seq,
+        recorded_at: Timestamp::from_millis(to_u64(recorded_at)),
+        event,
+    })
+}
+
+/// The `thread_id` column of `event`'s row.
+fn thread_of(event: &Event) -> Option<i64> {
+    match event.subject() {
+        Subject::Thread(thread_id) => Some(to_i64(thread_id.get())),
+        Subject::Project(_) => None,
+    }
+}
+
+/// Migrate to schema 8: give `events` its `thread_id` column, filled in
+/// from each event. A row this build cannot decode keeps `NULL` (loading
+/// the log refuses it anyway).
+fn add_thread_ids(conn: &Connection) -> Result<(), StoreError> {
+    let has_column = conn
+        .prepare("SELECT 1 FROM pragma_table_info('events') WHERE name = 'thread_id'")?
+        .exists([])?;
+    if !has_column {
+        conn.execute_batch("ALTER TABLE events ADD COLUMN thread_id INTEGER")?;
+    }
+    let rows: Vec<(i64, String)> = conn
+        .prepare("SELECT seq, payload FROM events WHERE thread_id IS NULL")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    // One transaction: a long log is one commit, not one per event.
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut update = tx.prepare("UPDATE events SET thread_id = ?1 WHERE seq = ?2")?;
+        for (seq, payload) in rows {
+            if let Some(thread_id) = encoding::decode(&payload).ok().as_ref().and_then(thread_of) {
+                update.execute(params![thread_id, seq])?;
+            }
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -636,6 +721,85 @@ mod tests {
                 effect: run(1),
             }
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_threads_events_are_read_newest_first_a_page_at_a_time() {
+        let mut store = Store::open_in_memory().unwrap();
+        let renamed = |id: u64, title: &str| Event::ThreadRenamed {
+            thread_id: ThreadId::new(id),
+            title: title.into(),
+        };
+        store
+            .append(
+                at(1),
+                &[
+                    created(1),
+                    created(2),
+                    renamed(1, "a"),
+                    renamed(2, "b"),
+                    renamed(1, "c"),
+                ],
+            )
+            .unwrap();
+        let seqs = |events: Vec<StoredEvent>| events.iter().map(|e| e.seq).collect::<Vec<_>>();
+        let thread = ThreadId::new(1);
+        assert_eq!(
+            seqs(store.thread_events_before(thread, None, 10).unwrap()),
+            [5, 3, 1]
+        );
+        assert_eq!(
+            seqs(store.thread_events_before(thread, None, 2).unwrap()),
+            [5, 3]
+        );
+        assert_eq!(
+            seqs(store.thread_events_before(thread, Some(3), 10).unwrap()),
+            [1]
+        );
+        assert_eq!(
+            seqs(
+                store
+                    .thread_events_before(ThreadId::new(9), None, 10)
+                    .unwrap()
+            ),
+            Vec::<u64>::new()
+        );
+    }
+
+    #[test]
+    fn a_database_from_schema_7_learns_each_events_thread() {
+        let dir = temp_dir("schema-7");
+        let path = dir.join("state.sqlite");
+        {
+            #[allow(clippy::disallowed_methods)]
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE events (
+                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                     recorded_at INTEGER NOT NULL,
+                     payload TEXT NOT NULL
+                 );
+                 PRAGMA user_version = 7;",
+            )
+            .unwrap();
+            for event in [created(1), created(2)] {
+                conn.execute(
+                    "INSERT INTO events (recorded_at, payload) VALUES (1, ?1)",
+                    params![encoding::encode(&event).unwrap()],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        let found = store
+            .thread_events_before(ThreadId::new(2), None, 10)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].event, created(2));
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

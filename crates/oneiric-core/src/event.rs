@@ -2,8 +2,8 @@
 //! the [`Subject`] each one changes.
 
 use crate::{
-    ApprovalOutcome, ApprovalRequest, ProjectId, ProjectRoot, ThreadId, Timestamp, TurnOutcome,
-    TurnUsage,
+    ApprovalOutcome, ApprovalRequest, ProjectId, ProjectRoot, ThreadId, Timestamp, TranscriptItem,
+    TurnOutcome, TurnUsage,
 };
 
 /// A fact that happened. Events are never rejected once committed.
@@ -146,6 +146,15 @@ pub enum Event {
         thread_id: ThreadId,
         turn: u64,
     },
+    /// A finished piece of turn `turn` (a reply's text, a thought, a tool
+    /// call or its result, a task starting or ending), kept for the
+    /// thread's transcript (ADR 0011). Nothing in the projection depends
+    /// on it.
+    TranscriptRecorded {
+        thread_id: ThreadId,
+        turn: u64,
+        item: TranscriptItem,
+    },
     /// The turn ended, with the provider's final reply and what it used
     /// when it said.
     TurnEnded {
@@ -193,6 +202,7 @@ impl Event {
             | Self::QueueCleared { thread_id }
             | Self::QueuedMessageSteered { thread_id, .. }
             | Self::QueuedMessageSent { thread_id, .. }
+            | Self::TranscriptRecorded { thread_id, .. }
             | Self::TurnEnded { thread_id, .. } => Subject::Thread(*thread_id),
         }
     }

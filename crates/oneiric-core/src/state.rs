@@ -244,7 +244,7 @@ impl State {
             }
             // Recorded for the thread's history; nothing in the projection
             // depends on it.
-            Event::ToolCallDenied { .. } => {}
+            Event::ToolCallDenied { .. } | Event::TranscriptRecorded { .. } => {}
             Event::TurnStopRequested { thread_id, turn } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.queue_paused = true;

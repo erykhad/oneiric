@@ -36,7 +36,10 @@ pub use file::{footprint, remove, restore, snapshot};
 /// `turn_stop_requested` event, which a build at 4 cannot read. 6 added the queue's
 /// events (`message_queued` and the rest), which a build at 5 cannot read.
 /// 7 added the `end_run` effect that stops a deleted thread's process.
-pub const SCHEMA_VERSION: u32 = 7;
+/// 8 added transcripts (ADR 0011): the `transcript_recorded` event, which a
+/// build at 7 cannot read, and the events' `thread_id` column with its
+/// index, filled in for existing rows when a database at 7 or older opens.
+pub const SCHEMA_VERSION: u32 = 8;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

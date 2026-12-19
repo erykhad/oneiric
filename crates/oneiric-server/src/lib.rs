@@ -47,9 +47,11 @@ use tokio::sync::watch;
 mod claude;
 #[cfg(feature = "test-support")]
 pub mod test_support;
+mod transcript;
 mod wire;
 
 pub use claude::{ClaudeExecutor, IDLE_STOP_AFTER};
+pub use transcript::{LiveStreaming, StreamingFeed};
 
 /// What every connection shares: the engine, the settings, the plan usage,
 /// and the signal to close.
