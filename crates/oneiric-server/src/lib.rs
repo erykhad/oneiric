@@ -17,8 +17,10 @@
 //! One that follows a thread's transcript gets its newest page of turns,
 //! then each change the engine publishes and what the executor streams for
 //! it ([`StreamingFeed`]), and its tasks (subagents, background commands)
-//! with each change; one that follows a subagent gets its conversation,
-//! then each change. The connection only translates frames; [`wire`] maps
+//! with each change, and the git status of its working folder
+//! ([`git_status`]: read on following, once a turn ends, when its worktree
+//! is ready, and when asked); one that follows a subagent gets its
+//! conversation, then each change. The connection only translates frames; [`wire`] maps
 //! domain types to wire types.
 //!
 //! Effects run on [`DaemonExecutor`]: a thread's worktree through the
@@ -47,9 +49,10 @@ use oneiric_provider_claude::{
 };
 use oneiric_settings::{Loaded, SettingsWriter, WriteError};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 mod claude;
+mod git_status;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 mod transcript;
@@ -271,6 +274,8 @@ struct Connection {
     transcript: Option<Following>,
     /// The subagent the client follows, if any.
     subagent: Option<FollowingSubagent>,
+    /// Reading the followed thread's git status.
+    git: GitReads,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -285,6 +290,33 @@ struct Following {
     /// The log's last event when its tasks were read.
     tasks_seq: u64,
     tasks: broadcast::Receiver<TaskChange>,
+}
+
+/// The git status reads of a connection: at most one runs at a time, and
+/// one asked for meanwhile runs after it, so a burst of changes reads the
+/// status at most twice.
+struct GitReads {
+    done: mpsc::UnboundedSender<Result<Option<git_status::Read>, EngineError>>,
+    finished: mpsc::UnboundedReceiver<Result<Option<git_status::Read>, EngineError>>,
+    /// A read is running.
+    reading: bool,
+    /// Another read was asked for while one ran.
+    again: bool,
+    /// The folder the followed thread's status was last read from.
+    last_folder: Option<oneiric_core::WorkingFolder>,
+}
+
+impl GitReads {
+    fn new() -> Self {
+        let (done, finished) = mpsc::unbounded_channel();
+        Self {
+            done,
+            finished,
+            reading: false,
+            again: false,
+            last_folder: None,
+        }
+    }
 }
 
 /// A subagent a connection follows.
@@ -312,6 +344,7 @@ impl Connection {
             streaming_feed: shared.streaming,
             transcript: None,
             subagent: None,
+            git: GitReads::new(),
             shutdown: shared.shutdown,
         }
     }
@@ -373,9 +406,15 @@ impl Connection {
                 }
                 change = stream.next() => {
                     match change.map_err(ConnectionError::Engine)? {
-                        Some(change) => self.send(&wire::change(&change)).await?,
+                        Some(change) => {
+                            self.send(&wire::change(&change)).await?;
+                            self.thread_changed(&change);
+                        }
                         None => return Ok(()),
                     }
+                }
+                Some(read) = self.git.finished.recv() => {
+                    self.git_status_read(read).await?;
                 }
             }
         }
@@ -487,7 +526,12 @@ impl Connection {
                 Ok(())
             }
             Ok(ClientMessage::WatchTranscript { thread_id }) => match thread_id {
-                Some(thread_id) => self.follow(wire::thread_from_wire(thread_id)).await,
+                Some(thread_id) => {
+                    self.git.last_folder = None;
+                    self.follow(wire::thread_from_wire(thread_id)).await?;
+                    self.read_git_status();
+                    Ok(())
+                }
                 None => {
                     self.transcript = None;
                     Ok(())
@@ -503,6 +547,10 @@ impl Connection {
                     Ok(())
                 }
             },
+            Ok(ClientMessage::RefreshGitStatus) => {
+                self.read_git_status();
+                Ok(())
+            }
             Ok(ClientMessage::ReadTranscript { thread_id, before }) => {
                 let page = self
                     .engine
@@ -599,6 +647,63 @@ impl Connection {
         });
         self.send(&wire::transcript::page(&page, None)).await?;
         self.send(&wire::transcript::tasks(&list)).await
+    }
+
+    /// Read the followed thread's git status, now or, if a read is
+    /// running, once it ends; the result comes on `git.finished`.
+    fn read_git_status(&mut self) {
+        let Some(following) = &self.transcript else {
+            return;
+        };
+        if self.git.reading {
+            self.git.again = true;
+            return;
+        }
+        self.git.reading = true;
+        let engine = self.engine.clone();
+        let thread_id = following.thread_id;
+        let done = self.git.done.clone();
+        tokio::spawn(async move {
+            let _ = done.send(git_status::read(&engine, thread_id).await);
+        });
+    }
+
+    /// Read the followed thread's git status again if `change` to its row
+    /// calls for it ([`git_status::needs_read`]).
+    fn thread_changed(&mut self, change: &oneiric_engine::Change) {
+        let (Some(following), oneiric_engine::Change::ThreadUpserted { thread, .. }) =
+            (&self.transcript, change)
+        else {
+            return;
+        };
+        if thread.id == following.thread_id
+            && git_status::needs_read(thread, self.git.last_folder.as_ref())
+        {
+            self.read_git_status();
+        }
+    }
+
+    /// Send a git status read if it is the followed thread's, then start
+    /// the read asked for while it ran, if any.
+    async fn git_status_read(
+        &mut self,
+        read: Result<Option<git_status::Read>, EngineError>,
+    ) -> Result<(), ConnectionError> {
+        self.git.reading = false;
+        let read = read.map_err(ConnectionError::Engine)?;
+        if let Some(read) = read
+            && self
+                .transcript
+                .as_ref()
+                .is_some_and(|following| following.thread_id == read.thread_id)
+        {
+            self.git.last_folder = Some(read.folder.clone());
+            self.send(&git_status::message(read)).await?;
+        }
+        if std::mem::take(&mut self.git.again) {
+            self.read_git_status();
+        }
+        Ok(())
     }
 
     /// Follow subagent `task_id` of `thread_id`: listen for its changes

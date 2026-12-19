@@ -45,6 +45,7 @@ use oneiric_protocol::{
 use self::submissions::{Pending, Submissions};
 use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
 use super::cards::PendingAsk;
+use super::changes::ChangesModel;
 use super::subagents::SubagentsModel;
 use super::transcript::{Actions, Row as TranscriptRow, TranscriptModel};
 use super::usage::UsageMeter;
@@ -55,7 +56,7 @@ pub const MESSAGE_PLACEHOLDER: &str = "Message";
 
 mod approvals;
 mod fixtures;
-pub use self::fixtures::{CONVERSATION_FIXTURES, SUBAGENTS_FIXTURES};
+pub use self::fixtures::{CHANGES_FIXTURES, CONVERSATION_FIXTURES, SUBAGENTS_FIXTURES};
 mod queue;
 mod sidebar;
 mod status;
@@ -442,6 +443,8 @@ pub struct WorkspaceModel {
     transcript: TranscriptModel,
     /// That thread's subagents and background commands.
     subagents: SubagentsModel,
+    /// That thread's git status.
+    changes: ChangesModel,
     /// The subagent the daemon was last asked to follow.
     subagent_followed: Option<(ThreadId, String)>,
 }
@@ -474,6 +477,7 @@ impl Default for WorkspaceModel {
             now_ms: 0,
             transcript: TranscriptModel::default(),
             subagents: SubagentsModel::default(),
+            changes: ChangesModel::default(),
             subagent_followed: None,
         }
     }
@@ -526,7 +530,17 @@ impl WorkspaceModel {
         }
         self.transcript.show(selected);
         self.subagents.show(selected);
+        self.changes.show(selected);
         Some(selected)
+    }
+
+    /// The selected thread's git status, for the Changes tab.
+    pub fn changes(&self) -> &ChangesModel {
+        &self.changes
+    }
+
+    pub fn changes_mut(&mut self) -> &mut ChangesModel {
+        &mut self.changes
     }
 
     /// The selected thread's subagents and background commands.

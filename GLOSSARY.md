@@ -101,6 +101,11 @@
   the repository when the thread asks for one (ADR 0014). Being made,
   ready (its working folder from then on) or failed. Opt-in per thread;
   the project remembers its last thread's choice.
+- **Git status (thread's)**: what git says of a thread's working folder
+  now: its branch, how far it is from its upstream, and each file that
+  differs from the last commit (modified, added, deleted, renamed,
+  untracked, conflicted) with its line counts. Observed by the daemon and
+  sent to the client following the thread, never logged (ADR 0015).
 - **`.worktreeinclude`**: a file at a repository's root naming, in
   `.gitignore` syntax, the untracked files a new worktree gets a copy of.
 - **Pending request**: something a provider asked during a turn that waits

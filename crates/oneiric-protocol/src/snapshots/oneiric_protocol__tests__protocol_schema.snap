@@ -698,6 +698,19 @@ expression: json_schema()
         "type": "object"
       },
       {
+        "description": "Read the git status of the thread the client follows again, and\nsend it (`git_status`), as after a turn. Nothing else replies;\nwith no thread followed it does nothing.",
+        "properties": {
+          "type": {
+            "const": "refresh_git_status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
         "description": "Send the page of thread `thread_id`'s turns that ends before\n`before` (a page's `earlier`).",
         "properties": {
           "before": {
@@ -1221,6 +1234,76 @@ expression: json_schema()
           }
         ]
       },
+      "WireChangeKind": {
+        "description": "How a file differs from the last commit.",
+        "oneOf": [
+          {
+            "enum": [
+              "modified",
+              "deleted",
+              "renamed"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "added",
+            "description": "New, and added to the index.",
+            "type": "string"
+          },
+          {
+            "const": "untracked",
+            "description": "New, and not added to the index.",
+            "type": "string"
+          },
+          {
+            "const": "conflicted",
+            "description": "Changed on both sides of a merge, not yet resolved.",
+            "type": "string"
+          }
+        ]
+      },
+      "WireChangedFile": {
+        "description": "A file that differs from the last commit.",
+        "properties": {
+          "added": {
+            "description": "Lines it adds against the last commit; left out, with `removed`,\nfor a binary file or one too large to count.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "from": {
+            "description": "Where it was renamed from, for a rename.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/$defs/WireChangeKind"
+          },
+          "path": {
+            "description": "Relative to the repository's root, with `/`.",
+            "type": "string"
+          },
+          "removed": {
+            "description": "Lines it removes against the last commit.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "path",
+          "kind"
+        ],
+        "type": "object"
+      },
       "WireEntry": {
         "description": "One thing a turn shows.",
         "oneOf": [
@@ -1470,6 +1553,68 @@ expression: json_schema()
             "const": "install_folder",
             "description": "Where the provider's own installer puts it (Claude's:\n`~/.local/bin`).",
             "type": "string"
+          }
+        ]
+      },
+      "WireGitStatus": {
+        "description": "What git says of a thread's working folder.",
+        "oneOf": [
+          {
+            "description": "The thread is in no project: it works in the home folder, whose\nstatus is not shown.",
+            "properties": {
+              "state": {
+                "const": "no_project",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The thread's folder is in no git repository.",
+            "properties": {
+              "state": {
+                "const": "not_a_repository",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "$ref": "#/$defs/WireRepoStatus",
+            "description": "The folder is in a repository; this is its status.",
+            "properties": {
+              "state": {
+                "const": "repository",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Git could not be run there (it is not installed, the folder is\ngone, it does not trust the repository): what went wrong.",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "state": {
+                "const": "unavailable",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "message"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -1785,6 +1930,46 @@ expression: json_schema()
         "required": [
           "message_id",
           "text"
+        ],
+        "type": "object"
+      },
+      "WireRepoStatus": {
+        "description": "The status of the repository a thread works in.",
+        "properties": {
+          "branch": {
+            "description": "The branch checked out; left out when the head is detached.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "files": {
+            "description": "Each file that differs from the last commit (staged or not), sorted\nby path; at most 2,000.",
+            "items": {
+              "$ref": "#/$defs/WireChangedFile"
+            },
+            "type": "array"
+          },
+          "omitted": {
+            "description": "How many more files differ than `files` lists; left out when none.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstream": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireUpstream"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The branch's upstream, if it has one."
+          }
+        },
+        "required": [
+          "files"
         ],
         "type": "object"
       },
@@ -2645,6 +2830,37 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireUpstream": {
+        "description": "The branch a branch tracks, and how far apart they are.",
+        "properties": {
+          "ahead": {
+            "description": "Commits on the branch that are not on the upstream.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "behind": {
+            "description": "Commits on the upstream that are not on the branch, as of the last\nfetch.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "gone": {
+            "description": "The upstream is configured but no longer exists; `ahead` and\n`behind` are then 0. Left out while false.",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "As git names it (`origin/main`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "ahead",
+          "behind"
+        ],
+        "type": "object"
+      },
       "WireUsage": {
         "description": "One provider's plan usage, as last known.",
         "properties": {
@@ -3471,6 +3687,27 @@ expression: json_schema()
           "task_id",
           "seq",
           "entry"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The git status of the thread a client follows, as the daemon just\nread it from the thread's working folder: it replaces the one the\nclient had for that thread. It is observed, not logged, so it\ncarries no `seq`.",
+        "properties": {
+          "status": {
+            "$ref": "#/$defs/WireGitStatus"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "git_status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "status"
         ],
         "type": "object"
       },

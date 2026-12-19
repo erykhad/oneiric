@@ -796,7 +796,7 @@ fn resume_waiting(
 /// project's root, or the home folder. A thread whose worktree is being
 /// made or failed starts no turn (its messages wait, or are refused), so
 /// it never gets here.
-fn working_folder(state: &State, thread: &Thread) -> WorkingFolder {
+pub(crate) fn working_folder(state: &State, thread: &Thread) -> WorkingFolder {
     if let Some(Worktree {
         state: WorktreeState::Ready { path },
         ..
@@ -4160,5 +4160,35 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn a_threads_working_folder_is_its_ready_worktree_else_its_project_or_home() {
+        let creating = thread_in_new_worktree();
+        let thread = ThreadId::new(2);
+        assert_eq!(
+            creating.working_folder(thread),
+            Some(WorkingFolder::Project(ProjectRoot::from_stored(abs(
+                "work/app"
+            ))))
+        );
+        let ready = applied(creating, &record_worktree(2, &abs("wt/thread-2")), 3);
+        assert_eq!(
+            ready.working_folder(thread),
+            Some(WorkingFolder::Worktree(abs("wt/thread-2")))
+        );
+        let projectless = applied(
+            ready,
+            &Command::CreateThread {
+                title: "t".into(),
+                project_id: None,
+            },
+            4,
+        );
+        assert_eq!(
+            projectless.working_folder(ThreadId::new(4)),
+            Some(WorkingFolder::Home)
+        );
+        assert_eq!(projectless.working_folder(ThreadId::new(99)), None);
     }
 }

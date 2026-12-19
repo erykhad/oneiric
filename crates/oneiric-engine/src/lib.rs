@@ -56,7 +56,7 @@ use std::time::Duration;
 
 use actor::{Actor, CaughtUp, Request};
 use effects::Worker;
-use oneiric_core::{Command, DecideError, Event, ThreadId};
+use oneiric_core::{Command, DecideError, Event, ThreadId, WorkingFolder};
 use oneiric_store::{Store, StoreError};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -174,6 +174,18 @@ impl EngineHandle {
     /// misses changes (`Lagged`), and should read them again.
     pub fn task_changes(&self) -> broadcast::Receiver<TaskChange> {
         self.tasks.subscribe()
+    }
+
+    /// Where `thread_id`'s provider runs (its worktree once ready, its
+    /// project's root, or the home folder), as the projection now says;
+    /// `None` for a thread that does not exist.
+    pub async fn working_folder(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Option<WorkingFolder>, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(Request::WorkingFolder { thread_id, reply }, rx)
+            .await
     }
 
     pub(crate) async fn latest_seq(&self) -> Result<u64, EngineError> {
@@ -335,6 +347,23 @@ mod tests {
             }
         );
         assert_eq!(engine.latest_seq().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_threads_working_folder_comes_from_the_projection() {
+        let engine = engine();
+        engine
+            .execute(Command::CreateThread {
+                title: "a".into(),
+                project_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            engine.working_folder(ThreadId::new(1)).await.unwrap(),
+            Some(WorkingFolder::Home)
+        );
+        assert_eq!(engine.working_folder(ThreadId::new(2)).await.unwrap(), None);
     }
 
     #[tokio::test]

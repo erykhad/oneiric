@@ -1372,6 +1372,68 @@ impl WorkspaceModel {
     }
 }
 
+impl WorkspaceModel {
+    /// The Changes tab in each of [`CHANGES_FIXTURES`]' states, over a
+    /// conversation, for the gallery and tests; `None` for a name that is
+    /// not one.
+    pub fn fixture_changes(name: &str) -> Option<Self> {
+        use oneiric_protocol::git::{WireChangeKind, WireChangedFile, WireGitStatus};
+
+        use crate::view_model::changes::fixture_status;
+        if !CHANGES_FIXTURES.contains(&name) {
+            return None;
+        }
+        let mut model = Self::fixture_conversation("conversation-tools")?;
+        let thread_id = ThreadId::new(4);
+        let status = match name {
+            "changes-clean" => {
+                let WireGitStatus::Repository(mut repo) = fixture_status() else {
+                    return None;
+                };
+                repo.files.clear();
+                if let Some(upstream) = repo.upstream.as_mut() {
+                    upstream.behind = 3;
+                }
+                WireGitStatus::Repository(repo)
+            }
+            "changes-not-a-repository" => WireGitStatus::NotARepository,
+            "changes-many" => {
+                let WireGitStatus::Repository(mut repo) = fixture_status() else {
+                    return None;
+                };
+                repo.files = (0..400_u32)
+                    .map(|n| WireChangedFile {
+                        path: format!("src/generated/module_{n:03}.rs"),
+                        from: None,
+                        kind: if n % 3 == 0 {
+                            WireChangeKind::Untracked
+                        } else {
+                            WireChangeKind::Modified
+                        },
+                        added: Some(n % 40 + 1),
+                        removed: Some(n % 7),
+                    })
+                    .collect();
+                repo.omitted = 25;
+                WireGitStatus::Repository(repo)
+            }
+            _ => fixture_status(),
+        };
+        model.changes_mut().set(thread_id, status);
+        Some(model)
+    }
+}
+
+/// The Changes tab's states the gallery renders: files changed, a clean
+/// worktree behind its upstream, a folder in no repository, and a list
+/// long enough to scroll.
+pub const CHANGES_FIXTURES: [&str; 4] = [
+    "changes-list",
+    "changes-clean",
+    "changes-not-a-repository",
+    "changes-many",
+];
+
 /// The subagents pane's states the gallery renders: its list, a finished
 /// subagent open, a running one open, and a thread with none.
 pub const SUBAGENTS_FIXTURES: [&str; 4] = [

@@ -1,6 +1,6 @@
 //! Git, through the user's own `git` binary (ADR 0014): making a thread's
 //! worktree and copying into it the untracked files its repository's
-//! `.worktreeinclude` names.
+//! `.worktreeinclude` names, and reading a folder's status (ADR 0015).
 //!
 //! The CLI, not a library: it is what the user's other tools run, it reads
 //! their configuration and hooks, and it refuses to clobber uncommitted
@@ -14,6 +14,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use oneiric_process::{ResolveError, Spawn};
+
+mod status;
+
+pub use status::{ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Status, Upstream};
 
 /// The file at a repository's root that names, in `.gitignore` syntax, the
 /// untracked files (such as `.env`) a new worktree gets a copy of: the
