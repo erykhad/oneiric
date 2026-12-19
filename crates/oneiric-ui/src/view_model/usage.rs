@@ -106,7 +106,7 @@ impl UsageMeter {
     /// The meter, its tooltip also saying how many threads wait for a
     /// usage limit to reset (Claude's own wait, ADR 0012) when any do:
     /// before when the values were read.
-    pub fn waiting(mut self, threads: usize) -> Self {
+    pub fn with_waiting_threads(mut self, threads: usize) -> Self {
         if threads == 0 {
             return self;
         }

@@ -169,7 +169,8 @@ pub fn preview(window: &mut Window, cx: &mut App) -> AnyElement {
         .bg(background)
         .text_color(text);
     for (name, usage, waiting) in cases {
-        let meter = UsageMeter::new(Some(&usage), now).map(|meter| meter.waiting(waiting));
+        let meter =
+            UsageMeter::new(Some(&usage), now).map(|meter| meter.with_waiting_threads(waiting));
         let tooltip = meter.as_ref().map(|meter| {
             let title = meter.tooltip_title;
             let lines = meter.tooltip_lines.clone();

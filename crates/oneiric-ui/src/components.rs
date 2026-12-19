@@ -129,9 +129,9 @@ fn icon_square<E: Styled + ParentElement>(
 /// Room for macOS's own window buttons, which sit over the top-left of a
 /// window that draws its own title bar.
 pub const TRAFFIC_LIGHTS: Pixels = px(78.);
-/// The width of one of Windows' caption buttons.
 /// The chevron after a [`TriggerFace::Picker`]'s label.
 const PICKER_CHEVRON_ICON: &str = "icons/chevron-down.svg";
+/// The width of one of Windows' caption buttons.
 const CAPTION_WIDTH: Pixels = px(46.);
 /// Where the title bar's part after the sidebar starts its content: a
 /// button at 6, text at 14 (the canvas's 14 with the menu button pulled

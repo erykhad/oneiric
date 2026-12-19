@@ -1227,7 +1227,8 @@ impl WorkspaceModel {
             .iter()
             .filter(|thread| matches!(thread.status, WireThreadStatus::WaitingForUsageLimit { .. }))
             .count();
-        UsageMeter::new(self.usage.as_ref(), self.now_ms).map(|meter| meter.waiting(waiting))
+        UsageMeter::new(self.usage.as_ref(), self.now_ms)
+            .map(|meter| meter.with_waiting_threads(waiting))
     }
 
     /// The setting a thread with no choice of its own follows
