@@ -35,6 +35,11 @@
 //!   (in `oneiric-server`, the one crate that may reach the engine) drives
 //!   it.
 //!
+//! - [`CommitDrafter`] drafts a commit message for a working folder's
+//!   changes with a small model ([`DRAFT_MODEL`]) in one print-mode run of
+//!   the user's own `claude` with no tools ([`UsersClaudeDrafter`]; ADR
+//!   0016).
+//!
 //! Rules this crate keeps: it never reads Claude's credentials or config
 //! files, never modifies the binary, and kills only the process tree it
 //! started (ADR 0008).
@@ -42,6 +47,7 @@
 mod binary;
 mod config;
 mod control;
+mod draft;
 mod lenient;
 mod message;
 mod monitor;
@@ -65,6 +71,10 @@ pub use config::{ClaudeConfig, ConfigFeed, PermissionMode, fixed_config};
 pub use control::{
     Account, ExtraUsage, Initialized, ModelInfo, ModelScopedWindow, RateLimits, SessionTotals,
     Usage, UsageWindow,
+};
+pub use draft::{
+    ChangesToDescribe, CommitDrafter, CommitMessage, DRAFT_MODEL, DRAFT_TIMEOUT, DraftError,
+    Drafting, UsersClaudeDrafter,
 };
 pub use message::{
     ApiRetry, Assistant, ControlRequest, ControlResponse, Message, RateLimitEvent, RateLimitInfo,

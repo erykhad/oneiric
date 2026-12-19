@@ -564,6 +564,9 @@ fn outcome(reply: Reply) -> CommandOutcome {
         // Only a settings write gets this, and the settings as the file now
         // is arrived before it.
         Reply::Conflict => CommandOutcome::Rejected(SETTINGS_CHANGED.to_owned()),
+        // Only a draft request gets this, and the app sends none yet (the
+        // commit button will); nothing was committed.
+        Reply::CommitMessageDraft { .. } => CommandOutcome::Accepted,
     }
 }
 

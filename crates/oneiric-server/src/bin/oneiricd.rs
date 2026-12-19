@@ -379,15 +379,23 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
     // when its settings change, and when a client asks again.
     let providers = oneiric_provider_claude::monitor_status(
         oneiric_provider_claude::ClaudeChecker,
-        claude_config,
+        claude_config.clone(),
         oneiric_provider_claude::StatusOptions::default(),
     );
+    // Drafts commit messages with a small model through the user's own
+    // claude, when a client asks (ADR 0016).
+    let drafter = std::sync::Arc::new(oneiric_provider_claude::UsersClaudeDrafter::new(
+        claude_config,
+    ));
     let served = oneiric_server::serve_until(
         listener,
         engine.clone(),
         settings,
-        usage,
-        providers,
+        oneiric_server::ClaudeServices {
+            usage,
+            providers,
+            drafter,
+        },
         streaming,
         stop_signal(),
     )

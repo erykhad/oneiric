@@ -20,7 +20,10 @@
 //! with each change, and the git status of its working folder
 //! ([`git_status`]: read on following, once a turn ends, when its worktree
 //! is ready, and when asked); one that follows a subagent gets its
-//! conversation, then each change. The connection only translates frames; [`wire`] maps
+//! conversation, then each change. One that asks for a commit message for
+//! a thread gets it (or why there is none) when the user's `claude` has
+//! drafted it ([`oneiric_provider_claude::CommitDrafter`], ADR 0016), while
+//! everything else keeps arriving. The connection only translates frames; [`wire`] maps
 //! domain types to wire types.
 //!
 //! Effects run on [`DaemonExecutor`]: a thread's worktree through the
@@ -45,13 +48,16 @@ use oneiric_engine::{EngineError, EngineHandle, TaskChange, TranscriptChange};
 use oneiric_protocol::settings::{ClaudePermissionMode, SettingOverride};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
 use oneiric_provider_claude::{
-    ClaudeConfig, ConfigFeed, PermissionMode, StatusFeed, StatusReport, UsageFeed, UsageReport,
+    ClaudeConfig, CommitDrafter, ConfigFeed, PermissionMode, StatusFeed, StatusReport, UsageFeed,
+    UsageReport,
 };
 use oneiric_settings::{Loaded, SettingsWriter, WriteError};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::JoinSet;
 
 mod claude;
+mod commit;
 mod git_status;
 #[cfg(feature = "test-support")]
 pub mod test_support;
@@ -69,8 +75,7 @@ pub use worktrees::DaemonExecutor;
 struct Shared {
     engine: EngineHandle,
     settings: DaemonSettings,
-    usage: UsageFeed,
-    providers: StatusFeed,
+    claude: ClaudeServices,
     streaming: StreamingFeed,
     /// Becomes `true` when the server shuts down.
     shutdown: watch::Receiver<bool>,
@@ -108,6 +113,16 @@ impl DaemonSettings {
         self.overrides.push((key.to_owned(), by));
         self
     }
+}
+
+/// What the daemon has the user's `claude` do besides a thread's turns:
+/// read the plan usage while clients watch it, check its setup, and draft
+/// commit messages.
+#[derive(Clone)]
+pub struct ClaudeServices {
+    pub usage: UsageFeed,
+    pub providers: StatusFeed,
+    pub drafter: std::sync::Arc<dyn CommitDrafter>,
 }
 
 /// What the adapter needs of `loaded`: the path the settings give claude
@@ -168,16 +183,14 @@ pub async fn serve(
     listener: TcpListener,
     engine: EngineHandle,
     settings: DaemonSettings,
-    usage: UsageFeed,
-    providers: StatusFeed,
+    claude: ClaudeServices,
     streaming: StreamingFeed,
 ) -> std::io::Result<()> {
     serve_until(
         listener,
         engine,
         settings,
-        usage,
-        providers,
+        claude,
         streaming,
         std::future::pending(),
     )
@@ -191,8 +204,7 @@ pub async fn serve_until(
     listener: TcpListener,
     engine: EngineHandle,
     settings: DaemonSettings,
-    usage: UsageFeed,
-    providers: StatusFeed,
+    claude: ClaudeServices,
     streaming: StreamingFeed,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
@@ -200,8 +212,7 @@ pub async fn serve_until(
     let app = Router::new().route("/ws", get(upgrade)).with_state(Shared {
         engine,
         settings,
-        usage,
-        providers,
+        claude,
         streaming,
         shutdown: closed,
     });
@@ -276,6 +287,13 @@ struct Connection {
     subagent: Option<FollowingSubagent>,
     /// Reading the followed thread's git status.
     git: GitReads,
+    drafter: std::sync::Arc<dyn CommitDrafter>,
+    /// Commit messages being drafted for this client, each ending in its
+    /// reply; dropped (and their `claude` killed) with the connection.
+    drafts: JoinSet<ServerMessage>,
+    /// The request each draft in `drafts` answers, so one whose task
+    /// panicked still gets a reply.
+    draft_requests: std::collections::HashMap<tokio::task::Id, u64>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -337,14 +355,17 @@ impl Connection {
             settings_writer: shared.settings.writer,
             settings_overrides: shared.settings.overrides,
             watching_settings: false,
-            usage_feed: shared.usage,
+            usage_feed: shared.claude.usage,
             usage: None,
-            providers_feed: shared.providers,
+            providers_feed: shared.claude.providers,
             providers: None,
             streaming_feed: shared.streaming,
             transcript: None,
             subagent: None,
             git: GitReads::new(),
+            drafter: shared.claude.drafter,
+            drafts: JoinSet::new(),
+            draft_requests: std::collections::HashMap::new(),
             shutdown: shared.shutdown,
         }
     }
@@ -403,6 +424,9 @@ impl Connection {
                 }
                 change = subagent_changed(&mut self.subagent) => {
                     self.subagent_changed(change).await?;
+                }
+                Some(done) = self.drafts.join_next_with_id(), if !self.drafts.is_empty() => {
+                    self.drafted(done).await?;
                 }
                 change = stream.next() => {
                     match change.map_err(ConnectionError::Engine)? {
@@ -560,6 +584,22 @@ impl Connection {
                 self.send(&wire::transcript::page(&page, Some(before)))
                     .await
             }
+            Ok(ClientMessage::DraftCommitMessage {
+                request_id,
+                thread_id,
+            }) => {
+                let folder = self
+                    .engine
+                    .working_folder(wire::thread_from_wire(thread_id))
+                    .await
+                    .map_err(ConnectionError::Engine)?;
+                let drafter = self.drafter.clone();
+                let task = self.drafts.spawn(async move {
+                    commit::reply(request_id, commit::draft(drafter.as_ref(), folder).await)
+                });
+                self.draft_requests.insert(task.id(), request_id);
+                Ok(())
+            }
             Ok(ClientMessage::Hello { .. }) => {
                 self.send(&ServerMessage::Error {
                     message: "hello may only be sent once".into(),
@@ -573,6 +613,29 @@ impl Connection {
                 .await
             }
         }
+    }
+
+    /// Send a finished draft's reply, or, if its task panicked, say it
+    /// failed.
+    async fn drafted(
+        &mut self,
+        done: Result<(tokio::task::Id, ServerMessage), tokio::task::JoinError>,
+    ) -> Result<(), ConnectionError> {
+        let (id, reply) = match done {
+            Ok((id, reply)) => (id, Some(reply)),
+            Err(err) => {
+                tracing::error!(%err, "drafting a commit message did not finish");
+                (err.id(), None)
+            }
+        };
+        let Some(request_id) = self.draft_requests.remove(&id) else {
+            return Ok(());
+        };
+        let reply = reply.unwrap_or_else(|| ServerMessage::Failed {
+            request_id,
+            reason: "drafting the commit message did not finish".into(),
+        });
+        self.send(&reply).await
     }
 
     /// Reply to a settings write. A watching client first gets the settings

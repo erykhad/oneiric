@@ -221,9 +221,58 @@ pub(crate) async fn run_with_timeout(
     spawn: Spawn,
     timeout: Duration,
 ) -> Result<String, VersionError> {
-    let io = |err: std::io::Error| VersionError::Io(err.to_string());
+    match run_tree(spawn, None, timeout).await {
+        Ok(ran) if ran.success => Ok(ran.stdout),
+        Ok(ran) => Err(VersionError::Failed {
+            code: ran.code,
+            stderr: ran.stderr.trim().to_owned(),
+        }),
+        Err(RunError::TimedOut) => Err(VersionError::TimedOut { after: timeout }),
+        Err(RunError::Io(message)) => Err(VersionError::Io(message)),
+    }
+}
+
+/// What a process [`run_tree`] ran to the end printed, and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Ran {
+    pub stdout: String,
+    pub stderr: String,
+    /// It exited with 0 (and left nothing running, or nothing that
+    /// failed).
+    pub success: bool,
+    pub code: Option<i32>,
+}
+
+/// Why [`run_tree`] has no output to give.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RunError {
+    /// It did not finish in time, and its tree was killed.
+    TimedOut,
+    /// It could not be started, or waited for.
+    Io(String),
+}
+
+/// Run `spawn` in a process tree to completion, writing `input` to its
+/// stdin (then closing it; with none, stdin is closed at once), and return
+/// what it printed, or kill the tree after `timeout`.
+pub(crate) async fn run_tree(
+    spawn: Spawn,
+    input: Option<String>,
+    timeout: Duration,
+) -> Result<Ran, RunError> {
+    let io = |err: std::io::Error| RunError::Io(err.to_string());
     let mut tree = spawn.start_tree().map_err(io)?;
-    drop(tree.take_stdin());
+    let stdin = tree.take_stdin();
+    if let (Some(mut stdin), Some(input)) = (stdin, input) {
+        // On a thread of its own, so a process that writes before it has
+        // read everything cannot block on a full pipe. A process that
+        // exits without reading it all is not an error here; what it
+        // printed says what went wrong.
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(input.as_bytes());
+        });
+    }
     let read = |pipe: Option<Box<dyn Read + Send>>| {
         tokio::task::spawn_blocking(move || {
             let mut bytes = Vec::new();
@@ -244,30 +293,28 @@ pub(crate) async fn run_with_timeout(
     let Ok(Ok(stdout)) = tokio::time::timeout(timeout, stdout).await else {
         // Killing the tree closes its pipes, which ends the readers.
         let _ = tokio::task::spawn_blocking(move || tree.kill()).await;
-        return Err(VersionError::TimedOut { after: timeout });
+        return Err(RunError::TimedOut);
     };
     let stderr = stderr.await.unwrap_or_default();
     // Stdout closed: the process has exited or is about to. Reap it, and
     // kill anything it left behind.
     let stopped = tokio::task::spawn_blocking(move || tree.stop(Duration::from_secs(2)))
         .await
-        .map_err(|err| VersionError::Io(err.to_string()))?
+        .map_err(|err| RunError::Io(err.to_string()))?
         .map_err(io)?;
-    match stopped {
-        oneiric_process::Stopped::Exited(status) if status.success() => Ok(stdout),
-        oneiric_process::Stopped::Exited(status) => Err(VersionError::Failed {
-            code: status.code(),
-            stderr: stderr.trim().to_owned(),
-        }),
+    let (status, success) = match stopped {
+        oneiric_process::Stopped::Exited(status) => (status, status.success()),
         oneiric_process::Stopped::Killed {
             status,
-            root_exited_first: true,
-        } if status.success() => Ok(stdout),
-        oneiric_process::Stopped::Killed { status, .. } => Err(VersionError::Failed {
-            code: status.code(),
-            stderr: stderr.trim().to_owned(),
-        }),
-    }
+            root_exited_first,
+        } => (status, root_exited_first && status.success()),
+    };
+    Ok(Ran {
+        stdout,
+        stderr,
+        success,
+        code: status.code(),
+    })
 }
 
 #[cfg(test)]
