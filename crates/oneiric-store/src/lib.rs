@@ -39,7 +39,11 @@ pub use file::{footprint, remove, restore, snapshot};
 /// 8 added transcripts (ADR 0011): the `transcript_recorded` event, which a
 /// build at 7 cannot read, and the events' `thread_id` column with its
 /// index, filled in for existing rows when a database at 7 or older opens.
-pub const SCHEMA_VERSION: u32 = 8;
+/// 9 added auto-resume after a usage limit: the `auto_resume_set` event and
+/// the `resume_turn` and `apply_auto_resume` effects, which a build at 8
+/// cannot read (`run_turn` rows gain an optional `auto_resume`, which a
+/// build at 8 ignores).
+pub const SCHEMA_VERSION: u32 = 9;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

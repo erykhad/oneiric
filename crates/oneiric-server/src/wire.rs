@@ -108,6 +108,13 @@ pub(crate) fn command(command: WireCommand) -> Command {
         WireCommand::ClearQueue { thread_id } => Command::ClearQueue {
             thread_id: thread_id_from_wire(thread_id),
         },
+        WireCommand::SetAutoResume {
+            thread_id,
+            auto_resume,
+        } => Command::SetAutoResume {
+            thread_id: thread_id_from_wire(thread_id),
+            auto_resume,
+        },
     }
 }
 
@@ -187,6 +194,7 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
             })
             .collect(),
         queue_paused: thread.queue_paused,
+        auto_resume: thread.auto_resume,
     }
 }
 
@@ -481,6 +489,7 @@ mod tests {
             queue: Vec::new(),
             queued: 0,
             queue_paused: false,
+            auto_resume: Some(false),
             provider_session: None,
         };
         assert_eq!(
@@ -500,6 +509,7 @@ mod tests {
                     approvals: Vec::new(),
                     queue: Vec::new(),
                     queue_paused: false,
+                    auto_resume: Some(false),
                 },
             }
         );
@@ -525,6 +535,7 @@ mod tests {
             queue: Vec::new(),
             queued: 0,
             queue_paused: false,
+            auto_resume: None,
             provider_session: Some("s".into()),
         };
         assert_eq!(

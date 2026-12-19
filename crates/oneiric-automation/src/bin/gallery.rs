@@ -11,6 +11,7 @@
 //!             composer-typed, composer-rejected, composer-not-sent,
 //!             settings, settings-modified, settings-overridden, settings-problems,
 //!             settings-disconnected, settings-search, settings-appearance,
+//!             settings-auto-resume, settings-auto-resume-off,
 //!             settings-providers, settings-providers-path, settings-providers-newer,
 //!             settings-providers-too-old, settings-providers-not-found,
 //!             settings-providers-launcher, settings-providers-no-plan,
@@ -71,6 +72,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           composer-rejected, composer-not-sent, \
                           settings, settings-modified, settings-overridden, settings-problems, \
                           settings-disconnected, settings-search, settings-appearance, \
+                          settings-auto-resume, settings-auto-resume-off, \
                           settings-providers, settings-providers-path, settings-providers-newer, \
                           settings-providers-too-old, settings-providers-not-found, \
                           settings-providers-launcher, settings-providers-no-plan, \
@@ -116,6 +118,17 @@ fn component(name: &str) -> Option<Component> {
             "level",
             None,
         )),
+        "settings-auto-resume" | "settings-auto-resume-off" => {
+            let claude = oneiric_protocol::settings::ClaudeSettings {
+                auto_resume: name == "settings-auto-resume",
+                ..oneiric_protocol::settings::ClaudeSettings::default()
+            };
+            Some(Component::Settings(
+                Box::new(SettingsModel::fixture_with_claude(claude, None)),
+                "resume",
+                None,
+            ))
+        }
         "settings-appearance" => Some(Component::Settings(
             Box::new(SettingsModel::fixture(LogLevel::Info)),
             "",
@@ -377,6 +390,7 @@ fn providers_fixture(component: &str) -> Option<SettingsModel> {
                     path: None,
                     model: Some("opus".into()),
                     permission_mode,
+                    ..ClaudeSettings::default()
                 },
                 Some(status(
                     found(installed, WireFoundBy::InstallFolder, tested()),
@@ -449,6 +463,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
                 queue: Vec::new(),
                 queue_paused: false,
                 approvals: Vec::new(),
+                auto_resume: None,
             });
             Some((model, ""))
         }

@@ -11,8 +11,8 @@
 //! with its own title and description, and whether choosing it is
 //! dangerous: `x-oneiric-danger`), and what control it takes
 //! (`x-oneiric-control`: `program` for a program to pick, `model` for one
-//! of the models its provider reports) ([`definitions`]), so no client
-//! writes them out again.
+//! of the models its provider reports; a boolean is a switch)
+//! ([`definitions`]), so no client writes them out again.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,7 @@ pub struct ProvidersSettings {
     pub claude: ClaudeSettings,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ClaudeSettings {
     /// Where oneiricd finds claude: the absolute path of its native
@@ -59,6 +59,26 @@ pub struct ClaudeSettings {
     /// idle), until threads keep a mode of their own.
     #[schemars(title = "Default permission mode", extend("x-oneiric-scope" = "user"))]
     pub permission_mode: ClaudePermissionMode,
+    /// When your plan's usage limit stops a turn, Claude waits for the
+    /// limit to reset and goes on by itself. Off, the turn stops at the
+    /// limit and you send a message to go on. A thread can choose for
+    /// itself.
+    #[schemars(
+        title = "Auto-resume after usage limit",
+        extend("x-oneiric-scope" = "user")
+    )]
+    pub auto_resume: bool,
+}
+
+impl Default for ClaudeSettings {
+    fn default() -> Self {
+        Self {
+            path: None,
+            model: None,
+            permission_mode: ClaudePermissionMode::default(),
+            auto_resume: true,
+        }
+    }
 }
 
 /// Claude's permission modes, by the names claude gives them.
@@ -219,6 +239,8 @@ pub enum SettingControl {
     /// One of the models its provider (`providers.<id>.*`) reports
     /// (`x-oneiric-control: model`).
     Model,
+    /// On or off: a setting whose value is a boolean.
+    Switch,
 }
 
 /// Every setting, sorted by key: each property of [`json_schema`] that
@@ -269,6 +291,9 @@ fn walk(root: &serde_json::Value, node: &serde_json::Value, prefix: &str, found:
                 control: match property.get("x-oneiric-control").and_then(|v| v.as_str()) {
                     Some("program") => SettingControl::Program,
                     Some("model") => SettingControl::Model,
+                    _ if target.get("type").and_then(|v| v.as_str()) == Some("boolean") => {
+                        SettingControl::Switch
+                    }
                     _ => SettingControl::Plain,
                 },
                 key,
@@ -340,6 +365,7 @@ mod tests {
             keys,
             [
                 "log.level",
+                "providers.claude.autoResume",
                 "providers.claude.model",
                 "providers.claude.path",
                 "providers.claude.permissionMode",
@@ -360,12 +386,25 @@ mod tests {
                 control: SettingControl::Plain,
             }
         );
-        let model = &definitions[1];
+        let auto_resume = &definitions[1];
+        assert_eq!(
+            (
+                auto_resume.title.as_str(),
+                auto_resume.scope,
+                auto_resume.control
+            ),
+            (
+                "Auto-resume after usage limit",
+                Scope::User,
+                SettingControl::Switch
+            )
+        );
+        let model = &definitions[2];
         assert_eq!(model.title, "Default model");
         assert_eq!(model.scope, Scope::User);
         assert_eq!(model.control, SettingControl::Model);
         assert!(model.choices.is_empty());
-        let path = &definitions[2];
+        let path = &definitions[3];
         assert_eq!(
             (path.title.as_str(), path.scope, path.control),
             ("Claude path", Scope::Machine, SettingControl::Program)

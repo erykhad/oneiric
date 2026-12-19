@@ -58,6 +58,17 @@
   starts: failed, or usage-limited (with when the limit resets). A
   running turn needing approval (an approval waits for the user's answer)
   outranks waiting for a usage limit, which ends by itself.
+- **Usage wait**: a running turn the provider holds until the plan's
+  usage limit resets, then goes on with (Claude's own wait, while
+  auto-resume is on); the thread's status is waiting for a usage limit,
+  with when it resets. The first reply after it ends it. A daemon that
+  stops during one leaves the turn running, and the next start takes it
+  up again (ADR 0012).
+- **Auto-resume**: whether a turn a usage limit stops waits for the reset
+  and goes on by itself (a usage wait) or ends usage-limited: the
+  thread's own choice (on, off) or, while it has none, the user's setting
+  `providers.claude.autoResume`, on by default. After a restart, a usage
+  wait is taken up again only within a day of its reset.
 - **Provider**: a coding agent backend (Claude Code, Codex, an ACP agent).
 - **Adapter**: code that maps one provider's protocol onto canonical provider events.
 - **Capability**: something a provider can really do (interrupt, approvals,

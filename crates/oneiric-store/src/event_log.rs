@@ -586,6 +586,7 @@ mod tests {
             text: "hi".into(),
             folder: WorkingFolder::Home,
             resume: None,
+            auto_resume: None,
         }
     }
 

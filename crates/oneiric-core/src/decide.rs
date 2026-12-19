@@ -8,6 +8,13 @@ use crate::{
     QueuedMessage, State, Thread, ThreadId, Timestamp, TurnOutcome, WorkingFolder,
 };
 
+/// How long after a usage limit's reset a turn that was waiting for it
+/// when its provider process ended (with the daemon) is still taken up
+/// again by itself: a day. Later than that, whatever it was doing is
+/// likely stale, and the thread stays usage-limited for the user to go on
+/// by hand.
+pub const RESUME_WITHIN_MS: u64 = 24 * 60 * 60 * 1_000;
+
 /// Inputs that would otherwise make [`decide`] impure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecideContext {
@@ -285,6 +292,29 @@ pub fn decide(
             )
         }
         Command::StopTurn { thread_id } => stop_turn(state, *thread_id),
+        Command::SetAutoResume {
+            thread_id,
+            auto_resume,
+        } => {
+            let thread = existing_thread(state, *thread_id)?;
+            if thread.auto_resume == *auto_resume {
+                return Ok(Decision::default());
+            }
+            Ok(Decision {
+                events: vec![Event::AutoResumeSet {
+                    thread_id: *thread_id,
+                    auto_resume: *auto_resume,
+                }],
+                // Only a thread that has run a turn can have a process.
+                effects: (thread.turns > 0)
+                    .then_some(Effect::ApplyAutoResume {
+                        thread_id: *thread_id,
+                        auto_resume: *auto_resume,
+                    })
+                    .into_iter()
+                    .collect(),
+            })
+        }
         Command::ResolveApproval {
             thread_id,
             request_id,
@@ -486,27 +516,32 @@ pub fn decide(
         }
         Command::EndInterruptedTurn { thread_id } => {
             let thread = existing_thread(state, *thread_id)?;
-            // Not run again: whether to is still open (a later slice may
-            // re-run it); the next message resumes the provider session.
             let Some(current) = &thread.turn else {
                 return Ok(Decision::default());
             };
             let mut events = cancel_approvals(*thread_id, current);
+            // A turn waiting for a usage limit goes on: the provider
+            // re-runs it in its session, reopened. Any other is not run
+            // again; the next message resumes the provider session.
+            if let Some(resume) = resume_waiting(state, thread, current, ctx) {
+                return Ok(Decision {
+                    events,
+                    effects: vec![resume],
+                });
+            }
+            let outcome = match current.waiting {
+                Some(resets_at) if !current.stopping => TurnOutcome::UsageLimited { resets_at },
+                _ => TurnOutcome::Interrupted,
+            };
             events.push(Event::TurnEnded {
                 thread_id: *thread_id,
                 turn: current.turn,
-                outcome: TurnOutcome::Interrupted,
+                outcome: outcome.clone(),
                 reply: None,
                 usage: None,
                 ended_at: ctx.now,
             });
-            Ok(end_turn(
-                state,
-                thread,
-                events,
-                &TurnOutcome::Interrupted,
-                ctx,
-            ))
+            Ok(end_turn(state, thread, events, &outcome, ctx))
         }
     }
 }
@@ -629,16 +664,47 @@ fn end_turn(
     decision
 }
 
+/// The effect that reopens `thread`'s provider session to go on with its
+/// running turn `current`, whose provider process ended (with the daemon)
+/// while it waited for a usage limit: unless the user was stopping it,
+/// the thread's own choice turns auto-resume off, no reset or session is
+/// known, or the reset is more than [`RESUME_WITHIN_MS`] past. That it was
+/// waiting at all says auto-resume was on for it.
+fn resume_waiting(
+    state: &State,
+    thread: &Thread,
+    current: &CurrentTurn,
+    ctx: DecideContext,
+) -> Option<Effect> {
+    let resets_at = current.waiting.flatten()?;
+    let fresh = resets_at.as_millis().saturating_add(RESUME_WITHIN_MS) > ctx.now.as_millis();
+    if current.stopping || thread.auto_resume == Some(false) || !fresh {
+        return None;
+    }
+    Some(Effect::ResumeTurn {
+        thread_id: thread.id,
+        turn: current.turn,
+        folder: working_folder(state, thread),
+        session: thread.provider_session.clone()?,
+        auto_resume: thread.auto_resume,
+    })
+}
+
+/// Where `thread`'s provider runs: its project's root, or the home folder.
+fn working_folder(state: &State, thread: &Thread) -> WorkingFolder {
+    match thread.project_id.and_then(|id| state.projects.get(&id)) {
+        Some(project) => WorkingFolder::Project(project.root.clone()),
+        None => WorkingFolder::Home,
+    }
+}
+
 /// Start `thread`'s next turn with `text`, and ask for the effect that
 /// runs it on the provider: in the thread's working folder, resuming its
 /// provider session if it has one.
 fn start_turn(state: &State, thread: &Thread, text: &str, ctx: DecideContext) -> Decision {
     let thread_id = thread.id;
     let turn = thread.turns + 1;
-    let folder = match thread.project_id.and_then(|id| state.projects.get(&id)) {
-        Some(project) => WorkingFolder::Project(project.root.clone()),
-        None => WorkingFolder::Home,
-    };
+    let folder = working_folder(state, thread);
     Decision {
         events: vec![Event::TurnStarted {
             thread_id,
@@ -652,6 +718,7 @@ fn start_turn(state: &State, thread: &Thread, text: &str, ctx: DecideContext) ->
             text: text.to_owned(),
             folder,
             resume: thread.provider_session.clone(),
+            auto_resume: thread.auto_resume,
         }],
     }
 }
@@ -1558,6 +1625,7 @@ mod tests {
                     text: "  hello\n".into(),
                     folder: WorkingFolder::Home,
                     resume: None,
+                    auto_resume: None,
                 }],
             }
         );
@@ -1591,6 +1659,7 @@ mod tests {
                 text: "hi".into(),
                 folder: WorkingFolder::Project(ProjectRoot::from_stored(abs("work/app"))),
                 resume: Some("s-1".into()),
+                auto_resume: None,
             }]
         );
     }
@@ -1634,6 +1703,7 @@ mod tests {
             text: text.into(),
             folder: WorkingFolder::Home,
             resume: None,
+            auto_resume: None,
         }
     }
 
@@ -2801,5 +2871,221 @@ mod tests {
         ] {
             assert_eq!(event.subject(), Subject::Thread(thread_id));
         }
+    }
+
+    // Auto-resume after a usage limit.
+
+    const HOUR_MS: u64 = 60 * 60 * 1_000;
+
+    fn set_auto_resume(auto_resume: Option<bool>) -> Command {
+        Command::SetAutoResume {
+            thread_id: ThreadId::new(1),
+            auto_resume,
+        }
+    }
+
+    #[test]
+    fn a_thread_follows_the_setting_until_it_overrides_it() {
+        let state = thread_in_no_project();
+        assert_eq!(state.threads[&ThreadId::new(1)].auto_resume, None);
+        let decision = decide(&state, &set_auto_resume(Some(false)), ctx_at(2)).unwrap();
+        assert_eq!(
+            decision,
+            Decision {
+                events: vec![Event::AutoResumeSet {
+                    thread_id: ThreadId::new(1),
+                    auto_resume: Some(false),
+                }],
+                // No turn has run: there is no process to tell.
+                effects: vec![],
+            }
+        );
+        let state = then(state, &set_auto_resume(Some(false)), 2);
+        assert_eq!(state.threads[&ThreadId::new(1)].auto_resume, Some(false));
+        // Asked again, nothing changes.
+        assert_eq!(
+            decide(&state, &set_auto_resume(Some(false)), ctx_at(3)).unwrap(),
+            Decision::default()
+        );
+        let state = then(state, &set_auto_resume(None), 4);
+        assert_eq!(state.threads[&ThreadId::new(1)].auto_resume, None);
+        assert_eq!(
+            decide(
+                &state,
+                &Command::SetAutoResume {
+                    thread_id: ThreadId::new(9),
+                    auto_resume: None
+                },
+                ctx_at(5)
+            ),
+            Err(DecideError::UnknownThread(ThreadId::new(9)))
+        );
+    }
+
+    #[test]
+    fn a_thread_that_has_run_tells_its_process_of_a_new_override() {
+        let state = then(thread_in_no_project(), &send(1, "hi"), 2);
+        assert_eq!(
+            decide(&state, &set_auto_resume(Some(true)), ctx_at(3))
+                .unwrap()
+                .effects,
+            vec![Effect::ApplyAutoResume {
+                thread_id: ThreadId::new(1),
+                auto_resume: Some(true),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_turn_runs_with_the_threads_override() {
+        let state = then(thread_in_no_project(), &set_auto_resume(Some(false)), 2);
+        let effects = decide(&state, &send(1, "hi"), ctx_at(3)).unwrap().effects;
+        assert!(matches!(
+            &effects[..],
+            [Effect::RunTurn {
+                auto_resume: Some(false),
+                ..
+            }]
+        ));
+    }
+
+    /// Thread 1 with session `s`, running turn 1, which waits for a limit
+    /// that resets at `resets_at` (ms).
+    fn waiting_for_limit(resets_at: Option<u64>) -> State {
+        let state = then(thread_in_no_project(), &send(1, "hi"), 2);
+        let state = then(
+            state,
+            &Command::RecordProviderSession {
+                thread_id: ThreadId::new(1),
+                session_id: "s".into(),
+            },
+            3,
+        );
+        then(
+            state,
+            &Command::WaitForUsageLimit {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                resets_at: resets_at.map(Timestamp::from_millis),
+            },
+            4,
+        )
+    }
+
+    fn interrupted_run() -> Command {
+        Command::EndInterruptedTurn {
+            thread_id: ThreadId::new(1),
+        }
+    }
+
+    #[test]
+    fn a_run_interrupted_while_waiting_for_a_limit_reopens_its_session_to_go_on() {
+        let resets = 10 * HOUR_MS;
+        let state = waiting_for_limit(Some(resets));
+        // Before the reset, and up to a day after it.
+        for now in [5, resets + 23 * HOUR_MS] {
+            let decision = decide(&state, &interrupted_run(), ctx_at(now)).unwrap();
+            assert_eq!(
+                decision,
+                Decision {
+                    events: vec![],
+                    effects: vec![Effect::ResumeTurn {
+                        thread_id: ThreadId::new(1),
+                        turn: 1,
+                        folder: WorkingFolder::Home,
+                        session: "s".into(),
+                        auto_resume: None,
+                    }],
+                },
+                "{now}"
+            );
+        }
+        // Still waiting, still running.
+        assert_eq!(
+            status(&state),
+            crate::ThreadStatus::WaitingForUsageLimit {
+                resets_at: Some(Timestamp::from_millis(resets))
+            }
+        );
+    }
+
+    #[test]
+    fn approvals_a_reopened_turn_held_are_cancelled() {
+        let state = then(waiting_for_limit(Some(HOUR_MS)), &ask(1, "r"), 5);
+        let decision = decide(&state, &interrupted_run(), ctx_at(6)).unwrap();
+        assert_eq!(
+            decision.events,
+            vec![Event::ApprovalResolved {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                request_id: "r".into(),
+                outcome: crate::ApprovalOutcome::Cancelled,
+            }]
+        );
+        assert!(matches!(&decision.effects[..], [Effect::ResumeTurn { .. }]));
+    }
+
+    #[test]
+    fn a_wait_whose_reset_is_over_a_day_past_stays_limited_for_the_user() {
+        let resets = 10 * HOUR_MS;
+        let state = waiting_for_limit(Some(resets));
+        let now = resets + 24 * HOUR_MS;
+        let decision = decide(&state, &interrupted_run(), ctx_at(now)).unwrap();
+        let limited = TurnOutcome::UsageLimited {
+            resets_at: Some(Timestamp::from_millis(resets)),
+        };
+        assert_eq!(
+            decision,
+            Decision::from(vec![Event::TurnEnded {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                outcome: limited,
+                reply: None,
+                usage: None,
+                ended_at: Timestamp::from_millis(now),
+            }])
+        );
+    }
+
+    #[test]
+    fn a_wait_with_no_reset_known_or_auto_resume_turned_off_stays_limited() {
+        for state in [
+            waiting_for_limit(None),
+            then(
+                waiting_for_limit(Some(HOUR_MS)),
+                &set_auto_resume(Some(false)),
+                5,
+            ),
+        ] {
+            let decision = decide(&state, &interrupted_run(), ctx_at(6)).unwrap();
+            assert!(decision.effects.is_empty(), "{decision:?}");
+            assert!(matches!(
+                &decision.events[..],
+                [Event::TurnEnded {
+                    outcome: TurnOutcome::UsageLimited { .. },
+                    ..
+                }]
+            ));
+        }
+    }
+
+    #[test]
+    fn a_waiting_turn_the_user_was_stopping_ends_interrupted() {
+        let state = then(
+            waiting_for_limit(Some(HOUR_MS)),
+            &Command::StopTurn {
+                thread_id: ThreadId::new(1),
+            },
+            5,
+        );
+        let decision = decide(&state, &interrupted_run(), ctx_at(6)).unwrap();
+        assert!(decision.effects.is_empty());
+        assert!(matches!(
+            &decision.events[..],
+            [Event::TurnEnded {
+                outcome: TurnOutcome::Interrupted,
+                ..
+            }]
+        ));
     }
 }

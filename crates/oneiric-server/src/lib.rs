@@ -103,8 +103,8 @@ impl DaemonSettings {
 }
 
 /// What the adapter needs of `loaded`: the path the settings give claude
-/// (blank: claude is looked for), the model (blank: claude's own default)
-/// and the permission mode.
+/// (blank: claude is looked for), the model (blank: claude's own default),
+/// the permission mode and auto-resume.
 fn claude_config_of(loaded: &Loaded) -> ClaudeConfig {
     let claude = &loaded.settings.providers.claude;
     let given = |value: &Option<String>| {
@@ -125,6 +125,7 @@ fn claude_config_of(loaded: &Loaded) -> ClaudeConfig {
             ClaudePermissionMode::DontAsk => PermissionMode::DontAsk,
             ClaudePermissionMode::BypassPermissions => PermissionMode::BypassPermissions,
         },
+        auto_resume: claude.auto_resume,
     }
 }
 

@@ -27,6 +27,16 @@
 //! a turn goes to the effect that owns the thread's process, which asks
 //! `claude` to interrupt it (once `claude` has begun it), and the turn
 //! ends as `claude` reports it (its pending approvals cancelled with it).
+//!
+//! Auto-resume after a usage limit is Claude's own wait (ADR 0012): a
+//! thread's `claude` starts with `autoContinueAtUsageLimit` as the
+//! thread's choice says, else the user's setting, and is told again
+//! (`apply_flag_settings`) when either changes while it runs
+//! ([`Effect::ApplyAutoResume`], or the settings). Turned off while a turn
+//! waits, the turn stops waiting and ends usage-limited. A daemon that
+//! stops while a turn waits leaves the turn running, for the next start to
+//! take up again ([`Effect::ResumeTurn`]: the session reopened with
+//! `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`, which re-runs the turn).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -112,12 +122,19 @@ enum Inbox {
     Stop { turn: u64 },
     /// The thread was deleted: stop the process, reporting nothing more.
     End,
+    /// The thread's choice of auto-resume is now this (`None`: the
+    /// setting).
+    AutoResume(Option<bool>),
 }
 
 /// A turn handed to a thread's process.
 struct Message {
     turn: u64,
-    text: String,
+    /// What to send; `None` for a turn `claude` re-runs by itself (a
+    /// session reopened to go on with an interrupted turn).
+    text: Option<String>,
+    /// The thread's choice of auto-resume when the turn was asked for.
+    auto_resume: Option<bool>,
 }
 
 impl ClaudeExecutor {
@@ -170,21 +187,53 @@ impl Executor for ClaudeExecutor {
                 text,
                 folder,
                 resume,
+                auto_resume,
             } => {
                 let message = Message {
                     turn: *turn,
-                    text: text.clone(),
+                    text: Some(text.clone()),
+                    auto_resume: *auto_resume,
                 };
                 let options = RunOptions {
-                    cwd: match folder {
-                        WorkingFolder::Project(root) => Some(PathBuf::from(root.as_str())),
-                        WorkingFolder::Home => None,
-                    },
+                    cwd: cwd_of(folder),
                     resume: resume.clone(),
                     settings: Map::new(),
-                    ..self.inner.start_options()
+                    ..self.inner.start_options(*auto_resume)
                 };
                 self.run_turn(*thread_id, message, options, ctx)
+            }
+            Effect::ResumeTurn {
+                thread_id,
+                turn,
+                folder,
+                session,
+                auto_resume,
+            } => {
+                let message = Message {
+                    turn: *turn,
+                    text: None,
+                    auto_resume: *auto_resume,
+                };
+                let options = RunOptions {
+                    cwd: cwd_of(folder),
+                    resume: Some(session.clone()),
+                    resume_interrupted_turn: true,
+                    settings: Map::new(),
+                    ..self.inner.start_options(*auto_resume)
+                };
+                self.run_turn(*thread_id, message, options, ctx)
+            }
+            Effect::ApplyAutoResume {
+                thread_id,
+                auto_resume,
+            } => {
+                // To the process, if one runs; the next one starts with it.
+                if let Some(SlotState::Live(inbox)) =
+                    self.inner.lock().get(thread_id).map(|slot| &slot.state)
+                {
+                    let _ = inbox.send(Inbox::AutoResume(*auto_resume));
+                }
+                Box::pin(async { None })
             }
             Effect::AnswerApproval {
                 thread_id,
@@ -229,6 +278,11 @@ impl ClaudeExecutor {
         // message either reaches a live process or starts a new one.
         let mut threads = self.inner.lock();
         let previous = match threads.get(&thread_id).map(|slot| &slot.state) {
+            // A turn to re-run by itself, with a process running for the
+            // thread already (asked twice): that process has it.
+            Some(SlotState::Live(_)) if message.text.is_none() => {
+                return Box::pin(async { None });
+            }
             Some(SlotState::Live(inbox)) => match inbox.send(Inbox::Turn(message)) {
                 Ok(()) => return Box::pin(async { None }),
                 // Its process ended without removing itself (its task was
@@ -238,7 +292,7 @@ impl ClaudeExecutor {
                 }
                 // A turn was sent, so a turn comes back.
                 Err(mpsc::error::SendError(
-                    Inbox::Answer { .. } | Inbox::Stop { .. } | Inbox::End,
+                    Inbox::Answer { .. } | Inbox::Stop { .. } | Inbox::End | Inbox::AutoResume(_),
                 )) => {
                     return Box::pin(async { None });
                 }
@@ -307,6 +361,7 @@ impl ClaudeExecutor {
             },
         );
         let owner = Owner {
+            config: Some(self.inner.config.clone()),
             inner: Arc::clone(&self.inner),
             thread_id,
             process,
@@ -315,18 +370,23 @@ impl ClaudeExecutor {
             stop_wanted: None,
             thinking_since: None,
             streamed_at: None,
+            auto_resume: None,
+            told_auto_resume: options.auto_resume.unwrap_or(true),
+            reopened: false,
         };
         Box::pin(owner.own(messages, previous, options))
     }
 }
 
 impl Inner {
-    /// What the settings say a thread's `claude` starts with now.
-    fn start_options(&self) -> RunOptions {
+    /// What the settings say a thread's `claude` starts with now, for a
+    /// thread whose own choice of auto-resume is `auto_resume`.
+    fn start_options(&self, auto_resume: Option<bool>) -> RunOptions {
         let config = self.config.borrow();
         RunOptions {
             model: config.model.clone(),
             permission_mode: config.permission_mode,
+            auto_resume: Some(auto_resume.unwrap_or(config.auto_resume)),
             ..RunOptions::default()
         }
     }
@@ -384,6 +444,16 @@ struct Owner {
     /// When what streams was last sent on, so it goes at most every
     /// [`STREAMING_EVERY`].
     streamed_at: Option<Instant>,
+    /// The settings, followed while the process runs so a change to
+    /// auto-resume reaches it; `None` once they no longer change.
+    config: Option<ConfigFeed>,
+    /// The thread's own choice of auto-resume (`None`: the setting).
+    auto_resume: Option<bool>,
+    /// What `claude` was last told of auto-resume.
+    told_auto_resume: bool,
+    /// The process was reopened to re-run an interrupted turn, which
+    /// `claude` has not begun yet.
+    reopened: bool,
 }
 
 /// How often what a turn streams is sent on, at most: often enough to
@@ -409,6 +479,7 @@ impl Owner {
             return None;
         };
         self.current = Some(first.turn);
+        self.auto_resume = first.auto_resume;
         let launched = tokio::select! {
             launched = self.inner.launcher.launch(options) => launched,
             () = self.ctx.stopping() => {
@@ -427,14 +498,27 @@ impl Owner {
             }
         };
         tracing::info!(thread = %self.thread_id, pid = ?run.pid(), "claude started");
-        if run.send(&first.text).is_err() {
-            return self.exited(run, &mut messages).await;
+        match &first.text {
+            Some(text) => {
+                if run.send(text).is_err() {
+                    return self.exited(run, &mut messages).await;
+                }
+            }
+            // claude re-runs the interrupted turn by itself.
+            None => self.reopened = true,
         }
         let mut idle_since: Option<Instant> = None;
         loop {
             let idle_deadline = idle_since.map(|since| since + self.inner.idle_after);
             tokio::select! {
                 () = self.ctx.stopping() => return self.stop(run).await,
+                changed = settings_changed(self.config.as_mut()) => {
+                    if changed {
+                        self.tell_auto_resume(&mut run).await;
+                    } else {
+                        self.config = None;
+                    }
+                }
                 inbox = messages.recv() => {
                     // The slot holds the sender until this process retires
                     // or ends, so there is always one.
@@ -443,9 +527,14 @@ impl Owner {
                         Some(Inbox::Turn(message)) => {
                             idle_since = None;
                             self.current = Some(message.turn);
-                            if run.send(&message.text).is_err() {
+                            let Some(text) = message.text else { continue };
+                            if run.send(&text).is_err() {
                                 return self.exited(run, &mut messages).await;
                             }
+                        }
+                        Some(Inbox::AutoResume(auto_resume)) => {
+                            self.auto_resume = auto_resume;
+                            self.tell_auto_resume(&mut run).await;
                         }
                         Some(Inbox::Answer { request_id, answer }) => {
                             match run.answer(&request_id, answer) {
@@ -457,6 +546,14 @@ impl Owner {
                                 ),
                                 Err(_) => return self.exited(run, &mut messages).await,
                             }
+                        }
+                        Some(Inbox::Stop { turn }) if self.reopened && self.current == Some(turn) => {
+                            // claude has not taken the turn up again, and
+                            // may never: end it here, and the process.
+                            tracing::info!(thread = %self.thread_id, "stopped before claude went on; stopping claude");
+                            self.inner.forget(self.thread_id, self.process);
+                            run.shutdown().await;
+                            return self.end_current(TurnOutcome::Interrupted);
                         }
                         Some(Inbox::Stop { turn }) => self.stop_turn(&mut run, turn).await,
                         Some(Inbox::End) => {
@@ -474,6 +571,7 @@ impl Owner {
                         }
                     }
                     Some(RunEvent::TurnStarted) => {
+                        self.reopened = false;
                         self.report(&mut run, RunEvent::TurnStarted).await;
                         if self.stop_wanted.is_some() && self.stop_wanted == self.current {
                             self.stop_wanted = None;
@@ -496,6 +594,29 @@ impl Owner {
                         None => idle_since = None,
                     }
                 }
+            }
+        }
+    }
+
+    /// Tell `claude` the thread's auto-resume as it is now (the thread's
+    /// choice, else the setting), if that is not what it was last told.
+    /// Turned off while the turn waits for a usage limit, the turn stops
+    /// waiting and ends usage-limited.
+    async fn tell_auto_resume(&mut self, run: &mut Run) {
+        let on = self
+            .auto_resume
+            .unwrap_or_else(|| self.inner.config.borrow().auto_resume);
+        if on == self.told_auto_resume {
+            return;
+        }
+        self.told_auto_resume = on;
+        match tokio::time::timeout(TURN_END_GRACE, run.set_auto_resume(on)).await {
+            Ok(Ok(())) => tracing::info!(thread = %self.thread_id, on, "auto-resume changed"),
+            Ok(Err(err)) => {
+                tracing::warn!(thread = %self.thread_id, on, %err, "claude refused the auto-resume change");
+            }
+            Err(_) => {
+                tracing::warn!(thread = %self.thread_id, on, "claude did not answer the auto-resume change");
             }
         }
     }
@@ -695,6 +816,19 @@ impl Owner {
     /// [`TURN_END_GRACE`] to end, then close `claude`'s input, give it its
     /// grace period to exit, and kill what is left of its tree.
     async fn stop(mut self, mut run: Run) -> Option<Command> {
+        // A turn waiting for a usage limit (or reopened to go on after
+        // one) is left as it is: `claude`'s session keeps it, and the
+        // interruption decides to take it up again at the next start.
+        if let Some(turn) = self.current
+            && (run.waiting_for_usage_limit() || self.reopened)
+        {
+            tracing::info!(thread = %self.thread_id, turn, "stopping while the turn waits for a usage limit; it goes on at the next start");
+            self.inner.forget(self.thread_id, self.process);
+            run.shutdown().await;
+            return Some(Command::EndInterruptedTurn {
+                thread_id: self.thread_id,
+            });
+        }
         if self.current.is_some() || run.in_turn() {
             let deadline = Instant::now() + TURN_END_GRACE;
             let interrupted = tokio::time::timeout_at(deadline, run.interrupt()).await;
@@ -760,6 +894,24 @@ impl Owner {
             reply: None,
             usage: None,
         })
+    }
+}
+
+/// Where a thread's `claude` runs: its project's root, or `None` for the
+/// home folder.
+fn cwd_of(folder: &WorkingFolder) -> Option<PathBuf> {
+    match folder {
+        WorkingFolder::Project(root) => Some(PathBuf::from(root.as_str())),
+        WorkingFolder::Home => None,
+    }
+}
+
+/// Completes when the settings change (`true`), or when they no longer
+/// can (`false`: their sender is gone); never without them.
+async fn settings_changed(config: Option<&mut ConfigFeed>) -> bool {
+    match config {
+        Some(config) => config.changed().await.is_ok(),
+        None => std::future::pending().await,
     }
 }
 

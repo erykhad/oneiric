@@ -96,6 +96,15 @@ pub enum Command {
         decision: ApprovalDecision,
     },
 
+    /// Choose whether the thread's turns go on by themselves once a plan's
+    /// usage limit that stopped them resets: on, off, or `None` to follow
+    /// the user's setting. Its provider process, if one runs, is told at
+    /// once.
+    SetAutoResume {
+        thread_id: ThreadId,
+        auto_resume: Option<bool>,
+    },
+
     /// Stop the thread's running turn: its provider is asked to interrupt
     /// it, and it ends interrupted. Nothing happens if no turn is running.
     StopTurn {

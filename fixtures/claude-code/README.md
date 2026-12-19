@@ -59,6 +59,7 @@ settings, hooks, plugins, skills and MCP servers out. Each process gets
 | `get-usage` | `initialize`, then the `get_usage` control request with `skip_behaviors: true` (what a usage meter asks), its response, and the exit. No prompt, so no model tokens. |
 | `usage-limit-wait` | `--settings {"autoContinueAtUsageLimit":true}`: the CLI waits inside the turn for the limit to reset and then continues, reporting `system/api_retry` frames with `usage_limit {rate_limit_type, resets_at}` meanwhile. One prompt, watched up to 5 minutes; if the turn ends sooner it is finished as usual, else the recorder kills the process tree. |
 | `usage-limit-resume` | A host restarting while a turn waits. Process one (setting on) runs until its first `api_retry` with `usage_limit` (up to 2 minutes), 5 s more, and is killed. Process two is `--resume <session id>` with `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`, which re-runs the interrupted turn by itself (no new prompt); recorded until its `result` or 2 minutes. |
+| `usage-limit-turn-off` | A host turning auto-resume off while a turn waits (what oneiric does, ADR 0012). With the setting on, the turn runs until its first `api_retry` with `usage_limit` (up to 2 minutes); then `apply_flag_settings` with `{"autoContinueAtUsageLimit":false}` and an `interrupt`, and the turn is recorded until its `result` or 2 minutes. |
 | `usage-limit-stop` | `--settings {"autoContinueAtUsageLimit":false}`: the limit stops the turn, an `assistant` message with `error: "rate_limit"` and `is_api_error_message`, then an error `result` (`api_error_status` 429). Watched up to 5 minutes, since ordinary 429 retries come first. |
 
 The `usage-limit-*` scenarios are useful only while the login really is at
@@ -143,7 +144,7 @@ the recorder, before it writes.
 just record-claude                 # every scenario but the usage-limit ones
 just record-claude plain-turn fork # only these
 just record-claude get-usage       # plan usage, no model tokens
-just record-claude usage-limit-wait usage-limit-resume usage-limit-stop  # only while limited
+just record-claude usage-limit-wait usage-limit-resume usage-limit-stop usage-limit-turn-off  # only while limited
 just record-claude --hide Kraków plan-mode                 # hide one more word
 just record-claude --rescrub fixtures/claude-code/2.1.352  # scrub again after adding a rule
 just record-claude --joined fixtures/claude-code/2.1.352   # each streamed block joined, for grepping
@@ -175,6 +176,7 @@ values), and `claude_fixtures.rs` checks them like the recordings.
 | `usage-limit-wait.jsonl` | `usage-limit-wait`, ending the way it would if the limit reset within the cap: a rejected `rate_limit_event`, an `api_retry` with `usage_limit`, a retry refused again, then an allowed `rate_limit_event`, the reply and a success `result` |
 | `usage-limit-resume.jsonl` | `usage-limit-resume`, the limit reset by the time the second process re-runs the turn (`resume_reason: "interrupted_turn"` on its reply and `result`) |
 | `usage-limit-stop.jsonl` | `usage-limit-stop` |
+| `usage-limit-turn-off.jsonl` | `usage-limit-turn-off`: `usage-limit-wait.jsonl` up to its first `api_retry`, then the two requests answered with success, an `error_during_execution` `result` as `2.1.352/interrupt.jsonl` ends, and idle |
 | `approval-exit.jsonl` | `approval-exit` (`claude` dying while a tool approval waits for its answer; the recorder kills the process tree at the `can_use_tool` request): `2.1.352/tool-allowed.jsonl` up to that request, then the kill's note and an `exit` with code `null` |
 | `steer.jsonl` | `steer`: a turn interrupted mid-tool, then the next message to the same process: `2.1.352/interrupt.jsonl`'s process up to its `idle`, then `2.1.352/two-turns.jsonl`'s second turn (its ids renumbered after the first part's), as steering a turn (interrupt, then send) would record it |
 
@@ -184,7 +186,8 @@ the two turns): the usage-limit message's wording after
 the `You've hit your` prefix, `api_retry`'s `attempt`, `max_retries` and
 `retry_delay_ms` during a usage-limit wait, whether a retry repeats the
 `rate_limit_event`, which frames the resumed process sends before its
-reply, and the exit codes. A recording settles each. `approval-exit` guesses
+reply, whether `apply_flag_settings` is taken mid-wait and what an
+interrupted wait's `result` says, and the exit codes. A recording settles each. `approval-exit` guesses
 nothing the recorder does not do itself, but has not been run.
 
 A scenario's recording replaces its synthetic file: once

@@ -1554,6 +1554,7 @@ mod tests {
             approvals: Vec::new(),
             queue: Vec::new(),
             queue_paused: false,
+            auto_resume: None,
         }
     }
 

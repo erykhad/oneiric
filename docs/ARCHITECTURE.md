@@ -28,14 +28,14 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-protocol` | Wire messages, `PROTOCOL_VERSION`, JSON Schema | Contain behaviour or depend on the domain (`oneiric-core`) |
 | `oneiric-store` | The SQLite event log and its outbox, their on-disk formats (pinned by tests) and every SQL statement, including snapshot and restore under the database lock | Know about the network or updates |
 | `oneiric-engine` | The orchestrator thread; command ordering; publishing; the effect worker and the `Executor` interface real executors implement; each client's resume stream (where it starts, what it missed, live changes); threads' transcripts, a page of turns at a time and each change as it is committed | Open sockets, depend on UI |
-| `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the Claude provider's executor (`ClaudeExecutor`: runs `Effect::RunTurn` on a thread's `claude`, the one mapping between adapter events and commands); the `oneiricd` binary and its graceful shutdown; `TestDaemon` (optionally on a fake `claude`) behind `test-support` | Decide anything itself |
+| `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the Claude provider's executor (`ClaudeExecutor`: runs `Effect::RunTurn` and `Effect::ResumeTurn` on a thread's `claude`, the one mapping between adapter events and commands); the `oneiricd` binary and its graceful shutdown; `TestDaemon` (optionally on a fake `claude`) behind `test-support` | Decide anything itself |
 | `oneiric-settings` | The daemon's `settings.json`: reading it as JSONC into `oneiric_protocol::settings::Settings`, a default for whatever it cannot use, and a problem for each; watching it and keeping the last good settings when a change leaves it unusable; writing one setting while keeping the rest of the file (ADR 0006) | Know about the protocol's messages or the engine |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries; `record-claude`, which records the real Claude Code CLI's protocol into `fixtures/claude-code/` | Be depended on by anything that ships |
-| `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, the status check (where `claude` is and how it was found, its version, the plan or platform `initialize` reports) and its monitor, the daemon's settings for Claude as what starts a `claude` reads them (`ClaudeConfig`), and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, tool approvals held until answered, and `RunEvent`s, its canonical events); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
+| `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, the status check (where `claude` is and how it was found, its version, the plan or platform `initialize` reports) and its monitor, the daemon's settings for Claude as what starts a `claude` reads them (`ClaudeConfig`), and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, tool approvals held until answered, auto-resume told at start and with `apply_flag_settings`, a turn re-run after a restart, and `RunEvent`s, its canonical events); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
 | `oneiric-process` | Spawning, waiting for and killing processes; agent processes as process trees (piped stdio, a Windows job object or a Unix process group, killed whole on stop or drop); resolving a program on `PATH`, refusing `.cmd`/`.bat` | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater (and the desktop app, for its config directory): the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
@@ -124,8 +124,9 @@ A thread runs turns on its provider, Claude, one at a time (ADR 0008):
    executor stopping an idle process.
 3. The run spawns `claude` with the base flags plus
    `--include-partial-messages --permission-prompt-tool stdio`, one
-   `--settings` JSON object (empty for now; a later slice adds
-   `autoContinueAtUsageLimit` to it), `--model <name>` when the settings
+   `--settings` JSON object holding `autoContinueAtUsageLimit` (auto-resume:
+   the thread's own choice, else `providers.claude.autoResume`; see
+   "Auto-resume" below), `--model <name>` when the settings
    choose one (`providers.claude.model`), `--allow-dangerously-skip-permissions`
    only when the settings choose the bypass mode, and `--resume <session
    id>` when there is one, then sends `initialize` and
@@ -277,8 +278,32 @@ to accept with `ExitPlanMode`) is declined at once and recorded as
 **Restarts.** A `claude` dies with the daemon, so a `RunTurn` effect a
 previous run left pending is reported interrupted at start (ADR 0009),
 and `decide` ends the thread's running turn as interrupted. The turn is
-not run again (whether to, with `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`,
-is a product decision still open); the next message resumes the session.
+not run again; the next message resumes the session. A turn waiting for a
+usage limit is the exception (see "Auto-resume" below).
+
+**Auto-resume** (ADR 0012). When a usage limit stops a turn, Claude itself
+waits for the reset and goes on (`autoContinueAtUsageLimit`); oneiric adds
+no timer and no "continue" prompt. Whether it waits is the thread's own
+choice (`set_auto_resume { thread_id, auto_resume }`: `true`, `false`, or
+`null` to follow the setting; `AutoResumeSet`, the row's `auto_resume`),
+else the user's setting `providers.claude.autoResume` (on by default).
+The executor passes it at each start and, when either changes while the
+thread's `claude` runs, sends `apply_flag_settings`
+(`Effect::ApplyAutoResume`, or the settings feed). Turned off while a turn
+waits, the run also interrupts the turn, which ends usage-limited, as it
+would have without the wait; with it off, a limited turn ends usage-limited
+and nothing is scheduled. A daemon that stops while a turn waits does not
+interrupt it: it closes `claude` and reports `EndInterruptedTurn`. For a
+turn that was waiting, `decide` asks for `Effect::ResumeTurn` (the session
+reopened with `--resume` and `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`, which
+re-runs the turn; the turn stays running and waiting until its first
+reply), if the reset is less than a day before `ctx.now`
+(`RESUME_WITHIN_MS`), a reset and a session are known, the user was not
+stopping it and the thread has not turned auto-resume off; otherwise the
+turn ends usage-limited. A stop before the reopened `claude` has begun the
+turn ends it there and closes that `claude`. Whether `claude` honours all
+this headless is not yet confirmed by a recording; the synthetic
+`usage-limit-*` files stand in.
 
 **Shutdown.** `oneiricd` stops on Ctrl+C, the console closing, a logoff
 or a system shutdown (SIGTERM on Unix): it stops serving, then
@@ -530,10 +555,12 @@ chosen with the platform's file dialog (Change…), or Reset to look for it
 again; Claude's default model, chosen from the models `claude` offers as
 the daemon's status sends them (Claude's own default unsets it); and the
 default permission mode, Claude's six by their titles, with what the one
-chosen means under the row (bypass's in the warning tone). The title,
+chosen means under the row (bypass's in the warning tone); and
+auto-resume after a usage limit, a switch (gpui-component's), as every
+boolean setting is. The title,
 description, scope, choices (each with its title, description and
 `x-oneiric-danger`) and the control a setting takes (`x-oneiric-control`:
-`program`, `model`) come from the settings schema (`oneiric_protocol::settings::definitions`); the window
+`program`, `model`; a boolean is a switch) come from the settings schema (`oneiric_protocol::settings::definitions`); the window
 only groups settings into sections. `AppView` owns the daemon's settings as an
 `Entity<SettingsModel>`, so the window opens up to date; the view keeps
 only its search text and section. The connection thread sends

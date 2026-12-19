@@ -31,7 +31,7 @@ pub(crate) const BASE_ARGS: [&str; 6] = [
 /// user's own setup (`CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_USE_BEDROCK`,
 /// `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_GIT_BASH_PATH`, `ANTHROPIC_*`,
 /// …) reaches `claude` as it would in a terminal.
-const REMOVED_ENV: [&str; 16] = [
+const REMOVED_ENV: [&str; 18] = [
     "CLAUDECODE",
     "CLAUDE_CODE_ENTRYPOINT",
     "CLAUDE_AGENT_SDK_VERSION",
@@ -47,6 +47,11 @@ const REMOVED_ENV: [&str; 16] = [
     "CLAUDE_EFFORT",
     "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
     "CLAUDE_CODE_EXECPATH",
+    // Re-runs the session's interrupted turn by itself: set only for a
+    // thread's run that asks for it (`RunOptions::resume_interrupted_turn`),
+    // never inherited by every claude.
+    "CLAUDE_CODE_RESUME_INTERRUPTED_TURN",
+    "CLAUDE_CODE_RESUME_REASON",
     // Set below for every claude the adapter starts; removed first so an
     // inherited value never wins.
     "CLAUDE_CODE_SDK_READS_SESSION_STATE",

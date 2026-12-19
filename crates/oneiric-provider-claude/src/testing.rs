@@ -16,6 +16,9 @@ pub struct Recorded {
     pub version: String,
     pub scenario: String,
     pub process: usize,
+    /// Where the recorder killed the process tree, the fake waits for the
+    /// host to close it instead of exiting ([`Recorded::held_at_kill`]).
+    pub held_at_kill: bool,
 }
 
 impl Recorded {
@@ -24,7 +27,16 @@ impl Recorded {
             version: version.to_owned(),
             scenario: scenario.to_owned(),
             process,
+            held_at_kill: false,
         }
+    }
+
+    /// Played so that where the recorder killed the process, the fake
+    /// keeps running until the host closes it: a daemon that stops (or
+    /// restarts) while this process runs kills it itself.
+    pub fn held_at_kill(mut self) -> Self {
+        self.held_at_kill = true;
+        self
     }
 }
 
@@ -58,10 +70,9 @@ impl FakeClaude {
 
 impl Launcher for FakeClaude {
     fn launch(&self, options: RunOptions) -> Launch {
-        let mode = options.permission_mode;
         let index = {
             let mut launches = self.launches.lock().unwrap_or_else(PoisonError::into_inner);
-            launches.push(options);
+            launches.push(options.clone());
             launches.len() - 1
         };
         let play = self.plays.get(index).or_else(|| self.plays.last()).cloned();
@@ -71,9 +82,12 @@ impl Launcher for FakeClaude {
                     "the fake claude has no recording to play".into(),
                 ))
             })?;
-            let steps = replay::load(&play.version, &play.scenario, play.process);
+            let mut steps = replay::load(&play.version, &play.scenario, play.process);
+            if play.held_at_kill {
+                steps = replay::held_at_kill(steps);
+            }
             let (transport, _player) = replay::play_leniently(steps);
-            Run::begin(Session::over(transport), mode).await
+            Run::begin_with(Session::over(transport), &options).await
         })
     }
 }

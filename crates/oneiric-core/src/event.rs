@@ -54,6 +54,13 @@ pub enum Event {
     ThreadDeleted {
         thread_id: ThreadId,
     },
+    /// The thread's own choice of whether a turn a plan's usage limit
+    /// stops waits for the limit to reset and goes on: on, off, or `None`
+    /// to follow the user's setting (`providers.claude.autoResume`).
+    AutoResumeSet {
+        thread_id: ThreadId,
+        auto_resume: Option<bool>,
+    },
     /// The thread's turn number `turn` began: with the user's message,
     /// or, with `text: None`, by the provider itself (a background task
     /// it ran finished and it went on with it).
@@ -188,6 +195,7 @@ impl Event {
             | Self::ThreadArchived { thread_id, .. }
             | Self::ThreadUnarchived { thread_id }
             | Self::ThreadDeleted { thread_id }
+            | Self::AutoResumeSet { thread_id, .. }
             | Self::TurnStarted { thread_id, .. }
             | Self::ProviderSessionStarted { thread_id, .. }
             | Self::UsageLimitWaitStarted { thread_id, .. }
