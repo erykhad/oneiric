@@ -23,10 +23,12 @@
   stopped it, or the daemon stopped or died while it ran), usage-limited (a plan's limit stopped it)
   or failed (the provider reported an error, could not start, or exited).
 - **Thread status**: what a thread is doing, from its current turn: idle,
-  running, waiting for a usage limit (a turn the provider holds until
-  the plan's limit resets, then goes on with), or needing approval (an
-  approval waits for the user's answer; it outranks waiting for a usage
-  limit, which ends by itself).
+  running, or waiting for a usage limit (a turn the provider holds until
+  the plan's limit resets, then goes on with). While no turn runs, it says
+  how the last one ended if that needs the user, until the next turn
+  starts: failed, or usage-limited (with when the limit resets). A
+  running turn needing approval (an approval waits for the user's answer)
+  outranks waiting for a usage limit, which ends by itself.
 - **Provider**: a coding agent backend (Claude Code, Codex, an ACP agent).
 - **Adapter**: code that maps one provider's protocol onto canonical provider events.
 - **Capability**: something a provider can really do (interrupt, approvals,

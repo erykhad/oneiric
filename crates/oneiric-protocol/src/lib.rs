@@ -398,11 +398,13 @@ pub struct WireApproval {
     pub requested_at_ms: u64,
 }
 
-/// What a thread is doing.
+/// What a thread is doing; while it runs no turn, how its last turn
+/// ended if that needs the user, until its next turn starts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum WireThreadStatus {
-    /// No turn is running.
+    /// No turn is running (and the last one, if any, completed or was
+    /// stopped).
     #[default]
     Idle,
     /// A turn is running.
@@ -415,6 +417,12 @@ pub enum WireThreadStatus {
     /// approval (the row's `approvals`). It outranks waiting for a usage
     /// limit, which ends by itself.
     NeedsApproval,
+    /// No turn is running, and the last one failed.
+    Failed,
+    /// No turn is running, and a plan's usage limit stopped the last one;
+    /// it resets at `resets_at_ms` (milliseconds since the Unix epoch) if
+    /// known.
+    UsageLimited { resets_at_ms: Option<u64> },
 }
 
 impl WireThreadStatus {
@@ -506,6 +514,18 @@ mod tests {
         assert!(serde_json::to_string(&waiting).unwrap().ends_with(
             r#""status":{"state":"waiting_for_usage_limit","resets_at_ms":946684800000}}"#
         ));
+        let failed = thread(WireThreadStatus::Failed);
+        assert!(
+            serde_json::to_string(&failed)
+                .unwrap()
+                .ends_with(r#""status":{"state":"failed"}}"#)
+        );
+        let limited = thread(WireThreadStatus::UsageLimited { resets_at_ms: None });
+        assert!(
+            serde_json::to_string(&limited)
+                .unwrap()
+                .ends_with(r#""status":{"state":"usage_limited","resets_at_ms":null}}"#)
+        );
         let idle = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;
         assert_eq!(
             serde_json::to_string(&thread(WireThreadStatus::Idle)).unwrap(),

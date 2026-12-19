@@ -146,7 +146,11 @@ A thread runs turns on its provider, Claude, one at a time (ADR 0008):
    and the turn's usage (tokens, and its cost from
    `model_usage_since_last_result`); streamed deltas are not kept. A turn
    `claude` begins by itself (going on with a finished background task)
-   is recorded as one with no text.
+   is recorded as one with no text. A failed or usage-limited turn stays
+   on the thread's row until its next turn starts (`status: failed`, or
+   `usage_limited` with `resets_at_ms`); the core keeps the last outcome
+   (`Thread::last_outcome`) and works the status out from it, so clients
+   only show it. A completed or interrupted turn leaves the row idle.
 5. When the turn has ended and no background task runs, `claude` is idle.
    After `IDLE_STOP_AFTER` (10 minutes) idle, the executor stops it
    (close stdin, a grace period, then the process tree is killed) and its
@@ -284,7 +288,10 @@ doing comes with its row (`WireThread::status`): its sidebar row's second
 line says it after the age, in its tone (`RowStatus`): "Running" in the
 accent, or "Waiting for limit · 2h 14m" in the warning tone, counting down
 to the reset against the time the view hands the model, or "Needs
-approval" in the warning tone; nothing while idle. While the thread's
+approval" in the warning tone; after a turn that failed, "Failed" in the
+error tone, and after one a usage limit stopped, "Limited · 2h 14m" in
+the warning tone ("Limited" with no reset ahead), until the next turn
+starts; nothing while idle. While the thread's
 agent waits for an answer, a card for each tool call it asks to run
 (`components::Approval`, the canvas's "Approval" component: the tool
 and its subject in monospace with "Needs approval", then what the agent

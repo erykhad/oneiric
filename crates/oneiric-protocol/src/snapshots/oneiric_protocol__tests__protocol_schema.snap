@@ -709,10 +709,10 @@ expression: json_schema()
         "type": "object"
       },
       "WireThreadStatus": {
-        "description": "What a thread is doing.",
+        "description": "What a thread is doing; while it runs no turn, how its last turn\nended if that needs the user, until its next turn starts.",
         "oneOf": [
           {
-            "description": "No turn is running.",
+            "description": "No turn is running (and the last one, if any, completed or was\nstopped).",
             "properties": {
               "state": {
                 "const": "idle",
@@ -763,6 +763,40 @@ expression: json_schema()
             "properties": {
               "state": {
                 "const": "needs_approval",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No turn is running, and the last one failed.",
+            "properties": {
+              "state": {
+                "const": "failed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No turn is running, and a plan's usage limit stopped the last one;\nit resets at `resets_at_ms` (milliseconds since the Unix epoch) if\nknown.",
+            "properties": {
+              "resets_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "state": {
+                "const": "usage_limited",
                 "type": "string"
               }
             },

@@ -1305,7 +1305,9 @@ fn runs_turn(status: WireThreadStatus) -> bool {
         WireThreadStatus::Running
         | WireThreadStatus::NeedsApproval
         | WireThreadStatus::WaitingForUsageLimit { .. } => true,
-        WireThreadStatus::Idle => false,
+        WireThreadStatus::Idle
+        | WireThreadStatus::Failed
+        | WireThreadStatus::UsageLimited { .. } => false,
     }
 }
 
@@ -2081,6 +2083,53 @@ mod tests {
                 .status_label()
                 .ends_with("command not sent: not connected to oneiricd")
         );
+    }
+
+    /// A turn waiting for an approval is still running: Stop stays, and
+    /// its row says it needs approval (the daemon ranks it over a usage
+    /// limit wait).
+    #[test]
+    fn a_thread_needing_approval_can_be_stopped() {
+        let mut model = selected_thread_with(WireThreadStatus::NeedsApproval);
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "Needs approval".into(),
+                tone: Tone::Warning,
+            })
+        );
+        assert!(model.selected_running());
+        assert!(model.submit_stop().is_some());
+    }
+
+    #[test]
+    fn a_thread_whose_last_turn_failed_or_hit_a_limit_says_so() {
+        let model = selected_thread_with(WireThreadStatus::Failed);
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "Failed".into(),
+                tone: Tone::Error,
+            })
+        );
+        assert!(!model.selected_running());
+        let mut model = selected_thread_with(WireThreadStatus::UsageLimited {
+            resets_at_ms: Some(10 * 60 * 60_000),
+        });
+        model.set_now(10 * 60 * 60_000 - (2 * 60 + 14) * 60_000);
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "Limited · 2h 14m".into(),
+                tone: Tone::Warning,
+            })
+        );
+        assert!(!model.selected_running());
+        // Past the reset, or with none known.
+        model.set_now(10 * 60 * 60_000);
+        assert_eq!(row_status(&model).unwrap().label, "Limited");
+        let model = selected_thread_with(WireThreadStatus::UsageLimited { resets_at_ms: None });
+        assert_eq!(row_status(&model).unwrap().label, "Limited");
     }
 
     #[test]

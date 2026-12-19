@@ -117,8 +117,9 @@ impl WorkspaceModel {
 
 impl WorkspaceModel {
     /// [`Self::fixture_with_projects`] with one thread running a turn (and
-    /// selected) and one waiting for a usage limit that resets in 2h 14m,
-    /// for the gallery and tests.
+    /// selected), one waiting for a usage limit that resets in 2h 14m, one
+    /// whose last turn failed and one whose last turn a usage limit
+    /// stopped (it resets in 1h 5m), for the gallery and tests.
     pub fn fixture_with_turns() -> Self {
         let mut model = Self::fixture_with_projects();
         let now = unix_now_ms();
@@ -131,6 +132,26 @@ impl WorkspaceModel {
             status: WireThreadStatus::WaitingForUsageLimit {
                 resets_at_ms: Some(now + (2 * 60 + 14) * 60_000 + 30_000),
             },
+            approvals: Vec::new(),
+        });
+        model.upsert_thread(&WireThread {
+            thread_id: ThreadId::new(3),
+            project_id: None,
+            title: "Draft release notes".into(),
+            created_at_ms: minutes_ago(4),
+            archived_at_ms: None,
+            status: WireThreadStatus::UsageLimited {
+                resets_at_ms: Some(now + 65 * 60_000 + 30_000),
+            },
+            approvals: Vec::new(),
+        });
+        model.upsert_thread(&WireThread {
+            thread_id: ThreadId::new(1),
+            project_id: Some(ProjectId::new(1)),
+            title: "Refactor the session state machine".into(),
+            created_at_ms: minutes_ago(2 * 24 * 60),
+            archived_at_ms: None,
+            status: WireThreadStatus::Failed,
             approvals: Vec::new(),
         });
         model.upsert_thread(&WireThread {

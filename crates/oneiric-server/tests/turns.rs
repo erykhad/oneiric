@@ -306,7 +306,8 @@ async fn an_approval_still_waiting_when_claude_exits_is_cancelled_with_the_turn(
     let id = create_thread(&mut client).await;
     send(&mut client, message(id, "Write hi to hello.txt")).await;
     until_status(&mut client, id, WireThreadStatus::Running).await;
-    until_status(&mut client, id, WireThreadStatus::Idle).await;
+    // The turn failed, and its row says so.
+    until_status(&mut client, id, WireThreadStatus::Failed).await;
 
     let events = daemon.events();
     assert_eq!(
@@ -439,7 +440,8 @@ async fn a_claude_that_cannot_start_fails_the_turn_instead_of_leaving_it_running
     let id = create_thread(&mut client).await;
     send(&mut client, message(id, "hello")).await;
     until_status(&mut client, id, WireThreadStatus::Running).await;
-    until_status(&mut client, id, WireThreadStatus::Idle).await;
+    // Its row says so until the next turn.
+    until_status(&mut client, id, WireThreadStatus::Failed).await;
     let ends = turn_ends(&daemon.events());
     assert!(
         matches!(&ends[..], [(TurnOutcome::Failed { message }, None)] if message.starts_with("claude could not start")),

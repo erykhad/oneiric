@@ -34,10 +34,13 @@ pub struct TurnUsage {
     pub cost_micro_usd: Option<u64>,
 }
 
-/// What a thread is doing, worked out from its current turn.
+/// What a thread is doing, worked out from its current turn, or, while
+/// none runs, how its last one ended if that needs the user: until the
+/// next turn starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadStatus {
-    /// No turn is running.
+    /// No turn is running, and the last one (if any) completed or was
+    /// interrupted.
     Idle,
     /// A turn is running.
     Running,
@@ -45,6 +48,11 @@ pub enum ThreadStatus {
     /// at `resets_at` if the provider said when; the provider goes on by
     /// itself then.
     WaitingForUsageLimit { resets_at: Option<Timestamp> },
+    /// No turn is running, and the last one failed.
+    Failed,
+    /// No turn is running, and a plan's usage limit stopped the last one;
+    /// the limit resets at `resets_at`, if the provider said when.
+    UsageLimited { resets_at: Option<Timestamp> },
     /// A turn is running and waits for the user to answer an approval.
     /// It outranks a usage-limit wait: the user can act on it, and the
     /// wait ends by itself.
