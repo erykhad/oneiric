@@ -51,6 +51,8 @@ pub mod selector {
     /// The selected thread's composer, and the button that sends it.
     pub const MESSAGE_INPUT: &str = "message-input";
     pub const SEND_MESSAGE_BUTTON: &str = "send-message-button";
+    /// What takes the send button's place while the thread runs a turn.
+    pub const STOP_TURN_BUTTON: &str = "stop-turn-button";
     pub const STATUS_LINE: &str = "status-line";
     pub const ADD_PROJECT_BUTTON: &str = "add-project-button";
     /// The sidebar's empty state's button, on the first run: the same

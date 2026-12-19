@@ -128,4 +128,6 @@ purge the transcript) are effects of the same kind.
   The test daemon shuts its engine down when it restarts.
 - Cancelling one running effect by a decision (stop this turn) is a new
   effect that the executor routes to the running one; there is no generic
-  cancel by id.
+  cancel by id. The first is `Effect::StopTurn` (2026-12-19, schema 4):
+  the executor hands it to the effect that owns the thread's `claude`, and
+  ends it at once.

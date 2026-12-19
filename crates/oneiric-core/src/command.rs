@@ -57,6 +57,12 @@ pub enum Command {
         text: String,
     },
 
+    /// Stop the thread's running turn: its provider is asked to interrupt
+    /// it, and it ends interrupted. Nothing happens if no turn is running.
+    StopTurn {
+        thread_id: ThreadId,
+    },
+
     // Reported by the provider's executor while a thread's provider runs:
     // what it found out, decided like any command. One about a turn that
     // is not the thread's current one is refused.

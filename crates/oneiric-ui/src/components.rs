@@ -25,6 +25,8 @@
 //!   toggles a panel.
 //! - [`SendButton`]: the composer's send button: a dim fill while there is
 //!   nothing to send, the one bright button once there is.
+//! - [`StopButton`]: what takes the send button's place while the thread
+//!   runs a turn: a filled button with a small square and "Stop".
 //! - [`Dot`]: a small round dot in a state's tone.
 //! - [`Notice`]: a bordered block that says what is wrong (the daemon is
 //!   out of reach, a command did not go through).
@@ -1171,6 +1173,96 @@ impl RenderOnce for SendButton {
             .cursor_pointer()
             .on_click(button_click(handler))
             .child(self.icon.size(IconSize::Small.px()))
+            .tagged(self.tag)
+    }
+}
+
+/// What takes the composer's send button's place while its thread runs a
+/// turn, as the design's working conversation has it: a filled button
+/// ([`ControlSize::Send`] tall, surface1) with a small square and "Stop"
+/// in the text colour, and a tooltip naming it with the key bound to its
+/// action.
+#[derive(IntoElement)]
+pub struct StopButton {
+    tag: Tag,
+    tooltip: Option<ButtonTooltip>,
+    on_click: Option<ClickHandler>,
+}
+
+/// The square on the Stop button, and its corners.
+const STOP_SQUARE: Pixels = px(8.);
+const STOP_SQUARE_RADIUS: Pixels = px(2.);
+
+impl StopButton {
+    /// A button labelled with `tag`'s label.
+    pub fn new(tag: Tag) -> Self {
+        Self {
+            tag,
+            tooltip: None,
+            on_click: None,
+        }
+    }
+
+    /// A tooltip saying `text`, with the key bound to `action` in the key
+    /// context `context` ("Stop · Ctrl .").
+    pub fn tooltip_with_action(
+        mut self,
+        text: impl Into<SharedString>,
+        action: &dyn Action,
+        context: &'static str,
+    ) -> Self {
+        self.tooltip = Some(ButtonTooltip {
+            text: text.into(),
+            action: action.boxed_clone().into(),
+            context,
+        });
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for StopButton {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.colors();
+        let handler = self.on_click;
+        let label = self.tag.label.clone();
+        div()
+            .id(ElementId::Name(self.tag.selector.clone()))
+            .flex_none()
+            .h(ControlSize::Send.height())
+            .px_2p5()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .rounded(Radius::Block.px())
+            .bg(colors.element_track)
+            .text_color(colors.text)
+            .typography(TextSize::Meta, cx)
+            .cursor_pointer()
+            .on_click(button_click(handler))
+            .child(
+                div()
+                    .flex_none()
+                    .size(STOP_SQUARE)
+                    .rounded(STOP_SQUARE_RADIUS)
+                    .bg(colors.text),
+            )
+            .child(label)
+            .when_some(self.tooltip, |button, tooltip| {
+                button.tooltip(move |window, cx| {
+                    let key = bound_key(tooltip.action.as_ref(), tooltip.context, window);
+                    Tooltip::new(tooltip.text.clone())
+                        .key_binding(key.map(Kbd::label))
+                        .build(window, cx)
+                })
+            })
             .tagged(self.tag)
     }
 }

@@ -152,6 +152,19 @@ A thread runs turns on its provider, Claude, one at a time (ADR 0008):
    effect ends; the next message starts a new one with `--resume`. A
    `claude` that exits mid-turn fails the turn.
 
+**Stopping a turn.** `stop_turn { thread_id }` commits `TurnStopRequested`
+(the turn is marked stopping) and asks for `Effect::StopTurn`; with no turn
+running it changes nothing, and a second stop sends the request again with
+no new event. The executor routes the effect to the effect that owns the
+thread's `claude`, through the same inbox as later messages, and it ends at
+once. The owner sends `claude` its `interrupt` control request once
+`claude` has begun the turn (an interrupt before that would stop nothing,
+and the next turn would be taken for interrupted), and the turn ends
+`Interrupted` when `claude` says it has ended. The process stays for the
+next message. With no process for the thread (none started, or one
+stopping after it went idle), nothing can be running the turn, so the
+effect's result ends it interrupted.
+
 **Approvals are a later slice.** Until then every `can_use_tool` request
 is answered at once with a denial ("oneiric can't ask for approval
 yet…"), recorded as `ToolCallDenied`, so a turn never hangs; in the
@@ -233,7 +246,10 @@ doing comes with its row (`WireThread::status`): its sidebar row's second
 line says it after the age, in its tone (`RowStatus`): "Running" in the
 accent, or "Waiting for limit · 2h 14m" in the warning tone, counting down
 to the reset against the time the view hands the model; nothing while
-idle.
+idle. While the selected thread runs a turn, Stop takes the send button's
+place (a filled button with a small square, tooltip "Stop · Ctrl ."), and
+it or Ctrl+. (Cmd+. on macOS; the `StopTurn` action) sends `stop_turn`
+through `WorkspaceModel::submit_stop`; Enter still sends what is typed.
 
 A project or thread is renamed in its sidebar row: Rename in the row's
 context menu (gpui-component's `ContextMenuExt`, so Shift+F10 opens it too),

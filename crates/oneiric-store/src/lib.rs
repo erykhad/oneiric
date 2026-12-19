@@ -29,8 +29,10 @@ pub use file::{footprint, remove, restore, snapshot};
 /// database at 1 migrates by gaining an empty outbox. 3 added the first
 /// effect, `run_turn` (and turns' events): nothing changes on disk, but a
 /// build at 2 could not read such an outbox row, so it must refuse the
-/// database (see `encoding`).
-pub const SCHEMA_VERSION: u32 = 3;
+/// database (see `encoding`). 4 added stopping a turn: the `stop_turn`
+/// effect and the `turn_stop_requested` event, which a build at 3 cannot
+/// read.
+pub const SCHEMA_VERSION: u32 = 4;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

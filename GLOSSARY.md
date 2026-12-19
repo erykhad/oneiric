@@ -19,8 +19,8 @@
   one, and the provider can start one itself (going on with a background
   task). The log keeps the message, the outcome, the final reply and the
   usage, not what streamed in between.
-- **Turn outcome**: how a turn ended: completed, interrupted (the daemon
-  stopped or died while it ran), usage-limited (a plan's limit stopped it)
+- **Turn outcome**: how a turn ended: completed, interrupted (the user
+  stopped it, or the daemon stopped or died while it ran), usage-limited (a plan's limit stopped it)
   or failed (the provider reported an error, could not start, or exited).
 - **Thread status**: what a thread is doing, from its current turn: idle,
   running, or waiting for a usage limit (a turn the provider holds until

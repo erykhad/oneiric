@@ -202,6 +202,7 @@ pub fn decide(
             .into())
         }
         Command::SendMessage { thread_id, text } => send_message(state, *thread_id, text, ctx),
+        Command::StopTurn { thread_id } => stop_turn(state, *thread_id),
         Command::RecordProviderSession {
             thread_id,
             session_id,
@@ -343,6 +344,28 @@ fn send_message(
             text: text.to_owned(),
             folder,
             resume: thread.provider_session.clone(),
+        }],
+    })
+}
+
+/// Ask the provider to interrupt the thread's running turn. A turn that
+/// has already ended (the click raced its end) is nothing to stop; one
+/// being stopped is asked again, without a new event, in case the first
+/// request did not take.
+fn stop_turn(state: &State, thread_id: ThreadId) -> Result<Decision, DecideError> {
+    let thread = existing_thread(state, thread_id)?;
+    let Some(current) = &thread.turn else {
+        return Ok(Decision::default());
+    };
+    let events = unless(current.stopping, || Event::TurnStopRequested {
+        thread_id,
+        turn: current.turn,
+    });
+    Ok(Decision {
+        events,
+        effects: vec![Effect::StopTurn {
+            thread_id,
+            turn: current.turn,
         }],
     })
 }
@@ -1344,6 +1367,58 @@ mod tests {
     }
 
     #[test]
+    fn stopping_a_turn_asks_the_provider_to_interrupt_it() {
+        let stop = Command::StopTurn {
+            thread_id: ThreadId::new(1),
+        };
+        // Nothing runs: nothing to stop (the turn may have just ended).
+        let state = thread_in_no_project();
+        assert_eq!(decide(&state, &stop, ctx(2)), Ok(Decision::default()));
+        let state = then(state, &send(1, "hi"), 3);
+        let decision = decide(&state, &stop, ctx(4)).unwrap();
+        assert_eq!(
+            decision,
+            Decision {
+                events: vec![Event::TurnStopRequested {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                }],
+                effects: vec![Effect::StopTurn {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                }],
+            }
+        );
+        let state = then(state, &stop, 4);
+        assert!(
+            state.threads[&ThreadId::new(1)]
+                .turn
+                .as_ref()
+                .unwrap()
+                .stopping
+        );
+        assert_eq!(status(&state), crate::ThreadStatus::Running);
+        // Asked again: the request goes again, with nothing new to record.
+        let again = decide(&state, &stop, ctx(5)).unwrap();
+        assert_eq!(again.events, []);
+        assert_eq!(again.effects.len(), 1);
+        // The provider ends it interrupted.
+        let state = then(state, &end(1, TurnOutcome::Interrupted), 6);
+        assert_eq!(status(&state), crate::ThreadStatus::Idle);
+        assert_eq!(decide(&state, &stop, ctx(7)), Ok(Decision::default()));
+        assert_eq!(
+            decide(
+                &state,
+                &Command::StopTurn {
+                    thread_id: ThreadId::new(9)
+                },
+                ctx(7)
+            ),
+            Err(DecideError::UnknownThread(ThreadId::new(9)))
+        );
+    }
+
+    #[test]
     fn every_turn_event_is_about_its_thread() {
         let thread_id = ThreadId::new(3);
         for event in [
@@ -1352,6 +1427,7 @@ mod tests {
                 session_id: "s".into(),
             },
             Event::UsageLimitWaitEnded { thread_id, turn: 1 },
+            Event::TurnStopRequested { thread_id, turn: 1 },
             Event::ToolCallDenied {
                 thread_id,
                 turn: 1,

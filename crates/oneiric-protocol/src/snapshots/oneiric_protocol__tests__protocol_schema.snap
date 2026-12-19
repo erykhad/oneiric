@@ -236,6 +236,23 @@ expression: json_schema()
               "text"
             ],
             "type": "object"
+          },
+          {
+            "description": "Stop the thread's running turn: the agent is asked to interrupt\nit, and its row goes back to `idle` when it has. Accepted, and\nnothing changes, when no turn is running.",
+            "properties": {
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "stop_turn",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id"
+            ],
+            "type": "object"
           }
         ]
       }

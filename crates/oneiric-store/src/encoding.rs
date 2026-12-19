@@ -100,6 +100,10 @@ enum Stored {
         tool: String,
         reason: String,
     },
+    TurnStopRequested {
+        thread_id: u64,
+        turn: u64,
+    },
     TurnEnded {
         thread_id: u64,
         turn: u64,
@@ -292,6 +296,10 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             tool: tool.clone(),
             reason: reason.clone(),
         },
+        Event::TurnStopRequested { thread_id, turn } => Stored::TurnStopRequested {
+            thread_id: thread_id.get(),
+            turn: *turn,
+        },
         Event::TurnEnded {
             thread_id,
             turn,
@@ -411,6 +419,10 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             tool,
             reason,
         },
+        Stored::TurnStopRequested { thread_id, turn } => Event::TurnStopRequested {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+        },
         Stored::TurnEnded {
             thread_id,
             turn,
@@ -443,6 +455,10 @@ enum StoredEffect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume: Option<String>,
     },
+    StopTurn {
+        thread_id: u64,
+        turn: u64,
+    },
 }
 
 pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error> {
@@ -462,6 +478,10 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
                 WorkingFolder::Home => None,
             },
             resume: resume.clone(),
+        },
+        Effect::StopTurn { thread_id, turn } => StoredEffect::StopTurn {
+            thread_id: thread_id.get(),
+            turn: *turn,
         },
     };
     serde_json::to_string(&stored)
@@ -483,6 +503,10 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
                 WorkingFolder::Project(ProjectRoot::from_stored(root))
             }),
             resume,
+        },
+        StoredEffect::StopTurn { thread_id, turn } => Effect::StopTurn {
+            thread_id: ThreadId::new(thread_id),
+            turn,
         },
     })
 }
@@ -632,6 +656,13 @@ mod tests {
                 r#"{"type":"tool_call_denied","thread_id":3,"turn":1,"tool":"Edit","reason":"no approvals yet"}"#,
             ),
             (
+                Event::TurnStopRequested {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                },
+                r#"{"type":"turn_stop_requested","thread_id":3,"turn":1}"#,
+            ),
+            (
                 Event::TurnEnded {
                     thread_id: ThreadId::new(3),
                     turn: 1,
@@ -717,10 +748,11 @@ mod tests {
                 | Event::UsageLimitWaitStarted { .. }
                 | Event::UsageLimitWaitEnded { .. }
                 | Event::ToolCallDenied { .. }
+                | Event::TurnStopRequested { .. }
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 22);
+        assert_eq!(pinned().len(), 23);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as
@@ -751,12 +783,19 @@ mod tests {
                 },
                 r#"{"type":"run_turn","thread_id":3,"turn":1,"text":"hi"}"#,
             ),
+            (
+                Effect::StopTurn {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                },
+                r#"{"type":"stop_turn","thread_id":3,"turn":2}"#,
+            ),
         ];
         for (effect, json) in pinned {
             // A new variant fails to compile here: pin its format, and bump
             // SCHEMA_VERSION so older builds refuse a log that holds it.
             match effect {
-                Effect::RunTurn { .. } => {}
+                Effect::RunTurn { .. } | Effect::StopTurn { .. } => {}
             }
             assert_eq!(encode_effect(&effect).unwrap(), json);
             assert_eq!(decode_effect(json).unwrap(), effect);

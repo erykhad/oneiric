@@ -34,8 +34,8 @@
 //! the client must discard what it had.
 //!
 //! A thread runs turns on its agent: [`WireCommand::SendMessage`] starts
-//! one, and the thread's row says what it is doing
-//! ([`WireThread::status`]) as it changes.
+//! one, [`WireCommand::StopTurn`] stops it, and the thread's row says what
+//! it is doing ([`WireThread::status`]) as it changes.
 //!
 //! Every command gets exactly one reply on the connection that sent it:
 //! [`ServerMessage::Accepted`], [`ServerMessage::Rejected`] or
@@ -267,6 +267,12 @@ pub enum WireCommand {
         thread_id: ThreadId,
         text: String,
     },
+    /// Stop the thread's running turn: the agent is asked to interrupt
+    /// it, and its row goes back to `idle` when it has. Accepted, and
+    /// nothing changes, when no turn is running.
+    StopTurn {
+        thread_id: ThreadId,
+    },
 }
 
 /// A project's id on the wire: a bare number, allocated by the daemon,
@@ -458,6 +464,16 @@ mod tests {
             serde_json::from_str::<WireThread>(idle).unwrap().status,
             WireThreadStatus::Idle
         );
+    }
+
+    #[test]
+    fn stop_turn_wire_format() {
+        let command = WireCommand::StopTurn {
+            thread_id: ThreadId::new(7),
+        };
+        let json = r#"{"type":"stop_turn","thread_id":7}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
     }
 
     /// Ids are typed in Rust and bare numbers on the wire.

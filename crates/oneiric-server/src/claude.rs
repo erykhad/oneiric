@@ -15,6 +15,11 @@
 //! ends at once. A process stops when it has been idle for
 //! [`IDLE_STOP_AFTER`], when it exits, or when the daemon stops; the next
 //! message starts a new one, resuming the thread's provider session.
+//!
+//! [`Effect::StopTurn`] is routed the same way: the request to interrupt
+//! a turn goes to the effect that owns the thread's process, which asks
+//! `claude` to interrupt it (once `claude` has begun it), and the turn
+//! ends as `claude` reports it.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -70,10 +75,18 @@ struct Slot {
 
 enum SlotState {
     /// Running: messages for the thread go here.
-    Live(mpsc::UnboundedSender<Message>),
+    Live(mpsc::UnboundedSender<Inbox>),
     /// Stopping after it went idle: a new process for the thread waits
     /// for it to have exited.
     Stopping(watch::Receiver<bool>),
+}
+
+/// What the executor hands a thread's process.
+enum Inbox {
+    /// A turn to run.
+    Turn(Message),
+    /// Interrupt turn number `turn`, if it is the one running.
+    Stop { turn: u64 },
 }
 
 /// A turn handed to a thread's process.
@@ -102,46 +115,84 @@ impl ClaudeExecutor {
 
 impl Executor for ClaudeExecutor {
     fn run(&self, effect: &Effect, ctx: EffectContext) -> EffectFuture {
-        let Effect::RunTurn {
-            thread_id,
-            turn,
-            text,
-            folder,
-            resume,
-        } = effect;
+        match effect {
+            Effect::RunTurn {
+                thread_id,
+                turn,
+                text,
+                folder,
+                resume,
+            } => self.run_turn(*thread_id, *turn, text, folder, resume.clone(), ctx),
+            Effect::StopTurn { thread_id, turn } => self.stop_turn(*thread_id, *turn),
+        }
+    }
+}
+
+impl ClaudeExecutor {
+    /// Hand turn `turn` to the thread's process, or start one for it.
+    fn run_turn(
+        &self,
+        thread_id: ThreadId,
+        turn: u64,
+        text: &str,
+        folder: &WorkingFolder,
+        resume: Option<String>,
+        ctx: EffectContext,
+    ) -> EffectFuture {
         let message = Message {
-            turn: *turn,
-            text: text.clone(),
+            turn,
+            text: text.to_owned(),
         };
         let options = RunOptions {
             cwd: match folder {
                 WorkingFolder::Project(root) => Some(PathBuf::from(root.as_str())),
                 WorkingFolder::Home => None,
             },
-            resume: resume.clone(),
+            resume,
             settings: Map::new(),
         };
         // Called on the engine thread in commit order, and an idle process
         // retires under this lock only with nothing waiting for it: a
         // message either reaches a live process or starts a new one.
         let mut threads = self.inner.lock();
-        let previous = match threads.get(thread_id).map(|slot| &slot.state) {
-            Some(SlotState::Live(inbox)) => match inbox.send(message) {
+        let previous = match threads.get(&thread_id).map(|slot| &slot.state) {
+            Some(SlotState::Live(inbox)) => match inbox.send(Inbox::Turn(message)) {
                 Ok(()) => return Box::pin(async { None }),
                 // Its process ended without removing itself (its task was
                 // dropped): start anew.
-                Err(mpsc::error::SendError(message)) => {
-                    return self.start(&mut threads, *thread_id, message, options, None, ctx);
+                Err(mpsc::error::SendError(Inbox::Turn(message))) => {
+                    return self.start(&mut threads, thread_id, message, options, None, ctx);
                 }
+                // A turn was sent, so a turn comes back.
+                Err(mpsc::error::SendError(Inbox::Stop { .. })) => return Box::pin(async { None }),
             },
             Some(SlotState::Stopping(stopped)) => Some(stopped.clone()),
             None => None,
         };
-        self.start(&mut threads, *thread_id, message, options, previous, ctx)
+        self.start(&mut threads, thread_id, message, options, previous, ctx)
     }
-}
 
-impl ClaudeExecutor {
+    /// Hand the request to stop turn `turn` to the thread's process. With
+    /// no process running (none started, or it is stopping after it went
+    /// idle), nothing runs the turn: it ends interrupted (refused, and so
+    /// harmless, if it has ended already).
+    fn stop_turn(&self, thread_id: ThreadId, turn: u64) -> EffectFuture {
+        let threads = self.inner.lock();
+        if let Some(SlotState::Live(inbox)) = threads.get(&thread_id).map(|slot| &slot.state)
+            && inbox.send(Inbox::Stop { turn }).is_ok()
+        {
+            return Box::pin(async { None });
+        }
+        let ended = Command::EndTurn {
+            thread_id,
+            turn,
+            outcome: TurnOutcome::Interrupted,
+            reply: None,
+            usage: None,
+        };
+        Box::pin(async move { Some(ended) })
+    }
+
     /// Register a new process for `thread_id` with `first` waiting for it,
     /// and the future that starts and owns it.
     fn start(
@@ -156,7 +207,7 @@ impl ClaudeExecutor {
         let process = self.inner.next_process.fetch_add(1, Ordering::Relaxed);
         let (inbox, messages) = mpsc::unbounded_channel();
         // The receiver is alive: this cannot fail.
-        let _ = inbox.send(first);
+        let _ = inbox.send(Inbox::Turn(first));
         threads.insert(
             thread_id,
             Slot {
@@ -170,6 +221,7 @@ impl ClaudeExecutor {
             process,
             ctx,
             current: None,
+            stop_wanted: None,
         };
         Box::pin(owner.own(messages, previous, options))
     }
@@ -198,7 +250,7 @@ impl Inner {
         &self,
         thread_id: ThreadId,
         process: u64,
-        messages: &mpsc::UnboundedReceiver<Message>,
+        messages: &mpsc::UnboundedReceiver<Inbox>,
     ) -> Option<watch::Sender<bool>> {
         let mut threads = self.lock();
         let slot = threads.get_mut(&thread_id)?;
@@ -219,6 +271,11 @@ struct Owner {
     ctx: EffectContext,
     /// The turn `claude` is running for the thread, if any.
     current: Option<u64>,
+    /// A turn the user asked to stop before `claude` had begun it: it is
+    /// interrupted as soon as `claude` begins it (an interrupt with no
+    /// turn running would stop nothing, and the next turn would be taken
+    /// for interrupted).
+    stop_wanted: Option<u64>,
 }
 
 impl Owner {
@@ -226,7 +283,7 @@ impl Owner {
     /// turn it was running, if it could not finish it.
     async fn own(
         mut self,
-        mut messages: mpsc::UnboundedReceiver<Message>,
+        mut messages: mpsc::UnboundedReceiver<Inbox>,
         previous: Option<watch::Receiver<bool>>,
         options: RunOptions,
     ) -> Option<Command> {
@@ -234,7 +291,10 @@ impl Owner {
             // A dropped sender means it is gone too.
             let _ = stopped.wait_for(|stopped| *stopped).await;
         }
-        let first = messages.recv().await?;
+        // The first is the turn this process was started for.
+        let Inbox::Turn(first) = messages.recv().await? else {
+            return None;
+        };
         self.current = Some(first.turn);
         let launched = tokio::select! {
             launched = self.inner.launcher.launch(options) => launched,
@@ -262,20 +322,30 @@ impl Owner {
             let idle_deadline = idle_since.map(|since| since + self.inner.idle_after);
             tokio::select! {
                 () = self.ctx.stopping() => return self.stop(run).await,
-                message = messages.recv() => {
+                message = messages.recv() => match message {
+                    Some(Inbox::Turn(message)) => {
+                        idle_since = None;
+                        self.current = Some(message.turn);
+                        if run.send(&message.text).is_err() {
+                            return self.exited(run, &mut messages).await;
+                        }
+                    }
+                    Some(Inbox::Stop { turn }) => self.stop_turn(&mut run, turn).await,
                     // The slot holds the sender until this process retires
                     // or ends, so there is always one.
-                    let Some(message) = message else { return self.exited(run, &mut messages).await };
-                    idle_since = None;
-                    self.current = Some(message.turn);
-                    if run.send(&message.text).is_err() {
-                        return self.exited(run, &mut messages).await;
-                    }
-                }
+                    None => return self.exited(run, &mut messages).await,
+                },
                 event = run.next_event() => match event {
                     Some(RunEvent::Idle) => {
                         if self.current.is_none() {
                             idle_since = Some(Instant::now());
+                        }
+                    }
+                    Some(RunEvent::TurnStarted) => {
+                        self.report(RunEvent::TurnStarted).await;
+                        if self.stop_wanted.is_some() && self.stop_wanted == self.current {
+                            self.stop_wanted = None;
+                            self.interrupt(&mut run).await;
                         }
                     }
                     Some(event) => self.report(event).await,
@@ -294,6 +364,35 @@ impl Owner {
                         None => idle_since = None,
                     }
                 }
+            }
+        }
+    }
+
+    /// The user asked to stop turn `turn`: interrupt it if `claude` is
+    /// running it, or as soon as `claude` begins it. A request for a turn
+    /// this process is not running (it has just ended) changes nothing.
+    async fn stop_turn(&mut self, run: &mut Run, turn: u64) {
+        if self.current != Some(turn) {
+            return;
+        }
+        if run.in_turn() {
+            self.interrupt(run).await;
+        } else {
+            self.stop_wanted = Some(turn);
+        }
+    }
+
+    /// Ask `claude` to interrupt its turn, waiting at most
+    /// [`TURN_END_GRACE`] for it to take the request; the turn then ends
+    /// as `claude` reports it.
+    async fn interrupt(&self, run: &mut Run) {
+        match tokio::time::timeout(TURN_END_GRACE, run.interrupt()).await {
+            Ok(Ok(())) => tracing::info!(thread = %self.thread_id, "claude interrupted the turn"),
+            Ok(Err(err)) => {
+                tracing::warn!(thread = %self.thread_id, %err, "claude refused the interrupt");
+            }
+            Err(_) => {
+                tracing::warn!(thread = %self.thread_id, "claude did not answer the interrupt")
             }
         }
     }
@@ -336,6 +435,7 @@ impl Owner {
                 }
             }
             RunEvent::TurnEnded(end) => {
+                self.stop_wanted = None;
                 let Some(turn) = self.current.take() else {
                     tracing::warn!(thread = %thread_id, "claude ended a turn no one started");
                     return;
@@ -406,14 +506,16 @@ impl Owner {
     async fn exited(
         mut self,
         run: Run,
-        messages: &mut mpsc::UnboundedReceiver<Message>,
+        messages: &mut mpsc::UnboundedReceiver<Inbox>,
     ) -> Option<Command> {
         // Forgotten, the slot's sender is dropped: nothing more arrives.
         self.inner.forget(self.thread_id, self.process);
-        if self.current.is_none()
+        while self.current.is_none()
             && let Ok(waiting) = messages.try_recv()
         {
-            self.current = Some(waiting.turn);
+            if let Inbox::Turn(waiting) = waiting {
+                self.current = Some(waiting.turn);
+            }
         }
         let stderr = run.stderr_tail();
         tracing::warn!(thread = %self.thread_id, ?stderr, "claude exited");

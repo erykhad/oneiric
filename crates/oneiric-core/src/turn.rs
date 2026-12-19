@@ -11,8 +11,8 @@ use crate::{ProjectRoot, Timestamp};
 pub enum TurnOutcome {
     /// The provider finished it.
     Completed,
-    /// It was stopped before it finished: the daemon stopped (or died)
-    /// while it ran.
+    /// It was stopped before it finished: the user stopped it, or the
+    /// daemon stopped (or died) while it ran.
     Interrupted,
     /// A plan's usage limit stopped it; it can go on once the limit
     /// resets, at `resets_at` if the provider said when.
@@ -55,6 +55,9 @@ pub struct CurrentTurn {
     pub started_at: Timestamp,
     /// While it waits for a usage limit: when the limit resets, if known.
     pub waiting: Option<Option<Timestamp>>,
+    /// The user asked to stop it, and the provider was asked to interrupt
+    /// it.
+    pub stopping: bool,
 }
 
 /// Where a thread's provider runs: its project's root, or the user's home

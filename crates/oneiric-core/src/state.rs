@@ -158,6 +158,7 @@ impl State {
                         turn: *turn,
                         started_at: *started_at,
                         waiting: None,
+                        stopping: false,
                     });
                 }
             }
@@ -186,6 +187,11 @@ impl State {
             // Recorded for the thread's history; nothing in the projection
             // depends on it.
             Event::ToolCallDenied { .. } => {}
+            Event::TurnStopRequested { thread_id, turn } => {
+                if let Some(current) = self.current_turn_mut(*thread_id, *turn) {
+                    current.stopping = true;
+                }
+            }
             Event::TurnEnded {
                 thread_id, turn, ..
             } => {

@@ -70,7 +70,7 @@ use self::settings::OpenSettings;
 use crate::clock::unix_now_ms;
 use crate::components::{
     ActionButton, AgentMark, Bar, Dot, EmptyState, IconButton, ListRow, MenuTrigger, Notice, Pane,
-    PanelTabs, PlaceholderRow, SearchBox, SendButton, StatusBar, TitleBar, TriggerFace,
+    PanelTabs, PlaceholderRow, SearchBox, SendButton, StatusBar, StopButton, TitleBar, TriggerFace,
     UsageIndicator, key_text,
 };
 use crate::elements::{Accessible as _, Tag, selector};
@@ -132,6 +132,9 @@ actions!(
         ToggleRightPanel,
         /// Open the command palette. Bound to Ctrl+K (Cmd+K on macOS).
         CommandPalette,
+        /// Stop the selected thread's running turn, as its Stop button
+        /// does. Bound to Ctrl+. (Cmd+. on macOS).
+        StopTurn,
         /// Quit the app; the app handles it.
         Quit
     ]
@@ -161,6 +164,9 @@ macro_rules! secondary {
 const COMMAND_PALETTE_KEY: &str = secondary!("k");
 /// The keystroke that adds a project (Ctrl+O, Cmd+O on macOS).
 const ADD_PROJECT_KEY: &str = secondary!("o");
+/// The keystroke that stops the selected thread's turn (Ctrl+., Cmd+. on
+/// macOS), as the design's Stop button names it.
+const STOP_TURN_KEY: &str = secondary!(".");
 /// Zed's sidebar keys: Ctrl+G (Cmd+G) shows or hides the thread history,
 /// Shift+Backspace archives the thread shown, and Ctrl+Backspace
 /// (Cmd+Shift+Backspace on macOS) deletes it.
@@ -180,8 +186,8 @@ fn key_label(keys: &'static str) -> SharedString {
 /// The workspace's keys: F2 renames what is selected, Del or
 /// Ctrl+Backspace deletes it (after asking), Shift+Backspace archives it,
 /// Ctrl+G shows or hides the archive, Ctrl+K opens the command palette,
-/// Ctrl+O adds a project. A field that has focus takes Del and Backspace
-/// first.
+/// Ctrl+O adds a project, Ctrl+. stops the selected thread's turn. A field
+/// that has focus takes Del and Backspace first.
 pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("f2", Rename, Some(KEY_CONTEXT)),
@@ -191,6 +197,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(TOGGLE_ARCHIVE_KEY, ToggleArchive, Some(KEY_CONTEXT)),
         KeyBinding::new(COMMAND_PALETTE_KEY, CommandPalette, Some(KEY_CONTEXT)),
         KeyBinding::new(ADD_PROJECT_KEY, AddProject, Some(KEY_CONTEXT)),
+        KeyBinding::new(STOP_TURN_KEY, StopTurn, Some(KEY_CONTEXT)),
     ]
 }
 
@@ -307,6 +314,8 @@ const COMPOSER_PLACEHOLDER: &str = "New thread title";
 /// The selected thread's composer's placeholder, as the design labels it.
 const MESSAGE_PLACEHOLDER: &str = "Message";
 const SEND_MESSAGE_LABEL: &str = "Send message";
+/// The button that takes the send button's place while the thread runs.
+const STOP_TURN_LABEL: &str = "Stop";
 const NEW_THREAD_LABEL: &str = "New thread";
 const ADD_PROJECT_LABEL: &str = "Add project";
 const PROJECTS_LABEL: &str = "Projects";
@@ -783,6 +792,13 @@ impl WorkspaceView {
     /// thread ([`WorkspaceModel::submit_archive_selected`]).
     fn archive_selected(&mut self, _: &ArchiveThread, _: &mut Window, cx: &mut Context<Self>) {
         let submitted = self.model.submit_archive_selected();
+        self.emit_submitted(submitted, cx);
+    }
+
+    /// Ctrl+. or the Stop button: stop the selected thread's turn, if it
+    /// runs one.
+    fn stop_turn(&mut self, _: &StopTurn, _: &mut Window, cx: &mut Context<Self>) {
+        let submitted = self.model.submit_stop();
         self.emit_submitted(submitted, cx);
     }
 
@@ -1432,12 +1448,26 @@ impl WorkspaceView {
         let composer = input.read(cx);
         let ready = composer_ready(&composer.value());
         let focused = composer.focus_handle(cx).is_focused(window);
-        let send = SendButton::new(send_tag, Icon::empty().path(SEND_ICON))
-            .ready(ready)
-            .on_click(cx.listener(move |this, _, window, cx| match kind {
-                ComposerKind::Draft => this.submit(window, cx),
-                ComposerKind::Message => this.submit_message(window, cx),
-            }));
+        // While the thread runs a turn, Stop takes Send's place (Enter
+        // still sends what is typed).
+        let send = if kind == ComposerKind::Message && self.model.selected_running() {
+            StopButton::new(Tag::new(
+                selector::STOP_TURN_BUTTON,
+                Role::Button,
+                STOP_TURN_LABEL,
+            ))
+            .tooltip_with_action(STOP_TURN_LABEL, &StopTurn, KEY_CONTEXT)
+            .on_click(cx.listener(|this, _, window, cx| this.stop_turn(&StopTurn, window, cx)))
+            .into_any_element()
+        } else {
+            SendButton::new(send_tag, Icon::empty().path(SEND_ICON))
+                .ready(ready)
+                .on_click(cx.listener(move |this, _, window, cx| match kind {
+                    ComposerKind::Draft => this.submit(window, cx),
+                    ComposerKind::Message => this.submit_message(window, cx),
+                }))
+                .into_any_element()
+        };
         let field = div()
             .px(COMPOSER_FIELD_X)
             .pt(COMPOSER_FIELD_TOP)
@@ -1856,6 +1886,7 @@ impl Render for WorkspaceView {
                     .on_action(cx.listener(Self::rename_selected_thread))
                     .on_action(cx.listener(Self::archive_selected))
                     .on_action(cx.listener(Self::delete_selected))
+                    .on_action(cx.listener(Self::stop_turn))
             })
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::command_palette))
