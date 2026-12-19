@@ -32,7 +32,8 @@ pub enum Command {
     UnarchiveProject {
         project_id: ProjectId,
     },
-    /// Hide a thread until it is unarchived.
+    /// Hide a thread until it is unarchived. Its queue is cleared; while
+    /// it runs a turn, it is archived when that turn ends.
     ArchiveThread {
         thread_id: ThreadId,
     },
@@ -47,6 +48,7 @@ pub enum Command {
         project_id: ProjectId,
         thread_ids: Vec<ThreadId>,
     },
+    /// Delete a thread; its provider process, if one runs, is stopped.
     DeleteThread {
         thread_id: ThreadId,
     },

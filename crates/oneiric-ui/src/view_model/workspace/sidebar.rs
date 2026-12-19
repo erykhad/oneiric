@@ -28,7 +28,8 @@ impl RowStatus {
     /// usage limit counts down to its reset (the agent goes on by itself
     /// then), as the usage meter does, and so does a turn a usage limit
     /// stopped ("Limited", the meter's word); a failed one says so in the
-    /// error tone. Both stay until the next turn starts.
+    /// error tone. Both stay until the next turn starts. A thread to be
+    /// archived once its turn ends says "Archiving…" meanwhile.
     pub fn of(status: WireThreadStatus, now_ms: u64) -> Option<Self> {
         let (label, tone) = match status {
             WireThreadStatus::Idle => return None,
@@ -40,6 +41,7 @@ impl RowStatus {
                 };
                 (label, Tone::Warning)
             }
+            WireThreadStatus::Archiving => ("Archiving…".to_owned(), Tone::Accent),
             WireThreadStatus::Failed => ("Failed".to_owned(), Tone::Error),
             WireThreadStatus::UsageLimited { resets_at_ms } => {
                 let label = match resets_at_ms.filter(|at| *at > now_ms) {

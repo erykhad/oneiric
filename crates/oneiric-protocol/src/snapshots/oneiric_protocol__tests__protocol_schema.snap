@@ -143,7 +143,7 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Hide a thread until it is unarchived; repeating it changes nothing.",
+            "description": "Hide a thread until it is unarchived; repeating it changes nothing.\nIts queue is cleared. While it runs a turn, its row says\n`archiving` and it is archived when the turn ends (unarchiving it\nmeanwhile keeps it).",
             "properties": {
               "thread_id": {
                 "$ref": "#/$defs/ThreadId"
@@ -200,7 +200,7 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Delete a thread; deleting it again is accepted and changes nothing.",
+            "description": "Delete a thread; deleting it again is accepted and changes nothing.\nIts agent, if running, is stopped.",
             "properties": {
               "thread_id": {
                 "$ref": "#/$defs/ThreadId"
@@ -792,6 +792,19 @@ expression: json_schema()
               },
               "state": {
                 "const": "waiting_for_usage_limit",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A turn is running, and the thread is archived once it ends (its\nqueue was cleared).",
+            "properties": {
+              "state": {
+                "const": "archiving",
                 "type": "string"
               }
             },

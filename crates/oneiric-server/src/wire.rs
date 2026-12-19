@@ -132,6 +132,7 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
                     resets_at_ms: resets_at.map(|at| at.as_millis()),
                 }
             }
+            ThreadStatus::Archiving => WireThreadStatus::Archiving,
             ThreadStatus::Failed => WireThreadStatus::Failed,
             ThreadStatus::UsageLimited { resets_at } => WireThreadStatus::UsageLimited {
                 resets_at_ms: resets_at.map(|at| at.as_millis()),
@@ -333,6 +334,7 @@ mod tests {
             title: "t".into(),
             created_at: Timestamp::from_millis(5),
             archived_at: Some(Timestamp::from_millis(7)),
+            archiving: false,
             turns: 0,
             turn: None,
             last_outcome: None,
@@ -370,6 +372,7 @@ mod tests {
             title: "t".into(),
             created_at: Timestamp::from_millis(5),
             archived_at: None,
+            archiving: false,
             turns: 1,
             turn: Some(oneiric_core::CurrentTurn {
                 turn: 1,

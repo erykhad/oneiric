@@ -240,6 +240,9 @@ pub enum WireCommand {
         project_id: ProjectId,
     },
     /// Hide a thread until it is unarchived; repeating it changes nothing.
+    /// Its queue is cleared. While it runs a turn, its row says
+    /// `archiving` and it is archived when the turn ends (unarchiving it
+    /// meanwhile keeps it).
     ArchiveThread {
         thread_id: ThreadId,
     },
@@ -256,6 +259,7 @@ pub enum WireCommand {
         thread_ids: Vec<ThreadId>,
     },
     /// Delete a thread; deleting it again is accepted and changes nothing.
+    /// Its agent, if running, is stopped.
     DeleteThread {
         thread_id: ThreadId,
     },
@@ -417,6 +421,9 @@ pub enum WireThreadStatus {
     /// at `resets_at_ms` (milliseconds since the Unix epoch) if known; the
     /// agent goes on by itself then.
     WaitingForUsageLimit { resets_at_ms: Option<u64> },
+    /// A turn is running, and the thread is archived once it ends (its
+    /// queue was cleared).
+    Archiving,
     /// No turn is running, and the last one failed.
     Failed,
     /// No turn is running, and a plan's usage limit stopped the last one;

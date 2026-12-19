@@ -754,9 +754,14 @@ impl WorkspaceModel {
     }
 
     /// What the selected thread's composer says while empty: while a turn
-    /// runs, that what is typed is queued (as the design has it).
+    /// runs, that what is typed is queued (as the design has it), unless
+    /// the thread is being archived (it takes no messages then).
     pub fn message_placeholder(&self) -> &'static str {
-        if self.selected_running() {
+        let archiving = self
+            .selected_thread()
+            .and_then(|id| self.thread(id))
+            .is_some_and(|thread| thread.status == WireThreadStatus::Archiving);
+        if self.selected_running() && !archiving {
             QUEUE_PLACEHOLDER
         } else {
             MESSAGE_PLACEHOLDER
@@ -1345,7 +1350,9 @@ fn group_name(projects: &[ProjectRow], group: Group) -> String {
 /// Whether a thread whose row says `status` is running a turn.
 fn runs_turn(status: WireThreadStatus) -> bool {
     match status {
-        WireThreadStatus::Running | WireThreadStatus::WaitingForUsageLimit { .. } => true,
+        WireThreadStatus::Running
+        | WireThreadStatus::WaitingForUsageLimit { .. }
+        | WireThreadStatus::Archiving => true,
         WireThreadStatus::Idle
         | WireThreadStatus::Failed
         | WireThreadStatus::UsageLimited { .. } => false,
@@ -2138,6 +2145,21 @@ mod tests {
         assert_eq!(row_status(&model).unwrap().label, "Limited");
         let model = selected_thread_with(WireThreadStatus::UsageLimited { resets_at_ms: None });
         assert_eq!(row_status(&model).unwrap().label, "Limited");
+    }
+
+    #[test]
+    fn a_thread_archived_once_its_turn_ends_says_so_and_can_still_be_stopped() {
+        let mut model = selected_thread_with(WireThreadStatus::Archiving);
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "Archiving…".into(),
+                tone: Tone::Accent,
+            })
+        );
+        assert!(model.selected_running());
+        assert_eq!(model.message_placeholder(), MESSAGE_PLACEHOLDER);
+        assert!(model.submit_stop().is_some());
     }
 
     #[test]

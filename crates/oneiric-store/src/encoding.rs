@@ -64,6 +64,9 @@ enum Stored {
     ThreadUnarchived {
         thread_id: u64,
     },
+    ThreadArchiveRequested {
+        thread_id: u64,
+    },
     ProjectDeleted {
         project_id: u64,
     },
@@ -273,6 +276,9 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
         Event::ThreadUnarchived { thread_id } => Stored::ThreadUnarchived {
             thread_id: thread_id.get(),
         },
+        Event::ThreadArchiveRequested { thread_id } => Stored::ThreadArchiveRequested {
+            thread_id: thread_id.get(),
+        },
         Event::ProjectDeleted { project_id } => Stored::ProjectDeleted {
             project_id: project_id.get(),
         },
@@ -438,6 +444,9 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
         Stored::ThreadUnarchived { thread_id } => Event::ThreadUnarchived {
             thread_id: ThreadId::new(thread_id),
         },
+        Stored::ThreadArchiveRequested { thread_id } => Event::ThreadArchiveRequested {
+            thread_id: ThreadId::new(thread_id),
+        },
         Stored::ProjectDeleted { project_id } => Event::ProjectDeleted {
             project_id: ProjectId::new(project_id),
         },
@@ -568,6 +577,9 @@ enum StoredEffect {
         thread_id: u64,
         turn: u64,
     },
+    EndRun {
+        thread_id: u64,
+    },
 }
 
 pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error> {
@@ -591,6 +603,9 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
         Effect::StopTurn { thread_id, turn } => StoredEffect::StopTurn {
             thread_id: thread_id.get(),
             turn: *turn,
+        },
+        Effect::EndRun { thread_id } => StoredEffect::EndRun {
+            thread_id: thread_id.get(),
         },
     };
     serde_json::to_string(&stored)
@@ -616,6 +631,9 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
         StoredEffect::StopTurn { thread_id, turn } => Effect::StopTurn {
             thread_id: ThreadId::new(thread_id),
             turn,
+        },
+        StoredEffect::EndRun { thread_id } => Effect::EndRun {
+            thread_id: ThreadId::new(thread_id),
         },
     })
 }
@@ -694,6 +712,12 @@ mod tests {
                     thread_id: ThreadId::new(3),
                 },
                 r#"{"type":"thread_unarchived","thread_id":3}"#,
+            ),
+            (
+                Event::ThreadArchiveRequested {
+                    thread_id: ThreadId::new(3),
+                },
+                r#"{"type":"thread_archive_requested","thread_id":3}"#,
             ),
             (
                 Event::ProjectDeleted {
@@ -893,6 +917,7 @@ mod tests {
                 | Event::ProjectUnarchived { .. }
                 | Event::ThreadArchived { .. }
                 | Event::ThreadUnarchived { .. }
+                | Event::ThreadArchiveRequested { .. }
                 | Event::ProjectDeleted { .. }
                 | Event::ThreadDeleted { .. }
                 | Event::TurnStarted { .. }
@@ -910,7 +935,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 29);
+        assert_eq!(pinned().len(), 30);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as
@@ -948,12 +973,18 @@ mod tests {
                 },
                 r#"{"type":"stop_turn","thread_id":3,"turn":2}"#,
             ),
+            (
+                Effect::EndRun {
+                    thread_id: ThreadId::new(3),
+                },
+                r#"{"type":"end_run","thread_id":3}"#,
+            ),
         ];
         for (effect, json) in pinned {
             // A new variant fails to compile here: pin its format, and bump
             // SCHEMA_VERSION so older builds refuse a log that holds it.
             match effect {
-                Effect::RunTurn { .. } | Effect::StopTurn { .. } => {}
+                Effect::RunTurn { .. } | Effect::StopTurn { .. } | Effect::EndRun { .. } => {}
             }
             assert_eq!(encode_effect(&effect).unwrap(), json);
             assert_eq!(decode_effect(json).unwrap(), effect);

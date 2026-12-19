@@ -193,6 +193,19 @@ message is sent now at a time. `clear_queue` empties the queue but for one
 being sent now. Queued messages are oneiric's: `claude` is never handed a
 message while it runs a turn.
 
+**Deleting and archiving while a turn runs.** Deleting a thread that has
+run a turn also asks for `Effect::EndRun` (for each such thread of a
+deleted project too): the executor hands it to the effect that owns the
+thread's `claude`, which shuts the process down and ends, reporting
+nothing more (with no process running, it does nothing). Anything the
+dying process still reports names a deleted thread and is refused, so it
+changes nothing. Archiving a thread clears its queue; while a turn runs,
+it commits `ThreadArchiveRequested` instead of `ThreadArchived`: the row
+says `status: archiving` (the sidebar's "Archiving…"), the thread takes no
+messages, and the decision that ends the turn archives it, sending nothing
+more. Unarchiving it meanwhile keeps it. The turn is not stopped for it;
+Stop still works.
+
 **Approvals are a later slice.** Until then every `can_use_tool` request
 is answered at once with a denial ("oneiric can't ask for approval
 yet…"), recorded as `ToolCallDenied`, so a turn never hangs; in the
@@ -283,7 +296,8 @@ accent, or "Waiting for limit · 2h 14m" in the warning tone, counting down
 to the reset against the time the view hands the model; after a turn that
 failed, "Failed" in the error tone, and after one a usage limit stopped,
 "Limited · 2h 14m" in the warning tone ("Limited" with no reset ahead),
-until the next turn starts; nothing while idle. While the selected thread runs a turn, Stop takes the send button's
+until the next turn starts; "Archiving…" in the accent while a thread
+waits for its turn to end to be archived; nothing while idle. While the selected thread runs a turn, Stop takes the send button's
 place (a filled button with a small square, tooltip "Stop · Ctrl ."), and
 it or Ctrl+. (Cmd+. on macOS; the `StopTurn` action) sends `stop_turn`
 through `WorkspaceModel::submit_stop`; Enter still sends what is typed.

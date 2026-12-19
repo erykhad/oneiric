@@ -48,6 +48,8 @@ pub enum ThreadStatus {
     /// at `resets_at` if the provider said when; the provider goes on by
     /// itself then.
     WaitingForUsageLimit { resets_at: Option<Timestamp> },
+    /// A turn is running, and the thread is archived once it ends.
+    Archiving,
     /// No turn is running, and the last one failed.
     Failed,
     /// No turn is running, and a plan's usage limit stopped the last one;

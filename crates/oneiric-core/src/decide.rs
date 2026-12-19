@@ -47,6 +47,8 @@ pub enum DecideError {
     QueuedMessageSending { message_id: u64 },
     #[error("another queued message of {0} is already being sent")]
     AlreadySending(ThreadId),
+    #[error("{0} is being archived; unarchive it to send it messages")]
+    Archiving(ThreadId),
     #[error("{thread_id} is not running turn {turn}")]
     NotCurrentTurn { thread_id: ThreadId, turn: u64 },
 }
@@ -170,13 +172,22 @@ pub fn decide(
                 .threads
                 .get(thread_id)
                 .ok_or(DecideError::UnknownThread(*thread_id))?;
-            Ok(
-                unless(thread.archived_at.is_some(), || Event::ThreadArchived {
+            if thread.archived_at.is_some() || thread.archiving {
+                return Ok(Decision::default());
+            }
+            let mut events = clear_queue(thread);
+            events.push(if thread.turn.is_some() {
+                // Archived when the turn ends ([`end_turn`]).
+                Event::ThreadArchiveRequested {
+                    thread_id: *thread_id,
+                }
+            } else {
+                Event::ThreadArchived {
                     thread_id: *thread_id,
                     archived_at: ctx.now,
-                })
-                .into(),
-            )
+                }
+            });
+            Ok(events.into())
         }
         Command::UnarchiveThread { thread_id } => {
             let thread = state
@@ -184,7 +195,8 @@ pub fn decide(
                 .get(thread_id)
                 .ok_or(DecideError::UnknownThread(*thread_id))?;
             let mut events = unarchive_project_for(state, thread);
-            if thread.archived_at.is_some() {
+            // One still to be archived when its turn ends stays.
+            if thread.archived_at.is_some() || thread.archiving {
                 events.push(Event::ThreadUnarchived {
                     thread_id: *thread_id,
                 });
@@ -194,19 +206,19 @@ pub fn decide(
         Command::DeleteProject {
             project_id,
             thread_ids,
-        } => delete_project(state, *project_id, thread_ids).map(Decision::from),
+        } => delete_project(state, *project_id, thread_ids),
         Command::DeleteThread { thread_id } => {
             // A retry of a delete that went through changes nothing.
             if state.thread_deleted(*thread_id) {
                 return Ok(Decision::default());
             }
-            if !state.threads.contains_key(thread_id) {
-                return Err(DecideError::UnknownThread(*thread_id));
-            }
-            Ok(vec![Event::ThreadDeleted {
-                thread_id: *thread_id,
-            }]
-            .into())
+            let thread = existing_thread(state, *thread_id)?;
+            Ok(Decision {
+                events: vec![Event::ThreadDeleted {
+                    thread_id: *thread_id,
+                }],
+                effects: end_run(thread).into_iter().collect(),
+            })
         }
         Command::SendMessage { thread_id, text } => send_message(state, *thread_id, text, ctx),
         Command::EditQueuedMessage {
@@ -383,6 +395,9 @@ fn send_message(
     if text.trim().is_empty() {
         return Err(DecideError::EmptyMessage);
     }
+    if thread.archiving {
+        return Err(DecideError::Archiving(thread_id));
+    }
     if thread.turn.is_some() {
         return Ok(vec![Event::MessageQueued {
             thread_id,
@@ -465,6 +480,14 @@ fn end_turn(
         .find(|message| message.sending)
         .or_else(|| thread.queue.first().filter(|_| !paused));
     let mut decision = Decision::from(vec![ended]);
+    // A thread to be archived goes now (its queue was cleared).
+    if thread.archiving {
+        decision.events.push(Event::ThreadArchived {
+            thread_id: thread.id,
+            archived_at: ctx.now,
+        });
+        return decision;
+    }
     if let Some(message) = next {
         decision.events.push(Event::QueuedMessageSent {
             thread_id: thread.id,
@@ -568,36 +591,74 @@ fn current_turn(
         .ok_or(DecideError::NotCurrentTurn { thread_id, turn })
 }
 
-/// Delete `project_id` and its threads (see [`Command::DeleteProject`]).
+/// What stops a deleted thread's provider process: nothing for a thread
+/// that never ran a turn (it has none), else [`Effect::EndRun`], which
+/// changes nothing if its process has already stopped.
+fn end_run(thread: &Thread) -> Option<Effect> {
+    (thread.turns > 0).then_some(Effect::EndRun {
+        thread_id: thread.id,
+    })
+}
+
+/// Every message in `thread`'s queue taken out unsent, one on its way
+/// too (archiving).
+fn clear_queue(thread: &Thread) -> Vec<Event> {
+    let thread_id = thread.id;
+    let mut events = Vec::new();
+    if thread.queue.iter().any(|message| !message.sending) {
+        events.push(Event::QueueCleared { thread_id });
+    }
+    events.extend(
+        thread
+            .queue
+            .iter()
+            .filter(|message| message.sending)
+            .map(|message| Event::QueuedMessageRemoved {
+                thread_id,
+                message_id: message.id,
+            }),
+    );
+    events
+}
+
+/// Delete `project_id` and its threads (see [`Command::DeleteProject`]),
+/// stopping their provider processes.
 fn delete_project(
     state: &State,
     project_id: ProjectId,
     shown: &[ThreadId],
-) -> Result<Vec<Event>, DecideError> {
+) -> Result<Decision, DecideError> {
     // A retry of a delete that went through changes nothing.
     if state.project_deleted(project_id) {
-        return Ok(Vec::new());
+        return Ok(Decision::default());
     }
     let project = state
         .projects
         .get(&project_id)
         .ok_or(DecideError::UnknownProject(project_id))?;
-    let threads: Vec<ThreadId> = state
+    let threads: Vec<&Thread> = state
         .threads
         .values()
         .filter(|thread| thread.project_id == Some(project_id))
-        .map(|thread| thread.id)
         .collect();
-    if threads.iter().any(|id| !shown.contains(id)) {
+    if threads.iter().any(|thread| !shown.contains(&thread.id)) {
         return Err(DecideError::ProjectHasUnseenThreads {
             name: project.name.clone(),
         });
     }
-    Ok(threads
-        .into_iter()
-        .map(|thread_id| Event::ThreadDeleted { thread_id })
-        .chain([Event::ProjectDeleted { project_id }])
-        .collect())
+    Ok(Decision {
+        events: threads
+            .iter()
+            .map(|thread| Event::ThreadDeleted {
+                thread_id: thread.id,
+            })
+            .chain([Event::ProjectDeleted { project_id }])
+            .collect(),
+        effects: threads
+            .iter()
+            .filter_map(|thread| end_run(thread))
+            .collect(),
+    })
 }
 
 /// `event()`, unless `already` holds: then nothing happens.
@@ -1911,6 +1972,136 @@ mod tests {
         );
     }
 
+    /// Deleting a thread that has run a turn stops its provider process
+    /// (it may be running a turn, or idle and kept warm); one that never
+    /// ran has none. A project's threads go the same way.
+    #[test]
+    fn deleting_a_thread_that_ran_stops_its_provider_process() {
+        let state = thread_in_no_project();
+        assert_eq!(
+            decide(&state, &delete_thread(1), ctx(2)).unwrap().effects,
+            []
+        );
+        let state = then(state, &send(1, "hi"), 3);
+        assert_eq!(
+            decide(&state, &delete_thread(1), ctx(4)).unwrap(),
+            Decision {
+                events: vec![Event::ThreadDeleted {
+                    thread_id: ThreadId::new(1)
+                }],
+                effects: vec![Effect::EndRun {
+                    thread_id: ThreadId::new(1)
+                }],
+            }
+        );
+        let state = after(&[
+            create_project(&abs("work/a")),
+            Command::CreateThread {
+                title: "ran".into(),
+                project_id: Some(ProjectId::new(1)),
+            },
+            Command::CreateThread {
+                title: "never ran".into(),
+                project_id: Some(ProjectId::new(1)),
+            },
+        ]);
+        let state = then(state, &send(2, "hi"), 4);
+        let decision = decide(&state, &delete_project(1, &[2, 3]), ctx(5)).unwrap();
+        assert_eq!(decision.events.len(), 3);
+        assert_eq!(
+            decision.effects,
+            [Effect::EndRun {
+                thread_id: ThreadId::new(2)
+            }]
+        );
+    }
+
+    /// Archiving a thread that runs a turn clears its queue and archives
+    /// it when the turn ends, saying so meanwhile; it takes no messages
+    /// then, and unarchiving it keeps it.
+    #[test]
+    fn archiving_a_running_thread_waits_for_its_turn_to_end() {
+        let state = with_two_queued();
+        let (now, _) = queued_command(2);
+        let state = then(state, &now, 6);
+        assert_eq!(
+            decide(&state, &archive_thread(1), ctx(7)).unwrap().events,
+            [
+                Event::QueueCleared {
+                    thread_id: ThreadId::new(1)
+                },
+                Event::QueuedMessageRemoved {
+                    thread_id: ThreadId::new(1),
+                    message_id: 2,
+                },
+                Event::ThreadArchiveRequested {
+                    thread_id: ThreadId::new(1)
+                },
+            ]
+        );
+        let state = then(state, &archive_thread(1), 7);
+        assert_eq!(queue_of(&state), []);
+        assert_eq!(status(&state), crate::ThreadStatus::Archiving);
+        assert_eq!(state.threads[&ThreadId::new(1)].archived_at, None);
+        assert_eq!(
+            decide(&state, &archive_thread(1), ctx(8)),
+            Ok(Decision::default())
+        );
+        assert_eq!(
+            decide(&state, &send(1, "more"), ctx(8)),
+            Err(DecideError::Archiving(ThreadId::new(1)))
+        );
+        // The turn ends (however): archived then, nothing else sent.
+        let decision = decide(&state, &end(1, TurnOutcome::Interrupted), ctx_at(9)).unwrap();
+        assert_eq!(decision.effects, []);
+        assert_eq!(
+            decision.events[1..],
+            [Event::ThreadArchived {
+                thread_id: ThreadId::new(1),
+                archived_at: Timestamp::from_millis(9),
+            }]
+        );
+        let archived = then(state.clone(), &end(1, TurnOutcome::Interrupted), 9);
+        assert_eq!(
+            archived.threads[&ThreadId::new(1)].archived_at,
+            Some(Timestamp::from_millis(9))
+        );
+        assert_eq!(status(&archived), crate::ThreadStatus::Idle);
+        // Unarchived before the turn ends: it stays, running.
+        let unarchive = Command::UnarchiveThread {
+            thread_id: ThreadId::new(1),
+        };
+        let kept = then(state, &unarchive, 10);
+        assert_eq!(status(&kept), crate::ThreadStatus::Running);
+        let kept = then(kept, &end(1, TurnOutcome::Completed), 11);
+        assert_eq!(kept.threads[&ThreadId::new(1)].archived_at, None);
+    }
+
+    /// An idle thread is archived at once; its queue (paused, since no
+    /// turn runs) is cleared.
+    #[test]
+    fn archiving_an_idle_thread_clears_its_queue() {
+        let failed = TurnOutcome::Failed {
+            message: "x".into(),
+        };
+        let state = then(with_two_queued(), &end(1, failed), 6);
+        let events = decide(&state, &archive_thread(1), ctx_at(7))
+            .unwrap()
+            .events;
+        assert_eq!(
+            events,
+            [
+                Event::QueueCleared {
+                    thread_id: ThreadId::new(1)
+                },
+                Event::ThreadArchived {
+                    thread_id: ThreadId::new(1),
+                    archived_at: Timestamp::from_millis(7),
+                },
+            ]
+        );
+    }
+
     #[test]
     fn every_turn_event_is_about_its_thread() {
         let thread_id = ThreadId::new(3);
@@ -1922,6 +2113,7 @@ mod tests {
             Event::UsageLimitWaitEnded { thread_id, turn: 1 },
             Event::TurnStopRequested { thread_id, turn: 1 },
             Event::QueueCleared { thread_id },
+            Event::ThreadArchiveRequested { thread_id },
             Event::QueuedMessageSent {
                 thread_id,
                 message_id: 1,
