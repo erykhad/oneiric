@@ -148,6 +148,20 @@ pub mod selector {
         format!("no-threads-in-project-{}", group_id(group))
     }
 
+    /// An approval card, and its Allow and Deny buttons, by the request
+    /// it answers.
+    pub fn approval(request_id: &str) -> String {
+        format!("approval-{request_id}")
+    }
+
+    pub fn allow_approval(request_id: &str) -> String {
+        format!("allow-approval-{request_id}")
+    }
+
+    pub fn deny_approval(request_id: &str) -> String {
+        format!("deny-approval-{request_id}")
+    }
+
     pub fn new_thread_in(group: Group) -> String {
         format!("new-thread-in-project-{}", group_id(group))
     }

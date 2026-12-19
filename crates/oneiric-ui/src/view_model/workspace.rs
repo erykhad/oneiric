@@ -11,8 +11,10 @@
 //!   open, what is archived in their place (as Zed's sidebar swaps its
 //!   thread list for its history);
 //! - the centre pane ([`Center`]): the selected thread, whose composer
-//!   sends it a message (`send_message`), or a draft of a new thread in a
-//!   project, whose composer sends `create_thread`;
+//!   sends it a message (`send_message`) and whose approval cards
+//!   ([`ApprovalCard`]) answer what its agent asks (`resolve_approval`),
+//!   or a draft of a new thread in a project, whose composer sends
+//!   `create_thread`;
 //! - a rename of a project or thread, edited in its sidebar row, which
 //!   sends `rename_project` or `rename_thread`, and archiving or
 //!   unarchiving one, or deleting it once its [`DeletePrompt`] is
@@ -26,8 +28,8 @@
 //! selected are this window's own state, never sent to the daemon.
 //!
 //! The model keeps the state and answers for it; how the sidebar is laid
-//! out (`sidebar`), how the status line and banner word things (`status`)
-//! and which submissions are in flight (`submissions`) are worked out in
+//! out (`sidebar`), how the status line and banner word things (`status`),
+//! what the approval cards say (`approvals`) and which submissions are in flight (`submissions`) are worked out in
 //! modules of their own. Fixtures for the gallery and tests are in
 //! `fixtures`.
 
@@ -35,8 +37,8 @@ use std::collections::HashSet;
 
 use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
-    ProjectId, ThreadId, WireCommand, WireMachine, WireProject, WireQueuedMessage, WireThread,
-    WireThreadStatus,
+    ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireMachine, WireProject,
+    WireQueuedMessage, WireThread, WireThreadStatus,
 };
 
 use self::submissions::{Pending, Submissions};
@@ -46,12 +48,14 @@ use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, compo
 /// The selected thread's composer's placeholder, as the design labels it.
 pub const MESSAGE_PLACEHOLDER: &str = "Message";
 
+mod approvals;
 mod fixtures;
 mod queue;
 mod sidebar;
 mod status;
 mod submissions;
 
+pub use self::approvals::ApprovalCard;
 pub use self::queue::{QUEUE_PLACEHOLDER, QueueEntry, QueueList};
 pub use self::sidebar::{RowStatus, SidebarEntry};
 pub use self::status::Banner;
@@ -82,6 +86,8 @@ pub struct ThreadRow {
     pub archived: bool,
     /// What it is doing, as the daemon says.
     pub status: WireThreadStatus,
+    /// The tool calls its agent waits for an answer to, oldest first.
+    pub approvals: Vec<WireApproval>,
     /// Messages waiting to be sent, in the order they go.
     pub queue: Vec<WireQueuedMessage>,
     /// Whether the queue waits for the user.
@@ -818,6 +824,50 @@ impl WorkspaceModel {
         self.submit(Pending::Queue, WireCommand::ClearQueue { thread_id })
     }
 
+    /// The approval cards over the selected thread's composer: what its
+    /// agent waits for an answer to, oldest first. None for a draft.
+    pub fn approvals(&self) -> Vec<ApprovalCard> {
+        let Selection::Thread(id) = self.selection else {
+            return Vec::new();
+        };
+        self.thread(id).map_or_else(Vec::new, |thread| {
+            approvals::cards(&thread.approvals, |request_id| {
+                self.submissions.answering(id, request_id)
+            })
+        })
+    }
+
+    /// The command that answers the selected thread's approval
+    /// `request_id` with `decision`, with the id its outcome will be
+    /// reported under. `None` if no thread is selected, an answer to it is
+    /// already on its way, or there is no connection (the status line says
+    /// so). Whether it is still waiting is the daemon's to say: a refusal
+    /// shows in the notice, and its card goes when the row says so.
+    pub fn submit_approval(
+        &mut self,
+        request_id: &str,
+        decision: WireApprovalDecision,
+    ) -> Option<(SubmissionId, WireCommand)> {
+        let Selection::Thread(thread_id) = self.selection else {
+            return None;
+        };
+        if self.submissions.answering(thread_id, request_id) {
+            return None;
+        }
+        let command = WireCommand::ResolveApproval {
+            thread_id,
+            request_id: request_id.to_owned(),
+            decision,
+        };
+        self.submit(
+            Pending::Approval {
+                thread_id,
+                request_id: request_id.to_owned(),
+            },
+            command,
+        )
+    }
+
     /// Whether submission `id`, still in flight, is a message to a thread:
     /// its outcome is weighed against the thread's composer, not the
     /// draft's.
@@ -1345,7 +1395,9 @@ fn group_name(projects: &[ProjectRow], group: Group) -> String {
 /// Whether a thread whose row says `status` is running a turn.
 fn runs_turn(status: WireThreadStatus) -> bool {
     match status {
-        WireThreadStatus::Running | WireThreadStatus::WaitingForUsageLimit { .. } => true,
+        WireThreadStatus::Running
+        | WireThreadStatus::NeedsApproval
+        | WireThreadStatus::WaitingForUsageLimit { .. } => true,
         WireThreadStatus::Idle
         | WireThreadStatus::Failed
         | WireThreadStatus::UsageLimited { .. } => false,
@@ -1369,6 +1421,7 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         created_at_ms: thread.created_at_ms,
         archived: thread.archived_at_ms.is_some(),
         status: thread.status,
+        approvals: thread.approvals.clone(),
         queue: thread.queue.clone(),
         queue_paused: thread.queue_paused,
     }
@@ -1432,6 +1485,7 @@ mod tests {
             created_at_ms: 0,
             archived_at_ms: None,
             status: Default::default(),
+            approvals: Vec::new(),
             queue: Vec::new(),
             queue_paused: false,
         }
@@ -2108,6 +2162,143 @@ mod tests {
         let model =
             selected_thread_with(WireThreadStatus::WaitingForUsageLimit { resets_at_ms: None });
         assert_eq!(row_status(&model).unwrap().label, "Waiting for limit");
+    }
+
+    // Approvals.
+
+    fn bash(id: &str, command: &str) -> WireApproval {
+        WireApproval {
+            request_id: id.into(),
+            tool: "Bash".into(),
+            subject: command.into(),
+            description: Some("Run the tests".into()),
+            requested_at_ms: 0,
+        }
+    }
+
+    /// Thread 1 selected, its agent asking `approvals`; thread 2 asking too.
+    fn asking(approvals: Vec<WireApproval>) -> WorkspaceModel {
+        let mut model = WorkspaceModel::fixture(0);
+        model.show_snapshot(
+            &[],
+            &[
+                WireThread {
+                    status: WireThreadStatus::NeedsApproval,
+                    approvals,
+                    ..thread(1, None, "t")
+                },
+                WireThread {
+                    status: WireThreadStatus::NeedsApproval,
+                    approvals: vec![bash("other", "rm -rf build")],
+                    ..thread(2, None, "u")
+                },
+            ],
+        );
+        model.select_thread(ThreadId::new(1));
+        model
+    }
+
+    #[test]
+    fn a_thread_that_needs_approval_says_so_in_the_warning_tone() {
+        let model = selected_thread_with(WireThreadStatus::NeedsApproval);
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "Needs approval".into(),
+                tone: Tone::Warning,
+            })
+        );
+    }
+
+    #[test]
+    fn the_selected_thread_shows_a_card_for_each_approval_it_waits_for() {
+        let mut model = asking(vec![bash("r1", "cargo test"), bash("r2", "cargo fmt")]);
+        let cards = model.approvals();
+        assert_eq!(
+            cards
+                .iter()
+                .map(|c| c.request_id.as_str())
+                .collect::<Vec<_>>(),
+            ["r1", "r2"]
+        );
+        assert_eq!(cards[0].tool, "Bash");
+        assert_eq!(cards[0].subject, "cargo test");
+        assert_eq!(cards[0].detail.as_deref(), Some("Run the tests"));
+        // Another thread's are its own; a draft has none.
+        model.select_thread(ThreadId::new(2));
+        assert_eq!(model.approvals()[0].request_id, "other");
+        model.start_draft(Group::NoProject);
+        assert_eq!(model.approvals(), []);
+    }
+
+    #[test]
+    fn an_answer_goes_to_the_selected_thread_once_and_its_card_waits_for_it() {
+        let mut model = asking(vec![bash("r1", "cargo test")]);
+        let (id, command) = model
+            .submit_approval("r1", WireApprovalDecision::Allow)
+            .unwrap();
+        assert_eq!(
+            command,
+            WireCommand::ResolveApproval {
+                thread_id: ThreadId::new(1),
+                request_id: "r1".into(),
+                decision: WireApprovalDecision::Allow,
+            }
+        );
+        assert!(model.approvals()[0].answering);
+        // A second click while the first is on its way sends nothing.
+        assert_eq!(
+            model.submit_approval("r1", WireApprovalDecision::Deny),
+            None
+        );
+        // Refused (answered elsewhere first): the notice says so, nothing
+        // to put back, and the card can be answered again until its row
+        // says it is gone.
+        let rejected = CommandOutcome::Rejected("thread-1 has no approval r1 waiting".into());
+        assert_eq!(model.command_outcome(id, rejected, ""), None);
+        assert_eq!(
+            model.status_label(),
+            "2 threads · command rejected: thread-1 has no approval r1 waiting"
+        );
+        assert!(!model.approvals()[0].answering);
+        model.upsert_thread(&WireThread {
+            status: WireThreadStatus::Running,
+            ..thread(1, None, "t")
+        });
+        assert_eq!(model.approvals(), []);
+    }
+
+    #[test]
+    fn an_answer_needs_a_connection() {
+        let mut model = asking(vec![bash("r1", "cargo test")]);
+        model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
+        assert_eq!(
+            model.submit_approval("r1", WireApprovalDecision::Deny),
+            None
+        );
+        assert!(!model.approvals()[0].answering);
+        assert!(
+            model
+                .status_label()
+                .ends_with("command not sent: not connected to oneiricd")
+        );
+    }
+
+    /// A turn waiting for an approval is still running: Stop stays, and
+    /// its row says it needs approval (the daemon ranks it over a usage
+    /// limit wait).
+    #[test]
+    fn a_thread_needing_approval_can_be_stopped() {
+        let mut model = selected_thread_with(WireThreadStatus::NeedsApproval);
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "Needs approval".into(),
+                tone: Tone::Warning,
+            })
+        );
+        assert!(model.selected_running());
+        assert!(model.submit_stop().is_some());
     }
 
     #[test]

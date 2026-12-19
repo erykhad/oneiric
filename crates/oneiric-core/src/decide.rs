@@ -4,8 +4,8 @@
 //! arrive in [`DecideContext`], so deciding stays pure.
 
 use crate::{
-    Command, CurrentTurn, Effect, Event, ProjectId, ProjectRoot, QueuedMessage, State, Thread,
-    ThreadId, Timestamp, TurnOutcome, WorkingFolder,
+    ApprovalOutcome, Command, CurrentTurn, Effect, Event, ProjectId, ProjectRoot, QueuedMessage,
+    State, Thread, ThreadId, Timestamp, TurnOutcome, WorkingFolder,
 };
 
 /// Inputs that would otherwise make [`decide`] impure.
@@ -49,6 +49,11 @@ pub enum DecideError {
     AlreadySending(ThreadId),
     #[error("{thread_id} is not running turn {turn}")]
     NotCurrentTurn { thread_id: ThreadId, turn: u64 },
+    #[error("{thread_id} has no approval {request_id} waiting")]
+    UnknownApproval {
+        thread_id: ThreadId,
+        request_id: String,
+    },
 }
 
 /// What a command commits: its events, and the effects to run once they
@@ -259,6 +264,41 @@ pub fn decide(
             )
         }
         Command::StopTurn { thread_id } => stop_turn(state, *thread_id),
+        Command::ResolveApproval {
+            thread_id,
+            request_id,
+            decision,
+        } => {
+            let unknown = || DecideError::UnknownApproval {
+                thread_id: *thread_id,
+                request_id: request_id.clone(),
+            };
+            let current = existing_thread(state, *thread_id)?
+                .turn
+                .as_ref()
+                .ok_or_else(unknown)?;
+            if !current
+                .approvals
+                .iter()
+                .any(|pending| pending.request.request_id == *request_id)
+            {
+                return Err(unknown());
+            }
+            Ok(Decision {
+                events: vec![Event::ApprovalResolved {
+                    thread_id: *thread_id,
+                    turn: current.turn,
+                    request_id: request_id.clone(),
+                    outcome: (*decision).into(),
+                }],
+                effects: vec![Effect::AnswerApproval {
+                    thread_id: *thread_id,
+                    turn: current.turn,
+                    request_id: request_id.clone(),
+                    decision: *decision,
+                }],
+            })
+        }
         Command::RecordProviderSession {
             thread_id,
             session_id,
@@ -309,6 +349,38 @@ pub fn decide(
                 .into(),
             )
         }
+        Command::RequestApproval {
+            thread_id,
+            turn,
+            request,
+        } => {
+            let current = current_turn(state, *thread_id, *turn)?;
+            Ok(unless(waits(current, &request.request_id), || {
+                Event::ApprovalRequested {
+                    thread_id: *thread_id,
+                    turn: *turn,
+                    request: request.clone(),
+                    requested_at: ctx.now,
+                }
+            })
+            .into())
+        }
+        Command::WithdrawApproval {
+            thread_id,
+            turn,
+            request_id,
+        } => {
+            let current = current_turn(state, *thread_id, *turn)?;
+            Ok(
+                unless(!waits(current, request_id), || Event::ApprovalResolved {
+                    thread_id: *thread_id,
+                    turn: *turn,
+                    request_id: request_id.clone(),
+                    outcome: ApprovalOutcome::Cancelled,
+                })
+                .into(),
+            )
+        }
         Command::RecordToolDenied {
             thread_id,
             turn,
@@ -331,17 +403,18 @@ pub fn decide(
             reply,
             usage,
         } => {
-            current_turn(state, *thread_id, *turn)?;
+            let current = current_turn(state, *thread_id, *turn)?;
             let thread = existing_thread(state, *thread_id)?;
-            let ended = Event::TurnEnded {
+            let mut events = cancel_approvals(*thread_id, current);
+            events.push(Event::TurnEnded {
                 thread_id: *thread_id,
                 turn: *turn,
                 outcome: outcome.clone(),
                 reply: reply.clone(),
                 usage: *usage,
                 ended_at: ctx.now,
-            };
-            Ok(end_turn(state, thread, ended, outcome, ctx))
+            });
+            Ok(end_turn(state, thread, events, outcome, ctx))
         }
         Command::EndInterruptedTurn { thread_id } => {
             let thread = existing_thread(state, *thread_id)?;
@@ -350,18 +423,19 @@ pub fn decide(
             let Some(current) = &thread.turn else {
                 return Ok(Decision::default());
             };
-            let ended = Event::TurnEnded {
+            let mut events = cancel_approvals(*thread_id, current);
+            events.push(Event::TurnEnded {
                 thread_id: *thread_id,
                 turn: current.turn,
                 outcome: TurnOutcome::Interrupted,
                 reply: None,
                 usage: None,
                 ended_at: ctx.now,
-            };
+            });
             Ok(end_turn(
                 state,
                 thread,
-                ended,
+                events,
                 &TurnOutcome::Interrupted,
                 ctx,
             ))
@@ -445,8 +519,9 @@ fn send_queued_now(
     })
 }
 
-/// The decision a turn's end makes: `ended` (a [`Event::TurnEnded`] of
-/// `thread`'s running turn, which ended with `outcome`), then the next
+/// The decision a turn's end makes: `ended` (the events that end
+/// `thread`'s running turn, which ended with `outcome`: its pending
+/// approvals cancelled, then [`Event::TurnEnded`]), then the next
 /// turn if a queued message is due: the one the user asked to send now,
 /// whatever the outcome (Zed's absorbed cancel: the turn it interrupted
 /// sends nothing else), or else the queue's first, if the turn completed
@@ -454,7 +529,7 @@ fn send_queued_now(
 fn end_turn(
     state: &State,
     thread: &Thread,
-    ended: Event,
+    ended: Vec<Event>,
     outcome: &TurnOutcome,
     ctx: DecideContext,
 ) -> Decision {
@@ -464,7 +539,7 @@ fn end_turn(
         .iter()
         .find(|message| message.sending)
         .or_else(|| thread.queue.first().filter(|_| !paused));
-    let mut decision = Decision::from(vec![ended]);
+    let mut decision = Decision::from(ended);
     if let Some(message) = next {
         decision.events.push(Event::QueuedMessageSent {
             thread_id: thread.id,
@@ -566,6 +641,29 @@ fn current_turn(
         .as_ref()
         .filter(|current| current.turn == turn)
         .ok_or(DecideError::NotCurrentTurn { thread_id, turn })
+}
+
+/// Whether request `request_id` waits for an answer in `current`.
+fn waits(current: &CurrentTurn, request_id: &str) -> bool {
+    current
+        .approvals
+        .iter()
+        .any(|pending| pending.request.request_id == request_id)
+}
+
+/// The events that cancel every approval still waiting in `current`, as
+/// its turn ends: nobody can answer them once it has.
+fn cancel_approvals(thread_id: ThreadId, current: &CurrentTurn) -> Vec<Event> {
+    current
+        .approvals
+        .iter()
+        .map(|pending| Event::ApprovalResolved {
+            thread_id,
+            turn: current.turn,
+            request_id: pending.request.request_id.clone(),
+            outcome: ApprovalOutcome::Cancelled,
+        })
+        .collect()
 }
 
 /// Delete `project_id` and its threads (see [`Command::DeleteProject`]).
@@ -1859,6 +1957,281 @@ mod tests {
         );
     }
 
+    // Approvals.
+
+    fn request(id: &str) -> crate::ApprovalRequest {
+        crate::ApprovalRequest {
+            request_id: id.into(),
+            tool: "Edit".into(),
+            subject: "src/lib.rs".into(),
+            description: Some("lib.rs".into()),
+        }
+    }
+
+    fn ask(turn: u64, id: &str) -> Command {
+        Command::RequestApproval {
+            thread_id: ThreadId::new(1),
+            turn,
+            request: request(id),
+        }
+    }
+
+    fn resolve(id: &str, decision: crate::ApprovalDecision) -> Command {
+        Command::ResolveApproval {
+            thread_id: ThreadId::new(1),
+            request_id: id.into(),
+            decision,
+        }
+    }
+
+    fn resolved(id: &str, outcome: crate::ApprovalOutcome) -> Event {
+        Event::ApprovalResolved {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            request_id: id.into(),
+            outcome,
+        }
+    }
+
+    fn pending_ids(state: &State) -> Vec<String> {
+        state.threads[&ThreadId::new(1)]
+            .turn
+            .as_ref()
+            .map(|turn| {
+                turn.approvals
+                    .iter()
+                    .map(|pending| pending.request.request_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_request_waits_for_the_user_and_the_thread_needs_approval() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        assert_eq!(
+            events_of(&state, &ask(1, "r1"), ctx_at(4)).unwrap(),
+            vec![Event::ApprovalRequested {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                request: request("r1"),
+                requested_at: Timestamp::from_millis(4),
+            }]
+        );
+        let state = then(state, &ask(1, "r1"), 4);
+        assert_eq!(status(&state), crate::ThreadStatus::NeedsApproval);
+        assert_eq!(pending_ids(&state), ["r1"]);
+        // Asked again (a report repeated): nothing new.
+        assert_eq!(events_of(&state, &ask(1, "r1"), ctx(5)).unwrap(), vec![]);
+        // Only during the running turn.
+        assert_eq!(
+            decide(&state, &ask(2, "r2"), ctx(5)),
+            Err(DecideError::NotCurrentTurn {
+                thread_id: ThreadId::new(1),
+                turn: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn allowing_resolves_the_request_and_asks_for_the_answer_to_reach_the_provider() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let state = then(state, &ask(1, "r1"), 4);
+        let state = then(state, &ask(1, "r2"), 4);
+        let allow = resolve("r1", crate::ApprovalDecision::Allow);
+        assert_eq!(
+            decide(&state, &allow, ctx(5)).unwrap(),
+            Decision {
+                events: vec![resolved("r1", crate::ApprovalOutcome::Allowed)],
+                effects: vec![Effect::AnswerApproval {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                    request_id: "r1".into(),
+                    decision: crate::ApprovalDecision::Allow,
+                }],
+            }
+        );
+        let state = then(state, &allow, 5);
+        // Still one waiting.
+        assert_eq!(status(&state), crate::ThreadStatus::NeedsApproval);
+        let deny = resolve("r2", crate::ApprovalDecision::Deny);
+        let decision = decide(&state, &deny, ctx(6)).unwrap();
+        assert_eq!(
+            decision.events,
+            vec![resolved("r2", crate::ApprovalOutcome::Denied)]
+        );
+        let state = then(state, &deny, 6);
+        assert_eq!(status(&state), crate::ThreadStatus::Running);
+    }
+
+    #[test]
+    fn an_unknown_or_answered_request_cannot_be_resolved() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let allow = resolve("r1", crate::ApprovalDecision::Allow);
+        let unknown = Err(DecideError::UnknownApproval {
+            thread_id: ThreadId::new(1),
+            request_id: "r1".into(),
+        });
+        assert_eq!(decide(&state, &allow, ctx(4)), unknown);
+        let state = then(state, &ask(1, "r1"), 4);
+        let state = then(state, &allow, 5);
+        assert_eq!(decide(&state, &allow, ctx(6)), unknown);
+        assert_eq!(
+            DecideError::UnknownApproval {
+                thread_id: ThreadId::new(1),
+                request_id: "r1".into(),
+            }
+            .to_string(),
+            "thread-1 has no approval r1 waiting"
+        );
+        assert_eq!(
+            decide(
+                &state,
+                &Command::ResolveApproval {
+                    thread_id: ThreadId::new(9),
+                    request_id: "r1".into(),
+                    decision: crate::ApprovalDecision::Deny,
+                },
+                ctx(6)
+            ),
+            Err(DecideError::UnknownThread(ThreadId::new(9)))
+        );
+    }
+
+    #[test]
+    fn a_withdrawn_request_is_cancelled_once() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let state = then(state, &ask(1, "r1"), 4);
+        let withdraw = Command::WithdrawApproval {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            request_id: "r1".into(),
+        };
+        assert_eq!(
+            events_of(&state, &withdraw, ctx(5)).unwrap(),
+            vec![resolved("r1", crate::ApprovalOutcome::Cancelled)]
+        );
+        let state = then(state, &withdraw, 5);
+        assert_eq!(status(&state), crate::ThreadStatus::Running);
+        assert_eq!(events_of(&state, &withdraw, ctx(6)).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn a_turns_end_cancels_what_still_waits() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let state = then(state, &ask(1, "r1"), 4);
+        let events = events_of(&state, &end(1, TurnOutcome::Completed), ctx_at(5)).unwrap();
+        assert_eq!(events[0], resolved("r1", crate::ApprovalOutcome::Cancelled));
+        assert!(matches!(events[1], Event::TurnEnded { turn: 1, .. }));
+        assert_eq!(events.len(), 2);
+
+        let interrupted = Command::EndInterruptedTurn {
+            thread_id: ThreadId::new(1),
+        };
+        let events = events_of(&state, &interrupted, ctx_at(5)).unwrap();
+        assert_eq!(events[0], resolved("r1", crate::ApprovalOutcome::Cancelled));
+        assert!(matches!(
+            events[1],
+            Event::TurnEnded {
+                outcome: TurnOutcome::Interrupted,
+                ..
+            }
+        ));
+        let state = then(state, &interrupted, 5);
+        assert_eq!(status(&state), crate::ThreadStatus::Idle);
+    }
+
+    /// A stop while an approval waits interrupts the turn; the turn's end
+    /// cancels the approval with it, and the thread is idle again.
+    #[test]
+    fn a_stop_while_an_approval_waits_cancels_it_when_the_turn_ends() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let state = then(state, &ask(1, "r1"), 4);
+        let stop = Command::StopTurn {
+            thread_id: ThreadId::new(1),
+        };
+        let decision = decide(&state, &stop, ctx(5)).unwrap();
+        assert_eq!(
+            decision.effects,
+            [Effect::StopTurn {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+            }]
+        );
+        let state = then(state, &stop, 5);
+        // Still asking until claude ends the turn.
+        assert_eq!(status(&state), crate::ThreadStatus::NeedsApproval);
+        let events = events_of(&state, &end(1, TurnOutcome::Interrupted), ctx(6)).unwrap();
+        assert_eq!(events[0], resolved("r1", crate::ApprovalOutcome::Cancelled));
+        let state = then(state, &end(1, TurnOutcome::Interrupted), 6);
+        assert_eq!(pending_ids(&state), Vec::<String>::new());
+        assert_eq!(status(&state), crate::ThreadStatus::Idle);
+    }
+
+    /// Send Now while an approval waits interrupts the turn; its end
+    /// cancels the approval, then the message goes.
+    #[test]
+    fn send_now_while_an_approval_waits_cancels_it_then_sends() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let state = then(state, &send(1, "instead"), 4);
+        let state = then(state, &ask(1, "r1"), 5);
+        let now = Command::SendQueuedMessageNow {
+            thread_id: ThreadId::new(1),
+            message_id: 1,
+        };
+        let decision = decide(&state, &now, ctx(6)).unwrap();
+        assert_eq!(
+            decision.effects,
+            [Effect::StopTurn {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+            }]
+        );
+        let state = then(state, &now, 6);
+        let decision = decide(&state, &end(1, TurnOutcome::Interrupted), ctx_at(7)).unwrap();
+        assert_eq!(
+            decision.events[0],
+            resolved("r1", crate::ApprovalOutcome::Cancelled)
+        );
+        assert!(matches!(decision.events[1], Event::TurnEnded { .. }));
+        assert_eq!(
+            decision.events[2..],
+            [
+                Event::QueuedMessageSent {
+                    thread_id: ThreadId::new(1),
+                    message_id: 1,
+                },
+                Event::TurnStarted {
+                    thread_id: ThreadId::new(1),
+                    turn: 2,
+                    text: Some("instead".into()),
+                    started_at: Timestamp::from_millis(7),
+                },
+            ]
+        );
+        let state = then(state, &end(1, TurnOutcome::Interrupted), 7);
+        assert_eq!(pending_ids(&state), Vec::<String>::new());
+        assert_eq!(status(&state), crate::ThreadStatus::Running);
+    }
+
+    #[test]
+    fn needing_approval_outranks_waiting_for_a_usage_limit() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let wait = Command::WaitForUsageLimit {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            resets_at: None,
+        };
+        let state = then(state, &wait, 4);
+        let state = then(state, &ask(1, "r1"), 5);
+        assert_eq!(status(&state), crate::ThreadStatus::NeedsApproval);
+        let state = then(state, &resolve("r1", crate::ApprovalDecision::Allow), 6);
+        assert_eq!(
+            status(&state),
+            crate::ThreadStatus::WaitingForUsageLimit { resets_at: None }
+        );
+    }
+
     #[test]
     fn stopping_a_turn_asks_the_provider_to_interrupt_it() {
         let stop = Command::StopTurn {
@@ -1925,6 +2298,18 @@ mod tests {
             Event::QueuedMessageSent {
                 thread_id,
                 message_id: 1,
+            },
+            Event::ApprovalRequested {
+                thread_id,
+                turn: 1,
+                request: request("r"),
+                requested_at: Timestamp::from_millis(1),
+            },
+            Event::ApprovalResolved {
+                thread_id,
+                turn: 1,
+                request_id: "r".into(),
+                outcome: crate::ApprovalOutcome::Cancelled,
             },
             Event::ToolCallDenied {
                 thread_id,

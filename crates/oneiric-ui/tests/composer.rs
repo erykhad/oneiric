@@ -88,6 +88,7 @@ fn the_row_appears_when_the_daemon_event_arrives(cx: &mut TestAppContext) {
                 status: Default::default(),
                 queue: Vec::new(),
                 queue_paused: false,
+                approvals: Vec::new(),
             };
             view.upsert_thread(&thread, window, cx);
         });
@@ -266,6 +267,7 @@ fn a_sent_thread_is_selected_and_focused_when_it_arrives(cx: &mut TestAppContext
                 status: Default::default(),
                 queue: Vec::new(),
                 queue_paused: false,
+                approvals: Vec::new(),
             };
             view.upsert_thread(&thread, window, cx);
         });
