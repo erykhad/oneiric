@@ -99,7 +99,10 @@ fn clicking_a_thread_shows_it_instead_of_the_composer(cx: &mut TestAppContext) {
 #[gpui::test]
 fn adding_a_project_sends_its_folder(cx: &mut TestAppContext) {
     let (view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_projects());
-    assert!(cx.debug_bounds(selector::ADD_PROJECT_BUTTON).is_some());
+    assert!(
+        cx.debug_bounds(selector::ADD_PROJECT_FOOTER_BUTTON)
+            .is_some()
+    );
 
     cx.update(|_, cx| view.update(cx, |view, cx| view.add_project("C:\\work\\app", cx)));
 
@@ -128,7 +131,10 @@ fn the_sidebar_collapses_and_comes_back(cx: &mut TestAppContext) {
     assert_eq!(cx.debug_bounds(selector::SIDEBAR_TOGGLE).unwrap(), collapse);
     assert!(!sidebar_open(cx));
     assert!(!painted(cx, selector::thread_row(ThreadId::new(4))));
-    assert!(cx.debug_bounds(selector::ADD_PROJECT_BUTTON).is_none());
+    assert!(
+        cx.debug_bounds(selector::ADD_PROJECT_FOOTER_BUTTON)
+            .is_none()
+    );
 
     click(cx, selector::SIDEBAR_TOGGLE);
     assert!(sidebar_open(cx));
@@ -150,7 +156,7 @@ fn the_right_panel_hides_and_comes_back(cx: &mut TestAppContext) {
 }
 
 /// On the first run the sidebar says how to start, with a button that
-/// adds a project, and no header over it.
+/// adds a project.
 #[gpui::test]
 fn the_first_run_offers_to_add_a_project(cx: &mut TestAppContext) {
     let (view, recorder, cx) = open(cx, WorkspaceModel::fixture(0));
@@ -158,7 +164,6 @@ fn the_first_run_offers_to_add_a_project(cx: &mut TestAppContext) {
         cx.debug_bounds(selector::EMPTY_ADD_PROJECT_BUTTON)
             .is_some()
     );
-    assert!(cx.debug_bounds(selector::ADD_PROJECT_BUTTON).is_none());
 
     cx.update(|_, cx| view.update(cx, |view, cx| view.add_project("C:\\work\\app", cx)));
     assert_eq!(

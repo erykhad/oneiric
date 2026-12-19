@@ -78,12 +78,6 @@ mod tests {
         }
     }
 
-    /// The logo (see `components::Logo`).
-    #[test]
-    fn the_logo_is_bundled() {
-        assert!(!Assets.load("brand/mark.svg").unwrap().unwrap().is_empty());
-    }
-
     #[test]
     fn a_missing_asset_is_an_error() {
         assert!(Assets.load("fonts/nope.ttf").is_err());

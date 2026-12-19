@@ -192,6 +192,9 @@ impl RightTab {
 /// The item that deletes a thread (it asks first): in a thread's menu
 /// and the Thread menu.
 pub const DELETE_THREAD_LABEL: &str = "Delete thread…";
+/// A thread being written, as the title bar names it, and the item and
+/// button that start one.
+pub const NEW_THREAD_LABEL: &str = "New thread";
 
 /// What the right pane's full-screen button does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,12 +215,12 @@ impl FullScreenToggle {
     }
 }
 
-/// What fills the sidebar between its header and its footer.
+/// What fills the sidebar over its footer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarBody {
     /// Connected, with no project or thread to list: a placeholder that
-    /// adds a project, with no header over it. It is the first run, or
-    /// everything is archived (the footer's clock still shows that).
+    /// adds a project. It is the first run, or everything is archived (the
+    /// footer's clock still shows that).
     Placeholder,
     /// Nothing to list: the daemon has not sent anything (it is out of
     /// reach).
@@ -225,16 +228,6 @@ pub enum SidebarBody {
     /// The projects and threads, or what is archived
     /// ([`WorkspaceModel::entries`]).
     List,
-}
-
-/// The sidebar's header: what it is titled, and so whether it adds
-/// projects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SidebarHeader {
-    /// "Projects", with a button that adds one.
-    Projects,
-    /// "Archived": what is archived takes no new projects.
-    Archived,
 }
 
 /// A project's or thread's context menu: Rename, then Archive (or
@@ -319,7 +312,7 @@ pub struct PaletteThread {
 /// State of the window: the connection's status, the rows the daemon
 /// sends, what is selected and collapsed, and what became of this UI's
 /// commands.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WorkspaceModel {
     /// In creation order.
     projects: Vec<ProjectRow>,
@@ -339,6 +332,8 @@ pub struct WorkspaceModel {
     /// ([`Self::take_opened`]) to give it focus.
     opened: Option<ThreadId>,
     sidebar_open: bool,
+    /// The sidebar's width when last laid out with any, in logical pixels.
+    sidebar_width: Option<f32>,
     /// Whether the right pane is shown.
     right_panel_open: bool,
     /// The right pane's open tab.
@@ -369,6 +364,7 @@ impl Default for WorkspaceModel {
             opening: None,
             opened: None,
             sidebar_open: true,
+            sidebar_width: None,
             right_panel_open: true,
             right_tab: RightTab::Changes,
             right_panel_full_screen: false,
@@ -450,19 +446,30 @@ impl WorkspaceModel {
         }
     }
 
-    /// The sidebar's header: the archive's while it is open, none over
-    /// the placeholder, else the projects'.
-    pub fn sidebar_header(&self) -> Option<SidebarHeader> {
-        if self.archived_open {
-            Some(SidebarHeader::Archived)
-        } else if self.sidebar_body() == SidebarBody::Placeholder {
-            None
-        } else {
-            Some(SidebarHeader::Projects)
-        }
+    /// Whether the sidebar is drawn: open, and not given up to the right
+    /// pane in full screen.
+    pub fn sidebar_shown(&self) -> bool {
+        self.sidebar_open && !self.right_panel_full_screen()
     }
 
-    /// Whether the left sidebar is shown.
+    /// The width, in logical pixels, of the title bar's part over the
+    /// sidebar while the sidebar is shown ([`Self::sidebar_shown`]):
+    /// `measured`, the sidebar's width as last laid out. That is zero on
+    /// the frame the sidebar comes back on (a hidden panel has none), so
+    /// then the width it had when last measured, or `default` if it never
+    /// was.
+    pub fn sidebar_width(&mut self, measured: f32, default: f32) -> Option<f32> {
+        if !self.sidebar_shown() {
+            return None;
+        }
+        if measured > 0. {
+            self.sidebar_width = Some(measured);
+        }
+        Some(self.sidebar_width.unwrap_or(default))
+    }
+
+    /// Whether the left sidebar is open; full screen hides it even so
+    /// ([`Self::sidebar_shown`]).
     pub fn sidebar_open(&self) -> bool {
         self.sidebar_open
     }
@@ -512,6 +519,15 @@ impl WorkspaceModel {
 
     pub fn select_right_tab(&mut self, tab: RightTab) {
         self.right_tab = tab;
+    }
+
+    /// What the title bar calls what the centre shows: the selected
+    /// thread's title, or [`NEW_THREAD_LABEL`] while one is being written.
+    pub fn title(&self) -> String {
+        match self.center() {
+            Center::Thread { title, .. } => title,
+            Center::Draft { .. } => NEW_THREAD_LABEL.to_owned(),
+        }
     }
 
     /// What the centre pane shows.
@@ -1398,6 +1414,42 @@ mod tests {
         assert_eq!(sidebar(&model)[..2], ["# oneiric (3)", "- new"]);
     }
 
+    /// The sidebar is drawn while open, except in full screen.
+    #[test]
+    fn the_sidebar_is_shown_unless_closed_or_in_full_screen() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        assert!(model.sidebar_shown());
+        model.toggle_right_panel_full_screen();
+        assert!(!model.sidebar_shown());
+        model.toggle_right_panel_full_screen();
+        model.toggle_sidebar();
+        assert!(!model.sidebar_shown());
+    }
+
+    /// The title bar's part over the sidebar follows the sidebar's width,
+    /// and keeps the last one on the frame the sidebar comes back on, when
+    /// the hidden panel still measures zero.
+    #[test]
+    fn the_sidebar_width_survives_hiding_the_sidebar() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        assert_eq!(model.sidebar_width(0., 264.), Some(264.));
+        assert_eq!(model.sidebar_width(320., 264.), Some(320.));
+        model.toggle_sidebar();
+        assert_eq!(model.sidebar_width(0., 264.), None);
+        model.toggle_sidebar();
+        assert_eq!(model.sidebar_width(0., 264.), Some(320.));
+        assert_eq!(model.sidebar_width(400., 264.), Some(400.));
+    }
+
+    /// The title bar names the thread shown, or a new one being written.
+    #[test]
+    fn the_title_names_what_the_centre_shows() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        assert_eq!(model.title(), "New thread");
+        model.select_thread(ThreadId::new(2));
+        assert_eq!(model.title(), "Read how the sidebar groups threads");
+    }
+
     #[test]
     fn selecting_a_thread_shows_it_in_the_centre() {
         let mut model = WorkspaceModel::fixture_with_projects();
@@ -1790,20 +1842,17 @@ mod tests {
     /// placeholder that adds a project once the daemon has said so, on the
     /// first run or with everything archived (only the archive lists that);
     /// before that, while connecting or out of reach, a line says there is
-    /// nothing. The placeholder has no header over it.
+    /// nothing.
     #[test]
     fn the_sidebar_body_follows_what_there_is() {
         let mut model = WorkspaceModel::default();
         assert_eq!(model.sidebar_body(), SidebarBody::Empty);
-        assert_eq!(model.sidebar_header(), Some(SidebarHeader::Projects));
         model.connected(false);
         assert_eq!(model.sidebar_body(), SidebarBody::Placeholder);
-        assert_eq!(model.sidebar_header(), None);
         model.show_snapshot(&[], &[archived_thread(1, None, "old")]);
         assert_eq!(model.sidebar_body(), SidebarBody::Placeholder);
         model.toggle_archived();
         assert_eq!(model.sidebar_body(), SidebarBody::List);
-        assert_eq!(model.sidebar_header(), Some(SidebarHeader::Archived));
         assert_eq!(
             WorkspaceModel::fixture_with_projects().sidebar_body(),
             SidebarBody::List
