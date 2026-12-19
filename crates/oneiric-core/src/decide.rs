@@ -504,6 +504,15 @@ pub fn decide(
             let current = current_turn(state, *thread_id, *turn)?;
             let thread = existing_thread(state, *thread_id)?;
             let mut events = cancel_approvals(*thread_id, current);
+            // A limit's end that does not say when it resets (a reopened
+            // turn stopped before the provider said again) keeps what its
+            // wait said.
+            let outcome = match outcome {
+                TurnOutcome::UsageLimited { resets_at: None } => TurnOutcome::UsageLimited {
+                    resets_at: current.waiting.flatten(),
+                },
+                outcome => outcome.clone(),
+            };
             events.push(Event::TurnEnded {
                 thread_id: *thread_id,
                 turn: *turn,
@@ -512,7 +521,7 @@ pub fn decide(
                 usage: *usage,
                 ended_at: ctx.now,
             });
-            Ok(end_turn(state, thread, events, outcome, ctx))
+            Ok(end_turn(state, thread, events, &outcome, ctx))
         }
         Command::EndInterruptedTurn { thread_id } => {
             let thread = existing_thread(state, *thread_id)?;
@@ -3067,6 +3076,27 @@ mod tests {
                 }]
             ));
         }
+    }
+
+    #[test]
+    fn a_turn_ending_usage_limited_without_a_reset_keeps_its_waits() {
+        let state = waiting_for_limit(Some(HOUR_MS));
+        let decision = decide(
+            &state,
+            &end(1, TurnOutcome::UsageLimited { resets_at: None }),
+            ctx_at(6),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                &decision.events[..],
+                [Event::TurnEnded {
+                    outcome: TurnOutcome::UsageLimited { resets_at: Some(at) },
+                    ..
+                }] if *at == Timestamp::from_millis(HOUR_MS)
+            ),
+            "{decision:?}"
+        );
     }
 
     #[test]

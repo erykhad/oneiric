@@ -484,6 +484,11 @@ impl Owner {
             launched = self.inner.launcher.launch(options) => launched,
             () = self.ctx.stopping() => {
                 self.inner.forget(self.thread_id, self.process);
+                // A turn being reopened after a wait is left for the next
+                // start to take up again, as a waiting one is.
+                if first.text.is_none() {
+                    return Some(Command::EndInterruptedTurn { thread_id: self.thread_id });
+                }
                 return self.end_current(TurnOutcome::Interrupted);
             }
         };
@@ -513,10 +518,12 @@ impl Owner {
             tokio::select! {
                 () = self.ctx.stopping() => return self.stop(run).await,
                 changed = settings_changed(self.config.as_mut()) => {
-                    if changed {
-                        self.tell_auto_resume(&mut run).await;
-                    } else {
+                    if !changed {
                         self.config = None;
+                    } else if self.reopened && !self.auto_resume_now() {
+                        return self.give_up_reopened(run).await;
+                    } else {
+                        self.tell_auto_resume(&mut run).await;
                     }
                 }
                 inbox = messages.recv() => {
@@ -534,6 +541,9 @@ impl Owner {
                         }
                         Some(Inbox::AutoResume(auto_resume)) => {
                             self.auto_resume = auto_resume;
+                            if self.reopened && !self.auto_resume_now() {
+                                return self.give_up_reopened(run).await;
+                            }
                             self.tell_auto_resume(&mut run).await;
                         }
                         Some(Inbox::Answer { request_id, answer }) => {
@@ -603,15 +613,17 @@ impl Owner {
     /// Turned off while the turn waits for a usage limit, the turn stops
     /// waiting and ends usage-limited.
     async fn tell_auto_resume(&mut self, run: &mut Run) {
-        let on = self
-            .auto_resume
-            .unwrap_or_else(|| self.inner.config.borrow().auto_resume);
+        let on = self.auto_resume_now();
         if on == self.told_auto_resume {
             return;
         }
-        self.told_auto_resume = on;
         match tokio::time::timeout(TURN_END_GRACE, run.set_auto_resume(on)).await {
-            Ok(Ok(())) => tracing::info!(thread = %self.thread_id, on, "auto-resume changed"),
+            Ok(Ok(())) => {
+                // Only what claude took: a refused change is tried again
+                // at the next one.
+                self.told_auto_resume = on;
+                tracing::info!(thread = %self.thread_id, on, "auto-resume changed");
+            }
             Ok(Err(err)) => {
                 tracing::warn!(thread = %self.thread_id, on, %err, "claude refused the auto-resume change");
             }
@@ -619,6 +631,24 @@ impl Owner {
                 tracing::warn!(thread = %self.thread_id, on, "claude did not answer the auto-resume change");
             }
         }
+    }
+
+    /// The thread's auto-resume as it is now: its own choice, else the
+    /// setting.
+    fn auto_resume_now(&self) -> bool {
+        self.auto_resume
+            .unwrap_or_else(|| self.inner.config.borrow().auto_resume)
+    }
+
+    /// Auto-resume went off for a turn reopened after a wait, which
+    /// `claude` has not taken up yet (and may never): the turn ends
+    /// usage-limited there, keeping its wait's reset, and that `claude`
+    /// is closed.
+    async fn give_up_reopened(mut self, run: Run) -> Option<Command> {
+        tracing::info!(thread = %self.thread_id, "auto-resume off before claude went on; stopping claude");
+        self.inner.forget(self.thread_id, self.process);
+        run.shutdown().await;
+        self.end_current(TurnOutcome::UsageLimited { resets_at: None })
     }
 
     /// The user asked to stop turn `turn`: interrupt it if `claude` is

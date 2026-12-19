@@ -67,10 +67,14 @@ A `claude` dies with the daemon (ADR 0008, 0009), so a wait does too.
   on for it, so the setting itself, which the core does not know, is not
   needed. A `ResumeTurn` for a thread whose process already runs (the
   interruption decided twice) changes nothing.
-- **Stop still works on a reopened turn.** If the user stops the turn
-  before the reopened `claude` has begun it, the executor ends the turn
-  interrupted and closes that `claude`, since no recording shows whether it
-  always begins.
+- **Stop and turning it off still work on a reopened turn.** If the user
+  stops the turn before the reopened `claude` has begun it, the executor
+  ends the turn interrupted and closes that `claude`, since no recording
+  shows whether it always begins; if auto-resume goes off then, it ends the
+  turn usage-limited the same way. A usage-limited end that names no reset
+  keeps the one its wait named (`decide`), and a daemon that stops while
+  the reopened `claude` is still starting leaves the turn for the next
+  start, as it does a waiting one.
 - **Schema 9.** The `auto_resume_set` event and the `resume_turn` and
   `apply_auto_resume` effects are new; `run_turn` rows gain an optional
   `auto_resume`.

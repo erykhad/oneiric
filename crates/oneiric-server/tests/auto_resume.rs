@@ -299,3 +299,41 @@ async fn a_turn_claude_has_not_taken_up_again_still_stops() {
     until_logged(&daemon, |events| !turn_ends(events).is_empty()).await;
     assert_eq!(turn_ends(&daemon.events()), [TurnOutcome::Interrupted]);
 }
+
+/// Turned off for a turn reopened after a restart that `claude` has not
+/// taken up yet, the turn ends usage-limited there, keeping its reset.
+#[tokio::test]
+async fn turning_auto_resume_off_before_a_reopened_turn_goes_on_ends_it_limited() {
+    let claude = FakeClaude::playing([
+        Recorded::new("synthetic", "usage-limit-resume", 0).held_at_kill(),
+        // A claude that answers `initialize` and does nothing more.
+        Recorded::new("synthetic", "get-usage", 0),
+    ]);
+    let mut daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(&mut client, hello(id)).await;
+    until_status(&mut client, id, waiting()).await;
+    daemon.restart().await;
+
+    let mut client = connect(&daemon).await;
+    let reopened = async {
+        while claude.launches().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), reopened)
+        .await
+        .unwrap();
+    assert_eq!(
+        send(&mut client, set_auto_resume(id, Some(false))).await,
+        Reply::Accepted
+    );
+    until_logged(&daemon, |events| !turn_ends(events).is_empty()).await;
+    assert_eq!(
+        turn_ends(&daemon.events()),
+        [TurnOutcome::UsageLimited {
+            resets_at: Some(Timestamp::from_millis(RESETS_AT_MS)),
+        }]
+    );
+}

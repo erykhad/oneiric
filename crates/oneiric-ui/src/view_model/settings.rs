@@ -773,7 +773,7 @@ impl SettingsModel {
 
     /// The change for turning the switch at `key` to `on`; `None` if it
     /// is already so, or nothing can be sent now.
-    pub fn toggle(&mut self, key: &str, on: bool) -> Option<SettingsChange> {
+    pub fn set_switch(&mut self, key: &str, on: bool) -> Option<SettingsChange> {
         if self.can_change() && self.value_of(key).and_then(serde_json::Value::as_bool) == Some(on)
         {
             return None;
@@ -1603,8 +1603,8 @@ mod tests {
     #[test]
     fn a_switch_writes_the_value_it_is_turned_to() {
         let mut model = with_claude(ClaudeSettings::default());
-        assert_eq!(model.toggle(CLAUDE_AUTO_RESUME, true), None);
-        let Some(SettingsChange::Write { write, .. }) = model.toggle(CLAUDE_AUTO_RESUME, false)
+        assert_eq!(model.set_switch(CLAUDE_AUTO_RESUME, true), None);
+        let Some(SettingsChange::Write { write, .. }) = model.set_switch(CLAUDE_AUTO_RESUME, false)
         else {
             panic!("expected a write");
         };

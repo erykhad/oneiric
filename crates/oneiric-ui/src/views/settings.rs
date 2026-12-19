@@ -148,10 +148,10 @@ impl SettingsView {
         self.set_query("", window, cx);
     }
 
-    fn toggle(&mut self, key: &str, on: bool, cx: &mut Context<Self>) {
+    fn set_switch(&mut self, key: &str, on: bool, cx: &mut Context<Self>) {
         let change = self.model.update(cx, |model, cx| {
             cx.notify();
-            model.toggle(key, on)
+            model.set_switch(key, on)
         });
         if let Some(change) = change {
             cx.emit(SettingsEvent::Change(change));
@@ -712,7 +712,7 @@ impl SettingsView {
                     .checked(on.unwrap_or(false))
                     .disabled(!enabled || on.is_none())
                     .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                        this.toggle(&key, *checked, cx);
+                        this.set_switch(&key, *checked, cx);
                     })),
             )
             .tagged(Tag::new(selector, Role::Switch, title.to_owned()))

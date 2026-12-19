@@ -301,7 +301,8 @@ reply), if the reset is less than a day before `ctx.now`
 (`RESUME_WITHIN_MS`), a reset and a session are known, the user was not
 stopping it and the thread has not turned auto-resume off; otherwise the
 turn ends usage-limited. A stop before the reopened `claude` has begun the
-turn ends it there and closes that `claude`. Whether `claude` honours all
+turn ends it there and closes that `claude` (interrupted; usage-limited,
+keeping the wait's reset, if auto-resume went off instead). Whether `claude` honours all
 this headless is not yet confirmed by a recording; the synthetic
 `usage-limit-*` files stand in.
 
