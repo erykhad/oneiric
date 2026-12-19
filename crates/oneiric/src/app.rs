@@ -306,6 +306,9 @@ impl AppView {
             Update::Outcome(id, outcome) => self.workspace.update(cx, |view, cx| {
                 view.command_outcome(id, outcome, window, cx);
             }),
+            Update::Usage(usage) => self
+                .workspace
+                .update(cx, |view, cx| view.set_usage(usage, cx)),
         }
     }
 

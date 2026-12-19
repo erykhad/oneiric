@@ -49,6 +49,11 @@
 //! A client watching the settings gets the settings a write left before
 //! its reply, so its next write can name their version.
 //!
+//! A client that sends [`ClientMessage::WatchUsage`] gets each provider's
+//! plan usage ([`ServerMessage::Usage`]) at once, if the daemon has read it
+//! yet, and again whenever it changes, for as long as the connection
+//! lasts. The daemon reads it only while some client watches it.
+//!
 //! Changes are additive within a [`PROTOCOL_VERSION`]; anything else bumps it.
 //! Version 1 is unreleased and may still change incompatibly.
 //! The JSON Schema from [`json_schema`] is the contract for non-Rust clients
@@ -85,6 +90,9 @@ pub enum ClientMessage {
     /// Send the settings now and whenever they change. Sending it again
     /// sends them again.
     WatchSettings,
+    /// Send each provider's plan usage now (if it has been read) and
+    /// whenever it changes. Sending it again sends it again.
+    WatchUsage,
     /// Set one setting in the daemon's settings file. The reply is
     /// `accepted`, `conflict` (the file changed since `expected_version`),
     /// `rejected` (no such setting, a value it cannot take, or a file that
@@ -112,7 +120,7 @@ pub enum ClientMessage {
 }
 
 /// Messages the daemon sends to a client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
     Welcome {
@@ -186,6 +194,9 @@ pub enum ServerMessage {
         /// not parse, cannot be read, or is not watched), for people.
         problems: Vec<String>,
     },
+    /// One provider's plan usage as it now is, to a client watching it:
+    /// it replaces what the client knew of that provider's usage.
+    Usage(usage::WireUsage),
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },
 }
@@ -383,5 +394,29 @@ mod tests {
             r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
         assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
+    }
+
+    /// Usage is watched with a bare message, and arrives as the usage's
+    /// own fields beside the tag.
+    #[test]
+    fn usage_wire_format_is_stable() {
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::WatchUsage).unwrap(),
+            r#"{"type":"watch_usage"}"#
+        );
+        let message = ServerMessage::Usage(usage::WireUsage {
+            provider: usage::WireProvider::Claude,
+            available: false,
+            plan: None,
+            windows: Vec::new(),
+            checked_at_ms: 1_000,
+            stale: false,
+        });
+        let json = r#"{"type":"usage","provider":"claude","available":false,"plan":null,"windows":[],"checked_at_ms":1000,"stale":false}"#;
+        assert_eq!(serde_json::to_string(&message).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(json).unwrap(),
+            message
+        );
     }
 }
