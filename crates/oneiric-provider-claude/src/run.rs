@@ -20,6 +20,7 @@ use std::pin::Pin;
 use serde_json::{Map, Value, json};
 
 use crate::binary::{Claude, FindError};
+use crate::config::ConfigFeed;
 use crate::message::{Message, SessionState};
 use crate::session::{Closed, ControlError, Session, SpawnError};
 use crate::spawn::SessionOptions;
@@ -541,17 +542,22 @@ pub trait Launcher: Send + Sync + 'static {
 }
 
 /// The user's own `claude`, found again at every launch (so one installed
-/// or updated after the daemon started is used), its version checked
-/// every time (ADR 0008).
-#[derive(Debug, Clone, Default)]
+/// or updated after the daemon started is used, and the path the settings
+/// name as they now are), its version checked every time (ADR 0008).
+#[derive(Debug, Clone)]
 pub struct UsersClaude {
-    /// A path to use instead of looking on `PATH`.
-    pub explicit: Option<PathBuf>,
+    config: ConfigFeed,
+}
+
+impl UsersClaude {
+    pub fn new(config: ConfigFeed) -> Self {
+        Self { config }
+    }
 }
 
 impl Launcher for UsersClaude {
     fn launch(&self, options: RunOptions) -> Launch {
-        let explicit = self.explicit.clone();
+        let explicit = self.config.borrow().path.clone();
         Box::pin(async move {
             let claude = Claude::find(explicit.as_deref())?;
             Run::start(&claude, &options).await
@@ -1032,5 +1038,38 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// The path comes from the settings as they are at each launch. Both
+    /// paths here fail before anything is spawned.
+    #[tokio::test]
+    async fn users_claude_looks_where_the_settings_say_at_each_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("no-claude.exe");
+        let wrapper = dir.path().join("claude.cmd");
+        std::fs::write(&wrapper, "").unwrap();
+        let (settings, config) =
+            tokio::sync::watch::channel(crate::ClaudeConfig { path: Some(absent) });
+        let launcher = UsersClaude::new(config);
+        let options = || RunOptions {
+            cwd: Some(dir.path().to_owned()),
+            resume: None,
+            settings: Map::new(),
+        };
+        let err = launcher.launch(options()).await.unwrap_err();
+        assert!(
+            matches!(err, StartError::Find(FindError::NotInstalled)),
+            "{err:?}"
+        );
+        settings
+            .send(crate::ClaudeConfig {
+                path: Some(wrapper.clone()),
+            })
+            .unwrap();
+        let err = launcher.launch(options()).await.unwrap_err();
+        assert!(
+            matches!(err, StartError::Find(FindError::RefusedWrapper(ref path)) if *path == wrapper),
+            "{err:?}"
+        );
     }
 }

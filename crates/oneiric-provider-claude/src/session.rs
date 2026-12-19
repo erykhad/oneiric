@@ -112,6 +112,15 @@ impl Session {
     /// and start it with [`SessionOptions`] in a process tree of its own.
     pub async fn spawn(claude: &Claude, options: &SessionOptions) -> Result<Self, SpawnError> {
         let version = claude.check_version().await?;
+        Self::spawn_checked(claude, options, version)
+    }
+
+    /// The same, for a `claude` whose version was already checked.
+    pub(crate) fn spawn_checked(
+        claude: &Claude,
+        options: &SessionOptions,
+        version: VersionStatus,
+    ) -> Result<Self, SpawnError> {
         let mut spawn = Spawn::background(claude.program()).args(options.command_line());
         if !options.cwd.as_os_str().is_empty() {
             spawn = spawn.current_dir(&options.cwd);

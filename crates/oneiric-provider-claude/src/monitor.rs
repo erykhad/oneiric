@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::binary::{Claude, VersionStatus};
+use crate::config::ConfigFeed;
 use crate::probe::{ProbeError, UsageProbe, probe_usage};
 use crate::session::SpawnError;
 use crate::usage::PlanUsage;
@@ -64,7 +65,7 @@ impl Default for MonitorOptions {
     }
 }
 
-fn system_now_ms() -> u64 {
+pub(crate) fn system_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
@@ -86,7 +87,7 @@ struct Shared {
     follower: Notify,
 }
 
-struct AbortOnDrop(JoinHandle<()>);
+pub(crate) struct AbortOnDrop(pub(crate) JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -172,18 +173,24 @@ async fn run(source: impl UsageSource, shared: Arc<Shared>, options: MonitorOpti
 }
 
 /// The plan usage of the user's own `claude`: found again on every probe
-/// (it may be installed, updated or removed while the daemon runs), asked
-/// in the home folder, as a thread in no project would be.
-#[derive(Debug, Default)]
+/// (it may be installed, updated or removed while the daemon runs, and
+/// its path set in the settings), asked in the home folder, as a thread in
+/// no project would be.
+#[derive(Debug)]
 pub struct ClaudeUsage {
+    /// The settings for Claude, as they now are.
+    config: ConfigFeed,
     /// The newer-than-tested version last warned about, so the warning is
     /// logged once per version rather than on every probe.
     warned: Mutex<Option<Version>>,
 }
 
 impl ClaudeUsage {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(config: ConfigFeed) -> Self {
+        Self {
+            config,
+            warned: Mutex::default(),
+        }
     }
 
     /// What a probe's outcome means for the usage: not installed or too
@@ -218,7 +225,8 @@ impl ClaudeUsage {
 
 impl UsageSource for ClaudeUsage {
     async fn probe(&self) -> Result<PlanUsage, String> {
-        let claude = match Claude::find(None) {
+        let explicit = self.config.borrow().path.clone();
+        let claude = match Claude::find(explicit.as_deref()) {
             Ok(claude) => claude,
             Err(err) => {
                 // Not installed, or only as a launcher that cannot be run.
@@ -463,7 +471,7 @@ mod tests {
 
     #[test]
     fn a_probe_that_answers_gives_the_plan_usage() {
-        let claude = ClaudeUsage::new();
+        let claude = ClaudeUsage::new(crate::fixed_config(crate::ClaudeConfig::default()));
         let usage = claude
             .settle(probed(VersionStatus::Tested(Version::new(2, 1, 352))))
             .unwrap();
@@ -475,7 +483,7 @@ mod tests {
 
     #[test]
     fn a_newer_claude_still_answers_and_is_warned_about_once() {
-        let claude = ClaudeUsage::new();
+        let claude = ClaudeUsage::new(crate::fixed_config(crate::ClaudeConfig::default()));
         let newer = VersionStatus::Newer {
             version: Version::new(2, 2, 0),
             newest_tested: crate::NEWEST_TESTED,
@@ -491,7 +499,8 @@ mod tests {
             oldest_tested: crate::OLDEST_TESTED,
         }));
         assert_eq!(
-            ClaudeUsage::new().settle(Err(too_old)),
+            ClaudeUsage::new(crate::fixed_config(crate::ClaudeConfig::default()))
+                .settle(Err(too_old)),
             Ok(PlanUsage::unavailable())
         );
     }
@@ -506,7 +515,11 @@ mod tests {
         ];
         for failure in failures {
             let reason = failure.to_string();
-            assert_eq!(ClaudeUsage::new().settle(Err(failure)), Err(reason));
+            assert_eq!(
+                ClaudeUsage::new(crate::fixed_config(crate::ClaudeConfig::default()))
+                    .settle(Err(failure)),
+                Err(reason)
+            );
         }
     }
 

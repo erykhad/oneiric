@@ -237,6 +237,18 @@ impl<K> Client<K> {
         self.send(&ClientMessage::WatchUsage).await
     }
 
+    /// Ask for each provider's setup now and whenever it changes
+    /// ([`ServerMessage::ProviderStatus`]).
+    pub async fn watch_providers(&mut self) -> Result<(), ClientError> {
+        self.send(&ClientMessage::WatchProviders).await
+    }
+
+    /// Ask the daemon to check every provider's setup again; watching
+    /// clients get the result as it changes.
+    pub async fn check_providers(&mut self) -> Result<(), ClientError> {
+        self.send(&ClientMessage::CheckProviders).await
+    }
+
     /// The keys of commands sent on this connection that got no reply, in
     /// the order they were sent: once the connection is lost, whether they
     /// were committed is not known here.

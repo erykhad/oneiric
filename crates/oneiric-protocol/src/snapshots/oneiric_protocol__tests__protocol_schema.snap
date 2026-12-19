@@ -331,6 +331,32 @@ expression: json_schema()
         "type": "object"
       },
       {
+        "description": "Send each provider's setup now (if it has been checked; a check\nstarts if none has run) and whenever it changes. Sending it again\nsends it again.",
+        "properties": {
+          "type": {
+            "const": "watch_providers",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Check every provider's setup again: find its program, read its\nversion and ask it about its sign-in. Watching clients get the\nresult as it changes (first with `checking: true`). Nothing else\nreplies.",
+        "properties": {
+          "type": {
+            "const": "check_providers",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
         "description": "Set one setting in the daemon's settings file. The reply is\n`accepted`, `conflict` (the file changed since `expected_version`),\n`rejected` (no such setting, a value it cannot take, or a file that\nmust be fixed by hand) or `failed` (the file could not be written).",
         "properties": {
           "expected_version": {
@@ -396,6 +422,21 @@ expression: json_schema()
   "protocol_version": 1,
   "server_message": {
     "$defs": {
+      "ClaudeSettings": {
+        "properties": {
+          "path": {
+            "default": null,
+            "description": "Where oneiricd finds claude: the absolute path of its native\nprogram. Unset, it looks on PATH, then in ~/.local/bin, where\nClaude's installer puts it.",
+            "title": "Claude path",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-oneiric-scope": "machine"
+          }
+        },
+        "type": "object"
+      },
       "LogLevel": {
         "description": "How much the daemon logs, least to most.",
         "enum": [
@@ -424,6 +465,18 @@ expression: json_schema()
         "format": "uint64",
         "minimum": 0,
         "type": "integer"
+      },
+      "ProvidersSettings": {
+        "properties": {
+          "claude": {
+            "$ref": "#/$defs/ClaudeSettings",
+            "default": {
+              "path": null
+            },
+            "description": "Claude: the user's own claude, signed in on its own."
+          }
+        },
+        "type": "object"
       },
       "SettingOverride": {
         "description": "What outranks the settings file for one setting.",
@@ -489,6 +542,15 @@ expression: json_schema()
               "level": "info"
             },
             "description": "The daemon's log."
+          },
+          "providers": {
+            "$ref": "#/$defs/ProvidersSettings",
+            "default": {
+              "claude": {
+                "path": null
+              }
+            },
+            "description": "The coding agents oneiricd runs, one group of settings each."
           }
         },
         "type": "object"
@@ -498,6 +560,26 @@ expression: json_schema()
         "format": "uint64",
         "minimum": 0,
         "type": "integer"
+      },
+      "WireFoundBy": {
+        "description": "How the program was found.",
+        "oneOf": [
+          {
+            "const": "setting",
+            "description": "At the path the settings name.",
+            "type": "string"
+          },
+          {
+            "const": "path",
+            "description": "On the daemon's `PATH`.",
+            "type": "string"
+          },
+          {
+            "const": "install_folder",
+            "description": "Where the provider's own installer puts it (Claude's:\n`~/.local/bin`).",
+            "type": "string"
+          }
+        ]
       },
       "WireMachine": {
         "description": "The machine a daemon runs on and the user it runs as. Not an account:\nit names the daemon, for people.",
@@ -516,6 +598,98 @@ expression: json_schema()
           "host"
         ],
         "type": "object"
+      },
+      "WireMissing": {
+        "description": "Why no program can be run.",
+        "oneOf": [
+          {
+            "const": "not_installed",
+            "description": "Not on `PATH`, nor where the provider's installer puts it.",
+            "type": "string"
+          },
+          {
+            "const": "not_at_path",
+            "description": "Nothing runnable at the path the settings name.",
+            "type": "string"
+          },
+          {
+            "const": "launcher",
+            "description": "Only a `.cmd` or `.bat` launcher, which cannot be started safely;\nthe native program is needed.",
+            "type": "string"
+          },
+          {
+            "const": "relative_path",
+            "description": "The settings name a relative path; it must be absolute.",
+            "type": "string"
+          }
+        ]
+      },
+      "WireProgram": {
+        "description": "Where the provider's program is, or why there is none to run.",
+        "oneOf": [
+          {
+            "description": "Not checked yet.",
+            "properties": {
+              "state": {
+                "const": "unchecked",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Nothing runnable was found.",
+            "properties": {
+              "path": {
+                "description": "The path concerned: the one the settings name, or the launcher\nthat was refused; `null` when nothing was found anywhere.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reason": {
+                "$ref": "#/$defs/WireMissing"
+              },
+              "state": {
+                "const": "missing",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Found, at this absolute path.",
+            "properties": {
+              "found_by": {
+                "$ref": "#/$defs/WireFoundBy"
+              },
+              "path": {
+                "type": "string"
+              },
+              "state": {
+                "const": "found",
+                "type": "string"
+              },
+              "version": {
+                "$ref": "#/$defs/WireVersion"
+              }
+            },
+            "required": [
+              "state",
+              "path",
+              "found_by",
+              "version"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "WireProject": {
         "description": "A project as clients show it.",
@@ -560,6 +734,128 @@ expression: json_schema()
           "claude"
         ],
         "type": "string"
+      },
+      "WireProviderStatus": {
+        "description": "One provider's setup, as last checked.",
+        "properties": {
+          "checked_at_ms": {
+            "description": "When the last check ended, in milliseconds since the Unix epoch;\n`null` before the first one has.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "checking": {
+            "description": "A check is running; the rest is what the last one found.",
+            "type": "boolean"
+          },
+          "program": {
+            "$ref": "#/$defs/WireProgram",
+            "description": "The provider's program."
+          },
+          "provider": {
+            "$ref": "#/$defs/WireProvider"
+          },
+          "sign_in": {
+            "$ref": "#/$defs/WireSignIn",
+            "description": "What the program says about its sign-in."
+          }
+        },
+        "required": [
+          "provider",
+          "checking",
+          "program",
+          "sign_in"
+        ],
+        "type": "object"
+      },
+      "WireSignIn": {
+        "description": "What the provider's program says about its sign-in.",
+        "oneOf": [
+          {
+            "description": "Not asked: there is no program to ask, it is too old, or no check\nhas run.",
+            "properties": {
+              "state": {
+                "const": "unknown",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Signed in to a plan, named as the program names it (`Claude Pro`).",
+            "properties": {
+              "plan": {
+                "type": "string"
+              },
+              "state": {
+                "const": "plan",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "plan"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Using a cloud platform or gateway rather than a plan: its id as the\nprogram sends it (`bedrock`) and its name, as the daemon words it\n(`Amazon Bedrock`).",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "state": {
+                "const": "platform",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "id",
+              "label"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The program reported no plan and no platform: it may not be signed\nin. Signing in is done in the program itself, in a terminal.",
+            "properties": {
+              "state": {
+                "const": "no_plan",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Asking failed, and why, for people.",
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "state": {
+                "const": "failed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "WireThread": {
         "description": "A thread as clients show it.",
@@ -760,6 +1056,87 @@ expression: json_schema()
           "status"
         ],
         "type": "object"
+      },
+      "WireVersion": {
+        "description": "The program's version against the range the adapter was tested with.",
+        "oneOf": [
+          {
+            "description": "Within the tested range.",
+            "properties": {
+              "status": {
+                "const": "tested",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "version"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Newer than the newest version tested: it runs, but its protocol may\nhave changed.",
+            "properties": {
+              "newest_tested": {
+                "type": "string"
+              },
+              "status": {
+                "const": "newer",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "version",
+              "newest_tested"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Older than the oldest version tested: it is not run.",
+            "properties": {
+              "oldest_tested": {
+                "type": "string"
+              },
+              "status": {
+                "const": "too_old",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "version",
+              "oldest_tested"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The version could not be learned, and why, for people.",
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "status": {
+                "const": "unknown",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1067,6 +1444,20 @@ expression: json_schema()
         "properties": {
           "type": {
             "const": "usage",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "$ref": "#/$defs/WireProviderStatus",
+        "description": "One provider's setup as it now is, to a client watching it: it\nreplaces what the client knew of that provider's setup.",
+        "properties": {
+          "type": {
+            "const": "provider_status",
             "type": "string"
           }
         },

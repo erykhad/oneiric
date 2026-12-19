@@ -58,6 +58,12 @@
 //! yet, and again whenever it changes, for as long as the connection
 //! lasts. The daemon reads it only while some client watches it.
 //!
+//! A client that sends [`ClientMessage::WatchProviders`] gets each
+//! provider's setup ([`ServerMessage::ProviderStatus`]: its program, version
+//! and sign-in, as the daemon checked them) at once and again whenever it
+//! changes. The daemon checks when first asked, when a provider's settings
+//! change, and when a client sends [`ClientMessage::CheckProviders`].
+//!
 //! Changes are additive within a [`PROTOCOL_VERSION`]; anything else bumps it.
 //! Version 1 is unreleased and may still change incompatibly.
 //! The JSON Schema from [`json_schema`] is the contract for non-Rust clients
@@ -66,6 +72,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub mod providers;
 pub mod settings;
 pub mod usage;
 
@@ -97,6 +104,15 @@ pub enum ClientMessage {
     /// Send each provider's plan usage now (if it has been read) and
     /// whenever it changes. Sending it again sends it again.
     WatchUsage,
+    /// Send each provider's setup now (if it has been checked; a check
+    /// starts if none has run) and whenever it changes. Sending it again
+    /// sends it again.
+    WatchProviders,
+    /// Check every provider's setup again: find its program, read its
+    /// version and ask it about its sign-in. Watching clients get the
+    /// result as it changes (first with `checking: true`). Nothing else
+    /// replies.
+    CheckProviders,
     /// Set one setting in the daemon's settings file. The reply is
     /// `accepted`, `conflict` (the file changed since `expected_version`),
     /// `rejected` (no such setting, a value it cannot take, or a file that
@@ -201,6 +217,9 @@ pub enum ServerMessage {
     /// One provider's plan usage as it now is, to a client watching it:
     /// it replaces what the client knew of that provider's usage.
     Usage(usage::WireUsage),
+    /// One provider's setup as it now is, to a client watching it: it
+    /// replaces what the client knew of that provider's setup.
+    ProviderStatus(providers::WireProviderStatus),
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },
 }
@@ -498,6 +517,51 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ServerMessage>(json).unwrap(),
             message
+        );
+    }
+
+    /// Providers are watched and checked with bare messages; a status
+    /// arrives as its own fields beside the tag, each part tagged by what
+    /// it is.
+    #[test]
+    fn provider_status_wire_format_is_stable() {
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::WatchProviders).unwrap(),
+            r#"{"type":"watch_providers"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::CheckProviders).unwrap(),
+            r#"{"type":"check_providers"}"#
+        );
+        let message = ServerMessage::ProviderStatus(providers::WireProviderStatus {
+            provider: usage::WireProvider::Claude,
+            checking: false,
+            checked_at_ms: Some(1_000),
+            program: providers::WireProgram::Found {
+                path: "C:/claude.exe".into(),
+                found_by: providers::WireFoundBy::InstallFolder,
+                version: providers::WireVersion::Newer {
+                    version: "2.2.0".into(),
+                    newest_tested: "2.1.352".into(),
+                },
+            },
+            sign_in: providers::WireSignIn::Plan {
+                plan: "Claude Pro".into(),
+            },
+        });
+        let json = r#"{"type":"provider_status","provider":"claude","checking":false,"checked_at_ms":1000,"program":{"state":"found","path":"C:/claude.exe","found_by":"install_folder","version":{"status":"newer","version":"2.2.0","newest_tested":"2.1.352"}},"sign_in":{"state":"plan","plan":"Claude Pro"}}"#;
+        assert_eq!(serde_json::to_string(&message).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(json).unwrap(),
+            message
+        );
+        let missing = providers::WireProgram::Missing {
+            reason: providers::WireMissing::NotAtPath,
+            path: Some("D:/tools/claude.exe".into()),
+        };
+        assert_eq!(
+            serde_json::to_string(&missing).unwrap(),
+            r#"{"state":"missing","reason":"not_at_path","path":"D:/tools/claude.exe"}"#
         );
     }
 }

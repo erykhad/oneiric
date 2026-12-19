@@ -16,6 +16,12 @@
 //!   [`monitor_usage`] keeps it up to date for whoever follows it
 //!   ([`ClaudeUsage`] is the real source).
 //!
+//! - [`check_claude`] checks how the user's `claude` is set up (where it
+//!   is and how it was found, its version, the plan or platform it says it
+//!   uses) and [`monitor_status`] keeps that up to date for whoever follows
+//!   it. What starts a `claude` reads the daemon's settings for Claude
+//!   ([`ClaudeConfig`]: the path to use) as they are at that moment.
+//!
 //! - [`Run`] is a thread's `claude` across turns: started in its working
 //!   folder ([`RunOptions`], resuming its provider session), set to the
 //!   supervised permission mode, taking user messages and turning what
@@ -32,6 +38,7 @@
 //! started (ADR 0008).
 
 mod binary;
+mod config;
 mod control;
 mod lenient;
 mod message;
@@ -42,12 +49,16 @@ mod replay;
 mod run;
 mod session;
 mod spawn;
+mod status;
 #[cfg(feature = "test-support")]
 pub mod testing;
 mod transport;
 mod usage;
 
-pub use binary::{Claude, FindError, NEWEST_TESTED, OLDEST_TESTED, VersionError, VersionStatus};
+pub use binary::{
+    Claude, FindError, FoundBy, NEWEST_TESTED, OLDEST_TESTED, VersionError, VersionStatus,
+};
+pub use config::{ClaudeConfig, ConfigFeed, fixed_config};
 pub use control::{
     Account, ExtraUsage, Initialized, ModelScopedWindow, RateLimits, SessionTotals, Usage,
     UsageWindow,
@@ -72,4 +83,8 @@ pub use session::{
     Closed, ControlError, DEFAULT_REQUEST_TIMEOUT, SHUTDOWN_GRACE, Session, SpawnError,
 };
 pub use spawn::SessionOptions;
+pub use status::{
+    ClaudeChecker, ClaudeStatus, Program, SignIn, StatusFeed, StatusOptions, StatusReport,
+    StatusSource, check_claude, monitor_status, platform_label,
+};
 pub use usage::{PlanUsage, PlanWindow, WindowStatus};

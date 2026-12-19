@@ -19,6 +19,36 @@ use serde::{Deserialize, Serialize};
 pub struct Settings {
     /// The daemon's log.
     pub log: LogSettings,
+    /// The coding agents oneiricd runs, one group of settings each.
+    pub providers: ProvidersSettings,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ProvidersSettings {
+    /// Claude: the user's own claude, signed in on its own.
+    pub claude: ClaudeSettings,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ClaudeSettings {
+    /// Where oneiricd finds claude: the absolute path of its native
+    /// program. Unset, it looks on PATH, then in ~/.local/bin, where
+    /// Claude's installer puts it.
+    #[schemars(title = "Claude path", extend("x-oneiric-scope" = "machine"))]
+    pub path: Option<String>,
+}
+
+impl ClaudeSettings {
+    /// The path to use instead of looking for claude: [`Self::path`],
+    /// unless it is blank.
+    pub fn explicit_path(&self) -> Option<&str> {
+        self.path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -202,17 +232,29 @@ mod tests {
         let definitions = definitions();
         assert_eq!(
             definitions,
-            [SettingDefinition {
-                key: "log.level".into(),
-                title: "Log level".into(),
-                description: "The most detailed records oneiricd logs. The libraries it uses \
+            [
+                SettingDefinition {
+                    key: "log.level".into(),
+                    title: "Log level".into(),
+                    description: "The most detailed records oneiricd logs. The libraries it uses \
                               log info at most. RUST_LOG, when set, wins over this."
-                    .into(),
-                scope: Scope::Machine,
-                choices: ["error", "warn", "info", "debug", "trace"]
-                    .map(String::from)
-                    .into(),
-            }]
+                        .into(),
+                    scope: Scope::Machine,
+                    choices: ["error", "warn", "info", "debug", "trace"]
+                        .map(String::from)
+                        .into(),
+                },
+                SettingDefinition {
+                    key: "providers.claude.path".into(),
+                    title: "Claude path".into(),
+                    description: "Where oneiricd finds claude: the absolute path of its \
+                                  native program. Unset, it looks on PATH, then in \
+                                  ~/.local/bin, where Claude's installer puts it."
+                        .into(),
+                    scope: Scope::Machine,
+                    choices: Vec::new(),
+                },
+            ]
         );
     }
 
@@ -259,6 +301,26 @@ mod tests {
         let settings: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(settings, Settings::default());
         assert_eq!(settings.log.level, LogLevel::Info);
+    }
+
+    #[test]
+    fn a_blank_claude_path_means_look_for_it() {
+        let set = |path: Option<&str>| ClaudeSettings {
+            path: path.map(str::to_owned),
+        };
+        assert_eq!(set(None).explicit_path(), None);
+        assert_eq!(set(Some("  ")).explicit_path(), None);
+        assert_eq!(
+            set(Some(" C:/bin/claude.exe ")).explicit_path(),
+            Some("C:/bin/claude.exe")
+        );
+        let settings: Settings =
+            serde_json::from_str(r#"{"providers":{"claude":{"path":"C:/bin/claude.exe"}}}"#)
+                .unwrap();
+        assert_eq!(
+            settings.providers.claude.explicit_path(),
+            Some("C:/bin/claude.exe")
+        );
     }
 
     #[test]

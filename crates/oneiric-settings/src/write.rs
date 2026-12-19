@@ -371,6 +371,26 @@ pub(crate) mod tests {
         assert_eq!(f.text(), before.replace("\"debug\"", "\"trace\""));
     }
 
+    /// A setting two groups deep, which the file has neither of, takes a
+    /// path (a Windows one keeps its backslashes) and resets away.
+    #[test]
+    fn claudes_path_is_written_into_new_groups_and_reset() {
+        let f = fixture(Some("{\n  // mine\n}\n"));
+        let path = r"C:\Users\u\.local\bin\claude.exe";
+        f.writer
+            .set("providers.claude.path", &json!(path), &f.version())
+            .unwrap();
+        let text = f.text();
+        assert!(text.contains("// mine"), "{text}");
+        let loaded = parse(&text);
+        assert_eq!(loaded.settings.providers.claude.path.as_deref(), Some(path));
+        assert_eq!(loaded.set_in_file, ["providers.claude.path"]);
+        f.writer
+            .reset("providers.claude.path", &f.version())
+            .unwrap();
+        assert_eq!(parse(&f.text()).settings.providers.claude.path, None);
+    }
+
     #[test]
     fn a_setting_in_a_group_the_file_lacks_is_added() {
         let f = fixture(Some("{\n  // mine\n  \"other\": true\n}\n"));
