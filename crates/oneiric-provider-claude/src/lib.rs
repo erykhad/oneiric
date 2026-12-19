@@ -11,7 +11,10 @@
 //!   [`Session::initialize`], [`Session::get_usage`]), every other line
 //!   decoded tolerantly into a [`Message`] ([`Session::next_message`]),
 //!   and a graceful [`Session::shutdown`].
-//! - [`probe_usage`] asks for the plan's usage, start to finish.
+//! - [`probe_usage`] asks for the plan's usage, start to finish;
+//!   [`PlanUsage::from_usage`] works out what to show from the answer, and
+//!   [`monitor_usage`] keeps it up to date for whoever follows it
+//!   ([`ClaudeUsage`] is the real source).
 //!
 //! - [`Run`] is a thread's `claude` across turns: started in its working
 //!   folder ([`RunOptions`], resuming its provider session), set to the
@@ -32,6 +35,7 @@ mod binary;
 mod control;
 mod lenient;
 mod message;
+mod monitor;
 mod probe;
 #[cfg(any(test, feature = "test-support"))]
 mod replay;
@@ -41,6 +45,7 @@ mod spawn;
 #[cfg(feature = "test-support")]
 pub mod testing;
 mod transport;
+mod usage;
 
 pub use binary::{Claude, FindError, NEWEST_TESTED, OLDEST_TESTED, VersionError, VersionStatus};
 pub use control::{
@@ -51,6 +56,10 @@ pub use message::{
     ApiRetry, Assistant, ControlRequest, ControlResponse, Message, RateLimitEvent, RateLimitInfo,
     RateLimitStatus, SessionState, SessionStateChanged, SystemInit, TurnResult, UnifiedWindow,
     UsageLimit, decode,
+};
+pub use monitor::{
+    ClaudeUsage, MonitorOptions, REFRESH_INTERVAL, UsageFeed, UsageReport, UsageSource,
+    monitor_usage,
 };
 pub use oneiric_process::Stopped;
 pub use probe::{ProbeError, UsageProbe, probe_usage};
@@ -63,3 +72,4 @@ pub use session::{
     Closed, ControlError, DEFAULT_REQUEST_TIMEOUT, SHUTDOWN_GRACE, Session, SpawnError,
 };
 pub use spawn::SessionOptions;
+pub use usage::{PlanUsage, PlanWindow, WindowStatus};

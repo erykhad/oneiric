@@ -46,6 +46,10 @@
 - **Tested range**: from the oldest to the newest provider version an adapter
   has golden transcripts for. Below it the provider is refused; above it, it
   runs with a warning.
+- **Plan usage**: how much of a provider's subscription limits (Claude's
+  session and weekly windows) is used and when each resets, as the daemon
+  last read it. One value per provider, replaced whole and read again after
+  a restart; not an event. Clients that watch it get it over the protocol.
 - **Command**: a request to change state; may be rejected.
 - **Event**: a committed fact; never rejected once stored.
 - **Decide**: the pure function from state and command to events.

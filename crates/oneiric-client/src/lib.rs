@@ -87,7 +87,7 @@ pub enum Reply {
 }
 
 /// What arrives on a connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Incoming<K> {
     /// The reply to a command this client sent, under the caller's key.
     Reply(K, Reply),
@@ -229,6 +229,12 @@ impl<K> Client<K> {
     /// [`ServerMessage::Settings`] now and again whenever they change.
     pub async fn watch_settings(&mut self) -> Result<(), ClientError> {
         self.send(&ClientMessage::WatchSettings).await
+    }
+
+    /// Ask for the plan usage: it arrives as [`ServerMessage::Usage`] now
+    /// (once the daemon has read it) and again whenever it changes.
+    pub async fn watch_usage(&mut self) -> Result<(), ClientError> {
+        self.send(&ClientMessage::WatchUsage).await
     }
 
     /// The keys of commands sent on this connection that got no reply, in

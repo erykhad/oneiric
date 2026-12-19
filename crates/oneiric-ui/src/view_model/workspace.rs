@@ -428,7 +428,13 @@ impl WorkspaceModel {
         &self.status
     }
 
+    /// The connection's state. Once it is lost the plan usage is dropped
+    /// (the meter hides): it can no longer be kept up to date, and the
+    /// next daemon sends its own.
     pub fn set_status(&mut self, status: ConnectionStatus) {
+        if status != ConnectionStatus::Connected {
+            self.usage = None;
+        }
         self.status = status;
     }
 
@@ -1901,6 +1907,27 @@ mod tests {
         assert_eq!(label(&model).as_deref(), Some("Limited · 1h 14m"));
         model.set_usage(None);
         assert_eq!(model.usage_meter(), None);
+    }
+
+    /// Losing the daemon hides the meter: its usage may be out of date,
+    /// and the next daemon sends its own.
+    #[test]
+    fn the_usage_is_dropped_when_the_connection_is_lost() {
+        use oneiric_protocol::usage::WireUsageStatus;
+
+        let usage = crate::view_model::usage::fixture(38., WireUsageStatus::Allowed, 0);
+        for lost in [
+            ConnectionStatus::Disconnected("gone".into()),
+            ConnectionStatus::Connecting,
+        ] {
+            let mut model = WorkspaceModel::default();
+            model.connected(false);
+            model.set_usage(Some(usage.clone()));
+            model.set_status(ConnectionStatus::Connected);
+            assert!(model.usage_meter().is_some());
+            model.set_status(lost);
+            assert_eq!(model.usage(), None);
+        }
     }
 
     #[test]

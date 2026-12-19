@@ -354,8 +354,14 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
         hold_trial_gate(trial, addr, timeout).await?;
     }
     tracing::info!(%addr, state = %state_dir.display(), "oneiricd listening");
+    // Reads the plan usage from the user's own claude, only while a client
+    // watches it.
+    let usage = oneiric_provider_claude::monitor_usage(
+        oneiric_provider_claude::ClaudeUsage::new(),
+        oneiric_provider_claude::MonitorOptions::default(),
+    );
     let served =
-        oneiric_server::serve_until(listener, engine.clone(), settings, stop_signal()).await;
+        oneiric_server::serve_until(listener, engine.clone(), settings, usage, stop_signal()).await;
     tracing::info!("oneiricd stopping");
     // Running turns are interrupted and their claude stopped; what they
     // report in the grace period is committed (ADR 0009).
