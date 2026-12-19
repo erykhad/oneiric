@@ -31,9 +31,12 @@
 //!   deletes it, after a dialog that says what goes and what stays
 //!   ([`crate::view_model::DeletePrompt`]), as Del ([`Delete`]) does for
 //!   the selected thread.
-//! - Centre: the selected thread, or a draft of a new thread with the
-//!   composer that creates it; a notice under its header while the daemon
-//!   is out of reach or a command did not go through.
+//! - Centre: the selected thread, with the composer that sends it a
+//!   message at the bottom (no transcript yet), or a draft of a new thread
+//!   with the composer that creates it; a notice under its header while the
+//!   daemon is out of reach or a command did not go through. A thread's
+//!   sidebar row says what it is doing after its age (running, waiting for
+//!   a usage limit), as the design's two-line rows do.
 //! - Right: Changes and History tabs ([`crate::view_model::RightTab`]),
 //!   each saying it has nothing yet, as Zed's empty panels do; after them,
 //!   a button that lets the pane fill the window and a "More" menu.
@@ -300,6 +303,9 @@ const ARCHIVED_LABEL: &str = "Archived";
 /// The account menu's item that opens the settings window.
 const SETTINGS_ITEM: &str = "Settings…";
 const COMPOSER_PLACEHOLDER: &str = "New thread title";
+/// The selected thread's composer's placeholder, as the design labels it.
+const MESSAGE_PLACEHOLDER: &str = "Message";
+const SEND_MESSAGE_LABEL: &str = "Send message";
 const NEW_THREAD_LABEL: &str = "New thread";
 const ADD_PROJECT_LABEL: &str = "Add project";
 const PROJECTS_LABEL: &str = "Projects";
@@ -392,6 +398,8 @@ const COMPOSER_HINT_HEIGHT: Pixels = px(20.);
 pub struct WorkspaceView {
     model: WorkspaceModel,
     composer: Entity<InputState>,
+    /// The selected thread's composer: what is typed there is a message.
+    message: Entity<InputState>,
     /// The field in the row being renamed; one rename at a time.
     rename: Entity<InputState>,
     /// Focused when a sidebar row is clicked, so F2 reaches the workspace.
@@ -419,8 +427,17 @@ impl WorkspaceView {
     pub fn new(mut model: WorkspaceModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
         model.set_now(unix_now_ms());
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder(COMPOSER_PLACEHOLDER));
+        let message = cx.new(|cx| InputState::new(window, cx).placeholder(MESSAGE_PLACEHOLDER));
         let rename = cx.new(|cx| InputState::new(window, cx));
         let subscriptions = vec![
+            cx.subscribe_in(
+                &message,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.submit_message(window, cx),
+                    InputEvent::Change | InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                },
+            ),
             cx.subscribe_in(
                 &composer,
                 window,
@@ -448,6 +465,7 @@ impl WorkspaceView {
         Self {
             model,
             composer,
+            message,
             rename,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -537,10 +555,21 @@ impl WorkspaceView {
             .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
-    /// Show what became of submission `id`. If a new thread did not go
-    /// through, its title goes back into the composer (unless the user has
-    /// typed since); if a rename did not, it opens again with the name
-    /// typed (unless another one is open).
+    /// What the selected thread's composer holds.
+    pub fn message_text(&self, cx: &gpui::App) -> String {
+        self.message.read(cx).value().to_string()
+    }
+
+    /// Put text in the selected thread's composer, as if typed.
+    pub fn set_message_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.message
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+    }
+
+    /// Show what became of submission `id`. If a new thread or a message
+    /// did not go through, its text goes back into its composer (unless
+    /// the user has typed there since); if a rename did not, it opens
+    /// again with the name typed (unless another one is open).
     pub fn command_outcome(
         &mut self,
         id: SubmissionId,
@@ -548,11 +577,16 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let composer = self.composer_text(cx);
+        let composer = if self.model.is_message(id) {
+            self.message_text(cx)
+        } else {
+            self.composer_text(cx)
+        };
         let restore = self.model.command_outcome(id, outcome, &composer);
         self.focus_opened(window, cx);
         match restore {
             Some(Restore::Composer(title)) => self.set_composer_text(&title, window, cx),
+            Some(Restore::Message(text)) => self.set_message_text(&text, window, cx),
             Some(Restore::Rename(name)) => self.edit_name(&name, window, cx),
             None => {}
         }
@@ -855,6 +889,18 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Emit the selected thread's composer's text as a message to it and
+    /// clear the composer; [`Self::command_outcome`] restores the text if
+    /// the daemon refuses it (a turn is running, say).
+    fn submit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.message_text(cx);
+        if let Some((id, command)) = self.model.submit_message(&text) {
+            self.set_message_text("", window, cx);
+            cx.emit(WorkspaceEvent::Submit { id, command });
+        }
+        cx.notify();
+    }
+
     /// The window's title bar: the logo and the app's menus (on macOS the
     /// system's menu bar has them), the search box that opens the command
     /// palette, and the account.
@@ -1056,7 +1102,24 @@ impl WorkspaceView {
             Center::Thread { title, project } => Pane::new()
                 .header(header.title(title).meta(project))
                 .body(div().children(notice))
-                .body(div().flex_1()),
+                .body(div().flex_1())
+                .body(
+                    // The design's composer, at the foot of the
+                    // conversation, as wide as the draft's.
+                    div()
+                        .flex_none()
+                        .flex()
+                        .justify_center()
+                        .px_6()
+                        .pb_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .max_w(COMPOSER_MAX_WIDTH)
+                                .child(self.render_composer(ComposerKind::Message, window, cx)),
+                        ),
+                ),
             Center::Draft { project, root } => Pane::new()
                 .header(header.title(NEW_THREAD_LABEL))
                 .body(div().children(notice))
@@ -1122,7 +1185,7 @@ impl WorkspaceView {
                                 .child(div().typography(TextSize::Title, cx).child(DRAFT_HEADING))
                                 .child(place),
                         )
-                        .child(self.render_composer(window, cx)),
+                        .child(self.render_composer(ComposerKind::Draft, window, cx)),
                 ),
             )
     }
@@ -1328,32 +1391,57 @@ impl WorkspaceView {
     /// The composer: a raised box with the field over a toolbar that sends
     /// it, its edge in the accent while it has focus; under it, which key
     /// sends.
-    fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_composer(
+        &self,
+        kind: ComposerKind,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let colors = cx.colors();
-        let composer = self.composer.read(cx);
+        let (input, input_tag, send_tag) = match kind {
+            ComposerKind::Draft => (
+                &self.composer,
+                Tag::new(
+                    selector::COMPOSER_INPUT,
+                    Role::TextInput,
+                    COMPOSER_PLACEHOLDER,
+                ),
+                Tag::new(selector::NEW_THREAD_BUTTON, Role::Button, NEW_THREAD_LABEL),
+            ),
+            ComposerKind::Message => (
+                &self.message,
+                Tag::new(
+                    selector::MESSAGE_INPUT,
+                    Role::TextInput,
+                    MESSAGE_PLACEHOLDER,
+                ),
+                Tag::new(
+                    selector::SEND_MESSAGE_BUTTON,
+                    Role::Button,
+                    SEND_MESSAGE_LABEL,
+                ),
+            ),
+        };
+        let composer = input.read(cx);
         let ready = composer_ready(&composer.value());
         let focused = composer.focus_handle(cx).is_focused(window);
-        let send = SendButton::new(
-            Tag::new(selector::NEW_THREAD_BUTTON, Role::Button, NEW_THREAD_LABEL),
-            Icon::empty().path(SEND_ICON),
-        )
-        .ready(ready)
-        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
+        let send = SendButton::new(send_tag, Icon::empty().path(SEND_ICON))
+            .ready(ready)
+            .on_click(cx.listener(move |this, _, window, cx| match kind {
+                ComposerKind::Draft => this.submit(window, cx),
+                ComposerKind::Message => this.submit_message(window, cx),
+            }));
         let field = div()
             .px(COMPOSER_FIELD_X)
             .pt(COMPOSER_FIELD_TOP)
             .pb(COMPOSER_FIELD_BOTTOM)
             .child(
-                Input::new(&self.composer)
+                Input::new(input)
                     .appearance(false)
                     // Its text lines up with the box's inset.
                     .px_0()
                     .typography(TextSize::Prose, cx)
-                    .tagged(Tag::new(
-                        selector::COMPOSER_INPUT,
-                        Role::TextInput,
-                        COMPOSER_PLACEHOLDER,
-                    )),
+                    .tagged(input_tag),
             );
         let toolbar = div()
             .h(COMPOSER_TOOLBAR_HEIGHT)
@@ -1397,6 +1485,14 @@ impl WorkspaceView {
             )
             .child(hint)
     }
+}
+
+/// Which of the two composers: the draft's, whose text is a new thread's
+/// title, or the selected thread's, whose text is a message to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposerKind {
+    Draft,
+    Message,
 }
 
 /// How tall a sidebar row is drawn, and measured by the virtual list: two
@@ -1488,17 +1584,26 @@ fn sidebar_row(
             title,
             agent,
             age,
+            status,
             selected,
             renaming,
             archived,
             meta,
         } => {
-            // When it was created, then, for an archived thread listed on
-            // its own, where it was.
+            // When it was created, what it is doing (in its tone), then,
+            // for an archived thread listed on its own, where it was.
+            let separator = cx.colors().separator;
             let detail = div()
                 .flex()
                 .gap_1p5()
                 .child(age)
+                .when_some(status, |detail, status| {
+                    detail.child(div().text_color(separator).child("·")).child(
+                        div()
+                            .text_color(cx.colors().tone(status.tone))
+                            .child(status.label),
+                    )
+                })
                 .when_some(meta, |detail, meta| {
                     detail
                         .child(div().text_color(cx.colors().separator).child("·"))

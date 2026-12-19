@@ -8,8 +8,8 @@ mod workspace;
 
 pub use workspace::{
     Account, Banner, Center, DELETE_THREAD_LABEL, DeletePrompt, FullScreenToggle, Group,
-    NO_PROJECT, PaletteThread, ProjectRow, Restore, RightTab, RowMenu, Selection, SidebarBody,
-    SidebarEntry, SidebarHeader, Target, ThreadRow, WorkspaceModel,
+    NO_PROJECT, PaletteThread, ProjectRow, Restore, RightTab, RowMenu, RowStatus, Selection,
+    SidebarBody, SidebarEntry, SidebarHeader, Target, ThreadRow, WorkspaceModel,
 };
 
 pub mod settings;

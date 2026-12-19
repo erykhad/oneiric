@@ -10,8 +10,9 @@
 //!   flattens its project groups the same way), or, while the archive is
 //!   open, what is archived in their place (as Zed's sidebar swaps its
 //!   thread list for its history);
-//! - the centre pane ([`Center`]): the selected thread, or a draft of a new
-//!   thread in a project, whose composer sends `create_thread`;
+//! - the centre pane ([`Center`]): the selected thread, whose composer
+//!   sends it a message (`send_message`), or a draft of a new thread in a
+//!   project, whose composer sends `create_thread`;
 //! - a rename of a project or thread, edited in its sidebar row, which
 //!   sends `rename_project` or `rename_thread`, and archiving or
 //!   unarchiving one, or deleting it once its [`DeletePrompt`] is
@@ -33,7 +34,9 @@
 use std::collections::HashSet;
 
 use oneiric_protocol::usage::WireUsage;
-use oneiric_protocol::{ProjectId, ThreadId, WireCommand, WireMachine, WireProject, WireThread};
+use oneiric_protocol::{
+    ProjectId, ThreadId, WireCommand, WireMachine, WireProject, WireThread, WireThreadStatus,
+};
 
 use self::submissions::{Pending, Submissions};
 use super::usage::UsageMeter;
@@ -44,7 +47,7 @@ mod sidebar;
 mod status;
 mod submissions;
 
-pub use self::sidebar::SidebarEntry;
+pub use self::sidebar::{RowStatus, SidebarEntry};
 pub use self::status::Banner;
 
 /// The label of the group of threads that belong to no project.
@@ -71,6 +74,8 @@ pub struct ThreadRow {
     pub created_at_ms: u64,
     /// Archived: listed in the archive.
     pub archived: bool,
+    /// What it is doing, as the daemon says.
+    pub status: WireThreadStatus,
 }
 
 impl ThreadRow {
@@ -115,6 +120,8 @@ pub enum Target {
 pub enum Restore {
     /// A new thread's title, into the composer.
     Composer(String),
+    /// A message, into the selected thread's composer.
+    Message(String),
     /// A name, into the rename that opened again.
     Rename(String),
 }
@@ -668,6 +675,35 @@ impl WorkspaceModel {
         submitted
     }
 
+    /// The command for the selected thread's composer: `text`, sent as
+    /// typed, to the thread, with the id its outcome will be reported
+    /// under. `None` if no thread is selected or there is no connection
+    /// (the status line says so). Whether it may be sent (it is empty, or
+    /// the thread is running a turn) is the daemon's decision; a refusal
+    /// comes back as [`CommandOutcome::Rejected`] and the text with it.
+    pub fn submit_message(&mut self, text: &str) -> Option<(SubmissionId, WireCommand)> {
+        let Selection::Thread(thread_id) = self.selection else {
+            return None;
+        };
+        let command = WireCommand::SendMessage {
+            thread_id,
+            text: text.to_owned(),
+        };
+        self.submit(
+            Pending::Message {
+                text: text.to_owned(),
+            },
+            command,
+        )
+    }
+
+    /// Whether submission `id`, still in flight, is a message to a thread:
+    /// its outcome is weighed against the thread's composer, not the
+    /// draft's.
+    pub fn is_message(&self, id: SubmissionId) -> bool {
+        self.submissions.is_message(id)
+    }
+
     /// What is selected, as a project or thread a command can act on (F2
     /// renames it): the selected thread, or the project a draft is for.
     /// `None` for a draft in no project, which has no name to change.
@@ -876,12 +912,13 @@ impl WorkspaceModel {
         Some((self.submissions.start(pending), command))
     }
 
-    /// Record what became of submission `id`, given what the composer holds
-    /// now. When it did not go through (or may not have), returns what to
-    /// put back so the user's text is never lost, unless something typed
-    /// since would be overwritten:
+    /// Record what became of submission `id`, given what the composer it
+    /// came from holds now. When it did not go through (or may not have),
+    /// returns what to put back so the user's text is never lost, unless
+    /// something typed since would be overwritten:
     ///
     /// - a new thread's title, into the composer, if it is empty;
+    /// - a message, into the thread's composer, if it is empty;
     /// - a name, into its row's rename, which opens again, unless another
     ///   rename is open or the row is gone.
     ///
@@ -915,6 +952,9 @@ impl WorkspaceModel {
         match pending? {
             Pending::Thread { title, .. } if composer.is_empty() && !title.is_empty() => {
                 Some(Restore::Composer(title))
+            }
+            Pending::Message { text } if composer.is_empty() && !text.is_empty() => {
+                Some(Restore::Message(text))
             }
             Pending::Rename { target, name } if self.renaming.is_none() => {
                 self.start_rename(target)?;
@@ -1197,6 +1237,7 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         title: thread.title.clone(),
         created_at_ms: thread.created_at_ms,
         archived: thread.archived_at_ms.is_some(),
+        status: thread.status,
     }
 }
 
@@ -1691,6 +1732,131 @@ mod tests {
         model.command_outcome(id, CommandOutcome::Rejected("empty title".into()), "");
         assert!(model.submit_create_thread("ok").is_some());
         assert_eq!(model.status_label(), "1 threads");
+    }
+
+    // Messages and thread status.
+
+    /// Thread 1, in no project, with `status`, selected.
+    fn selected_thread_with(status: WireThreadStatus) -> WorkspaceModel {
+        let mut model = WorkspaceModel::fixture(0);
+        model.show_snapshot(
+            &[],
+            &[WireThread {
+                status,
+                ..thread(1, None, "t")
+            }],
+        );
+        model.select_thread(ThreadId::new(1));
+        model
+    }
+
+    #[test]
+    fn the_composer_of_a_selected_thread_sends_it_the_message_as_typed() {
+        let mut model = selected_thread_with(WireThreadStatus::Idle);
+        let (_, command) = model.submit_message(" fix it\n").unwrap();
+        assert_eq!(
+            command,
+            WireCommand::SendMessage {
+                thread_id: ThreadId::new(1),
+                text: " fix it\n".into(),
+            }
+        );
+        // Whether it may be sent (empty, a turn running) is the daemon's
+        // call; nothing changes until its row says so.
+        assert!(model.submit_message("").is_some());
+        assert_eq!(model.threads()[0].status, WireThreadStatus::Idle);
+    }
+
+    #[test]
+    fn a_message_needs_a_selected_thread_and_a_connection() {
+        let mut model = WorkspaceModel::fixture(0);
+        model.start_draft(Group::NoProject);
+        assert_eq!(model.submit_message("hi"), None);
+        let mut model = selected_thread_with(WireThreadStatus::Idle);
+        model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
+        assert_eq!(model.submit_message("hi"), None);
+        assert!(
+            model
+                .status_label()
+                .ends_with("command not sent: not connected to oneiricd")
+        );
+    }
+
+    #[test]
+    fn a_message_that_did_not_go_through_comes_back_unless_something_was_typed() {
+        let mut model = selected_thread_with(WireThreadStatus::Running);
+        let (id, _) = model.submit_message("again").unwrap();
+        let rejected = CommandOutcome::Rejected("thread-1 is still running a turn".into());
+        assert_eq!(
+            model.command_outcome(id, rejected.clone(), ""),
+            Some(Restore::Message("again".into()))
+        );
+        assert_eq!(
+            model.status_label(),
+            "1 threads · command rejected: thread-1 is still running a turn"
+        );
+        let (id, _) = model.submit_message("again").unwrap();
+        assert_eq!(model.command_outcome(id, rejected, "typed since"), None);
+        let (id, _) = model.submit_message("ok").unwrap();
+        assert_eq!(
+            model.command_outcome(id, CommandOutcome::Accepted, ""),
+            None
+        );
+    }
+
+    /// The thread's row's second line: its age, then what it is doing.
+    fn row_status(model: &WorkspaceModel) -> Option<RowStatus> {
+        model.entries().iter().find_map(|entry| match entry {
+            SidebarEntry::Thread { status, .. } => status.clone(),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_thread_row_says_what_the_thread_is_doing() {
+        let model = selected_thread_with(WireThreadStatus::Idle);
+        assert_eq!(row_status(&model), None);
+        let model = selected_thread_with(WireThreadStatus::Running);
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "Running".into(),
+                tone: Tone::Accent,
+            })
+        );
+    }
+
+    #[test]
+    fn a_thread_waiting_for_a_usage_limit_says_how_long_until_it_resets() {
+        let mut model = selected_thread_with(WireThreadStatus::WaitingForUsageLimit {
+            resets_at_ms: Some(10 * 60 * 60_000),
+        });
+        model.set_now(10 * 60 * 60_000 - (2 * 60 + 14) * 60_000);
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "Waiting for limit · 2h 14m".into(),
+                tone: Tone::Warning,
+            })
+        );
+        // Past the reset (claude retries by itself), or with no reset known.
+        model.set_now(10 * 60 * 60_000 + 1);
+        assert_eq!(row_status(&model).unwrap().label, "Waiting for limit");
+        let model =
+            selected_thread_with(WireThreadStatus::WaitingForUsageLimit { resets_at_ms: None });
+        assert_eq!(row_status(&model).unwrap().label, "Waiting for limit");
+    }
+
+    #[test]
+    fn a_threads_status_follows_its_row() {
+        let mut model = selected_thread_with(WireThreadStatus::Idle);
+        model.upsert_thread(&WireThread {
+            status: WireThreadStatus::Running,
+            ..thread(1, None, "t")
+        });
+        assert_eq!(row_status(&model).unwrap().label, "Running");
+        model.upsert_thread(&thread(1, None, "t"));
+        assert_eq!(row_status(&model), None);
     }
 
     /// A thread's row says how long ago it was created, as of the time the

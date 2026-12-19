@@ -44,7 +44,7 @@ use std::path::PathBuf;
 
 const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without-threads, workspace-long, workspace-collapsed, \
                           sidebar-collapsed, \
-                          thread-selected, project-renaming, thread-renaming, \
+                          thread-selected, thread-running, project-renaming, thread-renaming, \
                           sidebar-archived, delete-project, delete-thread, command-palette, \
                           composer-in-project, composer-typed, \
                           composer-rejected, composer-not-sent, \
@@ -208,6 +208,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
             model.select_thread(ThreadId::new(4));
             Some((model, ""))
         }
+        "thread-running" => Some((WorkspaceModel::fixture_with_turns(), "")),
         "sidebar-archived" => Some((WorkspaceModel::fixture_with_archived(), "")),
         "workspace-usage" | "workspace-usage-limited" => {
             let (percent, status) = match component {

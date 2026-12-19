@@ -1,6 +1,8 @@
 //! Ready-made models for the gallery and tests.
 
-use oneiric_protocol::{ProjectId, ThreadId, WireMachine, WireProject, WireThread};
+use oneiric_protocol::{
+    ProjectId, ThreadId, WireMachine, WireProject, WireThread, WireThreadStatus,
+};
 
 use super::WorkspaceModel;
 use crate::clock::unix_now_ms;
@@ -105,6 +107,37 @@ impl WorkspaceModel {
             status: Default::default(),
         });
         model.toggle_archived();
+        model
+    }
+}
+
+impl WorkspaceModel {
+    /// [`Self::fixture_with_projects`] with one thread running a turn (and
+    /// selected) and one waiting for a usage limit that resets in 2h 14m,
+    /// for the gallery and tests.
+    pub fn fixture_with_turns() -> Self {
+        let mut model = Self::fixture_with_projects();
+        let now = unix_now_ms();
+        model.upsert_thread(&WireThread {
+            thread_id: ThreadId::new(2),
+            project_id: Some(ProjectId::new(2)),
+            title: "Read how the sidebar groups threads".into(),
+            created_at_ms: minutes_ago(3 * 60),
+            archived_at_ms: None,
+            status: WireThreadStatus::WaitingForUsageLimit {
+                resets_at_ms: Some(now + (2 * 60 + 14) * 60_000 + 30_000),
+            },
+        });
+        model.upsert_thread(&WireThread {
+            thread_id: ThreadId::new(4),
+            project_id: Some(ProjectId::new(1)),
+            title: "Projects and threads in the sidebar".into(),
+            created_at_ms: minutes_ago(0),
+            archived_at_ms: None,
+            status: WireThreadStatus::Running,
+        });
+        model.set_now(now);
+        model.select_thread(ThreadId::new(4));
         model
     }
 }

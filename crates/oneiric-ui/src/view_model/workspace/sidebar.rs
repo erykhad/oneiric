@@ -9,10 +9,39 @@
 
 use std::collections::{HashMap, HashSet};
 
-use oneiric_protocol::ThreadId;
+use oneiric_protocol::{ThreadId, WireThreadStatus};
 
 use super::{Group, ProjectRow, Selection, Target, ThreadRow, group_name};
-use crate::view_model::{AgentKind, age};
+use crate::view_model::usage::format_duration;
+use crate::view_model::{AgentKind, Tone, age};
+
+/// What a thread is doing, as its row's second line says it after its age
+/// (the design's "time · status"), in a tone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowStatus {
+    pub label: String,
+    pub tone: Tone,
+}
+
+impl RowStatus {
+    /// `status` as of `now_ms`; nothing while it is idle. A wait for a
+    /// usage limit counts down to its reset (the agent goes on by itself
+    /// then), as the usage meter does.
+    pub fn of(status: WireThreadStatus, now_ms: u64) -> Option<Self> {
+        let (label, tone) = match status {
+            WireThreadStatus::Idle => return None,
+            WireThreadStatus::Running => ("Running".to_owned(), Tone::Accent),
+            WireThreadStatus::WaitingForUsageLimit { resets_at_ms } => {
+                let label = match resets_at_ms.filter(|at| *at > now_ms) {
+                    Some(at) => format!("Waiting for limit · {}", format_duration(at - now_ms)),
+                    None => "Waiting for limit".to_owned(),
+                };
+                (label, Tone::Warning)
+            }
+        };
+        Some(Self { label, tone })
+    }
+}
 
 /// One row of the left sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,15 +68,16 @@ pub enum SidebarEntry {
     /// that runs it and when it was created
     /// ([`age`](crate::view_model::age)).
     ///
-    /// Threads have no runs yet, so no agent: every thread shows Claude
-    /// Code's mark, a placeholder until the daemon says which agent runs
-    /// it. `age` is how long ago it was created, as of
+    /// Every thread runs on Claude, so every row shows its mark. `age` is
+    /// how long ago it was created, and `status` what it is doing (nothing
+    /// while idle), both as of
     /// [`WorkspaceModel::set_now`](super::WorkspaceModel::set_now).
     Thread {
         id: ThreadId,
         title: String,
         agent: AgentKind,
         age: String,
+        status: Option<RowStatus>,
         selected: bool,
         renaming: bool,
         archived: bool,
@@ -206,6 +236,7 @@ fn thread_entry(
         title: thread.title.clone(),
         agent: AgentKind::ClaudeCode,
         age: age(thread.created_at_ms, shown.now_ms),
+        status: RowStatus::of(thread.status, shown.now_ms),
         selected: shown.selection == Selection::Thread(thread.id),
         renaming: shown.renaming == Some(Target::Thread(thread.id)),
         archived,

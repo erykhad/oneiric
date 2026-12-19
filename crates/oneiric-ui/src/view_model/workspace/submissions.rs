@@ -11,6 +11,9 @@ pub(super) enum Pending {
     /// in the composer if it fails, and if it goes through the thread is
     /// opened in the draft's place, unless the draft was left.
     Thread { title: String, draft: Group },
+    /// A message to the selected thread: it goes back in the thread's
+    /// composer if it fails.
+    Message { text: String },
     /// A new project.
     Project,
     /// An archive or unarchive: nothing to put back.
@@ -45,6 +48,13 @@ impl Submissions {
         self.next += 1;
         self.in_flight.push((id, pending));
         id
+    }
+
+    /// Whether submission `id`, in flight, is a message to a thread.
+    pub(super) fn is_message(&self, id: SubmissionId) -> bool {
+        self.in_flight
+            .iter()
+            .any(|(at, pending)| *at == id && matches!(pending, Pending::Message { .. }))
     }
 
     /// The submission `id`, no longer in flight, if it was: each outcome
