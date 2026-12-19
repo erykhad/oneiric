@@ -110,6 +110,14 @@ pub enum Command {
     StopTurn {
         thread_id: ThreadId,
     },
+    /// Send turn `turn`'s message again, as a new turn: as
+    /// [`Command::SendMessage`] sends it, so while a turn runs it is
+    /// queued. Refused unless that turn offers it (see
+    /// [`crate::Thread::retryable`]); once retried it no longer does.
+    RetryTurn {
+        thread_id: ThreadId,
+        turn: u64,
+    },
 
     // Reported by the provider's executor while a thread's provider runs:
     // what it found out, decided like any command. One about a turn that

@@ -153,6 +153,13 @@ pub enum Event {
         thread_id: ThreadId,
         turn: u64,
     },
+    /// The user retried turn `turn`: its message goes again, as a new
+    /// turn or queued, in the same commit, and the turn no longer offers
+    /// a retry.
+    TurnRetried {
+        thread_id: ThreadId,
+        turn: u64,
+    },
     /// A finished piece of turn `turn` (a reply's text, a thought, a tool
     /// call or its result, a task starting or ending), kept for the
     /// thread's transcript (ADR 0011). Nothing in the projection depends
@@ -204,6 +211,7 @@ impl Event {
             | Self::ApprovalResolved { thread_id, .. }
             | Self::ToolCallDenied { thread_id, .. }
             | Self::TurnStopRequested { thread_id, .. }
+            | Self::TurnRetried { thread_id, .. }
             | Self::MessageQueued { thread_id, .. }
             | Self::QueuedMessageEdited { thread_id, .. }
             | Self::QueuedMessageRemoved { thread_id, .. }

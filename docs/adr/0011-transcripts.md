@@ -121,5 +121,9 @@ How others keep it:
 - A subagents pane can be folded from the same events (`parent`), without
   a new store.
 - A turn that the daemon interrupted keeps what it showed up to then.
-- Deleting a thread does not yet purge its transcript from the log
-  (ADR 0007's purge is still to come); no client can reach it.
+- A deleted thread's transcript stays in the event log until ADR 0007's
+  purge exists, as the user decided (2026-12-19): no client can reach it
+  (the thread is gone from the projection, and a page of a thread that
+  is not there has no turns), and nothing
+  rewrites stored events meanwhile. Purging it comes with persisted
+  projections and pruning, as the deleted thread's title does.

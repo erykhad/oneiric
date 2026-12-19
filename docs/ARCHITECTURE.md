@@ -278,8 +278,9 @@ to accept with `ExitPlanMode`) is declined at once and recorded as
 **Restarts.** A `claude` dies with the daemon, so a `RunTurn` effect a
 previous run left pending is reported interrupted at start (ADR 0009),
 and `decide` ends the thread's running turn as interrupted. The turn is
-not run again; the next message resumes the session. A turn waiting for a
-usage limit is the exception (see "Auto-resume" below).
+not run again by itself; the next message resumes the session, and the
+turn offers Retry (below). A turn waiting for a usage limit is the
+exception (see "Auto-resume" below).
 
 **Auto-resume** (ADR 0012). When a usage limit stops a turn, Claude itself
 waits for the reset and goes on (`autoContinueAtUsageLimit`); oneiric adds
@@ -305,6 +306,18 @@ turn ends it there and closes that `claude` (interrupted; usage-limited,
 keeping the wait's reset, if auto-resume went off instead). Whether `claude` honours all
 this headless is not yet confirmed by a recording; the synthetic
 `usage-limit-*` files stand in.
+
+**Retry.** A turn that failed, or that the daemon's stop cut off (an
+interruption the user did not ask for: not a stop, a steer or an
+archive's), offers Retry while it has a message (a turn `claude` began by
+itself has none). The core keeps those turns' messages
+(`Thread::retryable`, set when the turn ends) and the thread's row lists
+their numbers (`retry_turns`). `retry_turn { thread_id, turn }` names the
+turn, not the text: `decide` refuses a turn the thread does not list,
+else commits `TurnRetried` (the turn no longer offers it) and sends its
+message as `send_message` would, in the same commit: a new turn, or,
+while a turn runs, the queue. Each turn is retried at most once; the new
+turn, if it fails too, offers its own Retry.
 
 **Shutdown.** `oneiricd` stops on Ctrl+C, the console closing, a logoff
 or a system shutdown (SIGTERM on Unix): it stops serving, then
@@ -417,7 +430,10 @@ its target; `+N −N` for an edit), a tool's output or an edit's change
 under its row (open for a failed call, otherwise on a click), the reply
 streaming with a caret, and how the turn ended ("Stopped by you" across
 the conversation; a notice for a restart, a usage limit, or a failure with
-`claude`'s stderr lines). The view (`views::conversation`) lists the rows
+`claude`'s stderr lines, and Retry on a turn the thread's row lists in
+`retry_turns`, which sends `retry_turn` through
+`WorkspaceModel::submit_retry` and waits while it is on its way). The
+view (`views::conversation`) lists the rows
 in gpui's variable-height `list`, which follows the newest row while it
 is scrolled to the end; the earliest row, "Loading earlier messages",
 asks for the page before (`read_transcript`) as it comes near the view,

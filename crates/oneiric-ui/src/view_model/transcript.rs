@@ -74,6 +74,8 @@ pub enum Row {
         /// A menu at its end: the thread's auto-resume, on a wait for a
         /// usage limit.
         menu: Option<NoticeMenu>,
+        /// Its Retry button, for a turn that offers one.
+        retry: Option<RetryButton>,
     },
 }
 
@@ -82,6 +84,38 @@ pub enum Row {
 pub enum NoticeMenu {
     /// The thread's auto-resume choices ([`super::auto_resume`]).
     AutoResume,
+}
+
+/// A turn's Retry button: it sends the turn's message again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryButton {
+    pub turn: u64,
+    /// This window has asked to retry it, and the answer has not come:
+    /// the button waits.
+    pub waiting: bool,
+}
+
+/// Which turns offer Retry, as the thread's row lists them, and which of
+/// those this window has asked to retry already.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Retries<'a> {
+    pub turns: &'a [u64],
+    pub sending: &'a [u64],
+}
+
+impl Retries<'_> {
+    /// No turn offers Retry.
+    pub const NONE: Retries<'static> = Retries {
+        turns: &[],
+        sending: &[],
+    };
+
+    fn button(&self, turn: u64) -> Option<RetryButton> {
+        self.turns.contains(&turn).then(|| RetryButton {
+            turn,
+            waiting: self.sending.contains(&turn),
+        })
+    }
 }
 
 /// Which entry a row shows: its turn and its index in the turn.
@@ -298,7 +332,8 @@ impl TranscriptModel {
     /// The rows to show, as of `now_ms`. `waiting` says what the thread's
     /// running turn waits for, as its row's status words it (approval, a
     /// usage limit), for the turn's header.
-    pub fn rows(&self, now_ms: u64, waiting: Option<(&str, Tone)>) -> Vec<Row> {
+    /// `retries` says which turns offer Retry.
+    pub fn rows(&self, now_ms: u64, waiting: Option<(&str, Tone)>, retries: &Retries) -> Vec<Row> {
         let mut rows = Vec::new();
         if self.earlier.is_some() {
             rows.push(Row::LoadingEarlier);
@@ -310,7 +345,7 @@ impl TranscriptModel {
                 .as_ref()
                 .filter(|(number, _)| position == last && *number == turn.header.turn)
                 .map(|(_, streaming)| streaming);
-            self.turn_rows(turn, streaming, now_ms, waiting, &mut rows);
+            self.turn_rows(turn, streaming, now_ms, waiting, retries, &mut rows);
         }
         rows
     }
@@ -325,6 +360,7 @@ impl TranscriptModel {
         streaming: Option<&WireStreaming>,
         now_ms: u64,
         waiting: Option<(&str, Tone)>,
+        retries: &Retries,
         rows: &mut Vec<Row>,
     ) {
         let number = turn.header.turn;
@@ -402,7 +438,7 @@ impl TranscriptModel {
             None => {}
         }
         if let Some(ending) = &turn.header.ending {
-            ending_rows(&ending.outcome, now_ms, rows);
+            ending_rows(&ending.outcome, now_ms, retries.button(number), rows);
         }
     }
 
@@ -456,6 +492,7 @@ impl TranscriptModel {
                         },
                         lines: Vec::new(),
                         menu: Some(NoticeMenu::AutoResume),
+                        retry: None,
                     });
                 }
             }
@@ -542,7 +579,12 @@ impl TranscriptModel {
 const WENT_ON: &str = "Claude went on by itself";
 
 /// What comes after a turn's entries for how it ended.
-fn ending_rows(outcome: &WireTurnOutcome, now_ms: u64, rows: &mut Vec<Row>) {
+fn ending_rows(
+    outcome: &WireTurnOutcome,
+    now_ms: u64,
+    retry: Option<RetryButton>,
+    rows: &mut Vec<Row>,
+) {
     match outcome {
         WireTurnOutcome::Completed => {}
         WireTurnOutcome::Interrupted { by_user: true } => rows.push(Row::Marker {
@@ -551,9 +593,15 @@ fn ending_rows(outcome: &WireTurnOutcome, now_ms: u64, rows: &mut Vec<Row>) {
         WireTurnOutcome::Interrupted { by_user: false } => rows.push(Row::Notice {
             tone: None,
             title: "Interrupted: oneiricd stopped while this turn ran".to_owned(),
-            detail: "Claude didn’t finish. Send a message to go on.".to_owned(),
+            detail: if retry.is_some() {
+                "Claude didn’t finish. Retry sends your message again, or send a new one."
+            } else {
+                "Claude didn’t finish. Send a message to go on."
+            }
+            .to_owned(),
             lines: Vec::new(),
             menu: None,
+            retry,
         }),
         WireTurnOutcome::UsageLimited {
             resets_at_ms,
@@ -571,6 +619,7 @@ fn ending_rows(outcome: &WireTurnOutcome, now_ms: u64, rows: &mut Vec<Row>) {
             },
             lines: Vec::new(),
             menu: None,
+            retry: None,
         }),
         WireTurnOutcome::Failed { message, details } => rows.push(Row::Notice {
             tone: Some(Tone::Error),
@@ -578,6 +627,7 @@ fn ending_rows(outcome: &WireTurnOutcome, now_ms: u64, rows: &mut Vec<Row>) {
             detail: message.clone(),
             lines: details.clone(),
             menu: None,
+            retry,
         }),
     }
 }
@@ -725,7 +775,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            model.rows(0, None),
+            model.rows(0, None, &Retries::NONE),
             [
                 Row::User {
                     text: "run the tests".into()
@@ -756,7 +806,7 @@ mod tests {
         );
         let outputs = |model: &TranscriptModel| {
             model
-                .rows(0, None)
+                .rows(0, None, &Retries::NONE)
                 .into_iter()
                 .filter_map(|row| match row {
                     Row::Output { key, .. } => Some(key.index),
@@ -784,7 +834,7 @@ mod tests {
             None,
         );
         let verbs: Vec<_> = model
-            .rows(0, None)
+            .rows(0, None, &Retries::NONE)
             .into_iter()
             .filter_map(|row| match row {
                 Row::Tool(tool) => Some((tool.verb, tool.state)),
@@ -824,11 +874,11 @@ mod tests {
             )],
             None,
         );
-        let rows = model.rows(0, None);
+        let rows = model.rows(0, None, &Retries::NONE);
         assert!(matches!(&rows[2], Row::Tool(t) if t.counts == Some((2, 1)) && !t.open));
         model.toggle(Key { turn: 1, index: 0 });
         assert_eq!(
-            model.rows(0, None)[3],
+            model.rows(0, None, &Retries::NONE)[3],
             Row::Change {
                 key: Key { turn: 1, index: 0 },
                 removed: vec!["a".into()],
@@ -841,7 +891,7 @@ mod tests {
     fn a_running_turn_says_how_long_it_has_worked_or_what_it_waits_for() {
         let model = shown(vec![turn(header(1, Some("x"), None), vec![])], None);
         assert_eq!(
-            model.rows(34_000, None)[1],
+            model.rows(34_000, None, &Retries::NONE)[1],
             Row::AgentHeader {
                 meta: "Working · 24s".into(),
                 tone: Some(Tone::Accent),
@@ -849,7 +899,11 @@ mod tests {
             }
         );
         assert_eq!(
-            model.rows(34_000, Some(("Needs approval", Tone::Warning)))[1],
+            model.rows(
+                34_000,
+                Some(("Needs approval", Tone::Warning)),
+                &Retries::NONE
+            )[1],
             Row::AgentHeader {
                 meta: "Needs approval".into(),
                 tone: Some(Tone::Warning),
@@ -867,7 +921,7 @@ mod tests {
         };
         model.streaming(THREAD, 1, Some(streaming("Hel")));
         assert_eq!(
-            model.rows(10_000, None).last(),
+            model.rows(10_000, None, &Retries::NONE).last(),
             Some(&Row::Streaming { text: "Hel".into() })
         );
         model.changed(
@@ -884,7 +938,7 @@ mod tests {
             },
         );
         assert_eq!(
-            model.rows(10_000, None).last(),
+            model.rows(10_000, None, &Retries::NONE).last(),
             Some(&Row::Text {
                 text: "Hello".into()
             })
@@ -916,7 +970,7 @@ mod tests {
         );
         assert!(
             !model
-                .rows(0, None)
+                .rows(0, None, &Retries::NONE)
                 .iter()
                 .any(|row| matches!(row, Row::Streaming { .. }))
         );
@@ -949,7 +1003,7 @@ mod tests {
             )],
             Some(40),
         );
-        assert_eq!(model.rows(0, None)[0], Row::LoadingEarlier);
+        assert_eq!(model.rows(0, None, &Retries::NONE)[0], Row::LoadingEarlier);
         assert_eq!(model.read_earlier(), Some((THREAD, 40)));
         assert_eq!(model.read_earlier(), None);
         model.page(
@@ -962,7 +1016,7 @@ mod tests {
             )],
             None,
         );
-        let rows = model.rows(0, None);
+        let rows = model.rows(0, None, &Retries::NONE);
         assert_eq!(
             rows[0],
             Row::User {
@@ -979,7 +1033,7 @@ mod tests {
                 vec![turn(header(1, Some("x"), Some(outcome)), vec![])],
                 None,
             )
-            .rows(0, None)
+            .rows(0, None, &Retries::NONE)
             .last()
             .cloned()
             .unwrap()
@@ -1005,7 +1059,77 @@ mod tests {
                 detail: "claude exited during the turn".into(),
                 lines: vec!["socket hang up".into()],
                 menu: None,
+                retry: None,
             }
+        );
+    }
+
+    /// A failed turn, or one a restart cut off, has Retry while the
+    /// thread's row lists it; the button waits while its retry is sent.
+    #[test]
+    fn a_turn_the_row_lists_has_retry_on_its_ending() {
+        let model = shown(
+            vec![
+                turn(
+                    header(
+                        1,
+                        Some("x"),
+                        Some(WireTurnOutcome::Failed {
+                            message: "boom".into(),
+                            details: vec![],
+                        }),
+                    ),
+                    vec![],
+                ),
+                turn(
+                    header(
+                        2,
+                        Some("y"),
+                        Some(WireTurnOutcome::Interrupted { by_user: false }),
+                    ),
+                    vec![],
+                ),
+            ],
+            None,
+        );
+        let retry_of = |rows: Vec<Row>| -> Vec<(String, Option<RetryButton>)> {
+            rows.into_iter()
+                .filter_map(|row| match row {
+                    Row::Notice { detail, retry, .. } => Some((detail, retry)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let none = retry_of(model.rows(0, None, &Retries::NONE));
+        assert_eq!(none[0].1, None);
+        assert_eq!(none[1].0, "Claude didn’t finish. Send a message to go on.");
+        let offered = retry_of(model.rows(
+            0,
+            None,
+            &Retries {
+                turns: &[1, 2],
+                sending: &[2],
+            },
+        ));
+        assert_eq!(
+            offered,
+            [
+                (
+                    "boom".to_owned(),
+                    Some(RetryButton {
+                        turn: 1,
+                        waiting: false
+                    })
+                ),
+                (
+                    "Claude didn’t finish. Retry sends your message again, or send a new one."
+                        .to_owned(),
+                    Some(RetryButton {
+                        turn: 2,
+                        waiting: true
+                    })
+                ),
+            ]
         );
     }
 
@@ -1017,7 +1141,7 @@ mod tests {
         };
         let model = shown(vec![turn(header(1, Some("x"), None), vec![wait])], None);
         let notice = model
-            .rows(0, None)
+            .rows(0, None, &Retries::NONE)
             .into_iter()
             .find(|row| matches!(row, Row::Notice { .. }))
             .unwrap();
@@ -1046,7 +1170,7 @@ mod tests {
             None,
         );
         assert!(matches!(
-            limited.rows(0, None).last(),
+            limited.rows(0, None, &Retries::NONE).last(),
             Some(Row::Notice { menu: None, .. })
         ));
     }
@@ -1064,7 +1188,7 @@ mod tests {
             )],
             None,
         );
-        let rows = model.rows(0, None);
+        let rows = model.rows(0, None, &Retries::NONE);
         assert_eq!(
             rows[0],
             Row::Marker {
@@ -1089,7 +1213,7 @@ mod tests {
         );
         model.toggle(Key { turn: 1, index: 0 });
         assert_eq!(
-            model.rows(0, None)[2],
+            model.rows(0, None, &Retries::NONE)[2],
             Row::Thinking {
                 key: Key { turn: 1, index: 0 },
                 label: "Thought for 8s".into(),
@@ -1104,7 +1228,7 @@ mod tests {
         let mut model = shown(vec![turn(header(1, Some("x"), None), vec![])], None);
         model.show(Some(ThreadId::new(2)));
         assert!(!model.loaded());
-        assert!(model.rows(0, None).is_empty());
+        assert!(model.rows(0, None, &Retries::NONE).is_empty());
         // A late page for the old thread is dropped.
         model.page(
             THREAD,

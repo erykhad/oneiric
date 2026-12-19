@@ -85,6 +85,7 @@ fn the_clock_shows_the_archive_and_its_rows_unarchive(cx: &mut TestAppContext) {
         status: Default::default(),
         queue: Vec::new(),
         queue_paused: false,
+        retry_turns: Vec::new(),
         approvals: Vec::new(),
         auto_resume: None,
     };
@@ -174,6 +175,7 @@ fn with_everything_archived_the_placeholder_shows(cx: &mut TestAppContext) {
         status: Default::default(),
         queue: Vec::new(),
         queue_paused: false,
+        retry_turns: Vec::new(),
         approvals: Vec::new(),
         auto_resume: None,
     };
@@ -207,6 +209,7 @@ fn clicking_an_archived_thread_opens_it_in_the_projects(cx: &mut TestAppContext)
         status: Default::default(),
         queue: Vec::new(),
         queue_paused: false,
+        retry_turns: Vec::new(),
         approvals: Vec::new(),
         auto_resume: None,
     };

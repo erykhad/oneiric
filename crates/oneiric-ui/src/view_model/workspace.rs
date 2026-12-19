@@ -43,7 +43,7 @@ use oneiric_protocol::{
 
 use self::submissions::{Pending, Submissions};
 use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
-use super::transcript::{Row as TranscriptRow, TranscriptModel};
+use super::transcript::{Retries, Row as TranscriptRow, TranscriptModel};
 use super::usage::UsageMeter;
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, composer_ready};
 
@@ -98,6 +98,8 @@ pub struct ThreadRow {
     /// Its own choice of auto-resume after a usage limit; `None` follows
     /// the setting.
     pub auto_resume: Option<bool>,
+    /// The turns that offer Retry, oldest first (the row's `retry_turns`).
+    pub retry_turns: Vec<u64>,
 }
 
 impl ThreadRow {
@@ -483,11 +485,20 @@ impl WorkspaceModel {
                 )
             })
             .and_then(|thread| RowStatus::of(thread.status, self.now_ms));
+        let selected = self.selected_thread();
+        let turns = selected
+            .and_then(|id| self.thread(id))
+            .map_or(&[][..], |thread| thread.retry_turns.as_slice());
+        let sending = selected.map_or_else(Vec::new, |id| self.submissions.retrying(id));
         self.transcript.rows(
             self.now_ms,
             waiting
                 .as_ref()
                 .map(|status| (status.label.as_str(), status.tone)),
+            &Retries {
+                turns,
+                sending: &sending,
+            },
         )
     }
 
@@ -821,6 +832,20 @@ impl WorkspaceModel {
         }
         let thread_id = self.selected_thread()?;
         self.submit(Pending::Stop, WireCommand::StopTurn { thread_id })
+    }
+
+    /// The command that retries the selected thread's turn `turn` (its
+    /// Retry button): the daemon sends that turn's message again. `None`
+    /// while that retry is already on its way.
+    pub fn submit_retry(&mut self, turn: u64) -> Option<(SubmissionId, WireCommand)> {
+        let thread_id = self.selected_thread()?;
+        if self.submissions.retrying(thread_id).contains(&turn) {
+            return None;
+        }
+        self.submit(
+            Pending::Retry { thread_id, turn },
+            WireCommand::RetryTurn { thread_id, turn },
+        )
     }
 
     /// The selected thread's queue, as the composer lists it over its
@@ -1539,6 +1564,7 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         queue: thread.queue.clone(),
         queue_paused: thread.queue_paused,
         auto_resume: thread.auto_resume,
+        retry_turns: thread.retry_turns.clone(),
     }
 }
 
@@ -1604,6 +1630,7 @@ mod tests {
             queue: Vec::new(),
             queue_paused: false,
             auto_resume: None,
+            retry_turns: Vec::new(),
         }
     }
 
@@ -2169,6 +2196,82 @@ mod tests {
         }
         model.start_draft(Group::NoProject);
         assert!(!model.selected_running());
+    }
+
+    /// Retry on a failed turn the row lists sends `retry_turn` for the
+    /// selected thread; the button waits while it is on its way, and a
+    /// refusal shows in the notice with nothing to put back.
+    #[test]
+    fn a_turn_the_row_offers_is_retried_once_at_a_time() {
+        use super::super::transcript::{RetryButton, Row as TranscriptRow};
+        use oneiric_protocol::transcript::{
+            WireTurn, WireTurnEnding, WireTurnHeader, WireTurnOutcome,
+        };
+        let mut model = WorkspaceModel::fixture(0);
+        model.show_snapshot(
+            &[],
+            &[WireThread {
+                status: WireThreadStatus::Failed,
+                retry_turns: vec![1],
+                ..thread(1, None, "t")
+            }],
+        );
+        model.select_thread(ThreadId::new(1));
+        let failed = WireTurn {
+            header: WireTurnHeader {
+                turn: 1,
+                prompt: Some("fix it".into()),
+                started_at_ms: 0,
+                ending: Some(WireTurnEnding {
+                    outcome: WireTurnOutcome::Failed {
+                        message: "boom".into(),
+                        details: vec![],
+                    },
+                    ended_at_ms: 1,
+                    usage: None,
+                }),
+            },
+            entries: vec![],
+        };
+        model.transcript_mut().show(Some(ThreadId::new(1)));
+        model
+            .transcript_mut()
+            .page(ThreadId::new(1), None, 5, vec![failed], None);
+        let retry = |model: &WorkspaceModel| {
+            model
+                .transcript_rows()
+                .into_iter()
+                .find_map(|row| match row {
+                    TranscriptRow::Notice { retry, .. } => retry,
+                    _ => None,
+                })
+        };
+        assert_eq!(
+            retry(&model),
+            Some(RetryButton {
+                turn: 1,
+                waiting: false
+            })
+        );
+        let (id, command) = model.submit_retry(1).unwrap();
+        assert_eq!(
+            command,
+            WireCommand::RetryTurn {
+                thread_id: ThreadId::new(1),
+                turn: 1
+            }
+        );
+        assert_eq!(model.submit_retry(1), None);
+        assert_eq!(
+            retry(&model),
+            Some(RetryButton {
+                turn: 1,
+                waiting: true
+            })
+        );
+        let rejected = CommandOutcome::Rejected("turn 1 of thread-1 cannot be retried".into());
+        assert_eq!(model.command_outcome(id, rejected, ""), None);
+        assert!(model.submit_retry(1).is_some());
     }
 
     /// Thread 1, running a turn with "a" and "b" queued (`a` on its way if

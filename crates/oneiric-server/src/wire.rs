@@ -79,6 +79,10 @@ pub(crate) fn command(command: WireCommand) -> Command {
                 WireApprovalDecision::Deny => ApprovalDecision::Deny,
             },
         },
+        WireCommand::RetryTurn { thread_id, turn } => Command::RetryTurn {
+            thread_id: thread_id_from_wire(thread_id),
+            turn,
+        },
         WireCommand::StopTurn { thread_id } => Command::StopTurn {
             thread_id: thread_id_from_wire(thread_id),
         },
@@ -195,6 +199,7 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
             .collect(),
         queue_paused: thread.queue_paused,
         auto_resume: thread.auto_resume,
+        retry_turns: thread.retryable.keys().copied().collect(),
     }
 }
 
@@ -491,6 +496,7 @@ mod tests {
             queue_paused: false,
             auto_resume: Some(false),
             provider_session: None,
+            retryable: Default::default(),
         };
         assert_eq!(
             change(&Change::ThreadUpserted {
@@ -510,6 +516,7 @@ mod tests {
                     queue: Vec::new(),
                     queue_paused: false,
                     auto_resume: Some(false),
+                    retry_turns: Vec::new(),
                 },
             }
         );
@@ -526,6 +533,7 @@ mod tests {
             turns: 1,
             turn: Some(oneiric_core::CurrentTurn {
                 turn: 1,
+                text: Some("hi".into()),
                 started_at: Timestamp::from_millis(6),
                 waiting: Some(Some(Timestamp::from_millis(9_000))),
                 approvals: Vec::new(),
@@ -537,6 +545,7 @@ mod tests {
             queue_paused: false,
             auto_resume: None,
             provider_session: Some("s".into()),
+            retryable: Default::default(),
         };
         assert_eq!(
             thread(&waiting).status,
@@ -547,6 +556,7 @@ mod tests {
         let running = Thread {
             turn: Some(oneiric_core::CurrentTurn {
                 turn: 1,
+                text: Some("hi".into()),
                 started_at: Timestamp::from_millis(6),
                 waiting: None,
                 approvals: Vec::new(),
@@ -558,6 +568,7 @@ mod tests {
         let asking = Thread {
             turn: Some(oneiric_core::CurrentTurn {
                 turn: 1,
+                text: Some("hi".into()),
                 started_at: Timestamp::from_millis(6),
                 waiting: None,
                 approvals: vec![oneiric_core::PendingApproval {

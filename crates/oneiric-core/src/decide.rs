@@ -58,6 +58,8 @@ pub enum DecideError {
     Archiving(ThreadId),
     #[error("{thread_id} is not running turn {turn}")]
     NotCurrentTurn { thread_id: ThreadId, turn: u64 },
+    #[error("turn {turn} of {thread_id} cannot be retried")]
+    NotRetryable { thread_id: ThreadId, turn: u64 },
     #[error("{thread_id} has no approval {request_id} waiting")]
     UnknownApproval {
         thread_id: ThreadId,
@@ -314,6 +316,24 @@ pub fn decide(
                     .into_iter()
                     .collect(),
             })
+        }
+        Command::RetryTurn { thread_id, turn } => {
+            let text = existing_thread(state, *thread_id)?
+                .retryable
+                .get(turn)
+                .ok_or(DecideError::NotRetryable {
+                    thread_id: *thread_id,
+                    turn: *turn,
+                })?;
+            let mut decision = send_message(state, *thread_id, text, ctx)?;
+            decision.events.insert(
+                0,
+                Event::TurnRetried {
+                    thread_id: *thread_id,
+                    turn: *turn,
+                },
+            );
+            Ok(decision)
         }
         Command::ResolveApproval {
             thread_id,
@@ -3117,5 +3137,139 @@ mod tests {
                 ..
             }]
         ));
+    }
+    fn retry(turn: u64) -> Command {
+        Command::RetryTurn {
+            thread_id: ThreadId::new(1),
+            turn,
+        }
+    }
+
+    fn retryable(state: &State) -> Vec<u64> {
+        state.threads[&ThreadId::new(1)]
+            .retryable
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    /// Retry sends a failed turn's message again, as a new turn, once.
+    #[test]
+    fn a_failed_turn_is_retried_once_with_its_message() {
+        let state = then(thread_in_no_project(), &send(1, "fix it\n"), 3);
+        let failed = TurnOutcome::Failed {
+            message: "boom".into(),
+        };
+        let state = then(state, &end(1, failed), 4);
+        assert_eq!(retryable(&state), [1]);
+        let thread_id = ThreadId::new(1);
+        assert_eq!(
+            decide(&state, &retry(1), ctx_at(5)),
+            Ok(Decision {
+                events: vec![
+                    Event::TurnRetried { thread_id, turn: 1 },
+                    Event::TurnStarted {
+                        thread_id,
+                        turn: 2,
+                        text: Some("fix it\n".into()),
+                        started_at: Timestamp::from_millis(5),
+                    },
+                ],
+                effects: vec![Effect::RunTurn {
+                    thread_id,
+                    turn: 2,
+                    text: "fix it\n".into(),
+                    folder: WorkingFolder::Home,
+                    resume: None,
+                    auto_resume: None,
+                }],
+            })
+        );
+        let state = then(state, &retry(1), 5);
+        assert_eq!(retryable(&state), Vec::<u64>::new());
+        assert_eq!(
+            decide(&state, &retry(1), ctx_at(6)),
+            Err(DecideError::NotRetryable { thread_id, turn: 1 })
+        );
+    }
+
+    /// A turn the daemon's stop cut off offers Retry; one the user
+    /// stopped, one that completed or met a usage limit, and one the
+    /// provider began itself (it has no message) do not.
+    #[test]
+    fn only_failed_turns_and_those_a_restart_cut_off_are_retried() {
+        let state = then(thread_in_no_project(), &send(1, "a"), 3);
+        let interrupted = Command::EndInterruptedTurn {
+            thread_id: ThreadId::new(1),
+        };
+        let state = then(state, &interrupted, 4);
+        assert_eq!(retryable(&state), [1]);
+        let state = then(state, &send(1, "b"), 5);
+        let stop = Command::StopTurn {
+            thread_id: ThreadId::new(1),
+        };
+        let state = then(state, &stop, 6);
+        let state = then(state, &end(2, TurnOutcome::Interrupted), 7);
+        let state = then(state, &send(1, "c"), 8);
+        let state = then(state, &end(3, TurnOutcome::Completed), 9);
+        let state = then(state, &send(1, "d"), 10);
+        let state = then(
+            state,
+            &end(4, TurnOutcome::UsageLimited { resets_at: None }),
+            11,
+        );
+        let by_itself = Command::StartProviderTurn {
+            thread_id: ThreadId::new(1),
+        };
+        let state = then(state, &by_itself, 12);
+        let failed = TurnOutcome::Failed {
+            message: "x".into(),
+        };
+        let state = then(state, &end(5, failed), 13);
+        assert_eq!(retryable(&state), [1]);
+        for turn in [2, 3, 4, 5, 6] {
+            assert_eq!(
+                decide(&state, &retry(turn), ctx(14)),
+                Err(DecideError::NotRetryable {
+                    thread_id: ThreadId::new(1),
+                    turn
+                }),
+                "turn {turn}"
+            );
+        }
+    }
+
+    /// Retry goes the way a message does: while a turn runs, its message
+    /// waits in the queue.
+    #[test]
+    fn a_retry_while_a_turn_runs_is_queued() {
+        let state = then(thread_in_no_project(), &send(1, "a"), 3);
+        let failed = TurnOutcome::Failed {
+            message: "x".into(),
+        };
+        let state = then(state, &end(1, failed), 4);
+        let state = then(state, &send(1, "b"), 5);
+        let thread_id = ThreadId::new(1);
+        assert_eq!(
+            events_of(&state, &retry(1), ctx(6)),
+            Ok(vec![
+                Event::TurnRetried { thread_id, turn: 1 },
+                Event::MessageQueued {
+                    thread_id,
+                    message_id: 1,
+                    text: "a".into(),
+                },
+            ])
+        );
+        // A thread being archived takes no messages, so no retries either.
+        let state = then(state, &archive_thread(1), 6);
+        assert_eq!(
+            decide(&state, &retry(1), ctx(7)),
+            Err(DecideError::Archiving(thread_id))
+        );
+        assert_eq!(
+            decide(&State::default(), &retry(1), ctx(7)),
+            Err(DecideError::UnknownThread(thread_id))
+        );
     }
 }

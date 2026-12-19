@@ -295,6 +295,29 @@ expression: json_schema()
             "type": "object"
           },
           {
+            "description": "Send turn `turn`'s message again, as a new turn, as `send_message`\nwould (queued while a turn runs). The daemon looks the message up.\nRejected unless the thread's row lists the turn in `retry_turns`.",
+            "properties": {
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "turn": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": {
+                "const": "retry_turn",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id",
+              "turn"
+            ],
+            "type": "object"
+          },
+          {
             "description": "Change a queued message's text. Rejected for one no longer queued,\nor one being sent now.",
             "properties": {
               "message_id": {
@@ -1562,6 +1585,15 @@ expression: json_schema()
           "queue_paused": {
             "description": "The queue waits for the user: the last turn did not complete, or\nthe user stopped it. Sending a message resumes it. Left out while\nfalse.",
             "type": "boolean"
+          },
+          "retry_turns": {
+            "description": "The turns that offer Retry (`retry_turn`), by number, oldest first:\neach that failed, or that the daemon's stop cut off, until it is\nretried. Left out while empty.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
           },
           "status": {
             "$ref": "#/$defs/WireThreadStatus",

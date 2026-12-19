@@ -24,7 +24,7 @@
 //!             conversation-streaming-text, conversation-tools,
 //!             conversation-approval, conversation-denied, conversation-queue,
 //!             conversation-limit-wait, conversation-limited, conversation-error,
-//!             conversation-interrupted, conversation-background,
+//!             conversation-retried, conversation-interrupted, conversation-background,
 //!             conversation-offline
 //! ```
 //!
@@ -83,7 +83,8 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           conversation-empty, conversation-history, conversation-streaming, \
                           conversation-streaming-text, conversation-tools, conversation-approval, \
                           conversation-denied, conversation-queue, conversation-limit-wait, \
-                          conversation-limited, conversation-error, conversation-interrupted, \
+                          conversation-limited, conversation-error, conversation-retried, \
+                          conversation-interrupted, \
                           conversation-background, conversation-offline";
 
 /// A stateless preview function (`preview` in a component's module).
@@ -463,6 +464,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
                 status: WireThreadStatus::Running,
                 queue: Vec::new(),
                 queue_paused: false,
+                retry_turns: Vec::new(),
                 approvals: Vec::new(),
                 auto_resume: None,
             });

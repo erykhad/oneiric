@@ -64,6 +64,9 @@ pub enum ThreadStatus {
 pub struct CurrentTurn {
     /// Its number in the thread, from 1.
     pub turn: u64,
+    /// The user's message, or `None` for a turn the provider began
+    /// itself.
+    pub text: Option<String>,
     pub started_at: Timestamp,
     /// While it waits for a usage limit: when the limit resets, if known.
     pub waiting: Option<Option<Timestamp>>,

@@ -17,7 +17,9 @@
   place of the projects while the clock in its footer is on.
 - **Deleted**: a project or thread that is gone for good: no client shows
   it and its id is never used again. Deleting a project deletes its threads;
-  its folder stays.
+  its folder stays. A deleted thread's transcript stays in the event log,
+  where no client can reach it, until ADR 0007's purge exists (decided,
+  ADR 0011).
 - **Turn**: one prompt to a provider and everything it produces until it
   ends. A thread runs one at a time, numbered from 1; a message starts
   one, and the provider can start one itself (going on with a background
@@ -45,6 +47,10 @@
 - **Turn outcome**: how a turn ended: completed, interrupted (the user
   stopped it, or the daemon stopped or died while it ran), usage-limited (a plan's limit stopped it)
   or failed (the provider reported an error, could not start, or exited).
+- **Retry**: sending a turn's message again, as a new turn (or queued,
+  while a turn runs), named by the turn's number; the daemon looks the
+  message up. A turn that failed, or that the daemon's stop cut off,
+  offers it once, while it has a message.
 - **Queue**: a thread's messages sent while a turn ran, waiting to be
   sent: the first goes when a turn completes. Kept by the daemon, in the
   log. **Paused**: a queue that waits for the user, after a turn that did

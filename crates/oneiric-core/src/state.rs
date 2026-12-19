@@ -61,6 +61,11 @@ pub struct Thread {
     /// goes on: the thread's own choice, or `None` to follow the user's
     /// setting, which the core does not know.
     pub auto_resume: Option<bool>,
+    /// The turns that offer a retry, by number, with the message a retry
+    /// sends again: each one that failed, or that the daemon's stop cut
+    /// off (an interruption the user did not ask for), until it is
+    /// retried. A turn the provider began itself has no message to send.
+    pub retryable: BTreeMap<u64, String>,
 }
 
 impl Thread {
@@ -138,6 +143,7 @@ impl State {
                         queue_paused: false,
                         provider_session: None,
                         auto_resume: None,
+                        retryable: BTreeMap::new(),
                     },
                 );
             }
@@ -201,6 +207,7 @@ impl State {
                     }
                     thread.turn = Some(CurrentTurn {
                         turn: *turn,
+                        text: text.clone(),
                         started_at: *started_at,
                         waiting: None,
                         stopping: false,
@@ -258,6 +265,11 @@ impl State {
             // Recorded for the thread's history; nothing in the projection
             // depends on it.
             Event::ToolCallDenied { .. } | Event::TranscriptRecorded { .. } => {}
+            Event::TurnRetried { thread_id, turn } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.retryable.remove(turn);
+                }
+            }
             Event::TurnStopRequested { thread_id, turn } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.queue_paused = true;
@@ -322,9 +334,18 @@ impl State {
                 ..
             } => {
                 if let Some(thread) = self.threads.get_mut(thread_id)
-                    && thread.turn.as_ref().is_some_and(|t| t.turn == *turn)
+                    && let Some(current) = thread.turn.take_if(|t| t.turn == *turn)
                 {
-                    thread.turn = None;
+                    // A failure, or an interruption the user did not ask
+                    // for (the daemon stopped), can be retried.
+                    let retry = match outcome {
+                        TurnOutcome::Failed { .. } => true,
+                        TurnOutcome::Interrupted => !current.stopping,
+                        TurnOutcome::Completed | TurnOutcome::UsageLimited { .. } => false,
+                    };
+                    if let Some(text) = current.text.filter(|_| retry) {
+                        thread.retryable.insert(*turn, text);
+                    }
                     // Only a completed turn lets the queue go on by itself.
                     if *outcome != TurnOutcome::Completed {
                         thread.queue_paused = true;

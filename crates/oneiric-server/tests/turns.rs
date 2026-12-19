@@ -599,6 +599,37 @@ async fn a_claude_that_cannot_start_fails_the_turn_instead_of_leaving_it_running
     );
 }
 
+/// Retry sends a failed turn's message again, as a new turn; the daemon
+/// looks the message up, and the row lists the turns that offer it.
+#[tokio::test]
+async fn retrying_a_failed_turn_sends_its_message_again() {
+    // Nothing to play: every launch fails.
+    let claude = FakeClaude::playing([]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(&mut client, message(id, "hello")).await;
+    until_status(&mut client, id, WireThreadStatus::Failed).await;
+    assert_eq!(daemon_row(&daemon, id).await.retry_turns, [1]);
+
+    let retry = |turn| WireCommand::RetryTurn {
+        thread_id: id,
+        turn,
+    };
+    assert_eq!(send(&mut client, retry(1)).await, Reply::Accepted);
+    until_logged(&daemon, |events| turn_ends(events).len() == 2).await;
+    assert_eq!(
+        turn_texts(&daemon.events()),
+        [Some("hello".into()), Some("hello".into())]
+    );
+    // Turn 1 was retried; turn 2 failed in its turn and offers it now.
+    assert_eq!(daemon_row(&daemon, id).await.retry_turns, [2]);
+    assert!(matches!(
+        send(&mut client, retry(1)).await,
+        Reply::Rejected(reason) if reason.contains("cannot be retried")
+    ));
+}
+
 /// Archiving a thread that runs a turn hides it at once and clears its
 /// queue; the turn goes on (here until it is stopped), and the thread is
 /// fully archived when it ends.

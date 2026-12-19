@@ -130,6 +130,10 @@ enum Stored {
         thread_id: u64,
         turn: u64,
     },
+    TurnRetried {
+        thread_id: u64,
+        turn: u64,
+    },
     MessageQueued {
         thread_id: u64,
         message_id: u64,
@@ -444,6 +448,10 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             thread_id: thread_id.get(),
             turn: *turn,
         },
+        Event::TurnRetried { thread_id, turn } => Stored::TurnRetried {
+            thread_id: thread_id.get(),
+            turn: *turn,
+        },
         Event::MessageQueued {
             thread_id,
             message_id,
@@ -652,6 +660,10 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             reason,
         },
         Stored::TurnStopRequested { thread_id, turn } => Event::TurnStopRequested {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+        },
+        Stored::TurnRetried { thread_id, turn } => Event::TurnRetried {
             thread_id: ThreadId::new(thread_id),
             turn,
         },
@@ -1128,6 +1140,13 @@ mod tests {
                 r#"{"type":"turn_stop_requested","thread_id":3,"turn":1}"#,
             ),
             (
+                Event::TurnRetried {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                },
+                r#"{"type":"turn_retried","thread_id":3,"turn":2}"#,
+            ),
+            (
                 Event::MessageQueued {
                     thread_id: ThreadId::new(3),
                     message_id: 3,
@@ -1356,6 +1375,7 @@ mod tests {
                 | Event::ApprovalResolved { .. }
                 | Event::ToolCallDenied { .. }
                 | Event::TurnStopRequested { .. }
+                | Event::TurnRetried { .. }
                 | Event::MessageQueued { .. }
                 | Event::QueuedMessageEdited { .. }
                 | Event::QueuedMessageRemoved { .. }
@@ -1366,7 +1386,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 42);
+        assert_eq!(pinned().len(), 43);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as

@@ -144,6 +144,11 @@ pub mod selector {
         format!("conversation-toggle-{turn}-{index}")
     }
 
+    /// A turn's Retry button, by the turn's number.
+    pub fn retry_turn(turn: u64) -> String {
+        format!("retry-turn-{turn}")
+    }
+
     pub fn queued_message(id: u64) -> String {
         format!("queued-message-{id}")
     }
