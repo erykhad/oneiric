@@ -255,7 +255,7 @@ impl Owner {
         };
         tracing::info!(thread = %self.thread_id, pid = ?run.pid(), "claude started");
         if run.send(&first.text).is_err() {
-            return self.exited(run).await;
+            return self.exited(run, &mut messages).await;
         }
         let mut idle_since: Option<Instant> = None;
         loop {
@@ -265,11 +265,11 @@ impl Owner {
                 message = messages.recv() => {
                     // The slot holds the sender until this process retires
                     // or ends, so there is always one.
-                    let Some(message) = message else { return self.exited(run).await };
+                    let Some(message) = message else { return self.exited(run, &mut messages).await };
                     idle_since = None;
                     self.current = Some(message.turn);
                     if run.send(&message.text).is_err() {
-                        return self.exited(run).await;
+                        return self.exited(run, &mut messages).await;
                     }
                 }
                 event = run.next_event() => match event {
@@ -279,7 +279,7 @@ impl Owner {
                         }
                     }
                     Some(event) => self.report(event).await,
-                    None => return self.exited(run).await,
+                    None => return self.exited(run, &mut messages).await,
                 },
                 () = until(idle_deadline) => {
                     match self.inner.retire(self.thread_id, self.process, &messages) {
@@ -399,9 +399,22 @@ impl Owner {
     }
 
     /// `claude` exited (its output closed) or stopped taking input: the
-    /// turn it was running, if any, failed.
-    async fn exited(mut self, run: Run) -> Option<Command> {
+    /// turn it was running, if any, failed. So did one handed to it just
+    /// before it was forgotten and not yet read (it can exit while idle as
+    /// a message arrives): left there, that turn would run until the
+    /// daemon restarts, and the thread refuse every message.
+    async fn exited(
+        mut self,
+        run: Run,
+        messages: &mut mpsc::UnboundedReceiver<Message>,
+    ) -> Option<Command> {
+        // Forgotten, the slot's sender is dropped: nothing more arrives.
         self.inner.forget(self.thread_id, self.process);
+        if self.current.is_none()
+            && let Ok(waiting) = messages.try_recv()
+        {
+            self.current = Some(waiting.turn);
+        }
         let stderr = run.stderr_tail();
         tracing::warn!(thread = %self.thread_id, ?stderr, "claude exited");
         run.shutdown().await;
