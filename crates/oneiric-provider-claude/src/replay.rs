@@ -45,6 +45,10 @@ pub(crate) enum Step {
     Killed,
     /// Wait for the host to close its end, as a process the host kills
     /// does: [`held_at_kill`] puts it where the recorder killed it.
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(dead_code, reason = "only other crates' tests hold a fake at its kill")
+    )]
     Hold,
     /// The process exited here.
     Exit,
@@ -53,6 +57,10 @@ pub(crate) enum Step {
 /// `steps` with the recorder's kill left to the host: the fake goes on
 /// running (answering requests) until the host closes it, instead of
 /// exiting by itself, as a `claude` a restarting daemon kills does.
+#[cfg_attr(
+    not(feature = "test-support"),
+    expect(dead_code, reason = "only other crates' tests hold a fake at its kill")
+)]
 pub(crate) fn held_at_kill(steps: Vec<Step>) -> Vec<Step> {
     steps
         .into_iter()
