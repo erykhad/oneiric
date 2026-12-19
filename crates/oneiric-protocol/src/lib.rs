@@ -364,6 +364,13 @@ pub enum WireCommand {
     StopTurn {
         thread_id: ThreadId,
     },
+    /// Send turn `turn`'s message again, as a new turn, as `send_message`
+    /// would (queued while a turn runs). The daemon looks the message up.
+    /// Rejected unless the thread's row lists the turn in `retry_turns`.
+    RetryTurn {
+        thread_id: ThreadId,
+        turn: u64,
+    },
     /// Change a queued message's text. Rejected for one no longer queued,
     /// or one being sent now.
     EditQueuedMessage {
@@ -506,6 +513,11 @@ pub struct WireThread {
     /// thread follows the user's setting (`providers.claude.autoResume`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_resume: Option<bool>,
+    /// The turns that offer Retry (`retry_turn`), by number, oldest first:
+    /// each that failed, or that the daemon's stop cut off, until it is
+    /// retried. Left out while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retry_turns: Vec<u64>,
 }
 
 /// A tool call the agent asks to run, waiting for the user's answer, in
@@ -644,6 +656,7 @@ mod tests {
             queue: Vec::new(),
             queue_paused: false,
             auto_resume: None,
+            retry_turns: Vec::new(),
             approvals: Vec::new(),
         };
         let running = thread(WireThreadStatus::Running);
@@ -700,6 +713,7 @@ mod tests {
             queue: Vec::new(),
             queue_paused: false,
             auto_resume: None,
+            retry_turns: Vec::new(),
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"needs_approval"},"approvals":[{"request_id":"r1","tool":"Bash","subject":"cargo test","requested_at_ms":5}]}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
@@ -729,6 +743,7 @@ mod tests {
             ],
             queue_paused: true,
             auto_resume: None,
+            retry_turns: Vec::new(),
             approvals: Vec::new(),
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"},"queue":[{"message_id":1,"text":"a","sending":true},{"message_id":2,"text":"b"}],"queue_paused":true}"#;
@@ -761,6 +776,17 @@ mod tests {
             assert_eq!(serde_json::to_string(&command).unwrap(), json);
             assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
         }
+    }
+
+    #[test]
+    fn retry_turn_wire_format() {
+        let command = WireCommand::RetryTurn {
+            thread_id: ThreadId::new(7),
+            turn: 3,
+        };
+        let json = r#"{"type":"retry_turn","thread_id":7,"turn":3}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
     }
 
     #[test]
@@ -799,6 +825,7 @@ mod tests {
             queue: Vec::new(),
             queue_paused: false,
             auto_resume: None,
+            retry_turns: Vec::new(),
             approvals: Vec::new(),
         };
         let json =

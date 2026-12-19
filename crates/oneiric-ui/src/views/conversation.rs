@@ -17,13 +17,15 @@ use gpui_component::menu::DropdownMenu as _;
 use gpui_component::text::TextView;
 
 use super::{COMPOSER_MAX_WIDTH, WorkspaceEvent, WorkspaceView};
-use crate::components::{AgentMark, EmptyState};
+use crate::components::{ActionButton, AgentMark, EmptyState};
 use crate::components::{MenuTrigger, TriggerFace};
 use crate::elements::{Accessible as _, Tag, selector};
-use crate::theme::{ActiveColors as _, Color, IconSize, Radius, StyledTypography as _, TextSize};
+use crate::theme::{
+    ActiveColors as _, Color, ControlSize, IconSize, Radius, StyledTypography as _, TextSize,
+};
 use crate::view_model::auto_resume::AUTO_RESUME_LABEL;
 use crate::view_model::transcript::{
-    EMPTY_LABEL, Key, NoticeMenu, Row, Splice, ToolRow, ToolState,
+    EMPTY_LABEL, Key, NoticeMenu, RetryButton, Row, Splice, ToolRow, ToolState,
 };
 use crate::view_model::{AgentKind, Tone};
 
@@ -34,6 +36,8 @@ const SQUARE_ICON: &str = "icons/square.svg";
 const SPINNER_ICON: &str = "icons/loader-circle.svg";
 const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
 const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
+/// What a turn's Retry button says (the canvas's ConvError board).
+const RETRY_LABEL: &str = "Retry";
 
 /// The design's gaps: 22 between a message and the turn under it, 12
 /// between what a turn shows; tool rows 26 tall. The design's verb column
@@ -166,9 +170,13 @@ impl WorkspaceView {
                 detail,
                 lines,
                 menu,
+                retry,
             } => {
-                let menu = menu.and_then(|NoticeMenu::AutoResume| self.auto_resume_trigger(cx));
-                notice(tone, title, detail, lines, menu, cx)
+                // A wait's auto-resume menu, or a failure's Retry.
+                let action = menu
+                    .and_then(|NoticeMenu::AutoResume| self.auto_resume_trigger(cx))
+                    .or_else(|| retry.map(|retry| self.retry_button(retry, cx)));
+                notice(tone, title, detail, lines, action, cx)
             }
         };
         div()
@@ -207,6 +215,24 @@ impl WorkspaceView {
             })
             .into_any_element(),
         )
+    }
+
+    /// A turn's Retry: it sends the turn's message again, and waits while
+    /// that is on its way.
+    fn retry_button(&self, retry: RetryButton, cx: &mut Context<Self>) -> AnyElement {
+        let turn = retry.turn;
+        ActionButton::new(Tag::new(
+            selector::retry_turn(turn),
+            Role::Button,
+            RETRY_LABEL,
+        ))
+        .control_size(ControlSize::Small)
+        .disabled(retry.waiting)
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            let submitted = this.model.submit_retry(turn);
+            this.emit_submitted(submitted, cx);
+        }))
+        .into_any_element()
     }
 
     fn thinking(
@@ -578,13 +604,14 @@ fn marker(text: String, cx: &App) -> AnyElement {
 }
 
 /// How a turn stopped, or what it waits for: a dot in its tone, a title,
-/// what it means, and the lines under it in a code well.
+/// what it means, its Retry if it has one, and the lines under it in a
+/// code well.
 fn notice(
     tone: Option<Tone>,
     title: String,
     detail: String,
     lines: Vec<String>,
-    menu: Option<AnyElement>,
+    action: Option<AnyElement>,
     cx: &App,
 ) -> AnyElement {
     let colors = cx.colors();
@@ -609,7 +636,9 @@ fn notice(
         .border_color(colors.border_variant)
         .child(
             div()
-                .px_3()
+                .pl_3()
+                // The canvas's 6 at the button's end, else 12.
+                .pr(if action.is_some() { px(6.) } else { px(12.) })
                 .py(px(10.))
                 .flex()
                 .items_center()
@@ -636,7 +665,7 @@ fn notice(
                             )
                         }),
                 )
-                .children(menu),
+                .children(action),
         )
         .children(well)
         .into_any_element()

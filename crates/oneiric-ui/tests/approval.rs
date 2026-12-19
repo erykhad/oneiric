@@ -65,6 +65,7 @@ fn deny_answers_it_and_the_card_goes_when_the_row_says_so(cx: &mut TestAppContex
                     queue: Vec::new(),
                     queue_paused: false,
                     auto_resume: None,
+                    retry_turns: Vec::new(),
                 },
                 window,
                 cx,

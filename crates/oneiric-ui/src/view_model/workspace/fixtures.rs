@@ -32,6 +32,7 @@ impl WorkspaceModel {
                 status: Default::default(),
                 queue: Vec::new(),
                 queue_paused: false,
+                retry_turns: Vec::new(),
                 approvals: Vec::new(),
                 auto_resume: None,
             })
@@ -62,6 +63,7 @@ impl WorkspaceModel {
             status: Default::default(),
             queue: Vec::new(),
             queue_paused: false,
+            retry_turns: Vec::new(),
             approvals: Vec::new(),
             auto_resume: None,
         };
@@ -108,6 +110,7 @@ impl WorkspaceModel {
             status: Default::default(),
             queue: Vec::new(),
             queue_paused: false,
+            retry_turns: Vec::new(),
             approvals: Vec::new(),
             auto_resume: None,
         });
@@ -120,6 +123,7 @@ impl WorkspaceModel {
             status: Default::default(),
             queue: Vec::new(),
             queue_paused: false,
+            retry_turns: Vec::new(),
             approvals: Vec::new(),
             auto_resume: None,
         });
@@ -147,6 +151,7 @@ impl WorkspaceModel {
             },
             queue: Vec::new(),
             queue_paused: false,
+            retry_turns: Vec::new(),
             approvals: Vec::new(),
             auto_resume: None,
         });
@@ -161,6 +166,7 @@ impl WorkspaceModel {
             },
             queue: Vec::new(),
             queue_paused: false,
+            retry_turns: Vec::new(),
             approvals: Vec::new(),
             auto_resume: None,
         });
@@ -173,6 +179,7 @@ impl WorkspaceModel {
             status: WireThreadStatus::Failed,
             queue: Vec::new(),
             queue_paused: false,
+            retry_turns: Vec::new(),
             approvals: Vec::new(),
             auto_resume: None,
         });
@@ -185,6 +192,7 @@ impl WorkspaceModel {
             status: WireThreadStatus::Running,
             queue: Vec::new(),
             queue_paused: false,
+            retry_turns: Vec::new(),
             approvals: Vec::new(),
             auto_resume: None,
         });
@@ -215,6 +223,7 @@ impl WorkspaceModel {
             queue: Vec::new(),
             queue_paused: false,
             auto_resume: None,
+            retry_turns: Vec::new(),
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -255,6 +264,7 @@ impl WorkspaceModel {
             },
             queue,
             queue_paused: paused,
+            retry_turns: Vec::new(),
             approvals: Vec::new(),
             auto_resume: None,
         });
@@ -439,6 +449,15 @@ impl WorkspaceModel {
         let mut earlier = None;
         let mut streaming = None;
         let mut offline = false;
+        let mut retry_turns = Vec::new();
+        let failed = || Outcome::Failed {
+            message: "claude exited during the turn".into(),
+            details: vec![
+                "[ERROR] Stream ended unexpectedly".into(),
+                "    at Ui1.readStream (cli.js:1882:21)".into(),
+                "Error: socket hang up (ECONNRESET)".into(),
+            ],
+        };
         let turns = match name {
             "conversation-empty" => Vec::new(),
             "conversation-history" => {
@@ -750,21 +769,12 @@ impl WorkspaceModel {
             }
             "conversation-error" => {
                 status = WireThreadStatus::Failed;
+                retry_turns = vec![1];
                 vec![turn(
                     1,
                     Some("Mount the limiter on /api/reports too."),
                     ago(3),
-                    Some((
-                        Outcome::Failed {
-                            message: "claude exited during the turn".into(),
-                            details: vec![
-                                "[ERROR] Stream ended unexpectedly".into(),
-                                "    at Ui1.readStream (cli.js:1882:21)".into(),
-                                "Error: socket hang up (ECONNRESET)".into(),
-                            ],
-                        },
-                        100_000,
-                    )),
+                    Some((failed(), 100_000)),
                     vec![
                         tool(Kind::Read, "src/server/routes/reports.ts", ok, None),
                         edit(
@@ -775,42 +785,69 @@ impl WorkspaceModel {
                     ],
                 )]
             }
-            "conversation-interrupted" => vec![
-                turn(
-                    1,
-                    Some("Refactor every route to use the limiter."),
-                    ago(9),
-                    Some((Outcome::Interrupted { by_user: true }, 41_000)),
-                    vec![
-                        tool(Kind::Read, "src/server/routes/index.ts", ok, None),
-                        edit(
-                            "src/server/routes/export.ts",
-                            "handleExport",
-                            "rateLimit(), handleExport",
-                        ),
-                        tool(
-                            Kind::Edit,
-                            "src/server/routes/reports.ts",
-                            Some(Status::Stopped),
-                            None,
-                        ),
-                    ],
-                ),
-                turn(
-                    2,
-                    Some("Only the export and reports routes, please."),
-                    ago(7),
-                    Some((Outcome::Interrupted { by_user: false }, 130_000)),
-                    vec![
-                        edit(
-                            "src/server/routes/reports.ts",
-                            "handleReports",
-                            "rateLimit(), handleReports",
-                        ),
-                        tool(Kind::Command, "pnpm vitest", None, None),
-                    ],
-                ),
-            ],
+            // Retry sent: the failed turn has no Retry now, and its
+            // message runs again as turn 2.
+            "conversation-retried" => {
+                status = WireThreadStatus::Running;
+                let reports = "Mount the limiter on /api/reports too.";
+                vec![
+                    turn(
+                        1,
+                        Some(reports),
+                        ago(3),
+                        Some((failed(), 100_000)),
+                        vec![tool(Kind::Read, "src/server/routes/reports.ts", ok, None)],
+                    ),
+                    turn(
+                        2,
+                        Some(reports),
+                        now - 8_000,
+                        None,
+                        vec![tool(Kind::Read, "src/server/routes/reports.ts", None, None)],
+                    ),
+                ]
+            }
+            "conversation-interrupted" => {
+                // The restart's turn offers Retry; the one the user stopped
+                // does not.
+                retry_turns = vec![2];
+                vec![
+                    turn(
+                        1,
+                        Some("Refactor every route to use the limiter."),
+                        ago(9),
+                        Some((Outcome::Interrupted { by_user: true }, 41_000)),
+                        vec![
+                            tool(Kind::Read, "src/server/routes/index.ts", ok, None),
+                            edit(
+                                "src/server/routes/export.ts",
+                                "handleExport",
+                                "rateLimit(), handleExport",
+                            ),
+                            tool(
+                                Kind::Edit,
+                                "src/server/routes/reports.ts",
+                                Some(Status::Stopped),
+                                None,
+                            ),
+                        ],
+                    ),
+                    turn(
+                        2,
+                        Some("Only the export and reports routes, please."),
+                        ago(7),
+                        Some((Outcome::Interrupted { by_user: false }, 130_000)),
+                        vec![
+                            edit(
+                                "src/server/routes/reports.ts",
+                                "handleReports",
+                                "rateLimit(), handleReports",
+                            ),
+                            tool(Kind::Command, "pnpm vitest", None, None),
+                        ],
+                    ),
+                ]
+            }
             "conversation-background" => vec![
                 turn(
                     1,
@@ -880,6 +917,7 @@ impl WorkspaceModel {
             queue,
             queue_paused: false,
             auto_resume: None,
+            retry_turns,
         });
         model.set_now(now);
         model.select_thread(thread_id);

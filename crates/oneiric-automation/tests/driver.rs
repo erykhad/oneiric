@@ -186,6 +186,7 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
                 status: Default::default(),
                 queue: Vec::new(),
                 queue_paused: false,
+                retry_turns: Vec::new(),
                 approvals: Vec::new(),
                 auto_resume: None,
             };

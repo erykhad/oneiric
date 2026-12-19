@@ -36,6 +36,9 @@ pub(super) enum Pending {
         thread_id: ThreadId,
         request_id: String,
     },
+    /// A retry of a thread's turn: nothing to put back; its Retry button
+    /// waits meanwhile.
+    Retry { thread_id: ThreadId, turn: u64 },
 }
 
 /// Submissions in flight, and the id the next one gets. Ids start at 1 and
@@ -78,6 +81,17 @@ impl Submissions {
             matches!(pending, Pending::Approval { thread_id: t, request_id: r }
                 if *t == thread_id && r == request_id)
         })
+    }
+
+    /// The turns of thread `thread_id` whose retry is in flight.
+    pub(super) fn retrying(&self, thread_id: ThreadId) -> Vec<u64> {
+        self.in_flight
+            .iter()
+            .filter_map(|(_, pending)| match pending {
+                Pending::Retry { thread_id: t, turn } if *t == thread_id => Some(*turn),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The submission `id`, no longer in flight, if it was: each outcome

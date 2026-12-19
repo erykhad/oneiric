@@ -45,6 +45,10 @@
 - **Turn outcome**: how a turn ended: completed, interrupted (the user
   stopped it, or the daemon stopped or died while it ran), usage-limited (a plan's limit stopped it)
   or failed (the provider reported an error, could not start, or exited).
+- **Retry**: sending a turn's message again, as a new turn (or queued,
+  while a turn runs), named by the turn's number; the daemon looks the
+  message up. A turn that failed, or that the daemon's stop cut off,
+  offers it once, while it has a message.
 - **Queue**: a thread's messages sent while a turn ran, waiting to be
   sent: the first goes when a turn completes. Kept by the daemon, in the
   log. **Paused**: a queue that waits for the user, after a turn that did

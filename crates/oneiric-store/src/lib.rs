@@ -42,8 +42,9 @@ pub use file::{footprint, remove, restore, snapshot};
 /// 9 added auto-resume after a usage limit: the `auto_resume_set` event and
 /// the `resume_turn` and `apply_auto_resume` effects, which a build at 8
 /// cannot read (`run_turn` rows gain an optional `auto_resume`, which a
-/// build at 8 ignores).
-pub const SCHEMA_VERSION: u32 = 9;
+/// build at 8 ignores). 10 added retrying a turn: the `turn_retried`
+/// event, which a build at 9 cannot read.
+pub const SCHEMA_VERSION: u32 = 10;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;
