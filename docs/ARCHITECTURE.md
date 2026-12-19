@@ -28,7 +28,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-protocol` | Wire messages, `PROTOCOL_VERSION`, JSON Schema | Contain behaviour or depend on the domain (`oneiric-core`) |
 | `oneiric-store` | The SQLite event log and its outbox, their on-disk formats (pinned by tests) and every SQL statement, including snapshot and restore under the database lock | Know about the network or updates |
 | `oneiric-engine` | The orchestrator thread; command ordering; publishing; the effect worker and the `Executor` interface real executors implement; each client's resume stream (where it starts, what it missed, live changes); threads' transcripts, a page of turns at a time and each change as it is committed; threads' tasks and subagents' conversations | Open sockets, depend on UI |
-| `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the Claude provider's executor (`ClaudeExecutor`: runs `Effect::RunTurn` and `Effect::ResumeTurn` on a thread's `claude`, the one mapping between adapter events and commands); the daemon's executor (`DaemonExecutor`: threads' worktrees through `oneiric-git`, the rest on `ClaudeExecutor`); reading the followed thread's git status for each connection (`git_status`); the `oneiricd` binary and its graceful shutdown; `TestDaemon` (optionally on a fake `claude`) behind `test-support` | Decide anything itself |
+| `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the Claude provider's executor (`ClaudeExecutor`: runs `Effect::RunTurn` and `Effect::ResumeTurn` on a thread's `claude`, the one mapping between adapter events and commands); the daemon's executor (`DaemonExecutor`: making and removing threads' worktrees through `oneiric-git`, the rest on `ClaudeExecutor`); reading the followed thread's git status for each connection (`git_status`); the `oneiricd` binary and its graceful shutdown; `TestDaemon` (optionally on a fake `claude`) behind `test-support` | Decide anything itself |
 | `oneiric-settings` | The daemon's `settings.json`: reading it as JSONC into `oneiric_protocol::settings::Settings`, a default for whatever it cannot use, and a problem for each; watching it and keeping the last good settings when a change leaves it unusable; writing one setting while keeping the rest of the file (ADR 0006) | Know about the protocol's messages or the engine |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
@@ -36,7 +36,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries; `record-claude`, which records the real Claude Code CLI's protocol into `fixtures/claude-code/` | Be depended on by anything that ships |
 | `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, the status check (where `claude` is and how it was found, its version, the plan or platform `initialize` reports) and its monitor, the daemon's settings for Claude as what starts a `claude` reads them (`ClaudeConfig`), and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, requests held until answered (tool calls, Claude's questions, its plan, which leaves plan mode with `set_permission_mode` once approved), auto-resume told at start and with `apply_flag_settings`, a turn re-run after a restart, and `RunEvent`s, its canonical events); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
-| `oneiric-git` | Git through the user's own `git` binary (ADR 0014): making a thread's worktree on a new branch and copying in what `.worktreeinclude` names; reading a folder's status, its branch, upstream and changed files with line counts (ADR 0015); git's own message when it refuses | Spawn anything but through `oneiric-process`, or know about threads or the engine |
+| `oneiric-git` | Git through the user's own `git` binary (ADR 0014): making a thread's worktree on a new branch and copying in what `.worktreeinclude` names, removing it and its branch; reading a folder's status, its branch, upstream and changed files with line counts (ADR 0015); git's own message when it refuses | Spawn anything but through `oneiric-process`, or know about threads or the engine |
 | `oneiric-process` | Spawning, waiting for and killing processes; agent processes as process trees (piped stdio, a Windows job object or a Unix process group, killed whole on stop or drop); resolving a program on `PATH`, refusing `.cmd`/`.bat` | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater (and the desktop app, for its config directory): the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
@@ -113,7 +113,11 @@ then a copy of what `.worktreeinclude` names. It reports the path or git's
 refusal, and the thread's row shows the worktree being made, ready or
 failed. Messages sent meanwhile wait in the queue; once it is ready every
 turn runs there. The project row remembers whether its last new thread
-asked for one (`docs/adr/0014-thread-worktrees.md`).
+asked for one (`docs/adr/0014-thread-worktrees.md`). Deleting the thread
+(or its project) asks for `Effect::RemoveWorktree`, which the same
+executor runs once any creation has ended: `git worktree remove --force`,
+`git worktree prune` and `git branch -D`, only ever below its worktrees
+folder; it reports nothing. Archiving keeps the worktree.
 
 A thread's git status is observed, not logged
 (`docs/adr/0015-git-status.md`): a connection that follows a thread
@@ -1125,6 +1129,5 @@ seeing and removing the rules "always allow" had Claude save, choosing a
 thread's permission mode from its composer, purging a deleted thread's
 transcript,
 persisted projections, git beyond a thread's worktree and status (commit,
-push, pull requests, diffs, staging; removing a deleted thread's
-worktree), terminals, and
+push, pull requests, diffs, staging), terminals, and
 auto-starting the daemon from the desktop app.

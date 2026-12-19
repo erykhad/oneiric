@@ -304,6 +304,12 @@ impl TestDaemon {
         format!("ws://{}/ws", self.addr)
     }
 
+    /// The folder threads' worktrees go in (`worktrees` in `oneiricd`'s
+    /// state directory).
+    pub fn worktrees(&self) -> &std::path::Path {
+        self.worktrees.path()
+    }
+
     /// The daemon's `settings.json` (absent until a test writes it). The
     /// daemon follows changes to it, as `oneiricd` does.
     pub fn settings_file(&self) -> std::path::PathBuf {

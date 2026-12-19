@@ -816,6 +816,15 @@ enum StoredEffect {
         repo: String,
         branch: String,
     },
+    /// Schema 14.
+    RemoveWorktree {
+        thread_id: u64,
+        repo: String,
+        /// Where it was recorded; absent if it never was.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        branch: String,
+    },
 }
 
 pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error> {
@@ -886,6 +895,17 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
         } => StoredEffect::CreateWorktree {
             thread_id: thread_id.get(),
             repo: repo.as_str().to_owned(),
+            branch: branch.clone(),
+        },
+        Effect::RemoveWorktree {
+            thread_id,
+            repo,
+            path,
+            branch,
+        } => StoredEffect::RemoveWorktree {
+            thread_id: thread_id.get(),
+            repo: repo.as_str().to_owned(),
+            path: path.clone(),
             branch: branch.clone(),
         },
     };
@@ -960,6 +980,17 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
         } => Effect::CreateWorktree {
             thread_id: ThreadId::new(thread_id),
             repo: ProjectRoot::from_stored(repo),
+            branch,
+        },
+        StoredEffect::RemoveWorktree {
+            thread_id,
+            repo,
+            path,
+            branch,
+        } => Effect::RemoveWorktree {
+            thread_id: ThreadId::new(thread_id),
+            repo: ProjectRoot::from_stored(repo),
+            path,
             branch,
         },
     })
@@ -1911,6 +1942,24 @@ mod tests {
                 },
                 r#"{"type":"create_worktree","thread_id":3,"repo":"C:\\work\\app","branch":"oneiric/thread-3"}"#,
             ),
+            (
+                Effect::RemoveWorktree {
+                    thread_id: ThreadId::new(3),
+                    repo: ProjectRoot::from_stored("C:\\work\\app".into()),
+                    path: Some("C:\\wt\\app\\thread-3".into()),
+                    branch: "oneiric/thread-3".into(),
+                },
+                r#"{"type":"remove_worktree","thread_id":3,"repo":"C:\\work\\app","path":"C:\\wt\\app\\thread-3","branch":"oneiric/thread-3"}"#,
+            ),
+            (
+                Effect::RemoveWorktree {
+                    thread_id: ThreadId::new(3),
+                    repo: ProjectRoot::from_stored("C:\\work\\app".into()),
+                    path: None,
+                    branch: "oneiric/thread-3".into(),
+                },
+                r#"{"type":"remove_worktree","thread_id":3,"repo":"C:\\work\\app","branch":"oneiric/thread-3"}"#,
+            ),
         ];
         for (effect, json) in pinned {
             // A new variant fails to compile here: pin its format, and bump
@@ -1922,7 +1971,8 @@ mod tests {
                 | Effect::AnswerApproval { .. }
                 | Effect::StopTurn { .. }
                 | Effect::EndRun { .. }
-                | Effect::CreateWorktree { .. } => {}
+                | Effect::CreateWorktree { .. }
+                | Effect::RemoveWorktree { .. } => {}
             }
             assert_eq!(encode_effect(&effect).unwrap(), json);
             assert_eq!(decode_effect(json).unwrap(), effect);

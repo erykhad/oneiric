@@ -57,8 +57,9 @@ pub use file::{footprint, remove, restore, snapshot};
 /// `worktree_failed` events, the `create_worktree` effect and the turn
 /// effects' optional `worktree`, which a build at 12 cannot read (or would
 /// ignore, running the turn in the project's root); what was stored before
-/// reads as it did.
-pub const SCHEMA_VERSION: u32 = 13;
+/// reads as it did. 14 added removing a deleted thread's worktree: the
+/// `remove_worktree` effect, which a build at 13 cannot read.
+pub const SCHEMA_VERSION: u32 = 14;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

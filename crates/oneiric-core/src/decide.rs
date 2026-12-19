@@ -275,7 +275,7 @@ pub fn decide(
                 events: vec![Event::ThreadDeleted {
                     thread_id: *thread_id,
                 }],
-                effects: end_run(thread).into_iter().collect(),
+                effects: deleted_effects(state, thread).collect(),
             })
         }
         Command::SendMessage { thread_id, text } => send_message(state, *thread_id, text, ctx),
@@ -1070,6 +1070,33 @@ fn end_run(thread: &Thread) -> Option<Effect> {
     })
 }
 
+/// What a deleted thread leaves to do: stop its provider process
+/// ([`end_run`]), then remove its worktree ([`remove_worktree`]).
+fn deleted_effects(state: &State, thread: &Thread) -> impl Iterator<Item = Effect> {
+    end_run(thread)
+        .into_iter()
+        .chain(remove_worktree(state, thread))
+}
+
+/// What removes a deleted thread's worktree and branch, if it has one:
+/// at its recorded folder once ready; while it is being made or after it
+/// failed (perhaps half made), wherever the executor made it. Archiving
+/// keeps it, so an archived thread can come back to it.
+fn remove_worktree(state: &State, thread: &Thread) -> Option<Effect> {
+    let worktree = thread.worktree.as_ref()?;
+    let project = state.projects.get(&thread.project_id?)?;
+    let path = match &worktree.state {
+        WorktreeState::Ready { path } => Some(path.clone()),
+        WorktreeState::Creating | WorktreeState::Failed { .. } => None,
+    };
+    Some(Effect::RemoveWorktree {
+        thread_id: thread.id,
+        repo: project.root.clone(),
+        path,
+        branch: worktree.branch.clone(),
+    })
+}
+
 /// Whether `thread` is hidden: archived, or in an archived project.
 fn hidden(state: &State, thread: &Thread) -> bool {
     thread.archived_at.is_some()
@@ -1165,7 +1192,7 @@ fn delete_project(
             .collect(),
         effects: threads
             .iter()
-            .filter_map(|thread| end_run(thread))
+            .flat_map(|thread| deleted_effects(state, thread))
             .collect(),
     })
 }
@@ -4190,5 +4217,114 @@ mod tests {
             Some(WorkingFolder::Home)
         );
         assert_eq!(projectless.working_folder(ThreadId::new(99)), None);
+    }
+
+    fn remove_worktree(thread: u64, path: Option<&str>) -> Effect {
+        Effect::RemoveWorktree {
+            thread_id: ThreadId::new(thread),
+            repo: ProjectRoot::from_stored(abs("work/app")),
+            path: path.map(str::to_owned),
+            branch: format!("oneiric/thread-{thread}"),
+        }
+    }
+
+    /// Deleting a thread removes its worktree and branch after the
+    /// deletion is committed: the recorded folder once it is ready, the
+    /// folder the executor chose while it is being made (the executor
+    /// waits for it) or after it failed (it may be half made).
+    #[test]
+    fn deleting_a_thread_removes_its_worktree() {
+        let path = abs("state/worktrees/app/thread-2");
+        let ready = applied(thread_in_new_worktree(), &record_worktree(2, &path), 3);
+        assert_eq!(
+            decide(&ready, &delete_thread(2), ctx(4)).unwrap(),
+            Decision {
+                events: vec![Event::ThreadDeleted {
+                    thread_id: ThreadId::new(2)
+                }],
+                effects: vec![remove_worktree(2, Some(&path))],
+            }
+        );
+        assert_eq!(
+            decide(&thread_in_new_worktree(), &delete_thread(2), ctx(3))
+                .unwrap()
+                .effects,
+            [remove_worktree(2, None)]
+        );
+        let failed = applied(
+            thread_in_new_worktree(),
+            &Command::FailWorktree {
+                thread_id: ThreadId::new(2),
+                message: "no".into(),
+            },
+            3,
+        );
+        assert_eq!(
+            decide(&failed, &delete_thread(2), ctx(4)).unwrap().effects,
+            [remove_worktree(2, None)]
+        );
+        // A thread that ran a turn there stops its process first.
+        let ran = applied(ready, &send(2, "hi"), 4);
+        assert_eq!(
+            decide(&ran, &delete_thread(2), ctx(5)).unwrap().effects,
+            [
+                Effect::EndRun {
+                    thread_id: ThreadId::new(2)
+                },
+                remove_worktree(2, Some(&path)),
+            ]
+        );
+    }
+
+    /// Archiving keeps the worktree: an archived thread can come back.
+    #[test]
+    fn archiving_a_thread_keeps_its_worktree() {
+        let path = abs("state/worktrees/app/thread-2");
+        let ready = applied(thread_in_new_worktree(), &record_worktree(2, &path), 3);
+        let archive = Command::ArchiveThread {
+            thread_id: ThreadId::new(2),
+        };
+        assert_eq!(decide(&ready, &archive, ctx(4)).unwrap().effects, []);
+        let project = Command::ArchiveProject {
+            project_id: ProjectId::new(1),
+        };
+        assert_eq!(decide(&ready, &project, ctx(4)).unwrap().effects, []);
+    }
+
+    #[test]
+    fn deleting_a_project_removes_its_threads_worktrees() {
+        let path = abs("state/worktrees/app/thread-2");
+        let state = applied(thread_in_new_worktree(), &record_worktree(2, &path), 3);
+        let state = applied(
+            state,
+            &Command::CreateThread {
+                title: "plain".into(),
+                project_id: Some(ProjectId::new(1)),
+            },
+            3,
+        );
+        assert_eq!(
+            decide(&state, &delete_project(1, &[2, 3]), ctx(4))
+                .unwrap()
+                .effects,
+            [remove_worktree(2, Some(&path))]
+        );
+    }
+
+    /// A removal the daemon stopped during is not asked for again: its
+    /// interruption is refused, as the thread is gone.
+    #[test]
+    fn a_removal_left_unfinished_by_a_restart_is_not_run_again() {
+        let path = abs("state/worktrees/app/thread-2");
+        let ready = applied(thread_in_new_worktree(), &record_worktree(2, &path), 3);
+        let deleted = applied(ready, &delete_thread(2), 4);
+        assert_eq!(
+            decide(
+                &deleted,
+                &remove_worktree(2, Some(&path)).interrupted(),
+                ctx(5)
+            ),
+            Err(DecideError::UnknownThread(ThreadId::new(2)))
+        );
     }
 }

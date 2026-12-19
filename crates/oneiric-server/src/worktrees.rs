@@ -1,19 +1,29 @@
 //! The daemon's executor: [`DaemonExecutor`] runs [`Effect::CreateWorktree`]
-//! itself, through the user's `git` (`oneiric-git`), and hands every other
-//! effect, a thread's turns, to the Claude provider's executor.
+//! and [`Effect::RemoveWorktree`] itself, through the user's `git`
+//! (`oneiric-git`), and hands every other effect, a thread's turns, to the
+//! Claude provider's executor.
 //!
 //! A thread's worktree goes in the daemon's worktrees folder (the state
 //! directory's `worktrees`), outside every repository, at
 //! `<project folder name>/thread-<id>`: thread ids are never used twice,
 //! so two projects whose folders share a name never collide (ADR 0014).
+//! Nothing outside that folder is ever removed.
 
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use oneiric_core::{Command, Effect, ProjectRoot, ThreadId};
 use oneiric_engine::{EffectContext, EffectFuture, Executor, NoExecutor};
 use oneiric_git::Git;
+use tokio::sync::OwnedMutexGuard;
 
 use crate::ClaudeExecutor;
+
+/// Each thread's worktree lock, while one of its worktree effects runs.
+type Busy = Arc<Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>>;
 
 /// Runs the daemon's effects: worktrees here, turns on Claude's executor
 /// (or, with none, reported interrupted, as [`NoExecutor`] does).
@@ -21,13 +31,43 @@ use crate::ClaudeExecutor;
 pub struct DaemonExecutor {
     claude: Option<ClaudeExecutor>,
     worktrees: PathBuf,
+    /// One lock per thread with a worktree effect running, so removing a
+    /// thread's worktree waits for making it to end (a thread deleted
+    /// while its worktree is made).
+    busy: Busy,
 }
 
 impl DaemonExecutor {
     /// An executor that puts threads' worktrees under `worktrees` (an
     /// absolute path) and runs turns on `claude`.
     pub fn new(claude: Option<ClaudeExecutor>, worktrees: PathBuf) -> Self {
-        Self { claude, worktrees }
+        Self {
+            claude,
+            worktrees,
+            busy: Arc::default(),
+        }
+    }
+
+    /// Thread `thread_id`'s worktree lock: taken now if it is free, so
+    /// effects started in commit order hold it in that order, else once
+    /// the effect holding it ends.
+    /// Release it with [`release`] when the effect ends: an effect waiting
+    /// for it holds the lock itself, and a later one makes a new one.
+    fn hold(&self, thread_id: ThreadId) -> impl Future<Output = OwnedMutexGuard<()>> + use<> {
+        let lock = Arc::clone(
+            self.busy
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(thread_id)
+                .or_default(),
+        );
+        let now = Arc::clone(&lock).try_lock_owned();
+        async move {
+            match now {
+                Ok(guard) => guard,
+                Err(_) => lock.lock_owned().await,
+            }
+        }
     }
 
     /// What threads' turns stream as they run (nothing, with no Claude).
@@ -54,11 +94,15 @@ impl Executor for DaemonExecutor {
                 let repo = PathBuf::from(repo.as_str());
                 let branch = branch.clone();
                 let thread_id = *thread_id;
+                let held = self.hold(thread_id);
+                let busy = Arc::clone(&self.busy);
                 Box::pin(async move {
+                    let held = held.await;
                     let made = tokio::task::spawn_blocking(move || {
                         create(&repo, &path, &branch).map(|()| path)
                     })
                     .await;
+                    release(&busy, thread_id, held);
                     Some(match made {
                         Ok(Ok(path)) => Command::RecordWorktree {
                             thread_id,
@@ -72,10 +116,53 @@ impl Executor for DaemonExecutor {
                     })
                 })
             }
+            (
+                Effect::RemoveWorktree {
+                    thread_id,
+                    repo,
+                    path,
+                    branch,
+                },
+                _,
+            ) => {
+                let removal = Removal {
+                    worktrees: self.worktrees.clone(),
+                    repo: PathBuf::from(repo.as_str()),
+                    recorded: path.as_ref().map(PathBuf::from),
+                    path: worktree_path(&self.worktrees, repo, *thread_id),
+                    branch: branch.clone(),
+                };
+                let thread_id = *thread_id;
+                let held = self.hold(thread_id);
+                let busy = Arc::clone(&self.busy);
+                Box::pin(async move {
+                    let held = held.await;
+                    let removed = tokio::task::spawn_blocking(move || removal.run()).await;
+                    match removed {
+                        Ok(Ok(())) => {}
+                        Ok(Err(message)) => {
+                            tracing::warn!(%thread_id, %message, "could not remove a deleted thread's worktree");
+                        }
+                        Err(panicked) => {
+                            tracing::warn!(%thread_id, %panicked, "removing a deleted thread's worktree failed");
+                        }
+                    }
+                    release(&busy, thread_id, held);
+                    None
+                })
+            }
             (_, Some(claude)) => claude.run(effect, ctx),
             (_, None) => NoExecutor.run(effect, ctx),
         }
     }
+}
+
+/// Release thread `thread_id`'s worktree lock `held`, and forget it.
+fn release(busy: &Busy, thread_id: ThreadId, held: OwnedMutexGuard<()>) {
+    drop(held);
+    busy.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&thread_id);
 }
 
 /// Where thread `thread_id`'s worktree of `repo` goes under `worktrees`.
@@ -97,6 +184,93 @@ fn create(repo: &Path, path: &Path, branch: &str) -> Result<(), String> {
     })
 }
 
+/// Removing a deleted thread's worktree and branch.
+struct Removal {
+    /// The daemon's worktrees folder: nothing outside it is removed.
+    worktrees: PathBuf,
+    repo: PathBuf,
+    /// Where it was recorded ready, if it was.
+    recorded: Option<PathBuf>,
+    /// Where this executor makes it, for one never recorded.
+    path: PathBuf,
+    branch: String,
+}
+
+/// How often, and how far apart, a removal is tried: on Windows the
+/// thread's provider process, stopped by the same delete, may still hold
+/// the folder for a moment.
+const ATTEMPTS: u32 = 10;
+const BETWEEN_ATTEMPTS: Duration = Duration::from_millis(300);
+
+impl Removal {
+    /// Remove the worktree, then delete the branch if the worktree was
+    /// made (recorded, or its folder is there): a worktree that failed
+    /// before git made anything may have failed because the branch was
+    /// someone else's. Says what failed, if anything did.
+    fn run(self) -> Result<(), String> {
+        let made = self.recorded.is_some() || self.path.exists();
+        let path = self.recorded.unwrap_or(self.path);
+        if !within(&self.worktrees, &path) {
+            return Err(format!(
+                "{} is not in the worktrees folder {}; it is left as it is",
+                path.display(),
+                self.worktrees.display()
+            ));
+        }
+        let git = Git::find().map_err(|err| err.to_string())?;
+        let mut failed = Vec::new();
+        if let Err(message) = remove_folder(&git, &self.repo, &path) {
+            failed.push(message);
+        }
+        if made && let Err(err) = git.delete_branch(&self.repo, &self.branch) {
+            failed.push(format!("branch {}: {err}", self.branch));
+        }
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(failed.join("; "))
+        }
+    }
+}
+
+/// Remove the worktree at `path` through git, trying again for a while if
+/// it fails while the folder is there. If git cannot (the repository is
+/// gone, or the folder was never registered), the folder, which is the
+/// daemon's own, is deleted by hand.
+fn remove_folder(git: &Git, repo: &Path, path: &Path) -> Result<(), String> {
+    let mut attempt = 1;
+    let refused = loop {
+        match git.remove_worktree(repo, path) {
+            Ok(()) => return Ok(()),
+            Err(err) if !path.exists() || attempt == ATTEMPTS => break err,
+            Err(_) => {
+                attempt += 1;
+                std::thread::sleep(BETWEEN_ATTEMPTS);
+            }
+        }
+    };
+    if !path.exists() {
+        return Err(refused.to_string());
+    }
+    std::fs::remove_dir_all(path)
+        .map_err(|err| format!("{refused}; deleting {} failed too: {err}", path.display()))?;
+    // Now that the folder is gone, git can forget it.
+    git.remove_worktree(repo, path)
+        .map_err(|err| err.to_string())
+}
+
+/// Whether `path` is a worktree's place in `worktrees`: absolute, below a
+/// project's folder there, with no `..` that could lead out of it.
+fn within(worktrees: &Path, path: &Path) -> bool {
+    path.is_absolute()
+        && path.strip_prefix(worktrees).is_ok_and(|inside| {
+            inside.components().count() >= 2
+                && inside
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,5 +286,44 @@ mod tests {
             worktree_path(Path::new("wt"), &root, ThreadId::new(7)),
             Path::new("wt").join("app").join("thread-7")
         );
+    }
+
+    #[test]
+    fn only_a_worktrees_place_in_the_folder_is_removed() {
+        let folder = std::env::temp_dir().join("oneiric-wt");
+        assert!(within(&folder, &folder.join("app").join("thread-2")));
+        assert!(!within(&folder, &folder), "the folder itself");
+        assert!(!within(&folder, &folder.join("app")), "a project's folder");
+        assert!(!within(
+            &folder,
+            &folder.join("app").join("..").join("..").join("elsewhere")
+        ));
+        assert!(!within(
+            &folder,
+            &std::env::temp_dir().join("elsewhere").join("x")
+        ));
+        assert!(!within(
+            Path::new("wt"),
+            &Path::new("wt").join("app").join("t")
+        ));
+    }
+
+    /// A recorded path outside the folder (a log edited by hand, or a
+    /// folder moved) is left alone, and so is its branch.
+    #[test]
+    fn a_removal_outside_the_worktrees_folder_touches_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep.txt"), "mine").unwrap();
+        let removal = Removal {
+            worktrees: folder.path().to_owned(),
+            repo: outside.path().to_owned(),
+            recorded: Some(outside.path().to_owned()),
+            path: folder.path().join("app").join("thread-2"),
+            branch: "main".into(),
+        };
+        let err = removal.run().unwrap_err();
+        assert!(err.contains("not in the worktrees folder"), "{err}");
+        assert!(outside.path().join("keep.txt").exists());
     }
 }

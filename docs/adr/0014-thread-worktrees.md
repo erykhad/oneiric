@@ -71,6 +71,38 @@ research behind the canvas's Git & GitHub page, board 0):
   first turn there, unless the queue is paused or the thread hidden.
   Once it failed, the thread takes no message: it has nowhere to run.
   Every turn of the thread then runs in it (`WorkingFolder::Worktree`).
+- **Deleting a thread removes its worktree and branch; archiving keeps
+  them** (added 2026-12-19). An archived thread can come back, so nothing
+  on disk changes (ADR 0007). Deleting a thread, or its project, commits
+  `ThreadDeleted` and asks, after `Effect::EndRun`, for
+  `Effect::RemoveWorktree` (the repository, the recorded path if the
+  worktree was ready, the branch). The executor runs `git worktree remove
+  --force` then `git worktree prune`, and `git branch -D`. Uncommitted
+  changes and commits only on that branch go with it, unlike ADR 0007's
+  first plan to keep a worktree with changes: the delete confirmation says
+  so instead ("Its worktree and branch … go too, uncommitted changes
+  included"), and archiving is the way to keep them.
+  - **Never outside the worktrees folder.** The path must lie below a
+    project's folder in the daemon's worktrees folder, with no `..`, or
+    nothing is removed. If git cannot remove it (the repository is gone,
+    or the folder was never registered), the folder is deleted by hand;
+    on Windows each is tried for a few seconds, since the thread's
+    `claude`, stopped by the same delete, may still hold it.
+  - **Being made, or failed.** With no recorded path, the executor
+    removes the folder where it makes it. It holds a lock per thread from
+    the moment it starts a worktree effect, in commit order, so a removal
+    asked for while the worktree is being made waits until making it
+    ends, then removes what was made. The branch is deleted only if the
+    worktree was made (recorded, or its folder exists): a creation that
+    failed before git made anything may have failed because a branch of
+    that name was someone else's.
+  - **It reports nothing.** The thread is gone, so there is no row to show
+    a result on: a removal that fails is logged and the delete stands.
+    Interrupted by a stop, it is not run again (its interruption is
+    refused like `EndRun`'s); the engine logs the effect, path included.
+    Re-running it from its interruption was rejected: an executor that
+    cannot run it reports it interrupted too, which would ask for it
+    forever.
 - **The CLI, through `oneiric-process`.** `oneiric-git` resolves `git` on
   `PATH`, runs it without a console window, with no terminal prompt or
   editor, and returns git's message when it refuses.
@@ -95,8 +127,13 @@ research behind the canvas's Git & GitHub page, board 0):
 
 - Schema 13: three events, the effect and the turn effects' optional
   `worktree` are new; a build at 12 refuses the log.
-- Deleting or archiving a thread leaves its worktree and branch on disk
-  for now. ADR 0007's clean-up (remove it, keeping one with changes)
-  becomes an effect of `ThreadDeleted` in a later slice.
+- Schema 14: the `remove_worktree` effect is new; a build at 13 refuses
+  the log.
+- A worktree left behind (a removal that failed, or was interrupted) is
+  found only in the daemon's log; nothing lists or cleans up orphans yet.
+- Deleting a thread loses its worktree's uncommitted work and unmerged
+  commits; the confirmation names the worktree and branch. Saving them
+  (Zed's commits before removal) or keeping a dirty worktree is later
+  work if users want it.
 - Git status, commit and push work on the thread's working folder: its
   worktree, or the project's checkout.

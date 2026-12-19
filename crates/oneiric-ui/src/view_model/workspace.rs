@@ -1360,6 +1360,7 @@ impl WorkspaceModel {
     /// ([`Self::submit_delete`]).
     pub fn delete_prompt(&self, target: Target) -> Option<DeletePrompt> {
         const FINAL: &str = "This cannot be undone.";
+        const UNCOMMITTED: &str = "uncommitted changes included";
         match target {
             Target::Thread(id) => {
                 let thread = self.thread(id)?;
@@ -1369,11 +1370,24 @@ impl WorkspaceModel {
                     .and_then(|project| self.project(project))
                     .map(|project| format!("; the project \u{201c}{}\u{201d} stays", project.name))
                     .unwrap_or_default();
+                // What goes with it: its worktree, if it has one to lose.
+                let worktree = thread
+                    .worktree
+                    .as_ref()
+                    .filter(|_| has_worktree(thread))
+                    .map(|worktree| {
+                        format!(
+                            " Its worktree and branch {} go too, {UNCOMMITTED}.",
+                            worktree.branch
+                        )
+                    })
+                    .unwrap_or_default();
                 Some(DeletePrompt {
                     target,
                     title: "Delete this thread?".into(),
                     body: format!(
-                        "\u{201c}{}\u{201d} and its history will be deleted{stays}. {FINAL}",
+                        "\u{201c}{}\u{201d} and its history will be deleted{stays}.{worktree} \
+                         {FINAL}",
                         thread.title
                     ),
                     confirm: "Delete thread".into(),
@@ -1393,12 +1407,27 @@ impl WorkspaceModel {
                     1 => "and its thread".to_owned(),
                     n => format!("and its {n} threads"),
                 };
+                let in_worktrees = self
+                    .threads
+                    .iter()
+                    .filter(|thread| thread.project_id == Some(id) && has_worktree(thread))
+                    .count();
+                let worktrees = match (thread_ids.len(), in_worktrees) {
+                    (_, 0) => String::new(),
+                    (1, _) => format!(" Its worktree and branch go too, {UNCOMMITTED}."),
+                    (_, 1) => {
+                        format!(" One thread\u{2019}s worktree and branch go too, {UNCOMMITTED}.")
+                    }
+                    (_, n) => format!(
+                        " {n} threads\u{2019} worktrees and branches go too, {UNCOMMITTED}."
+                    ),
+                };
                 Some(DeletePrompt {
                     target,
                     title: "Delete this project?".into(),
                     body: format!(
-                        "\u{201c}{}\u{201d} {threads} will be deleted. The folder {} stays as \
-                         it is. {FINAL}",
+                        "\u{201c}{}\u{201d} {threads} will be deleted.{worktrees} The folder {} \
+                         stays as it is. {FINAL}",
                         project.name, project.root
                     ),
                     confirm: "Delete project".into(),
@@ -1834,6 +1863,14 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
     }
 }
 
+/// Whether deleting `thread` removes a worktree of its own: one ready or
+/// still being made. One that failed left nothing to lose.
+fn has_worktree(thread: &ThreadRow) -> bool {
+    thread
+        .worktree
+        .as_ref()
+        .is_some_and(|worktree| !matches!(worktree.status, WireWorktreeStatus::Failed { .. }))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4202,6 +4239,84 @@ mod tests {
              C:\\work\\the-zed stays as it is. This cannot be undone."
         );
         assert_eq!(model.delete_prompt(Target::Thread(ThreadId::new(9))), None);
+    }
+
+    /// A thread with a worktree says its worktree and branch go too, with
+    /// whatever was not committed there; so does a project with such
+    /// threads. A worktree that failed has nothing to lose.
+    #[test]
+    fn a_delete_says_a_worktree_and_its_changes_go_with_the_thread() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        let with = |id, status| {
+            archived(thread(id, Some(1), "Fix login"), |t| {
+                t.archived_at_ms = None;
+                t.worktree = Some(Box::new(WireWorktree {
+                    branch: format!("oneiric/thread-{id}"),
+                    status,
+                }));
+            })
+        };
+        model.upsert_thread(&with(
+            4,
+            WireWorktreeStatus::Ready {
+                path: "C:\\wt\\oneiric\\thread-4".into(),
+            },
+        ));
+        assert_eq!(
+            model
+                .delete_prompt(Target::Thread(ThreadId::new(4)))
+                .unwrap()
+                .body,
+            "\u{201c}Fix login\u{201d} and its history will be deleted; the project \
+             \u{201c}oneiric\u{201d} stays. Its worktree and branch oneiric/thread-4 go \
+             too, uncommitted changes included. This cannot be undone."
+        );
+        assert_eq!(
+            model
+                .delete_prompt(Target::Project(ProjectId::new(1)))
+                .unwrap()
+                .body,
+            "\u{201c}oneiric\u{201d} and its 2 threads will be deleted. One thread\u{2019}s \
+             worktree and branch go too, uncommitted changes included. The folder \
+             C:\\work\\oneiric stays as it is. This cannot be undone."
+        );
+        model.upsert_thread(&with(1, WireWorktreeStatus::Creating));
+        assert!(
+            model
+                .delete_prompt(Target::Project(ProjectId::new(1)))
+                .unwrap()
+                .body
+                .contains(" 2 threads\u{2019} worktrees and branches go too,")
+        );
+        model.upsert_thread(&with(
+            4,
+            WireWorktreeStatus::Failed {
+                message: "fatal".into(),
+            },
+        ));
+        assert_eq!(
+            model
+                .delete_prompt(Target::Thread(ThreadId::new(4)))
+                .unwrap()
+                .body,
+            "\u{201c}Fix login\u{201d} and its history will be deleted; the project \
+             \u{201c}oneiric\u{201d} stays. This cannot be undone."
+        );
+        let mut alone = WorkspaceModel::fixture_with_projects();
+        alone.upsert_thread(&archived(thread(2, Some(2), "Only"), |t| {
+            t.archived_at_ms = None;
+            t.worktree = Some(Box::new(WireWorktree {
+                branch: "oneiric/thread-2".into(),
+                status: WireWorktreeStatus::Creating,
+            }));
+        }));
+        assert!(
+            alone
+                .delete_prompt(Target::Project(ProjectId::new(2)))
+                .unwrap()
+                .body
+                .contains("and its thread will be deleted. Its worktree and branch go too,")
+        );
     }
 
     #[test]
