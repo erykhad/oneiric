@@ -49,6 +49,7 @@ async fn the_driver_types_like_a_keyboard_against_the_daemon(cx: &mut TestAppCon
             queue: Vec::new(),
             queue_paused: false,
             approvals: Vec::new(),
+            auto_resume: None,
         }]
     );
 }

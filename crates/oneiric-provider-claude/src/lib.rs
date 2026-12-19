@@ -78,9 +78,9 @@ pub use monitor::{
 pub use oneiric_process::Stopped;
 pub use probe::{ProbeError, UsageProbe, probe_usage};
 pub use run::{
-    ApprovalAnswer, DENIED_MESSAGE, Launch, Launcher, Outcome, QUESTIONS_NOT_BUILT, Run, RunEvent,
-    RunOptions, StartError, ToolApproval, TurnEnd, TurnUsage, USAGE_LIMIT_ERROR_PREFIXES,
-    UsersClaude,
+    AUTO_CONTINUE_SETTING, ApprovalAnswer, DENIED_MESSAGE, Launch, Launcher, Outcome,
+    QUESTIONS_NOT_BUILT, RESUME_INTERRUPTED_TURN, Run, RunEvent, RunOptions, StartError,
+    ToolApproval, TurnEnd, TurnUsage, USAGE_LIMIT_ERROR_PREFIXES, UsersClaude,
 };
 pub use semver::Version;
 pub use session::{

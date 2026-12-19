@@ -41,7 +41,7 @@ mod turn;
 
 pub use approval::{ApprovalDecision, ApprovalOutcome, ApprovalRequest, PendingApproval};
 pub use command::Command;
-pub use decide::{DecideContext, DecideError, Decision, decide};
+pub use decide::{DecideContext, DecideError, Decision, RESUME_WITHIN_MS, decide};
 pub use effect::Effect;
 pub use event::{Event, Subject};
 pub use ids::{ProjectId, ThreadId, Timestamp};

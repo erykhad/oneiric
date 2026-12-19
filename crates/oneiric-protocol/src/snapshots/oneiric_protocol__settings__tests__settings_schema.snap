@@ -48,6 +48,13 @@ expression: json_schema()
     },
     "ClaudeSettings": {
       "properties": {
+        "autoResume": {
+          "default": true,
+          "description": "When your plan's usage limit stops a turn, Claude waits for the\nlimit to reset and goes on by itself. Off, the turn stops at the\nlimit and you send a message to go on. A thread can choose for\nitself.",
+          "title": "Auto-resume after usage limit",
+          "type": "boolean",
+          "x-oneiric-scope": "user"
+        },
         "model": {
           "default": null,
           "description": "The model new threads start with, by the name claude gives it\n(opus, sonnet). Unset, claude picks its own default (your own Claude\nsettings may choose it). Applies the next time a thread's claude\nstarts.",
@@ -108,6 +115,7 @@ expression: json_schema()
         "claude": {
           "$ref": "#/$defs/ClaudeSettings",
           "default": {
+            "autoResume": true,
             "model": null,
             "path": null,
             "permissionMode": "default"
@@ -132,6 +140,7 @@ expression: json_schema()
       "$ref": "#/$defs/ProvidersSettings",
       "default": {
         "claude": {
+          "autoResume": true,
           "model": null,
           "path": null,
           "permissionMode": "default"

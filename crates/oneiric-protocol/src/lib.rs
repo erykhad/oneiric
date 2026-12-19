@@ -390,6 +390,15 @@ pub enum WireCommand {
     ClearQueue {
         thread_id: ThreadId,
     },
+    /// Choose whether the thread's turns wait out a plan's usage limit and
+    /// go on by themselves once it resets: `true`, `false`, or `null` to
+    /// follow the user's setting (`providers.claude.autoResume`). Applies
+    /// at once, to a turn waiting now too: turned off, that turn stops
+    /// waiting and ends usage-limited.
+    SetAutoResume {
+        thread_id: ThreadId,
+        auto_resume: Option<bool>,
+    },
 }
 
 /// The answer to an approval.
@@ -492,6 +501,11 @@ pub struct WireThread {
     /// false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queue_paused: bool,
+    /// Whether a turn a plan's usage limit stops waits for the reset and
+    /// goes on by itself: the thread's own choice. Left out while the
+    /// thread follows the user's setting (`providers.claude.autoResume`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_resume: Option<bool>,
 }
 
 /// A tool call the agent asks to run, waiting for the user's answer, in
@@ -629,6 +643,7 @@ mod tests {
             status,
             queue: Vec::new(),
             queue_paused: false,
+            auto_resume: None,
             approvals: Vec::new(),
         };
         let running = thread(WireThreadStatus::Running);
@@ -684,6 +699,7 @@ mod tests {
             }],
             queue: Vec::new(),
             queue_paused: false,
+            auto_resume: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"needs_approval"},"approvals":[{"request_id":"r1","tool":"Bash","subject":"cargo test","requested_at_ms":5}]}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
@@ -712,6 +728,7 @@ mod tests {
                 },
             ],
             queue_paused: true,
+            auto_resume: None,
             approvals: Vec::new(),
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"},"queue":[{"message_id":1,"text":"a","sending":true},{"message_id":2,"text":"b"}],"queue_paused":true}"#;
@@ -723,6 +740,27 @@ mod tests {
         };
         let json = r#"{"type":"send_queued_message_now","thread_id":7,"message_id":2}"#;
         assert_eq!(serde_json::to_string(&command).unwrap(), json);
+    }
+
+    #[test]
+    fn set_auto_resume_wire_format() {
+        for (auto_resume, json) in [
+            (
+                Some(false),
+                r#"{"type":"set_auto_resume","thread_id":7,"auto_resume":false}"#,
+            ),
+            (
+                None,
+                r#"{"type":"set_auto_resume","thread_id":7,"auto_resume":null}"#,
+            ),
+        ] {
+            let command = WireCommand::SetAutoResume {
+                thread_id: ThreadId::new(7),
+                auto_resume,
+            };
+            assert_eq!(serde_json::to_string(&command).unwrap(), json);
+            assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+        }
     }
 
     #[test]
@@ -760,6 +798,7 @@ mod tests {
             status: WireThreadStatus::Idle,
             queue: Vec::new(),
             queue_paused: false,
+            auto_resume: None,
             approvals: Vec::new(),
         };
         let json =

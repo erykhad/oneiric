@@ -57,6 +57,10 @@ pub struct Thread {
     /// The provider session its next provider process resumes, once one
     /// is known.
     pub provider_session: Option<String>,
+    /// Whether a turn a plan's usage limit stops waits for the reset and
+    /// goes on: the thread's own choice, or `None` to follow the user's
+    /// setting, which the core does not know.
+    pub auto_resume: Option<bool>,
 }
 
 impl Thread {
@@ -133,12 +137,21 @@ impl State {
                         queued: 0,
                         queue_paused: false,
                         provider_session: None,
+                        auto_resume: None,
                     },
                 );
             }
             Event::ThreadRenamed { thread_id, title } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.title.clone_from(title);
+                }
+            }
+            Event::AutoResumeSet {
+                thread_id,
+                auto_resume,
+            } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.auto_resume = *auto_resume;
                 }
             }
             Event::ProjectArchived {

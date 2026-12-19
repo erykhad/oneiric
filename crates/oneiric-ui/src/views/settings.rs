@@ -15,7 +15,8 @@ use gpui::{
     Subscription, Window, WindowControlArea, actions, div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{Icon, Sizable as _};
+use gpui_component::switch::Switch;
+use gpui_component::{Disableable as _, Icon, Sizable as _};
 
 use crate::components::{AgentMark, TRAFFIC_LIGHTS, WindowCaptions};
 use crate::elements::{Accessible as _, Tag, selector};
@@ -145,6 +146,16 @@ impl SettingsView {
     pub fn select(&mut self, id: SectionId, window: &mut Window, cx: &mut Context<Self>) {
         self.section = id;
         self.set_query("", window, cx);
+    }
+
+    fn set_switch(&mut self, key: &str, on: bool, cx: &mut Context<Self>) {
+        let change = self.model.update(cx, |model, cx| {
+            cx.notify();
+            model.set_switch(key, on)
+        });
+        if let Some(change) = change {
+            cx.emit(SettingsEvent::Change(change));
+        }
     }
 
     fn choose(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
@@ -482,6 +493,10 @@ impl SettingsView {
                 Some(self.path(&row.key, value, row.enabled, colors, cx)),
                 None,
             ),
+            RowControl::Switch(on) => (
+                Some(self.switch(&row.key, &row.title, *on, row.enabled, cx)),
+                None,
+            ),
             RowControl::Note(text) => (
                 Some(
                     div()
@@ -676,6 +691,31 @@ impl SettingsView {
             .grid_cols(THEME_COLUMNS)
             .gap_3()
             .children(cards)
+            .into_any_element()
+    }
+
+    /// An on/off setting's control: gpui-component's switch, off and
+    /// disabled until the daemon's settings are in.
+    fn switch(
+        &self,
+        key: &str,
+        title: &str,
+        on: Option<bool>,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selector = selector::settings_switch(key);
+        let key = key.to_owned();
+        div()
+            .child(
+                Switch::new(SharedString::from(selector.clone()))
+                    .checked(on.unwrap_or(false))
+                    .disabled(!enabled || on.is_none())
+                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                        this.set_switch(&key, *checked, cx);
+                    })),
+            )
+            .tagged(Tag::new(selector, Role::Switch, title.to_owned()))
             .into_any_element()
     }
 

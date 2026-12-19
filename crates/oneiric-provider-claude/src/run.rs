@@ -74,6 +74,17 @@ pub const USAGE_LIMIT_ERROR_PREFIXES: [&str; 12] = [
     "Your seat type doesn't include extra usage",
 ];
 
+/// Claude's own setting for waiting out a plan's usage limit inside the
+/// turn and going on once it resets (`autoContinueAtUsageLimit` in
+/// `@anthropic-ai/claude-agent-sdk` 0.3.352's `Settings`): passed in the
+/// `--settings` object at start, and with `apply_flag_settings` after.
+pub const AUTO_CONTINUE_SETTING: &str = "autoContinueAtUsageLimit";
+
+/// The variable that has a resumed `claude` re-run its session's
+/// interrupted turn by itself (`resume_reason: "interrupted_turn"` on what
+/// it then sends).
+pub const RESUME_INTERRUPTED_TURN: &str = "CLAUDE_CODE_RESUME_INTERRUPTED_TURN";
+
 /// How to start a thread's `claude`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RunOptions {
@@ -82,9 +93,17 @@ pub struct RunOptions {
     pub cwd: Option<PathBuf>,
     /// The provider session to resume (`--resume`), if the thread has one.
     pub resume: Option<String>,
-    /// Passed as the one `--settings` JSON object (a later slice adds
-    /// `autoContinueAtUsageLimit` here). Empty is fine.
+    /// Passed as the one `--settings` JSON object, with
+    /// [`AUTO_CONTINUE_SETTING`] added from `auto_resume`. Empty is fine.
     pub settings: Map<String, Value>,
+    /// Whether a turn a plan's usage limit stops waits for the reset and
+    /// goes on (Claude's own wait); `None` leaves it to `claude`.
+    pub auto_resume: Option<bool>,
+    /// Re-run the session's interrupted turn by itself
+    /// ([`RESUME_INTERRUPTED_TURN`]): the turn was waiting for a usage
+    /// limit when the last `claude` for it ended (with the daemon). Only
+    /// with `resume`.
+    pub resume_interrupted_turn: bool,
     /// The model to start with (`--model`); `None`: `claude`'s own
     /// default.
     pub model: Option<String>,
@@ -106,7 +125,11 @@ impl RunOptions {
         ]
         .map(OsString::from)
         .into();
-        args.push(Value::Object(self.settings.clone()).to_string().into());
+        let mut settings = self.settings.clone();
+        if let Some(on) = self.auto_resume {
+            settings.insert(AUTO_CONTINUE_SETTING.to_owned(), Value::Bool(on));
+        }
+        args.push(Value::Object(settings).to_string().into());
         if let Some(model) = &self.model {
             args.push("--model".into());
             args.push(model.into());
@@ -119,6 +142,15 @@ impl RunOptions {
             args.push(session.into());
         }
         args
+    }
+
+    /// The variables set for this run on top of the adapter's own.
+    pub fn env(&self) -> Vec<(OsString, OsString)> {
+        if self.resume_interrupted_turn {
+            vec![(RESUME_INTERRUPTED_TURN.into(), "1".into())]
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -239,6 +271,10 @@ pub(crate) struct Tracker {
     turn: TurnSoFar,
     /// [`Run::interrupt`] was asked during this turn.
     interrupted: bool,
+    /// The turn was interrupted because it waited for a usage limit and
+    /// auto-resume went off: it ends usage-limited, as it would have had
+    /// `claude` not waited.
+    stopped_waiting: bool,
     /// The tool approvals waiting for an answer: each request's input,
     /// sent back when it is allowed.
     pending: HashMap<String, Value>,
@@ -432,15 +468,42 @@ impl Tracker {
         self.interrupted = true;
     }
 
+    /// Whether the turn waits for a usage limit to reset.
+    pub(crate) fn waiting(&self) -> bool {
+        self.turn.waiting
+    }
+
+    /// The turn this `claude` re-runs (it was reopened for it) was
+    /// waiting for a usage limit: it still is until its first reply.
+    pub(crate) fn resuming_wait(&mut self) {
+        self.turn.waiting = true;
+    }
+
+    /// If the turn waits for a usage limit, it is being interrupted for
+    /// it: it ends usage-limited. Whether it was waiting.
+    pub(crate) fn stop_waiting(&mut self) -> bool {
+        if !self.turn.waiting {
+            return false;
+        }
+        self.interrupted = true;
+        self.stopped_waiting = true;
+        true
+    }
+
     /// End the current turn, from what it showed.
     fn end_turn(&mut self) -> RunEvent {
         let turn = std::mem::take(&mut self.turn);
         let interrupted = std::mem::take(&mut self.interrupted);
+        let stopped_waiting = std::mem::take(&mut self.stopped_waiting);
         // Nobody can answer them now: claude has gone on without them.
         self.pending.clear();
         self.in_turn = false;
         let (is_error, reply, subtype) = turn.result.unwrap_or((true, None, None));
-        let outcome = if interrupted {
+        let outcome = if stopped_waiting {
+            Outcome::UsageLimited {
+                resets_at: turn.resets_at,
+            }
+        } else if interrupted {
             Outcome::Interrupted
         } else if is_error && turn.usage_limit_reached {
             Outcome::UsageLimited {
@@ -569,11 +632,25 @@ impl Run {
             &SessionOptions {
                 cwd,
                 args: options.args(),
-                env: Vec::new(),
+                env: options.env(),
             },
         )
         .await?;
-        Self::begin(session, options.permission_mode).await
+        Self::begin_with(session, options).await
+    }
+
+    /// [`Run::begin`] with what `options` say of the turn to come: a turn
+    /// re-run after the daemon stopped while it waited for a usage limit
+    /// still waits until its first reply.
+    pub(crate) async fn begin_with(
+        session: Session,
+        options: &RunOptions,
+    ) -> Result<Self, StartError> {
+        let mut run = Self::begin(session, options.permission_mode).await?;
+        if options.resume_interrupted_turn {
+            run.tracker.resuming_wait();
+        }
+        Ok(run)
     }
 
     /// `initialize`, then set the permission mode, before any turn. A mode
@@ -665,6 +742,38 @@ impl Run {
             .request(json!({"subtype": "interrupt"}))
             .await
             .map(|_| ())
+    }
+
+    /// Whether the turn waits for a usage limit to reset (Claude's own
+    /// wait, with auto-resume on).
+    pub fn waiting_for_usage_limit(&self) -> bool {
+        self.tracker.waiting()
+    }
+
+    /// Tell `claude` whether to wait out a usage limit and go on
+    /// (`apply_flag_settings` with [`AUTO_CONTINUE_SETTING`]). Turned off
+    /// while the turn waits, the turn is interrupted too and ends
+    /// [`Outcome::UsageLimited`], as it would have had `claude` not
+    /// waited; keep reading [`Run::next_event`] for it. Whether `claude`
+    /// takes the setting mid-wait is not known (no recording has it), so
+    /// the interrupt is sent even if it refuses; the first error is
+    /// returned.
+    pub async fn set_auto_resume(&mut self, on: bool) -> Result<(), ControlError> {
+        let applied = self
+            .session
+            .request(json!({"subtype": "apply_flag_settings",
+                            "settings": {AUTO_CONTINUE_SETTING: on}}))
+            .await
+            .map(|_| ());
+        if !on && self.tracker.stop_waiting() {
+            let interrupted = self
+                .session
+                .request(json!({"subtype": "interrupt"}))
+                .await
+                .map(|_| ());
+            return applied.and(interrupted);
+        }
+        applied
     }
 
     /// The last lines `claude` wrote to stderr.
@@ -1232,6 +1341,206 @@ mod tests {
         let fresh = RunOptions::default().args();
         assert_eq!(fresh.len(), 5);
         assert_eq!(fresh[4], "{}");
+    }
+
+    #[test]
+    fn auto_resume_goes_in_the_one_settings_object() {
+        let mut settings = Map::new();
+        settings.insert("other".into(), json!(1));
+        let options = RunOptions {
+            settings,
+            auto_resume: Some(false),
+            ..RunOptions::default()
+        };
+        let args: Vec<String> = options
+            .args()
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args.iter().filter(|a| *a == "--settings").count(), 1);
+        let at = args.iter().position(|a| a == "--settings").unwrap();
+        let given: Value = serde_json::from_str(&args[at + 1]).unwrap();
+        assert_eq!(
+            given,
+            json!({"other": 1, "autoContinueAtUsageLimit": false})
+        );
+    }
+
+    #[test]
+    fn only_a_run_resuming_an_interrupted_turn_sets_claudes_variable_for_it() {
+        assert_eq!(RunOptions::default().env(), []);
+        let resuming = RunOptions {
+            resume: Some("s".into()),
+            resume_interrupted_turn: true,
+            ..RunOptions::default()
+        };
+        assert_eq!(
+            resuming.env(),
+            [(
+                OsString::from("CLAUDE_CODE_RESUME_INTERRUPTED_TURN"),
+                OsString::from("1")
+            )]
+        );
+    }
+
+    /// A turn reopened after the daemon stopped while it waited for a
+    /// usage limit was waiting before it began: its first reply ends the
+    /// wait.
+    #[test]
+    fn a_reopened_turn_that_was_waiting_ends_its_wait_at_its_first_reply() {
+        let mut tracker = Tracker::default();
+        tracker.resuming_wait();
+        let (events, _) = track(&mut tracker, &outs("synthetic", "usage-limit-resume", 1));
+        let kinds: Vec<_> = events
+            .iter()
+            .filter(|e| !matches!(e, RunEvent::SessionStarted { .. }))
+            .collect();
+        assert!(
+            matches!(
+                &kinds[..],
+                [
+                    RunEvent::TurnStarted,
+                    RunEvent::UsageLimitCleared,
+                    RunEvent::TurnEnded(TurnEnd {
+                        outcome: Outcome::Completed,
+                        ..
+                    }),
+                    RunEvent::Idle,
+                ]
+            ),
+            "{events:?}"
+        );
+    }
+
+    /// `lines` as `claude`'s messages.
+    fn decoded(lines: &[Value]) -> Vec<Message> {
+        lines
+            .iter()
+            .map(|l| message::decode(&l.to_string()))
+            .collect()
+    }
+
+    fn waiting_lines() -> [Value; 2] {
+        [
+            json!({"type": "system", "subtype": "session_state_changed", "state": "running"}),
+            json!({"type": "system", "subtype": "api_retry", "attempt": 1, "error": "rate_limit",
+                   "usage_limit": {"rate_limit_type": "five_hour", "resets_at": 100}}),
+        ]
+    }
+
+    fn interrupted_lines() -> [Value; 2] {
+        [
+            json!({"type": "result", "subtype": "error_during_execution", "is_error": true}),
+            json!({"type": "system", "subtype": "session_state_changed", "state": "idle"}),
+        ]
+    }
+
+    #[test]
+    fn a_wait_stopped_because_auto_resume_went_off_ends_usage_limited() {
+        let mut tracker = Tracker::default();
+        track(&mut tracker, &decoded(&waiting_lines()));
+        assert!(tracker.waiting());
+        assert!(tracker.stop_waiting());
+        let (events, _) = track(&mut tracker, &decoded(&interrupted_lines()));
+        assert_eq!(
+            ended(&events)[0].outcome,
+            Outcome::UsageLimited {
+                resets_at: Some(100)
+            }
+        );
+        // Nothing waits now: the next turn starts afresh.
+        assert!(!tracker.waiting());
+        assert!(!tracker.stop_waiting());
+    }
+
+    /// Answer the run's two start requests, then send `lines`; returns
+    /// the fake's end, to read what the run writes next.
+    async fn begun_with(lines: &[Value]) -> (Run, crate::transport::Transport) {
+        let (session_end, mut claude) = crate::transport::Transport::pair();
+        let fake = async move {
+            for _ in 0..2 {
+                let line: Value =
+                    serde_json::from_str(&claude.incoming.recv().await.unwrap()).unwrap();
+                let id = line["request_id"].clone();
+                let response = json!({"subtype": "success", "request_id": id, "response": {}});
+                claude
+                    .outgoing
+                    .send(json!({"type": "control_response", "response": response}).to_string())
+                    .unwrap();
+            }
+            claude
+        };
+        let (run, claude) = tokio::join!(
+            Run::begin(Session::over(session_end), PermissionMode::Default),
+            fake
+        );
+        for line in lines {
+            claude.outgoing.send(line.to_string()).unwrap();
+        }
+        (run.unwrap(), claude)
+    }
+
+    /// Answer the next request the run writes, and return it.
+    async fn answer_next(claude: &mut crate::transport::Transport) -> Value {
+        let line: Value = serde_json::from_str(&claude.incoming.recv().await.unwrap()).unwrap();
+        let response =
+            json!({"subtype": "success", "request_id": line["request_id"], "response": {}});
+        claude
+            .outgoing
+            .send(json!({"type": "control_response", "response": response}).to_string())
+            .unwrap();
+        line["request"].clone()
+    }
+
+    #[tokio::test]
+    async fn turning_auto_resume_off_while_waiting_tells_claude_and_stops_the_wait() {
+        let (mut run, mut claude) = begun_with(&waiting_lines()).await;
+        while !matches!(
+            run.next_event().await,
+            Some(RunEvent::WaitingForUsageLimit { .. })
+        ) {}
+        let (set, asked) = tokio::join!(run.set_auto_resume(false), async {
+            let apply = answer_next(&mut claude).await;
+            let interrupt = answer_next(&mut claude).await;
+            (apply, interrupt)
+        });
+        set.unwrap();
+        assert_eq!(
+            asked,
+            (
+                json!({"subtype": "apply_flag_settings",
+                       "settings": {"autoContinueAtUsageLimit": false}}),
+                json!({"subtype": "interrupt"})
+            )
+        );
+        for line in interrupted_lines() {
+            claude.outgoing.send(line.to_string()).unwrap();
+        }
+        let events = until_idle(&mut run).await;
+        assert_eq!(
+            ended(&events)[0].outcome,
+            Outcome::UsageLimited {
+                resets_at: Some(100)
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn turning_auto_resume_on_only_tells_claude() {
+        let (mut run, mut claude) = begun_with(&waiting_lines()).await;
+        while !matches!(
+            run.next_event().await,
+            Some(RunEvent::WaitingForUsageLimit { .. })
+        ) {}
+        let (set, asked) = tokio::join!(run.set_auto_resume(true), answer_next(&mut claude));
+        set.unwrap();
+        assert_eq!(
+            asked,
+            json!({"subtype": "apply_flag_settings",
+                   "settings": {"autoContinueAtUsageLimit": true}})
+        );
+        assert!(run.waiting_for_usage_limit());
+        assert!(claude.incoming.try_recv().is_err());
     }
 
     /// `steps` with the permission mode the run sets after `initialize`

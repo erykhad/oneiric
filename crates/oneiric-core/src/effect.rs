@@ -17,12 +17,37 @@ pub enum Effect {
     /// turn and the next ones it is handed) until it stops: idle for a
     /// while, exited, or the daemon stopping. Whether a process runs is
     /// the executor's to know, not the log's, so one effect covers both.
+    /// A process it starts waits out a plan's usage limit and goes on
+    /// (Claude's own wait) as `auto_resume`, the thread's choice, says, or
+    /// as the user's setting says when it is `None`.
     RunTurn {
         thread_id: ThreadId,
         turn: u64,
         text: String,
         folder: WorkingFolder,
         resume: Option<String>,
+        auto_resume: Option<bool>,
+    },
+    /// Reopen provider session `session` in `folder` to go on with the
+    /// thread's turn number `turn`, which a provider process was running
+    /// (waiting for a usage limit) when it ended with the daemon: the
+    /// provider re-runs the interrupted turn by itself, and this effect
+    /// owns the new process as [`Effect::RunTurn`] does. If a process
+    /// already runs for the thread (asked twice), it changes nothing.
+    ResumeTurn {
+        thread_id: ThreadId,
+        turn: u64,
+        folder: WorkingFolder,
+        session: String,
+        auto_resume: Option<bool>,
+    },
+    /// Tell the thread's provider process, if one runs, that the thread's
+    /// choice of auto-resume is now `auto_resume` (`None`: the user's
+    /// setting). Turned off while a turn waits for a usage limit, the
+    /// turn stops waiting and ends usage-limited.
+    ApplyAutoResume {
+        thread_id: ThreadId,
+        auto_resume: Option<bool>,
     },
     /// Interrupt the thread's turn number `turn`: the executor hands the
     /// request to the effect that owns the thread's provider process, and
@@ -58,7 +83,14 @@ impl Effect {
             // The process it owned (whichever turn it was running by then)
             // is gone, so the thread's running turn ends with it. It is
             // not run again: the next message reopens the session.
-            Self::RunTurn { thread_id, .. } => Command::EndInterruptedTurn {
+            Self::RunTurn { thread_id, .. } | Self::ResumeTurn { thread_id, .. } => {
+                Command::EndInterruptedTurn {
+                    thread_id: *thread_id,
+                }
+            }
+            // The process it was for went with the daemon, as above, and
+            // its own effect's interruption decides what comes next.
+            Self::ApplyAutoResume { thread_id, .. } => Command::EndInterruptedTurn {
                 thread_id: *thread_id,
             },
             // The daemon stopped before the request reached the process,
@@ -93,6 +125,7 @@ mod tests {
             text: "hi".into(),
             folder: WorkingFolder::Home,
             resume: None,
+            auto_resume: None,
         };
         assert_eq!(
             run.interrupted(),
@@ -109,6 +142,19 @@ mod tests {
             thread_id: ThreadId::new(2),
         };
         assert_eq!(end.interrupted(), run.interrupted());
+        let resume = Effect::ResumeTurn {
+            thread_id: ThreadId::new(2),
+            turn: 1,
+            folder: WorkingFolder::Home,
+            session: "s".into(),
+            auto_resume: None,
+        };
+        assert_eq!(resume.interrupted(), run.interrupted());
+        let apply = Effect::ApplyAutoResume {
+            thread_id: ThreadId::new(2),
+            auto_resume: Some(false),
+        };
+        assert_eq!(apply.interrupted(), run.interrupted());
     }
 
     #[test]

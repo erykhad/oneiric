@@ -28,7 +28,7 @@ pub struct Scenario {
 }
 
 /// Every scenario, in the order `record-claude` runs them.
-pub const ALL: [Scenario; 19] = [
+pub const ALL: [Scenario; 20] = [
     Scenario {
         name: "plain-turn",
         run: plain_turn,
@@ -122,6 +122,11 @@ pub const ALL: [Scenario; 19] = [
     Scenario {
         name: "usage-limit-stop",
         run: usage_limit_stop,
+        only_when_named: true,
+    },
+    Scenario {
+        name: "usage-limit-turn-off",
+        run: usage_limit_turn_off,
         only_when_named: true,
     },
 ];
@@ -530,6 +535,51 @@ fn usage_limit_resume(run: &mut Run) -> Result<()> {
         p.finish()
     } else {
         p.kill("the resumed turn had not ended at the cap")
+    }
+}
+
+/// A host turning auto-resume off while a turn waits for the limit: with
+/// the setting on, the turn runs until its first wait (up to
+/// [`RESUME_CAP`]); then `apply_flag_settings` turns the setting off and an
+/// `interrupt` stops the wait (what oneiric does, ADR 0012), and the turn
+/// is recorded until its `result`, or the cap.
+fn usage_limit_turn_off(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &["--settings", AUTO_CONTINUE_ON])?;
+    p.user(LIMIT_PROMPT)?;
+    let waiting = p.watch(RESUME_CAP, |p, line| {
+        if is_tool_request(line) {
+            no_tools(p, line)?;
+        }
+        if line["type"] == "result" {
+            bail!("the turn ended without waiting for a usage limit; {NOT_LIMITED}");
+        }
+        Ok(if is_usage_limit_wait(line) {
+            Step::Done
+        } else {
+            Step::Continue
+        })
+    })?;
+    if !waiting {
+        p.kill("the turn never waited for a usage limit")?;
+        bail!("no wait for a usage limit within the cap; {NOT_LIMITED}");
+    }
+    p.call(json!({"subtype": "apply_flag_settings",
+                  "settings": {"autoContinueAtUsageLimit": false}}))?;
+    p.call(json!({"subtype": "interrupt"}))?;
+    let ended = p.watch(RESUME_CAP, |p, line| {
+        if is_tool_request(line) {
+            no_tools(p, line)?;
+        }
+        Ok(if line["type"] == "result" {
+            Step::Done
+        } else {
+            Step::Continue
+        })
+    })?;
+    if ended {
+        p.finish()
+    } else {
+        p.kill("the interrupted turn had not ended at the cap")
     }
 }
 

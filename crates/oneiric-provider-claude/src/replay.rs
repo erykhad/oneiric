@@ -41,8 +41,26 @@ pub(crate) enum Step {
     In(Value),
     /// The recorder closed `claude`'s input here.
     CloseStdin,
+    /// The recorder killed the process tree here (an `exit` follows).
+    Killed,
+    /// Wait for the host to close its end, as a process the host kills
+    /// does: [`held_at_kill`] puts it where the recorder killed it.
+    Hold,
     /// The process exited here.
     Exit,
+}
+
+/// `steps` with the recorder's kill left to the host: the fake goes on
+/// running (answering requests) until the host closes it, instead of
+/// exiting by itself, as a `claude` a restarting daemon kills does.
+pub(crate) fn held_at_kill(steps: Vec<Step>) -> Vec<Step> {
+    steps
+        .into_iter()
+        .map(|step| match step {
+            Step::Killed => Step::Hold,
+            step => step,
+        })
+        .collect()
 }
 
 /// The steps of process number `process` (0 for the first `spawn`) of
@@ -64,6 +82,13 @@ pub(crate) fn load(version: &str, name: &str, process: usize) -> Vec<Step> {
             Some("in") => steps.push(Step::In(record["line"].clone())),
             Some("note") if record["text"] == "recorder closes stdin" => {
                 steps.push(Step::CloseStdin);
+            }
+            Some("note")
+                if record["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("recorder kills the process tree")) =>
+            {
+                steps.push(Step::Killed);
             }
             Some("exit") => steps.push(Step::Exit),
             _ => {}
@@ -141,7 +166,7 @@ pub(crate) fn play(steps: Vec<Step>) -> (Transport, JoinHandle<Report>) {
                     }
                     report.matched += 1;
                 }
-                Step::CloseStdin | Step::Exit => {}
+                Step::CloseStdin | Step::Killed | Step::Hold | Step::Exit => {}
             }
         }
         report.unreached += steps.filter(|s| matches!(s, Step::In(_))).count();
@@ -184,7 +209,8 @@ pub(crate) fn play_leniently(steps: Vec<Step>) -> (Transport, JoinHandle<Vec<Val
                     }
                     answer_unrecorded(&claude, &line);
                 },
-                Step::CloseStdin => {
+                Step::Killed => {}
+                Step::CloseStdin | Step::Hold => {
                     while let Some(line) = claude.incoming.recv().await {
                         let line: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
                         answer_unrecorded(&claude, &line);

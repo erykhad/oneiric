@@ -119,6 +119,7 @@ pub const SECTIONS: &[SectionDef] = &[
             "providers.claude.path",
             "providers.claude.model",
             "providers.claude.permissionMode",
+            "providers.claude.autoResume",
         ],
     },
     SectionDef {
@@ -316,6 +317,8 @@ pub enum RowControl {
     Theme(Vec<ThemeOption>),
     /// A program's path, chosen with a file dialog.
     Path(PathValue),
+    /// On or off; `None` until the daemon has sent its settings.
+    Switch(Option<bool>),
     /// Nothing to choose from yet: what the setting holds, or why there
     /// is no choice.
     Note(String),
@@ -636,6 +639,11 @@ impl SettingsModel {
                 (Some(_), Some(path)) => PathValue::Set(path.to_owned()),
             }),
             SettingControl::Model => self.model_control(key, value),
+            SettingControl::Switch => RowControl::Switch(
+                self.value_of(key)
+                    .and_then(serde_json::Value::as_bool)
+                    .filter(|_| self.shown.is_some()),
+            ),
             SettingControl::Plain => {
                 note = def
                     .choices
@@ -763,6 +771,16 @@ impl SettingsModel {
         self.write(key, Some(serde_json::Value::String(value.to_owned())))
     }
 
+    /// The change for turning the switch at `key` to `on`; `None` if it
+    /// is already so, or nothing can be sent now.
+    pub fn set_switch(&mut self, key: &str, on: bool) -> Option<SettingsChange> {
+        if self.can_change() && self.value_of(key).and_then(serde_json::Value::as_bool) == Some(on)
+        {
+            return None;
+        }
+        self.write(key, Some(serde_json::Value::Bool(on)))
+    }
+
     /// The change that puts the row at `key` back to its default, with
     /// `current` client preferences in effect; `None` if it is at its
     /// default (for a setting: the file does not set it), or nothing can be
@@ -866,6 +884,10 @@ impl SettingsModel {
                 "providers.claude.permissionMode",
                 claude.permission_mode != defaults.permission_mode,
             ),
+            (
+                "providers.claude.autoResume",
+                claude.auto_resume != defaults.auto_resume,
+            ),
         ];
         settings.providers.claude = claude;
         let status_of = |key: &str, set_in_file: bool| SettingStatus {
@@ -920,7 +942,10 @@ mod tests {
     fn options(row: &Row) -> Vec<ChoiceOption> {
         match row.control.clone() {
             RowControl::Choice(options) => options,
-            RowControl::Theme(_) | RowControl::Path(_) | RowControl::Note(_) => {
+            RowControl::Theme(_)
+            | RowControl::Path(_)
+            | RowControl::Note(_)
+            | RowControl::Switch(_) => {
                 panic!("{} is no choice", row.key)
             }
         }
@@ -929,7 +954,10 @@ mod tests {
     fn themes(row: &Row) -> Vec<ThemeOption> {
         match row.control.clone() {
             RowControl::Theme(options) => options,
-            RowControl::Choice(_) | RowControl::Path(_) | RowControl::Note(_) => {
+            RowControl::Choice(_)
+            | RowControl::Path(_)
+            | RowControl::Note(_)
+            | RowControl::Switch(_) => {
                 panic!("{} is no theme", row.key)
             }
         }
@@ -1406,7 +1434,7 @@ mod tests {
         let page = page(&model, SectionId::default(), "");
         assert_eq!(page.title, "Providers");
         assert_eq!(headlines(&page), ["Ready · Claude Pro"]);
-        assert_eq!(page.rows.len(), 3);
+        assert_eq!(page.rows.len(), 4);
     }
 
     #[test]
@@ -1537,15 +1565,51 @@ mod tests {
         claude(checking, plan)
     }
 
+    const CLAUDE_AUTO_RESUME: &str = "providers.claude.autoResume";
+
     #[test]
-    fn the_providers_section_holds_claudes_path_model_and_mode() {
+    fn the_providers_section_holds_claudes_path_model_mode_and_auto_resume() {
         let model = with_claude(ClaudeSettings::default());
         let keys: Vec<String> = page(&model, SectionId::Providers, "")
             .rows
             .into_iter()
             .map(|row| row.key)
             .collect();
-        assert_eq!(keys, [CLAUDE_PATH, CLAUDE_MODEL, CLAUDE_MODE]);
+        assert_eq!(
+            keys,
+            [CLAUDE_PATH, CLAUDE_MODEL, CLAUDE_MODE, CLAUDE_AUTO_RESUME]
+        );
+    }
+
+    #[test]
+    fn auto_resume_is_a_switch_on_by_default() {
+        let row = row_at(&with_claude(ClaudeSettings::default()), CLAUDE_AUTO_RESUME);
+        assert_eq!(row.title, "Auto-resume after usage limit");
+        assert_eq!(row.control, RowControl::Switch(Some(true)));
+        assert!(!row.modified);
+        let off = with_claude(ClaudeSettings {
+            auto_resume: false,
+            ..ClaudeSettings::default()
+        });
+        let row = row_at(&off, CLAUDE_AUTO_RESUME);
+        assert_eq!(row.control, RowControl::Switch(Some(false)));
+        assert!(row.modified);
+        // Before the daemon's settings arrive, nothing is known.
+        let unknown = SettingsModel::default();
+        let row = unknown.row(CLAUDE_AUTO_RESUME, None, ClientPreferences::default());
+        assert_eq!(row.unwrap().control, RowControl::Switch(None));
+    }
+
+    #[test]
+    fn a_switch_writes_the_value_it_is_turned_to() {
+        let mut model = with_claude(ClaudeSettings::default());
+        assert_eq!(model.set_switch(CLAUDE_AUTO_RESUME, true), None);
+        let Some(SettingsChange::Write { write, .. }) = model.set_switch(CLAUDE_AUTO_RESUME, false)
+        else {
+            panic!("expected a write");
+        };
+        assert_eq!(write.key, CLAUDE_AUTO_RESUME);
+        assert_eq!(write.value, Some(serde_json::Value::Bool(false)));
     }
 
     #[test]

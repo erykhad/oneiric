@@ -193,6 +193,11 @@ pub mod selector {
         format!("settings-choice-{key}-{value}")
     }
 
+    /// The switch of the on/off setting at dotted `key`.
+    pub fn settings_switch(key: &str) -> String {
+        format!("settings-switch-{key}")
+    }
+
     /// A section in the settings window's sidebar.
     pub fn settings_section(id: &str) -> String {
         format!("settings-section-{id}")

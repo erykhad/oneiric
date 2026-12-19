@@ -45,6 +45,7 @@ fn clicking_new_thread_creates_the_thread_in_the_daemon(cx: &mut TestAppContext)
             queue: Vec::new(),
             queue_paused: false,
             approvals: Vec::new(),
+            auto_resume: None,
         }]
     );
 }

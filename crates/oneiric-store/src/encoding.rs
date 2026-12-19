@@ -83,6 +83,11 @@ enum Stored {
         /// Milliseconds since the Unix epoch.
         started_at: u64,
     },
+    AutoResumeSet {
+        thread_id: u64,
+        /// `null`: the thread follows the user's setting.
+        auto_resume: Option<bool>,
+    },
     ProviderSessionStarted {
         thread_id: u64,
         session_id: String,
@@ -372,6 +377,13 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             text: text.clone(),
             started_at: started_at.as_millis(),
         },
+        Event::AutoResumeSet {
+            thread_id,
+            auto_resume,
+        } => Stored::AutoResumeSet {
+            thread_id: thread_id.get(),
+            auto_resume: *auto_resume,
+        },
         Event::ProviderSessionStarted {
             thread_id,
             session_id,
@@ -571,6 +583,13 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             text,
             started_at: Timestamp::from_millis(started_at),
         },
+        Stored::AutoResumeSet {
+            thread_id,
+            auto_resume,
+        } => Event::AutoResumeSet {
+            thread_id: ThreadId::new(thread_id),
+            auto_resume,
+        },
         Stored::ProviderSessionStarted {
             thread_id,
             session_id,
@@ -718,6 +737,24 @@ enum StoredEffect {
         project_root: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume: Option<String>,
+        /// The thread's own auto-resume; absent: it follows the setting
+        /// (and in every row written before auto-resume existed).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_resume: Option<bool>,
+    },
+    ResumeTurn {
+        thread_id: u64,
+        turn: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_root: Option<String>,
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_resume: Option<bool>,
+    },
+    ApplyAutoResume {
+        thread_id: u64,
+        /// `null`: the thread follows the user's setting.
+        auto_resume: Option<bool>,
     },
     AnswerApproval {
         thread_id: u64,
@@ -742,15 +779,34 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             text,
             folder,
             resume,
+            auto_resume,
         } => StoredEffect::RunTurn {
             thread_id: thread_id.get(),
             turn: *turn,
             text: text.clone(),
-            project_root: match folder {
-                WorkingFolder::Project(root) => Some(root.as_str().to_owned()),
-                WorkingFolder::Home => None,
-            },
+            project_root: stored_root(folder),
             resume: resume.clone(),
+            auto_resume: *auto_resume,
+        },
+        Effect::ResumeTurn {
+            thread_id,
+            turn,
+            folder,
+            session,
+            auto_resume,
+        } => StoredEffect::ResumeTurn {
+            thread_id: thread_id.get(),
+            turn: *turn,
+            project_root: stored_root(folder),
+            session: session.clone(),
+            auto_resume: *auto_resume,
+        },
+        Effect::ApplyAutoResume {
+            thread_id,
+            auto_resume,
+        } => StoredEffect::ApplyAutoResume {
+            thread_id: thread_id.get(),
+            auto_resume: *auto_resume,
         },
         Effect::AnswerApproval {
             thread_id,
@@ -782,14 +838,34 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             text,
             project_root,
             resume,
+            auto_resume,
         } => Effect::RunTurn {
             thread_id: ThreadId::new(thread_id),
             turn,
             text,
-            folder: project_root.map_or(WorkingFolder::Home, |root| {
-                WorkingFolder::Project(ProjectRoot::from_stored(root))
-            }),
+            folder: folder_of(project_root),
             resume,
+            auto_resume,
+        },
+        StoredEffect::ResumeTurn {
+            thread_id,
+            turn,
+            project_root,
+            session,
+            auto_resume,
+        } => Effect::ResumeTurn {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+            folder: folder_of(project_root),
+            session,
+            auto_resume,
+        },
+        StoredEffect::ApplyAutoResume {
+            thread_id,
+            auto_resume,
+        } => Effect::ApplyAutoResume {
+            thread_id: ThreadId::new(thread_id),
+            auto_resume,
         },
         StoredEffect::AnswerApproval {
             thread_id,
@@ -809,6 +885,21 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
         StoredEffect::EndRun { thread_id } => Effect::EndRun {
             thread_id: ThreadId::new(thread_id),
         },
+    })
+}
+
+/// A working folder as an effect stores it: the project's root, or
+/// nothing for the home folder.
+fn stored_root(folder: &WorkingFolder) -> Option<String> {
+    match folder {
+        WorkingFolder::Project(root) => Some(root.as_str().to_owned()),
+        WorkingFolder::Home => None,
+    }
+}
+
+fn folder_of(project_root: Option<String>) -> WorkingFolder {
+    project_root.map_or(WorkingFolder::Home, |root| {
+        WorkingFolder::Project(ProjectRoot::from_stored(root))
     })
 }
 
@@ -927,6 +1018,20 @@ mod tests {
                     session_id: "0f8c".into(),
                 },
                 r#"{"type":"provider_session_started","thread_id":3,"session_id":"0f8c"}"#,
+            ),
+            (
+                Event::AutoResumeSet {
+                    thread_id: ThreadId::new(3),
+                    auto_resume: Some(false),
+                },
+                r#"{"type":"auto_resume_set","thread_id":3,"auto_resume":false}"#,
+            ),
+            (
+                Event::AutoResumeSet {
+                    thread_id: ThreadId::new(3),
+                    auto_resume: None,
+                },
+                r#"{"type":"auto_resume_set","thread_id":3,"auto_resume":null}"#,
             ),
             (
                 Event::UsageLimitWaitStarted {
@@ -1244,6 +1349,7 @@ mod tests {
                 | Event::ThreadDeleted { .. }
                 | Event::TurnStarted { .. }
                 | Event::ProviderSessionStarted { .. }
+                | Event::AutoResumeSet { .. }
                 | Event::UsageLimitWaitStarted { .. }
                 | Event::UsageLimitWaitEnded { .. }
                 | Event::ApprovalRequested { .. }
@@ -1260,7 +1366,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 40);
+        assert_eq!(pinned().len(), 42);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as
@@ -1278,6 +1384,7 @@ mod tests {
                         "C:\\work\\app".into(),
                     )),
                     resume: Some("0f8c".into()),
+                    auto_resume: None,
                 },
                 r#"{"type":"run_turn","thread_id":3,"turn":2,"text":"Reply with: hello","project_root":"C:\\work\\app","resume":"0f8c"}"#,
             ),
@@ -1288,8 +1395,56 @@ mod tests {
                     text: "hi".into(),
                     folder: WorkingFolder::Home,
                     resume: None,
+                    auto_resume: None,
                 },
                 r#"{"type":"run_turn","thread_id":3,"turn":1,"text":"hi"}"#,
+            ),
+            (
+                Effect::RunTurn {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    text: "hi".into(),
+                    folder: WorkingFolder::Home,
+                    resume: None,
+                    auto_resume: Some(false),
+                },
+                r#"{"type":"run_turn","thread_id":3,"turn":1,"text":"hi","auto_resume":false}"#,
+            ),
+            (
+                Effect::ResumeTurn {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    folder: WorkingFolder::Project(ProjectRoot::from_stored(
+                        "C:\\work\\app".into(),
+                    )),
+                    session: "0f8c".into(),
+                    auto_resume: Some(true),
+                },
+                r#"{"type":"resume_turn","thread_id":3,"turn":2,"project_root":"C:\\work\\app","session":"0f8c","auto_resume":true}"#,
+            ),
+            (
+                Effect::ResumeTurn {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    folder: WorkingFolder::Home,
+                    session: "0f8c".into(),
+                    auto_resume: None,
+                },
+                r#"{"type":"resume_turn","thread_id":3,"turn":2,"session":"0f8c"}"#,
+            ),
+            (
+                Effect::ApplyAutoResume {
+                    thread_id: ThreadId::new(3),
+                    auto_resume: None,
+                },
+                r#"{"type":"apply_auto_resume","thread_id":3,"auto_resume":null}"#,
+            ),
+            (
+                Effect::ApplyAutoResume {
+                    thread_id: ThreadId::new(3),
+                    auto_resume: Some(false),
+                },
+                r#"{"type":"apply_auto_resume","thread_id":3,"auto_resume":false}"#,
             ),
             (
                 Effect::AnswerApproval {
@@ -1328,6 +1483,8 @@ mod tests {
             // SCHEMA_VERSION so older builds refuse a log that holds it.
             match effect {
                 Effect::RunTurn { .. }
+                | Effect::ResumeTurn { .. }
+                | Effect::ApplyAutoResume { .. }
                 | Effect::AnswerApproval { .. }
                 | Effect::StopTurn { .. }
                 | Effect::EndRun { .. } => {}

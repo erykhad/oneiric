@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use tokio::sync::watch;
 
 /// The daemon's settings for Claude.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeConfig {
     /// Where `claude` is, instead of looking for it on `PATH` and in
     /// `~/.local/bin` ([`crate::Claude::find`]).
@@ -20,6 +20,21 @@ pub struct ClaudeConfig {
     /// The permission mode a thread's `claude` is set to before its first
     /// turn.
     pub permission_mode: PermissionMode,
+    /// Whether a turn a plan's usage limit stops waits for the reset and
+    /// goes on (Claude's own `autoContinueAtUsageLimit`), for threads that
+    /// follow the setting. On by default.
+    pub auto_resume: bool,
+}
+
+impl Default for ClaudeConfig {
+    fn default() -> Self {
+        Self {
+            path: None,
+            model: None,
+            permission_mode: PermissionMode::default(),
+            auto_resume: true,
+        }
+    }
 }
 
 /// Claude's permission modes (ADR 0008), by the names `claude` takes.

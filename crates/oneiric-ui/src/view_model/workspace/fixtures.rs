@@ -33,6 +33,7 @@ impl WorkspaceModel {
                 queue: Vec::new(),
                 queue_paused: false,
                 approvals: Vec::new(),
+                auto_resume: None,
             })
             .collect();
         model.show_snapshot(&[], &threads);
@@ -62,6 +63,7 @@ impl WorkspaceModel {
             queue: Vec::new(),
             queue_paused: false,
             approvals: Vec::new(),
+            auto_resume: None,
         };
         model.show_snapshot(
             &[
@@ -107,6 +109,7 @@ impl WorkspaceModel {
             queue: Vec::new(),
             queue_paused: false,
             approvals: Vec::new(),
+            auto_resume: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(3),
@@ -118,6 +121,7 @@ impl WorkspaceModel {
             queue: Vec::new(),
             queue_paused: false,
             approvals: Vec::new(),
+            auto_resume: None,
         });
         model.toggle_archived();
         model
@@ -144,6 +148,7 @@ impl WorkspaceModel {
             queue: Vec::new(),
             queue_paused: false,
             approvals: Vec::new(),
+            auto_resume: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(3),
@@ -157,6 +162,7 @@ impl WorkspaceModel {
             queue: Vec::new(),
             queue_paused: false,
             approvals: Vec::new(),
+            auto_resume: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(1),
@@ -168,6 +174,7 @@ impl WorkspaceModel {
             queue: Vec::new(),
             queue_paused: false,
             approvals: Vec::new(),
+            auto_resume: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(4),
@@ -179,6 +186,7 @@ impl WorkspaceModel {
             queue: Vec::new(),
             queue_paused: false,
             approvals: Vec::new(),
+            auto_resume: None,
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -206,6 +214,7 @@ impl WorkspaceModel {
             }],
             queue: Vec::new(),
             queue_paused: false,
+            auto_resume: None,
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -247,6 +256,7 @@ impl WorkspaceModel {
             queue,
             queue_paused: paused,
             approvals: Vec::new(),
+            auto_resume: None,
         });
         model
     }
@@ -869,6 +879,7 @@ impl WorkspaceModel {
             approvals,
             queue,
             queue_paused: false,
+            auto_resume: None,
         });
         model.set_now(now);
         model.select_thread(thread_id);

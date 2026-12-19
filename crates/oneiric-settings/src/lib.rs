@@ -500,10 +500,15 @@ mod tests {
             setting_keys(),
             [
                 "log.level",
+                "providers.claude.autoResume",
                 "providers.claude.model",
                 "providers.claude.path",
                 "providers.claude.permissionMode",
             ]
+        );
+        assert_eq!(
+            parse(r#"{ "providers": { "claude": { "autoResume": false } } }"#).set_in_file,
+            ["providers.claude.autoResume"]
         );
         assert_eq!(
             parse(r#"{ "log": { "level": "info" } }"#).set_in_file,
@@ -572,6 +577,22 @@ mod tests {
                 loaded.problems
             );
         }
+    }
+
+    #[test]
+    fn auto_resume_is_on_unless_the_file_turns_it_off() {
+        assert!(parse("{}").settings.providers.claude.auto_resume);
+        let off = parse(r#"{ "providers": { "claude": { "autoResume": false } } }"#);
+        assert!(!off.settings.providers.claude.auto_resume);
+        let bad =
+            parse(r#"{ "providers": { "claude": { "autoResume": "no", "model": "opus" } } }"#);
+        assert!(bad.settings.providers.claude.auto_resume);
+        assert_eq!(bad.settings.providers.claude.model.as_deref(), Some("opus"));
+        assert!(
+            matches!(&bad.problems[..], [Problem::Invalid { key, .. }] if key == "providers.claude.autoResume"),
+            "{:?}",
+            bad.problems
+        );
     }
 
     #[test]
