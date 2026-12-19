@@ -1,7 +1,8 @@
 //! The selected thread's conversation in a test window, driven through
 //! GPUI's real input dispatch: its rows are listed, a tool row opens to
-//! its output when clicked, and a thread with no turns shows the empty
-//! state in the list's place.
+//! its output when clicked, a thread with no turns shows the empty state
+//! in the list's place, and "Jump to latest" shows while the list is
+//! scrolled away from its newest row.
 //!
 //! What the daemon sends is covered by
 //! `crates/oneiric-server/tests/transcripts.rs`; the rows themselves by
@@ -56,4 +57,24 @@ fn a_thread_with_no_turns_shows_the_empty_state(cx: &mut TestAppContext) {
     let (_view, _recorder, cx) = open(cx, fixture("conversation-empty"));
     assert!(cx.debug_bounds(selector::CONVERSATION).is_none());
     assert!(cx.debug_bounds(selector::MESSAGE_INPUT).is_some());
+}
+
+#[gpui::test]
+fn jump_to_latest_shows_while_scrolled_up_and_brings_the_newest_back(cx: &mut TestAppContext) {
+    let (view, _recorder, cx) = open(cx, fixture("conversation-history"));
+    // Following the newest row: no button.
+    assert!(cx.debug_bounds(selector::JUMP_TO_LATEST).is_none());
+
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.scroll_conversation_to_top();
+            cx.notify();
+        });
+        window.refresh();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(selector::JUMP_TO_LATEST).is_some());
+
+    click(cx, selector::JUMP_TO_LATEST);
+    assert!(cx.debug_bounds(selector::JUMP_TO_LATEST).is_none());
 }

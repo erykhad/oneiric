@@ -27,13 +27,14 @@
 //!             conversation-retried, conversation-interrupted, conversation-background,
 //!             conversation-offline, conversation-ask-single, conversation-ask-multi,
 //!             conversation-ask-answered, conversation-plan,
-//!             conversation-plan-approved, conversation-plan-feedback,
+//!             conversation-plan-approved, conversation-plan-feedback, conversation-jump,
 //!             subagents-list, subagent-open, subagent-running, subagents-empty
 //! ```
 //!
 //! The `conversation-*` components are the selected thread's conversation
 //! in each scenario the design canvas's Conversation page draws
-//! (`WorkspaceModel::fixture_conversation`); the `subagents-*` and
+//! (`WorkspaceModel::fixture_conversation`), `conversation-jump` the
+//! history scrolled up to its top, with "Jump to latest"; the `subagents-*` and
 //! `subagent-*` components are its subagents pane, as boards 22 to 24
 //! draw it (`WorkspaceModel::fixture_subagents`).
 //!
@@ -92,7 +93,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           conversation-interrupted, \
                           conversation-background, conversation-offline, conversation-ask-single, \
                           conversation-ask-multi, conversation-ask-answered, conversation-plan, \
-                          conversation-plan-approved, conversation-plan-feedback, \
+                          conversation-plan-approved, conversation-plan-feedback, conversation-jump, \
                           subagents-list, subagent-open, subagent-running, subagents-empty";
 
 /// A stateless preview function (`preview` in a component's module).
@@ -108,6 +109,8 @@ enum Component {
     Deleting(Box<WorkspaceModel>, Target),
     /// The workspace over a model, with the command palette open.
     Palette(Box<WorkspaceModel>),
+    /// The workspace over a model, its conversation scrolled to the top.
+    ScrolledUp(Box<WorkspaceModel>),
     /// The settings window over a model, with text in its search box, on
     /// a section (`None`: the one it opens on).
     Settings(Box<SettingsModel>, &'static str, Option<SectionId>),
@@ -168,6 +171,8 @@ fn component(name: &str) -> Option<Component> {
             Box::new(WorkspaceModel::fixture_with_projects()),
             Target::Project(ProjectId::new(1)),
         )),
+        "conversation-jump" => WorkspaceModel::fixture_conversation("conversation-history")
+            .map(|model| Component::ScrolledUp(Box::new(model))),
         "command-palette" => Some(Component::Palette(Box::new(
             WorkspaceModel::fixture_with_projects(),
         ))),
@@ -542,7 +547,8 @@ fn main() {
                 Component::Workspace(..)
                 | Component::Renaming(..)
                 | Component::Deleting(..)
-                | Component::Palette(..) => size(px(1200.0), px(720.0)),
+                | Component::Palette(..)
+                | Component::ScrolledUp(..) => size(px(1200.0), px(720.0)),
                 Component::Settings(..) => SETTINGS_WINDOW,
                 Component::Preview(_) => size(px(1280.0), px(980.0)),
             };
@@ -589,6 +595,14 @@ fn main() {
                                 } else {
                                     view.set_composer_text(composer_text, window, cx);
                                 }
+                                view
+                            });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::ScrolledUp(model) => {
+                            let view = cx.new(|cx| {
+                                let mut view = WorkspaceView::new(*model, window, cx);
+                                view.scroll_conversation_to_top();
                                 view
                             });
                             cx.new(|cx| Root::new(view, window, cx))

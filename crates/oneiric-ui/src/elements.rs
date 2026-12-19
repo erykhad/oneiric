@@ -137,6 +137,9 @@ pub mod selector {
 
     /// The selected thread's conversation, a virtualized list.
     pub const CONVERSATION: &str = "conversation";
+    /// Over the conversation while it is scrolled away from its newest
+    /// row: brings it back.
+    pub const JUMP_TO_LATEST: &str = "jump-to-latest";
 
     /// A conversation row that opens and closes (a tool call with output,
     /// a thought with text), by its turn and its index in the turn.

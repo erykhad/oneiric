@@ -811,6 +811,13 @@ impl WorkspaceModel {
         self.now_ms
     }
 
+    /// How far local time is ahead of UTC, in milliseconds: the view reads
+    /// the time zone, so the conversation's day dividers fall at local
+    /// midnight.
+    pub fn set_utc_offset(&mut self, offset_ms: i64) {
+        self.transcript.set_utc_offset(offset_ms);
+    }
+
     /// Start writing a new thread in `group`: the centre pane shows the
     /// composer, and what is sent goes to that group's project. The
     /// sidebar goes back from the archive to the projects, where the new
