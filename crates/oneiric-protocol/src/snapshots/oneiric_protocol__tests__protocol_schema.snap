@@ -232,7 +232,7 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Send `text` to the thread's agent, starting a turn: its row's\n`status` goes to `running` and back to `idle` when the turn ends.\nSent as typed; one with nothing but whitespace is rejected, and so\nis one sent while the thread is running a turn.",
+            "description": "Send `text` to the thread's agent, starting a turn: its row's\n`status` goes to `running` and back to `idle` when the turn ends.\nWhile a turn runs it is queued instead (the row's `queue`), and\nsent when the turn completes. Sent as typed; one with nothing but\nwhitespace is rejected. Either way a paused queue resumes.",
             "properties": {
               "text": {
                 "type": "string"
@@ -274,6 +274,113 @@ expression: json_schema()
               "thread_id",
               "request_id",
               "decision"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Stop the thread's running turn: the agent is asked to interrupt\nit, and its row goes back to `idle` when it has (any approval it\nwas waiting for is cancelled). Accepted, and nothing changes, when\nno turn is running.",
+            "properties": {
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "stop_turn",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Change a queued message's text. Rejected for one no longer queued,\nor one being sent now.",
+            "properties": {
+              "message_id": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "text": {
+                "type": "string"
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "edit_queued_message",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id",
+              "message_id",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Take a message out of the queue unsent. One already gone (sent, or\nremoved) is accepted and changes nothing; one being sent now is\nrejected.",
+            "properties": {
+              "message_id": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "remove_queued_message",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id",
+              "message_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Send a queued message now: at once if no turn runs, or else the\nrunning turn is stopped and the message goes as soon as it has\nended (and nothing else does). The queue resumes after it.\nRejected while another queued message is being sent now.",
+            "properties": {
+              "message_id": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "send_queued_message_now",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id",
+              "message_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Take every queued message out unsent, but one being sent now.",
+            "properties": {
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "clear_queue",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id"
             ],
             "type": "object"
           }
@@ -637,6 +744,30 @@ expression: json_schema()
         ],
         "type": "string"
       },
+      "WireQueuedMessage": {
+        "description": "A message waiting in a thread's queue.",
+        "properties": {
+          "message_id": {
+            "description": "Its number in the thread's queue, never used again in it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sending": {
+            "description": "It is being sent now: the running turn is being stopped, and it\ngoes once that turn has ended. Left out while false.",
+            "type": "boolean"
+          },
+          "text": {
+            "description": "The message, as typed.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message_id",
+          "text"
+        ],
+        "type": "object"
+      },
       "WireThread": {
         "description": "A thread as clients show it.",
         "properties": {
@@ -673,6 +804,17 @@ expression: json_schema()
             ],
             "description": "The project the thread belongs to; `null` for none."
           },
+          "queue": {
+            "description": "Messages sent while a turn ran, in the order they will go: the\nfirst when a turn completes, unless `queue_paused`. Left out while\nempty.",
+            "items": {
+              "$ref": "#/$defs/WireQueuedMessage"
+            },
+            "type": "array"
+          },
+          "queue_paused": {
+            "description": "The queue waits for the user: the last turn did not complete, or\nthe user stopped it. Sending a message resumes it. Left out while\nfalse.",
+            "type": "boolean"
+          },
           "status": {
             "$ref": "#/$defs/WireThreadStatus",
             "description": "What it is doing; left out while it is idle."
@@ -692,10 +834,10 @@ expression: json_schema()
         "type": "object"
       },
       "WireThreadStatus": {
-        "description": "What a thread is doing.",
+        "description": "What a thread is doing; while it runs no turn, how its last turn\nended if that needs the user, until its next turn starts.",
         "oneOf": [
           {
-            "description": "No turn is running.",
+            "description": "No turn is running (and the last one, if any, completed or was\nstopped).",
             "properties": {
               "state": {
                 "const": "idle",
@@ -746,6 +888,40 @@ expression: json_schema()
             "properties": {
               "state": {
                 "const": "needs_approval",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No turn is running, and the last one failed.",
+            "properties": {
+              "state": {
+                "const": "failed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No turn is running, and a plan's usage limit stopped the last one;\nit resets at `resets_at_ms` (milliseconds since the Unix epoch) if\nknown.",
+            "properties": {
+              "resets_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "state": {
+                "const": "usage_limited",
                 "type": "string"
               }
             },

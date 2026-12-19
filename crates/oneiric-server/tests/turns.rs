@@ -124,25 +124,175 @@ async fn a_message_runs_a_turn_on_claude_and_the_thread_goes_back_to_idle() {
     assert_eq!(launches[0].resume, None);
 }
 
+/// Wait (up to 10 s) until the daemon's log satisfies `done`.
+async fn until_logged(daemon: &TestDaemon, done: impl Fn(&[Event]) -> bool) {
+    let wait = async {
+        while !done(&daemon.events()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap_or_else(|_| panic!("never logged; the log: {:#?}", daemon.events()));
+}
+
+/// Wait (up to 10 s) for thread `id`'s row to have `queued` queued
+/// messages (their texts), paused or not, and return it.
+async fn until_queue(
+    client: &mut Client<()>,
+    id: ThreadId,
+    queued: &[&str],
+    paused: bool,
+) -> WireThread {
+    let wait = async {
+        loop {
+            if let Incoming::Message(ServerMessage::ThreadUpserted { thread, .. }) =
+                client.next_message().await.unwrap()
+                && thread.thread_id == id
+                && thread
+                    .queue
+                    .iter()
+                    .map(|m| m.text.as_str())
+                    .eq(queued.iter().copied())
+                && thread.queue_paused == paused
+            {
+                return thread;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap_or_else(|_| panic!("thread {id:?} never had the queue {queued:?}"))
+}
+
+/// Thread `id`'s row as a client connecting now gets it.
+async fn daemon_row(daemon: &TestDaemon, id: ThreadId) -> WireThread {
+    let (mut client, _) = Client::<()>::connect(&daemon.url(), "test", Resume::FromStart)
+        .await
+        .unwrap();
+    match client.next_message().await.unwrap() {
+        Incoming::Message(ServerMessage::Snapshot { threads, .. }) => threads
+            .into_iter()
+            .find(|thread| thread.thread_id == id)
+            .unwrap(),
+        other => panic!("expected the snapshot, got {other:?}"),
+    }
+}
+
+/// The texts of the turns that started in `events`.
+fn turn_texts(events: &[Event]) -> Vec<Option<String>> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::TurnStarted { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+const SLEEP: &str = "Run this exact Bash command and nothing else: sleep 60";
+
 #[tokio::test]
-async fn a_message_while_a_turn_runs_is_rejected() {
+async fn a_message_while_a_turn_runs_is_queued() {
     // interrupt.jsonl's turn runs `sleep 60` until it is interrupted.
     let claude = FakeClaude::playing([Recorded::new(VERSION, "interrupt", 0)]);
     let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
     let mut client = connect(&daemon).await;
     let id = create_thread(&mut client).await;
-    send(
-        &mut client,
-        message(id, "Run this exact Bash command and nothing else: sleep 60"),
-    )
-    .await;
+    send(&mut client, message(id, SLEEP)).await;
     let again = send(&mut client, message(id, "and again")).await;
-    assert!(
-        matches!(&again, Reply::Rejected(reason) if reason.contains("still running a turn")),
-        "{again:?}"
-    );
+    assert_eq!(again, Reply::Accepted);
+    let row = until_queue(&mut client, id, &["and again"], false).await;
+    assert_eq!(row.status, WireThreadStatus::Running);
     let empty = send(&mut client, message(id, "  ")).await;
     assert_eq!(empty, Reply::Rejected("message must not be empty".into()));
+}
+
+/// Send Now stops the running turn and sends that message as soon as it
+/// has ended, and nothing else; when that turn completes, the queue goes
+/// on with the next message.
+#[tokio::test]
+async fn send_now_steers_the_turn_and_the_queue_goes_on_when_it_completes() {
+    // steer.jsonl: interrupt.jsonl's turn, interrupted, then one more turn
+    // in the same process (its reply is "two"); a third turn never ends.
+    let claude = FakeClaude::playing([Recorded::new("synthetic", "steer", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(&mut client, message(id, SLEEP)).await;
+    until_status(&mut client, id, WireThreadStatus::Running).await;
+    send(&mut client, message(id, "Reply with exactly the word: two")).await;
+    send(&mut client, message(id, "then this")).await;
+    let row = until_queue(
+        &mut client,
+        id,
+        &["Reply with exactly the word: two", "then this"],
+        false,
+    )
+    .await;
+
+    let now = WireCommand::SendQueuedMessageNow {
+        thread_id: id,
+        message_id: row.queue[0].message_id,
+    };
+    assert_eq!(send(&mut client, now).await, Reply::Accepted);
+    until_logged(&daemon, |events| turn_texts(events).len() == 3).await;
+
+    let events = daemon.events();
+    assert_eq!(
+        turn_texts(&events),
+        [
+            Some(SLEEP.into()),
+            Some("Reply with exactly the word: two".into()),
+            Some("then this".into()),
+        ]
+    );
+    assert_eq!(
+        turn_ends(&events),
+        [
+            (TurnOutcome::Interrupted, None),
+            (TurnOutcome::Completed, Some("two".into())),
+        ]
+    );
+    // The last row the commit that sent it brings: running, queue empty.
+    until_status(&mut client, id, WireThreadStatus::Running).await;
+    let row = daemon_row(&daemon, id).await;
+    assert_eq!(row.queue, []);
+    assert_eq!(claude.launches().len(), 1);
+}
+
+/// A stop pauses the queue: the turn ends and nothing more is sent until
+/// the user sends something (here, Send Now on the queued message).
+#[tokio::test]
+async fn a_stop_pauses_the_queue_until_the_user_sends_again() {
+    let claude = FakeClaude::playing([Recorded::new("synthetic", "steer", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(&mut client, message(id, SLEEP)).await;
+    until_status(&mut client, id, WireThreadStatus::Running).await;
+    send(&mut client, message(id, "Reply with exactly the word: two")).await;
+    let stop = WireCommand::StopTurn { thread_id: id };
+    assert_eq!(send(&mut client, stop).await, Reply::Accepted);
+    let row = until_queue(&mut client, id, &["Reply with exactly the word: two"], true).await;
+    let queued = row.queue[0].message_id;
+    until_status(&mut client, id, WireThreadStatus::Idle).await;
+    assert_eq!(turn_texts(&daemon.events()).len(), 1);
+
+    let now = WireCommand::SendQueuedMessageNow {
+        thread_id: id,
+        message_id: queued,
+    };
+    assert_eq!(send(&mut client, now).await, Reply::Accepted);
+    until_status(&mut client, id, WireThreadStatus::Running).await;
+    until_status(&mut client, id, WireThreadStatus::Idle).await;
+    assert_eq!(
+        turn_ends(&daemon.events()),
+        [
+            (TurnOutcome::Interrupted, None),
+            (TurnOutcome::Completed, Some("two".into())),
+        ]
+    );
 }
 
 /// Wait (up to 10 s) for thread `id`'s row to need approval; the row.
@@ -238,6 +388,34 @@ async fn a_tool_call_waits_for_approval_and_once_allowed_the_turn_finishes() {
 }
 
 #[tokio::test]
+async fn stopping_a_turn_interrupts_claude_and_the_thread_goes_back_to_idle() {
+    // interrupt.jsonl's turn runs `sleep 60` until the host interrupts it.
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "interrupt", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(
+        &mut client,
+        message(id, "Run this exact Bash command and nothing else: sleep 60"),
+    )
+    .await;
+    until_status(&mut client, id, WireThreadStatus::Running).await;
+    let stop = WireCommand::StopTurn { thread_id: id };
+    assert_eq!(send(&mut client, stop.clone()).await, Reply::Accepted);
+    until_status(&mut client, id, WireThreadStatus::Idle).await;
+
+    let events = daemon.events();
+    let thread_id = oneiric_core::ThreadId::new(id.get());
+    assert!(events.contains(&Event::TurnStopRequested { thread_id, turn: 1 }));
+    assert_eq!(turn_ends(&events)[..1], [(TurnOutcome::Interrupted, None)]);
+    // The process stays for the next message; a stop with nothing running
+    // changes nothing.
+    assert_eq!(claude.launches().len(), 1);
+    assert_eq!(send(&mut client, stop).await, Reply::Accepted);
+    assert_eq!(daemon.events().len(), events.len());
+}
+
+#[tokio::test]
 async fn a_denied_tool_call_is_recorded_and_the_turn_still_ends() {
     let claude = FakeClaude::playing([Recorded::new(VERSION, "tool-denied", 0)]);
     let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
@@ -278,7 +456,8 @@ async fn an_approval_still_waiting_when_claude_exits_is_cancelled_with_the_turn(
     let id = create_thread(&mut client).await;
     send(&mut client, message(id, "Write hi to hello.txt")).await;
     until_status(&mut client, id, WireThreadStatus::Running).await;
-    until_status(&mut client, id, WireThreadStatus::Idle).await;
+    // The turn failed, and its row says so.
+    until_status(&mut client, id, WireThreadStatus::Failed).await;
 
     let events = daemon.events();
     assert_eq!(
@@ -411,7 +590,8 @@ async fn a_claude_that_cannot_start_fails_the_turn_instead_of_leaving_it_running
     let id = create_thread(&mut client).await;
     send(&mut client, message(id, "hello")).await;
     until_status(&mut client, id, WireThreadStatus::Running).await;
-    until_status(&mut client, id, WireThreadStatus::Idle).await;
+    // Its row says so until the next turn.
+    until_status(&mut client, id, WireThreadStatus::Failed).await;
     let ends = turn_ends(&daemon.events());
     assert!(
         matches!(&ends[..], [(TurnOutcome::Failed { message }, None)] if message.starts_with("claude could not start")),

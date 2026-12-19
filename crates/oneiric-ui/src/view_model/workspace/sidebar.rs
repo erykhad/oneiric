@@ -26,7 +26,9 @@ pub struct RowStatus {
 impl RowStatus {
     /// `status` as of `now_ms`; nothing while it is idle. A wait for a
     /// usage limit counts down to its reset (the agent goes on by itself
-    /// then), as the usage meter does.
+    /// then), as the usage meter does, and so does a turn a usage limit
+    /// stopped ("Limited", the meter's word); a failed one says so in the
+    /// error tone. Both stay until the next turn starts.
     pub fn of(status: WireThreadStatus, now_ms: u64) -> Option<Self> {
         let (label, tone) = match status {
             WireThreadStatus::Idle => return None,
@@ -35,6 +37,14 @@ impl RowStatus {
                 let label = match resets_at_ms.filter(|at| *at > now_ms) {
                     Some(at) => format!("Waiting for limit · {}", format_duration(at - now_ms)),
                     None => "Waiting for limit".to_owned(),
+                };
+                (label, Tone::Warning)
+            }
+            WireThreadStatus::Failed => ("Failed".to_owned(), Tone::Error),
+            WireThreadStatus::UsageLimited { resets_at_ms } => {
+                let label = match resets_at_ms.filter(|at| *at > now_ms) {
+                    Some(at) => format!("Limited · {}", format_duration(at - now_ms)),
+                    None => "Limited".to_owned(),
                 };
                 (label, Tone::Warning)
             }

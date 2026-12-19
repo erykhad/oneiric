@@ -62,6 +62,8 @@ fn deny_answers_it_and_the_card_goes_when_the_row_says_so(cx: &mut TestAppContex
                     archived_at_ms: None,
                     status: WireThreadStatus::Running,
                     approvals: Vec::new(),
+                    queue: Vec::new(),
+                    queue_paused: false,
                 },
                 window,
                 cx,

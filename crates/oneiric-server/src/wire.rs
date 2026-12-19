@@ -12,7 +12,7 @@ use oneiric_protocol::settings::{SettingOverride, SettingStatus};
 use oneiric_protocol::usage::{WireProvider, WireUsage, WireUsageStatus, WireUsageWindow};
 use oneiric_protocol::{
     self as protocol, ServerMessage, WireApproval, WireApprovalDecision, WireCommand, WireMachine,
-    WireProject, WireThread, WireThreadStatus,
+    WireProject, WireQueuedMessage, WireThread, WireThreadStatus,
 };
 use oneiric_provider_claude::{PlanWindow, UsageReport, WindowStatus};
 use oneiric_settings::Loaded;
@@ -70,6 +70,35 @@ pub(crate) fn command(command: WireCommand) -> Command {
                 WireApprovalDecision::Deny => ApprovalDecision::Deny,
             },
         },
+        WireCommand::StopTurn { thread_id } => Command::StopTurn {
+            thread_id: thread_id_from_wire(thread_id),
+        },
+        WireCommand::EditQueuedMessage {
+            thread_id,
+            message_id,
+            text,
+        } => Command::EditQueuedMessage {
+            thread_id: thread_id_from_wire(thread_id),
+            message_id,
+            text,
+        },
+        WireCommand::RemoveQueuedMessage {
+            thread_id,
+            message_id,
+        } => Command::RemoveQueuedMessage {
+            thread_id: thread_id_from_wire(thread_id),
+            message_id,
+        },
+        WireCommand::SendQueuedMessageNow {
+            thread_id,
+            message_id,
+        } => Command::SendQueuedMessageNow {
+            thread_id: thread_id_from_wire(thread_id),
+            message_id,
+        },
+        WireCommand::ClearQueue { thread_id } => Command::ClearQueue {
+            thread_id: thread_id_from_wire(thread_id),
+        },
     }
 }
 
@@ -117,6 +146,10 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
                     resets_at_ms: resets_at.map(|at| at.as_millis()),
                 }
             }
+            ThreadStatus::Failed => WireThreadStatus::Failed,
+            ThreadStatus::UsageLimited { resets_at } => WireThreadStatus::UsageLimited {
+                resets_at_ms: resets_at.map(|at| at.as_millis()),
+            },
             ThreadStatus::NeedsApproval => WireThreadStatus::NeedsApproval,
         },
         approvals: thread
@@ -131,6 +164,16 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
                 requested_at_ms: pending.requested_at.as_millis(),
             })
             .collect(),
+        queue: thread
+            .queue
+            .iter()
+            .map(|message| WireQueuedMessage {
+                message_id: message.id,
+                text: message.text.clone(),
+                sending: message.sending,
+            })
+            .collect(),
+        queue_paused: thread.queue_paused,
     }
 }
 
@@ -319,6 +362,10 @@ mod tests {
             archived_at: Some(Timestamp::from_millis(7)),
             turns: 0,
             turn: None,
+            last_outcome: None,
+            queue: Vec::new(),
+            queued: 0,
+            queue_paused: false,
             provider_session: None,
         };
         assert_eq!(
@@ -336,6 +383,8 @@ mod tests {
                     archived_at_ms: Some(7),
                     status: WireThreadStatus::Idle,
                     approvals: Vec::new(),
+                    queue: Vec::new(),
+                    queue_paused: false,
                 },
             }
         );
@@ -355,7 +404,12 @@ mod tests {
                 started_at: Timestamp::from_millis(6),
                 waiting: Some(Some(Timestamp::from_millis(9_000))),
                 approvals: Vec::new(),
+                stopping: false,
             }),
+            last_outcome: None,
+            queue: Vec::new(),
+            queued: 0,
+            queue_paused: false,
             provider_session: Some("s".into()),
         };
         assert_eq!(
@@ -370,6 +424,7 @@ mod tests {
                 started_at: Timestamp::from_millis(6),
                 waiting: None,
                 approvals: Vec::new(),
+                stopping: false,
             }),
             ..waiting.clone()
         };
@@ -388,9 +443,30 @@ mod tests {
                     },
                     requested_at: Timestamp::from_millis(8),
                 }],
+                stopping: false,
             }),
             ..waiting
         };
+        let limited = Thread {
+            turn: None,
+            last_outcome: Some(oneiric_core::TurnOutcome::UsageLimited {
+                resets_at: Some(Timestamp::from_millis(9_000)),
+            }),
+            ..running
+        };
+        assert_eq!(
+            thread(&limited).status,
+            WireThreadStatus::UsageLimited {
+                resets_at_ms: Some(9_000)
+            }
+        );
+        let failed = Thread {
+            last_outcome: Some(oneiric_core::TurnOutcome::Failed {
+                message: "x".into(),
+            }),
+            ..limited
+        };
+        assert_eq!(thread(&failed).status, WireThreadStatus::Failed);
         let row = thread(&asking);
         assert_eq!(row.status, WireThreadStatus::NeedsApproval);
         assert_eq!(
@@ -431,6 +507,18 @@ mod tests {
             Command::SendMessage {
                 thread_id: ThreadId::new(4),
                 text: " hi ".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_stop_names_its_thread() {
+        assert_eq!(
+            command(WireCommand::StopTurn {
+                thread_id: protocol::ThreadId::new(4),
+            }),
+            Command::StopTurn {
+                thread_id: ThreadId::new(4),
             }
         );
     }

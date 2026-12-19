@@ -24,6 +24,12 @@ pub enum Effect {
         folder: WorkingFolder,
         resume: Option<String>,
     },
+    /// Interrupt the thread's turn number `turn`: the executor hands the
+    /// request to the effect that owns the thread's provider process, and
+    /// this one ends at once. The turn then ends as the provider reports
+    /// it (interrupted). If no process runs for the thread, nothing can be
+    /// running the turn: it ends interrupted.
+    StopTurn { thread_id: ThreadId, turn: u64 },
     /// Give the thread's provider process the user's answer to its
     /// approval `request_id`, asked during turn `turn`. The executor routes
     /// it to the process that asked (as it routes a later turn's
@@ -49,6 +55,11 @@ impl Effect {
             // is gone, so the thread's running turn ends with it. It is
             // not run again: the next message reopens the session.
             Self::RunTurn { thread_id, .. } => Command::EndInterruptedTurn {
+                thread_id: *thread_id,
+            },
+            // The daemon stopped before the request reached the process,
+            // so the process went with it, as above.
+            Self::StopTurn { thread_id, .. } => Command::EndInterruptedTurn {
                 thread_id: *thread_id,
             },
             // An answer that never reached the provider leaves it waiting
@@ -80,6 +91,11 @@ mod tests {
                 thread_id: ThreadId::new(2),
             }
         );
+        let stop = Effect::StopTurn {
+            thread_id: ThreadId::new(2),
+            turn: 1,
+        };
+        assert_eq!(stop.interrupted(), run.interrupted());
     }
 
     #[test]

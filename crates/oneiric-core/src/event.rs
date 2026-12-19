@@ -106,6 +106,46 @@ pub enum Event {
         tool: String,
         reason: String,
     },
+    /// The user sent `text` while a turn ran: it waits in the thread's
+    /// queue as message number `message_id`, and a paused queue resumes.
+    MessageQueued {
+        thread_id: ThreadId,
+        message_id: u64,
+        text: String,
+    },
+    /// A queued message's text changed.
+    QueuedMessageEdited {
+        thread_id: ThreadId,
+        message_id: u64,
+        text: String,
+    },
+    /// A queued message was taken out unsent.
+    QueuedMessageRemoved {
+        thread_id: ThreadId,
+        message_id: u64,
+    },
+    /// Every queued message but one being sent now was taken out unsent.
+    QueueCleared {
+        thread_id: ThreadId,
+    },
+    /// The user asked to send a queued message now, while a turn ran: it
+    /// goes as soon as that turn ends.
+    QueuedMessageSteered {
+        thread_id: ThreadId,
+        message_id: u64,
+    },
+    /// A queued message left the queue to be sent: the turn it starts
+    /// comes next, in the same commit.
+    QueuedMessageSent {
+        thread_id: ThreadId,
+        message_id: u64,
+    },
+    /// The user asked to stop the turn; the provider was asked to
+    /// interrupt it, and it ends when the provider says so.
+    TurnStopRequested {
+        thread_id: ThreadId,
+        turn: u64,
+    },
     /// The turn ended, with the provider's final reply and what it used
     /// when it said.
     TurnEnded {
@@ -146,6 +186,13 @@ impl Event {
             | Self::ApprovalRequested { thread_id, .. }
             | Self::ApprovalResolved { thread_id, .. }
             | Self::ToolCallDenied { thread_id, .. }
+            | Self::TurnStopRequested { thread_id, .. }
+            | Self::MessageQueued { thread_id, .. }
+            | Self::QueuedMessageEdited { thread_id, .. }
+            | Self::QueuedMessageRemoved { thread_id, .. }
+            | Self::QueueCleared { thread_id }
+            | Self::QueuedMessageSteered { thread_id, .. }
+            | Self::QueuedMessageSent { thread_id, .. }
             | Self::TurnEnded { thread_id, .. } => Subject::Thread(*thread_id),
         }
     }

@@ -108,8 +108,8 @@ the user's home folder for a thread in no project, as in Zed
 A thread runs turns on its provider, Claude, one at a time (ADR 0008):
 
 1. A client sends `send_message { thread_id, text }`. `decide` refuses it
-   while the thread runs a turn (queueing mid-turn comes later) or when it
-   is only whitespace; otherwise it commits `TurnStarted` (turn number,
+   when it is only whitespace, and queues it while the thread runs a turn
+   (see "The queue" below); otherwise it commits `TurnStarted` (turn number,
    the text as typed) and asks for `Effect::RunTurn`: the turn, its text,
    the working folder (the project's root, or the home folder for a thread
    in no project) and the provider session to resume, if the thread has
@@ -146,12 +146,56 @@ A thread runs turns on its provider, Claude, one at a time (ADR 0008):
    and the turn's usage (tokens, and its cost from
    `model_usage_since_last_result`); streamed deltas are not kept. A turn
    `claude` begins by itself (going on with a finished background task)
-   is recorded as one with no text.
+   is recorded as one with no text. A failed or usage-limited turn stays
+   on the thread's row until its next turn starts (`status: failed`, or
+   `usage_limited` with `resets_at_ms`); the core keeps the last outcome
+   (`Thread::last_outcome`) and works the status out from it, so clients
+   only show it. A completed or interrupted turn leaves the row idle.
 5. When the turn has ended and no background task runs, `claude` is idle.
    After `IDLE_STOP_AFTER` (10 minutes) idle, the executor stops it
    (close stdin, a grace period, then the process tree is killed) and its
    effect ends; the next message starts a new one with `--resume`. A
    `claude` that exits mid-turn fails the turn.
+
+**Stopping a turn.** `stop_turn { thread_id }` commits `TurnStopRequested`
+(the turn is marked stopping) and asks for `Effect::StopTurn`; with no turn
+running it changes nothing, and a second stop sends the request again with
+no new event. The executor routes the effect to the effect that owns the
+thread's `claude`, through the same inbox as later messages, and it ends at
+once. The owner sends `claude` its `interrupt` control request once
+`claude` has begun the turn (an interrupt before that would stop nothing,
+and the next turn would be taken for interrupted), and the turn ends
+`Interrupted` when `claude` says it has ended. The process stays for the
+next message. With no process for the thread (none started, or one
+stopping after it went idle), nothing can be running the turn, so the
+effect's result ends it interrupted. Approvals still pending when it ends are
+cancelled with it, as at any turn's end.
+
+**The queue** (after Zed's agent panel, `acp_thread::MessageQueue`). A
+message sent while a turn runs is committed as `MessageQueued` and waits in
+the thread's queue, which is core state built from the log (so it survives
+restarts and every client sees the same one) and goes out on the thread's
+row (`queue`, `queue_paused`). Sending a message resumes a paused queue.
+When a turn ends, the decision that records it (`EndTurn`, or
+`EndInterruptedTurn` after a restart) also starts the next turn if a
+queued message is due, in the same commit (`QueuedMessageSent`, then
+`TurnStarted` and `Effect::RunTurn`): the message the user asked to send
+now, whatever the outcome, or else the queue's first, if the turn
+completed and the queue is not paused. A turn that failed, was
+usage-limited or was interrupted pauses the queue, and so does a stop
+(`TurnStopRequested`, even if the turn then completes); a wait for a usage
+limit is still the running turn, so the queue just waits. Each queued
+message can be edited (`edit_queued_message`), removed
+(`remove_queued_message`; one already gone is no error) or sent now
+(`send_queued_message_now`, "steering"): with no turn running it goes at
+once; otherwise it is marked `sending` (`QueuedMessageSteered`), the turn
+is stopped as above, and it goes as soon as that turn ends, and nothing
+else does (Zed's absorbed cancel); the queue resumes after it. Only one
+message is sent now at a time. `clear_queue` empties the queue but for one
+being sent now. A steered turn waiting for an approval is interrupted like
+any other, and its end cancels the approval before the message goes.
+Queued messages are oneiric's: `claude` is never handed a
+message while it runs a turn.
 
 **Approvals.** In the supervised mode Claude asks (`can_use_tool`) before
 an edit or a command it does not treat as read-only:
@@ -262,15 +306,25 @@ A selected thread has a composer of its own at the foot of its pane
 (placeholder "Message", as the design has it; there is no transcript yet).
 Enter or its send button goes through `WorkspaceModel::submit_message`,
 which sends `send_message` to that thread exactly as typed, by the same
-path as above; the daemon decides whether it may be sent (not while a turn
-runs, not when empty), and a refusal shows in the notice and puts the text
-back in that composer, if nothing was typed there since. The draft's
+path as above; the daemon decides whether it may be sent (not when empty;
+while a turn runs it is queued), and a refusal shows in the notice and puts
+the text back in that composer, if nothing was typed there since. While the
+thread runs a turn the composer's placeholder says so ("Queue a message —
+it's sent when Claude finishes…"). The thread's queue (`QueueList`) is
+listed at the top of the composer's box: a title as Zed's ("2 Queued
+Messages", "· Paused" while it waits), Clear all, and per message Edit
+(as Zed's: it leaves the queue and its text goes into the composer), Send
+now and Remove, or "Sending…" once it is on its way. Enter with nothing
+typed sends the queue's first now, as Zed's empty editor fast-tracks it. The draft's
 composer still creates threads (its text is a title). What a thread is
 doing comes with its row (`WireThread::status`): its sidebar row's second
 line says it after the age, in its tone (`RowStatus`): "Running" in the
 accent, or "Waiting for limit · 2h 14m" in the warning tone, counting down
 to the reset against the time the view hands the model, or "Needs
-approval" in the warning tone; nothing while idle. While the thread's
+approval" in the warning tone; after a turn that failed, "Failed" in the
+error tone, and after one a usage limit stopped, "Limited · 2h 14m" in
+the warning tone ("Limited" with no reset ahead), until the next turn
+starts; nothing while idle. While the thread's
 agent waits for an answer, a card for each tool call it asks to run
 (`components::Approval`, the canvas's "Approval" component: the tool
 and its subject in monospace with "Needs approval", then what the agent
@@ -279,7 +333,11 @@ says it does, Deny and Allow) sits over the composer;
 `submit_approval` sends `resolve_approval`. A card's buttons wait while
 its answer is on its way, and the card goes when the row no longer lists
 it; a refusal shows in the notice. The canvas's key hints (Esc, Enter)
-are not drawn: the composer has the focus and takes those keys.
+are not drawn: the composer has the focus and takes those keys. While the selected thread runs a
+turn, Stop takes the send button's place (a filled button with a small
+square, tooltip "Stop · Ctrl ."), and it or Ctrl+. (Cmd+. on macOS; the
+`StopTurn` action) sends `stop_turn` through `WorkspaceModel::submit_stop`;
+Enter still sends what is typed.
 
 A project or thread is renamed in its sidebar row: Rename in the row's
 context menu (gpui-component's `ContextMenuExt`, so Shift+F10 opens it too),
@@ -719,7 +777,7 @@ events and UI that show it, come in a later slice.
 Pairing, per-install tokens and scoped auth (the daemon must stay on 127.0.0.1
 until they exist),
 questions and plans to accept (declined at once until then), "always
-allow", queueing a message while a turn runs, a transcript view, persisted projections, git,
+allow", a transcript view, persisted projections, git,
 terminals, and auto-starting the daemon from the desktop app. Transcripts,
 when they come, are fetched per thread and paged backwards with a cursor
 (the latest page first), not sent whole like the snapshot.

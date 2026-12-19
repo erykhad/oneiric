@@ -13,6 +13,7 @@ pub use workspace::{
     Group, NEW_THREAD_LABEL, NO_PROJECT, PaletteThread, ProjectRow, Restore, RightTab, RowMenu,
     RowStatus, Selection, SidebarBody, SidebarEntry, Target, ThreadRow, WorkspaceModel,
 };
+pub use workspace::{MESSAGE_PLACEHOLDER, QUEUE_PLACEHOLDER, QueueEntry, QueueList};
 
 pub mod settings;
 pub mod usage;

@@ -22,6 +22,10 @@ pub(super) enum Pending {
     Archive,
     /// A delete: nothing to put back.
     Delete,
+    /// A stop of the selected thread's turn: nothing to put back.
+    Stop,
+    /// A change to the selected thread's queue: nothing to put back.
+    Queue,
     /// A rename: the name goes back into its row if it fails.
     Rename { target: Target, name: String },
     /// An answer to a thread's approval: nothing to put back; its card's
