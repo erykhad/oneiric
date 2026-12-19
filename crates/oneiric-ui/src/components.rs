@@ -18,10 +18,9 @@
 //! - [`WindowCaptions`]: Windows' minimize, maximize and close buttons, as
 //!   a window that draws its own title bar shows them.
 //! - [`ListRow`]: a 30px sidebar row: a nested row's marker column (a
-//!   thread), a label (or a field editing it) with a chevron after it on
-//!   hover (a project), meta, actions (always or on hover), hover and
-//!   selected fills, and a context menu (gpui-component's
-//!   [`ContextMenuExt`]).
+//!   thread), a label (or a field editing it) with a chevron after it (a
+//!   project), meta, actions (always or on hover), hover and selected
+//!   fills, and a context menu (gpui-component's [`ContextMenuExt`]).
 //! - [`IconButton`]: a ghost square button with an icon, on or off when it
 //!   toggles a panel.
 //! - [`SendButton`]: the composer's send button: a dim fill while there is
@@ -690,7 +689,7 @@ impl RenderOnce for WindowCaptions {
 
 /// A sidebar row, [`ListRow::height`] tall and as wide as the sidebar:
 /// for a nested row a marker column (a thread's agent mark), its label
-/// with, right after it, an icon shown on hover (a project's chevron, as
+/// with, right after it, a disclosure icon (a project's chevron, where
 /// Zed's threads sidebar has it), then meta and actions. With
 /// [`ListRow::detail`] it is two lines (give it [`RowHeight::Thread`]): the
 /// label over a quieter line (when, and what state). Filled on hover and when selected; square, as everything set into a pane is. Its [`Tag`]
@@ -783,9 +782,8 @@ impl ListRow {
         self
     }
 
-    /// The disclosure icon right after the label, shown while the pointer
-    /// is over the row (and not while [`ListRow::editor`] is): a chevron,
-    /// [`IconSize::Small`], muted.
+    /// The disclosure icon right after the label, always shown (but not
+    /// while [`ListRow::editor`] is): a chevron, [`IconSize::Small`], muted.
     pub fn disclosure(mut self, icon: impl Into<Icon>) -> Self {
         self.disclosure = Some(icon.into());
         self
@@ -865,9 +863,9 @@ impl RenderOnce for ListRow {
                 .when(self.emphasis, |label| label.font_weight(HEADING_WEIGHT))
                 .child(self.label),
         };
-        // The disclosure right after the label's text, shown on hover, as Zed's
-        // project header shows its chevron; a field editing the label takes
-        // its room, so none then.
+        // The disclosure right after the label's text, where Zed's project
+        // header puts its chevron; a field editing the label takes its
+        // room, so none then.
         let label = match self.disclosure.filter(|_| !editing) {
             Some(icon) => div()
                 .flex_1()
@@ -881,8 +879,6 @@ impl RenderOnce for ListRow {
                         .flex_none()
                         .flex()
                         .text_color(muted)
-                        .opacity(0.)
-                        .group_hover(group.clone(), |style| style.opacity(1.))
                         .child(icon.size(IconSize::Small.px())),
                 ),
             None => label,
