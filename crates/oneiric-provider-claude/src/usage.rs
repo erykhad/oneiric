@@ -90,9 +90,11 @@ fn plan_name(kind: &str) -> Option<String> {
     Some(format!("Claude {name}"))
 }
 
-/// The windows to show, in order. The headline goes first: the session
-/// (`five_hour`) if there is one, else the week (`seven_day`), else
-/// whichever comes first; listing them in this order puts it there.
+/// The windows to show, in order. The headline goes first: a reached limit
+/// that refuses every request (the session or the week; the later reset if
+/// both, an unknown one counting as later), else the session (`five_hour`)
+/// if there is one, else the week (`seven_day`), else whichever comes
+/// first. A reached per-model limit does not lead: other models still work.
 /// `seven_day_oauth_apps` is left out: it counts third-party apps signed in
 /// with the plan, which oneiric (driving `claude` itself) never uses, and
 /// Claude Code's own `/usage` does not show it either.
@@ -124,7 +126,22 @@ fn windows(limits: &RateLimits) -> Vec<PlanWindow> {
             model.resets_at.as_deref(),
         )
     });
-    keyed.chain(scoped).collect()
+    let mut windows: Vec<PlanWindow> = keyed.chain(scoped).collect();
+    let blocking = windows
+        .iter()
+        .enumerate()
+        .filter(|(_, window)| {
+            window.status == WindowStatus::Limited
+                && matches!(window.id.as_str(), "five_hour" | "seven_day")
+        })
+        // `None` (unknown) sorts after every known reset.
+        .max_by_key(|(_, window)| window.resets_at_ms.unwrap_or(u64::MAX))
+        .map(|(at, _)| at);
+    if let Some(at) = blocking {
+        let headline = windows.remove(at);
+        windows.insert(0, headline);
+    }
+    windows
 }
 
 /// A window, unless its utilization is unknown. `get_usage` gives it from 0
@@ -229,6 +246,47 @@ mod tests {
             "seven_day": window(12.),
         }));
         assert_eq!(ids(&plan), ["seven_day", "seven_day_sonnet"]);
+    }
+
+    /// A spent week refuses every request whatever the session says, so
+    /// it leads: the meter must not show a calm session share then.
+    #[test]
+    fn a_reached_limit_that_blocks_everything_leads() {
+        let reached = |resets_at: &str| json!({"utilization": 100, "resets_at": resets_at});
+        let plan = limits(json!({
+            "five_hour": window(20.),
+            "seven_day": reached("2026-12-22T08:00:00Z"),
+        }));
+        assert_eq!(ids(&plan), ["seven_day", "five_hour"]);
+        // Both reached: work resumes only when the later one resets.
+        let plan = limits(json!({
+            "five_hour": reached("2026-12-19T13:00:00Z"),
+            "seven_day": reached("2026-12-22T08:00:00Z"),
+        }));
+        assert_eq!(ids(&plan), ["seven_day", "five_hour"]);
+        let plan = limits(json!({
+            "five_hour": reached("2026-12-23T13:00:00Z"),
+            "seven_day": reached("2026-12-22T08:00:00Z"),
+        }));
+        assert_eq!(ids(&plan), ["five_hour", "seven_day"]);
+        // An unknown reset may be the later one.
+        let plan = limits(json!({
+            "five_hour": {"utilization": 100},
+            "seven_day": reached("2026-12-22T08:00:00Z"),
+        }));
+        assert_eq!(ids(&plan), ["five_hour", "seven_day"]);
+    }
+
+    /// A spent per-model limit leaves the other models working: the
+    /// session still leads.
+    #[test]
+    fn a_reached_model_limit_does_not_lead() {
+        let plan = limits(json!({
+            "five_hour": window(20.),
+            "seven_day_opus": window(100.),
+            "model_scoped": [{"display_name": "Fable", "utilization": 100}],
+        }));
+        assert_eq!(ids(&plan), ["five_hour", "seven_day_opus", "Fable"]);
     }
 
     #[test]
