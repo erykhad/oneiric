@@ -15,6 +15,7 @@ test-support = ["gpui/test-support"]
 anyhow.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
+jiff = { workspace = true, features = ["tz-system", "tzdb-bundle-platform"] }
 oneiric-protocol.workspace = true
 rust-embed = { version = "8.14.0", features = ["include-exclude"] }
 serde.workspace = true

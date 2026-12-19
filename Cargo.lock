@@ -4701,6 +4701,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui_platform",
+ "jiff 1.1.1",
  "oneiric-protocol",
  "oneiric-ui",
  "rust-embed",

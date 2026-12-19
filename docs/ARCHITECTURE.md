@@ -472,14 +472,19 @@ its target; `+N −N` for an edit), a tool's output or an edit's change
 under its row (open for a failed call, otherwise on a click), the reply
 streaming with a caret, and how the turn ended ("Stopped by you" across
 the conversation; a notice for a restart, a usage limit, or a failure with
-`claude`'s stderr lines, and Retry on a turn the thread's row lists in
+`claude`'s stderr lines under "Last lines claude wrote to stderr", and Retry on a turn the thread's row lists in
 `retry_turns`, which sends `retry_turn` through
-`WorkspaceModel::submit_retry` and waits while it is on its way). The
+`WorkspaceModel::submit_retry` and waits while it is on its way), with a
+line across the conversation where a turn starts on another local day
+than the one before ("Today", "Yesterday", "Mon 14 Dec"; the view reads
+the time zone, `clock::utc_offset_ms`, and hands the model its offset). The
 view (`views::conversation`) lists the rows
 in gpui's variable-height `list`, which follows the newest row while it
-is scrolled to the end; the earliest row, "Loading earlier messages",
-asks for the page before (`read_transcript`) as it comes near the view,
-and rows added above keep the view where it was. A thread with no turns
+is scrolled to the end, and shows "Jump to latest" over its foot while
+the user has scrolled away from it (which scrolls back and follows again);
+the earliest row, "Loading earlier messages", asks for the page before
+(`read_transcript`) as it comes near the view, and rows added above keep
+the view where it was. A thread with no turns
 shows Zed's empty panel ("Send a message to start Claude"). An approval
 still waiting keeps its card over the composer; an answered one shows in
 its tool call's row. A wait for a usage limit's notice ends with

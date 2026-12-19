@@ -22,7 +22,8 @@ use crate::components::{ActionButton, AgentMark, EmptyState};
 use crate::components::{MenuTrigger, TriggerFace};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
-    ActiveColors as _, Color, ControlSize, IconSize, Radius, StyledTypography as _, TextSize,
+    ActiveColors as _, Color, ControlSize, Elevation, IconSize, Radius, StyledTypography as _,
+    TextSize,
 };
 use crate::view_model::auto_resume::AUTO_RESUME_LABEL;
 use crate::view_model::subagents::ASKED_LABEL;
@@ -40,6 +41,11 @@ const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
 const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
 /// What a turn's Retry button says (the canvas's ConvError board).
 const RETRY_LABEL: &str = "Retry";
+const ARROW_DOWN_ICON: &str = "icons/arrow-down.svg";
+/// The button that brings the newest row back, over the list's foot.
+const JUMP_TO_LATEST_LABEL: &str = "Jump to latest";
+const JUMP_BOTTOM: Pixels = px(14.);
+const JUMP_HEIGHT: Pixels = px(28.);
 
 /// The design's gaps: 22 between a message and the turn under it, 12
 /// between what a turn shows; tool rows 26 tall. The design's verb column
@@ -116,9 +122,22 @@ impl WorkspaceView {
         if !transcript.loaded() {
             return div().flex_1().into_any_element();
         }
+        // While the user has scrolled away from the newest row, a button
+        // over the list's foot brings it back (and follows it again).
+        let jump = (!self.conversation.is_following_tail()).then(|| {
+            div()
+                .absolute()
+                .bottom(JUMP_BOTTOM)
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(jump_to_latest(cx))
+        });
         div()
             .flex_1()
             .min_h_0()
+            .relative()
             .flex()
             .flex_col()
             .child(
@@ -131,12 +150,30 @@ impl WorkspaceView {
                 .flex_1()
                 .min_h_0(),
             )
+            .children(jump)
             .tagged(Tag::new(selector::CONVERSATION, Role::List, "Conversation"))
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .into_any_element()
+    }
+
+    /// Show the conversation's earliest rows, as a user scrolling up
+    /// would, so it no longer follows the newest (for gallery fixtures:
+    /// "Jump to latest" shows).
+    pub fn scroll_conversation_to_top(&mut self) {
+        self.sync_conversation();
+        self.conversation.set_follow_mode(FollowMode::Normal);
+        self.conversation.scroll_to(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        });
+    }
+
+    /// Scroll to the newest row and follow it again.
+    fn jump_to_latest(&mut self) {
+        self.conversation.set_follow_mode(FollowMode::Tail);
     }
 
     /// Row `index` of `conversation`, with the gap the design puts over
@@ -161,7 +198,8 @@ impl WorkspaceView {
             (_, None) if conversation == Conversation::Subagent => px(16.),
             (_, None) => px(24.),
             // A message, and what follows a turn, stand apart.
-            (Row::User { .. } | Row::Marker { .. }, _) | (_, Some(Row::User { .. })) => TURN_GAP,
+            (Row::User { .. } | Row::Marker { .. } | Row::Day { .. }, _)
+            | (_, Some(Row::User { .. } | Row::Day { .. })) => TURN_GAP,
             // Tool rows sit together; their output under them.
             (Row::Tool(_), Some(Row::Tool(_))) => px(0.),
             (Row::Output { .. } | Row::Change { .. }, Some(Row::Tool(_))) => px(4.),
@@ -192,7 +230,7 @@ impl WorkspaceView {
             Row::Tool(tool) => self.tool_row(conversation, tool, cx),
             Row::Output { text, tone, .. } => output(text, tone, cx),
             Row::Change { removed, added, .. } => change(removed, added, cx),
-            Row::Marker { text } => marker(text, cx),
+            Row::Marker { text } | Row::Day { label: text } => marker(text, cx),
             Row::Ask(card) => self.ask_card(card, cx),
             Row::Answered(card) => self.answered_card(card, cx),
             Row::Plan { key, card } => self.plan_card(key, card, cx),
@@ -201,6 +239,7 @@ impl WorkspaceView {
                 title,
                 detail,
                 lines,
+                lines_label,
                 menu,
                 retry,
             } => {
@@ -208,7 +247,7 @@ impl WorkspaceView {
                 let action = menu
                     .and_then(|NoticeMenu::AutoResume| self.auto_resume_trigger(cx))
                     .or_else(|| retry.map(|retry| self.retry_button(retry, cx)));
-                notice(tone, title, detail, lines, action, cx)
+                notice(tone, title, detail, lines, lines_label, action, cx)
             }
         };
         match conversation {
@@ -483,6 +522,43 @@ pub(super) fn sync_list(list: &ListState, shown: &mut Vec<Row>, rows: Vec<Row>) 
     *shown = rows;
 }
 
+/// The pill that brings the newest row back: an arrow and "Jump to
+/// latest", raised over the conversation, as the history board draws it.
+fn jump_to_latest(cx: &mut Context<WorkspaceView>) -> AnyElement {
+    let colors = cx.colors();
+    let text = colors.color(Color::Default);
+    div()
+        .id(selector::JUMP_TO_LATEST)
+        .h(JUMP_HEIGHT)
+        .px_3()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .rounded(JUMP_HEIGHT / 2.)
+        // It floats over the conversation: an overlay's surface, edge
+        // and shadow.
+        .border_1()
+        .border_color(colors.border_variant)
+        .bg(Elevation::Overlay.background(colors))
+        .shadow(Elevation::Overlay.shadow(colors))
+        .cursor_pointer()
+        .hover(|style| style.bg(colors.element_hover))
+        .typography(TextSize::Meta, cx)
+        .text_color(text)
+        .child(icon(ARROW_DOWN_ICON, IconSize::XSmall, text))
+        .child(JUMP_TO_LATEST_LABEL)
+        .on_click(cx.listener(|this, _, _window, cx| {
+            this.jump_to_latest();
+            cx.notify();
+        }))
+        .tagged(Tag::new(
+            selector::JUMP_TO_LATEST,
+            Role::Button,
+            JUMP_TO_LATEST_LABEL,
+        ))
+        .into_any_element()
+}
+
 fn icon(path: &'static str, size: IconSize, color: gpui::Hsla) -> impl IntoElement {
     svg()
         .flex_none()
@@ -707,22 +783,35 @@ fn notice(
     title: String,
     detail: String,
     lines: Vec<String>,
+    lines_label: Option<String>,
     action: Option<AnyElement>,
     cx: &App,
 ) -> AnyElement {
     let colors = cx.colors();
     let dot_color = tone.map_or(colors.color(Color::Muted), |tone| colors.tone(tone));
+    let label = lines_label.map(|label| {
+        div()
+            .px_3()
+            .pb_1()
+            .typography(TextSize::Hint, cx)
+            .text_color(colors.color(Color::Placeholder))
+            .child(label)
+    });
     let well = (!lines.is_empty()).then(|| {
         div()
             .px_3()
             .pb_3()
-            .child(well(cx).children(lines.into_iter().map(|line| {
-                div()
-                    .px_3()
-                    .whitespace_nowrap()
-                    .text_color(colors.color(Color::Muted))
-                    .child(line)
-            })))
+            .child(
+                well(cx)
+                    .children(label)
+                    .children(lines.into_iter().map(|line| {
+                        div()
+                            .px_3()
+                            .whitespace_nowrap()
+                            .text_color(colors.color(Color::Muted))
+                            .child(line)
+                    })),
+            )
     });
     div()
         .flex()

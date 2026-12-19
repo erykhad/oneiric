@@ -92,7 +92,7 @@ use oneiric_protocol::{
 };
 
 use self::settings::OpenSettings;
-use crate::clock::unix_now_ms;
+use crate::clock::{unix_now_ms, utc_offset_ms};
 use crate::components::{
     ActionButton, AgentMark, Approval, Bar, Dot, EmptyState, IconButton, ListRow, MenuTrigger,
     Notice, Pane, PanelTabs, PlaceholderRow, SearchBox, SendButton, StatusBar, StopButton,
@@ -513,7 +513,9 @@ impl Focusable for WorkspaceView {
 
 impl WorkspaceView {
     pub fn new(mut model: WorkspaceModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        model.set_now(unix_now_ms());
+        let now = unix_now_ms();
+        model.set_now(now);
+        model.set_utc_offset(utc_offset_ms(now));
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder(COMPOSER_PLACEHOLDER));
         let message = cx.new(|cx| InputState::new(window, cx).placeholder(MESSAGE_PLACEHOLDER));
         let rename = cx.new(|cx| InputState::new(window, cx));
@@ -566,6 +568,16 @@ impl WorkspaceView {
             conversation: {
                 let list = ListState::new(0, ListAlignment::Top, conversation::OVERDRAW);
                 list.set_follow_mode(FollowMode::Tail);
+                // "Jump to latest" shows while the list does not follow its
+                // newest row: redraw when that changes.
+                let view = cx.entity().downgrade();
+                let mut following = true;
+                list.set_scroll_handler(move |event, _window, cx| {
+                    if event.is_following_tail != following {
+                        following = event.is_following_tail;
+                        let _ = view.update(cx, |_, cx| cx.notify());
+                    }
+                });
                 list
             },
             conversation_rows: Vec::new(),
@@ -581,7 +593,9 @@ impl WorkspaceView {
                 loop {
                     cx.background_executor().timer(AGE_TICK).await;
                     let ticked = this.update(cx, |this, cx| {
-                        this.model.set_now(unix_now_ms());
+                        let now = unix_now_ms();
+                        this.model.set_now(now);
+                        this.model.set_utc_offset(utc_offset_ms(now));
                         cx.notify();
                     });
                     if ticked.is_err() {

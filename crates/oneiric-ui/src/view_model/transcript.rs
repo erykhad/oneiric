@@ -74,6 +74,9 @@ pub enum Row {
     /// Claude's plan, waiting or answered (boards 29–31); `key` opens an
     /// answered one.
     Plan { key: Key, card: PlanCard },
+    /// A line across the conversation where a new day starts: "Today",
+    /// "Yesterday", "Mon 14 Dec".
+    Day { label: String },
     /// A block that says how a turn stopped, or what it waits for.
     Notice {
         tone: Option<Tone>,
@@ -81,6 +84,8 @@ pub enum Row {
         detail: String,
         /// Lines shown under it in a code well (the agent's stderr).
         lines: Vec<String>,
+        /// What the lines are, over them in the well.
+        lines_label: Option<String>,
         /// A menu at its end: the thread's auto-resume, on a wait for a
         /// usage limit.
         menu: Option<NoticeMenu>,
@@ -205,6 +210,9 @@ pub struct TranscriptModel {
     /// Where the user is in answering each request's questions, until
     /// the answers are sent.
     asks: HashMap<String, AskProgress>,
+    /// How far local time is ahead of UTC, as the view last said, so a
+    /// day divider falls at local midnight.
+    utc_offset_ms: i64,
 }
 
 impl TranscriptModel {
@@ -219,9 +227,15 @@ impl TranscriptModel {
         if self.thread_id != thread_id {
             *self = Self {
                 thread_id,
+                utc_offset_ms: self.utc_offset_ms,
                 ..Self::default()
             };
         }
+    }
+
+    /// How far local time is ahead of UTC (the view reads the zone).
+    pub fn set_utc_offset(&mut self, offset_ms: i64) {
+        self.utc_offset_ms = offset_ms;
     }
 
     /// The newest page has come and nothing it holds is missing: it says
@@ -433,7 +447,18 @@ impl TranscriptModel {
             rows.push(Row::LoadingEarlier);
         }
         let last = self.turns.len().saturating_sub(1);
+        let today = local_day(now_ms, self.utc_offset_ms);
+        let mut previous_day = None;
         for (position, turn) in self.turns.iter().enumerate() {
+            // A divider where a turn starts on another day than the one
+            // before it.
+            let day = local_day(turn.header.started_at_ms, self.utc_offset_ms);
+            if previous_day.is_some_and(|previous| previous != day) {
+                rows.push(Row::Day {
+                    label: day_label(day, today),
+                });
+            }
+            previous_day = Some(day);
             let streaming = self
                 .streaming
                 .as_ref()
@@ -671,6 +696,7 @@ impl Layout<'_> {
                             None => "Claude goes on by itself once it resets.".to_owned(),
                         },
                         lines: Vec::new(),
+                        lines_label: None,
                         menu: Some(NoticeMenu::AutoResume),
                         retry: None,
                     });
@@ -755,6 +781,58 @@ impl Layout<'_> {
     }
 }
 
+/// Over the lines a failed turn's notice shows: what `claude` last wrote
+/// to stderr (the program, so its own name).
+pub const STDERR_LABEL: &str = "Last lines claude wrote to stderr";
+
+/// The local day `ms` falls on, counted from the Unix epoch, local time
+/// being `offset_ms` ahead of UTC.
+fn local_day(ms: u64, offset_ms: i64) -> i64 {
+    let local = i64::try_from(ms)
+        .unwrap_or(i64::MAX)
+        .saturating_add(offset_ms);
+    local.div_euclid(86_400_000)
+}
+
+/// How a day divider names local day `day`, today being `today`:
+/// "Today", "Yesterday", "Mon 14 Dec" this year, "Mon 14 Dec 2025" in
+/// another.
+pub fn day_label(day: i64, today: i64) -> String {
+    if day == today {
+        return "Today".to_owned();
+    }
+    if day == today - 1 {
+        return "Yesterday".to_owned();
+    }
+    const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (year, month, date) = civil(day);
+    let weekday = WEEKDAYS[usize::try_from(day.rem_euclid(7)).unwrap_or(0)];
+    let month = MONTHS[usize::try_from(month - 1).unwrap_or(0)];
+    if year == civil(today).0 {
+        format!("{weekday} {date} {month}")
+    } else {
+        format!("{weekday} {date} {month} {year}")
+    }
+}
+
+/// The calendar date (year, month from 1, day from 1) of a day counted
+/// from the Unix epoch (Howard Hinnant's `civil_from_days`).
+fn civil(day: i64) -> (i64, i64, i64) {
+    let z = day + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let date = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, date)
+}
+
 /// What a turn the agent began by itself says.
 const WENT_ON: &str = "Claude went on by itself";
 
@@ -780,6 +858,7 @@ fn ending_rows(
             }
             .to_owned(),
             lines: Vec::new(),
+            lines_label: None,
             menu: None,
             retry,
         }),
@@ -798,6 +877,7 @@ fn ending_rows(
                 (None, None) => "Send a message after it resets to go on.".to_owned(),
             },
             lines: Vec::new(),
+            lines_label: None,
             menu: None,
             retry: None,
         }),
@@ -806,6 +886,7 @@ fn ending_rows(
             title: "Claude stopped with an error".to_owned(),
             detail: message.clone(),
             lines: details.clone(),
+            lines_label: (!details.is_empty()).then(|| STDERR_LABEL.to_owned()),
             menu: None,
             retry,
         }),
@@ -1238,6 +1319,7 @@ mod tests {
                 title: "Claude stopped with an error".into(),
                 detail: "claude exited during the turn".into(),
                 lines: vec!["socket hang up".into()],
+                lines_label: Some(STDERR_LABEL.into()),
                 menu: None,
                 retry: None,
             }
@@ -1461,6 +1543,58 @@ mod tests {
                 new_count: 0
             }
         );
+    }
+
+    #[test]
+    fn a_day_divider_goes_where_a_turn_starts_on_another_local_day() {
+        const DAY: u64 = 86_400_000;
+        // 2026-12-19 14:00 UTC, and the turns a day and a moment before.
+        let now = 1_797_688_800_000;
+        let at = |turn: u64, started: u64| WireTurn {
+            header: WireTurnHeader {
+                started_at_ms: started,
+                ..header(turn, Some("x"), Some(WireTurnOutcome::Completed))
+            },
+            entries: vec![],
+        };
+        let mut model = shown(
+            vec![
+                at(1, now - DAY - 3_600_000),
+                at(2, now - DAY),
+                at(3, now - 60_000),
+            ],
+            None,
+        );
+        let days = |model: &TranscriptModel| {
+            model
+                .rows(now, None, &Actions::NONE)
+                .into_iter()
+                .filter_map(|row| match row {
+                    Row::Day { label } => Some(label),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // In UTC turns 1 and 2 are on the 18th, turn 3 today.
+        assert_eq!(days(&model), ["Today"]);
+        // Ten hours behind, the same.
+        model.set_utc_offset(-10 * 3_600_000);
+        assert_eq!(days(&model), ["Today"]);
+        // Ten and a half hours ahead, turn 1 starts at 23:30 on the 18th,
+        // turn 2 at 00:30 on the 19th, and turn 3 on the 20th, today.
+        model.set_utc_offset(37_800_000);
+        assert_eq!(days(&model), ["Yesterday", "Today"]);
+    }
+
+    #[test]
+    fn a_day_is_named_as_the_design_names_it() {
+        // 2026-12-19 is a Saturday, day 20806 since the epoch.
+        let today = 20_806;
+        assert_eq!(day_label(today, today), "Today");
+        assert_eq!(day_label(today - 1, today), "Yesterday");
+        assert_eq!(day_label(today - 5, today), "Mon 14 Dec");
+        assert_eq!(day_label(today - 365, today), "Fri 19 Dec 2025");
+        assert_eq!(civil(0), (1970, 1, 1));
     }
 
     #[test]
