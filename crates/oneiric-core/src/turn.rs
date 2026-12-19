@@ -74,6 +74,21 @@ pub struct CurrentTurn {
     pub approvals: Vec<PendingApproval>,
 }
 
+/// A message the user sent while a turn ran, waiting in the thread's
+/// queue to be sent (as Zed's agent panel queues them): the next one goes
+/// when a turn completes, unless the queue is paused (a turn that did not
+/// complete, or a stop, pauses it; sending a message resumes it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedMessage {
+    /// Its number in the thread's queue, from 1, never used again.
+    pub id: u64,
+    /// The message, as typed.
+    pub text: String,
+    /// The user asked to send it now: the running turn is being
+    /// interrupted, and it goes as soon as that turn ends.
+    pub sending: bool,
+}
+
 /// Where a thread's provider runs: its project's root, or the user's home
 /// folder for a thread in no project (ADR 0008). The core names the home
 /// folder without knowing where it is; the executor finds it.

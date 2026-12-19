@@ -1,7 +1,8 @@
 //! Ready-made models for the gallery and tests.
 
 use oneiric_protocol::{
-    ProjectId, ThreadId, WireApproval, WireMachine, WireProject, WireThread, WireThreadStatus,
+    ProjectId, ThreadId, WireApproval, WireMachine, WireProject, WireQueuedMessage, WireThread,
+    WireThreadStatus,
 };
 
 use super::WorkspaceModel;
@@ -29,6 +30,8 @@ impl WorkspaceModel {
                 created_at_ms: minutes_ago(id * 7),
                 archived_at_ms: None,
                 status: Default::default(),
+                queue: Vec::new(),
+                queue_paused: false,
                 approvals: Vec::new(),
             })
             .collect();
@@ -56,6 +59,8 @@ impl WorkspaceModel {
             created_at_ms: minutes_ago(minutes),
             archived_at_ms: None,
             status: Default::default(),
+            queue: Vec::new(),
+            queue_paused: false,
             approvals: Vec::new(),
         };
         model.show_snapshot(
@@ -99,6 +104,8 @@ impl WorkspaceModel {
             created_at_ms: minutes_ago(12 * 24 * 60),
             archived_at_ms: None,
             status: Default::default(),
+            queue: Vec::new(),
+            queue_paused: false,
             approvals: Vec::new(),
         });
         model.upsert_thread(&WireThread {
@@ -108,6 +115,8 @@ impl WorkspaceModel {
             created_at_ms: minutes_ago(4),
             archived_at_ms: Some(1),
             status: Default::default(),
+            queue: Vec::new(),
+            queue_paused: false,
             approvals: Vec::new(),
         });
         model.toggle_archived();
@@ -132,6 +141,8 @@ impl WorkspaceModel {
             status: WireThreadStatus::WaitingForUsageLimit {
                 resets_at_ms: Some(now + (2 * 60 + 14) * 60_000 + 30_000),
             },
+            queue: Vec::new(),
+            queue_paused: false,
             approvals: Vec::new(),
         });
         model.upsert_thread(&WireThread {
@@ -143,6 +154,8 @@ impl WorkspaceModel {
             status: WireThreadStatus::UsageLimited {
                 resets_at_ms: Some(now + 65 * 60_000 + 30_000),
             },
+            queue: Vec::new(),
+            queue_paused: false,
             approvals: Vec::new(),
         });
         model.upsert_thread(&WireThread {
@@ -152,6 +165,8 @@ impl WorkspaceModel {
             created_at_ms: minutes_ago(2 * 24 * 60),
             archived_at_ms: None,
             status: WireThreadStatus::Failed,
+            queue: Vec::new(),
+            queue_paused: false,
             approvals: Vec::new(),
         });
         model.upsert_thread(&WireThread {
@@ -161,6 +176,8 @@ impl WorkspaceModel {
             created_at_ms: minutes_ago(0),
             archived_at_ms: None,
             status: WireThreadStatus::Running,
+            queue: Vec::new(),
+            queue_paused: false,
             approvals: Vec::new(),
         });
         model.set_now(now);
@@ -187,9 +204,50 @@ impl WorkspaceModel {
                 description: Some("Add the component library to oneiric-ui".into()),
                 requested_at_ms: now,
             }],
+            queue: Vec::new(),
+            queue_paused: false,
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
+        model
+    }
+}
+
+impl WorkspaceModel {
+    /// [`Self::fixture_with_turns`] with two messages queued on the
+    /// selected, running thread (the first on its way if `sending`), or,
+    /// if `paused`, that thread stopped with one message left in its
+    /// paused queue, for the gallery and tests.
+    pub fn fixture_with_queue(sending: bool, paused: bool) -> Self {
+        let mut model = Self::fixture_with_turns();
+        let queued = |id: u64, text: &str, sending| WireQueuedMessage {
+            message_id: id,
+            text: text.into(),
+            sending,
+        };
+        let queue = if paused {
+            vec![queued(2, "Mount it on /api/reports too", false)]
+        } else {
+            vec![
+                queued(1, "Also add a test for a burst of 20 requests", sending),
+                queued(2, "Mount it on /api/reports too", false),
+            ]
+        };
+        model.upsert_thread(&WireThread {
+            thread_id: ThreadId::new(4),
+            project_id: Some(ProjectId::new(1)),
+            title: "Projects and threads in the sidebar".into(),
+            created_at_ms: minutes_ago(0),
+            archived_at_ms: None,
+            status: if paused {
+                WireThreadStatus::Idle
+            } else {
+                WireThreadStatus::Running
+            },
+            queue,
+            queue_paused: paused,
+            approvals: Vec::new(),
+        });
         model
     }
 }

@@ -121,6 +121,31 @@ enum Stored {
         thread_id: u64,
         turn: u64,
     },
+    MessageQueued {
+        thread_id: u64,
+        message_id: u64,
+        text: String,
+    },
+    QueuedMessageEdited {
+        thread_id: u64,
+        message_id: u64,
+        text: String,
+    },
+    QueuedMessageRemoved {
+        thread_id: u64,
+        message_id: u64,
+    },
+    QueueCleared {
+        thread_id: u64,
+    },
+    QueuedMessageSteered {
+        thread_id: u64,
+        message_id: u64,
+    },
+    QueuedMessageSent {
+        thread_id: u64,
+        message_id: u64,
+    },
     TurnEnded {
         thread_id: u64,
         turn: u64,
@@ -397,6 +422,48 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             thread_id: thread_id.get(),
             turn: *turn,
         },
+        Event::MessageQueued {
+            thread_id,
+            message_id,
+            text,
+        } => Stored::MessageQueued {
+            thread_id: thread_id.get(),
+            message_id: *message_id,
+            text: text.clone(),
+        },
+        Event::QueuedMessageEdited {
+            thread_id,
+            message_id,
+            text,
+        } => Stored::QueuedMessageEdited {
+            thread_id: thread_id.get(),
+            message_id: *message_id,
+            text: text.clone(),
+        },
+        Event::QueuedMessageRemoved {
+            thread_id,
+            message_id,
+        } => Stored::QueuedMessageRemoved {
+            thread_id: thread_id.get(),
+            message_id: *message_id,
+        },
+        Event::QueueCleared { thread_id } => Stored::QueueCleared {
+            thread_id: thread_id.get(),
+        },
+        Event::QueuedMessageSteered {
+            thread_id,
+            message_id,
+        } => Stored::QueuedMessageSteered {
+            thread_id: thread_id.get(),
+            message_id: *message_id,
+        },
+        Event::QueuedMessageSent {
+            thread_id,
+            message_id,
+        } => Stored::QueuedMessageSent {
+            thread_id: thread_id.get(),
+            message_id: *message_id,
+        },
         Event::TurnEnded {
             thread_id,
             turn,
@@ -549,6 +616,48 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
         Stored::TurnStopRequested { thread_id, turn } => Event::TurnStopRequested {
             thread_id: ThreadId::new(thread_id),
             turn,
+        },
+        Stored::MessageQueued {
+            thread_id,
+            message_id,
+            text,
+        } => Event::MessageQueued {
+            thread_id: ThreadId::new(thread_id),
+            message_id,
+            text,
+        },
+        Stored::QueuedMessageEdited {
+            thread_id,
+            message_id,
+            text,
+        } => Event::QueuedMessageEdited {
+            thread_id: ThreadId::new(thread_id),
+            message_id,
+            text,
+        },
+        Stored::QueuedMessageRemoved {
+            thread_id,
+            message_id,
+        } => Event::QueuedMessageRemoved {
+            thread_id: ThreadId::new(thread_id),
+            message_id,
+        },
+        Stored::QueueCleared { thread_id } => Event::QueueCleared {
+            thread_id: ThreadId::new(thread_id),
+        },
+        Stored::QueuedMessageSteered {
+            thread_id,
+            message_id,
+        } => Event::QueuedMessageSteered {
+            thread_id: ThreadId::new(thread_id),
+            message_id,
+        },
+        Stored::QueuedMessageSent {
+            thread_id,
+            message_id,
+        } => Event::QueuedMessageSent {
+            thread_id: ThreadId::new(thread_id),
+            message_id,
         },
         Stored::TurnEnded {
             thread_id,
@@ -873,6 +982,49 @@ mod tests {
                 r#"{"type":"turn_stop_requested","thread_id":3,"turn":1}"#,
             ),
             (
+                Event::MessageQueued {
+                    thread_id: ThreadId::new(3),
+                    message_id: 3,
+                    text: "Also add a test".into(),
+                },
+                r#"{"type":"message_queued","thread_id":3,"message_id":3,"text":"Also add a test"}"#,
+            ),
+            (
+                Event::QueuedMessageEdited {
+                    thread_id: ThreadId::new(3),
+                    message_id: 3,
+                    text: "Also add a test".into(),
+                },
+                r#"{"type":"queued_message_edited","thread_id":3,"message_id":3,"text":"Also add a test"}"#,
+            ),
+            (
+                Event::QueuedMessageRemoved {
+                    thread_id: ThreadId::new(3),
+                    message_id: 3,
+                },
+                r#"{"type":"queued_message_removed","thread_id":3,"message_id":3}"#,
+            ),
+            (
+                Event::QueueCleared {
+                    thread_id: ThreadId::new(3),
+                },
+                r#"{"type":"queue_cleared","thread_id":3}"#,
+            ),
+            (
+                Event::QueuedMessageSteered {
+                    thread_id: ThreadId::new(3),
+                    message_id: 3,
+                },
+                r#"{"type":"queued_message_steered","thread_id":3,"message_id":3}"#,
+            ),
+            (
+                Event::QueuedMessageSent {
+                    thread_id: ThreadId::new(3),
+                    message_id: 3,
+                },
+                r#"{"type":"queued_message_sent","thread_id":3,"message_id":3}"#,
+            ),
+            (
                 Event::TurnEnded {
                     thread_id: ThreadId::new(3),
                     turn: 1,
@@ -961,10 +1113,16 @@ mod tests {
                 | Event::ApprovalResolved { .. }
                 | Event::ToolCallDenied { .. }
                 | Event::TurnStopRequested { .. }
+                | Event::MessageQueued { .. }
+                | Event::QueuedMessageEdited { .. }
+                | Event::QueuedMessageRemoved { .. }
+                | Event::QueueCleared { .. }
+                | Event::QueuedMessageSteered { .. }
+                | Event::QueuedMessageSent { .. }
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 28);
+        assert_eq!(pinned().len(), 34);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as

@@ -38,20 +38,25 @@ use std::collections::HashSet;
 use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
     ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireMachine, WireProject,
-    WireThread, WireThreadStatus,
+    WireQueuedMessage, WireThread, WireThreadStatus,
 };
 
 use self::submissions::{Pending, Submissions};
 use super::usage::UsageMeter;
-use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId};
+use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, composer_ready};
+
+/// The selected thread's composer's placeholder, as the design labels it.
+pub const MESSAGE_PLACEHOLDER: &str = "Message";
 
 mod approvals;
 mod fixtures;
+mod queue;
 mod sidebar;
 mod status;
 mod submissions;
 
 pub use self::approvals::ApprovalCard;
+pub use self::queue::{QUEUE_PLACEHOLDER, QueueEntry, QueueList};
 pub use self::sidebar::{RowStatus, SidebarEntry};
 pub use self::status::Banner;
 
@@ -83,6 +88,10 @@ pub struct ThreadRow {
     pub status: WireThreadStatus,
     /// The tool calls its agent waits for an answer to, oldest first.
     pub approvals: Vec<WireApproval>,
+    /// Messages waiting to be sent, in the order they go.
+    pub queue: Vec<WireQueuedMessage>,
+    /// Whether the queue waits for the user.
+    pub queue_paused: bool,
 }
 
 impl ThreadRow {
@@ -690,14 +699,26 @@ impl WorkspaceModel {
 
     /// The command for the selected thread's composer: `text`, sent as
     /// typed, to the thread, with the id its outcome will be reported
-    /// under. `None` if no thread is selected or there is no connection
-    /// (the status line says so). Whether it may be sent (it is empty, or
-    /// the thread is running a turn) is the daemon's decision; a refusal
-    /// comes back as [`CommandOutcome::Rejected`] and the text with it.
+    /// under (while a turn runs, the daemon queues it). `None` if no
+    /// thread is selected or there is no connection (the status line says
+    /// so). Whether it may be sent (it is empty, say) is the daemon's
+    /// decision; a refusal comes back as [`CommandOutcome::Rejected`] and
+    /// the text with it.
+    ///
+    /// With nothing typed and a message queued, it sends the queue's first
+    /// now instead, as Enter in Zed's empty message editor fast-tracks it.
     pub fn submit_message(&mut self, text: &str) -> Option<(SubmissionId, WireCommand)> {
         let Selection::Thread(thread_id) = self.selection else {
             return None;
         };
+        if !composer_ready(text)
+            && let Some(first) = self
+                .thread(thread_id)
+                .and_then(|thread| thread.queue.first())
+                .filter(|first| !first.sending)
+        {
+            return self.submit_send_queued_now(first.message_id);
+        }
         let command = WireCommand::SendMessage {
             thread_id,
             text: text.to_owned(),
@@ -729,6 +750,78 @@ impl WorkspaceModel {
         }
         let thread_id = self.selected_thread()?;
         self.submit(Pending::Stop, WireCommand::StopTurn { thread_id })
+    }
+
+    /// The selected thread's queue, as the composer lists it over its
+    /// field; `None` while it is empty or no thread is selected.
+    pub fn selected_queue(&self) -> Option<QueueList> {
+        let thread = self.thread(self.selected_thread()?)?;
+        QueueList::of(&thread.queue, thread.queue_paused)
+    }
+
+    /// What the selected thread's composer says while empty: while a turn
+    /// runs, that what is typed is queued (as the design has it).
+    pub fn message_placeholder(&self) -> &'static str {
+        if self.selected_running() {
+            QUEUE_PLACEHOLDER
+        } else {
+            MESSAGE_PLACEHOLDER
+        }
+    }
+
+    /// The command that sends the selected thread's queued message `id`
+    /// now (its Send Now): the daemon stops a running turn first.
+    pub fn submit_send_queued_now(&mut self, id: u64) -> Option<(SubmissionId, WireCommand)> {
+        let thread_id = self.selected_thread()?;
+        let command = WireCommand::SendQueuedMessageNow {
+            thread_id,
+            message_id: id,
+        };
+        self.submit(Pending::Queue, command)
+    }
+
+    /// The command that takes the selected thread's queued message `id`
+    /// out unsent.
+    pub fn submit_remove_queued(&mut self, id: u64) -> Option<(SubmissionId, WireCommand)> {
+        let thread_id = self.selected_thread()?;
+        let command = WireCommand::RemoveQueuedMessage {
+            thread_id,
+            message_id: id,
+        };
+        self.submit(Pending::Queue, command)
+    }
+
+    /// Edit the selected thread's queued message `id`, as Zed's Edit on a
+    /// queued message does: it leaves the queue, and its text goes into
+    /// the composer (after what is there) to be sent again. Returns the
+    /// command that takes it out and the composer's new text; `None` if it
+    /// is not queued (or is on its way) or there is no connection.
+    pub fn submit_edit_queued(
+        &mut self,
+        id: u64,
+        composer: &str,
+    ) -> Option<(SubmissionId, WireCommand, String)> {
+        let thread = self.thread(self.selected_thread()?)?;
+        let text = thread
+            .queue
+            .iter()
+            .find(|message| message.message_id == id && !message.sending)?
+            .text
+            .clone();
+        let (submission, command) = self.submit_remove_queued(id)?;
+        let text = if composer.is_empty() {
+            text
+        } else {
+            format!("{composer}\n{text}")
+        };
+        Some((submission, command, text))
+    }
+
+    /// The command that takes every message out of the selected thread's
+    /// queue (Zed's Clear All).
+    pub fn submit_clear_queue(&mut self) -> Option<(SubmissionId, WireCommand)> {
+        let thread_id = self.selected_thread()?;
+        self.submit(Pending::Queue, WireCommand::ClearQueue { thread_id })
     }
 
     /// The approval cards over the selected thread's composer: what its
@@ -1329,6 +1422,8 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         archived: thread.archived_at_ms.is_some(),
         status: thread.status,
         approvals: thread.approvals.clone(),
+        queue: thread.queue.clone(),
+        queue_paused: thread.queue_paused,
     }
 }
 
@@ -1391,6 +1486,8 @@ mod tests {
             archived_at_ms: None,
             status: Default::default(),
             approvals: Vec::new(),
+            queue: Vec::new(),
+            queue_paused: false,
         }
     }
 
@@ -1920,6 +2017,108 @@ mod tests {
         }
         model.start_draft(Group::NoProject);
         assert!(!model.selected_running());
+    }
+
+    /// Thread 1, running a turn with "a" and "b" queued (`a` on its way if
+    /// `sending`), selected.
+    fn with_queue(sending: bool) -> WorkspaceModel {
+        let mut model = WorkspaceModel::fixture(0);
+        let queued = |id: u64, text: &str, sending| WireQueuedMessage {
+            message_id: id,
+            text: text.into(),
+            sending,
+        };
+        model.show_snapshot(
+            &[],
+            &[WireThread {
+                status: WireThreadStatus::Running,
+                queue: vec![queued(1, "a", sending), queued(2, "b", false)],
+                ..thread(1, None, "t")
+            }],
+        );
+        model.select_thread(ThreadId::new(1));
+        model
+    }
+
+    #[test]
+    fn a_running_threads_composer_says_messages_are_queued() {
+        let model = selected_thread_with(WireThreadStatus::Idle);
+        assert_eq!(model.message_placeholder(), MESSAGE_PLACEHOLDER);
+        assert_eq!(model.selected_queue(), None);
+        let model = with_queue(false);
+        assert_eq!(model.message_placeholder(), QUEUE_PLACEHOLDER);
+        let queue = model.selected_queue().unwrap();
+        assert_eq!(queue.title, "2 Queued Messages");
+        assert_eq!(queue.entries.len(), 2);
+    }
+
+    #[test]
+    fn each_queued_message_can_be_sent_now_removed_or_cleared() {
+        let thread_id = ThreadId::new(1);
+        let mut model = with_queue(false);
+        assert_eq!(
+            model.submit_send_queued_now(2).unwrap().1,
+            WireCommand::SendQueuedMessageNow {
+                thread_id,
+                message_id: 2
+            }
+        );
+        assert_eq!(
+            model.submit_remove_queued(1).unwrap().1,
+            WireCommand::RemoveQueuedMessage {
+                thread_id,
+                message_id: 1
+            }
+        );
+        assert_eq!(
+            model.submit_clear_queue().unwrap().1,
+            WireCommand::ClearQueue { thread_id }
+        );
+    }
+
+    /// Edit, as Zed's: the message leaves the queue and its text goes
+    /// into the composer, after what is typed there.
+    #[test]
+    fn editing_a_queued_message_moves_it_into_the_composer() {
+        let mut model = with_queue(false);
+        let (_, command, text) = model.submit_edit_queued(2, "").unwrap();
+        assert_eq!(
+            command,
+            WireCommand::RemoveQueuedMessage {
+                thread_id: ThreadId::new(1),
+                message_id: 2
+            }
+        );
+        assert_eq!(text, "b");
+        assert_eq!(model.submit_edit_queued(2, "typed").unwrap().2, "typed\nb");
+        // One on its way, or not queued, cannot be.
+        let mut model = with_queue(true);
+        assert_eq!(model.submit_edit_queued(1, ""), None);
+        assert_eq!(model.submit_edit_queued(9, ""), None);
+    }
+
+    /// Enter with nothing typed sends the queue's first now (Zed's fast
+    /// track); with text, the text, which the daemon queues.
+    #[test]
+    fn enter_in_an_empty_composer_sends_the_first_queued_message_now() {
+        let mut model = with_queue(false);
+        assert_eq!(
+            model.submit_message(" ").unwrap().1,
+            WireCommand::SendQueuedMessageNow {
+                thread_id: ThreadId::new(1),
+                message_id: 1
+            }
+        );
+        assert!(matches!(
+            model.submit_message("c").unwrap().1,
+            WireCommand::SendMessage { .. }
+        ));
+        // Not while the first is on its way already.
+        let mut model = with_queue(true);
+        assert!(matches!(
+            model.submit_message("").unwrap().1,
+            WireCommand::SendMessage { .. }
+        ));
     }
 
     /// The thread's row's second line: its age, then what it is doing.

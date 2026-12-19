@@ -21,7 +21,9 @@
 //! ([`ThreadStatus`]) and end the turn ([`TurnOutcome`]). A provider may
 //! ask, mid-turn, to run a tool call: the request waits as a
 //! [`PendingApproval`] until the user answers it ([`ApprovalDecision`]),
-//! and an [`Effect::AnswerApproval`] takes the answer to the provider.
+//! and an [`Effect::AnswerApproval`] takes the answer to the provider. A
+//! message sent while a turn runs waits in the thread's queue
+//! ([`QueuedMessage`]) and is sent when the turn completes.
 
 mod approval;
 mod command;
@@ -41,4 +43,4 @@ pub use event::{Event, Subject};
 pub use ids::{ProjectId, ThreadId, Timestamp};
 pub use root::ProjectRoot;
 pub use state::{Project, State, Thread};
-pub use turn::{CurrentTurn, ThreadStatus, TurnOutcome, TurnUsage, WorkingFolder};
+pub use turn::{CurrentTurn, QueuedMessage, ThreadStatus, TurnOutcome, TurnUsage, WorkingFolder};

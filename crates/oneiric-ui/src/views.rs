@@ -84,8 +84,8 @@ use crate::theme::{
 };
 use crate::view_model::{
     Center, CommandOutcome, ConnectionStatus, DELETE_THREAD_LABEL, DeletePrompt, EDIT_MENU,
-    FullScreenToggle, Group, Restore, RightTab, RowMenu, SidebarBody, SidebarEntry, SidebarHeader,
-    SubmissionId, Target, WorkspaceModel, composer_ready,
+    FullScreenToggle, Group, MESSAGE_PLACEHOLDER, QueueList, Restore, RightTab, RowMenu,
+    SidebarBody, SidebarEntry, SidebarHeader, SubmissionId, Target, WorkspaceModel, composer_ready,
 };
 
 /// What the workspace asks of its owner. Views never talk to the daemon:
@@ -315,11 +315,21 @@ const ARCHIVED_LABEL: &str = "Archived";
 /// The account menu's item that opens the settings window.
 const SETTINGS_ITEM: &str = "Settings…";
 const COMPOSER_PLACEHOLDER: &str = "New thread title";
-/// The selected thread's composer's placeholder, as the design labels it.
-const MESSAGE_PLACEHOLDER: &str = "Message";
 const SEND_MESSAGE_LABEL: &str = "Send message";
 /// The button that takes the send button's place while the thread runs.
 const STOP_TURN_LABEL: &str = "Stop";
+/// The queue's buttons, as Zed's queued messages have them.
+const CLEAR_QUEUE_LABEL: &str = "Clear all";
+const EDIT_QUEUED_LABEL: &str = "Edit queued message";
+const SEND_QUEUED_NOW_LABEL: &str = "Send now";
+const REMOVE_QUEUED_LABEL: &str = "Remove from queue";
+/// What a queued message on its way says instead of its buttons, and what
+/// a paused queue's title adds.
+const SENDING_LABEL: &str = "Sending…";
+const PAUSED_LABEL: &str = " · Paused";
+const X_ICON: &str = "icons/x.svg";
+/// A row of the queue over the composer, as the design's queued message.
+const QUEUE_ROW_HEIGHT: Pixels = px(32.);
 const NEW_THREAD_LABEL: &str = "New thread";
 const ADD_PROJECT_LABEL: &str = "Add project";
 const PROJECTS_LABEL: &str = "Projects";
@@ -414,6 +424,8 @@ pub struct WorkspaceView {
     composer: Entity<InputState>,
     /// The selected thread's composer: what is typed there is a message.
     message: Entity<InputState>,
+    /// The placeholder it was last given ([`Self::sync_message_placeholder`]).
+    message_placeholder: &'static str,
     /// The field in the row being renamed; one rename at a time.
     rename: Entity<InputState>,
     /// Focused when a sidebar row is clicked, so F2 reaches the workspace.
@@ -480,6 +492,7 @@ impl WorkspaceView {
             model,
             composer,
             message,
+            message_placeholder: MESSAGE_PLACEHOLDER,
             rename,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -797,6 +810,33 @@ impl WorkspaceView {
     fn archive_selected(&mut self, _: &ArchiveThread, _: &mut Window, cx: &mut Context<Self>) {
         let submitted = self.model.submit_archive_selected();
         self.emit_submitted(submitted, cx);
+    }
+
+    /// Keep the selected thread's composer's placeholder in step with the
+    /// thread: while a turn runs, what is typed is queued.
+    fn sync_message_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = self.model.message_placeholder();
+        if placeholder != self.message_placeholder {
+            self.message_placeholder = placeholder;
+            self.message.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx)
+            });
+        }
+    }
+
+    /// A queued message's Edit: it leaves the queue, and its text goes
+    /// into the composer, focused.
+    fn edit_queued(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let composer = self.message_text(cx);
+        if let Some((submission, command, text)) = self.model.submit_edit_queued(id, &composer) {
+            self.set_message_text(&text, window, cx);
+            self.message.update(cx, |input, cx| input.focus(window, cx));
+            cx.emit(WorkspaceEvent::Submit {
+                id: submission,
+                command,
+            });
+        }
+        cx.notify();
     }
 
     /// Ctrl+. or the Stop button: stop the selected thread's turn, if it
@@ -1545,6 +1585,10 @@ impl WorkspaceView {
                     .child(div().text_color(colors.color(Color::Muted)).child(SEND_KEY))
                     .child(SEND_HINT),
             );
+        let queue = match kind {
+            ComposerKind::Message => self.model.selected_queue(),
+            ComposerKind::Draft => None,
+        };
         div()
             .flex()
             .flex_col()
@@ -1559,10 +1603,137 @@ impl WorkspaceView {
                         colors.border_variant
                     })
                     .overflow_hidden()
+                    .when_some(queue, |composer, queue| {
+                        composer.child(self.render_queue(queue, cx))
+                    })
                     .child(field)
                     .child(toolbar),
             )
             .child(hint)
+    }
+
+    /// The selected thread's queue, at the top of its composer's box, as
+    /// the design draws a queued message there and Zed lists them over its
+    /// message editor: a title ("2 Queued Messages", "· Paused" while it
+    /// waits for the user) with Clear all, then each message on a row with
+    /// Edit, Send now and Remove, or "Sending…" once it is on its way.
+    fn render_queue(&self, queue: QueueList, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.colors();
+        let row = || {
+            div()
+                .h(QUEUE_ROW_HEIGHT)
+                .pl(COMPOSER_FIELD_X)
+                .pr(COMPOSER_TOOLBAR_X)
+                .flex()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(colors.border_variant)
+                .typography(TextSize::Meta, cx)
+        };
+        let title = if queue.paused {
+            format!("{}{PAUSED_LABEL}", queue.title)
+        } else {
+            queue.title.clone()
+        };
+        let header = row()
+            .child(
+                Icon::empty()
+                    .path(CLOCK_ICON)
+                    .size(IconSize::XSmall.px())
+                    .text_color(colors.color(Color::Placeholder)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_color(colors.color(Color::Muted))
+                    .child(title),
+            )
+            .child(
+                ActionButton::new(Tag::new(
+                    selector::CLEAR_QUEUE_BUTTON,
+                    Role::Button,
+                    CLEAR_QUEUE_LABEL,
+                ))
+                .subtle()
+                .control_size(ControlSize::Chip)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let submitted = this.model.submit_clear_queue();
+                    this.emit_submitted(submitted, cx);
+                })),
+            );
+        let entries = queue.entries.into_iter().map(|entry| {
+            let id = entry.id;
+            let button = |selector: String, label: &'static str, icon: &'static str| {
+                IconButton::new(
+                    Tag::new(selector, Role::Button, label),
+                    Icon::empty().path(icon),
+                )
+                .control_size(ControlSize::Chip)
+                .icon_size(IconSize::XSmall)
+            };
+            let actions = if entry.sending {
+                div()
+                    .flex_none()
+                    .px_1()
+                    .text_color(colors.color(Color::Muted))
+                    .child(SENDING_LABEL)
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_none()
+                    .flex()
+                    .gap_0p5()
+                    .child(
+                        button(selector::edit_queued(id), EDIT_QUEUED_LABEL, PENCIL_ICON).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.edit_queued(id, window, cx)
+                            }),
+                        ),
+                    )
+                    .child(
+                        button(
+                            selector::send_queued_now(id),
+                            SEND_QUEUED_NOW_LABEL,
+                            SEND_ICON,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let submitted = this.model.submit_send_queued_now(id);
+                            this.emit_submitted(submitted, cx);
+                        })),
+                    )
+                    .child(
+                        button(selector::remove_queued(id), REMOVE_QUEUED_LABEL, X_ICON).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                let submitted = this.model.submit_remove_queued(id);
+                                this.emit_submitted(submitted, cx);
+                            }),
+                        ),
+                    )
+                    .into_any_element()
+            };
+            row()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(colors.color(Color::Secondary))
+                        .child(entry.text.replace('\n', " ")),
+                )
+                .child(actions)
+                .tagged(Tag::new(
+                    selector::queued_message(id),
+                    Role::ListItem,
+                    entry.text,
+                ))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .child(header)
+            .children(entries)
+            .tagged(Tag::new(selector::QUEUE_LIST, Role::List, queue.title))
     }
 }
 
@@ -1881,6 +2052,7 @@ fn row_menu(
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_message_placeholder(window, cx);
         // The projects and the archive share the list: one does not keep
         // where the other was scrolled to.
         if self.model.archived_open() != self.sidebar_shows_archive {
