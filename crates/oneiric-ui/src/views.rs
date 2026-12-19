@@ -1586,9 +1586,13 @@ impl WorkspaceView {
                                 .child(self.render_composer(ComposerKind::Message, window, cx)),
                         ),
                 ),
-            Center::Draft { project, root } => Pane::new()
+            Center::Draft {
+                project,
+                root,
+                worktree,
+            } => Pane::new()
                 .body(div().children(notice))
-                .body(self.render_draft(project, root, window, cx)),
+                .body(self.render_draft(project, root, worktree, window, cx)),
         }
     }
 
@@ -1622,9 +1626,11 @@ impl WorkspaceView {
         &self,
         project: String,
         root: Option<String>,
+        worktree: Option<bool>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let work_in = worktree.map(|worktree| self.render_work_in(worktree, cx));
         let colors = cx.colors();
         let place = div()
             .flex()
@@ -1671,11 +1677,59 @@ impl WorkspaceView {
                                 .gap_2p5()
                                 .mb(DRAFT_HEADING_GAP)
                                 .child(div().typography(TextSize::Title, cx).child(DRAFT_HEADING))
-                                .child(place),
+                                .child(place)
+                                .children(work_in),
                         )
                         .child(self.render_composer(ComposerKind::Draft, window, cx)),
                 ),
             )
+    }
+
+    /// Where a draft's thread works (board 1's "Work in"): the project's
+    /// own checkout, or a git worktree of its own; `worktree` is the
+    /// choice now.
+    fn render_work_in(&self, worktree: bool, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.colors();
+        let option = |selector: &'static str, label: &'static str, value: bool| {
+            let selected = worktree == value;
+            div()
+                .id(selector)
+                .h(ControlSize::Small.height())
+                .px_2p5()
+                .flex()
+                .items_center()
+                .rounded(Radius::Control.px())
+                .typography(TextSize::Meta, cx)
+                .text_color(if selected {
+                    colors.text
+                } else {
+                    colors.text_muted
+                })
+                .when(selected, |item| item.bg(colors.element_filled))
+                .when(!selected, |item| {
+                    item.cursor_pointer()
+                        .hover(|style| style.bg(colors.element_selected).text_color(colors.text))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.model.set_draft_worktree(value);
+                            cx.notify();
+                        }))
+                })
+                .child(label)
+                .tagged(Tag::new(selector, Role::RadioButton, label))
+        };
+        div()
+            .flex()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(Radius::Block.px())
+            .bg(colors.window_background)
+            .child(option(
+                selector::DRAFT_LOCAL_CHECKOUT,
+                "Local checkout",
+                false,
+            ))
+            .child(option(selector::DRAFT_OWN_WORKTREE, "Own worktree", true))
+            .into_any_element()
     }
 
     /// The right pane: its tabs, Changes and History, each saying it has
@@ -2010,6 +2064,28 @@ impl WorkspaceView {
                     .flex()
                     .child(div().text_color(colors.color(Color::Muted)).child(SEND_KEY))
                     .child(SEND_HINT),
+            )
+            .children(
+                (kind == ComposerKind::Message)
+                    .then(|| self.model.worktree_hint())
+                    .flatten()
+                    .map(|hint| {
+                        let tooltip = hint.tooltip.clone();
+                        div()
+                            .id(selector::WORKTREE_HINT)
+                            .min_w_0()
+                            .truncate()
+                            .when(hint.failed, |label| {
+                                label.text_color(
+                                    colors.color(Color::Tone(crate::view_model::Tone::Error)),
+                                )
+                            })
+                            .child(hint.text.clone())
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip.clone()).build(window, cx)
+                            })
+                            .tagged(Tag::new(selector::WORKTREE_HINT, Role::Label, hint.text))
+                    }),
             );
         let queue = match kind {
             ComposerKind::Message => self.model.selected_queue(),

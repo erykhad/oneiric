@@ -2,7 +2,7 @@
 
 use oneiric_protocol::{
     ProjectId, ThreadId, WireApproval, WireMachine, WireProject, WireQueuedMessage, WireThread,
-    WireThreadStatus,
+    WireThreadStatus, WireWorktree, WireWorktreeStatus,
 };
 
 use super::{RightPanel, WorkspaceModel};
@@ -36,6 +36,7 @@ impl WorkspaceModel {
                 approvals: Vec::new(),
                 auto_resume: None,
                 permission_mode: None,
+                worktree: None,
             })
             .collect();
         model.show_snapshot(&[], &threads);
@@ -54,6 +55,7 @@ impl WorkspaceModel {
             root: root.into(),
             created_at_ms: 0,
             archived_at_ms: None,
+            new_threads_in_worktree: false,
         };
         let thread = |thread_id: u64, project_id: Option<u64>, title: &str, minutes| WireThread {
             thread_id: ThreadId::new(thread_id),
@@ -68,6 +70,7 @@ impl WorkspaceModel {
             approvals: Vec::new(),
             auto_resume: None,
             permission_mode: None,
+            worktree: None,
         };
         model.show_snapshot(
             &[
@@ -91,6 +94,32 @@ impl WorkspaceModel {
 }
 
 impl WorkspaceModel {
+    /// [`Self::fixture_with_projects`] with thread 4 selected, working in
+    /// a worktree of its own whose state is `status`, for the gallery.
+    pub fn fixture_with_worktree(status: WireWorktreeStatus) -> Self {
+        let mut model = Self::fixture_with_projects();
+        model.upsert_thread(&WireThread {
+            thread_id: ThreadId::new(4),
+            project_id: Some(ProjectId::new(1)),
+            title: "Projects and threads in the sidebar".into(),
+            created_at_ms: minutes_ago(0),
+            archived_at_ms: None,
+            status: Default::default(),
+            queue: Vec::new(),
+            queue_paused: false,
+            retry_turns: Vec::new(),
+            approvals: Vec::new(),
+            auto_resume: None,
+            permission_mode: None,
+            worktree: Some(Box::new(WireWorktree {
+                branch: "oneiric/thread-4".into(),
+                status,
+            })),
+        });
+        model.select_thread(ThreadId::new(4));
+        model
+    }
+
     /// [`Self::fixture_with_projects`] with an archived project and an
     /// archived thread, the archive open, for the gallery and
     /// tests.
@@ -102,6 +131,7 @@ impl WorkspaceModel {
             root: "C:\\work\\prototype".into(),
             created_at_ms: 0,
             archived_at_ms: Some(1),
+            new_threads_in_worktree: false,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(5),
@@ -116,6 +146,7 @@ impl WorkspaceModel {
             approvals: Vec::new(),
             auto_resume: None,
             permission_mode: None,
+            worktree: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(3),
@@ -130,6 +161,7 @@ impl WorkspaceModel {
             approvals: Vec::new(),
             auto_resume: None,
             permission_mode: None,
+            worktree: None,
         });
         model.toggle_archived();
         model
@@ -159,6 +191,7 @@ impl WorkspaceModel {
             approvals: Vec::new(),
             auto_resume: None,
             permission_mode: None,
+            worktree: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(3),
@@ -175,6 +208,7 @@ impl WorkspaceModel {
             approvals: Vec::new(),
             auto_resume: None,
             permission_mode: None,
+            worktree: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(1),
@@ -189,6 +223,7 @@ impl WorkspaceModel {
             approvals: Vec::new(),
             auto_resume: None,
             permission_mode: None,
+            worktree: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(4),
@@ -203,6 +238,7 @@ impl WorkspaceModel {
             approvals: Vec::new(),
             auto_resume: None,
             permission_mode: None,
+            worktree: None,
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -236,6 +272,7 @@ impl WorkspaceModel {
             auto_resume: None,
             retry_turns: Vec::new(),
             permission_mode: None,
+            worktree: None,
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -280,6 +317,7 @@ impl WorkspaceModel {
             approvals: Vec::new(),
             auto_resume: None,
             permission_mode: None,
+            worktree: None,
         });
         model
     }
@@ -1260,6 +1298,7 @@ impl WorkspaceModel {
             auto_resume: None,
             retry_turns,
             permission_mode,
+            worktree: None,
         });
         model.set_now(now);
         model.select_thread(thread_id);

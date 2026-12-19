@@ -191,6 +191,7 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
                 approvals: Vec::new(),
                 auto_resume: None,
                 permission_mode: None,
+                worktree: None,
             };
             view.upsert_thread(&thread, window, cx);
         });

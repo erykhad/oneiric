@@ -62,7 +62,7 @@ use oneiric_install::run::RunToken;
 use oneiric_install::trial::{Ready, TRIAL_COMMIT_TIMEOUT, TrialDir};
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
 use oneiric_provider_claude::UsersClaude;
-use oneiric_server::ClaudeExecutor;
+use oneiric_server::{ClaudeExecutor, DaemonExecutor};
 use oneiric_settings::{Loaded, Watched};
 use oneiric_store::Store;
 use tokio::net::TcpListener;
@@ -352,6 +352,13 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
         claude_config.clone(),
     );
     let streaming = executor.streaming();
+    // Threads' worktrees go in the state directory, outside every project.
+    let executor = DaemonExecutor::new(
+        Some(executor),
+        std::path::absolute(&state_dir)
+            .context("finding the state directory")?
+            .join("worktrees"),
+    );
     let engine = oneiric_engine::spawn(store, SystemClock, executor).context("starting engine")?;
     let listener = TcpListener::bind(args.listen)
         .await

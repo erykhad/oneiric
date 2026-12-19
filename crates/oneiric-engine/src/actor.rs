@@ -370,7 +370,7 @@ impl<C: Clock> Actor<C> {
             Subject::Thread(id) => match self.state.threads.get(&id) {
                 Some(thread) => Change::ThreadUpserted {
                     seq,
-                    thread: thread.clone(),
+                    thread: Box::new(thread.clone()),
                 },
                 None => Change::ThreadRemoved { seq, thread_id: id },
             },

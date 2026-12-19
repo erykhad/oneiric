@@ -185,6 +185,18 @@ enum Stored {
         turn: u64,
         item: StoredItem,
     },
+    WorktreeRequested {
+        thread_id: u64,
+        branch: String,
+    },
+    WorktreeCreated {
+        thread_id: u64,
+        path: String,
+    },
+    WorktreeFailed {
+        thread_id: u64,
+        message: String,
+    },
     TurnEnded {
         thread_id: u64,
         turn: u64,
@@ -475,6 +487,18 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             turn: *turn,
             item: item.into(),
         },
+        Event::WorktreeRequested { thread_id, branch } => Stored::WorktreeRequested {
+            thread_id: thread_id.get(),
+            branch: branch.clone(),
+        },
+        Event::WorktreeCreated { thread_id, path } => Stored::WorktreeCreated {
+            thread_id: thread_id.get(),
+            path: path.clone(),
+        },
+        Event::WorktreeFailed { thread_id, message } => Stored::WorktreeFailed {
+            thread_id: thread_id.get(),
+            message: message.clone(),
+        },
         Event::TurnEnded {
             thread_id,
             turn,
@@ -700,6 +724,18 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             turn,
             item: item.into(),
         },
+        Stored::WorktreeRequested { thread_id, branch } => Event::WorktreeRequested {
+            thread_id: ThreadId::new(thread_id),
+            branch,
+        },
+        Stored::WorktreeCreated { thread_id, path } => Event::WorktreeCreated {
+            thread_id: ThreadId::new(thread_id),
+            path,
+        },
+        Stored::WorktreeFailed { thread_id, message } => Event::WorktreeFailed {
+            thread_id: ThreadId::new(thread_id),
+            message,
+        },
         Stored::TurnEnded {
             thread_id,
             turn,
@@ -729,6 +765,10 @@ enum StoredEffect {
         /// The project root it runs in; absent for the home folder.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_root: Option<String>,
+        /// The thread's worktree it runs in, in place of `project_root`
+        /// (schema 13).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume: Option<String>,
         /// The thread's own auto-resume; absent: it follows the setting
@@ -745,6 +785,8 @@ enum StoredEffect {
         turn: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_root: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
         session: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auto_resume: Option<bool>,
@@ -769,6 +811,11 @@ enum StoredEffect {
     EndRun {
         thread_id: u64,
     },
+    CreateWorktree {
+        thread_id: u64,
+        repo: String,
+        branch: String,
+    },
 }
 
 pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error> {
@@ -786,6 +833,7 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             turn: *turn,
             text: text.clone(),
             project_root: stored_root(folder),
+            worktree: stored_worktree(folder),
             resume: resume.clone(),
             auto_resume: *auto_resume,
             permission_mode: permission_mode.map(StoredPermissionMode::from),
@@ -801,6 +849,7 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             thread_id: thread_id.get(),
             turn: *turn,
             project_root: stored_root(folder),
+            worktree: stored_worktree(folder),
             session: session.clone(),
             auto_resume: *auto_resume,
             permission_mode: permission_mode.map(StoredPermissionMode::from),
@@ -830,6 +879,15 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
         Effect::EndRun { thread_id } => StoredEffect::EndRun {
             thread_id: thread_id.get(),
         },
+        Effect::CreateWorktree {
+            thread_id,
+            repo,
+            branch,
+        } => StoredEffect::CreateWorktree {
+            thread_id: thread_id.get(),
+            repo: repo.as_str().to_owned(),
+            branch: branch.clone(),
+        },
     };
     serde_json::to_string(&stored)
 }
@@ -841,6 +899,7 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             turn,
             text,
             project_root,
+            worktree,
             resume,
             auto_resume,
             permission_mode,
@@ -848,7 +907,7 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             thread_id: ThreadId::new(thread_id),
             turn,
             text,
-            folder: folder_of(project_root),
+            folder: folder_of(project_root, worktree),
             resume,
             auto_resume,
             permission_mode: permission_mode.map(PermissionMode::from),
@@ -857,13 +916,14 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             thread_id,
             turn,
             project_root,
+            worktree,
             session,
             auto_resume,
             permission_mode,
         } => Effect::ResumeTurn {
             thread_id: ThreadId::new(thread_id),
             turn,
-            folder: folder_of(project_root),
+            folder: folder_of(project_root, worktree),
             session,
             auto_resume,
             permission_mode: permission_mode.map(PermissionMode::from),
@@ -893,22 +953,41 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
         StoredEffect::EndRun { thread_id } => Effect::EndRun {
             thread_id: ThreadId::new(thread_id),
         },
+        StoredEffect::CreateWorktree {
+            thread_id,
+            repo,
+            branch,
+        } => Effect::CreateWorktree {
+            thread_id: ThreadId::new(thread_id),
+            repo: ProjectRoot::from_stored(repo),
+            branch,
+        },
     })
 }
 
-/// A working folder as an effect stores it: the project's root, or
-/// nothing for the home folder.
+/// A working folder as an effect stores it: the project's root, or the
+/// thread's worktree (in [`stored_worktree`]), or neither for the home
+/// folder.
 fn stored_root(folder: &WorkingFolder) -> Option<String> {
     match folder {
         WorkingFolder::Project(root) => Some(root.as_str().to_owned()),
-        WorkingFolder::Home => None,
+        WorkingFolder::Worktree(_) | WorkingFolder::Home => None,
     }
 }
 
-fn folder_of(project_root: Option<String>) -> WorkingFolder {
-    project_root.map_or(WorkingFolder::Home, |root| {
-        WorkingFolder::Project(ProjectRoot::from_stored(root))
-    })
+fn stored_worktree(folder: &WorkingFolder) -> Option<String> {
+    match folder {
+        WorkingFolder::Worktree(path) => Some(path.clone()),
+        WorkingFolder::Project(_) | WorkingFolder::Home => None,
+    }
+}
+
+fn folder_of(project_root: Option<String>, worktree: Option<String>) -> WorkingFolder {
+    match (worktree, project_root) {
+        (Some(path), _) => WorkingFolder::Worktree(path),
+        (None, Some(root)) => WorkingFolder::Project(ProjectRoot::from_stored(root)),
+        (None, None) => WorkingFolder::Home,
+    }
 }
 
 #[cfg(test)]
@@ -1545,6 +1624,27 @@ mod tests {
                 },
                 r#"{"type":"turn_ended","thread_id":3,"turn":4,"outcome":{"kind":"failed","message":"claude exited"},"ended_at":3000}"#,
             ),
+            (
+                Event::WorktreeRequested {
+                    thread_id: ThreadId::new(3),
+                    branch: "oneiric/thread-3".into(),
+                },
+                r#"{"type":"worktree_requested","thread_id":3,"branch":"oneiric/thread-3"}"#,
+            ),
+            (
+                Event::WorktreeCreated {
+                    thread_id: ThreadId::new(3),
+                    path: "C:\\wt\\app\\thread-3".into(),
+                },
+                r#"{"type":"worktree_created","thread_id":3,"path":"C:\\wt\\app\\thread-3"}"#,
+            ),
+            (
+                Event::WorktreeFailed {
+                    thread_id: ThreadId::new(3),
+                    message: "not a git repository".into(),
+                },
+                r#"{"type":"worktree_failed","thread_id":3,"message":"not a git repository"}"#,
+            ),
         ]
     }
 
@@ -1590,10 +1690,13 @@ mod tests {
                 | Event::QueuedMessageSteered { .. }
                 | Event::QueuedMessageSent { .. }
                 | Event::TranscriptRecorded { .. }
+                | Event::WorktreeRequested { .. }
+                | Event::WorktreeCreated { .. }
+                | Event::WorktreeFailed { .. }
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 56);
+        assert_eq!(pinned().len(), 59);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as
@@ -1777,6 +1880,37 @@ mod tests {
                 },
                 r#"{"type":"end_run","thread_id":3}"#,
             ),
+            (
+                Effect::RunTurn {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    text: "hi".into(),
+                    folder: WorkingFolder::Worktree("C:\\wt\\app\\thread-3".into()),
+                    resume: None,
+                    auto_resume: None,
+                    permission_mode: None,
+                },
+                r#"{"type":"run_turn","thread_id":3,"turn":1,"text":"hi","worktree":"C:\\wt\\app\\thread-3"}"#,
+            ),
+            (
+                Effect::ResumeTurn {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    folder: WorkingFolder::Worktree("C:\\wt\\app\\thread-3".into()),
+                    session: "0f8c".into(),
+                    auto_resume: None,
+                    permission_mode: None,
+                },
+                r#"{"type":"resume_turn","thread_id":3,"turn":2,"worktree":"C:\\wt\\app\\thread-3","session":"0f8c"}"#,
+            ),
+            (
+                Effect::CreateWorktree {
+                    thread_id: ThreadId::new(3),
+                    repo: ProjectRoot::from_stored("C:\\work\\app".into()),
+                    branch: "oneiric/thread-3".into(),
+                },
+                r#"{"type":"create_worktree","thread_id":3,"repo":"C:\\work\\app","branch":"oneiric/thread-3"}"#,
+            ),
         ];
         for (effect, json) in pinned {
             // A new variant fails to compile here: pin its format, and bump
@@ -1787,7 +1921,8 @@ mod tests {
                 | Effect::ApplyAutoResume { .. }
                 | Effect::AnswerApproval { .. }
                 | Effect::StopTurn { .. }
-                | Effect::EndRun { .. } => {}
+                | Effect::EndRun { .. }
+                | Effect::CreateWorktree { .. } => {}
             }
             assert_eq!(encode_effect(&effect).unwrap(), json);
             assert_eq!(decode_effect(json).unwrap(), effect);

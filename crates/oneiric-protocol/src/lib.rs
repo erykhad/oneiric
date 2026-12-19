@@ -347,6 +347,14 @@ pub enum WireCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_id: Option<ProjectId>,
     },
+    /// Start a thread in the project `project_id` that works in a git
+    /// worktree of its own, on a new branch, outside the project's folder.
+    /// The thread's row shows the worktree being made, then ready or
+    /// failed; messages sent before it is ready wait in the queue.
+    CreateThreadInWorktree {
+        title: String,
+        project_id: ProjectId,
+    },
     RenameThread {
         thread_id: ThreadId,
         title: String,
@@ -621,6 +629,11 @@ pub struct WireProject {
     /// threads are hidden with it, whatever their own `archived_at_ms`.
     #[serde(default)]
     pub archived_at_ms: Option<u64>,
+    /// The last thread started in it asked for a worktree
+    /// (`create_thread_in_worktree`), so a new one may start the same way.
+    /// Left out while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_threads_in_worktree: bool,
 }
 
 /// A thread as clients show it.
@@ -668,6 +681,32 @@ pub struct WireThread {
     /// (`providers.claude.permissionMode`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<WirePermissionMode>,
+    /// Its own git worktree, if it was started in one; left out if not.
+    // Boxed to keep the row, and every message holding one, small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<Box<WireWorktree>>,
+}
+
+/// A thread's own git worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireWorktree {
+    /// The branch it was made on.
+    pub branch: String,
+    pub status: WireWorktreeStatus,
+}
+
+/// Whether a thread's worktree is there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WireWorktreeStatus {
+    /// Being made; messages wait in the thread's queue.
+    Creating,
+    /// Ready at `path`, an absolute path on the daemon's machine, where the
+    /// thread's agent works.
+    Ready { path: String },
+    /// It could not be made, for the reason `message`; the thread takes no
+    /// message.
+    Failed { message: String },
 }
 
 /// A tool call the agent asks to run, waiting for the user's answer, in
@@ -821,6 +860,7 @@ mod tests {
             retry_turns: Vec::new(),
             approvals: Vec::new(),
             permission_mode: None,
+            worktree: None,
         };
         let running = thread(WireThreadStatus::Running);
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"}}"#;
@@ -881,6 +921,7 @@ mod tests {
             auto_resume: None,
             retry_turns: Vec::new(),
             permission_mode: None,
+            worktree: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"needs_approval"},"approvals":[{"request_id":"r1","tool":"Bash","subject":"cargo test","requested_at_ms":5}]}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
@@ -973,6 +1014,7 @@ mod tests {
             retry_turns: Vec::new(),
             approvals: Vec::new(),
             permission_mode: None,
+            worktree: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"},"queue":[{"message_id":1,"text":"a","sending":true},{"message_id":2,"text":"b"}],"queue_paused":true}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
@@ -1056,6 +1098,7 @@ mod tests {
             retry_turns: Vec::new(),
             approvals: Vec::new(),
             permission_mode: None,
+            worktree: None,
         };
         let json =
             r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;
@@ -1367,6 +1410,7 @@ mod tests {
             auto_resume: None,
             retry_turns: Vec::new(),
             permission_mode: Some(WirePermissionMode::AcceptEdits),
+            worktree: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"permission_mode":"accept_edits"}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);

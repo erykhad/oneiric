@@ -4580,6 +4580,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oneiric-git"
+version = "0.0.0"
+dependencies = [
+ "oneiric-process",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "oneiric-install"
 version = "0.0.0"
 dependencies = [
@@ -4646,6 +4655,7 @@ dependencies = [
  "oneiric-client",
  "oneiric-core",
  "oneiric-engine",
+ "oneiric-git",
  "oneiric-install",
  "oneiric-loopback",
  "oneiric-process",

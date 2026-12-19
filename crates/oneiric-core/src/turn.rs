@@ -92,11 +92,14 @@ pub struct QueuedMessage {
     pub sending: bool,
 }
 
-/// Where a thread's provider runs: its project's root, or the user's home
-/// folder for a thread in no project (ADR 0008). The core names the home
-/// folder without knowing where it is; the executor finds it.
+/// Where a thread's provider runs: its project's root, its own worktree,
+/// or the user's home folder for a thread in no project (ADR 0008). The
+/// core names the home folder without knowing where it is; the executor
+/// finds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkingFolder {
     Project(ProjectRoot),
+    /// The thread's git worktree, at this absolute path (ADR 0014).
+    Worktree(String),
     Home,
 }

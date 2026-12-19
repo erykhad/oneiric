@@ -6,7 +6,7 @@
 use crate::{
     AlwaysAllow, ApprovalDecision, ApprovalOutcome, ApprovalRequest, Command, CurrentTurn, Effect,
     Event, PermissionMode, ProjectId, ProjectRoot, QueuedMessage, RequestKind, State, Thread,
-    ThreadId, Timestamp, TurnOutcome, WorkingFolder,
+    ThreadId, Timestamp, TurnOutcome, WorkingFolder, Worktree, WorktreeState,
 };
 
 /// How long after a usage limit's reset a turn that was waiting for it
@@ -68,6 +68,10 @@ pub enum DecideError {
         thread_id: ThreadId,
         request_id: String,
     },
+    #[error("the worktree of {0} is not ready yet")]
+    WorktreeNotReady(ThreadId),
+    #[error("the worktree of {0} could not be made, so it has nowhere to run")]
+    WorktreeFailed(ThreadId),
 }
 
 /// What a command commits: its events, and the effects to run once they
@@ -127,15 +131,7 @@ pub fn decide(
         }
         Command::CreateThread { title, project_id } => {
             if let Some(project_id) = project_id {
-                let project = state
-                    .projects
-                    .get(project_id)
-                    .ok_or(DecideError::UnknownProject(*project_id))?;
-                if project.archived_at.is_some() {
-                    return Err(DecideError::ArchivedProject {
-                        name: project.name.clone(),
-                    });
-                }
+                open_project(state, *project_id)?;
             }
             let title = validated_title(title)?;
             Ok(vec![Event::ThreadCreated {
@@ -144,6 +140,42 @@ pub fn decide(
                 title,
                 created_at: ctx.now,
             }]
+            .into())
+        }
+        Command::CreateThreadInWorktree { title, project_id } => {
+            let project = open_project(state, *project_id)?;
+            let title = validated_title(title)?;
+            let thread_id = ctx.next_thread_id;
+            let branch = format!("oneiric/thread-{}", thread_id.get());
+            Ok(Decision {
+                events: vec![
+                    Event::ThreadCreated {
+                        thread_id,
+                        project_id: Some(*project_id),
+                        title,
+                        created_at: ctx.now,
+                    },
+                    Event::WorktreeRequested {
+                        thread_id,
+                        branch: branch.clone(),
+                    },
+                ],
+                effects: vec![Effect::CreateWorktree {
+                    thread_id,
+                    repo: project.root.clone(),
+                    branch,
+                }],
+            })
+        }
+        Command::RecordWorktree { thread_id, path } => {
+            record_worktree(state, *thread_id, path, ctx)
+        }
+        Command::FailWorktree { thread_id, message } => {
+            let thread = existing_thread(state, *thread_id)?;
+            Ok(unless(!creating(thread), || Event::WorktreeFailed {
+                thread_id: *thread_id,
+                message: message.clone(),
+            })
             .into())
         }
         Command::RenameThread { thread_id, title } => {
@@ -619,7 +651,17 @@ fn send_message(
     if thread.turn.is_some() && hidden(state, thread) {
         return Err(DecideError::Archiving(thread_id));
     }
-    if thread.turn.is_some() {
+    if matches!(
+        thread.worktree,
+        Some(Worktree {
+            state: WorktreeState::Failed { .. },
+            ..
+        })
+    ) {
+        return Err(DecideError::WorktreeFailed(thread_id));
+    }
+    // A turn running, or a worktree still being made: it waits its turn.
+    if thread.turn.is_some() || creating(thread) {
         return Ok(vec![Event::MessageQueued {
             thread_id,
             message_id: thread.queued + 1,
@@ -652,6 +694,9 @@ fn send_queued_now(
         return Err(DecideError::AlreadySending(thread_id));
     }
     let Some(current) = &thread.turn else {
+        if creating(thread) {
+            return Err(DecideError::WorktreeNotReady(thread_id));
+        }
         let mut decision = start_turn(state, thread, &message.text, ctx);
         decision.events.insert(
             0,
@@ -747,21 +792,102 @@ fn resume_waiting(
     })
 }
 
-/// Where `thread`'s provider runs: its project's root, or the home folder.
+/// Where `thread`'s provider runs: its worktree once it is ready, its
+/// project's root, or the home folder. A thread whose worktree is being
+/// made or failed starts no turn (its messages wait, or are refused), so
+/// it never gets here.
 fn working_folder(state: &State, thread: &Thread) -> WorkingFolder {
+    if let Some(Worktree {
+        state: WorktreeState::Ready { path },
+        ..
+    }) = &thread.worktree
+    {
+        return WorkingFolder::Worktree(path.clone());
+    }
     match thread.project_id.and_then(|id| state.projects.get(&id)) {
         Some(project) => WorkingFolder::Project(project.root.clone()),
         None => WorkingFolder::Home,
     }
 }
 
+/// Whether `thread`'s worktree is being made.
+fn creating(thread: &Thread) -> bool {
+    matches!(
+        thread.worktree,
+        Some(Worktree {
+            state: WorktreeState::Creating,
+            ..
+        })
+    )
+}
+
+/// The project `project_id`, which must exist and not be archived, for a
+/// new thread.
+fn open_project(state: &State, project_id: ProjectId) -> Result<&crate::Project, DecideError> {
+    let project = state
+        .projects
+        .get(&project_id)
+        .ok_or(DecideError::UnknownProject(project_id))?;
+    if project.archived_at.is_some() {
+        return Err(DecideError::ArchivedProject {
+            name: project.name.clone(),
+        });
+    }
+    Ok(project)
+}
+
+/// `thread_id`'s worktree is ready at `path`: record it, and send the
+/// first queued message there, unless the queue is paused or the thread is
+/// hidden. A report for a worktree not being made (twice, or after it
+/// failed) changes nothing.
+fn record_worktree(
+    state: &State,
+    thread_id: ThreadId,
+    path: &str,
+    ctx: DecideContext,
+) -> Result<Decision, DecideError> {
+    let thread = existing_thread(state, thread_id)?;
+    if !creating(thread) {
+        return Ok(Decision::default());
+    }
+    let mut decision = Decision::from(vec![Event::WorktreeCreated {
+        thread_id,
+        path: path.to_owned(),
+    }]);
+    let next = thread.queue.first().filter(|_| !thread.queue_paused);
+    if let Some(message) = next.filter(|_| thread.turn.is_none() && !hidden(state, thread)) {
+        decision.events.push(Event::QueuedMessageSent {
+            thread_id,
+            message_id: message.id,
+        });
+        let started = start_turn_in(
+            thread,
+            &message.text,
+            WorkingFolder::Worktree(path.to_owned()),
+            ctx,
+        );
+        decision.events.extend(started.events);
+        decision.effects.extend(started.effects);
+    }
+    Ok(decision)
+}
+
 /// Start `thread`'s next turn with `text`, and ask for the effect that
 /// runs it on the provider: in the thread's working folder, resuming its
 /// provider session if it has one.
 fn start_turn(state: &State, thread: &Thread, text: &str, ctx: DecideContext) -> Decision {
+    start_turn_in(thread, text, working_folder(state, thread), ctx)
+}
+
+/// [`start_turn`] in `folder`.
+fn start_turn_in(
+    thread: &Thread,
+    text: &str,
+    folder: WorkingFolder,
+    ctx: DecideContext,
+) -> Decision {
     let thread_id = thread.id;
     let turn = thread.turns + 1;
-    let folder = working_folder(state, thread);
     Decision {
         events: vec![Event::TurnStarted {
             thread_id,
@@ -3775,5 +3901,264 @@ mod tests {
             ),
             "{effects:?}"
         );
+    }
+
+    // Worktrees.
+
+    /// `state` after `command`, which must be accepted, decided with the
+    /// next free ids `id`; its effects are left out.
+    fn applied(mut state: State, command: &Command, id: u64) -> State {
+        for event in decide(&state, command, ctx(id)).unwrap().events {
+            state.apply(&event);
+        }
+        state
+    }
+
+    fn in_worktree(project: u64) -> Command {
+        Command::CreateThreadInWorktree {
+            title: "t".into(),
+            project_id: ProjectId::new(project),
+        }
+    }
+
+    fn record_worktree(thread: u64, path: &str) -> Command {
+        Command::RecordWorktree {
+            thread_id: ThreadId::new(thread),
+            path: path.into(),
+        }
+    }
+
+    /// Project 1 at `work/app`, and thread 2 in a worktree of it, being
+    /// created.
+    fn thread_in_new_worktree() -> State {
+        applied(
+            after(&[create_project(&abs("work/app"))]),
+            &in_worktree(1),
+            2,
+        )
+    }
+
+    #[test]
+    fn a_thread_in_a_worktree_asks_for_the_worktree_on_its_own_branch() {
+        let state = after(&[create_project(&abs("work/app"))]);
+        let decision = decide(&state, &in_worktree(1), ctx(2)).unwrap();
+        assert_eq!(
+            decision,
+            Decision {
+                events: vec![
+                    Event::ThreadCreated {
+                        thread_id: ThreadId::new(2),
+                        project_id: Some(ProjectId::new(1)),
+                        title: "t".into(),
+                        created_at: Timestamp::from_millis(1_000),
+                    },
+                    Event::WorktreeRequested {
+                        thread_id: ThreadId::new(2),
+                        branch: "oneiric/thread-2".into(),
+                    },
+                ],
+                effects: vec![Effect::CreateWorktree {
+                    thread_id: ThreadId::new(2),
+                    repo: ProjectRoot::from_stored(abs("work/app")),
+                    branch: "oneiric/thread-2".into(),
+                }],
+            }
+        );
+        let state = thread_in_new_worktree();
+        assert_eq!(
+            state.threads[&ThreadId::new(2)].worktree,
+            Some(Worktree {
+                branch: "oneiric/thread-2".into(),
+                state: WorktreeState::Creating,
+            })
+        );
+    }
+
+    #[test]
+    fn a_worktree_needs_a_project_that_is_not_archived() {
+        let state = after(&[create_project(&abs("work/app"))]);
+        assert_eq!(
+            decide(&state, &in_worktree(5), ctx(2)),
+            Err(DecideError::UnknownProject(ProjectId::new(5)))
+        );
+        let state = applied(
+            state,
+            &Command::ArchiveProject {
+                project_id: ProjectId::new(1),
+            },
+            2,
+        );
+        assert_eq!(
+            decide(&state, &in_worktree(1), ctx(3)),
+            Err(DecideError::ArchivedProject { name: "app".into() })
+        );
+    }
+
+    /// The project remembers whether its last new thread asked for a
+    /// worktree, so the next one can start the same way.
+    #[test]
+    fn a_project_remembers_whether_its_last_thread_had_a_worktree() {
+        let state = thread_in_new_worktree();
+        assert!(state.projects[&ProjectId::new(1)].new_threads_in_worktree);
+        let state = applied(
+            state,
+            &Command::CreateThread {
+                title: "u".into(),
+                project_id: Some(ProjectId::new(1)),
+            },
+            3,
+        );
+        assert!(!state.projects[&ProjectId::new(1)].new_threads_in_worktree);
+    }
+
+    /// A message sent while the worktree is made waits in the queue, and
+    /// goes, in the worktree, once it is there.
+    #[test]
+    fn a_message_waits_for_the_worktree_then_runs_in_it() {
+        let state = thread_in_new_worktree();
+        assert_eq!(
+            events_of(&state, &send(2, "hi"), ctx(3)),
+            Ok(vec![Event::MessageQueued {
+                thread_id: ThreadId::new(2),
+                message_id: 1,
+                text: "hi".into(),
+            }])
+        );
+        let state = applied(state, &send(2, "hi"), 3);
+        let path = abs("worktrees/app/thread-2");
+        let decision = decide(&state, &record_worktree(2, &path), ctx_at(9)).unwrap();
+        assert_eq!(
+            decision,
+            Decision {
+                events: vec![
+                    Event::WorktreeCreated {
+                        thread_id: ThreadId::new(2),
+                        path: path.clone(),
+                    },
+                    Event::QueuedMessageSent {
+                        thread_id: ThreadId::new(2),
+                        message_id: 1,
+                    },
+                    Event::TurnStarted {
+                        thread_id: ThreadId::new(2),
+                        turn: 1,
+                        text: Some("hi".into()),
+                        started_at: Timestamp::from_millis(9),
+                    },
+                ],
+                effects: vec![Effect::RunTurn {
+                    thread_id: ThreadId::new(2),
+                    turn: 1,
+                    text: "hi".into(),
+                    folder: WorkingFolder::Worktree(path.clone()),
+                    resume: None,
+                    auto_resume: None,
+                    permission_mode: None,
+                }],
+            }
+        );
+        // Later turns run there too.
+        let state = applied(state, &record_worktree(2, &path), 4);
+        let state = applied(
+            state,
+            &Command::EndTurn {
+                thread_id: ThreadId::new(2),
+                turn: 1,
+                outcome: TurnOutcome::Completed,
+                reply: None,
+                usage: None,
+            },
+            5,
+        );
+        let next = decide(&state, &send(2, "more"), ctx(6)).unwrap();
+        assert!(
+            matches!(&next.effects[..], [Effect::RunTurn { folder: WorkingFolder::Worktree(at), .. }] if *at == path),
+            "{next:?}"
+        );
+    }
+
+    #[test]
+    fn a_worktree_made_with_nothing_queued_starts_nothing() {
+        let state = thread_in_new_worktree();
+        let path = abs("worktrees/app/thread-2");
+        assert_eq!(
+            events_of(&state, &record_worktree(2, &path), ctx(3)),
+            Ok(vec![Event::WorktreeCreated {
+                thread_id: ThreadId::new(2),
+                path: path.clone(),
+            }])
+        );
+        // Reported twice, or for a thread with no worktree being made, it
+        // changes nothing.
+        let state = applied(state, &record_worktree(2, &path), 3);
+        assert_eq!(
+            events_of(&state, &record_worktree(2, "x"), ctx(4)),
+            Ok(vec![])
+        );
+    }
+
+    #[test]
+    fn a_queued_message_cannot_be_sent_now_before_the_worktree_is_there() {
+        let state = applied(thread_in_new_worktree(), &send(2, "hi"), 3);
+        assert_eq!(
+            decide(
+                &state,
+                &Command::SendQueuedMessageNow {
+                    thread_id: ThreadId::new(2),
+                    message_id: 1,
+                },
+                ctx(4)
+            ),
+            Err(DecideError::WorktreeNotReady(ThreadId::new(2)))
+        );
+    }
+
+    /// A worktree that could not be made says why on the thread, which
+    /// takes no message: there is nowhere to run it.
+    #[test]
+    fn a_failed_worktree_is_kept_on_the_thread_and_refuses_messages() {
+        let state = applied(thread_in_new_worktree(), &send(2, "hi"), 3);
+        let fail = Command::FailWorktree {
+            thread_id: ThreadId::new(2),
+            message: "fatal: not a git repository".into(),
+        };
+        assert_eq!(
+            events_of(&state, &fail, ctx(4)),
+            Ok(vec![Event::WorktreeFailed {
+                thread_id: ThreadId::new(2),
+                message: "fatal: not a git repository".into(),
+            }])
+        );
+        let state = applied(state, &fail, 4);
+        assert_eq!(
+            state.threads[&ThreadId::new(2)].worktree,
+            Some(Worktree {
+                branch: "oneiric/thread-2".into(),
+                state: WorktreeState::Failed {
+                    message: "fatal: not a git repository".into(),
+                },
+            })
+        );
+        assert_eq!(
+            decide(&state, &send(2, "again"), ctx(5)),
+            Err(DecideError::WorktreeFailed(ThreadId::new(2)))
+        );
+    }
+
+    #[test]
+    fn a_worktree_left_unmade_by_a_restart_fails() {
+        let effect = Effect::CreateWorktree {
+            thread_id: ThreadId::new(2),
+            repo: ProjectRoot::from_stored(abs("work/app")),
+            branch: "oneiric/thread-2".into(),
+        };
+        let state = applied(thread_in_new_worktree(), &effect.interrupted(), 3);
+        assert!(matches!(
+            state.threads[&ThreadId::new(2)].worktree,
+            Some(Worktree {
+                state: WorktreeState::Failed { .. },
+                ..
+            })
+        ));
     }
 }

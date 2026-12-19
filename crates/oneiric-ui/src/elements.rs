@@ -55,6 +55,12 @@ pub mod selector {
     pub const STOP_TURN_BUTTON: &str = "stop-turn-button";
     /// The selected thread's own permission mode, on its composer.
     pub const MODE_CHIP: &str = "mode-chip";
+    /// A draft's choice of where its thread works: the project's checkout,
+    /// or a worktree of its own.
+    pub const DRAFT_LOCAL_CHECKOUT: &str = "draft-local-checkout";
+    pub const DRAFT_OWN_WORKTREE: &str = "draft-own-worktree";
+    /// The selected thread's worktree, at the end of its composer's hint.
+    pub const WORKTREE_HINT: &str = "worktree-hint";
     pub const STATUS_LINE: &str = "status-line";
     /// The sidebar's empty state's button, on the first run: the same
     /// action as [`ADD_PROJECT_FOOTER_BUTTON`].
