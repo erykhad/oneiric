@@ -11,7 +11,7 @@
 //!             composer-typed, composer-rejected, composer-not-sent,
 //!             settings, settings-modified, settings-overridden, settings-problems,
 //!             settings-disconnected, settings-search, settings-appearance,
-//!             settings-auto-resume, settings-auto-resume-off,
+//!             settings-auto-resume, settings-auto-resume-off, auto-resume-menu,
 //!             settings-providers, settings-providers-path, settings-providers-newer,
 //!             settings-providers-too-old, settings-providers-not-found,
 //!             settings-providers-launcher, settings-providers-no-plan,
@@ -72,7 +72,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           composer-rejected, composer-not-sent, \
                           settings, settings-modified, settings-overridden, settings-problems, \
                           settings-disconnected, settings-search, settings-appearance, \
-                          settings-auto-resume, settings-auto-resume-off, \
+                          settings-auto-resume, settings-auto-resume-off, auto-resume-menu, \
                           settings-providers, settings-providers-path, settings-providers-newer, \
                           settings-providers-too-old, settings-providers-not-found, \
                           settings-providers-launcher, settings-providers-no-plan, \
@@ -110,6 +110,7 @@ fn component(name: &str) -> Option<Component> {
     match name {
         "tokens" => Some(Component::Preview(oneiric_ui::theme::preview::tokens)),
         "usage-meter" => Some(Component::Preview(oneiric_ui::components::usage::preview)),
+        "auto-resume-menu" => Some(Component::Preview(oneiric_ui::views::auto_resume_preview)),
         "approval" => Some(Component::Preview(
             oneiric_ui::components::approval::preview,
         )),

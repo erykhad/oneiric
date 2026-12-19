@@ -19,6 +19,7 @@ pub use workspace::{
     CONVERSATION_FIXTURES, MESSAGE_PLACEHOLDER, QUEUE_PLACEHOLDER, QueueEntry, QueueList,
 };
 
+pub mod auto_resume;
 pub mod settings;
 pub mod transcript;
 pub mod usage;

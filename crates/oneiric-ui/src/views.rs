@@ -52,8 +52,11 @@
 
 mod conversation;
 pub mod settings;
+use crate::view_model::auto_resume::{
+    self, AUTO_RESUME_HEADING, AUTO_RESUME_LABEL, AutoResumeChoice, AutoResumeOption,
+};
 use gpui::{
-    Action, Anchor, AnyElement, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
+    Action, Anchor, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
     FocusHandle, Focusable, FollowMode, InteractiveElement as _, IntoElement, KeyBinding,
     Keystroke, ListAlignment, ListState, Menu, MenuItem, OsAction, OwnedMenu, OwnedMenuItem,
     ParentElement, PathPromptOptions, Pixels, Render, Role, SharedString, Size,
@@ -801,6 +804,24 @@ impl WorkspaceView {
     pub fn unarchive(&mut self, target: Target, cx: &mut Context<Self>) {
         let submitted = self.model.submit_unarchive(target);
         self.emit_submitted(submitted, cx);
+    }
+
+    /// Choose `choice` as thread `thread_id`'s auto-resume.
+    pub fn set_auto_resume(
+        &mut self,
+        thread_id: ThreadId,
+        choice: AutoResumeChoice,
+        cx: &mut Context<Self>,
+    ) {
+        let submitted = self.model.submit_auto_resume(thread_id, choice);
+        self.emit_submitted(submitted, cx);
+    }
+
+    /// What a thread with no auto-resume of its own follows: the
+    /// daemon's `providers.claude.autoResume`, as it last sent it.
+    pub fn set_auto_resume_setting(&mut self, on: Option<bool>, cx: &mut Context<Self>) {
+        self.model.set_auto_resume_setting(on);
+        cx.notify();
     }
 
     /// Hand submitted commands (none if they may not be sent) to whoever
@@ -2261,6 +2282,77 @@ fn rename_field(rename: &Entity<InputState>, name: &str, cx: &gpui::App) -> impl
         ))
 }
 
+/// A thread's auto-resume choices (the design canvas's boards 37 and 38):
+/// a heading, then each choice with what it means under it, the thread's
+/// own checked; choosing one sends it. Read when the menu opens, so it is
+/// as the thread's row is then.
+pub(crate) fn auto_resume_menu(
+    menu: PopupMenu,
+    view: WeakEntity<WorkspaceView>,
+    thread_id: ThreadId,
+    cx: &App,
+) -> PopupMenu {
+    let options = view
+        .upgrade()
+        .map(|view| view.read(cx).model.auto_resume_options(thread_id))
+        .unwrap_or_default();
+    auto_resume_items(menu, options, move |choice, cx| {
+        let _ = view.update(cx, |this, cx| this.set_auto_resume(thread_id, choice, cx));
+    })
+}
+
+/// `options` as menu items, `choose` called with the one chosen.
+fn auto_resume_items(
+    menu: PopupMenu,
+    options: Vec<AutoResumeOption>,
+    choose: impl Fn(AutoResumeChoice, &mut App) + Clone + 'static,
+) -> PopupMenu {
+    let mut menu = menu
+        .label(AUTO_RESUME_HEADING)
+        .check_side(gpui_component::Side::Right)
+        .min_w(px(280.));
+    for option in options {
+        let choose = choose.clone();
+        let (title, description, choice) = (option.title, option.description, option.choice);
+        let item = PopupMenuItem::element(move |_, cx| {
+            let colors = cx.colors();
+            div()
+                .flex()
+                .flex_col()
+                .py_0p5()
+                .child(div().typography(TextSize::Ui, cx).child(title))
+                .child(
+                    div()
+                        .typography(TextSize::Meta, cx)
+                        .text_color(colors.color(Color::Muted))
+                        .child(description.clone()),
+                )
+        })
+        .accessibility_label(title)
+        .checked(option.checked)
+        .on_click(move |_, _, cx| choose(choice, cx));
+        menu = menu.item(item);
+    }
+    menu
+}
+
+/// The auto-resume menu drawn open, for the gallery
+/// (`just gallery auto-resume-menu`): a thread following the setting,
+/// which is on.
+pub fn auto_resume_preview(window: &mut Window, cx: &mut App) -> AnyElement {
+    let options = auto_resume::options(None, Some(true));
+    let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+        auto_resume_items(menu, options, |_, _| {})
+    });
+    let background = cx.colors().background;
+    div()
+        .size_full()
+        .p_5()
+        .bg(background)
+        .child(div().w(px(320.)).child(menu))
+        .into_any_element()
+}
+
 /// A project's or thread's context menu ([`RowMenu`]): Rename, then
 /// Archive or Unarchive, then, last and in the error colour, Delete…,
 /// which asks first. The view may be gone by the time the menu is used, so
@@ -2269,33 +2361,44 @@ fn row_menu(
     view: WeakEntity<WorkspaceView>,
     row: RowMenu,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
-    move |menu, _, _| {
+    move |menu, window, cx| {
         let RowMenu {
             target, archived, ..
         } = row;
         let rename = view.clone();
         let archive = view.clone();
+        let auto_resume = view.clone();
         let delete = view.clone();
-        menu.item(
-            PopupMenuItem::new(RENAME_ITEM)
-                .when(row.shows_rename_key(), |item| item.action(Box::new(Rename)))
-                .on_click(move |_, window, cx| {
-                    let _ = rename.update(cx, |this, cx| this.start_rename(target, window, cx));
+        let menu = menu
+            .item(
+                PopupMenuItem::new(RENAME_ITEM)
+                    .when(row.shows_rename_key(), |item| item.action(Box::new(Rename)))
+                    .on_click(move |_, window, cx| {
+                        let _ = rename.update(cx, |this, cx| this.start_rename(target, window, cx));
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(row.archive_label()).on_click(move |_, _, cx| {
+                    let _ = archive.update(cx, |this, cx| {
+                        if archived {
+                            this.unarchive(target, cx);
+                        } else {
+                            this.archive(target, cx);
+                        }
+                    });
                 }),
-        )
-        .item(
-            PopupMenuItem::new(row.archive_label()).on_click(move |_, _, cx| {
-                let _ = archive.update(cx, |this, cx| {
-                    if archived {
-                        this.unarchive(target, cx);
-                    } else {
-                        this.archive(target, cx);
-                    }
-                });
-            }),
-        )
-        .separator()
-        .item(
+            );
+        // A thread's own auto-resume, while it is not archived.
+        let menu = match target {
+            Target::Thread(thread_id) if !archived => {
+                menu.separator()
+                    .submenu(AUTO_RESUME_LABEL, window, cx, move |menu, _, cx| {
+                        auto_resume_menu(menu, auto_resume.clone(), thread_id, cx)
+                    })
+            }
+            _ => menu,
+        };
+        menu.separator().item(
             PopupMenuItem::new(row.delete_label())
                 .when(row.shows_delete_key(), |item| item.action(Box::new(Delete)))
                 .danger()

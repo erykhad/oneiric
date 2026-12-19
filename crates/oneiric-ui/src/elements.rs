@@ -83,6 +83,8 @@ pub mod selector {
     /// The title bar's avatar, whose menu names the account and opens the
     /// settings.
     pub const ACCOUNT_BUTTON: &str = "account-button";
+    /// The wait notice's button that opens the thread's auto-resume menu.
+    pub const AUTO_RESUME_BUTTON: &str = "auto-resume-button";
     /// The delete dialog's buttons.
     pub const DELETE_CANCEL: &str = "delete-cancel";
     pub const DELETE_CONFIRM: &str = "delete-confirm";

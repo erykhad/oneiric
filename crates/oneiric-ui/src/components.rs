@@ -130,6 +130,8 @@ fn icon_square<E: Styled + ParentElement>(
 /// window that draws its own title bar.
 pub const TRAFFIC_LIGHTS: Pixels = px(78.);
 /// The width of one of Windows' caption buttons.
+/// The chevron after a [`TriggerFace::Picker`]'s label.
+const PICKER_CHEVRON_ICON: &str = "icons/chevron-down.svg";
 const CAPTION_WIDTH: Pixels = px(46.);
 /// Where the title bar's part after the sidebar starts its content: a
 /// button at 6, text at 14 (the canvas's 14 with the menu button pulled
@@ -1850,6 +1852,10 @@ pub enum TriggerFace {
     Icon(Box<Icon>),
     /// An avatar with a person's initial, on a round ghost button.
     Avatar(SharedString),
+    /// Its tag's label and a chevron, as the composer's pickers have it:
+    /// a 26px subtle button with a 12px label (the wait notice's
+    /// "Auto-resume").
+    Picker,
 }
 
 /// A button that opens a menu (gpui-component's [`DropdownMenu`], which
@@ -1927,6 +1933,20 @@ impl RenderOnce for MenuTrigger {
                 .typography(TextSize::Meta, cx)
                 .text_color(text)
                 .child(self.tag.label.clone()),
+            TriggerFace::Picker => button
+                .h(ControlSize::Small.height())
+                .px_1p5()
+                .gap_1p5()
+                .rounded(Radius::Control.px())
+                .typography(TextSize::Meta, cx)
+                .text_color(colors.color(Color::Secondary))
+                .child(self.tag.label.clone())
+                .child(
+                    Icon::empty()
+                        .path(PICKER_CHEVRON_ICON)
+                        .size(IconSize::XSmall.px())
+                        .text_color(colors.color(Color::Muted)),
+                ),
             TriggerFace::Icon(icon) => {
                 icon_square(button, ControlSize::Small, *icon, IconSize::Small)
                     .text_color(colors.color(Color::Secondary))

@@ -130,21 +130,30 @@ pub fn preview(window: &mut Window, cx: &mut App) -> AnyElement {
         (
             "Normal · 38%",
             usage::fixture(38., WireUsageStatus::Allowed, now),
+            0,
         ),
         (
             "Warning · 80%",
             usage::fixture(80., WireUsageStatus::Allowed, now),
+            0,
         ),
         (
             "Error · 95%",
             usage::fixture(95., WireUsageStatus::Warning, now),
+            0,
         ),
         (
             "Limited, counting down",
             usage::fixture(100., WireUsageStatus::Limited, now),
+            0,
         ),
-        ("Stale · last refresh failed", stale),
-        ("Unavailable · API key", unavailable),
+        (
+            "Limited, 2 threads waiting for it",
+            usage::fixture(100., WireUsageStatus::Limited, now),
+            2,
+        ),
+        ("Stale · last refresh failed", stale, 0),
+        ("Unavailable · API key", unavailable, 0),
     ];
     let (background, text, muted) = {
         let colors = cx.colors();
@@ -159,8 +168,8 @@ pub fn preview(window: &mut Window, cx: &mut App) -> AnyElement {
         .p_5()
         .bg(background)
         .text_color(text);
-    for (name, usage) in cases {
-        let meter = UsageMeter::new(Some(&usage), now);
+    for (name, usage, waiting) in cases {
+        let meter = UsageMeter::new(Some(&usage), now).map(|meter| meter.waiting(waiting));
         let tooltip = meter.as_ref().map(|meter| {
             let title = meter.tooltip_title;
             let lines = meter.tooltip_lines.clone();

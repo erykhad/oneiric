@@ -9,17 +9,22 @@
 //! the view-model.
 
 use gpui::{
-    AnyElement, App, Context, FollowMode, InteractiveElement as _, IntoElement, ListOffset,
+    Anchor, AnyElement, App, Context, FollowMode, InteractiveElement as _, IntoElement, ListOffset,
     ParentElement, Pixels, Role, StatefulInteractiveElement as _, Styled, div, list,
     prelude::FluentBuilder as _, px, svg,
 };
+use gpui_component::menu::DropdownMenu as _;
 use gpui_component::text::TextView;
 
 use super::{COMPOSER_MAX_WIDTH, WorkspaceEvent, WorkspaceView};
 use crate::components::{AgentMark, EmptyState};
+use crate::components::{MenuTrigger, TriggerFace};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{ActiveColors as _, Color, IconSize, Radius, StyledTypography as _, TextSize};
-use crate::view_model::transcript::{EMPTY_LABEL, Key, Row, Splice, ToolRow, ToolState};
+use crate::view_model::auto_resume::AUTO_RESUME_LABEL;
+use crate::view_model::transcript::{
+    EMPTY_LABEL, Key, NoticeMenu, Row, Splice, ToolRow, ToolState,
+};
 use crate::view_model::{AgentKind, Tone};
 
 const CHECK_ICON: &str = "icons/check.svg";
@@ -160,7 +165,11 @@ impl WorkspaceView {
                 title,
                 detail,
                 lines,
-            } => notice(tone, title, detail, lines, cx),
+                menu,
+            } => {
+                let menu = menu.and_then(|NoticeMenu::AutoResume| self.auto_resume_trigger(cx));
+                notice(tone, title, detail, lines, menu, cx)
+            }
         };
         div()
             .w_full()
@@ -177,6 +186,27 @@ impl WorkspaceView {
                     .child(content),
             )
             .into_any_element()
+    }
+
+    /// The wait notice's "Auto-resume" button: the thread's choices in a
+    /// menu that opens over it.
+    fn auto_resume_trigger(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let thread_id = self.model.transcript().thread_id()?;
+        let view = cx.entity().downgrade();
+        Some(
+            MenuTrigger::new(
+                Tag::new(
+                    selector::AUTO_RESUME_BUTTON,
+                    Role::Button,
+                    AUTO_RESUME_LABEL,
+                ),
+                TriggerFace::Picker,
+            )
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, cx| {
+                super::auto_resume_menu(menu, view.clone(), thread_id, cx)
+            })
+            .into_any_element(),
+        )
     }
 
     fn thinking(
@@ -554,6 +584,7 @@ fn notice(
     title: String,
     detail: String,
     lines: Vec<String>,
+    menu: Option<AnyElement>,
     cx: &App,
 ) -> AnyElement {
     let colors = cx.colors();
@@ -604,7 +635,8 @@ fn notice(
                                     .child(detail),
                             )
                         }),
-                ),
+                )
+                .children(menu),
         )
         .children(well)
         .into_any_element()
