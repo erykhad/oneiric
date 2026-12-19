@@ -14,6 +14,7 @@ expression: json_schema()
             "string",
             "null"
           ],
+          "x-oneiric-control": "program",
           "x-oneiric-scope": "machine"
         }
       },

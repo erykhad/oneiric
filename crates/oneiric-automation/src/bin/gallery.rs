@@ -14,6 +14,7 @@
 //!             settings-providers-too-old, settings-providers-not-found,
 //!             settings-providers-launcher, settings-providers-no-plan,
 //!             settings-providers-checking, settings-providers-disconnected,
+//!             settings-providers-ask-failed, settings-providers-version-unknown,
 //!             workspace-usage, workspace-usage-limited,
 //!             tokens, usage-meter
 //! ```
@@ -58,6 +59,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           settings-providers-too-old, settings-providers-not-found, \
                           settings-providers-launcher, settings-providers-no-plan, \
                           settings-providers-checking, settings-providers-disconnected, \
+                          settings-providers-ask-failed, settings-providers-version-unknown, \
                           workspace-usage, workspace-usage-limited, tokens, usage-meter";
 
 /// A stateless preview function (`preview` in a component's module).
@@ -296,6 +298,28 @@ fn providers_fixture(component: &str) -> Option<SettingsModel> {
             checking.checking = true;
             Some(model(None, checking))
         }
+        "settings-providers-ask-failed" => Some(model(
+            None,
+            status(
+                found(installed, WireFoundBy::InstallFolder, tested()),
+                WireSignIn::Failed {
+                    reason: "claude exited before answering initialize: Invalid API key".into(),
+                },
+            ),
+        )),
+        "settings-providers-version-unknown" => Some(model(
+            None,
+            status(
+                found(
+                    installed,
+                    WireFoundBy::InstallFolder,
+                    WireVersion::Unknown {
+                        reason: "claude --version did not finish within 15s".into(),
+                    },
+                ),
+                WireSignIn::Unknown,
+            ),
+        )),
         "settings-providers-disconnected" => {
             let mut model = SettingsModel::default();
             model.set_status(ConnectionStatus::Disconnected("connection refused".into()));

@@ -7,7 +7,8 @@
 //! personal preference that may later sync between daemons.
 //!
 //! The schema is also where a client finds what it shows for a setting:
-//! its title, its description, its scope and the values it can take
+//! its title, its description, its scope, the values it can take, and
+//! whether it names a program to pick (`x-oneiric-control: program`)
 //! ([`definitions`]), so no client writes them out again.
 
 use schemars::JsonSchema;
@@ -36,19 +37,11 @@ pub struct ClaudeSettings {
     /// Where oneiricd finds claude: the absolute path of its native
     /// program. Unset, it looks on PATH, then in ~/.local/bin, where
     /// Claude's installer puts it.
-    #[schemars(title = "Claude path", extend("x-oneiric-scope" = "machine"))]
+    #[schemars(
+        title = "Claude path",
+        extend("x-oneiric-scope" = "machine", "x-oneiric-control" = "program")
+    )]
     pub path: Option<String>,
-}
-
-impl ClaudeSettings {
-    /// The path to use instead of looking for claude: [`Self::path`],
-    /// unless it is blank.
-    pub fn explicit_path(&self) -> Option<&str> {
-        self.path
-            .as_deref()
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -137,6 +130,9 @@ pub struct SettingDefinition {
     /// The values it can take, in the schema's order, when it takes one of
     /// a fixed few; empty otherwise.
     pub choices: Vec<String>,
+    /// It names a program on the daemon's machine (`x-oneiric-control:
+    /// program`), so clients let people pick the file.
+    pub program: bool,
 }
 
 /// Every setting, sorted by key: each property of [`json_schema`] that
@@ -190,6 +186,8 @@ fn walk(root: &serde_json::Value, node: &serde_json::Value, prefix: &str, found:
                     .flatten()
                     .filter_map(|value| value.as_str().map(str::to_owned))
                     .collect(),
+                program: property.get("x-oneiric-control").and_then(|v| v.as_str())
+                    == Some("program"),
                 key,
             }),
             None if target.get("properties").is_some() => walk(root, property, &key, found),
@@ -243,6 +241,7 @@ mod tests {
                     choices: ["error", "warn", "info", "debug", "trace"]
                         .map(String::from)
                         .into(),
+                    program: false,
                 },
                 SettingDefinition {
                     key: "providers.claude.path".into(),
@@ -253,6 +252,7 @@ mod tests {
                         .into(),
                     scope: Scope::Machine,
                     choices: Vec::new(),
+                    program: true,
                 },
             ]
         );
@@ -304,21 +304,12 @@ mod tests {
     }
 
     #[test]
-    fn a_blank_claude_path_means_look_for_it() {
-        let set = |path: Option<&str>| ClaudeSettings {
-            path: path.map(str::to_owned),
-        };
-        assert_eq!(set(None).explicit_path(), None);
-        assert_eq!(set(Some("  ")).explicit_path(), None);
-        assert_eq!(
-            set(Some(" C:/bin/claude.exe ")).explicit_path(),
-            Some("C:/bin/claude.exe")
-        );
+    fn claudes_path_is_read_from_its_group() {
         let settings: Settings =
             serde_json::from_str(r#"{"providers":{"claude":{"path":"C:/bin/claude.exe"}}}"#)
                 .unwrap();
         assert_eq!(
-            settings.providers.claude.explicit_path(),
+            settings.providers.claude.path.as_deref(),
             Some("C:/bin/claude.exe")
         );
     }

@@ -390,8 +390,9 @@ async fn refusing_commands<T>(
         tokio::select! {
             output = &mut future => return Some(output),
             command = commands.recv() => {
-                // A check of the providers is dropped: the next connection
-                // checks them anyway.
+                // A check of the providers is dropped: the settings window
+                // offers Check again only while connected, so one comes
+                // here only if the connection went down as it was clicked.
                 if let Some(origin) = command?.origin() {
                     let outcome = CommandOutcome::NotSent(NOT_CONNECTED.to_owned());
                     updates.send(origin.outcome(outcome)).ok()?;

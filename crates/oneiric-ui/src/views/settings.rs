@@ -25,8 +25,8 @@ use crate::theme::{
 };
 use crate::view_model::settings::providers::ProviderCard;
 use crate::view_model::settings::{
-    ChoiceOption, ClientPreferences, Page, Row, RowControl, SectionId, SectionItem, SettingsChange,
-    SettingsModel, ThemeOption,
+    ChoiceOption, ClientPreferences, Page, PathValue, Row, RowControl, SectionId, SectionItem,
+    SettingsChange, SettingsModel, ThemeOption,
 };
 use crate::view_model::{AgentKind, CommandOutcome, SubmissionId};
 use oneiric_protocol::usage::WireProvider;
@@ -412,14 +412,9 @@ impl SettingsView {
         colors: &OneiricColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let check_label = if card.checking {
-            "Checking…"
-        } else {
-            "Check again"
-        };
         let check = tinted_button(
             selector::settings_provider_check(card.id),
-            check_label,
+            card.check_label,
             card.can_check,
             cx.listener(|this, _, _, cx| this.check_providers(cx)),
             colors,
@@ -480,7 +475,7 @@ impl SettingsView {
             ),
             RowControl::Theme(options) => (None, Some(self.themes(&row.key, options, colors, cx))),
             RowControl::Path(value) => (
-                Some(self.path(&row.key, value.as_deref(), row.enabled, colors, cx)),
+                Some(self.path(&row.key, value, row.enabled, colors, cx)),
                 None,
             ),
         };
@@ -547,11 +542,18 @@ impl SettingsView {
     fn path(
         &self,
         key: &str,
-        value: Option<&str>,
+        value: &PathValue,
         enabled: bool,
         colors: &OneiricColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let muted = |text: &'static str| {
+            div()
+                .truncate()
+                .typography(TextSize::Meta, cx)
+                .text_color(colors.text_muted)
+                .child(text)
+        };
         let well = div()
             .max_w(PATH_WELL_WIDTH)
             .h(ControlSize::Field.height())
@@ -564,16 +566,13 @@ impl SettingsView {
             .border_1()
             .border_color(colors.border_variant)
             .child(match value {
-                Some(path) => div()
+                PathValue::Set(path) => div()
                     .truncate()
                     .typography(TextSize::CodeSmall, cx)
                     .text_color(colors.text)
-                    .child(path.to_owned()),
-                None => div()
-                    .truncate()
-                    .typography(TextSize::Meta, cx)
-                    .text_color(colors.text_muted)
-                    .child("Not set"),
+                    .child(path.clone()),
+                PathValue::Unset => muted("Not set"),
+                PathValue::Unknown => muted("Unknown"),
             });
         let key_owned = key.to_owned();
         let change = tinted_button(

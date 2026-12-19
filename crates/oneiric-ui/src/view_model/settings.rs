@@ -129,10 +129,6 @@ pub const SECTIONS: &[SectionDef] = &[
     },
 ];
 
-/// The settings that name a program on the daemon's machine: shown as a
-/// path, chosen with the system's file dialog.
-pub const PATH_SETTINGS: &[&str] = &["providers.claude.path"];
-
 /// The theme's key: the client preference the Appearance section shows.
 pub const THEME_KEY: &str = "theme";
 
@@ -309,8 +305,18 @@ pub enum RowControl {
     /// One of the bundled themes, in [`ThemeId::ALL`] order, each shown in
     /// its own colours.
     Theme(Vec<ThemeOption>),
-    /// A program's path, chosen with a file dialog; `None` while unset.
-    Path(Option<String>),
+    /// A program's path, chosen with a file dialog.
+    Path(PathValue),
+}
+
+/// What a path setting holds, as far as this window knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathValue {
+    /// The daemon has not sent its settings (not connected).
+    Unknown,
+    /// Not set: the daemon looks for the program.
+    Unset,
+    Set(String),
 }
 
 /// What the window's content shows.
@@ -422,10 +428,13 @@ impl SettingsModel {
     }
 
     /// The change that asks the daemon to check the providers again;
-    /// `None` while it cannot be asked (not connected) or a check runs.
+    /// `None` while it cannot be asked (not connected) or a check runs
+    /// (or is about to: nothing has been heard yet).
     pub fn check_providers(&self) -> Option<SettingsChange> {
         let connected = self.status == ConnectionStatus::Connected;
-        let checking = self.providers.iter().any(|status| status.checking);
+        // Nothing heard yet: the daemon is checking.
+        let checking =
+            self.providers.is_empty() || self.providers.iter().any(|status| status.checking);
         (connected && !checking).then_some(SettingsChange::CheckProviders)
     }
 
@@ -620,8 +629,12 @@ impl SettingsModel {
         }
         let def = self.definition(key).cloned()?;
         let value = self.value_of(key).and_then(|value| value.as_str());
-        let control = if PATH_SETTINGS.contains(&key) {
-            RowControl::Path(value.map(str::to_owned))
+        let control = if def.program {
+            RowControl::Path(match (&self.shown, value) {
+                (None, _) => PathValue::Unknown,
+                (Some(_), None) => PathValue::Unset,
+                (Some(_), Some(path)) => PathValue::Set(path.to_owned()),
+            })
         } else {
             RowControl::Choice(
                 def.choices
@@ -1279,7 +1292,7 @@ mod tests {
     fn claudes_path_is_a_path_unset_until_the_file_sets_it() {
         let unset = SettingsModel::fixture_with_provider(None, None);
         let row = path_row(&unset);
-        assert_eq!(row.control, RowControl::Path(None));
+        assert_eq!(row.control, RowControl::Path(PathValue::Unset));
         assert_eq!(row.title, "Claude path");
         assert_eq!(row.scope, RowScope::Machine);
         assert!(!row.modified);
@@ -1288,7 +1301,7 @@ mod tests {
         let row = path_row(&set);
         assert_eq!(
             row.control,
-            RowControl::Path(Some("D:/tools/claude.exe".into()))
+            RowControl::Path(PathValue::Set("D:/tools/claude.exe".into()))
         );
         assert!(row.modified);
     }
@@ -1325,8 +1338,10 @@ mod tests {
         assert_eq!(cards[0].headline, "Ready · Claude Max");
 
         model.set_status(ConnectionStatus::Disconnected("gone".into()));
-        let cards = page(&model, SectionId::Providers, "").providers;
-        assert_eq!(cards[0].headline, "Not connected");
+        let page = page(&model, SectionId::Providers, "");
+        assert_eq!(page.providers[0].headline, "Not connected");
+        // Nor is the path known until the daemon sends its settings again.
+        assert_eq!(page.rows[0].control, RowControl::Path(PathValue::Unknown));
     }
 
     #[test]

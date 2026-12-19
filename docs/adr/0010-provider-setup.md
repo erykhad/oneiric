@@ -69,7 +69,9 @@ None of them lists agents it cannot run as placeholders.
   Providers section (first in the window) is laid out as a list with one
   card per provider, today only Claude: its status, Check again, then its
   settings. The path is chosen with the platform's file dialog, which is
-  the daemon's machine while the daemon serves loopback only.
+  the daemon's machine while the daemon serves loopback only; the schema
+  marks the setting `x-oneiric-control: program`, so the client takes
+  that from it rather than from a list of its own.
 
 ## Considered options
 

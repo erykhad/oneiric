@@ -30,8 +30,11 @@ pub struct ProviderCard {
     /// What else there is to know, one line each: the version, where the
     /// program is, what to do.
     pub details: Vec<CardLine>,
-    /// A check is running.
+    /// A check is running (or, connected with nothing heard yet, about
+    /// to).
     pub checking: bool,
+    /// What the Check again button says.
+    pub check_label: &'static str,
     /// Check again can be asked for now: connected and not checking.
     pub can_check: bool,
 }
@@ -75,7 +78,8 @@ pub fn card(
     connected: bool,
 ) -> ProviderCard {
     let (name, id) = names(provider);
-    let checking = status.is_some_and(|status| status.checking);
+    // Connected with nothing heard yet: the daemon is checking.
+    let checking = status.map_or(connected, |status| status.checking);
     let (headline, tone, details) = match status {
         None if !connected => (
             "Not connected".to_owned(),
@@ -95,6 +99,11 @@ pub fn card(
         tone,
         details,
         checking,
+        check_label: if checking {
+            "Checking…"
+        } else {
+            "Check again"
+        },
         can_check: connected && !checking,
     }
 }
@@ -223,7 +232,10 @@ fn found(
             "Couldn’t ask claude".to_owned(),
             Tone::Warning,
             Some(CardLine::toned(
-                format!("Asking it about its sign-in failed: {reason}"),
+                format!(
+                    "Asking it about its sign-in failed: {reason}. If it isn’t signed in, run \
+                     claude in a terminal to sign in."
+                ),
                 Tone::Warning,
             )),
         ),
@@ -385,6 +397,7 @@ mod tests {
         let card = card(WireProvider::Claude, Some(&checking), true);
         assert!(card.checking);
         assert!(!card.can_check);
+        assert_eq!(card.check_label, "Checking…");
         // The last check's result stays while the next runs.
         assert_eq!(card.headline, "No plan reported");
     }
@@ -393,6 +406,8 @@ mod tests {
     fn before_the_daemon_says_anything() {
         let connected = card(WireProvider::Claude, None, true);
         assert_eq!(connected.headline, "Checking…");
+        assert!(!connected.can_check);
+        assert_eq!(connected.check_label, "Checking…");
         let offline = card(WireProvider::Claude, None, false);
         assert_eq!(offline.headline, "Not connected");
         assert!(!offline.can_check);

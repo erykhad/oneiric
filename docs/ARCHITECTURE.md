@@ -317,8 +317,9 @@ version, where the program is and what to do, worded by
 `view_model::settings::providers` from the daemon's `provider_status`, with
 Check again (`check_providers`); then Claude's path, shown in a well and
 chosen with the platform's file dialog (Change…), or Reset to look for it
-again. The title, description, scope and choices come from the
-settings schema (`oneiric_protocol::settings::definitions`); the window
+again. The title, description, scope, choices and whether a
+setting names a program to pick (`x-oneiric-control: program`) come from
+the settings schema (`oneiric_protocol::settings::definitions`); the window
 only groups settings into sections. `AppView` owns the daemon's settings as an
 `Entity<SettingsModel>`, so the window opens up to date; the view keeps
 only its search text and section. The connection thread sends

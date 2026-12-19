@@ -18,8 +18,8 @@
 //! user installs, updates or signs in to `claude`, and they ask again then.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::{Notify, watch};
 
@@ -121,14 +121,15 @@ pub async fn check_claude(config: &ClaudeConfig) -> ClaudeStatus {
         Err(error) => return missing(error, explicit),
     };
     let version = claude.check_version().await;
-    let asked = match (&version, dirs::home_dir()) {
-        (Ok(version), Some(home)) => Some(probe_account(&claude, version.clone(), &home).await),
-        (Ok(_), None) => Some(Err(ProbeError::Spawn(crate::SpawnError::Start(
-            "the home folder is not known".into(),
-        )))),
-        (Err(_), _) => None,
+    let sign_in = match (&version, dirs::home_dir()) {
+        (Ok(version), Some(home)) => {
+            sign_in_of(probe_account(&claude, version.clone(), &home).await)
+        }
+        (Ok(_), None) => SignIn::Failed("the home folder is not known".into()),
+        // Not asked: its version is one the adapter does not run.
+        (Err(_), _) => SignIn::Unknown,
     };
-    found(&claude, version, asked)
+    found(&claude, version, sign_in)
 }
 
 fn missing(error: FindError, explicit: Option<&Path>) -> ClaudeStatus {
@@ -141,22 +142,24 @@ fn missing(error: FindError, explicit: Option<&Path>) -> ClaudeStatus {
     }
 }
 
-/// What a found `claude` amounts to: its version, and what asking it about
-/// its account gave (`None`: not asked, its version being one not run).
-fn found(
-    claude: &Claude,
-    version: Result<VersionStatus, VersionError>,
-    asked: Option<Result<Initialized, ProbeError>>,
-) -> ClaudeStatus {
-    let sign_in = match asked {
-        None => SignIn::Unknown,
-        Some(Ok(initialized)) => SignIn::from_account(initialized.account.as_ref()),
-        Some(Err(ProbeError::Control { error, stderr })) => SignIn::Failed(match stderr.last() {
+/// What asking `claude` about its account gave.
+fn sign_in_of(asked: Result<Initialized, ProbeError>) -> SignIn {
+    match asked {
+        Ok(initialized) => SignIn::from_account(initialized.account.as_ref()),
+        Err(ProbeError::Control { error, stderr }) => SignIn::Failed(match stderr.last() {
             Some(last) => format!("{error}: {last}"),
             None => error.to_string(),
         }),
-        Some(Err(err)) => SignIn::Failed(err.to_string()),
-    };
+        Err(err) => SignIn::Failed(err.to_string()),
+    }
+}
+
+/// What a found `claude` amounts to.
+fn found(
+    claude: &Claude,
+    version: Result<VersionStatus, VersionError>,
+    sign_in: SignIn,
+) -> ClaudeStatus {
     ClaudeStatus {
         program: Program::Found {
             path: claude.program().to_owned(),
@@ -204,6 +207,10 @@ pub struct StatusFeed {
 
 struct Shared {
     latest: watch::Sender<StatusReport>,
+    /// The settings in effect, and those the last check ran with: a
+    /// follower that arrives when they differ starts a check.
+    config: ConfigFeed,
+    checked: Mutex<Option<ClaudeConfig>>,
     /// Woken when a follower arrives or a check is asked for.
     wake: Notify,
     /// A check was asked for.
@@ -215,15 +222,23 @@ impl StatusFeed {
     /// every change. A check starts if none has run for the settings in
     /// effect.
     pub fn watch(&self) -> watch::Receiver<StatusReport> {
-        // Never checked: this follower starts the first check, so say it
-        // runs rather than that nothing is known.
-        self.shared.latest.send_if_modified(|report| {
-            let first = report.status.is_none() && !report.checking;
-            if first {
+        // This follower starts a check (none has run for the settings in
+        // effect): say it runs, rather than show what no longer holds.
+        let stale = {
+            let checked = self
+                .shared
+                .checked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            checked.as_ref() != Some(&*self.shared.config.borrow())
+        };
+        if stale {
+            self.shared.latest.send_if_modified(|report| {
+                let changed = !report.checking;
                 report.checking = true;
-            }
-            first
-        });
+                changed
+            });
+        }
         let receiver = self.shared.latest.subscribe();
         self.shared.wake.notify_one();
         receiver
@@ -261,6 +276,8 @@ pub fn monitor_status(
 ) -> StatusFeed {
     let shared = Arc::new(Shared {
         latest: watch::channel(StatusReport::default()).0,
+        config: config.clone(),
+        checked: Mutex::default(),
         wake: Notify::new(),
         asked: AtomicBool::new(false),
     });
@@ -277,8 +294,6 @@ async fn run(
     shared: Arc<Shared>,
     options: StatusOptions,
 ) {
-    // The settings the last check ran with.
-    let mut checked: Option<ClaudeConfig> = None;
     let mut config_open = true;
     loop {
         tokio::select! {
@@ -291,12 +306,25 @@ async fn run(
         let current = config.borrow_and_update().clone();
         let asked = shared.asked.swap(false, Ordering::SeqCst);
         let followed = shared.latest.receiver_count() > 0;
-        if !(asked || followed && checked.as_ref() != Some(&current)) {
+        let stale = shared
+            .checked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            != Some(&current);
+        if !(asked || followed && stale) {
+            // A follower that said a check would run left before it began.
+            shared
+                .latest
+                .send_if_modified(|report| std::mem::replace(&mut report.checking, false));
             continue;
         }
         shared.latest.send_modify(|report| report.checking = true);
         let status = source.check(&current).await;
-        checked = Some(current);
+        *shared
+            .checked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(current);
         let checked_at_ms = (options.now_ms)();
         shared.latest.send_modify(|report| {
             *report = StatusReport {
@@ -311,7 +339,6 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::sync::Mutex;
     use std::time::Duration;
 
     use semver::Version;
@@ -373,7 +400,11 @@ mod tests {
             version: Version::new(2, 0, 1),
             oldest_tested: crate::OLDEST_TESTED,
         };
-        let status = found(&claude_at(FoundBy::Path), Err(too_old.clone()), None);
+        let status = found(
+            &claude_at(FoundBy::Path),
+            Err(too_old.clone()),
+            SignIn::Unknown,
+        );
         assert_eq!(status.sign_in, SignIn::Unknown);
         assert!(matches!(
             status.program,
@@ -392,7 +423,7 @@ mod tests {
         let status = found(
             &claude_at(FoundBy::InstallFolder),
             Ok(VersionStatus::Tested(crate::OLDEST_TESTED)),
-            Some(asked),
+            sign_in_of(asked),
         );
         let SignIn::Failed(reason) = status.sign_in else {
             panic!("expected a failure, got {:?}", status.sign_in);
@@ -415,7 +446,7 @@ mod tests {
         let status = found(
             &claude_at(FoundBy::Explicit),
             Ok(VersionStatus::Tested(crate::OLDEST_TESTED)),
-            Some(Ok(initialized)),
+            sign_in_of(Ok(initialized)),
         );
         assert_eq!(status.sign_in, SignIn::Plan("Claude Pro".into()));
     }
@@ -578,12 +609,14 @@ mod tests {
         .unwrap();
         assert_eq!(source.configs()[1], set);
 
-        // Nobody follows: a change waits for the next follower.
+        // Nobody follows: a change waits for the next follower, who hears
+        // at once that a check runs rather than the last path's result.
         drop(receiver);
         settings.send(ClaudeConfig::default()).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(source.configs().len(), 2);
-        let _receiver = feed.watch();
+        let receiver = feed.watch();
+        assert!(receiver.borrow().checking);
         tokio::time::timeout(Duration::from_secs(10), async {
             while source.configs().len() < 3 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -592,5 +625,27 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(source.configs()[2], ClaudeConfig::default());
+        drop(receiver);
+    }
+
+    #[tokio::test]
+    async fn a_follower_gone_before_the_check_leaves_no_check_said_to_run() {
+        let source = FakeSource::new([plan("Pro")], Duration::ZERO);
+        let feed = monitor_status(
+            source.clone(),
+            fixed_config(ClaudeConfig::default()),
+            options(),
+        );
+        drop(feed.watch());
+        let mut report = feed.shared.latest.subscribe();
+        // Either the check ran before the follower left, or none did; in
+        // neither case is one said to run.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            report.wait_for(|report| !report.checking),
+        )
+        .await
+        .unwrap()
+        .unwrap();
     }
 }

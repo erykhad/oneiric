@@ -97,14 +97,18 @@ impl DaemonSettings {
     }
 }
 
-/// What the adapter needs of `loaded`: the path the settings give claude.
+/// What the adapter needs of `loaded`: the path the settings give claude,
+/// unless it is blank (then claude is looked for).
 fn claude_config_of(loaded: &Loaded) -> ClaudeConfig {
     ClaudeConfig {
         path: loaded
             .settings
             .providers
             .claude
-            .explicit_path()
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
             .map(std::path::PathBuf::from),
     }
 }
@@ -525,5 +529,24 @@ fn write_reply(
             request_id,
             reason: format!("the write did not finish: {err}"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blank_claude_path_means_look_for_it() {
+        let config = |text: &str| claude_config_of(&oneiric_settings::parse(text)).path;
+        assert_eq!(config("{}"), None);
+        assert_eq!(
+            config(r#"{ "providers": { "claude": { "path": "  " } } }"#),
+            None
+        );
+        assert_eq!(
+            config(r#"{ "providers": { "claude": { "path": " C:/bin/claude.exe " } } }"#),
+            Some(std::path::PathBuf::from("C:/bin/claude.exe"))
+        );
     }
 }

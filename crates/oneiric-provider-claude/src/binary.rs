@@ -32,7 +32,8 @@ pub struct Claude {
 /// How [`Claude::find`] found `claude`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FoundBy {
-    /// At the path it was given (the daemon's settings name one).
+    /// At the path it was given (the daemon's settings name one); a bare
+    /// name given is looked up on `PATH`, and counts as found there.
     Explicit,
     /// On `PATH`.
     Path,
@@ -105,7 +106,14 @@ pub(crate) fn find_in(
             })
     };
     if let Some(explicit) = explicit {
-        return resolve(explicit.as_os_str(), FoundBy::Explicit);
+        // A bare name (`claude`) is looked up on PATH like the default.
+        let bare = explicit.components().count() == 1 && !explicit.has_root();
+        let found_by = if bare {
+            FoundBy::Path
+        } else {
+            FoundBy::Explicit
+        };
+        return resolve(explicit.as_os_str(), found_by);
     }
     match resolve(OsStr::new("claude"), FoundBy::Path) {
         Err(FindError::NotInstalled) => {}
@@ -369,6 +377,10 @@ mod tests {
         let found = find(Some(&exe), &[], None).unwrap();
         assert_eq!(found.program(), exe);
         assert_eq!(found.found_by(), FoundBy::Explicit);
+        // A bare name is looked up on PATH, and said to be found there.
+        let found = find(Some(Path::new("claude")), &[dir.path()], None).unwrap();
+        assert_eq!(found.program(), exe);
+        assert_eq!(found.found_by(), FoundBy::Path);
     }
 
     #[test]
