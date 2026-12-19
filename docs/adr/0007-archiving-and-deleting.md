@@ -77,10 +77,17 @@ other agent apps do it:
   outside the log runs afterwards as effects of that commit, as ADR 0003
   says side effects do: stopping the thread's turn, removing its worktree
   (keeping one with changes unless the user discards them), and purging
-  its transcript. None of these exist yet. A cleanup that fails is
-  reported; it never brings the row back.
+  its transcript. The first, stopping the thread's `claude`, came with
+  turn control (`Effect::EndRun`); the others do not exist yet. A cleanup
+  that fails is reported; it never brings the row back.
 - When agent turns exist, archiving a thread will stop its running turn,
-  as T3 Code settles its runs. Nothing on disk changes when archiving:
+  as T3 Code settles its runs. (Amended 2026-12-19, as the user decided:
+  archiving a thread, or its project, hides it at once and clears its
+  queue; its running turn goes on, and it is fully archived when the
+  turn ends. A turn that waits for an approval when it is hidden, or asks
+  for one while it is, is stopped and the approval cancelled, since
+  nobody can see it to answer. Deleting stops the thread's `claude`, as
+  `Effect::EndRun`.) Nothing on disk changes when archiving:
   a thread's worktree (when threads get worktrees) is kept, unlike Zed's
   and Orca's, so unarchiving needs no restore.
 

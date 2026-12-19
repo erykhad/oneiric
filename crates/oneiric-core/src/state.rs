@@ -4,7 +4,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::{CurrentTurn, Event, ProjectId, ProjectRoot, ThreadId, ThreadStatus, Timestamp};
+use crate::{
+    CurrentTurn, Event, PendingApproval, ProjectId, ProjectRoot, QueuedMessage, ThreadId,
+    ThreadStatus, Timestamp, TurnOutcome,
+};
 
 /// Projection of all projects and threads, rebuilt by folding events.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -41,16 +44,36 @@ pub struct Thread {
     pub turns: u64,
     /// The turn running now, if any.
     pub turn: Option<CurrentTurn>,
+    /// How the last turn ended, until the next one starts.
+    pub last_outcome: Option<TurnOutcome>,
+    /// Messages sent while a turn ran, in the order they go.
+    pub queue: Vec<QueuedMessage>,
+    /// How many messages were ever queued; the next is number
+    /// `queued + 1`.
+    pub queued: u64,
+    /// Whether the queue waits for the user: a turn that did not
+    /// complete, or a stop, pauses it, and sending a message resumes it.
+    pub queue_paused: bool,
     /// The provider session its next provider process resumes, once one
     /// is known.
     pub provider_session: Option<String>,
 }
 
 impl Thread {
-    /// What it is doing, from its current turn.
+    /// What it is doing, from its current turn; while none runs, how the
+    /// last one ended, if it failed or a usage limit stopped it.
     pub fn status(&self) -> ThreadStatus {
         match &self.turn {
-            None => ThreadStatus::Idle,
+            None => match &self.last_outcome {
+                Some(TurnOutcome::Failed { .. }) => ThreadStatus::Failed,
+                Some(TurnOutcome::UsageLimited { resets_at }) => ThreadStatus::UsageLimited {
+                    resets_at: *resets_at,
+                },
+                Some(TurnOutcome::Completed | TurnOutcome::Interrupted) | None => {
+                    ThreadStatus::Idle
+                }
+            },
+            Some(current) if !current.approvals.is_empty() => ThreadStatus::NeedsApproval,
             Some(CurrentTurn {
                 waiting: Some(resets_at),
                 ..
@@ -105,6 +128,10 @@ impl State {
                         archived_at: None,
                         turns: 0,
                         turn: None,
+                        last_outcome: None,
+                        queue: Vec::new(),
+                        queued: 0,
+                        queue_paused: false,
                         provider_session: None,
                     },
                 );
@@ -149,15 +176,22 @@ impl State {
             Event::TurnStarted {
                 thread_id,
                 turn,
+                text,
                 started_at,
-                ..
             } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.turns = thread.turns.max(*turn);
+                    thread.last_outcome = None;
+                    // A message the user sent resumes the queue.
+                    if text.is_some() {
+                        thread.queue_paused = false;
+                    }
                     thread.turn = Some(CurrentTurn {
                         turn: *turn,
                         started_at: *started_at,
                         waiting: None,
+                        stopping: false,
+                        approvals: Vec::new(),
                     });
                 }
             }
@@ -183,16 +217,106 @@ impl State {
                     current.waiting = None;
                 }
             }
+            Event::ApprovalRequested {
+                thread_id,
+                turn,
+                request,
+                requested_at,
+            } => {
+                if let Some(current) = self.current_turn_mut(*thread_id, *turn) {
+                    current.approvals.push(PendingApproval {
+                        request: request.clone(),
+                        requested_at: *requested_at,
+                    });
+                }
+            }
+            Event::ApprovalResolved {
+                thread_id,
+                turn,
+                request_id,
+                ..
+            } => {
+                if let Some(current) = self.current_turn_mut(*thread_id, *turn) {
+                    current
+                        .approvals
+                        .retain(|pending| pending.request.request_id != *request_id);
+                }
+            }
             // Recorded for the thread's history; nothing in the projection
             // depends on it.
             Event::ToolCallDenied { .. } => {}
+            Event::TurnStopRequested { thread_id, turn } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.queue_paused = true;
+                }
+                if let Some(current) = self.current_turn_mut(*thread_id, *turn) {
+                    current.stopping = true;
+                }
+            }
+            Event::MessageQueued {
+                thread_id,
+                message_id,
+                text,
+            } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.queued = thread.queued.max(*message_id);
+                    thread.queue_paused = false;
+                    thread.queue.push(QueuedMessage {
+                        id: *message_id,
+                        text: text.clone(),
+                        sending: false,
+                    });
+                }
+            }
+            Event::QueuedMessageEdited {
+                thread_id,
+                message_id,
+                text,
+            } => {
+                if let Some(message) = self.queued_mut(*thread_id, *message_id) {
+                    message.text.clone_from(text);
+                }
+            }
+            Event::QueuedMessageSteered {
+                thread_id,
+                message_id,
+            } => {
+                if let Some(message) = self.queued_mut(*thread_id, *message_id) {
+                    message.sending = true;
+                }
+            }
+            Event::QueuedMessageRemoved {
+                thread_id,
+                message_id,
+            }
+            | Event::QueuedMessageSent {
+                thread_id,
+                message_id,
+            } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.queue.retain(|message| message.id != *message_id);
+                }
+            }
+            Event::QueueCleared { thread_id } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.queue.retain(|message| message.sending);
+                }
+            }
             Event::TurnEnded {
-                thread_id, turn, ..
+                thread_id,
+                turn,
+                outcome,
+                ..
             } => {
                 if let Some(thread) = self.threads.get_mut(thread_id)
                     && thread.turn.as_ref().is_some_and(|t| t.turn == *turn)
                 {
                     thread.turn = None;
+                    // Only a completed turn lets the queue go on by itself.
+                    if *outcome != TurnOutcome::Completed {
+                        thread.queue_paused = true;
+                    }
+                    thread.last_outcome = Some(outcome.clone());
                 }
             }
         }
@@ -205,6 +329,15 @@ impl State {
             .turn
             .as_mut()
             .filter(|current| current.turn == turn)
+    }
+
+    /// Thread `thread_id`'s queued message `message_id`, if it is queued.
+    fn queued_mut(&mut self, thread_id: ThreadId, message_id: u64) -> Option<&mut QueuedMessage> {
+        self.threads
+            .get_mut(&thread_id)?
+            .queue
+            .iter_mut()
+            .find(|message| message.id == message_id)
     }
 
     /// The id the next project gets: after every project ever created, so

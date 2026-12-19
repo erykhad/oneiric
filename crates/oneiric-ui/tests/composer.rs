@@ -86,6 +86,9 @@ fn the_row_appears_when_the_daemon_event_arrives(cx: &mut TestAppContext) {
                 created_at_ms: 0,
                 archived_at_ms: None,
                 status: Default::default(),
+                queue: Vec::new(),
+                queue_paused: false,
+                approvals: Vec::new(),
             };
             view.upsert_thread(&thread, window, cx);
         });
@@ -153,7 +156,11 @@ fn tagged_elements_are_exposed_to_assistive_technology(cx: &mut TestAppContext) 
             Role::Status,
             "Disconnected: connection refused",
         ),
-        (selector::ADD_PROJECT_BUTTON, Role::Button, "Add project"),
+        (
+            selector::ADD_PROJECT_FOOTER_BUTTON,
+            Role::Button,
+            "Add project",
+        ),
         ("project-row-none", Role::ListItem, "No project"),
         (
             selector::COMPOSER_INPUT,
@@ -262,6 +269,9 @@ fn a_sent_thread_is_selected_and_focused_when_it_arrives(cx: &mut TestAppContext
                 created_at_ms: 0,
                 archived_at_ms: None,
                 status: Default::default(),
+                queue: Vec::new(),
+                queue_paused: false,
+                approvals: Vec::new(),
             };
             view.upsert_thread(&thread, window, cx);
         });
@@ -310,4 +320,80 @@ fn a_selected_threads_composer_sends_it_a_message(cx: &mut TestAppContext) {
     });
     assert_eq!(message(cx), "Fix the login redirect");
     assert_eq!(composer_text(&view, cx), "");
+}
+
+/// While the selected thread runs a turn, Stop takes Send's place; it,
+/// or Ctrl+., stops the turn, and Enter still sends what is typed.
+#[gpui::test]
+fn a_running_threads_stop_button_and_ctrl_period_stop_its_turn(cx: &mut TestAppContext) {
+    let model = WorkspaceModel::fixture_with_turns();
+    let running = model.selected_thread().unwrap();
+    let (_view, recorder, cx) = open(cx, model);
+    assert!(cx.debug_bounds(selector::SEND_MESSAGE_BUTTON).is_none());
+
+    click(cx, selector::STOP_TURN_BUTTON);
+    click(cx, selector::MESSAGE_INPUT);
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-."
+    } else {
+        "ctrl-."
+    });
+    cx.simulate_input("Also add a test");
+    cx.simulate_keystrokes("enter");
+
+    let stop = WireCommand::StopTurn { thread_id: running };
+    assert_eq!(
+        recorder.sent(),
+        [
+            stop.clone(),
+            stop,
+            WireCommand::SendMessage {
+                thread_id: running,
+                text: "Also add a test".into(),
+            }
+        ]
+    );
+}
+
+/// The queue over a running thread's composer: each message's Send now,
+/// Remove and Edit (which takes it out and puts its text in the
+/// composer), and Clear all; Enter with nothing typed sends the first now.
+#[gpui::test]
+fn the_queued_messages_buttons_send_remove_edit_and_clear(cx: &mut TestAppContext) {
+    let model = WorkspaceModel::fixture_with_queue(false, false);
+    let thread_id = model.selected_thread().unwrap();
+    let (view, recorder, cx) = open(cx, model);
+
+    click(cx, selector::send_queued_now(2).leak());
+    click(cx, selector::remove_queued(1).leak());
+    click(cx, selector::edit_queued(2).leak());
+    click(cx, selector::CLEAR_QUEUE_BUTTON);
+    let message = cx.update(|_, cx| view.read(cx).message_text(cx));
+    assert_eq!(message, "Mount it on /api/reports too");
+    cx.update(|window, cx| view.update(cx, |view, cx| view.set_message_text("", window, cx)));
+    click(cx, selector::MESSAGE_INPUT);
+    cx.simulate_keystrokes("enter");
+
+    assert_eq!(
+        recorder.sent(),
+        [
+            WireCommand::SendQueuedMessageNow {
+                thread_id,
+                message_id: 2
+            },
+            WireCommand::RemoveQueuedMessage {
+                thread_id,
+                message_id: 1
+            },
+            WireCommand::RemoveQueuedMessage {
+                thread_id,
+                message_id: 2
+            },
+            WireCommand::ClearQueue { thread_id },
+            WireCommand::SendQueuedMessageNow {
+                thread_id,
+                message_id: 1
+            },
+        ]
+    );
 }

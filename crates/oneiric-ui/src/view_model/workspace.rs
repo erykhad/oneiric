@@ -11,8 +11,10 @@
 //!   open, what is archived in their place (as Zed's sidebar swaps its
 //!   thread list for its history);
 //! - the centre pane ([`Center`]): the selected thread, whose composer
-//!   sends it a message (`send_message`), or a draft of a new thread in a
-//!   project, whose composer sends `create_thread`;
+//!   sends it a message (`send_message`) and whose approval cards
+//!   ([`ApprovalCard`]) answer what its agent asks (`resolve_approval`),
+//!   or a draft of a new thread in a project, whose composer sends
+//!   `create_thread`;
 //! - a rename of a project or thread, edited in its sidebar row, which
 //!   sends `rename_project` or `rename_thread`, and archiving or
 //!   unarchiving one, or deleting it once its [`DeletePrompt`] is
@@ -26,8 +28,8 @@
 //! selected are this window's own state, never sent to the daemon.
 //!
 //! The model keeps the state and answers for it; how the sidebar is laid
-//! out (`sidebar`), how the status line and banner word things (`status`)
-//! and which submissions are in flight (`submissions`) are worked out in
+//! out (`sidebar`), how the status line and banner word things (`status`),
+//! what the approval cards say (`approvals`) and which submissions are in flight (`submissions`) are worked out in
 //! modules of their own. Fixtures for the gallery and tests are in
 //! `fixtures`.
 
@@ -35,18 +37,26 @@ use std::collections::HashSet;
 
 use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
-    ProjectId, ThreadId, WireCommand, WireMachine, WireProject, WireThread, WireThreadStatus,
+    ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireMachine, WireProject,
+    WireQueuedMessage, WireThread, WireThreadStatus,
 };
 
 use self::submissions::{Pending, Submissions};
 use super::usage::UsageMeter;
-use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId};
+use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, composer_ready};
 
+/// The selected thread's composer's placeholder, as the design labels it.
+pub const MESSAGE_PLACEHOLDER: &str = "Message";
+
+mod approvals;
 mod fixtures;
+mod queue;
 mod sidebar;
 mod status;
 mod submissions;
 
+pub use self::approvals::ApprovalCard;
+pub use self::queue::{QUEUE_PLACEHOLDER, QueueEntry, QueueList};
 pub use self::sidebar::{RowStatus, SidebarEntry};
 pub use self::status::Banner;
 
@@ -76,6 +86,12 @@ pub struct ThreadRow {
     pub archived: bool,
     /// What it is doing, as the daemon says.
     pub status: WireThreadStatus,
+    /// The tool calls its agent waits for an answer to, oldest first.
+    pub approvals: Vec<WireApproval>,
+    /// Messages waiting to be sent, in the order they go.
+    pub queue: Vec<WireQueuedMessage>,
+    /// Whether the queue waits for the user.
+    pub queue_paused: bool,
 }
 
 impl ThreadRow {
@@ -203,6 +219,9 @@ impl RightTab {
 /// The item that deletes a thread (it asks first): in a thread's menu
 /// and the Thread menu.
 pub const DELETE_THREAD_LABEL: &str = "Delete thread…";
+/// A thread being written, as the title bar names it, and the item and
+/// button that start one.
+pub const NEW_THREAD_LABEL: &str = "New thread";
 
 /// What the right pane's full-screen button does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,12 +242,12 @@ impl FullScreenToggle {
     }
 }
 
-/// What fills the sidebar between its header and its footer.
+/// What fills the sidebar over its footer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarBody {
     /// Connected, with no project or thread to list: a placeholder that
-    /// adds a project, with no header over it. It is the first run, or
-    /// everything is archived (the footer's clock still shows that).
+    /// adds a project. It is the first run, or everything is archived (the
+    /// footer's clock still shows that).
     Placeholder,
     /// Nothing to list: the daemon has not sent anything (it is out of
     /// reach).
@@ -236,16 +255,6 @@ pub enum SidebarBody {
     /// The projects and threads, or what is archived
     /// ([`WorkspaceModel::entries`]).
     List,
-}
-
-/// The sidebar's header: what it is titled, and so whether it adds
-/// projects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SidebarHeader {
-    /// "Projects", with a button that adds one.
-    Projects,
-    /// "Archived": what is archived takes no new projects.
-    Archived,
 }
 
 /// A project's or thread's context menu: Rename, then Archive (or
@@ -350,6 +359,8 @@ pub struct WorkspaceModel {
     /// ([`Self::take_opened`]) to give it focus.
     opened: Option<ThreadId>,
     sidebar_open: bool,
+    /// The sidebar's width when last laid out with any, in logical pixels.
+    sidebar_width: Option<f32>,
     /// Whether the right pane is shown.
     right_panel_open: bool,
     /// The right pane's open tab.
@@ -382,6 +393,7 @@ impl Default for WorkspaceModel {
             opening: None,
             opened: None,
             sidebar_open: true,
+            sidebar_width: None,
             right_panel_open: true,
             right_tab: RightTab::Changes,
             right_panel_full_screen: false,
@@ -470,19 +482,30 @@ impl WorkspaceModel {
         }
     }
 
-    /// The sidebar's header: the archive's while it is open, none over
-    /// the placeholder, else the projects'.
-    pub fn sidebar_header(&self) -> Option<SidebarHeader> {
-        if self.archived_open {
-            Some(SidebarHeader::Archived)
-        } else if self.sidebar_body() == SidebarBody::Placeholder {
-            None
-        } else {
-            Some(SidebarHeader::Projects)
-        }
+    /// Whether the sidebar is drawn: open, and not given up to the right
+    /// pane in full screen.
+    pub fn sidebar_shown(&self) -> bool {
+        self.sidebar_open && !self.right_panel_full_screen()
     }
 
-    /// Whether the left sidebar is shown.
+    /// The width, in logical pixels, of the title bar's part over the
+    /// sidebar while the sidebar is shown ([`Self::sidebar_shown`]):
+    /// `measured`, the sidebar's width as last laid out. That is zero on
+    /// the frame the sidebar comes back on (a hidden panel has none), so
+    /// then the width it had when last measured, or `default` if it never
+    /// was.
+    pub fn sidebar_width(&mut self, measured: f32, default: f32) -> Option<f32> {
+        if !self.sidebar_shown() {
+            return None;
+        }
+        if measured > 0. {
+            self.sidebar_width = Some(measured);
+        }
+        Some(self.sidebar_width.unwrap_or(default))
+    }
+
+    /// Whether the left sidebar is open; full screen hides it even so
+    /// ([`Self::sidebar_shown`]).
     pub fn sidebar_open(&self) -> bool {
         self.sidebar_open
     }
@@ -532,6 +555,15 @@ impl WorkspaceModel {
 
     pub fn select_right_tab(&mut self, tab: RightTab) {
         self.right_tab = tab;
+    }
+
+    /// What the title bar calls what the centre shows: the selected
+    /// thread's title, or [`NEW_THREAD_LABEL`] while one is being written.
+    pub fn title(&self) -> String {
+        match self.center() {
+            Center::Thread { title, .. } => title,
+            Center::Draft { .. } => NEW_THREAD_LABEL.to_owned(),
+        }
     }
 
     /// What the centre pane shows.
@@ -683,14 +715,26 @@ impl WorkspaceModel {
 
     /// The command for the selected thread's composer: `text`, sent as
     /// typed, to the thread, with the id its outcome will be reported
-    /// under. `None` if no thread is selected or there is no connection
-    /// (the status line says so). Whether it may be sent (it is empty, or
-    /// the thread is running a turn) is the daemon's decision; a refusal
-    /// comes back as [`CommandOutcome::Rejected`] and the text with it.
+    /// under (while a turn runs, the daemon queues it). `None` if no
+    /// thread is selected or there is no connection (the status line says
+    /// so). Whether it may be sent (it is empty, say) is the daemon's
+    /// decision; a refusal comes back as [`CommandOutcome::Rejected`] and
+    /// the text with it.
+    ///
+    /// With nothing typed and a message queued, it sends the queue's first
+    /// now instead, as Enter in Zed's empty message editor fast-tracks it.
     pub fn submit_message(&mut self, text: &str) -> Option<(SubmissionId, WireCommand)> {
         let Selection::Thread(thread_id) = self.selection else {
             return None;
         };
+        if !composer_ready(text)
+            && let Some(first) = self
+                .thread(thread_id)
+                .and_then(|thread| thread.queue.first())
+                .filter(|first| !first.sending)
+        {
+            return self.submit_send_queued_now(first.message_id);
+        }
         let command = WireCommand::SendMessage {
             thread_id,
             text: text.to_owned(),
@@ -698,6 +742,146 @@ impl WorkspaceModel {
         self.submit(
             Pending::Message {
                 text: text.to_owned(),
+            },
+            command,
+        )
+    }
+
+    /// Whether the selected thread is running a turn (waiting for a usage
+    /// limit counts): its composer's send button is then Stop, as the
+    /// design has it ("Stop replaces Send").
+    pub fn selected_running(&self) -> bool {
+        self.selected_thread()
+            .and_then(|id| self.thread(id))
+            .is_some_and(|thread| runs_turn(thread.status))
+    }
+
+    /// The command that stops the selected thread's turn (the Stop button,
+    /// Ctrl+.). `None` if no selected thread is running one, or there is
+    /// no connection (the status line says so). The turn may end before
+    /// the command arrives; the daemon then changes nothing.
+    pub fn submit_stop(&mut self) -> Option<(SubmissionId, WireCommand)> {
+        if !self.selected_running() {
+            return None;
+        }
+        let thread_id = self.selected_thread()?;
+        self.submit(Pending::Stop, WireCommand::StopTurn { thread_id })
+    }
+
+    /// The selected thread's queue, as the composer lists it over its
+    /// field; `None` while it is empty or no thread is selected.
+    pub fn selected_queue(&self) -> Option<QueueList> {
+        let thread = self.thread(self.selected_thread()?)?;
+        QueueList::of(&thread.queue, thread.queue_paused)
+    }
+
+    /// What the selected thread's composer says while empty: while a turn
+    /// runs, that what is typed is queued (as the design has it), unless
+    /// the thread is archived and finishing its turn (it takes no
+    /// messages then).
+    pub fn message_placeholder(&self) -> &'static str {
+        let archived = self.selected_thread().is_some_and(|id| self.in_archive(id));
+        if self.selected_running() && !archived {
+            QUEUE_PLACEHOLDER
+        } else {
+            MESSAGE_PLACEHOLDER
+        }
+    }
+
+    /// The command that sends the selected thread's queued message `id`
+    /// now (its Send Now): the daemon stops a running turn first.
+    pub fn submit_send_queued_now(&mut self, id: u64) -> Option<(SubmissionId, WireCommand)> {
+        let thread_id = self.selected_thread()?;
+        let command = WireCommand::SendQueuedMessageNow {
+            thread_id,
+            message_id: id,
+        };
+        self.submit(Pending::Queue, command)
+    }
+
+    /// The command that takes the selected thread's queued message `id`
+    /// out unsent.
+    pub fn submit_remove_queued(&mut self, id: u64) -> Option<(SubmissionId, WireCommand)> {
+        let thread_id = self.selected_thread()?;
+        let command = WireCommand::RemoveQueuedMessage {
+            thread_id,
+            message_id: id,
+        };
+        self.submit(Pending::Queue, command)
+    }
+
+    /// Edit the selected thread's queued message `id`, as Zed's Edit on a
+    /// queued message does: it leaves the queue, and its text goes into
+    /// the composer (after what is there) to be sent again. Returns the
+    /// command that takes it out and the composer's new text; `None` if it
+    /// is not queued (or is on its way) or there is no connection.
+    pub fn submit_edit_queued(
+        &mut self,
+        id: u64,
+        composer: &str,
+    ) -> Option<(SubmissionId, WireCommand, String)> {
+        let thread = self.thread(self.selected_thread()?)?;
+        let text = thread
+            .queue
+            .iter()
+            .find(|message| message.message_id == id && !message.sending)?
+            .text
+            .clone();
+        let (submission, command) = self.submit_remove_queued(id)?;
+        let text = if composer.is_empty() {
+            text
+        } else {
+            format!("{composer}\n{text}")
+        };
+        Some((submission, command, text))
+    }
+
+    /// The command that takes every message out of the selected thread's
+    /// queue (Zed's Clear All).
+    pub fn submit_clear_queue(&mut self) -> Option<(SubmissionId, WireCommand)> {
+        let thread_id = self.selected_thread()?;
+        self.submit(Pending::Queue, WireCommand::ClearQueue { thread_id })
+    }
+
+    /// The approval cards over the selected thread's composer: what its
+    /// agent waits for an answer to, oldest first. None for a draft.
+    pub fn approvals(&self) -> Vec<ApprovalCard> {
+        let Selection::Thread(id) = self.selection else {
+            return Vec::new();
+        };
+        self.thread(id).map_or_else(Vec::new, |thread| {
+            approvals::cards(&thread.approvals, |request_id| {
+                self.submissions.answering(id, request_id)
+            })
+        })
+    }
+
+    /// The command that answers the selected thread's approval
+    /// `request_id` with `decision`, with the id its outcome will be
+    /// reported under. `None` if no thread is selected, an answer to it is
+    /// already on its way, or there is no connection (the status line says
+    /// so). Whether it is still waiting is the daemon's to say: a refusal
+    /// shows in the notice, and its card goes when the row says so.
+    pub fn submit_approval(
+        &mut self,
+        request_id: &str,
+        decision: WireApprovalDecision,
+    ) -> Option<(SubmissionId, WireCommand)> {
+        let Selection::Thread(thread_id) = self.selection else {
+            return None;
+        };
+        if self.submissions.answering(thread_id, request_id) {
+            return None;
+        }
+        let command = WireCommand::ResolveApproval {
+            thread_id,
+            request_id: request_id.to_owned(),
+            decision,
+        };
+        self.submit(
+            Pending::Approval {
+                thread_id,
+                request_id: request_id.to_owned(),
             },
             command,
         )
@@ -1227,6 +1411,18 @@ fn group_name(projects: &[ProjectRow], group: Group) -> String {
     }
 }
 
+/// Whether a thread whose row says `status` is running a turn.
+fn runs_turn(status: WireThreadStatus) -> bool {
+    match status {
+        WireThreadStatus::Running
+        | WireThreadStatus::NeedsApproval
+        | WireThreadStatus::WaitingForUsageLimit { .. } => true,
+        WireThreadStatus::Idle
+        | WireThreadStatus::Failed
+        | WireThreadStatus::UsageLimited { .. } => false,
+    }
+}
+
 fn project_row(project: &WireProject) -> ProjectRow {
     ProjectRow {
         id: project.project_id,
@@ -1244,6 +1440,9 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         created_at_ms: thread.created_at_ms,
         archived: thread.archived_at_ms.is_some(),
         status: thread.status,
+        approvals: thread.approvals.clone(),
+        queue: thread.queue.clone(),
+        queue_paused: thread.queue_paused,
     }
 }
 
@@ -1305,6 +1504,9 @@ mod tests {
             created_at_ms: 0,
             archived_at_ms: None,
             status: Default::default(),
+            approvals: Vec::new(),
+            queue: Vec::new(),
+            queue_paused: false,
         }
     }
 
@@ -1466,6 +1668,42 @@ mod tests {
         assert_eq!(sidebar(&model)[0], "> oneiric (3)");
         model.toggle_group(Group::Project(ProjectId::new(1)));
         assert_eq!(sidebar(&model)[..2], ["# oneiric (3)", "- new"]);
+    }
+
+    /// The sidebar is drawn while open, except in full screen.
+    #[test]
+    fn the_sidebar_is_shown_unless_closed_or_in_full_screen() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        assert!(model.sidebar_shown());
+        model.toggle_right_panel_full_screen();
+        assert!(!model.sidebar_shown());
+        model.toggle_right_panel_full_screen();
+        model.toggle_sidebar();
+        assert!(!model.sidebar_shown());
+    }
+
+    /// The title bar's part over the sidebar follows the sidebar's width,
+    /// and keeps the last one on the frame the sidebar comes back on, when
+    /// the hidden panel still measures zero.
+    #[test]
+    fn the_sidebar_width_survives_hiding_the_sidebar() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        assert_eq!(model.sidebar_width(0., 264.), Some(264.));
+        assert_eq!(model.sidebar_width(320., 264.), Some(320.));
+        model.toggle_sidebar();
+        assert_eq!(model.sidebar_width(0., 264.), None);
+        model.toggle_sidebar();
+        assert_eq!(model.sidebar_width(0., 264.), Some(320.));
+        assert_eq!(model.sidebar_width(400., 264.), Some(400.));
+    }
+
+    /// The title bar names the thread shown, or a new one being written.
+    #[test]
+    fn the_title_names_what_the_centre_shows() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        assert_eq!(model.title(), "New thread");
+        model.select_thread(ThreadId::new(2));
+        assert_eq!(model.title(), "Read how the sidebar groups threads");
     }
 
     #[test]
@@ -1810,6 +2048,134 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_running_thread_can_be_stopped_and_an_idle_one_cannot() {
+        let mut model = selected_thread_with(WireThreadStatus::Idle);
+        assert!(!model.selected_running());
+        assert_eq!(model.submit_stop(), None);
+        for status in [
+            WireThreadStatus::Running,
+            WireThreadStatus::WaitingForUsageLimit { resets_at_ms: None },
+        ] {
+            let mut model = selected_thread_with(status);
+            assert!(model.selected_running());
+            let (id, command) = model.submit_stop().unwrap();
+            assert_eq!(
+                command,
+                WireCommand::StopTurn {
+                    thread_id: ThreadId::new(1)
+                }
+            );
+            // A stop that fails has nothing to put back.
+            let failed = CommandOutcome::Failed("x".into());
+            assert_eq!(model.command_outcome(id, failed, ""), None);
+        }
+        model.start_draft(Group::NoProject);
+        assert!(!model.selected_running());
+    }
+
+    /// Thread 1, running a turn with "a" and "b" queued (`a` on its way if
+    /// `sending`), selected.
+    fn with_queue(sending: bool) -> WorkspaceModel {
+        let mut model = WorkspaceModel::fixture(0);
+        let queued = |id: u64, text: &str, sending| WireQueuedMessage {
+            message_id: id,
+            text: text.into(),
+            sending,
+        };
+        model.show_snapshot(
+            &[],
+            &[WireThread {
+                status: WireThreadStatus::Running,
+                queue: vec![queued(1, "a", sending), queued(2, "b", false)],
+                ..thread(1, None, "t")
+            }],
+        );
+        model.select_thread(ThreadId::new(1));
+        model
+    }
+
+    #[test]
+    fn a_running_threads_composer_says_messages_are_queued() {
+        let model = selected_thread_with(WireThreadStatus::Idle);
+        assert_eq!(model.message_placeholder(), MESSAGE_PLACEHOLDER);
+        assert_eq!(model.selected_queue(), None);
+        let model = with_queue(false);
+        assert_eq!(model.message_placeholder(), QUEUE_PLACEHOLDER);
+        let queue = model.selected_queue().unwrap();
+        assert_eq!(queue.title, "2 Queued Messages");
+        assert_eq!(queue.entries.len(), 2);
+    }
+
+    #[test]
+    fn each_queued_message_can_be_sent_now_removed_or_cleared() {
+        let thread_id = ThreadId::new(1);
+        let mut model = with_queue(false);
+        assert_eq!(
+            model.submit_send_queued_now(2).unwrap().1,
+            WireCommand::SendQueuedMessageNow {
+                thread_id,
+                message_id: 2
+            }
+        );
+        assert_eq!(
+            model.submit_remove_queued(1).unwrap().1,
+            WireCommand::RemoveQueuedMessage {
+                thread_id,
+                message_id: 1
+            }
+        );
+        assert_eq!(
+            model.submit_clear_queue().unwrap().1,
+            WireCommand::ClearQueue { thread_id }
+        );
+    }
+
+    /// Edit, as Zed's: the message leaves the queue and its text goes
+    /// into the composer, after what is typed there.
+    #[test]
+    fn editing_a_queued_message_moves_it_into_the_composer() {
+        let mut model = with_queue(false);
+        let (_, command, text) = model.submit_edit_queued(2, "").unwrap();
+        assert_eq!(
+            command,
+            WireCommand::RemoveQueuedMessage {
+                thread_id: ThreadId::new(1),
+                message_id: 2
+            }
+        );
+        assert_eq!(text, "b");
+        assert_eq!(model.submit_edit_queued(2, "typed").unwrap().2, "typed\nb");
+        // One on its way, or not queued, cannot be.
+        let mut model = with_queue(true);
+        assert_eq!(model.submit_edit_queued(1, ""), None);
+        assert_eq!(model.submit_edit_queued(9, ""), None);
+    }
+
+    /// Enter with nothing typed sends the queue's first now (Zed's fast
+    /// track); with text, the text, which the daemon queues.
+    #[test]
+    fn enter_in_an_empty_composer_sends_the_first_queued_message_now() {
+        let mut model = with_queue(false);
+        assert_eq!(
+            model.submit_message(" ").unwrap().1,
+            WireCommand::SendQueuedMessageNow {
+                thread_id: ThreadId::new(1),
+                message_id: 1
+            }
+        );
+        assert!(matches!(
+            model.submit_message("c").unwrap().1,
+            WireCommand::SendMessage { .. }
+        ));
+        // Not while the first is on its way already.
+        let mut model = with_queue(true);
+        assert!(matches!(
+            model.submit_message("").unwrap().1,
+            WireCommand::SendMessage { .. }
+        ));
+    }
+
     /// The thread's row's second line: its age, then what it is doing.
     fn row_status(model: &WorkspaceModel) -> Option<RowStatus> {
         model.entries().iter().find_map(|entry| match entry {
@@ -1851,6 +2217,214 @@ mod tests {
         let model =
             selected_thread_with(WireThreadStatus::WaitingForUsageLimit { resets_at_ms: None });
         assert_eq!(row_status(&model).unwrap().label, "Waiting for limit");
+    }
+
+    // Approvals.
+
+    fn bash(id: &str, command: &str) -> WireApproval {
+        WireApproval {
+            request_id: id.into(),
+            tool: "Bash".into(),
+            subject: command.into(),
+            description: Some("Run the tests".into()),
+            requested_at_ms: 0,
+        }
+    }
+
+    /// Thread 1 selected, its agent asking `approvals`; thread 2 asking too.
+    fn asking(approvals: Vec<WireApproval>) -> WorkspaceModel {
+        let mut model = WorkspaceModel::fixture(0);
+        model.show_snapshot(
+            &[],
+            &[
+                WireThread {
+                    status: WireThreadStatus::NeedsApproval,
+                    approvals,
+                    ..thread(1, None, "t")
+                },
+                WireThread {
+                    status: WireThreadStatus::NeedsApproval,
+                    approvals: vec![bash("other", "rm -rf build")],
+                    ..thread(2, None, "u")
+                },
+            ],
+        );
+        model.select_thread(ThreadId::new(1));
+        model
+    }
+
+    #[test]
+    fn a_thread_that_needs_approval_says_so_in_the_warning_tone() {
+        let model = selected_thread_with(WireThreadStatus::NeedsApproval);
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "Needs approval".into(),
+                tone: Tone::Warning,
+            })
+        );
+    }
+
+    #[test]
+    fn the_selected_thread_shows_a_card_for_each_approval_it_waits_for() {
+        let mut model = asking(vec![bash("r1", "cargo test"), bash("r2", "cargo fmt")]);
+        let cards = model.approvals();
+        assert_eq!(
+            cards
+                .iter()
+                .map(|c| c.request_id.as_str())
+                .collect::<Vec<_>>(),
+            ["r1", "r2"]
+        );
+        assert_eq!(cards[0].tool, "Bash");
+        assert_eq!(cards[0].subject, "cargo test");
+        assert_eq!(cards[0].detail.as_deref(), Some("Run the tests"));
+        // Another thread's are its own; a draft has none.
+        model.select_thread(ThreadId::new(2));
+        assert_eq!(model.approvals()[0].request_id, "other");
+        model.start_draft(Group::NoProject);
+        assert_eq!(model.approvals(), []);
+    }
+
+    #[test]
+    fn an_answer_goes_to_the_selected_thread_once_and_its_card_waits_for_it() {
+        let mut model = asking(vec![bash("r1", "cargo test")]);
+        let (id, command) = model
+            .submit_approval("r1", WireApprovalDecision::Allow)
+            .unwrap();
+        assert_eq!(
+            command,
+            WireCommand::ResolveApproval {
+                thread_id: ThreadId::new(1),
+                request_id: "r1".into(),
+                decision: WireApprovalDecision::Allow,
+            }
+        );
+        assert!(model.approvals()[0].answering);
+        // A second click while the first is on its way sends nothing.
+        assert_eq!(
+            model.submit_approval("r1", WireApprovalDecision::Deny),
+            None
+        );
+        // Refused (answered elsewhere first): the notice says so, nothing
+        // to put back, and the card can be answered again until its row
+        // says it is gone.
+        let rejected = CommandOutcome::Rejected("thread-1 has no approval r1 waiting".into());
+        assert_eq!(model.command_outcome(id, rejected, ""), None);
+        assert_eq!(
+            model.status_label(),
+            "2 threads · command rejected: thread-1 has no approval r1 waiting"
+        );
+        assert!(!model.approvals()[0].answering);
+        model.upsert_thread(&WireThread {
+            status: WireThreadStatus::Running,
+            ..thread(1, None, "t")
+        });
+        assert_eq!(model.approvals(), []);
+    }
+
+    #[test]
+    fn an_answer_needs_a_connection() {
+        let mut model = asking(vec![bash("r1", "cargo test")]);
+        model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
+        assert_eq!(
+            model.submit_approval("r1", WireApprovalDecision::Deny),
+            None
+        );
+        assert!(!model.approvals()[0].answering);
+        assert!(
+            model
+                .status_label()
+                .ends_with("command not sent: not connected to oneiricd")
+        );
+    }
+
+    /// A turn waiting for an approval is still running: Stop stays, and
+    /// its row says it needs approval (the daemon ranks it over a usage
+    /// limit wait).
+    #[test]
+    fn a_thread_needing_approval_can_be_stopped() {
+        let mut model = selected_thread_with(WireThreadStatus::NeedsApproval);
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "Needs approval".into(),
+                tone: Tone::Warning,
+            })
+        );
+        assert!(model.selected_running());
+        assert!(model.submit_stop().is_some());
+    }
+
+    #[test]
+    fn a_thread_whose_last_turn_failed_or_hit_a_limit_says_so() {
+        let model = selected_thread_with(WireThreadStatus::Failed);
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "Failed".into(),
+                tone: Tone::Error,
+            })
+        );
+        assert!(!model.selected_running());
+        let mut model = selected_thread_with(WireThreadStatus::UsageLimited {
+            resets_at_ms: Some(10 * 60 * 60_000),
+        });
+        model.set_now(10 * 60 * 60_000 - (2 * 60 + 14) * 60_000);
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "Limited · 2h 14m".into(),
+                tone: Tone::Warning,
+            })
+        );
+        assert!(!model.selected_running());
+        // Past the reset, or with none known.
+        model.set_now(10 * 60 * 60_000);
+        assert_eq!(row_status(&model).unwrap().label, "Limited");
+        let model = selected_thread_with(WireThreadStatus::UsageLimited { resets_at_ms: None });
+        assert_eq!(row_status(&model).unwrap().label, "Limited");
+    }
+
+    /// A thread archived while its turn runs is in the archive at once,
+    /// saying "Finishing…" there until the turn ends; it takes no
+    /// messages, but can still be stopped.
+    #[test]
+    fn an_archived_thread_whose_turn_still_runs_says_it_is_finishing() {
+        for status in [
+            WireThreadStatus::Running,
+            WireThreadStatus::NeedsApproval,
+            WireThreadStatus::WaitingForUsageLimit { resets_at_ms: None },
+        ] {
+            let mut model = WorkspaceModel::fixture_with_archived();
+            model.upsert_thread(&WireThread {
+                archived_at_ms: Some(1),
+                status,
+                ..thread(3, None, "Draft release notes")
+            });
+            let finishing = model.entries().iter().find_map(|entry| match entry {
+                SidebarEntry::Thread { id, status, .. } if *id == ThreadId::new(3) => {
+                    status.clone()
+                }
+                _ => None,
+            });
+            assert_eq!(
+                finishing,
+                Some(RowStatus {
+                    label: "Finishing…".into(),
+                    tone: Tone::Accent,
+                })
+            );
+            model.select_thread(ThreadId::new(3));
+            assert_eq!(model.message_placeholder(), MESSAGE_PLACEHOLDER);
+            assert!(model.submit_stop().is_some());
+        }
+        // Fully archived: nothing.
+        let model = WorkspaceModel::fixture_with_archived();
+        let idle = model.entries().iter().any(|entry| {
+            matches!(entry, SidebarEntry::Thread { id, status: Some(_), .. } if *id == ThreadId::new(3))
+        });
+        assert!(!idle);
     }
 
     #[test]
@@ -2024,20 +2598,17 @@ mod tests {
     /// placeholder that adds a project once the daemon has said so, on the
     /// first run or with everything archived (only the archive lists that);
     /// before that, while connecting or out of reach, a line says there is
-    /// nothing. The placeholder has no header over it.
+    /// nothing.
     #[test]
     fn the_sidebar_body_follows_what_there_is() {
         let mut model = WorkspaceModel::default();
         assert_eq!(model.sidebar_body(), SidebarBody::Empty);
-        assert_eq!(model.sidebar_header(), Some(SidebarHeader::Projects));
         model.connected(false);
         assert_eq!(model.sidebar_body(), SidebarBody::Placeholder);
-        assert_eq!(model.sidebar_header(), None);
         model.show_snapshot(&[], &[archived_thread(1, None, "old")]);
         assert_eq!(model.sidebar_body(), SidebarBody::Placeholder);
         model.toggle_archived();
         assert_eq!(model.sidebar_body(), SidebarBody::List);
-        assert_eq!(model.sidebar_header(), Some(SidebarHeader::Archived));
         assert_eq!(
             WorkspaceModel::fixture_with_projects().sidebar_body(),
             SidebarBody::List

@@ -4,8 +4,8 @@
 //! arrive in [`DecideContext`], so deciding stays pure.
 
 use crate::{
-    Command, CurrentTurn, Effect, Event, ProjectId, ProjectRoot, State, Thread, ThreadId,
-    Timestamp, TurnOutcome, WorkingFolder,
+    ApprovalDecision, ApprovalOutcome, Command, CurrentTurn, Effect, Event, ProjectId, ProjectRoot,
+    QueuedMessage, State, Thread, ThreadId, Timestamp, TurnOutcome, WorkingFolder,
 };
 
 /// Inputs that would otherwise make [`decide`] impure.
@@ -38,10 +38,24 @@ pub enum DecideError {
     ProjectHasUnseenThreads { name: String },
     #[error("message must not be empty")]
     EmptyMessage,
-    #[error("{0} is still running a turn; wait for it to end")]
-    TurnRunning(ThreadId),
+    #[error("{thread_id} has no queued message {message_id}")]
+    UnknownQueuedMessage {
+        thread_id: ThreadId,
+        message_id: u64,
+    },
+    #[error("queued message {message_id} is already being sent")]
+    QueuedMessageSending { message_id: u64 },
+    #[error("another queued message of {0} is already being sent")]
+    AlreadySending(ThreadId),
+    #[error("{0} is archived and finishing its turn; unarchive it to send it messages")]
+    Archiving(ThreadId),
     #[error("{thread_id} is not running turn {turn}")]
     NotCurrentTurn { thread_id: ThreadId, turn: u64 },
+    #[error("{thread_id} has no approval {request_id} waiting")]
+    UnknownApproval {
+        thread_id: ThreadId,
+        request_id: String,
+    },
 }
 
 /// What a command commits: its events, and the effects to run once they
@@ -138,13 +152,27 @@ pub fn decide(
                 .projects
                 .get(project_id)
                 .ok_or(DecideError::UnknownProject(*project_id))?;
-            Ok(
-                unless(project.archived_at.is_some(), || Event::ProjectArchived {
-                    project_id: *project_id,
-                    archived_at: ctx.now,
-                })
-                .into(),
-            )
+            if project.archived_at.is_some() {
+                return Ok(Decision::default());
+            }
+            // Its threads hide with it: each one's queue is cleared and,
+            // as for an archived thread, a turn waiting for an approval is
+            // stopped.
+            let mut decision = Decision::default();
+            for thread in state
+                .threads
+                .values()
+                .filter(|thread| thread.project_id == Some(*project_id))
+            {
+                let hidden = hide(thread);
+                decision.events.extend(hidden.events);
+                decision.effects.extend(hidden.effects);
+            }
+            decision.events.push(Event::ProjectArchived {
+                project_id: *project_id,
+                archived_at: ctx.now,
+            });
+            Ok(decision)
         }
         Command::UnarchiveProject { project_id } => {
             let project = state
@@ -163,13 +191,18 @@ pub fn decide(
                 .threads
                 .get(thread_id)
                 .ok_or(DecideError::UnknownThread(*thread_id))?;
-            Ok(
-                unless(thread.archived_at.is_some(), || Event::ThreadArchived {
-                    thread_id: *thread_id,
-                    archived_at: ctx.now,
-                })
-                .into(),
-            )
+            if thread.archived_at.is_some() {
+                return Ok(Decision::default());
+            }
+            // Hidden at once; a running turn goes on (unless it waits for
+            // an approval nobody can see), and the thread is fully
+            // archived when it ends.
+            let mut decision = hide(thread);
+            decision.events.push(Event::ThreadArchived {
+                thread_id: *thread_id,
+                archived_at: ctx.now,
+            });
+            Ok(decision)
         }
         Command::UnarchiveThread { thread_id } => {
             let thread = state
@@ -187,21 +220,106 @@ pub fn decide(
         Command::DeleteProject {
             project_id,
             thread_ids,
-        } => delete_project(state, *project_id, thread_ids).map(Decision::from),
+        } => delete_project(state, *project_id, thread_ids),
         Command::DeleteThread { thread_id } => {
             // A retry of a delete that went through changes nothing.
             if state.thread_deleted(*thread_id) {
                 return Ok(Decision::default());
             }
-            if !state.threads.contains_key(thread_id) {
-                return Err(DecideError::UnknownThread(*thread_id));
+            let thread = existing_thread(state, *thread_id)?;
+            Ok(Decision {
+                events: vec![Event::ThreadDeleted {
+                    thread_id: *thread_id,
+                }],
+                effects: end_run(thread).into_iter().collect(),
+            })
+        }
+        Command::SendMessage { thread_id, text } => send_message(state, *thread_id, text, ctx),
+        Command::EditQueuedMessage {
+            thread_id,
+            message_id,
+            text,
+        } => {
+            let message = waiting_message(state, *thread_id, *message_id)?;
+            if text.trim().is_empty() {
+                return Err(DecideError::EmptyMessage);
             }
-            Ok(vec![Event::ThreadDeleted {
+            Ok(
+                unless(message.text == *text, || Event::QueuedMessageEdited {
+                    thread_id: *thread_id,
+                    message_id: *message_id,
+                    text: text.clone(),
+                })
+                .into(),
+            )
+        }
+        Command::RemoveQueuedMessage {
+            thread_id,
+            message_id,
+        } => {
+            let thread = existing_thread(state, *thread_id)?;
+            // One sent or removed meanwhile (the click raced it) is gone.
+            if *message_id <= thread.queued && queued(thread, *message_id).is_none() {
+                return Ok(Decision::default());
+            }
+            waiting_message(state, *thread_id, *message_id)?;
+            Ok(vec![Event::QueuedMessageRemoved {
                 thread_id: *thread_id,
+                message_id: *message_id,
             }]
             .into())
         }
-        Command::SendMessage { thread_id, text } => send_message(state, *thread_id, text, ctx),
+        Command::SendQueuedMessageNow {
+            thread_id,
+            message_id,
+        } => send_queued_now(state, *thread_id, *message_id, ctx),
+        Command::ClearQueue { thread_id } => {
+            let thread = existing_thread(state, *thread_id)?;
+            Ok(
+                unless(thread.queue.iter().all(|message| message.sending), || {
+                    Event::QueueCleared {
+                        thread_id: *thread_id,
+                    }
+                })
+                .into(),
+            )
+        }
+        Command::StopTurn { thread_id } => stop_turn(state, *thread_id),
+        Command::ResolveApproval {
+            thread_id,
+            request_id,
+            decision,
+        } => {
+            let unknown = || DecideError::UnknownApproval {
+                thread_id: *thread_id,
+                request_id: request_id.clone(),
+            };
+            let current = existing_thread(state, *thread_id)?
+                .turn
+                .as_ref()
+                .ok_or_else(unknown)?;
+            if !current
+                .approvals
+                .iter()
+                .any(|pending| pending.request.request_id == *request_id)
+            {
+                return Err(unknown());
+            }
+            Ok(Decision {
+                events: vec![Event::ApprovalResolved {
+                    thread_id: *thread_id,
+                    turn: current.turn,
+                    request_id: request_id.clone(),
+                    outcome: (*decision).into(),
+                }],
+                effects: vec![Effect::AnswerApproval {
+                    thread_id: *thread_id,
+                    turn: current.turn,
+                    request_id: request_id.clone(),
+                    decision: *decision,
+                }],
+            })
+        }
         Command::RecordProviderSession {
             thread_id,
             session_id,
@@ -252,6 +370,61 @@ pub fn decide(
                 .into(),
             )
         }
+        Command::RequestApproval {
+            thread_id,
+            turn,
+            request,
+        } => {
+            let current = current_turn(state, *thread_id, *turn)?;
+            if waits(current, &request.request_id) {
+                return Ok(Decision::default());
+            }
+            let asked = Event::ApprovalRequested {
+                thread_id: *thread_id,
+                turn: *turn,
+                request: request.clone(),
+                requested_at: ctx.now,
+            };
+            let thread = existing_thread(state, *thread_id)?;
+            if !hidden(state, thread) {
+                return Ok(vec![asked].into());
+            }
+            // Nobody can see an archived thread to answer it: the request
+            // is cancelled (claude is told no) and the turn stopped.
+            let mut decision = Decision::from(vec![asked]);
+            decision.events.push(Event::ApprovalResolved {
+                thread_id: *thread_id,
+                turn: *turn,
+                request_id: request.request_id.clone(),
+                outcome: ApprovalOutcome::Cancelled,
+            });
+            decision.effects.push(Effect::AnswerApproval {
+                thread_id: *thread_id,
+                turn: *turn,
+                request_id: request.request_id.clone(),
+                decision: ApprovalDecision::Deny,
+            });
+            let stopped = stop_running(thread, current);
+            decision.events.extend(stopped.events);
+            decision.effects.extend(stopped.effects);
+            Ok(decision)
+        }
+        Command::WithdrawApproval {
+            thread_id,
+            turn,
+            request_id,
+        } => {
+            let current = current_turn(state, *thread_id, *turn)?;
+            Ok(
+                unless(!waits(current, request_id), || Event::ApprovalResolved {
+                    thread_id: *thread_id,
+                    turn: *turn,
+                    request_id: request_id.clone(),
+                    outcome: ApprovalOutcome::Cancelled,
+                })
+                .into(),
+            )
+        }
         Command::RecordToolDenied {
             thread_id,
             turn,
@@ -274,42 +447,48 @@ pub fn decide(
             reply,
             usage,
         } => {
-            current_turn(state, *thread_id, *turn)?;
-            Ok(vec![Event::TurnEnded {
+            let current = current_turn(state, *thread_id, *turn)?;
+            let thread = existing_thread(state, *thread_id)?;
+            let mut events = cancel_approvals(*thread_id, current);
+            events.push(Event::TurnEnded {
                 thread_id: *thread_id,
                 turn: *turn,
                 outcome: outcome.clone(),
                 reply: reply.clone(),
                 usage: *usage,
                 ended_at: ctx.now,
-            }]
-            .into())
+            });
+            Ok(end_turn(state, thread, events, outcome, ctx))
         }
         Command::EndInterruptedTurn { thread_id } => {
             let thread = existing_thread(state, *thread_id)?;
             // Not run again: whether to is still open (a later slice may
             // re-run it); the next message resumes the provider session.
-            Ok(thread
-                .turn
-                .as_ref()
-                .map(|current| Event::TurnEnded {
-                    thread_id: *thread_id,
-                    turn: current.turn,
-                    outcome: TurnOutcome::Interrupted,
-                    reply: None,
-                    usage: None,
-                    ended_at: ctx.now,
-                })
-                .into_iter()
-                .collect::<Vec<_>>()
-                .into())
+            let Some(current) = &thread.turn else {
+                return Ok(Decision::default());
+            };
+            let mut events = cancel_approvals(*thread_id, current);
+            events.push(Event::TurnEnded {
+                thread_id: *thread_id,
+                turn: current.turn,
+                outcome: TurnOutcome::Interrupted,
+                reply: None,
+                usage: None,
+                ended_at: ctx.now,
+            });
+            Ok(end_turn(
+                state,
+                thread,
+                events,
+                &TurnOutcome::Interrupted,
+                ctx,
+            ))
         }
     }
 }
 
-/// Start the thread's next turn with `text`, and ask for the effect that
-/// runs it on the provider: in the thread's working folder, resuming its
-/// provider session if it has one.
+/// Send `text` to the thread: start its next turn with it, or, while a
+/// turn runs, queue it.
 fn send_message(
     state: &State,
     thread_id: ThreadId,
@@ -322,15 +501,121 @@ fn send_message(
     if text.trim().is_empty() {
         return Err(DecideError::EmptyMessage);
     }
-    if thread.turn.is_some() {
-        return Err(DecideError::TurnRunning(thread_id));
+    if thread.turn.is_some() && hidden(state, thread) {
+        return Err(DecideError::Archiving(thread_id));
     }
+    if thread.turn.is_some() {
+        return Ok(vec![Event::MessageQueued {
+            thread_id,
+            message_id: thread.queued + 1,
+            text: text.to_owned(),
+        }]
+        .into());
+    }
+    Ok(start_turn(state, thread, text, ctx))
+}
+
+/// Send queued message `message_id` now: at once if no turn runs; else
+/// interrupt the running turn (Zed's "Send Now" cancels, then sends), and
+/// [`end_turn`] sends it when that turn ends, whatever its outcome.
+fn send_queued_now(
+    state: &State,
+    thread_id: ThreadId,
+    message_id: u64,
+    ctx: DecideContext,
+) -> Result<Decision, DecideError> {
+    let thread = existing_thread(state, thread_id)?;
+    let message = queued(thread, message_id).ok_or(DecideError::UnknownQueuedMessage {
+        thread_id,
+        message_id,
+    })?;
+    // Asked twice (a second click): it is on its way.
+    if message.sending {
+        return Ok(Decision::default());
+    }
+    if thread.queue.iter().any(|message| message.sending) {
+        return Err(DecideError::AlreadySending(thread_id));
+    }
+    let Some(current) = &thread.turn else {
+        let mut decision = start_turn(state, thread, &message.text, ctx);
+        decision.events.insert(
+            0,
+            Event::QueuedMessageSent {
+                thread_id,
+                message_id,
+            },
+        );
+        return Ok(decision);
+    };
+    let mut events = vec![Event::QueuedMessageSteered {
+        thread_id,
+        message_id,
+    }];
+    if !current.stopping {
+        events.push(Event::TurnStopRequested {
+            thread_id,
+            turn: current.turn,
+        });
+    }
+    Ok(Decision {
+        events,
+        effects: vec![Effect::StopTurn {
+            thread_id,
+            turn: current.turn,
+        }],
+    })
+}
+
+/// The decision a turn's end makes: `ended` (the events that end
+/// `thread`'s running turn, which ended with `outcome`: its pending
+/// approvals cancelled, then [`Event::TurnEnded`]), then the next
+/// turn if a queued message is due: the one the user asked to send now,
+/// whatever the outcome (Zed's absorbed cancel: the turn it interrupted
+/// sends nothing else), or else the queue's first, if the turn completed
+/// and the queue is not paused.
+fn end_turn(
+    state: &State,
+    thread: &Thread,
+    ended: Vec<Event>,
+    outcome: &TurnOutcome,
+    ctx: DecideContext,
+) -> Decision {
+    let paused = thread.queue_paused || *outcome != TurnOutcome::Completed;
+    let next = thread
+        .queue
+        .iter()
+        .find(|message| message.sending)
+        .or_else(|| thread.queue.first().filter(|_| !paused));
+    let mut decision = Decision::from(ended);
+    // An archived thread is fully archived now: nothing more is sent (its
+    // queue was cleared when it was hidden).
+    if hidden(state, thread) {
+        return decision;
+    }
+    if let Some(message) = next {
+        decision.events.push(Event::QueuedMessageSent {
+            thread_id: thread.id,
+            message_id: message.id,
+        });
+        // Ending a turn changes nothing the next one is started from.
+        let started = start_turn(state, thread, &message.text, ctx);
+        decision.events.extend(started.events);
+        decision.effects.extend(started.effects);
+    }
+    decision
+}
+
+/// Start `thread`'s next turn with `text`, and ask for the effect that
+/// runs it on the provider: in the thread's working folder, resuming its
+/// provider session if it has one.
+fn start_turn(state: &State, thread: &Thread, text: &str, ctx: DecideContext) -> Decision {
+    let thread_id = thread.id;
     let turn = thread.turns + 1;
     let folder = match thread.project_id.and_then(|id| state.projects.get(&id)) {
         Some(project) => WorkingFolder::Project(project.root.clone()),
         None => WorkingFolder::Home,
     };
-    Ok(Decision {
+    Decision {
         events: vec![Event::TurnStarted {
             thread_id,
             turn,
@@ -344,7 +629,57 @@ fn send_message(
             folder,
             resume: thread.provider_session.clone(),
         }],
-    })
+    }
+}
+
+/// Thread `thread`'s queued message `message_id`, if it is queued.
+fn queued(thread: &Thread, message_id: u64) -> Option<&QueuedMessage> {
+    thread.queue.iter().find(|message| message.id == message_id)
+}
+
+/// Thread `thread_id`'s queued message `message_id`, which must be queued
+/// and not on its way already (it can no longer be changed).
+fn waiting_message(
+    state: &State,
+    thread_id: ThreadId,
+    message_id: u64,
+) -> Result<&QueuedMessage, DecideError> {
+    let message = queued(existing_thread(state, thread_id)?, message_id).ok_or(
+        DecideError::UnknownQueuedMessage {
+            thread_id,
+            message_id,
+        },
+    )?;
+    if message.sending {
+        return Err(DecideError::QueuedMessageSending { message_id });
+    }
+    Ok(message)
+}
+
+/// Ask the provider to interrupt the thread's running turn. A turn that
+/// has already ended (the click raced its end) is nothing to stop; one
+/// being stopped is asked again, without a new event, in case the first
+/// request did not take.
+fn stop_turn(state: &State, thread_id: ThreadId) -> Result<Decision, DecideError> {
+    let thread = existing_thread(state, thread_id)?;
+    let Some(current) = &thread.turn else {
+        return Ok(Decision::default());
+    };
+    Ok(stop_running(thread, current))
+}
+
+/// Stop `thread`'s running turn `current`: recorded once, asked again.
+fn stop_running(thread: &Thread, current: &CurrentTurn) -> Decision {
+    Decision {
+        events: unless(current.stopping, || Event::TurnStopRequested {
+            thread_id: thread.id,
+            turn: current.turn,
+        }),
+        effects: vec![Effect::StopTurn {
+            thread_id: thread.id,
+            turn: current.turn,
+        }],
+    }
 }
 
 fn existing_thread(state: &State, id: ThreadId) -> Result<&Thread, DecideError> {
@@ -364,36 +699,136 @@ fn current_turn(
         .ok_or(DecideError::NotCurrentTurn { thread_id, turn })
 }
 
-/// Delete `project_id` and its threads (see [`Command::DeleteProject`]).
+/// Whether request `request_id` waits for an answer in `current`.
+fn waits(current: &CurrentTurn, request_id: &str) -> bool {
+    current
+        .approvals
+        .iter()
+        .any(|pending| pending.request.request_id == request_id)
+}
+
+/// The events that cancel every approval still waiting in `current`, as
+/// its turn ends: nobody can answer them once it has.
+fn cancel_approvals(thread_id: ThreadId, current: &CurrentTurn) -> Vec<Event> {
+    current
+        .approvals
+        .iter()
+        .map(|pending| Event::ApprovalResolved {
+            thread_id,
+            turn: current.turn,
+            request_id: pending.request.request_id.clone(),
+            outcome: ApprovalOutcome::Cancelled,
+        })
+        .collect()
+}
+
+/// What stops a deleted thread's provider process: nothing for a thread
+/// that never ran a turn (it has none), else [`Effect::EndRun`], which
+/// changes nothing if its process has already stopped.
+fn end_run(thread: &Thread) -> Option<Effect> {
+    (thread.turns > 0).then_some(Effect::EndRun {
+        thread_id: thread.id,
+    })
+}
+
+/// Whether `thread` is hidden: archived, or in an archived project.
+fn hidden(state: &State, thread: &Thread) -> bool {
+    thread.archived_at.is_some()
+        || thread
+            .project_id
+            .and_then(|id| state.projects.get(&id))
+            .is_some_and(|project| project.archived_at.is_some())
+}
+
+/// What hiding `thread` (archiving it or its project) commits before it
+/// is hidden: its queue cleared and, if its turn waits for approvals
+/// nobody will see, those cancelled (claude told no) and the turn stopped.
+/// A running turn otherwise goes on; the thread is fully archived when
+/// it ends.
+fn hide(thread: &Thread) -> Decision {
+    let mut decision = Decision::from(clear_queue(thread));
+    if let Some(current) = thread.turn.as_ref().filter(|t| !t.approvals.is_empty()) {
+        for pending in &current.approvals {
+            let request_id = pending.request.request_id.clone();
+            decision.events.push(Event::ApprovalResolved {
+                thread_id: thread.id,
+                turn: current.turn,
+                request_id: request_id.clone(),
+                outcome: ApprovalOutcome::Cancelled,
+            });
+            decision.effects.push(Effect::AnswerApproval {
+                thread_id: thread.id,
+                turn: current.turn,
+                request_id,
+                decision: ApprovalDecision::Deny,
+            });
+        }
+        let stopped = stop_running(thread, current);
+        decision.events.extend(stopped.events);
+        decision.effects.extend(stopped.effects);
+    }
+    decision
+}
+
+/// Every message in `thread`'s queue taken out unsent, one on its way
+/// too (archiving).
+fn clear_queue(thread: &Thread) -> Vec<Event> {
+    let thread_id = thread.id;
+    let mut events = Vec::new();
+    if thread.queue.iter().any(|message| !message.sending) {
+        events.push(Event::QueueCleared { thread_id });
+    }
+    events.extend(
+        thread
+            .queue
+            .iter()
+            .filter(|message| message.sending)
+            .map(|message| Event::QueuedMessageRemoved {
+                thread_id,
+                message_id: message.id,
+            }),
+    );
+    events
+}
+
+/// Delete `project_id` and its threads (see [`Command::DeleteProject`]),
+/// stopping their provider processes.
 fn delete_project(
     state: &State,
     project_id: ProjectId,
     shown: &[ThreadId],
-) -> Result<Vec<Event>, DecideError> {
+) -> Result<Decision, DecideError> {
     // A retry of a delete that went through changes nothing.
     if state.project_deleted(project_id) {
-        return Ok(Vec::new());
+        return Ok(Decision::default());
     }
     let project = state
         .projects
         .get(&project_id)
         .ok_or(DecideError::UnknownProject(project_id))?;
-    let threads: Vec<ThreadId> = state
+    let threads: Vec<&Thread> = state
         .threads
         .values()
         .filter(|thread| thread.project_id == Some(project_id))
-        .map(|thread| thread.id)
         .collect();
-    if threads.iter().any(|id| !shown.contains(id)) {
+    if threads.iter().any(|thread| !shown.contains(&thread.id)) {
         return Err(DecideError::ProjectHasUnseenThreads {
             name: project.name.clone(),
         });
     }
-    Ok(threads
-        .into_iter()
-        .map(|thread_id| Event::ThreadDeleted { thread_id })
-        .chain([Event::ProjectDeleted { project_id }])
-        .collect())
+    Ok(Decision {
+        events: threads
+            .iter()
+            .map(|thread| Event::ThreadDeleted {
+                thread_id: thread.id,
+            })
+            .chain([Event::ProjectDeleted { project_id }])
+            .collect(),
+        effects: threads
+            .iter()
+            .filter_map(|thread| end_run(thread))
+            .collect(),
+    })
 }
 
 /// `event()`, unless `already` holds: then nothing happens.
@@ -1137,7 +1572,7 @@ mod tests {
     }
 
     #[test]
-    fn a_message_needs_a_thread_text_and_no_running_turn() {
+    fn a_message_needs_a_thread_and_text() {
         let state = thread_in_no_project();
         assert_eq!(
             decide(&state, &send(9, "hi"), ctx(2)),
@@ -1149,9 +1584,277 @@ mod tests {
         );
         let state = then(state, &send(1, "hi"), 3);
         assert_eq!(
-            decide(&state, &send(1, "again"), ctx(4)),
-            Err(DecideError::TurnRunning(ThreadId::new(1)))
+            decide(&state, &send(1, " "), ctx(4)),
+            Err(DecideError::EmptyMessage)
         );
+    }
+
+    // The queue.
+
+    fn queue_of(state: &State) -> Vec<(u64, &str, bool)> {
+        state.threads[&ThreadId::new(1)]
+            .queue
+            .iter()
+            .map(|m| (m.id, m.text.as_str(), m.sending))
+            .collect()
+    }
+
+    fn paused(state: &State) -> bool {
+        state.threads[&ThreadId::new(1)].queue_paused
+    }
+
+    fn run_turn(turn: u64, text: &str) -> Effect {
+        Effect::RunTurn {
+            thread_id: ThreadId::new(1),
+            turn,
+            text: text.into(),
+            folder: WorkingFolder::Home,
+            resume: None,
+        }
+    }
+
+    /// A thread running turn 1, with "a" and "b" queued.
+    fn with_two_queued() -> State {
+        let state = then(thread_in_no_project(), &send(1, "hi"), 3);
+        let state = then(state, &send(1, "a"), 4);
+        then(state, &send(1, "b"), 5)
+    }
+
+    fn queued_command(id: u64) -> (Command, Command) {
+        let thread_id = ThreadId::new(1);
+        (
+            Command::SendQueuedMessageNow {
+                thread_id,
+                message_id: id,
+            },
+            Command::RemoveQueuedMessage {
+                thread_id,
+                message_id: id,
+            },
+        )
+    }
+
+    #[test]
+    fn a_message_sent_while_a_turn_runs_is_queued() {
+        let state = then(thread_in_no_project(), &send(1, "hi"), 3);
+        assert_eq!(
+            decide(&state, &send(1, " next\n"), ctx(4)),
+            Ok(Decision::from(vec![Event::MessageQueued {
+                thread_id: ThreadId::new(1),
+                message_id: 1,
+                text: " next\n".into(),
+            }]))
+        );
+        let state = with_two_queued();
+        assert_eq!(queue_of(&state), [(1, "a", false), (2, "b", false)]);
+        assert_eq!(status(&state), crate::ThreadStatus::Running);
+    }
+
+    /// When a turn completes, the queue's first message starts the next
+    /// turn in the same decision; the rest wait for that one.
+    #[test]
+    fn a_completed_turn_sends_the_next_queued_message() {
+        let state = with_two_queued();
+        let decision = decide(&state, &end(1, TurnOutcome::Completed), ctx_at(6)).unwrap();
+        assert_eq!(
+            decision,
+            Decision {
+                events: vec![
+                    Event::TurnEnded {
+                        thread_id: ThreadId::new(1),
+                        turn: 1,
+                        outcome: TurnOutcome::Completed,
+                        reply: None,
+                        usage: None,
+                        ended_at: Timestamp::from_millis(6),
+                    },
+                    Event::QueuedMessageSent {
+                        thread_id: ThreadId::new(1),
+                        message_id: 1,
+                    },
+                    Event::TurnStarted {
+                        thread_id: ThreadId::new(1),
+                        turn: 2,
+                        text: Some("a".into()),
+                        started_at: Timestamp::from_millis(6),
+                    },
+                ],
+                effects: vec![run_turn(2, "a")],
+            }
+        );
+        let state = then(state, &end(1, TurnOutcome::Completed), 6);
+        assert_eq!(queue_of(&state), [(2, "b", false)]);
+        let state = then(state, &end(2, TurnOutcome::Completed), 7);
+        assert_eq!(queue_of(&state), []);
+        assert_eq!(state.threads[&ThreadId::new(1)].turns, 3);
+        // An empty queue sends nothing.
+        let ended = decide(&state, &end(3, TurnOutcome::Completed), ctx(8)).unwrap();
+        assert_eq!(ended.events.len(), 1);
+        assert_eq!(ended.effects, []);
+    }
+
+    /// A turn that fails, hits a usage limit or is interrupted pauses the
+    /// queue, and so does a stop (even if the turn then completes);
+    /// sending a message resumes it.
+    #[test]
+    fn a_turn_that_does_not_complete_or_a_stop_pauses_the_queue() {
+        for outcome in [
+            TurnOutcome::Failed {
+                message: "x".into(),
+            },
+            TurnOutcome::UsageLimited { resets_at: None },
+            TurnOutcome::Interrupted,
+        ] {
+            let state = with_two_queued();
+            let decision = decide(&state, &end(1, outcome.clone()), ctx(6)).unwrap();
+            assert_eq!(decision.events.len(), 1, "{outcome:?}");
+            assert_eq!(decision.effects, []);
+            let state = then(state, &end(1, outcome), 6);
+            assert!(paused(&state));
+            // A new message goes at once, ahead of the queue, and resumes it.
+            let state = then(state, &send(1, "now"), 7);
+            assert!(!paused(&state));
+            let next = decide(&state, &end(2, TurnOutcome::Completed), ctx(8)).unwrap();
+            assert!(next.events.contains(&Event::QueuedMessageSent {
+                thread_id: ThreadId::new(1),
+                message_id: 1,
+            }));
+        }
+        let stop = Command::StopTurn {
+            thread_id: ThreadId::new(1),
+        };
+        let state = then(with_two_queued(), &stop, 6);
+        assert!(paused(&state));
+        let stopped = then(state.clone(), &end(1, TurnOutcome::Completed), 7);
+        assert_eq!(queue_of(&stopped).len(), 2);
+        // Queueing another message is engaging again: it resumes.
+        let state = then(state, &send(1, "c"), 8);
+        assert!(!paused(&state));
+        let state = then(state, &end(1, TurnOutcome::Completed), 9);
+        assert_eq!(queue_of(&state), [(2, "b", false), (3, "c", false)]);
+    }
+
+    /// Send Now while a turn runs interrupts it and sends that message
+    /// when it ends, however it ends, and nothing else (Zed's absorbed
+    /// cancel); the queue goes on after it.
+    #[test]
+    fn send_now_interrupts_the_turn_and_sends_that_message_next() {
+        let state = with_two_queued();
+        let (now, _) = queued_command(2);
+        assert_eq!(
+            decide(&state, &now, ctx(6)),
+            Ok(Decision {
+                events: vec![
+                    Event::QueuedMessageSteered {
+                        thread_id: ThreadId::new(1),
+                        message_id: 2,
+                    },
+                    Event::TurnStopRequested {
+                        thread_id: ThreadId::new(1),
+                        turn: 1,
+                    },
+                ],
+                effects: vec![Effect::StopTurn {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                }],
+            })
+        );
+        let state = then(state, &now, 6);
+        assert_eq!(queue_of(&state), [(1, "a", false), (2, "b", true)]);
+        // Asked again: it is on its way. Another: one at a time.
+        assert_eq!(decide(&state, &now, ctx(7)), Ok(Decision::default()));
+        let (other, _) = queued_command(1);
+        assert_eq!(
+            decide(&state, &other, ctx(7)),
+            Err(DecideError::AlreadySending(ThreadId::new(1)))
+        );
+        let decision = decide(&state, &end(1, TurnOutcome::Interrupted), ctx_at(8)).unwrap();
+        assert_eq!(decision.effects, [run_turn(2, "b")]);
+        let state = then(state, &end(1, TurnOutcome::Interrupted), 8);
+        assert_eq!(queue_of(&state), [(1, "a", false)]);
+        assert!(!paused(&state));
+        let state = then(state, &end(2, TurnOutcome::Completed), 9);
+        assert_eq!(queue_of(&state), []);
+    }
+
+    #[test]
+    fn send_now_with_no_turn_running_sends_at_once_and_resumes_the_queue() {
+        let failed = TurnOutcome::Failed {
+            message: "x".into(),
+        };
+        let state = then(with_two_queued(), &end(1, failed), 6);
+        assert!(paused(&state));
+        let (now, _) = queued_command(2);
+        let decision = decide(&state, &now, ctx_at(7)).unwrap();
+        assert_eq!(
+            decision.events[..2],
+            [
+                Event::QueuedMessageSent {
+                    thread_id: ThreadId::new(1),
+                    message_id: 2,
+                },
+                Event::TurnStarted {
+                    thread_id: ThreadId::new(1),
+                    turn: 2,
+                    text: Some("b".into()),
+                    started_at: Timestamp::from_millis(7),
+                },
+            ]
+        );
+        assert_eq!(decision.effects, [run_turn(2, "b")]);
+        let state = then(state, &now, 7);
+        assert!(!paused(&state));
+        assert_eq!(queue_of(&state), [(1, "a", false)]);
+    }
+
+    #[test]
+    fn a_queued_message_can_be_edited_removed_or_cleared() {
+        let state = with_two_queued();
+        let edit = |id: u64, text: &str| Command::EditQueuedMessage {
+            thread_id: ThreadId::new(1),
+            message_id: id,
+            text: text.into(),
+        };
+        let state = then(state, &edit(1, "a2"), 6);
+        assert_eq!(queue_of(&state)[0], (1, "a2", false));
+        assert_eq!(
+            decide(&state, &edit(1, "a2"), ctx(7)),
+            Ok(Decision::default())
+        );
+        assert_eq!(
+            decide(&state, &edit(1, " "), ctx(7)),
+            Err(DecideError::EmptyMessage)
+        );
+        let unknown = Err(DecideError::UnknownQueuedMessage {
+            thread_id: ThreadId::new(1),
+            message_id: 9,
+        });
+        assert_eq!(decide(&state, &edit(9, "x"), ctx(7)), unknown);
+        let (_, remove) = queued_command(1);
+        let state = then(state, &remove, 7);
+        assert_eq!(queue_of(&state), [(2, "b", false)]);
+        // Gone already (a race with its sending): nothing to do. Never
+        // queued: unknown.
+        assert_eq!(decide(&state, &remove, ctx(8)), Ok(Decision::default()));
+        assert_eq!(decide(&state, &queued_command(9).1, ctx(8)), unknown);
+        // One on its way can no longer change; clearing leaves it.
+        let state = then(state, &send(1, "c"), 8);
+        let state = then(state, &queued_command(2).0, 9);
+        assert_eq!(
+            decide(&state, &edit(2, "x"), ctx(10)),
+            Err(DecideError::QueuedMessageSending { message_id: 2 })
+        );
+        assert_eq!(
+            decide(&state, &queued_command(2).1, ctx(10)),
+            Err(DecideError::QueuedMessageSending { message_id: 2 })
+        );
+        let clear = Command::ClearQueue {
+            thread_id: ThreadId::new(1),
+        };
+        let state = then(state, &clear, 10);
+        assert_eq!(queue_of(&state), [(2, "b", true)]);
+        assert_eq!(decide(&state, &clear, ctx(11)), Ok(Decision::default()));
     }
 
     #[test]
@@ -1255,10 +1958,54 @@ mod tests {
         let state = then(state, &goes_on, 6);
         assert_eq!(status(&state), crate::ThreadStatus::Running);
         assert_eq!(events_of(&state, &goes_on, ctx(7)).unwrap(), vec![]);
-        // Ending the turn while it waits ends the wait with it.
+        // Ending the turn while it waits ends the wait with it; the thread
+        // then says the limit stopped it.
         let state = then(state, &wait, 8);
         let state = then(state, &end(1, TurnOutcome::UsageLimited { resets_at }), 9);
-        assert_eq!(status(&state), crate::ThreadStatus::Idle);
+        assert_eq!(
+            status(&state),
+            crate::ThreadStatus::UsageLimited { resets_at }
+        );
+    }
+
+    /// A failed or usage-limited turn says so on the thread until its next
+    /// turn starts; a completed or interrupted one leaves it idle.
+    #[test]
+    fn a_thread_shows_how_its_last_turn_ended_if_that_needs_the_user() {
+        let resets_at = Some(Timestamp::from_millis(946_684_800_000));
+        for (outcome, shown) in [
+            (TurnOutcome::Completed, crate::ThreadStatus::Idle),
+            (TurnOutcome::Interrupted, crate::ThreadStatus::Idle),
+            (
+                TurnOutcome::Failed {
+                    message: "claude exited".into(),
+                },
+                crate::ThreadStatus::Failed,
+            ),
+            (
+                TurnOutcome::UsageLimited { resets_at },
+                crate::ThreadStatus::UsageLimited { resets_at },
+            ),
+        ] {
+            let state = then(thread_in_no_project(), &send(1, "hi"), 3);
+            let state = then(state, &end(1, outcome), 4);
+            assert_eq!(status(&state), shown);
+            let state = then(state, &send(1, "again"), 5);
+            assert_eq!(status(&state), crate::ThreadStatus::Running);
+        }
+        // A turn the provider starts itself clears it too.
+        let state = then(thread_in_no_project(), &send(1, "hi"), 3);
+        let failed = TurnOutcome::Failed {
+            message: "x".into(),
+        };
+        let state = then(state, &end(1, failed), 4);
+        let start = Command::StartProviderTurn {
+            thread_id: ThreadId::new(1),
+        };
+        assert_eq!(
+            status(&then(state, &start, 5)),
+            crate::ThreadStatus::Running
+        );
     }
 
     #[test]
@@ -1343,6 +2090,600 @@ mod tests {
         );
     }
 
+    // Approvals.
+
+    fn request(id: &str) -> crate::ApprovalRequest {
+        crate::ApprovalRequest {
+            request_id: id.into(),
+            tool: "Edit".into(),
+            subject: "src/lib.rs".into(),
+            description: Some("lib.rs".into()),
+        }
+    }
+
+    fn ask(turn: u64, id: &str) -> Command {
+        Command::RequestApproval {
+            thread_id: ThreadId::new(1),
+            turn,
+            request: request(id),
+        }
+    }
+
+    fn resolve(id: &str, decision: crate::ApprovalDecision) -> Command {
+        Command::ResolveApproval {
+            thread_id: ThreadId::new(1),
+            request_id: id.into(),
+            decision,
+        }
+    }
+
+    fn resolved(id: &str, outcome: crate::ApprovalOutcome) -> Event {
+        Event::ApprovalResolved {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            request_id: id.into(),
+            outcome,
+        }
+    }
+
+    fn pending_ids(state: &State) -> Vec<String> {
+        state.threads[&ThreadId::new(1)]
+            .turn
+            .as_ref()
+            .map(|turn| {
+                turn.approvals
+                    .iter()
+                    .map(|pending| pending.request.request_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_request_waits_for_the_user_and_the_thread_needs_approval() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        assert_eq!(
+            events_of(&state, &ask(1, "r1"), ctx_at(4)).unwrap(),
+            vec![Event::ApprovalRequested {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                request: request("r1"),
+                requested_at: Timestamp::from_millis(4),
+            }]
+        );
+        let state = then(state, &ask(1, "r1"), 4);
+        assert_eq!(status(&state), crate::ThreadStatus::NeedsApproval);
+        assert_eq!(pending_ids(&state), ["r1"]);
+        // Asked again (a report repeated): nothing new.
+        assert_eq!(events_of(&state, &ask(1, "r1"), ctx(5)).unwrap(), vec![]);
+        // Only during the running turn.
+        assert_eq!(
+            decide(&state, &ask(2, "r2"), ctx(5)),
+            Err(DecideError::NotCurrentTurn {
+                thread_id: ThreadId::new(1),
+                turn: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn allowing_resolves_the_request_and_asks_for_the_answer_to_reach_the_provider() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let state = then(state, &ask(1, "r1"), 4);
+        let state = then(state, &ask(1, "r2"), 4);
+        let allow = resolve("r1", crate::ApprovalDecision::Allow);
+        assert_eq!(
+            decide(&state, &allow, ctx(5)).unwrap(),
+            Decision {
+                events: vec![resolved("r1", crate::ApprovalOutcome::Allowed)],
+                effects: vec![Effect::AnswerApproval {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                    request_id: "r1".into(),
+                    decision: crate::ApprovalDecision::Allow,
+                }],
+            }
+        );
+        let state = then(state, &allow, 5);
+        // Still one waiting.
+        assert_eq!(status(&state), crate::ThreadStatus::NeedsApproval);
+        let deny = resolve("r2", crate::ApprovalDecision::Deny);
+        let decision = decide(&state, &deny, ctx(6)).unwrap();
+        assert_eq!(
+            decision.events,
+            vec![resolved("r2", crate::ApprovalOutcome::Denied)]
+        );
+        let state = then(state, &deny, 6);
+        assert_eq!(status(&state), crate::ThreadStatus::Running);
+    }
+
+    #[test]
+    fn an_unknown_or_answered_request_cannot_be_resolved() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let allow = resolve("r1", crate::ApprovalDecision::Allow);
+        let unknown = Err(DecideError::UnknownApproval {
+            thread_id: ThreadId::new(1),
+            request_id: "r1".into(),
+        });
+        assert_eq!(decide(&state, &allow, ctx(4)), unknown);
+        let state = then(state, &ask(1, "r1"), 4);
+        let state = then(state, &allow, 5);
+        assert_eq!(decide(&state, &allow, ctx(6)), unknown);
+        assert_eq!(
+            DecideError::UnknownApproval {
+                thread_id: ThreadId::new(1),
+                request_id: "r1".into(),
+            }
+            .to_string(),
+            "thread-1 has no approval r1 waiting"
+        );
+        assert_eq!(
+            decide(
+                &state,
+                &Command::ResolveApproval {
+                    thread_id: ThreadId::new(9),
+                    request_id: "r1".into(),
+                    decision: crate::ApprovalDecision::Deny,
+                },
+                ctx(6)
+            ),
+            Err(DecideError::UnknownThread(ThreadId::new(9)))
+        );
+    }
+
+    #[test]
+    fn a_withdrawn_request_is_cancelled_once() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let state = then(state, &ask(1, "r1"), 4);
+        let withdraw = Command::WithdrawApproval {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            request_id: "r1".into(),
+        };
+        assert_eq!(
+            events_of(&state, &withdraw, ctx(5)).unwrap(),
+            vec![resolved("r1", crate::ApprovalOutcome::Cancelled)]
+        );
+        let state = then(state, &withdraw, 5);
+        assert_eq!(status(&state), crate::ThreadStatus::Running);
+        assert_eq!(events_of(&state, &withdraw, ctx(6)).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn a_turns_end_cancels_what_still_waits() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let state = then(state, &ask(1, "r1"), 4);
+        let events = events_of(&state, &end(1, TurnOutcome::Completed), ctx_at(5)).unwrap();
+        assert_eq!(events[0], resolved("r1", crate::ApprovalOutcome::Cancelled));
+        assert!(matches!(events[1], Event::TurnEnded { turn: 1, .. }));
+        assert_eq!(events.len(), 2);
+
+        let interrupted = Command::EndInterruptedTurn {
+            thread_id: ThreadId::new(1),
+        };
+        let events = events_of(&state, &interrupted, ctx_at(5)).unwrap();
+        assert_eq!(events[0], resolved("r1", crate::ApprovalOutcome::Cancelled));
+        assert!(matches!(
+            events[1],
+            Event::TurnEnded {
+                outcome: TurnOutcome::Interrupted,
+                ..
+            }
+        ));
+        let state = then(state, &interrupted, 5);
+        assert_eq!(status(&state), crate::ThreadStatus::Idle);
+    }
+
+    /// A stop while an approval waits interrupts the turn; the turn's end
+    /// cancels the approval with it, and the thread is idle again.
+    #[test]
+    fn a_stop_while_an_approval_waits_cancels_it_when_the_turn_ends() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let state = then(state, &ask(1, "r1"), 4);
+        let stop = Command::StopTurn {
+            thread_id: ThreadId::new(1),
+        };
+        let decision = decide(&state, &stop, ctx(5)).unwrap();
+        assert_eq!(
+            decision.effects,
+            [Effect::StopTurn {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+            }]
+        );
+        let state = then(state, &stop, 5);
+        // Still asking until claude ends the turn.
+        assert_eq!(status(&state), crate::ThreadStatus::NeedsApproval);
+        let events = events_of(&state, &end(1, TurnOutcome::Interrupted), ctx(6)).unwrap();
+        assert_eq!(events[0], resolved("r1", crate::ApprovalOutcome::Cancelled));
+        let state = then(state, &end(1, TurnOutcome::Interrupted), 6);
+        assert_eq!(pending_ids(&state), Vec::<String>::new());
+        assert_eq!(status(&state), crate::ThreadStatus::Idle);
+    }
+
+    /// Send Now while an approval waits interrupts the turn; its end
+    /// cancels the approval, then the message goes.
+    #[test]
+    fn send_now_while_an_approval_waits_cancels_it_then_sends() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let state = then(state, &send(1, "instead"), 4);
+        let state = then(state, &ask(1, "r1"), 5);
+        let now = Command::SendQueuedMessageNow {
+            thread_id: ThreadId::new(1),
+            message_id: 1,
+        };
+        let decision = decide(&state, &now, ctx(6)).unwrap();
+        assert_eq!(
+            decision.effects,
+            [Effect::StopTurn {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+            }]
+        );
+        let state = then(state, &now, 6);
+        let decision = decide(&state, &end(1, TurnOutcome::Interrupted), ctx_at(7)).unwrap();
+        assert_eq!(
+            decision.events[0],
+            resolved("r1", crate::ApprovalOutcome::Cancelled)
+        );
+        assert!(matches!(decision.events[1], Event::TurnEnded { .. }));
+        assert_eq!(
+            decision.events[2..],
+            [
+                Event::QueuedMessageSent {
+                    thread_id: ThreadId::new(1),
+                    message_id: 1,
+                },
+                Event::TurnStarted {
+                    thread_id: ThreadId::new(1),
+                    turn: 2,
+                    text: Some("instead".into()),
+                    started_at: Timestamp::from_millis(7),
+                },
+            ]
+        );
+        let state = then(state, &end(1, TurnOutcome::Interrupted), 7);
+        assert_eq!(pending_ids(&state), Vec::<String>::new());
+        assert_eq!(status(&state), crate::ThreadStatus::Running);
+    }
+
+    #[test]
+    fn needing_approval_outranks_waiting_for_a_usage_limit() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let wait = Command::WaitForUsageLimit {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            resets_at: None,
+        };
+        let state = then(state, &wait, 4);
+        let state = then(state, &ask(1, "r1"), 5);
+        assert_eq!(status(&state), crate::ThreadStatus::NeedsApproval);
+        let state = then(state, &resolve("r1", crate::ApprovalDecision::Allow), 6);
+        assert_eq!(
+            status(&state),
+            crate::ThreadStatus::WaitingForUsageLimit { resets_at: None }
+        );
+    }
+
+    #[test]
+    fn stopping_a_turn_asks_the_provider_to_interrupt_it() {
+        let stop = Command::StopTurn {
+            thread_id: ThreadId::new(1),
+        };
+        // Nothing runs: nothing to stop (the turn may have just ended).
+        let state = thread_in_no_project();
+        assert_eq!(decide(&state, &stop, ctx(2)), Ok(Decision::default()));
+        let state = then(state, &send(1, "hi"), 3);
+        let decision = decide(&state, &stop, ctx(4)).unwrap();
+        assert_eq!(
+            decision,
+            Decision {
+                events: vec![Event::TurnStopRequested {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                }],
+                effects: vec![Effect::StopTurn {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                }],
+            }
+        );
+        let state = then(state, &stop, 4);
+        assert!(
+            state.threads[&ThreadId::new(1)]
+                .turn
+                .as_ref()
+                .unwrap()
+                .stopping
+        );
+        assert_eq!(status(&state), crate::ThreadStatus::Running);
+        // Asked again: the request goes again, with nothing new to record.
+        let again = decide(&state, &stop, ctx(5)).unwrap();
+        assert_eq!(again.events, []);
+        assert_eq!(again.effects.len(), 1);
+        // The provider ends it interrupted.
+        let state = then(state, &end(1, TurnOutcome::Interrupted), 6);
+        assert_eq!(status(&state), crate::ThreadStatus::Idle);
+        assert_eq!(decide(&state, &stop, ctx(7)), Ok(Decision::default()));
+        assert_eq!(
+            decide(
+                &state,
+                &Command::StopTurn {
+                    thread_id: ThreadId::new(9)
+                },
+                ctx(7)
+            ),
+            Err(DecideError::UnknownThread(ThreadId::new(9)))
+        );
+    }
+
+    /// Deleting a thread that has run a turn stops its provider process
+    /// (it may be running a turn, or idle and kept warm); one that never
+    /// ran has none. A project's threads go the same way.
+    #[test]
+    fn deleting_a_thread_that_ran_stops_its_provider_process() {
+        let state = thread_in_no_project();
+        assert_eq!(
+            decide(&state, &delete_thread(1), ctx(2)).unwrap().effects,
+            []
+        );
+        let state = then(state, &send(1, "hi"), 3);
+        assert_eq!(
+            decide(&state, &delete_thread(1), ctx(4)).unwrap(),
+            Decision {
+                events: vec![Event::ThreadDeleted {
+                    thread_id: ThreadId::new(1)
+                }],
+                effects: vec![Effect::EndRun {
+                    thread_id: ThreadId::new(1)
+                }],
+            }
+        );
+        let state = after(&[
+            create_project(&abs("work/a")),
+            Command::CreateThread {
+                title: "ran".into(),
+                project_id: Some(ProjectId::new(1)),
+            },
+            Command::CreateThread {
+                title: "never ran".into(),
+                project_id: Some(ProjectId::new(1)),
+            },
+        ]);
+        let state = then(state, &send(2, "hi"), 4);
+        let decision = decide(&state, &delete_project(1, &[2, 3]), ctx(5)).unwrap();
+        assert_eq!(decision.events.len(), 3);
+        assert_eq!(
+            decision.effects,
+            [Effect::EndRun {
+                thread_id: ThreadId::new(2)
+            }]
+        );
+    }
+
+    fn hidden_status(state: &State) -> (bool, crate::ThreadStatus) {
+        let thread = &state.threads[&ThreadId::new(1)];
+        (thread.archived_at.is_some(), thread.status())
+    }
+
+    /// Archiving a thread that runs a turn hides it at once and clears its
+    /// queue; the turn goes on, takes no messages, sends nothing when it
+    /// ends, and the thread is fully archived then.
+    #[test]
+    fn archiving_a_running_thread_hides_it_at_once_and_its_turn_goes_on() {
+        let state = with_two_queued();
+        let (now, _) = queued_command(2);
+        let state = then(state, &now, 6);
+        let decision = decide(&state, &archive_thread(1), ctx_at(7)).unwrap();
+        assert_eq!(
+            decision.events,
+            [
+                Event::QueueCleared {
+                    thread_id: ThreadId::new(1)
+                },
+                Event::QueuedMessageRemoved {
+                    thread_id: ThreadId::new(1),
+                    message_id: 2,
+                },
+                Event::ThreadArchived {
+                    thread_id: ThreadId::new(1),
+                    archived_at: Timestamp::from_millis(7),
+                },
+            ]
+        );
+        // Not stopped for it (the stop here is Send Now's, asked before).
+        assert_eq!(decision.effects, []);
+        let state = then(state, &archive_thread(1), 7);
+        assert_eq!(queue_of(&state), []);
+        assert_eq!(hidden_status(&state), (true, crate::ThreadStatus::Running));
+        assert_eq!(
+            decide(&state, &archive_thread(1), ctx(8)),
+            Ok(Decision::default())
+        );
+        assert_eq!(
+            decide(&state, &send(1, "more"), ctx(8)),
+            Err(DecideError::Archiving(ThreadId::new(1)))
+        );
+        // The turn ends: nothing else is sent; fully archived.
+        let decision = decide(&state, &end(1, TurnOutcome::Completed), ctx(9)).unwrap();
+        assert_eq!(decision.events.len(), 1);
+        assert_eq!(decision.effects, []);
+        let state = then(state, &end(1, TurnOutcome::Completed), 9);
+        assert_eq!(hidden_status(&state), (true, crate::ThreadStatus::Idle));
+    }
+
+    /// Unarchived while its turn still runs, a thread is back as it was.
+    #[test]
+    fn unarchiving_a_thread_whose_turn_still_runs_brings_it_back_running() {
+        let state = then(thread_in_no_project(), &send(1, "hi"), 3);
+        let state = then(state, &archive_thread(1), 4);
+        let unarchive = Command::UnarchiveThread {
+            thread_id: ThreadId::new(1),
+        };
+        let state = then(state, &unarchive, 5);
+        assert_eq!(hidden_status(&state), (false, crate::ThreadStatus::Running));
+        assert!(decide(&state, &send(1, "more"), ctx(6)).is_ok());
+    }
+
+    /// Archiving a thread whose turn waits for an approval cancels it
+    /// (claude is told no) and stops the turn at once: nobody can see it.
+    #[test]
+    fn archiving_a_thread_waiting_for_an_approval_stops_its_turn() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let state = then(state, &ask(1, "r1"), 4);
+        let decision = decide(&state, &archive_thread(1), ctx_at(5)).unwrap();
+        assert_eq!(
+            decision.events,
+            [
+                resolved("r1", crate::ApprovalOutcome::Cancelled),
+                Event::TurnStopRequested {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                },
+                Event::ThreadArchived {
+                    thread_id: ThreadId::new(1),
+                    archived_at: Timestamp::from_millis(5),
+                },
+            ]
+        );
+        assert_eq!(
+            decision.effects,
+            [
+                Effect::AnswerApproval {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                    request_id: "r1".into(),
+                    decision: crate::ApprovalDecision::Deny,
+                },
+                Effect::StopTurn {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                },
+            ]
+        );
+        let state = then(state, &archive_thread(1), 5);
+        assert_eq!(pending_ids(&state), Vec::<String>::new());
+        assert_eq!(hidden_status(&state), (true, crate::ThreadStatus::Running));
+    }
+
+    /// An approval asked while the thread is archived (or its project is)
+    /// is cancelled at once and the turn stopped.
+    #[test]
+    fn an_approval_asked_by_an_archived_thread_stops_its_turn() {
+        let state = then(thread_in_no_project(), &send(1, "edit it"), 3);
+        let state = then(state, &archive_thread(1), 4);
+        let decision = decide(&state, &ask(1, "r1"), ctx_at(5)).unwrap();
+        assert_eq!(
+            decision.events,
+            [
+                Event::ApprovalRequested {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                    request: request("r1"),
+                    requested_at: Timestamp::from_millis(5),
+                },
+                resolved("r1", crate::ApprovalOutcome::Cancelled),
+                Event::TurnStopRequested {
+                    thread_id: ThreadId::new(1),
+                    turn: 1,
+                },
+            ]
+        );
+        assert_eq!(decision.effects.len(), 2);
+        let state = then(state, &ask(1, "r1"), 5);
+        assert_eq!(pending_ids(&state), Vec::<String>::new());
+        // A second request while stopping: cancelled, the stop asked again.
+        let again = decide(&state, &ask(1, "r2"), ctx(6)).unwrap();
+        assert_eq!(again.events.len(), 2);
+        assert!(again.effects.contains(&Effect::StopTurn {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+        }));
+    }
+
+    /// Archiving a project hides its threads with it: each one's queue is
+    /// cleared, a turn waiting for an approval is stopped, and the others
+    /// go on.
+    #[test]
+    fn archiving_a_project_hides_its_running_threads_the_same_way() {
+        let in_project = |title: &str| Command::CreateThread {
+            title: title.into(),
+            project_id: Some(ProjectId::new(1)),
+        };
+        let state = after(&[
+            create_project(&abs("work/a")),
+            in_project("asks"),
+            in_project("runs"),
+        ]);
+        let state = then(state, &send(2, "edit it"), 3);
+        let state = then(state, &send(3, "go"), 3);
+        let state = then(state, &send(3, "then this"), 3);
+        let ask_2 = Command::RequestApproval {
+            thread_id: ThreadId::new(2),
+            turn: 1,
+            request: request("r1"),
+        };
+        let state = then(state, &ask_2, 4);
+        let decision = decide(&state, &archive_project(1), ctx_at(5)).unwrap();
+        assert_eq!(
+            decision.effects,
+            [
+                Effect::AnswerApproval {
+                    thread_id: ThreadId::new(2),
+                    turn: 1,
+                    request_id: "r1".into(),
+                    decision: crate::ApprovalDecision::Deny,
+                },
+                Effect::StopTurn {
+                    thread_id: ThreadId::new(2),
+                    turn: 1,
+                },
+            ]
+        );
+        assert!(decision.events.contains(&Event::QueueCleared {
+            thread_id: ThreadId::new(3)
+        }));
+        let state = then(state, &archive_project(1), 5);
+        assert_eq!(
+            state.threads[&ThreadId::new(3)].status(),
+            crate::ThreadStatus::Running
+        );
+        // The turn that goes on sends nothing more when it ends.
+        let ended = Command::EndTurn {
+            thread_id: ThreadId::new(3),
+            turn: 1,
+            outcome: TurnOutcome::Completed,
+            reply: None,
+            usage: None,
+        };
+        assert_eq!(decide(&state, &ended, ctx(6)).unwrap().effects, []);
+    }
+
+    /// An idle thread is archived at once; its queue (paused, since no
+    /// turn runs) is cleared.
+    #[test]
+    fn archiving_an_idle_thread_clears_its_queue() {
+        let failed = TurnOutcome::Failed {
+            message: "x".into(),
+        };
+        let state = then(with_two_queued(), &end(1, failed), 6);
+        let events = decide(&state, &archive_thread(1), ctx_at(7))
+            .unwrap()
+            .events;
+        assert_eq!(
+            events,
+            [
+                Event::QueueCleared {
+                    thread_id: ThreadId::new(1)
+                },
+                Event::ThreadArchived {
+                    thread_id: ThreadId::new(1),
+                    archived_at: Timestamp::from_millis(7),
+                },
+            ]
+        );
+    }
+
     #[test]
     fn every_turn_event_is_about_its_thread() {
         let thread_id = ThreadId::new(3);
@@ -1352,6 +2693,24 @@ mod tests {
                 session_id: "s".into(),
             },
             Event::UsageLimitWaitEnded { thread_id, turn: 1 },
+            Event::TurnStopRequested { thread_id, turn: 1 },
+            Event::QueueCleared { thread_id },
+            Event::QueuedMessageSent {
+                thread_id,
+                message_id: 1,
+            },
+            Event::ApprovalRequested {
+                thread_id,
+                turn: 1,
+                request: request("r"),
+                requested_at: Timestamp::from_millis(1),
+            },
+            Event::ApprovalResolved {
+                thread_id,
+                turn: 1,
+                request_id: "r".into(),
+                outcome: crate::ApprovalOutcome::Cancelled,
+            },
             Event::ToolCallDenied {
                 thread_id,
                 turn: 1,

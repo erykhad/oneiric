@@ -26,7 +26,9 @@ pub struct RowStatus {
 impl RowStatus {
     /// `status` as of `now_ms`; nothing while it is idle. A wait for a
     /// usage limit counts down to its reset (the agent goes on by itself
-    /// then), as the usage meter does.
+    /// then), as the usage meter does, and so does a turn a usage limit
+    /// stopped ("Limited", the meter's word); a failed one says so in the
+    /// error tone. Both stay until the next turn starts.
     pub fn of(status: WireThreadStatus, now_ms: u64) -> Option<Self> {
         let (label, tone) = match status {
             WireThreadStatus::Idle => return None,
@@ -38,10 +40,38 @@ impl RowStatus {
                 };
                 (label, Tone::Warning)
             }
+            WireThreadStatus::Failed => ("Failed".to_owned(), Tone::Error),
+            WireThreadStatus::UsageLimited { resets_at_ms } => {
+                let label = match resets_at_ms.filter(|at| *at > now_ms) {
+                    Some(at) => format!("Limited · {}", format_duration(at - now_ms)),
+                    None => "Limited".to_owned(),
+                };
+                (label, Tone::Warning)
+            }
+            WireThreadStatus::NeedsApproval => ("Needs approval".to_owned(), Tone::Warning),
         };
         Some(Self { label, tone })
     }
+
+    /// What a thread listed in the archive says: "Finishing…" while the
+    /// turn it was archived in still runs (the daemon archives it at once
+    /// and lets that turn end; it is fully archived then), else as
+    /// [`RowStatus::of`].
+    pub fn in_archive(status: WireThreadStatus, now_ms: u64) -> Option<Self> {
+        match status {
+            WireThreadStatus::Running
+            | WireThreadStatus::NeedsApproval
+            | WireThreadStatus::WaitingForUsageLimit { .. } => Some(Self {
+                label: FINISHING_LABEL.to_owned(),
+                tone: Tone::Accent,
+            }),
+            _ => Self::of(status, now_ms),
+        }
+    }
 }
+
+/// An archived thread whose turn still runs, in the archive.
+const FINISHING_LABEL: &str = "Finishing…";
 
 /// One row of the left sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,7 +266,11 @@ fn thread_entry(
         title: thread.title.clone(),
         agent: AgentKind::ClaudeCode,
         age: age(thread.created_at_ms, shown.now_ms),
-        status: RowStatus::of(thread.status, shown.now_ms),
+        status: if archived {
+            RowStatus::in_archive(thread.status, shown.now_ms)
+        } else {
+            RowStatus::of(thread.status, shown.now_ms)
+        },
         selected: shown.selection == Selection::Thread(thread.id),
         renaming: shown.renaming == Some(Target::Thread(thread.id)),
         archived,

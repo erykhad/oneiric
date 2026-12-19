@@ -9,6 +9,10 @@
   belongs to one project or to none.
 - **Archived**: a project or thread hidden until it is unarchived; nothing
   else about it changes. An archived project hides its threads with it.
+  Archiving a thread (or its project) hides it at once and clears its
+  queue; a running turn goes on (**finishing**, as the archive says) and
+  the thread is fully archived when it ends, unless the turn needs an
+  approval nobody can see: then it is stopped.
 - **Archive**: the desktop sidebar's list of what is archived, shown in
   place of the projects while the clock in its footer is on.
 - **Deleted**: a project or thread that is gone for good: no client shows
@@ -19,12 +23,22 @@
   one, and the provider can start one itself (going on with a background
   task). The log keeps the message, the outcome, the final reply and the
   usage, not what streamed in between.
-- **Turn outcome**: how a turn ended: completed, interrupted (the daemon
-  stopped or died while it ran), usage-limited (a plan's limit stopped it)
+- **Turn outcome**: how a turn ended: completed, interrupted (the user
+  stopped it, or the daemon stopped or died while it ran), usage-limited (a plan's limit stopped it)
   or failed (the provider reported an error, could not start, or exited).
+- **Queue**: a thread's messages sent while a turn ran, waiting to be
+  sent: the first goes when a turn completes. Kept by the daemon, in the
+  log. **Paused**: a queue that waits for the user, after a turn that did
+  not complete or a stop; sending a message resumes it.
+- **Send now (steering)**: sending a queued message at once: the running
+  turn is stopped, and that message goes as soon as it has ended.
 - **Thread status**: what a thread is doing, from its current turn: idle,
   running, or waiting for a usage limit (a turn the provider holds until
-  the plan's limit resets, then goes on with).
+  the plan's limit resets, then goes on with). While no turn runs, it says
+  how the last one ended if that needs the user, until the next turn
+  starts: failed, or usage-limited (with when the limit resets). A
+  running turn needing approval (an approval waits for the user's answer)
+  outranks waiting for a usage limit, which ends by itself.
 - **Provider**: a coding agent backend (Claude Code, Codex, an ACP agent).
 - **Adapter**: code that maps one provider's protocol onto canonical provider events.
 - **Capability**: something a provider can really do (interrupt, approvals,
@@ -36,10 +50,15 @@
   root, or the user's home folder for a thread in no project.
 - **Pending request**: something a provider asked during a turn that waits
   for the user's answer: an approval, a question, or a plan to accept. It
-  ends when answered, withdrawn by the provider, or when its provider
-  process exits.
+  ends when answered, withdrawn by the provider, or when its turn ends
+  (the provider finished, failed or exited, or the daemon stopped), which
+  cancels it.
 - **Approval**: a pending request to allow one tool call (an edit, a
-  command), answered allow or deny.
+  command), answered allow (this once) or deny. The thread's row lists
+  each with the tool, what it acts on (its subject: a command, a file)
+  and what the provider says it does; the desktop shows each as a card
+  over the composer. Questions and plans to accept are not shown yet:
+  the adapter declines them at once.
 - **Permission mode**: a thread's rule for which tool calls need an
   approval. New threads start supervised (edits and commands that are not
   read-only ask); each provider declares the modes it has.

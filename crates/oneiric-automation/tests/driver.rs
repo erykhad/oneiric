@@ -133,7 +133,6 @@ async fn a_fresh_frame_lists_what_was_painted(cx: &mut TestAppContext) {
         [
             (selector::SEARCH_BOX, Role::Button),
             (selector::ACCOUNT_BUTTON, Role::Button),
-            (selector::ADD_PROJECT_BUTTON, Role::Button),
             (
                 selector::new_thread_in(Group::NoProject).as_str(),
                 Role::Button
@@ -185,6 +184,9 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
                 created_at_ms: 0,
                 archived_at_ms: None,
                 status: Default::default(),
+                queue: Vec::new(),
+                queue_paused: false,
+                approvals: Vec::new(),
             };
             view.upsert_thread(&thread, window, cx);
         });

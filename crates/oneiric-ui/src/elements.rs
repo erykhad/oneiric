@@ -51,12 +51,13 @@ pub mod selector {
     /// The selected thread's composer, and the button that sends it.
     pub const MESSAGE_INPUT: &str = "message-input";
     pub const SEND_MESSAGE_BUTTON: &str = "send-message-button";
+    /// What takes the send button's place while the thread runs a turn.
+    pub const STOP_TURN_BUTTON: &str = "stop-turn-button";
     pub const STATUS_LINE: &str = "status-line";
-    pub const ADD_PROJECT_BUTTON: &str = "add-project-button";
     /// The sidebar's empty state's button, on the first run: the same
-    /// action as [`ADD_PROJECT_BUTTON`].
+    /// action as [`ADD_PROJECT_FOOTER_BUTTON`].
     pub const EMPTY_ADD_PROJECT_BUTTON: &str = "empty-add-project-button";
-    /// The sidebar's foot: the same action as [`ADD_PROJECT_BUTTON`].
+    /// The sidebar's foot's button that adds a project.
     pub const ADD_PROJECT_FOOTER_BUTTON: &str = "add-project-footer-button";
     /// Brings the collapsed sidebar back, at the start of the status bar.
     pub const SIDEBAR_TOGGLE: &str = "sidebar-toggle";
@@ -73,8 +74,12 @@ pub mod selector {
     /// tabs.
     pub const RIGHT_PANEL_FULL_SCREEN: &str = "right-panel-full-screen";
     pub const RIGHT_PANEL_MORE: &str = "right-panel-more";
-    /// The title bar's search box, which opens the command palette.
+    /// The title bar's search box, over the sidebar, which opens the
+    /// command palette.
     pub const SEARCH_BOX: &str = "search-box";
+    /// The title bar's hamburger button, which opens the first of the
+    /// app's menus and shows the others' names.
+    pub const APP_MENU: &str = "app-menu";
     /// The title bar's avatar, whose menu names the account and opens the
     /// settings.
     pub const ACCOUNT_BUTTON: &str = "account-button";
@@ -103,7 +108,8 @@ pub mod selector {
         format!("right-tab-{}", name.to_lowercase())
     }
 
-    /// One of the title bar's menus, by its name: `menu-file`.
+    /// One of the title bar's menus, by its name, shown while a menu is
+    /// open: `menu-file`.
     pub fn menu(name: &str) -> String {
         format!("menu-{}", name.to_lowercase())
     }
@@ -122,9 +128,44 @@ pub mod selector {
         format!("delete-thread-{}", id.get())
     }
 
+    /// The queue over the selected thread's composer, its Clear All, and
+    /// each queued message's row and buttons, by its number in the queue.
+    pub const QUEUE_LIST: &str = "queue-list";
+    pub const CLEAR_QUEUE_BUTTON: &str = "clear-queue-button";
+
+    pub fn queued_message(id: u64) -> String {
+        format!("queued-message-{id}")
+    }
+
+    pub fn edit_queued(id: u64) -> String {
+        format!("edit-queued-{id}")
+    }
+
+    pub fn send_queued_now(id: u64) -> String {
+        format!("send-queued-now-{id}")
+    }
+
+    pub fn remove_queued(id: u64) -> String {
+        format!("remove-queued-{id}")
+    }
+
     /// "No threads yet", under a project that has none.
     pub fn no_threads(group: Group) -> String {
         format!("no-threads-in-project-{}", group_id(group))
+    }
+
+    /// An approval card, and its Allow and Deny buttons, by the request
+    /// it answers.
+    pub fn approval(request_id: &str) -> String {
+        format!("approval-{request_id}")
+    }
+
+    pub fn allow_approval(request_id: &str) -> String {
+        format!("allow-approval-{request_id}")
+    }
+
+    pub fn deny_approval(request_id: &str) -> String {
+        format!("deny-approval-{request_id}")
     }
 
     pub fn new_thread_in(group: Group) -> String {

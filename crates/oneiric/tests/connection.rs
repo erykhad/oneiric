@@ -240,12 +240,17 @@ async fn once_the_ui_drops_the_updates_sending_commands_fails() {
     }
 }
 
-/// Wait for the next welcome; whether it resets.
+/// Wait for the next welcome; whether it resets. The settings and the
+/// usage the last connection watched may still arrive first: the usage is
+/// read in the background, so it can come after that connection's snapshot.
 async fn welcomed(updates: &mut UnboundedReceiver<Update>) -> bool {
     loop {
         match next(updates).await {
             Update::Connected { reset, .. } => return reset,
-            Update::Connecting | Update::Disconnected(_) => {}
+            Update::Connecting
+            | Update::Disconnected(_)
+            | Update::Settings { .. }
+            | Update::Usage(_) => {}
             // A check of the providers the last connection asked for can
             // end at any time, so its result may still be on its way.
             Update::Providers(_) => {}

@@ -34,8 +34,13 @@
 //! the client must discard what it had.
 //!
 //! A thread runs turns on its agent: [`WireCommand::SendMessage`] starts
-//! one, and the thread's row says what it is doing
-//! ([`WireThread::status`]) as it changes.
+//! one, [`WireCommand::StopTurn`] stops it, and the thread's row says what
+//! it is doing
+//! ([`WireThread::status`]) as it changes. When the agent asks whether it
+//! may run a tool call, the row lists the request
+//! ([`WireThread::approvals`]) and its status is `needs_approval` until a
+//! client answers it with [`WireCommand::ResolveApproval`] (or the turn
+//! ends, which cancels it).
 //!
 //! Every command gets exactly one reply on the connection that sent it:
 //! [`ServerMessage::Accepted`], [`ServerMessage::Rejected`] or
@@ -254,14 +259,21 @@ pub enum WireCommand {
     },
     /// Hide a project, and its threads with it, until it is unarchived. It
     /// takes no new threads meanwhile. Archiving what is archived (or
-    /// unarchiving what is not) is accepted and changes nothing.
+    /// unarchiving what is not) is accepted and changes nothing. Its
+    /// threads' queues are cleared and their running turns go on, as for
+    /// `archive_thread`.
     ArchiveProject {
         project_id: ProjectId,
     },
     UnarchiveProject {
         project_id: ProjectId,
     },
-    /// Hide a thread until it is unarchived; repeating it changes nothing.
+    /// Hide a thread until it is unarchived, at once; repeating it changes
+    /// nothing. Its queue is cleared. A running turn goes on (its row
+    /// still says `running`, and it takes no messages) and the thread is
+    /// fully archived when the turn ends, unless the turn waits for an
+    /// approval, or asks for one later: nobody can answer it, so the
+    /// approval is cancelled and the turn stopped.
     ArchiveThread {
         thread_id: ThreadId,
     },
@@ -278,17 +290,71 @@ pub enum WireCommand {
         thread_ids: Vec<ThreadId>,
     },
     /// Delete a thread; deleting it again is accepted and changes nothing.
+    /// Its agent, if running, is stopped.
     DeleteThread {
         thread_id: ThreadId,
     },
     /// Send `text` to the thread's agent, starting a turn: its row's
     /// `status` goes to `running` and back to `idle` when the turn ends.
-    /// Sent as typed; one with nothing but whitespace is rejected, and so
-    /// is one sent while the thread is running a turn.
+    /// While a turn runs it is queued instead (the row's `queue`), and
+    /// sent when the turn completes. Sent as typed; one with nothing but
+    /// whitespace is rejected. Either way a paused queue resumes.
     SendMessage {
         thread_id: ThreadId,
         text: String,
     },
+    /// Answer the approval `request_id` the thread's row lists: the agent
+    /// runs the tool call (`allow`, this once) or is told the user declined
+    /// it (`deny`). Rejected if the thread does not list that request (it
+    /// was answered, or its turn ended).
+    ResolveApproval {
+        thread_id: ThreadId,
+        request_id: String,
+        decision: WireApprovalDecision,
+    },
+    /// Stop the thread's running turn: the agent is asked to interrupt
+    /// it, and its row goes back to `idle` when it has (any approval it
+    /// was waiting for is cancelled). Accepted, and nothing changes, when
+    /// no turn is running.
+    StopTurn {
+        thread_id: ThreadId,
+    },
+    /// Change a queued message's text. Rejected for one no longer queued,
+    /// or one being sent now.
+    EditQueuedMessage {
+        thread_id: ThreadId,
+        message_id: u64,
+        text: String,
+    },
+    /// Take a message out of the queue unsent. One already gone (sent, or
+    /// removed) is accepted and changes nothing; one being sent now is
+    /// rejected.
+    RemoveQueuedMessage {
+        thread_id: ThreadId,
+        message_id: u64,
+    },
+    /// Send a queued message now: at once if no turn runs, or else the
+    /// running turn is stopped and the message goes as soon as it has
+    /// ended (and nothing else does). The queue resumes after it.
+    /// Rejected while another queued message is being sent now.
+    SendQueuedMessageNow {
+        thread_id: ThreadId,
+        message_id: u64,
+    },
+    /// Take every queued message out unsent, but one being sent now.
+    ClearQueue {
+        thread_id: ThreadId,
+    },
+}
+
+/// The answer to an approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireApprovalDecision {
+    /// Run the tool call, this once.
+    Allow,
+    /// Do not run it.
+    Deny,
 }
 
 /// A project's id on the wire: a bare number, allocated by the daemon,
@@ -366,13 +432,59 @@ pub struct WireThread {
     /// What it is doing; left out while it is idle.
     #[serde(default, skip_serializing_if = "WireThreadStatus::is_idle")]
     pub status: WireThreadStatus,
+    /// The tool calls its agent waits for an answer to, oldest first; left
+    /// out when there are none. While there are any, `status` is
+    /// `needs_approval`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvals: Vec<WireApproval>,
+    /// Messages sent while a turn ran, in the order they will go: the
+    /// first when a turn completes, unless `queue_paused`. Left out while
+    /// empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queue: Vec<WireQueuedMessage>,
+    /// The queue waits for the user: the last turn did not complete, or
+    /// the user stopped it. Sending a message resumes it. Left out while
+    /// false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queue_paused: bool,
 }
 
-/// What a thread is doing.
+/// A tool call the agent asks to run, waiting for the user's answer, in
+/// the words to show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireApproval {
+    /// The agent's id for the request; `resolve_approval` names it.
+    pub request_id: String,
+    /// The tool, as the agent names it (`Bash`, `Edit`).
+    pub tool: String,
+    /// What it acts on: a command, a file, a URL (may span lines).
+    pub subject: String,
+    /// What the agent says the call does, if it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub requested_at_ms: u64,
+}
+
+/// A message waiting in a thread's queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireQueuedMessage {
+    /// Its number in the thread's queue, never used again in it.
+    pub message_id: u64,
+    /// The message, as typed.
+    pub text: String,
+    /// It is being sent now: the running turn is being stopped, and it
+    /// goes once that turn has ended. Left out while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sending: bool,
+}
+
+/// What a thread is doing; while it runs no turn, how its last turn
+/// ended if that needs the user, until its next turn starts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum WireThreadStatus {
-    /// No turn is running.
+    /// No turn is running (and the last one, if any, completed or was
+    /// stopped).
     #[default]
     Idle,
     /// A turn is running.
@@ -381,6 +493,16 @@ pub enum WireThreadStatus {
     /// at `resets_at_ms` (milliseconds since the Unix epoch) if known; the
     /// agent goes on by itself then.
     WaitingForUsageLimit { resets_at_ms: Option<u64> },
+    /// A turn is running and its agent waits for the user to answer an
+    /// approval (the row's `approvals`). It outranks waiting for a usage
+    /// limit, which ends by itself.
+    NeedsApproval,
+    /// No turn is running, and the last one failed.
+    Failed,
+    /// No turn is running, and a plan's usage limit stopped the last one;
+    /// it resets at `resets_at_ms` (milliseconds since the Unix epoch) if
+    /// known.
+    UsageLimited { resets_at_ms: Option<u64> },
 }
 
 impl WireThreadStatus {
@@ -460,6 +582,9 @@ mod tests {
             created_at_ms: 0,
             archived_at_ms: None,
             status,
+            queue: Vec::new(),
+            queue_paused: false,
+            approvals: Vec::new(),
         };
         let running = thread(WireThreadStatus::Running);
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"}}"#;
@@ -471,6 +596,18 @@ mod tests {
         assert!(serde_json::to_string(&waiting).unwrap().ends_with(
             r#""status":{"state":"waiting_for_usage_limit","resets_at_ms":946684800000}}"#
         ));
+        let failed = thread(WireThreadStatus::Failed);
+        assert!(
+            serde_json::to_string(&failed)
+                .unwrap()
+                .ends_with(r#""status":{"state":"failed"}}"#)
+        );
+        let limited = thread(WireThreadStatus::UsageLimited { resets_at_ms: None });
+        assert!(
+            serde_json::to_string(&limited)
+                .unwrap()
+                .ends_with(r#""status":{"state":"usage_limited","resets_at_ms":null}}"#)
+        );
         let idle = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;
         assert_eq!(
             serde_json::to_string(&thread(WireThreadStatus::Idle)).unwrap(),
@@ -480,6 +617,90 @@ mod tests {
             serde_json::from_str::<WireThread>(idle).unwrap().status,
             WireThreadStatus::Idle
         );
+    }
+
+    /// A thread whose agent waits for an answer says so and lists what it
+    /// asks; without one, `approvals` is left out.
+    #[test]
+    fn a_thread_needing_approval_lists_its_requests() {
+        let thread = WireThread {
+            thread_id: ThreadId::new(7),
+            project_id: None,
+            title: "t".into(),
+            created_at_ms: 0,
+            archived_at_ms: None,
+            status: WireThreadStatus::NeedsApproval,
+            approvals: vec![WireApproval {
+                request_id: "r1".into(),
+                tool: "Bash".into(),
+                subject: "cargo test".into(),
+                description: None,
+                requested_at_ms: 5,
+            }],
+            queue: Vec::new(),
+            queue_paused: false,
+        };
+        let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"needs_approval"},"approvals":[{"request_id":"r1","tool":"Bash","subject":"cargo test","requested_at_ms":5}]}"#;
+        assert_eq!(serde_json::to_string(&thread).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
+    }
+
+    #[test]
+    fn a_threads_queue_is_on_its_row_unless_empty() {
+        let thread = WireThread {
+            thread_id: ThreadId::new(7),
+            project_id: None,
+            title: "t".into(),
+            created_at_ms: 0,
+            archived_at_ms: None,
+            status: WireThreadStatus::Running,
+            queue: vec![
+                WireQueuedMessage {
+                    message_id: 1,
+                    text: "a".into(),
+                    sending: true,
+                },
+                WireQueuedMessage {
+                    message_id: 2,
+                    text: "b".into(),
+                    sending: false,
+                },
+            ],
+            queue_paused: true,
+            approvals: Vec::new(),
+        };
+        let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"},"queue":[{"message_id":1,"text":"a","sending":true},{"message_id":2,"text":"b"}],"queue_paused":true}"#;
+        assert_eq!(serde_json::to_string(&thread).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
+        let command = WireCommand::SendQueuedMessageNow {
+            thread_id: ThreadId::new(7),
+            message_id: 2,
+        };
+        let json = r#"{"type":"send_queued_message_now","thread_id":7,"message_id":2}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+    }
+
+    #[test]
+    fn stop_turn_wire_format() {
+        let command = WireCommand::StopTurn {
+            thread_id: ThreadId::new(7),
+        };
+        let json = r#"{"type":"stop_turn","thread_id":7}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+    }
+
+    #[test]
+    fn resolve_approval_wire_format() {
+        let command = WireCommand::ResolveApproval {
+            thread_id: ThreadId::new(7),
+            request_id: "r1".into(),
+            decision: WireApprovalDecision::Deny,
+        };
+        let json =
+            r#"{"type":"resolve_approval","thread_id":7,"request_id":"r1","decision":"deny"}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
     }
 
     /// Ids are typed in Rust and bare numbers on the wire.
@@ -492,6 +713,9 @@ mod tests {
             created_at_ms: 0,
             archived_at_ms: None,
             status: WireThreadStatus::Idle,
+            queue: Vec::new(),
+            queue_paused: false,
+            approvals: Vec::new(),
         };
         let json =
             r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;

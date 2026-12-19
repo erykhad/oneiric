@@ -1,7 +1,9 @@
 //! What the user asks for, and what effects report: [`Command`]s, which
 //! [`crate::decide`] accepts or rejects.
 
-use crate::{ProjectId, ThreadId, Timestamp, TurnOutcome, TurnUsage};
+use crate::{
+    ApprovalDecision, ApprovalRequest, ProjectId, ThreadId, Timestamp, TurnOutcome, TurnUsage,
+};
 
 /// A request to change state. Commands may be rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +34,11 @@ pub enum Command {
     UnarchiveProject {
         project_id: ProjectId,
     },
-    /// Hide a thread until it is unarchived.
+    /// Hide a thread until it is unarchived, at once. Its queue is
+    /// cleared; a running turn goes on, and the thread is fully archived
+    /// when it ends, unless the turn waits for an approval (nobody can
+    /// answer it now): that is cancelled and the turn stopped, as it is
+    /// for an approval asked later.
     ArchiveThread {
         thread_id: ThreadId,
     },
@@ -47,14 +53,52 @@ pub enum Command {
         project_id: ProjectId,
         thread_ids: Vec<ThreadId>,
     },
+    /// Delete a thread; its provider process, if one runs, is stopped.
     DeleteThread {
         thread_id: ThreadId,
     },
-    /// Send `text` to the thread's provider, starting a turn. Refused
-    /// while a turn is running (queueing a message mid-turn comes later).
+    /// Send `text` to the thread's provider, starting a turn, or, while a
+    /// turn runs, queue it to be sent when the turn completes. Either way
+    /// a paused queue resumes.
     SendMessage {
         thread_id: ThreadId,
         text: String,
+    },
+    /// Change the text of a queued message.
+    EditQueuedMessage {
+        thread_id: ThreadId,
+        message_id: u64,
+        text: String,
+    },
+    /// Take a message out of the queue unsent. One already gone (sent, or
+    /// removed) is accepted with nothing to do.
+    RemoveQueuedMessage {
+        thread_id: ThreadId,
+        message_id: u64,
+    },
+    /// Send a queued message now ("steering"): at once if no turn runs,
+    /// else the running turn is interrupted and the message goes as soon
+    /// as it ends. Either way the queue resumes after it.
+    SendQueuedMessageNow {
+        thread_id: ThreadId,
+        message_id: u64,
+    },
+    /// Take every queued message out unsent (one being sent now stays).
+    ClearQueue {
+        thread_id: ThreadId,
+    },
+    /// Answer the thread's pending approval `request_id`. Refused unless
+    /// that request is waiting in the thread's running turn.
+    ResolveApproval {
+        thread_id: ThreadId,
+        request_id: String,
+        decision: ApprovalDecision,
+    },
+
+    /// Stop the thread's running turn: its provider is asked to interrupt
+    /// it, and it ends interrupted. Nothing happens if no turn is running.
+    StopTurn {
+        thread_id: ThreadId,
     },
 
     // Reported by the provider's executor while a thread's provider runs:
@@ -80,6 +124,20 @@ pub enum Command {
     EndUsageLimitWait {
         thread_id: ThreadId,
         turn: u64,
+    },
+    /// The provider asks whether it may run a tool call; it waits for the
+    /// user's answer. Asking again for the same request changes nothing.
+    RequestApproval {
+        thread_id: ThreadId,
+        turn: u64,
+        request: ApprovalRequest,
+    },
+    /// The provider withdrew its request `request_id`: nobody need answer
+    /// it. Nothing happens if it is not waiting.
+    WithdrawApproval {
+        thread_id: ThreadId,
+        turn: u64,
+        request_id: String,
     },
     /// The provider asked to run `tool` and was told no, for `reason`.
     RecordToolDenied {

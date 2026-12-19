@@ -196,11 +196,28 @@ worktree. Zed falls back to the home folder when a thread has no project
   is in `oneiric-server` (`ClaudeExecutor`), since only it may depend on
   the engine, and maps the adapter's `RunEvent`s to commands; the adapter
   stays free of the engine and the core. One effect, `RunTurn`, both
-  starts a thread's process and hands later messages to it. Until
-  approvals exist, every `can_use_tool` is denied with a message saying
-  so, and recorded. The replay of the recordings is behind
+  starts a thread's process and hands later messages to it. The replay of the recordings is behind
   `oneiric-provider-claude`'s `test-support` until a second provider
   needs `oneiric-provider-replay`.
+- Approvals (2026-12-19) replaced the stopgap that denied every
+  `can_use_tool`: the request is committed as a pending approval
+  (`ApprovalRequested`, the thread `needs_approval`), the process holds
+  it, and `resolve_approval` commits the answer with an
+  `Effect::AnswerApproval` that the executor routes to that process,
+  which only then writes the `control_response` (`allow` with the input
+  as `updatedInput`, or `deny` with a message), as the decision above
+  has it. The turn's end cancels what is still pending. "Always allow"
+  waits for permission modes: 2.1.352's only session-scoped suggestion
+  is `setMode acceptEdits`. Questions and plans to accept
+  (`requires_user_interaction`) are still declined at once, until
+  oneiric can show them.
+- Turn control (2026-12-19): a stop is the `interrupt` control request,
+  routed to the thread's process by `Effect::StopTurn` and sent once
+  `claude` has begun the turn. Messages sent mid-turn are queued by the
+  daemon, in the log, and sent when the turn ends (after Zed's queue, not
+  `claude`'s own: its `interrupt` answer lists `still_queued` messages,
+  which oneiric never has, since it hands `claude` a message only between
+  turns); steering is interrupt, then send.
 - Setting it up from the app (2026-12-19, ADR 0010): `providers.claude.path`
   chooses the `claude` to run instead of looking on `PATH` and in
   `~/.local/bin`, and the daemon reports where `claude` is, its version

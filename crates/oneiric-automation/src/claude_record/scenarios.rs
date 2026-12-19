@@ -28,7 +28,7 @@ pub struct Scenario {
 }
 
 /// Every scenario, in the order `record-claude` runs them.
-pub const ALL: [Scenario; 17] = [
+pub const ALL: [Scenario; 19] = [
     Scenario {
         name: "plain-turn",
         run: plain_turn,
@@ -37,6 +37,11 @@ pub const ALL: [Scenario; 17] = [
     Scenario {
         name: "tool-allowed",
         run: tool_allowed,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "approval-exit",
+        run: approval_exit,
         only_when_named: false,
     },
     Scenario {
@@ -92,6 +97,11 @@ pub const ALL: [Scenario; 17] = [
     Scenario {
         name: "two-turns",
         run: two_turns,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "steer",
+        run: steer,
         only_when_named: false,
     },
     Scenario {
@@ -165,6 +175,25 @@ fn tool_allowed(run: &mut Run) -> Result<()> {
         bail!("the allowed Write did not create hello.txt");
     }
     Ok(())
+}
+
+/// A tool approval still waiting when `claude` dies: `tool-allowed`'s
+/// prompt, and at its first `can_use_tool` request the recorder kills the
+/// process tree instead of answering, as a crash or a killed host ends it.
+fn approval_exit(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &[])?;
+    p.user(
+        "Use the Write tool to create a file named hello.txt containing exactly: hi. \
+         Then reply with: done",
+    )?;
+    p.until(TURN_TIMEOUT, |_, line| {
+        Ok(if is_tool_request(line) {
+            Step::Done
+        } else {
+            Step::Continue
+        })
+    })?;
+    p.kill("claude ends while a tool approval waits for its answer")
 }
 
 fn tool_denied(run: &mut Run) -> Result<()> {
@@ -248,6 +277,37 @@ fn interrupt(run: &mut Run) -> Result<()> {
     // Let the command start before interrupting it.
     p.idle(Duration::from_secs(5), allow_all)?;
     p.request(json!({"subtype": "interrupt"}))?;
+    p.turn(no_tools)?;
+    p.finish()
+}
+
+/// Steering, as oneiric does it: `interrupt`'s turn, interrupted, then the
+/// next message to the same process as soon as the turn has ended.
+fn steer(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &[])?;
+    p.user("Run this exact Bash command and nothing else: sleep 60")?;
+    p.until(TURN_TIMEOUT, |p, line| {
+        if is_tool_request(line) {
+            allow_all(p, line)?;
+            return Ok(Step::Done);
+        }
+        if line["type"] == "result" {
+            bail!("the turn ended before the command was interrupted");
+        }
+        let calls_bash = line["type"] == "assistant"
+            && line["message"]["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|b| b["name"] == "Bash"));
+        Ok(if calls_bash {
+            Step::Done
+        } else {
+            Step::Continue
+        })
+    })?;
+    p.idle(Duration::from_secs(5), allow_all)?;
+    p.request(json!({"subtype": "interrupt"}))?;
+    p.turn(no_tools)?;
+    p.user("Reply with exactly the word: two")?;
     p.turn(no_tools)?;
     p.finish()
 }

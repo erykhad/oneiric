@@ -4,14 +4,22 @@
 //! taking user messages as stream-json and turning what it writes into
 //! [`RunEvent`]s, the adapter's canonical events.
 //!
-//! Approvals are a later slice. Until then every `can_use_tool` request is
-//! answered with a denial ([`APPROVALS_NOT_BUILT`]) and reported as
-//! [`RunEvent::ToolDenied`], so a turn never hangs waiting for an answer.
+//! A `can_use_tool` request (Claude asking whether it may run a tool
+//! call) is reported as [`RunEvent::ApprovalRequested`] and held, its
+//! input kept, until [`Run::answer`] gives the user's answer: allowed, the
+//! input goes back as `updatedInput`; denied, Claude gets
+//! [`DENIED_MESSAGE`]. A request Claude withdraws
+//! (`control_cancel_request`) is reported as [`RunEvent::ApprovalWithdrawn`],
+//! and those still held when the turn ends are dropped. A request that
+//! needs the user's input rather than a yes or no
+//! (`requires_user_interaction`: a question, a plan to accept) is denied
+//! at once with [`QUESTIONS_NOT_BUILT`] and reported as
+//! [`RunEvent::ToolDenied`], until oneiric can show those.
 //!
 //! What is worked out from `claude`'s messages lives in a [`Tracker`],
 //! which does no IO, so recordings can drive it line by line.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::future::Future;
 use std::path::PathBuf;
@@ -30,8 +38,25 @@ use crate::spawn::SessionOptions;
 /// approval; ADR 0008).
 pub const PERMISSION_MODE: &str = "default";
 
-/// What a denied tool call tells Claude until approvals exist.
-pub const APPROVALS_NOT_BUILT: &str = "oneiric can't ask for approval yet, so this tool call was denied. Do not retry it or try another way; tell the user what you would have done.";
+/// What Claude is told when the user denies a tool call.
+pub const DENIED_MESSAGE: &str = "The user denied this tool call.";
+
+/// What Claude is told when it asks the user something oneiric cannot
+/// show yet (a question, a plan to accept), which is denied at once.
+pub const QUESTIONS_NOT_BUILT: &str = "oneiric can't show this to the user yet, so it was declined. Do not retry it; say in your reply what you wanted to ask or propose.";
+
+/// The fields of a tool's input that say what it acts on, in the order
+/// they are looked for: a command, a file, a notebook, a path, a URL, a
+/// search.
+const SUBJECT_FIELDS: [&str; 7] = [
+    "command",
+    "file_path",
+    "notebook_path",
+    "path",
+    "url",
+    "query",
+    "pattern",
+];
 
 /// The texts of the messages that mean a plan's usage limit was reached
 /// (`USAGE_LIMIT_ERROR_PREFIXES` in `@anthropic-ai/claude-agent-sdk`
@@ -100,13 +125,41 @@ pub enum RunEvent {
     WaitingForUsageLimit { resets_at: Option<i64> },
     /// The turn went on after waiting for a usage limit.
     UsageLimitCleared,
-    /// `claude` asked to run `tool` and was told no, for `reason`.
+    /// `claude` asks whether it may run a tool call; it waits for
+    /// [`Run::answer`].
+    ApprovalRequested(ToolApproval),
+    /// `claude` withdrew its request `request_id`: nobody need answer it.
+    ApprovalWithdrawn { request_id: String },
+    /// `claude` asked to run `tool` and was told no at once, for `reason`.
     ToolDenied { tool: String, reason: String },
     /// The turn ended.
     TurnEnded(TurnEnd),
     /// `claude` is idle: no turn and no background task. The process may
     /// be stopped and later resumed with `--resume`.
     Idle,
+}
+
+/// A tool call `claude` asks to run, in the words a person is shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolApproval {
+    /// `claude`'s id for the request; the answer names it.
+    pub request_id: String,
+    /// The tool, as `claude` shows it (`display_name`, else `tool_name`).
+    pub tool: String,
+    /// What it acts on: the input's command, file, path, URL or search,
+    /// else the whole input as JSON.
+    pub subject: String,
+    /// What `claude` says the call does (`description`), if it says.
+    pub description: Option<String>,
+}
+
+/// The user's answer to a [`ToolApproval`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalAnswer {
+    /// Run it, with the input `claude` asked with.
+    Allow,
+    /// Do not run it; `claude` is told [`DENIED_MESSAGE`].
+    Deny,
 }
 
 /// How a turn ended, with its final reply and what it used.
@@ -171,6 +224,9 @@ pub(crate) struct Tracker {
     turn: TurnSoFar,
     /// [`Run::interrupt`] was asked during this turn.
     interrupted: bool,
+    /// The tool approvals waiting for an answer: each request's input,
+    /// sent back when it is allowed.
+    pending: HashMap<String, Value>,
 }
 
 /// What the current turn has shown so far.
@@ -278,18 +334,31 @@ impl Tracker {
                 };
                 match request.subtype() {
                     Some("can_use_tool") => {
-                        let tool = request.raw["request"]["tool_name"]
-                            .as_str()
-                            .unwrap_or("a tool")
-                            .to_owned();
-                        replies.push(Reply::Answer {
-                            request_id,
-                            answer: Ok(json!({"behavior": "deny", "message": APPROVALS_NOT_BUILT})),
-                        });
-                        events.push(RunEvent::ToolDenied {
-                            tool,
-                            reason: APPROVALS_NOT_BUILT.to_owned(),
-                        });
+                        let asked = &request.raw["request"];
+                        if asked["requires_user_interaction"] == true {
+                            replies.push(Reply::Answer {
+                                request_id,
+                                answer: Ok(
+                                    json!({"behavior": "deny", "message": QUESTIONS_NOT_BUILT}),
+                                ),
+                            });
+                            events.push(RunEvent::ToolDenied {
+                                tool: tool_of(asked),
+                                reason: QUESTIONS_NOT_BUILT.to_owned(),
+                            });
+                        } else {
+                            let input = asked["input"].clone();
+                            events.push(RunEvent::ApprovalRequested(ToolApproval {
+                                request_id: request_id.clone(),
+                                tool: tool_of(asked),
+                                subject: subject_of(&input),
+                                description: asked["description"]
+                                    .as_str()
+                                    .filter(|d| !d.is_empty())
+                                    .map(str::to_owned),
+                            }));
+                            self.pending.insert(request_id, input);
+                        }
                     }
                     // The adapter registers no hooks and no SDK MCP
                     // servers, so nothing else should come; say so rather
@@ -301,6 +370,15 @@ impl Tracker {
                             subtype.unwrap_or("these")
                         )),
                     }),
+                }
+            }
+            Message::Unknown(value) if value["type"] == "control_cancel_request" => {
+                if let Some(request_id) = value["request_id"].as_str()
+                    && self.pending.remove(request_id).is_some()
+                {
+                    events.push(RunEvent::ApprovalWithdrawn {
+                        request_id: request_id.to_owned(),
+                    });
                 }
             }
             Message::Unknown(value)
@@ -321,6 +399,19 @@ impl Tracker {
         self.in_turn
     }
 
+    /// The reply that answers held request `request_id`, if it is held.
+    pub(crate) fn answer(&mut self, request_id: &str, answer: ApprovalAnswer) -> Option<Reply> {
+        let input = self.pending.remove(request_id)?;
+        let payload = match answer {
+            ApprovalAnswer::Allow => json!({"behavior": "allow", "updatedInput": input}),
+            ApprovalAnswer::Deny => json!({"behavior": "deny", "message": DENIED_MESSAGE}),
+        };
+        Some(Reply::Answer {
+            request_id: request_id.to_owned(),
+            answer: Ok(payload),
+        })
+    }
+
     /// The turn is being interrupted: however it ends, it ends interrupted.
     pub(crate) fn interrupting(&mut self) {
         self.interrupted = true;
@@ -330,6 +421,8 @@ impl Tracker {
     fn end_turn(&mut self) -> RunEvent {
         let turn = std::mem::take(&mut self.turn);
         let interrupted = std::mem::take(&mut self.interrupted);
+        // Nobody can answer them now: claude has gone on without them.
+        self.pending.clear();
         self.in_turn = false;
         let (is_error, reply, subtype) = turn.result.unwrap_or((true, None, None));
         let outcome = if interrupted {
@@ -365,6 +458,24 @@ fn session_of(message: &Message) -> Option<&str> {
         Message::Result(result) => result.session_id.as_deref(),
         _ => None,
     }
+}
+
+/// The tool a `can_use_tool` request names, as `claude` shows it.
+fn tool_of(request: &Value) -> String {
+    request["display_name"]
+        .as_str()
+        .or_else(|| request["tool_name"].as_str())
+        .unwrap_or("a tool")
+        .to_owned()
+}
+
+/// What a tool call acts on: the first of [`SUBJECT_FIELDS`] its input
+/// has, else the input as JSON.
+fn subject_of(input: &Value) -> String {
+    SUBJECT_FIELDS
+        .iter()
+        .find_map(|field| input[*field].as_str().filter(|value| !value.is_empty()))
+        .map_or_else(|| input.to_string(), str::to_owned)
 }
 
 /// The text blocks of an `assistant` message, joined.
@@ -481,7 +592,8 @@ impl Run {
     }
 
     /// The next thing `claude` did; `None` once it has exited (its stdout
-    /// closed). Answers its tool approvals (with a denial) on the way.
+    /// closed). Refuses on the way what it asks that oneiric cannot
+    /// answer (questions, hooks).
     pub async fn next_event(&mut self) -> Option<RunEvent> {
         loop {
             if let Some(event) = self.events.pop_front() {
@@ -496,6 +608,16 @@ impl Run {
             }
             self.events.extend(events);
         }
+    }
+
+    /// Give the user's answer to held request `request_id`. `Ok(false)`
+    /// if it is not held (it was answered, withdrawn, or its turn ended).
+    pub fn answer(&mut self, request_id: &str, answer: ApprovalAnswer) -> Result<bool, Closed> {
+        let Some(Reply::Answer { request_id, answer }) = self.tracker.answer(request_id, answer)
+        else {
+            return Ok(false);
+        };
+        self.session.respond(&request_id, answer).map(|()| true)
     }
 
     /// Whether `claude` is in a turn.
@@ -571,7 +693,7 @@ mod tests {
 
     use super::*;
     use crate::message;
-    use crate::replay::{self, Step};
+    use crate::replay::{self, Report, Step};
 
     const VERSION: &str = "2.1.352";
 
@@ -582,7 +704,7 @@ mod tests {
             .into_iter()
             .filter_map(|step| match step {
                 Step::Out(line) => Some(message::decode(&line)),
-                Step::In(_) => None,
+                _ => None,
             })
             .collect()
     }
@@ -689,23 +811,155 @@ mod tests {
         );
     }
 
+    /// The messages of a recording up to and including its first
+    /// `can_use_tool` request, and the rest.
+    fn split_at_approval(messages: &[Message]) -> (&[Message], &[Message]) {
+        let at = messages
+            .iter()
+            .position(
+                |m| matches!(m, Message::ControlRequest(r) if r.subtype() == Some("can_use_tool")),
+            )
+            .unwrap();
+        messages.split_at(at + 1)
+    }
+
+    const WRITE_REQUEST: &str = "00000000-0000-0000-0000-000000000032";
+
     #[test]
-    fn a_tool_approval_is_denied_and_reported_and_the_turn_goes_on() {
-        let (events, replies) = track(&mut Tracker::default(), &outs(VERSION, "tool-denied", 0));
+    fn a_tool_approval_is_reported_and_held_until_it_is_answered() {
+        let messages = outs(VERSION, "tool-allowed", 0);
+        let (asking, rest) = split_at_approval(&messages);
+        let mut tracker = Tracker::default();
+        let (events, replies) = track(&mut tracker, asking);
+        assert_eq!(replies, []);
         assert_eq!(
-            replies,
-            [Reply::Answer {
+            events.last(),
+            Some(&RunEvent::ApprovalRequested(ToolApproval {
+                request_id: WRITE_REQUEST.into(),
+                tool: "Write".into(),
+                subject: "<project>\\hello.txt".into(),
+                description: Some("hello.txt".into()),
+            }))
+        );
+        assert_eq!(
+            tracker.answer(WRITE_REQUEST, ApprovalAnswer::Allow),
+            Some(Reply::Answer {
+                request_id: WRITE_REQUEST.into(),
+                answer: Ok(json!({"behavior": "allow", "updatedInput":
+                    {"file_path": "<project>\\hello.txt", "content": "hi"}})),
+            })
+        );
+        // Answered once only.
+        assert_eq!(tracker.answer(WRITE_REQUEST, ApprovalAnswer::Deny), None);
+        let (events, _) = track(&mut tracker, rest);
+        assert_eq!(ended(&events)[0].outcome, Outcome::Completed);
+    }
+
+    #[test]
+    fn a_denial_tells_claude_the_user_declined() {
+        let messages = outs(VERSION, "tool-denied", 0);
+        let (asking, _) = split_at_approval(&messages);
+        let mut tracker = Tracker::default();
+        track(&mut tracker, asking);
+        assert_eq!(
+            tracker.answer("00000000-0000-0000-0000-000000000037", ApprovalAnswer::Deny),
+            Some(Reply::Answer {
                 request_id: "00000000-0000-0000-0000-000000000037".into(),
-                answer: Ok(json!({"behavior": "deny", "message": APPROVALS_NOT_BUILT})),
+                answer: Ok(json!({"behavior": "deny", "message": DENIED_MESSAGE})),
+            })
+        );
+    }
+
+    #[test]
+    fn a_commands_approval_shows_the_command_and_what_claude_says_it_does() {
+        let (events, _) = track(&mut Tracker::default(), &outs(VERSION, "plan-mode", 0));
+        let bash = events
+            .iter()
+            .find_map(|e| match e {
+                RunEvent::ApprovalRequested(approval) if approval.tool == "Bash" => Some(approval),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            bash.subject,
+            "cd \"<project>\" && cargo test 2>&1 | tail -n 30"
+        );
+        assert_eq!(
+            bash.description.as_deref(),
+            Some("Run cargo test in project directory")
+        );
+    }
+
+    #[test]
+    fn a_tool_without_a_known_subject_shows_its_input() {
+        assert_eq!(subject_of(&json!({"command": "ls"})), "ls");
+        assert_eq!(
+            subject_of(&json!({"url": "https://example.com"})),
+            "https://example.com"
+        );
+        assert_eq!(subject_of(&json!({"a": 1})), r#"{"a":1}"#);
+        // An empty field says nothing: the input instead (one key, so the
+        // order of keys does not depend on serde_json's features).
+        assert_eq!(subject_of(&json!({"command": ""})), r#"{"command":""}"#);
+    }
+
+    #[test]
+    fn a_question_is_declined_at_once_until_oneiric_can_show_it() {
+        let (events, replies) = track(
+            &mut Tracker::default(),
+            &outs(VERSION, "ask-user-question", 0),
+        );
+        assert!(matches!(
+            &replies[..],
+            [Reply::Answer { answer: Ok(answer), .. }]
+                if *answer == json!({"behavior": "deny", "message": QUESTIONS_NOT_BUILT})
+        ));
+        assert!(events.contains(&RunEvent::ToolDenied {
+            tool: "AskUserQuestion".into(),
+            reason: QUESTIONS_NOT_BUILT.into(),
+        }));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, RunEvent::ApprovalRequested(_)))
+        );
+    }
+
+    #[test]
+    fn a_withdrawn_request_is_reported_once_and_no_longer_answered() {
+        let mut tracker = Tracker::default();
+        let lines = [
+            json!({"type": "system", "subtype": "session_state_changed", "state": "running"}),
+            json!({"type": "control_request", "request_id": "r1", "request": {
+                "subtype": "can_use_tool", "tool_name": "Bash",
+                "input": {"command": "rm -rf build"}, "tool_use_id": "t1"}}),
+            json!({"type": "control_cancel_request", "request_id": "r1"}),
+            json!({"type": "control_cancel_request", "request_id": "r1"}),
+        ];
+        let messages: Vec<_> = lines
+            .iter()
+            .map(|l| message::decode(&l.to_string()))
+            .collect();
+        let (events, _) = track(&mut tracker, &messages);
+        let withdrawn: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, RunEvent::ApprovalWithdrawn { .. }))
+            .collect();
+        assert_eq!(
+            withdrawn,
+            [&RunEvent::ApprovalWithdrawn {
+                request_id: "r1".into()
             }]
         );
-        assert!(events.contains(&RunEvent::ToolDenied {
-            tool: "Edit".into(),
-            reason: APPROVALS_NOT_BUILT.into(),
-        }));
-        let ends = ended(&events);
-        assert_eq!(ends[0].outcome, Outcome::Completed);
-        assert_eq!(ends[0].reply.as_deref(), Some("denied"));
+        assert_eq!(tracker.answer("r1", ApprovalAnswer::Allow), None);
+    }
+
+    #[test]
+    fn requests_still_held_when_the_turn_ends_are_dropped() {
+        let mut tracker = Tracker::default();
+        let (events, _) = track(&mut tracker, &outs(VERSION, "tool-allowed", 0));
+        assert!(!ended(&events).is_empty());
+        assert_eq!(tracker.answer(WRITE_REQUEST, ApprovalAnswer::Allow), None);
     }
 
     #[test]
@@ -933,18 +1187,9 @@ mod tests {
         assert_eq!(report.unreached, 0);
     }
 
-    #[tokio::test]
-    async fn a_run_answers_an_approval_with_a_denial_on_the_pipe() {
-        let mut steps = with_permission_mode(replay::load(VERSION, "tool-denied", 0));
-        // The recorder declined with words of its own.
-        for step in &mut steps {
-            if let Step::In(line) = step
-                && line["response"]["response"]["behavior"] == "deny"
-            {
-                line["response"]["response"]["message"] = json!(APPROVALS_NOT_BUILT);
-            }
-        }
-        let prompt = steps
+    /// The prompt a recording's host wrote.
+    fn prompt_of(steps: &[Step]) -> String {
+        steps
             .iter()
             .find_map(|step| match step {
                 Step::In(line) if line["type"] == "user" => {
@@ -952,18 +1197,53 @@ mod tests {
                 }
                 _ => None,
             })
-            .unwrap();
+            .unwrap()
+    }
+
+    /// Run a recording that asks one approval, answering it with `answer`
+    /// as soon as it is asked; the events until idle.
+    async fn answering(steps: Vec<Step>, answer: ApprovalAnswer) -> (Vec<RunEvent>, Report) {
+        let prompt = prompt_of(&steps);
         let (transport, player) = replay::play(steps);
         let mut run = Run::begin(Session::over(transport)).await.unwrap();
         run.send(&prompt).unwrap();
-        let events = until_idle(&mut run).await;
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, RunEvent::ToolDenied { tool, .. } if tool == "Edit"))
-        );
+        let mut events = Vec::new();
+        while let Some(event) = run.next_event().await {
+            if let RunEvent::ApprovalRequested(approval) = &event {
+                assert!(run.answer(&approval.request_id, answer).unwrap());
+            }
+            let idle = event == RunEvent::Idle;
+            events.push(event);
+            if idle {
+                break;
+            }
+        }
         run.shutdown().await;
-        let report = player.await.unwrap();
+        (events, player.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_run_writes_an_allowed_approval_as_claude_expects_it() {
+        let steps = with_permission_mode(replay::load(VERSION, "tool-allowed", 0));
+        let (events, report) = answering(steps, ApprovalAnswer::Allow).await;
+        assert_eq!(ended(&events)[0].reply.as_deref(), Some("done"));
+        assert_eq!(report.mismatch, None);
+        assert_eq!(report.unreached, 0);
+    }
+
+    #[tokio::test]
+    async fn a_run_writes_a_denied_approval_as_claude_expects_it() {
+        let mut steps = with_permission_mode(replay::load(VERSION, "tool-denied", 0));
+        // The recorder declined with words of its own.
+        for step in &mut steps {
+            if let Step::In(line) = step
+                && line["response"]["response"]["behavior"] == "deny"
+            {
+                line["response"]["response"]["message"] = json!(DENIED_MESSAGE);
+            }
+        }
+        let (events, report) = answering(steps, ApprovalAnswer::Deny).await;
+        assert_eq!(ended(&events)[0].reply.as_deref(), Some("denied"));
         assert_eq!(report.mismatch, None);
         assert_eq!(report.unreached, 0);
     }
