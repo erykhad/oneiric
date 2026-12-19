@@ -25,7 +25,9 @@
 //!             conversation-approval, conversation-denied, conversation-queue,
 //!             conversation-limit-wait, conversation-limited, conversation-error,
 //!             conversation-retried, conversation-interrupted, conversation-background,
-//!             conversation-offline
+//!             conversation-offline, conversation-ask-single, conversation-ask-multi,
+//!             conversation-ask-answered, conversation-plan,
+//!             conversation-plan-approved, conversation-plan-feedback
 //! ```
 //!
 //! The `conversation-*` components are the selected thread's conversation
@@ -85,7 +87,9 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           conversation-denied, conversation-queue, conversation-limit-wait, \
                           conversation-limited, conversation-error, conversation-retried, \
                           conversation-interrupted, \
-                          conversation-background, conversation-offline";
+                          conversation-background, conversation-offline, conversation-ask-single, \
+                          conversation-ask-multi, conversation-ask-answered, conversation-plan, \
+                          conversation-plan-approved, conversation-plan-feedback";
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;

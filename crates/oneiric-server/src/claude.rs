@@ -1045,7 +1045,10 @@ fn request_kind(kind: AskKind) -> RequestKind {
                     options: question
                         .options
                         .into_iter()
-                        .map(|(label, description)| QuestionOption { label, description })
+                        .map(|option| QuestionOption {
+                            label: option.label,
+                            description: option.description,
+                        })
                         .collect(),
                     multi_select: question.multi_select,
                 })

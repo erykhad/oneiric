@@ -26,6 +26,10 @@ pub const SEND_ANSWERS_LABEL: &str = "Send answers";
 pub const KEEP_PLANNING_LABEL: &str = "Keep planning";
 pub const APPROVE_ASKING_LABEL: &str = "Approve, ask before edits";
 pub const APPROVE_EDITS_LABEL: &str = "Approve, auto-accept edits";
+/// What an answered plan's card says.
+pub const PLAN_APPROVED_LABEL: &str = "Plan approved";
+pub const PLAN_SENT_BACK_LABEL: &str = "Plan sent back";
+pub const PLAN_NOT_REVIEWED_LABEL: &str = "Plan not reviewed";
 
 /// Where the user is in answering one request's questions: the question
 /// shown, and the answers given to those before it (and to later ones,
@@ -69,11 +73,17 @@ impl AskProgress {
     }
 
     /// Go on from the question shown, with `typed` as its answer in the
-    /// user's words (nothing typed keeps none). Returns every answer once
-    /// the last question has one, for sending.
-    pub fn next(&mut self, count: usize, typed: &str) -> Option<Vec<WireAnswer>> {
+    /// user's words (nothing typed keeps none): added to the options
+    /// ticked (`multi`), or in place of the one chosen ("type another
+    /// answer"). Returns every answer once the last question has one, for
+    /// sending.
+    pub fn next(&mut self, count: usize, multi: bool, typed: &str) -> Option<Vec<WireAnswer>> {
         let typed = typed.trim();
-        self.current_mut().other = (!typed.is_empty()).then(|| typed.to_owned());
+        let answer = self.current_mut();
+        answer.other = (!typed.is_empty()).then(|| typed.to_owned());
+        if !multi && answer.other.is_some() {
+            answer.chosen.clear();
+        }
         self.advance(count)
     }
 
@@ -404,7 +414,7 @@ mod tests {
         assert!(!card.back && !card.last);
         progress.choose(&questions[0], "In memory");
         progress.choose(&questions[0], "Redis");
-        assert_eq!(progress.next(2, "  "), None);
+        assert_eq!(progress.next(2, false, "  "), None);
         let card = AskCard::new("q", &questions, &progress, false).unwrap();
         assert_eq!(
             card.progress.as_deref(),
@@ -425,7 +435,7 @@ mod tests {
         assert_eq!(chosen, [(1, true), (2, true), (3, false)]);
         assert!(card.waiting);
         assert_eq!(
-            progress.next(2, "and /api/files"),
+            progress.next(2, true, "and /api/files"),
             Some(vec![
                 WireAnswer {
                     chosen: vec!["Redis".into()],
@@ -446,7 +456,12 @@ mod tests {
         let questions = questions();
         let mut progress = AskProgress::default();
         assert_eq!(progress.back(), None);
-        assert_eq!(progress.next(2, "SQLite"), None);
+        assert_eq!(progress.next(2, false, "SQLite"), None);
+        assert_eq!(progress.back(), Some("SQLite".into()));
+        // Words typed for one choice are another answer, in its place.
+        progress.choose(&questions[0], "Redis");
+        assert_eq!(progress.next(2, false, "SQLite"), None);
+        assert_eq!(progress.answers[0].chosen, Vec::<String>::new());
         assert_eq!(progress.back(), Some("SQLite".into()));
         assert_eq!(progress.index, 0);
         assert_eq!(progress.skip(2), None);

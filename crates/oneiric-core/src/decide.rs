@@ -354,7 +354,7 @@ pub fn decide(
                 .iter()
                 .find(|pending| pending.request.request_id == *request_id)
                 .ok_or_else(unknown)?;
-            let decision = fitting(&pending.request, decision)?;
+            let decision = fit_answer(&pending.request, decision)?;
             let mut events = vec![Event::ApprovalResolved {
                 thread_id: *thread_id,
                 turn: current.turn,
@@ -822,7 +822,7 @@ fn existing_thread(state: &State, id: ThreadId) -> Result<&Thread, DecideError> 
 /// from the options it offers (at most one for a single choice), or a
 /// deny; for a plan, accepted, sent back (feedback with nothing in it is
 /// none) or denied.
-fn fitting(
+fn fit_answer(
     request: &ApprovalRequest,
     decision: &ApprovalDecision,
 ) -> Result<ApprovalDecision, DecideError> {
@@ -856,6 +856,11 @@ fn fitting(
                 }
                 if !question.multi_select && answer.chosen.len() > 1 {
                     return Err(invalid("a question with one choice got several"));
+                }
+                if (1..answer.chosen.len())
+                    .any(|at| answer.chosen[..at].contains(&answer.chosen[at]))
+                {
+                    return Err(invalid("an answer chose the same option twice"));
                 }
                 fitted.push(crate::Answer {
                     chosen: answer.chosen.clone(),
@@ -3432,6 +3437,12 @@ mod tests {
         }));
         assert!(invalid(crate::ApprovalDecision::Answer {
             answers: vec![answer(&["Redis", "In memory"], None), answer(&[], None)]
+        }));
+        assert!(invalid(crate::ApprovalDecision::Answer {
+            answers: vec![
+                answer(&[], None),
+                answer(&["/api/export", "/api/export"], None)
+            ]
         }));
         assert!(invalid(crate::ApprovalDecision::Allow));
         assert!(invalid(crate::ApprovalDecision::ApprovePlan {

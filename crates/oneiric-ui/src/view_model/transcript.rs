@@ -386,11 +386,17 @@ impl TranscriptModel {
     /// as its answer in the user's words; every answer, once the last
     /// question has one.
     pub fn ask_next(&mut self, request_id: &str, typed: &str) -> Option<Vec<WireAnswer>> {
-        let count = self.questions(request_id)?.len();
+        let index = self
+            .asks
+            .get(request_id)
+            .map_or(0, |progress| progress.index);
+        let questions = self.questions(request_id)?;
+        let count = questions.len();
+        let multi = questions.get(index).is_some_and(|q| q.multi_select);
         self.asks
             .entry(request_id.to_owned())
             .or_default()
-            .next(count, typed)
+            .next(count, multi, typed)
     }
 
     /// Skip the question request `request_id` shows; every answer, once

@@ -242,9 +242,15 @@ pub enum AskKind {
 pub struct AskedQuestion {
     pub header: String,
     pub question: String,
-    /// Each option's label and description.
-    pub options: Vec<(String, String)>,
+    pub options: Vec<AskedOption>,
     pub multi_select: bool,
+}
+
+/// An option one of `AskUserQuestion`'s questions offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedOption {
+    pub label: String,
+    pub description: String,
 }
 
 /// The user's answer to one question: the options chosen (by label) and
@@ -668,10 +674,13 @@ fn ask_kind(request: &Value) -> Option<AskKind> {
                             .as_array()?
                             .iter()
                             .map(|o| {
-                                Some((
-                                    o["label"].as_str()?.to_owned(),
-                                    o["description"].as_str().unwrap_or_default().to_owned(),
-                                ))
+                                Some(AskedOption {
+                                    label: o["label"].as_str()?.to_owned(),
+                                    description: o["description"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                })
                             })
                             .collect::<Option<_>>()?,
                         multi_select: q["multiSelect"].as_bool().unwrap_or(false),
@@ -1338,7 +1347,7 @@ mod tests {
             questions[0]
                 .options
                 .iter()
-                .map(|(label, _)| label.as_str())
+                .map(|option| option.label.as_str())
                 .collect::<Vec<_>>(),
             ["Rust", "Go"]
         );

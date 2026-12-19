@@ -17,7 +17,8 @@ use crate::theme::{
 use crate::view_model::Tone;
 use crate::view_model::cards::{
     APPROVE_ASKING_LABEL, APPROVE_EDITS_LABEL, AnsweredCard, AskCard, BACK_LABEL, CONTINUE_LABEL,
-    KEEP_PLANNING_LABEL, PlanCard, PlanState, SEND_ANSWERS_LABEL, SKIP_LABEL,
+    KEEP_PLANNING_LABEL, PLAN_APPROVED_LABEL, PLAN_NOT_REVIEWED_LABEL, PLAN_SENT_BACK_LABEL,
+    PlanCard, PlanState, SEND_ANSWERS_LABEL, SKIP_LABEL,
 };
 use crate::view_model::transcript::Key;
 use oneiric_protocol::{WireApprovalDecision, WirePlanMode};
@@ -327,7 +328,7 @@ impl WorkspaceView {
             PlanState::Approved { mode } => {
                 head = head
                     .child(icon(CHECK_ICON, colors.tone(Tone::Success)))
-                    .child(title("Plan approved".to_owned(), false))
+                    .child(title(PLAN_APPROVED_LABEL.to_owned(), false))
                     .child(meta(mode))
                     .child(div().flex_1())
                     .child(toggle(card.open, cx));
@@ -335,7 +336,7 @@ impl WorkspaceView {
             PlanState::SentBack { feedback: said } => {
                 head = head
                     .child(icon(UNDO_ICON, colors.color(Color::Muted)))
-                    .child(title("Plan sent back".to_owned(), true))
+                    .child(title(PLAN_SENT_BACK_LABEL.to_owned(), true))
                     .child(div().flex_1())
                     .child(toggle(card.open, cx));
                 feedback = said.clone();
@@ -343,7 +344,7 @@ impl WorkspaceView {
             PlanState::NotReviewed => {
                 head = head
                     .child(icon(MINUS_ICON, colors.color(Color::Placeholder)))
-                    .child(title("Plan not reviewed".to_owned(), true))
+                    .child(title(PLAN_NOT_REVIEWED_LABEL.to_owned(), true))
                     .child(meta("The turn ended first"))
                     .child(div().flex_1())
                     .child(toggle(card.open, cx));
@@ -401,9 +402,13 @@ impl WorkspaceView {
                 .child(
                     button(selector::keep_planning(&request_id), KEEP_PLANNING_LABEL)
                         .subtle()
-                        .on_click(answer(WireApprovalDecision::KeepPlanning {
-                            feedback: None,
-                        })),
+                        .on_click({
+                            // What is typed in the composer goes with it.
+                            let request_id = request_id.clone();
+                            cx.listener(move |this, _, window, cx| {
+                                this.keep_planning(&request_id, window, cx);
+                            })
+                        }),
                 )
                 .child(
                     button(
@@ -472,6 +477,21 @@ impl WorkspaceView {
         let submitted = self.model.submit_ask_next(request_id, &typed);
         self.set_message_text("", window, cx);
         self.emit_submitted(submitted, cx);
+    }
+
+    /// Keep planning: what the composer holds goes back with the plan, and
+    /// Claude plans on with it; with nothing typed, the turn stops.
+    fn keep_planning(&mut self, request_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.message_text(cx);
+        let feedback = Some(typed.trim().to_owned()).filter(|t| !t.is_empty());
+        if let Some((id, command)) = self
+            .model
+            .submit_approval(request_id, WireApprovalDecision::KeepPlanning { feedback })
+        {
+            self.set_message_text("", window, cx);
+            cx.emit(super::WorkspaceEvent::Submit { id, command });
+        }
+        cx.notify();
     }
 
     /// Back: the question before, with what was typed for it back in the
