@@ -23,8 +23,10 @@
   stopped or died while it ran), usage-limited (a plan's limit stopped it)
   or failed (the provider reported an error, could not start, or exited).
 - **Thread status**: what a thread is doing, from its current turn: idle,
-  running, or waiting for a usage limit (a turn the provider holds until
-  the plan's limit resets, then goes on with).
+  running, waiting for a usage limit (a turn the provider holds until
+  the plan's limit resets, then goes on with), or needing approval (an
+  approval waits for the user's answer; it outranks waiting for a usage
+  limit, which ends by itself).
 - **Provider**: a coding agent backend (Claude Code, Codex, an ACP agent).
 - **Adapter**: code that maps one provider's protocol onto canonical provider events.
 - **Capability**: something a provider can really do (interrupt, approvals,
@@ -36,10 +38,15 @@
   root, or the user's home folder for a thread in no project.
 - **Pending request**: something a provider asked during a turn that waits
   for the user's answer: an approval, a question, or a plan to accept. It
-  ends when answered, withdrawn by the provider, or when its provider
-  process exits.
+  ends when answered, withdrawn by the provider, or when its turn ends
+  (the provider finished, failed or exited, or the daemon stopped), which
+  cancels it.
 - **Approval**: a pending request to allow one tool call (an edit, a
-  command), answered allow or deny.
+  command), answered allow (this once) or deny. The thread's row lists
+  each with the tool, what it acts on (its subject: a command, a file)
+  and what the provider says it does; the desktop shows each as a card
+  over the composer. Questions and plans to accept are not shown yet:
+  the adapter declines them at once.
 - **Permission mode**: a thread's rule for which tool calls need an
   approval. New threads start supervised (edits and commands that are not
   read-only ask); each provider declares the modes it has.

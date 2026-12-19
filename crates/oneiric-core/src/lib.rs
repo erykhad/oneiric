@@ -18,8 +18,12 @@
 //! A thread runs turns on its provider one at a time: a message starts
 //! one, with an [`Effect::RunTurn`], and what the provider's executor finds
 //! out while it runs comes back as commands that move the thread's status
-//! ([`ThreadStatus`]) and end the turn ([`TurnOutcome`]).
+//! ([`ThreadStatus`]) and end the turn ([`TurnOutcome`]). A provider may
+//! ask, mid-turn, to run a tool call: the request waits as a
+//! [`PendingApproval`] until the user answers it ([`ApprovalDecision`]),
+//! and an [`Effect::AnswerApproval`] takes the answer to the provider.
 
+mod approval;
 mod command;
 mod decide;
 mod effect;
@@ -29,6 +33,7 @@ mod root;
 mod state;
 mod turn;
 
+pub use approval::{ApprovalDecision, ApprovalOutcome, ApprovalRequest, PendingApproval};
 pub use command::Command;
 pub use decide::{DecideContext, DecideError, Decision, decide};
 pub use effect::Effect;

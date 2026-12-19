@@ -36,6 +36,8 @@
 //! - [`EmptyState`]: an empty panel's muted line and next step, as Zed's.
 //! - [`PlaceholderRow`]: a list row that says the list part is empty.
 //! - [`ActionButton`]: a filled button with a label, an icon and keys.
+//! - [`Approval`]: the card that asks whether the agent may run a tool
+//!   call, with Deny and Allow (in `approval`, with its gallery sheet).
 //! - [`Logo`]: Oneiric's mark, a full moon with a crescent cut out of it
 //!   (the canvas's "Oneiric logo" artboard).
 //! - [`MenuTrigger`]: a button that opens a menu: a title-bar menu's name,
@@ -63,7 +65,9 @@ use crate::theme::{
 };
 use crate::view_model::{AgentKind, Tone};
 
+pub mod approval;
 pub mod usage;
+pub use approval::Approval;
 pub use usage::UsageIndicator;
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -1437,6 +1441,7 @@ pub struct ActionButton {
     keys: Option<SharedString>,
     size: ControlSize,
     full_width: bool,
+    disabled: bool,
     on_click: Option<ClickHandler>,
 }
 
@@ -1450,8 +1455,16 @@ impl ActionButton {
             keys: None,
             size: ControlSize::Control,
             full_width: false,
+            disabled: false,
             on_click: None,
         }
+    }
+
+    /// Its label dimmed, as a disabled [`IconButton`]'s icon is, taking no
+    /// clicks.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
     }
 
     /// Nothing behind it until the pointer is over it.
@@ -1502,7 +1515,8 @@ impl RenderOnce for ActionButton {
                 colors.text_strong,
             )
         };
-        let handler = self.on_click;
+        let handler = self.on_click.filter(|_| !self.disabled);
+        let disabled = self.disabled;
         div()
             .id(ElementId::Name(self.tag.selector.clone()))
             .flex_none()
@@ -1519,8 +1533,12 @@ impl RenderOnce for ActionButton {
             .when_some(fill, |button, fill| button.bg(fill))
             .text_color(text)
             .typography(TextSize::Meta, cx)
-            .cursor_pointer()
-            .hover(move |style| style.bg(hover))
+            .when(disabled, |button| {
+                button.text_color(colors.color(Color::Disabled))
+            })
+            .when(!disabled, |button| {
+                button.cursor_pointer().hover(move |style| style.bg(hover))
+            })
             .on_click(move |event, window, cx| {
                 if let Some(handler) = &handler {
                     handler(event, window, cx);

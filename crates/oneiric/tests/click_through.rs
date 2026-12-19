@@ -42,6 +42,7 @@ fn clicking_new_thread_creates_the_thread_in_the_daemon(cx: &mut TestAppContext)
             created_at_ms: 1_000,
             archived_at_ms: None,
             status: Default::default(),
+            approvals: Vec::new(),
         }]
     );
 }

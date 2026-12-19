@@ -3,7 +3,7 @@
 //! runs them after the commit, and whatever they find out comes back as a
 //! [`Command`], decided like any other.
 
-use crate::{Command, ThreadId, WorkingFolder};
+use crate::{ApprovalDecision, Command, ThreadId, WorkingFolder};
 
 /// A side effect a decision asks for, committed with its events so it
 /// exists if and only if they do, and run after the commit.
@@ -24,6 +24,17 @@ pub enum Effect {
         folder: WorkingFolder,
         resume: Option<String>,
     },
+    /// Give the thread's provider process the user's answer to its
+    /// approval `request_id`, asked during turn `turn`. The executor routes
+    /// it to the process that asked (as it routes a later turn's
+    /// message), which has held the request since; if that process is
+    /// gone, so is the request, and there is nothing to answer.
+    AnswerApproval {
+        thread_id: ThreadId,
+        turn: u64,
+        request_id: String,
+        decision: ApprovalDecision,
+    },
 }
 
 impl Effect {
@@ -38,6 +49,12 @@ impl Effect {
             // is gone, so the thread's running turn ends with it. It is
             // not run again: the next message reopens the session.
             Self::RunTurn { thread_id, .. } => Command::EndInterruptedTurn {
+                thread_id: *thread_id,
+            },
+            // An answer that never reached the provider leaves it waiting
+            // for one: after a restart the process is gone anyway, and if
+            // the executor failed to deliver it, the turn cannot go on.
+            Self::AnswerApproval { thread_id, .. } => Command::EndInterruptedTurn {
                 thread_id: *thread_id,
             },
         }
@@ -59,6 +76,22 @@ mod tests {
         };
         assert_eq!(
             run.interrupted(),
+            Command::EndInterruptedTurn {
+                thread_id: ThreadId::new(2),
+            }
+        );
+    }
+
+    #[test]
+    fn an_answer_that_never_arrived_ends_the_turn_waiting_for_it() {
+        let answer = Effect::AnswerApproval {
+            thread_id: ThreadId::new(2),
+            turn: 1,
+            request_id: "r".into(),
+            decision: ApprovalDecision::Allow,
+        };
+        assert_eq!(
+            answer.interrupted(),
             Command::EndInterruptedTurn {
                 thread_id: ThreadId::new(2),
             }
