@@ -27,7 +27,8 @@
 //!             conversation-retried, conversation-interrupted, conversation-background,
 //!             conversation-offline, conversation-ask-single, conversation-ask-multi,
 //!             conversation-ask-answered, conversation-plan,
-//!             conversation-plan-approved, conversation-plan-feedback, conversation-jump,
+//!             conversation-plan-approved, conversation-plan-feedback, conversation-always-edit,
+//!             conversation-always-allowed, conversation-jump,
 //!             subagents-list, subagent-open, subagent-running, subagents-empty
 //! ```
 //!
@@ -93,7 +94,8 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           conversation-interrupted, \
                           conversation-background, conversation-offline, conversation-ask-single, \
                           conversation-ask-multi, conversation-ask-answered, conversation-plan, \
-                          conversation-plan-approved, conversation-plan-feedback, conversation-jump, \
+                          conversation-plan-approved, conversation-plan-feedback, \
+                          conversation-always-edit, conversation-always-allowed, conversation-jump, \
                           subagents-list, subagent-open, subagent-running, subagents-empty";
 
 /// A stateless preview function (`preview` in a component's module).
@@ -480,6 +482,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
                 retry_turns: Vec::new(),
                 approvals: Vec::new(),
                 auto_resume: None,
+                permission_mode: None,
             });
             Some((model, ""))
         }

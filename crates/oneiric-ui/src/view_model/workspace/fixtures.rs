@@ -35,6 +35,7 @@ impl WorkspaceModel {
                 retry_turns: Vec::new(),
                 approvals: Vec::new(),
                 auto_resume: None,
+                permission_mode: None,
             })
             .collect();
         model.show_snapshot(&[], &threads);
@@ -66,6 +67,7 @@ impl WorkspaceModel {
             retry_turns: Vec::new(),
             approvals: Vec::new(),
             auto_resume: None,
+            permission_mode: None,
         };
         model.show_snapshot(
             &[
@@ -113,6 +115,7 @@ impl WorkspaceModel {
             retry_turns: Vec::new(),
             approvals: Vec::new(),
             auto_resume: None,
+            permission_mode: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(3),
@@ -126,6 +129,7 @@ impl WorkspaceModel {
             retry_turns: Vec::new(),
             approvals: Vec::new(),
             auto_resume: None,
+            permission_mode: None,
         });
         model.toggle_archived();
         model
@@ -154,6 +158,7 @@ impl WorkspaceModel {
             retry_turns: Vec::new(),
             approvals: Vec::new(),
             auto_resume: None,
+            permission_mode: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(3),
@@ -169,6 +174,7 @@ impl WorkspaceModel {
             retry_turns: Vec::new(),
             approvals: Vec::new(),
             auto_resume: None,
+            permission_mode: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(1),
@@ -182,6 +188,7 @@ impl WorkspaceModel {
             retry_turns: Vec::new(),
             approvals: Vec::new(),
             auto_resume: None,
+            permission_mode: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(4),
@@ -195,6 +202,7 @@ impl WorkspaceModel {
             retry_turns: Vec::new(),
             approvals: Vec::new(),
             auto_resume: None,
+            permission_mode: None,
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -221,11 +229,13 @@ impl WorkspaceModel {
                 tool_call: None,
                 kind: Default::default(),
                 requested_at_ms: now,
+                always: None,
             }],
             queue: Vec::new(),
             queue_paused: false,
             auto_resume: None,
             retry_turns: Vec::new(),
+            permission_mode: None,
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -269,6 +279,7 @@ impl WorkspaceModel {
             retry_turns: Vec::new(),
             approvals: Vec::new(),
             auto_resume: None,
+            permission_mode: None,
         });
         model
     }
@@ -284,7 +295,7 @@ fn fixture_machine() -> WireMachine {
 
 /// The conversation fixtures the gallery renders, one per scenario the
 /// design canvas's Conversation page draws.
-pub const CONVERSATION_FIXTURES: [&str; 21] = [
+pub const CONVERSATION_FIXTURES: [&str; 23] = [
     "conversation-empty",
     "conversation-history",
     "conversation-streaming",
@@ -306,6 +317,8 @@ pub const CONVERSATION_FIXTURES: [&str; 21] = [
     "conversation-plan",
     "conversation-plan-approved",
     "conversation-plan-feedback",
+    "conversation-always-edit",
+    "conversation-always-allowed",
 ];
 
 mod conversation {
@@ -516,6 +529,7 @@ mod conversation {
             tool_call: Some(format!("toolu_{request_id}")),
             kind,
             requested_at_ms: now,
+            always: None,
         }
     }
 
@@ -556,7 +570,7 @@ impl WorkspaceModel {
             WireApprovalOutcome, WireEntry, WireToolKind as Kind, WireToolStatus as Status,
             WireTurnOutcome as Outcome,
         };
-        use oneiric_protocol::{WireAnswer, WirePlanMode, WireRequestKind};
+        use oneiric_protocol::{WireAnswer, WirePermissionMode, WireRequestKind};
 
         let now = unix_now_ms();
         let ago = |minutes: u64| now.saturating_sub(minutes * MIN);
@@ -570,6 +584,7 @@ impl WorkspaceModel {
         let mut streaming = None;
         let mut offline = false;
         let mut retry_turns = Vec::new();
+        let mut permission_mode = None;
         // A question part-answered: the first chosen, the second ticked.
         let mut progress: Option<&str> = None;
         let failed = || Outcome::Failed {
@@ -731,6 +746,10 @@ impl WorkspaceModel {
                     tool_call: None,
                     kind: Default::default(),
                     requested_at_ms: now,
+                    // Board 12 names Claude's rule.
+                    always: Some(oneiric_protocol::WireAlwaysAllow::Rules {
+                        label: "pnpm add".into(),
+                    }),
                 });
                 vec![turn(
                     1,
@@ -755,6 +774,85 @@ impl WorkspaceModel {
                             request: Default::default(),
                             outcome: None,
                         },
+                    ],
+                )]
+            }
+            // Board 34: an edit, where Claude suggests accepting edits.
+            "conversation-always-edit" => {
+                status = WireThreadStatus::NeedsApproval;
+                approvals.push(WireApproval {
+                    request_id: "r1".into(),
+                    tool: "Edit".into(),
+                    subject: "src/server/middleware/rateLimit.ts".into(),
+                    description: Some("rateLimit.ts".into()),
+                    tool_call: None,
+                    kind: Default::default(),
+                    requested_at_ms: now,
+                    always: Some(oneiric_protocol::WireAlwaysAllow::AcceptEdits),
+                });
+                vec![turn(
+                    1,
+                    Some("Switch the limiter to Redis so the counts are shared."),
+                    now - 8_000,
+                    None,
+                    vec![
+                        tool(Kind::Read, "package.json", ok, None),
+                        tool(Kind::Read, "src/server/middleware/rateLimit.ts", ok, None),
+                        text("I'll swap the in-memory counter for a Redis one."),
+                        WireEntry::Approval {
+                            request_id: "r1".into(),
+                            tool: "Edit".into(),
+                            subject: "src/server/middleware/rateLimit.ts".into(),
+                            tool_call: None,
+                            request: Default::default(),
+                            outcome: None,
+                        },
+                    ],
+                )]
+            }
+            // Board 35: after Always allow, the answered calls say so, later
+            // ones go ahead, and the thread keeps accepting edits.
+            "conversation-always-allowed" => {
+                status = WireThreadStatus::Running;
+                permission_mode = Some(WirePermissionMode::AcceptEdits);
+                let allowed =
+                    |id: &str, tool: &str, subject: &str, call: &str| WireEntry::Approval {
+                        request_id: id.into(),
+                        tool: tool.into(),
+                        subject: subject.into(),
+                        tool_call: Some(call.into()),
+                        request: Default::default(),
+                        outcome: Some(WireApprovalOutcome::AllowedAlways),
+                    };
+                vec![turn(
+                    1,
+                    Some("Switch the limiter to Redis so the counts are shared."),
+                    now - 160_000,
+                    None,
+                    vec![
+                        tool(Kind::Read, "package.json", ok, None),
+                        allowed(
+                            "r1",
+                            "Edit",
+                            "src/server/middleware/rateLimit.ts",
+                            "toolu-edit-src/server/middleware/rateLimit.ts",
+                        ),
+                        edit(
+                            "src/server/middleware/rateLimit.ts",
+                            "const counts = new Map()",
+                            "const redis = new Redis(process.env.REDIS_URL)",
+                        ),
+                        allowed("r2", "Bash", "pnpm add ioredis", "toolu-pnpm add ioredis"),
+                        tool(Kind::Command, "pnpm add ioredis", ok, None),
+                        edit(
+                            "src/server/middleware/rateLimit.test.ts",
+                            "",
+                            "it('returns 429 on the 11th request', async () => {",
+                        ),
+                        tool(Kind::Command, "pnpm add -D @types/ioredis", ok, None),
+                        text(
+                            "Installed both, with nothing more to approve. Running the tests next.",
+                        ),
                     ],
                 )]
             }
@@ -1082,7 +1180,7 @@ impl WorkspaceModel {
                             "ExitPlanMode",
                             plan(PLAN),
                             Some(WireApprovalOutcome::PlanApproved {
-                                mode: WirePlanMode::AcceptEdits,
+                                mode: WirePermissionMode::AcceptEdits,
                             }),
                         ));
                         entries.push(edit(
@@ -1161,6 +1259,7 @@ impl WorkspaceModel {
             queue_paused: false,
             auto_resume: None,
             retry_turns,
+            permission_mode,
         });
         model.set_now(now);
         model.select_thread(thread_id);

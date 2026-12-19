@@ -136,3 +136,7 @@ None of them lists agents it cannot run as placeholders.
   idle) uses the setting; a later per-thread mode replaces that.
 - Neither setting changes the status check, so changing them starts no
   check.
+- A thread's own mode (2026-12-19, ADR 0013): a thread that approved a
+  plan in a mode, or always allowed edits, keeps that mode, and every
+  later start of its `claude` sets it instead of
+  `providers.claude.permissionMode`.

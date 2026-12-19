@@ -80,6 +80,7 @@ use gpui_component::input::{
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::popover::Popover;
 use gpui_component::resizable::{ResizableState, h_resizable, resizable_panel};
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{
     Icon, IconName, Sizable as _, VirtualListScrollHandle, WindowExt as _, v_virtual_list,
 };
@@ -394,6 +395,7 @@ pub(super) const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
 const ARCHIVE_ICON: &str = "icons/archive.svg";
 const TRASH_ICON: &str = "icons/trash-2.svg";
 const PENCIL_ICON: &str = "icons/pencil.svg";
+const SHIELD_ICON: &str = "icons/shield.svg";
 const CLOCK_ICON: &str = "icons/clock.svg";
 const FOLDER_PLUS_ICON: &str = "icons/folder-plus.svg";
 const PANEL_LEFT_ICON: &str = "icons/panel-left.svg";
@@ -1597,10 +1599,14 @@ impl WorkspaceView {
             .into_iter()
             .map(|card| {
                 let allow = card.request_id.clone();
+                let always = card.request_id.clone();
                 let deny = card.request_id.clone();
                 Approval::new(card)
                     .on_allow(cx.listener(move |this, _, _window, cx| {
                         this.answer_approval(&allow, WireApprovalDecision::Allow, cx);
+                    }))
+                    .on_always(cx.listener(move |this, _, _window, cx| {
+                        this.answer_approval(&always, WireApprovalDecision::AllowAlways, cx);
                     }))
                     .on_deny(cx.listener(move |this, _, _window, cx| {
                         this.answer_approval(&deny, WireApprovalDecision::Deny, cx);
@@ -1953,11 +1959,40 @@ impl WorkspaceView {
                     .typography(TextSize::Prose, cx)
                     .tagged(input_tag),
             );
+        // The thread's own permission mode, while it keeps one (board 35).
+        let mode = (kind == ComposerKind::Message)
+            .then(|| self.model.mode_chip())
+            .flatten()
+            .map(|chip| {
+                div()
+                    .id(selector::MODE_CHIP)
+                    .h(px(26.))
+                    .px_1p5()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.text)
+                    .child(
+                        Icon::empty()
+                            .path(SHIELD_ICON)
+                            .size(IconSize::XSmall.px())
+                            .text_color(colors.color(Color::Muted)),
+                    )
+                    .child(chip.label)
+                    .tooltip(move |window, cx| Tooltip::new(chip.tooltip).build(window, cx))
+                    .tagged(Tag::new(
+                        selector::MODE_CHIP,
+                        Role::Label,
+                        format!("Mode: {}", chip.label),
+                    ))
+            });
         let toolbar = div()
             .h(COMPOSER_TOOLBAR_HEIGHT)
             .px(COMPOSER_TOOLBAR_X)
             .flex()
             .items_center()
+            .children(mode)
             .child(div().flex_1())
             .child(send);
         let hint = div()

@@ -267,13 +267,14 @@ fn entry(entry: &Entry) -> WireEntry {
             request: super::request_kind(&request.kind),
             outcome: outcome.as_ref().map(|outcome| match outcome {
                 ApprovalOutcome::Allowed => WireApprovalOutcome::Allowed,
+                ApprovalOutcome::AllowedAlways => WireApprovalOutcome::AllowedAlways,
                 ApprovalOutcome::Denied => WireApprovalOutcome::Denied,
                 ApprovalOutcome::Cancelled => WireApprovalOutcome::Cancelled,
                 ApprovalOutcome::Answered { answers } => WireApprovalOutcome::Answered {
                     answers: super::wire_answers(answers),
                 },
                 ApprovalOutcome::PlanApproved { mode } => WireApprovalOutcome::PlanApproved {
-                    mode: super::wire_plan_mode(*mode),
+                    mode: super::wire_permission_mode(*mode),
                 },
                 ApprovalOutcome::PlanSentBack { feedback } => WireApprovalOutcome::PlanSentBack {
                     feedback: feedback.clone(),

@@ -10,7 +10,8 @@
 
 use oneiric_protocol::transcript::WireApprovalOutcome;
 use oneiric_protocol::{
-    WireAnswer, WireApproval, WireApprovalDecision, WirePlanMode, WireQuestion, WireRequestKind,
+    WireAnswer, WireApproval, WireApprovalDecision, WirePermissionMode, WireQuestion,
+    WireRequestKind,
 };
 
 /// What the composer says while a question waits for an answer.
@@ -285,8 +286,8 @@ impl PlanState {
             None => Self::Pending,
             Some(WireApprovalOutcome::PlanApproved { mode }) => Self::Approved {
                 mode: match mode {
-                    WirePlanMode::AcceptEdits => "auto-accept edits",
-                    WirePlanMode::Default => "ask before edits",
+                    WirePermissionMode::AcceptEdits => "auto-accept edits",
+                    WirePermissionMode::Default => "ask before edits",
                 },
             },
             Some(WireApprovalOutcome::PlanSentBack { feedback }) => Self::SentBack {
@@ -305,7 +306,7 @@ pub fn plan_answer(typed: &str) -> WireApprovalDecision {
     let typed = typed.trim();
     if typed.is_empty() {
         WireApprovalDecision::ApprovePlan {
-            mode: WirePlanMode::AcceptEdits,
+            mode: WirePermissionMode::AcceptEdits,
         }
     } else {
         WireApprovalDecision::KeepPlanning {
@@ -530,7 +531,7 @@ mod tests {
         assert_eq!(PlanState::of(None), PlanState::Pending);
         assert_eq!(
             PlanState::of(Some(&WireApprovalOutcome::PlanApproved {
-                mode: WirePlanMode::AcceptEdits
+                mode: WirePermissionMode::AcceptEdits
             })),
             PlanState::Approved {
                 mode: "auto-accept edits"

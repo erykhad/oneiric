@@ -36,11 +36,16 @@ expression: json_schema()
         "type": "object"
       },
       "WireApprovalDecision": {
-        "description": "The answer to an approval. Which ones fit depends on the request's\n`kind`: a tool call takes `allow` or `deny`; questions take `answer`\n(or `deny`); a plan takes `approve_plan` or `keep_planning` (or\n`deny`).",
+        "description": "The answer to an approval. Which ones fit depends on the request's\n`kind`: a tool call takes `allow` or `deny`, and `allow_always` when\nthe request offers it (`always`); questions take `answer`\n(or `deny`); a plan takes `approve_plan` or `keep_planning` (or\n`deny`).",
         "oneOf": [
           {
             "const": "allow",
             "description": "Run the tool call, this once.",
+            "type": "string"
+          },
+          {
+            "const": "allow_always",
+            "description": "Run the tool call, and grant what the request's `always` says, so\nthe same kind of call stops asking.",
             "type": "string"
           },
           {
@@ -79,7 +84,7 @@ expression: json_schema()
               "approve_plan": {
                 "properties": {
                   "mode": {
-                    "$ref": "#/$defs/WirePlanMode"
+                    "$ref": "#/$defs/WirePermissionMode"
                   }
                 },
                 "required": [
@@ -516,8 +521,8 @@ expression: json_schema()
           }
         ]
       },
-      "WirePlanMode": {
-        "description": "The permission mode an accepted plan leaves plan mode in.",
+      "WirePermissionMode": {
+        "description": "A permission mode a thread is switched to from oneiric: the one an\naccepted plan leaves plan mode in, or accepting edits from \"always\nallow\".",
         "oneOf": [
           {
             "const": "default",
@@ -996,6 +1001,41 @@ expression: json_schema()
         "minimum": 0,
         "type": "integer"
       },
+      "WireAlwaysAllow": {
+        "description": "What \"always allow\" grants for a request, as the agent suggests it.",
+        "oneOf": [
+          {
+            "description": "The thread accepts edits from now on: its `permission_mode`\nbecomes `accept_edits`.",
+            "properties": {
+              "grant": {
+                "const": "accept_edits",
+                "type": "string"
+              }
+            },
+            "required": [
+              "grant"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The agent keeps rules that allow calls like this one (Claude in\nthe project's `.claude/settings.local.json`); `label` words what\nthey cover (`cargo test`).",
+            "properties": {
+              "grant": {
+                "const": "rules",
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "grant",
+              "label"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WireAnswer": {
         "description": "The answer to one question: the options chosen, by label, and what the\nuser typed. Neither: the question was skipped.",
         "properties": {
@@ -1017,6 +1057,17 @@ expression: json_schema()
       "WireApproval": {
         "description": "A tool call the agent asks to run, waiting for the user's answer, in\nthe words to show.",
         "properties": {
+          "always": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireAlwaysAllow"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What `allow_always` would grant; left out when the request offers\nnothing to always allow (the agent suggested nothing, or said not\nto)."
+          },
           "description": {
             "description": "What the agent says the call does, if it says.",
             "type": [
@@ -1072,6 +1123,11 @@ expression: json_schema()
             "type": "string"
           },
           {
+            "const": "allowed_always",
+            "description": "Allowed, with what the request's `always` granted.",
+            "type": "string"
+          },
+          {
             "const": "cancelled",
             "description": "Nobody answered it: the agent withdrew it, or the turn ended first.",
             "type": "string"
@@ -1107,7 +1163,7 @@ expression: json_schema()
               "plan_approved": {
                 "properties": {
                   "mode": {
-                    "$ref": "#/$defs/WirePlanMode"
+                    "$ref": "#/$defs/WirePermissionMode"
                   }
                 },
                 "required": [
@@ -1469,8 +1525,8 @@ expression: json_schema()
         ],
         "type": "object"
       },
-      "WirePlanMode": {
-        "description": "The permission mode an accepted plan leaves plan mode in.",
+      "WirePermissionMode": {
+        "description": "A permission mode a thread is switched to from oneiric: the one an\naccepted plan leaves plan mode in, or accepting edits from \"always\nallow\".",
         "oneOf": [
           {
             "const": "default",
@@ -2045,6 +2101,17 @@ expression: json_schema()
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "permission_mode": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WirePermissionMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The permission mode the thread keeps as its own, which each start\nof its agent sets: an accepted plan's, or accepting edits from\n\"always allow\". Left out while it starts in the user's setting's\n(`providers.claude.permissionMode`)."
           },
           "project_id": {
             "anyOf": [

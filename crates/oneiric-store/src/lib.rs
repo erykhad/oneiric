@@ -48,8 +48,12 @@ pub use file::{footprint, remove, restore, snapshot};
 /// answers with data (`answered`, `plan_approved`, `plan_sent_back`;
 /// `answer`, `approve_plan`, `keep_planning` in the `answer_approval`
 /// effect), which a build at 10 cannot read; what was stored before reads
-/// as it did.
-pub const SCHEMA_VERSION: u32 = 11;
+/// as it did. 12 added "always allow" and a thread's own permission mode:
+/// requests with `always`, the `allowed_always` outcome and the
+/// `allow_always` decision, the `permission_mode_set` event and the turn
+/// effects' optional `permission_mode`, which a build at 11 cannot read
+/// (or would ignore); what was stored before reads as it did.
+pub const SCHEMA_VERSION: u32 = 12;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

@@ -102,7 +102,8 @@
   (the provider finished, failed or exited, or the daemon stopped), which
   cancels it.
 - **Approval**: a pending request to allow one tool call (an edit, a
-  command), answered allow (this once) or deny. The thread's row lists
+  command), answered allow (this once), deny, or always allow when the
+  provider offers it. The thread's row lists
   each with the tool, what it acts on (its subject: a command, a file)
   and what the provider says it does; the desktop shows each as a card
   over the composer. A request's kind says which answer it takes
@@ -118,11 +119,21 @@
   Approved, leaving plan mode in the permission mode chosen (supervised,
   or edits accepted), or sent back: with words, the provider plans on
   with them; without, its turn stops.
+- **Always allow**: an approval's answer that allows the call and grants
+  what the provider suggests, so the same kind of call stops asking
+  (ADR 0013): Claude's rule, which Claude saves in the project's
+  `.claude/settings.local.json` (`cargo test` commands), or accepting
+  edits, which becomes the thread's own permission mode. Offered only
+  when the provider suggests a grant oneiric can word and lets it be
+  kept.
 - **Permission mode**: a thread's rule for which tool calls need an
   approval. Threads start in the mode the settings choose
   (`providers.claude.permissionMode`), supervised by default (edits and
   commands that are not read-only ask); each provider declares the modes
-  it has.
+  it has. **Thread's own mode**: the mode a thread keeps once the user
+  approves a plan in a mode or always allows edits; every later start of
+  its provider sets it instead of the setting's, and its composer shows
+  it.
 - **Tested range**: from the oldest to the newest provider version an adapter
   has golden transcripts for. Below it the provider is refused; above it, it
   runs with a warning.

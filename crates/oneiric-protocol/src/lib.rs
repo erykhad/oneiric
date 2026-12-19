@@ -460,7 +460,8 @@ pub enum WireCommand {
 }
 
 /// The answer to an approval. Which ones fit depends on the request's
-/// `kind`: a tool call takes `allow` or `deny`; questions take `answer`
+/// `kind`: a tool call takes `allow` or `deny`, and `allow_always` when
+/// the request offers it (`always`); questions take `answer`
 /// (or `deny`); a plan takes `approve_plan` or `keep_planning` (or
 /// `deny`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -468,12 +469,15 @@ pub enum WireCommand {
 pub enum WireApprovalDecision {
     /// Run the tool call, this once.
     Allow,
+    /// Run the tool call, and grant what the request's `always` says, so
+    /// the same kind of call stops asking.
+    AllowAlways,
     /// Do not run it.
     Deny,
     /// The answers to the questions, one per question in their order.
     Answer { answers: Vec<WireAnswer> },
     /// Accept the plan and leave plan mode in `mode`.
-    ApprovePlan { mode: WirePlanMode },
+    ApprovePlan { mode: WirePermissionMode },
     /// Keep planning: with `feedback`, the agent is told what to change
     /// and plans on; without, its turn stops.
     KeepPlanning {
@@ -533,10 +537,25 @@ pub struct WireAnswer {
     pub other: Option<String>,
 }
 
-/// The permission mode an accepted plan leaves plan mode in.
+/// What "always allow" grants for a request, as the agent suggests it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "grant", rename_all = "snake_case")]
+pub enum WireAlwaysAllow {
+    /// The thread accepts edits from now on: its `permission_mode`
+    /// becomes `accept_edits`.
+    AcceptEdits,
+    /// The agent keeps rules that allow calls like this one (Claude in
+    /// the project's `.claude/settings.local.json`); `label` words what
+    /// they cover (`cargo test`).
+    Rules { label: String },
+}
+
+/// A permission mode a thread is switched to from oneiric: the one an
+/// accepted plan leaves plan mode in, or accepting edits from "always
+/// allow".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum WirePlanMode {
+pub enum WirePermissionMode {
     /// Supervised: edits and commands that are not read-only ask first.
     Default,
     /// File edits go ahead without asking.
@@ -643,6 +662,12 @@ pub struct WireThread {
     /// retried. Left out while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retry_turns: Vec<u64>,
+    /// The permission mode the thread keeps as its own, which each start
+    /// of its agent sets: an accepted plan's, or accepting edits from
+    /// "always allow". Left out while it starts in the user's setting's
+    /// (`providers.claude.permissionMode`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<WirePermissionMode>,
 }
 
 /// A tool call the agent asks to run, waiting for the user's answer, in
@@ -665,6 +690,11 @@ pub struct WireApproval {
     /// What kind of answer it wants; left out for a tool call.
     #[serde(default, skip_serializing_if = "WireRequestKind::is_tool")]
     pub kind: WireRequestKind,
+    /// What `allow_always` would grant; left out when the request offers
+    /// nothing to always allow (the agent suggested nothing, or said not
+    /// to).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub always: Option<WireAlwaysAllow>,
     pub requested_at_ms: u64,
 }
 
@@ -790,6 +820,7 @@ mod tests {
             auto_resume: None,
             retry_turns: Vec::new(),
             approvals: Vec::new(),
+            permission_mode: None,
         };
         let running = thread(WireThreadStatus::Running);
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"}}"#;
@@ -843,11 +874,13 @@ mod tests {
                 tool_call: None,
                 kind: WireRequestKind::Tool,
                 requested_at_ms: 5,
+                always: None,
             }],
             queue: Vec::new(),
             queue_paused: false,
             auto_resume: None,
             retry_turns: Vec::new(),
+            permission_mode: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"needs_approval"},"approvals":[{"request_id":"r1","tool":"Bash","subject":"cargo test","requested_at_ms":5}]}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
@@ -876,6 +909,7 @@ mod tests {
                 }],
             },
             requested_at_ms: 5,
+            always: None,
         };
         let json = r#"{"request_id":"q","tool":"AskUserQuestion","subject":"Which?","tool_call":"toolu_2","kind":{"type":"question","questions":[{"header":"Lang","question":"Which?","options":[{"label":"Rust"}]}]},"requested_at_ms":5}"#;
         assert_eq!(serde_json::to_string(&question).unwrap(), json);
@@ -896,7 +930,7 @@ mod tests {
             ),
             (
                 WireApprovalDecision::ApprovePlan {
-                    mode: WirePlanMode::AcceptEdits,
+                    mode: WirePermissionMode::AcceptEdits,
                 },
                 r#"{"approve_plan":{"mode":"accept_edits"}}"#,
             ),
@@ -938,6 +972,7 @@ mod tests {
             auto_resume: None,
             retry_turns: Vec::new(),
             approvals: Vec::new(),
+            permission_mode: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"},"queue":[{"message_id":1,"text":"a","sending":true},{"message_id":2,"text":"b"}],"queue_paused":true}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
@@ -1020,6 +1055,7 @@ mod tests {
             auto_resume: None,
             retry_turns: Vec::new(),
             approvals: Vec::new(),
+            permission_mode: None,
         };
         let json =
             r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;
@@ -1289,5 +1325,51 @@ mod tests {
             },
             r#"{"type":"subagent_changed","thread_id":4,"task_id":"k1","seq":33,"entry":{"index":1,"entry":{"kind":"text","text":"3"}}}"#,
         );
+    }
+
+    /// A request says what always allowing it grants, the answer is a
+    /// word, and a thread with a mode of its own says which.
+    #[test]
+    fn always_allow_and_a_threads_own_mode_wire_format() {
+        let rules = WireApproval {
+            request_id: "r1".into(),
+            tool: "Bash".into(),
+            subject: "cargo test -p api".into(),
+            description: None,
+            tool_call: None,
+            kind: WireRequestKind::Tool,
+            always: Some(WireAlwaysAllow::Rules {
+                label: "cargo test".into(),
+            }),
+            requested_at_ms: 5,
+        };
+        let json = r#"{"request_id":"r1","tool":"Bash","subject":"cargo test -p api","always":{"grant":"rules","label":"cargo test"},"requested_at_ms":5}"#;
+        assert_eq!(serde_json::to_string(&rules).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireApproval>(json).unwrap(), rules);
+        assert_eq!(
+            serde_json::to_string(&WireAlwaysAllow::AcceptEdits).unwrap(),
+            r#"{"grant":"accept_edits"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&WireApprovalDecision::AllowAlways).unwrap(),
+            r#""allow_always""#
+        );
+        let thread = WireThread {
+            thread_id: ThreadId::new(7),
+            project_id: None,
+            title: "t".into(),
+            created_at_ms: 0,
+            archived_at_ms: None,
+            status: WireThreadStatus::Idle,
+            approvals: Vec::new(),
+            queue: Vec::new(),
+            queue_paused: false,
+            auto_resume: None,
+            retry_turns: Vec::new(),
+            permission_mode: Some(WirePermissionMode::AcceptEdits),
+        };
+        let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"permission_mode":"accept_edits"}"#;
+        assert_eq!(serde_json::to_string(&thread).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
     }
 }

@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    CurrentTurn, Event, PendingApproval, ProjectId, ProjectRoot, QueuedMessage, ThreadId,
-    ThreadStatus, Timestamp, TurnOutcome,
+    CurrentTurn, Event, PendingApproval, PermissionMode, ProjectId, ProjectRoot, QueuedMessage,
+    ThreadId, ThreadStatus, Timestamp, TurnOutcome,
 };
 
 /// Projection of all projects and threads, rebuilt by folding events.
@@ -61,6 +61,11 @@ pub struct Thread {
     /// goes on: the thread's own choice, or `None` to follow the user's
     /// setting, which the core does not know.
     pub auto_resume: Option<bool>,
+    /// The permission mode the thread keeps as its own, which each start
+    /// of its provider sets (an accepted plan's, or accepting edits from
+    /// "always allow"); `None` to start in the user's setting's, which
+    /// the core does not know.
+    pub permission_mode: Option<PermissionMode>,
     /// The turns that offer a retry, by number, with the message a retry
     /// sends again: each one that failed, or that the daemon's stop cut
     /// off (an interruption the user did not ask for), until it is
@@ -143,6 +148,7 @@ impl State {
                         queue_paused: false,
                         provider_session: None,
                         auto_resume: None,
+                        permission_mode: None,
                         retryable: BTreeMap::new(),
                     },
                 );
@@ -158,6 +164,11 @@ impl State {
             } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.auto_resume = *auto_resume;
+                }
+            }
+            Event::PermissionModeSet { thread_id, mode } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.permission_mode = Some(*mode);
                 }
             }
             Event::ProjectArchived {

@@ -3,7 +3,7 @@
 //! runs them after the commit, and whatever they find out comes back as a
 //! [`Command`], decided like any other.
 
-use crate::{ApprovalDecision, Command, ThreadId, WorkingFolder};
+use crate::{ApprovalDecision, Command, PermissionMode, ThreadId, WorkingFolder};
 
 /// A side effect a decision asks for, committed with its events so it
 /// exists if and only if they do, and run after the commit.
@@ -19,7 +19,8 @@ pub enum Effect {
     /// the executor's to know, not the log's, so one effect covers both.
     /// A process it starts waits out a plan's usage limit and goes on
     /// (Claude's own wait) as `auto_resume`, the thread's choice, says, or
-    /// as the user's setting says when it is `None`.
+    /// as the user's setting says when it is `None`, and starts in
+    /// `permission_mode`, the thread's own, or the setting's when `None`.
     RunTurn {
         thread_id: ThreadId,
         turn: u64,
@@ -27,6 +28,7 @@ pub enum Effect {
         folder: WorkingFolder,
         resume: Option<String>,
         auto_resume: Option<bool>,
+        permission_mode: Option<PermissionMode>,
     },
     /// Reopen provider session `session` in `folder` to go on with the
     /// thread's turn number `turn`, which a provider process was running
@@ -40,6 +42,7 @@ pub enum Effect {
         folder: WorkingFolder,
         session: String,
         auto_resume: Option<bool>,
+        permission_mode: Option<PermissionMode>,
     },
     /// Tell the thread's provider process, if one runs, that the thread's
     /// choice of auto-resume is now `auto_resume` (`None`: the user's
@@ -126,6 +129,7 @@ mod tests {
             folder: WorkingFolder::Home,
             resume: None,
             auto_resume: None,
+            permission_mode: None,
         };
         assert_eq!(
             run.interrupted(),
@@ -148,6 +152,7 @@ mod tests {
             folder: WorkingFolder::Home,
             session: "s".into(),
             auto_resume: None,
+            permission_mode: None,
         };
         assert_eq!(resume.interrupted(), run.interrupted());
         let apply = Effect::ApplyAutoResume {

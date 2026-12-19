@@ -37,8 +37,8 @@ use std::collections::HashSet;
 
 use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
-    ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireMachine, WireProject,
-    WireQueuedMessage, WireThread, WireThreadStatus,
+    ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireMachine,
+    WirePermissionMode, WireProject, WireQueuedMessage, WireThread, WireThreadStatus,
 };
 
 use self::submissions::{Pending, Submissions};
@@ -60,7 +60,7 @@ mod sidebar;
 mod status;
 mod submissions;
 
-pub use self::approvals::ApprovalCard;
+pub use self::approvals::{ALLOW_ALL_EDITS_LABEL, ALWAYS_ALLOW_LABEL, AlwaysButton, ApprovalCard};
 pub use self::queue::{QUEUE_PLACEHOLDER, QueueEntry, QueueList};
 pub use self::sidebar::{RowStatus, SidebarEntry};
 pub use self::status::Banner;
@@ -102,6 +102,17 @@ pub struct ThreadRow {
     pub auto_resume: Option<bool>,
     /// The turns that offer Retry, oldest first (the row's `retry_turns`).
     pub retry_turns: Vec<u64>,
+    /// The permission mode it keeps as its own; `None` follows the
+    /// setting.
+    pub permission_mode: Option<WirePermissionMode>,
+}
+
+/// The chip on a thread's composer that says the permission mode it keeps
+/// as its own, with what that means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeChip {
+    pub label: &'static str,
+    pub tooltip: &'static str,
 }
 
 impl ThreadRow {
@@ -902,6 +913,24 @@ impl WorkspaceModel {
         )
     }
 
+    /// The chip on the selected thread's composer that says the
+    /// permission mode it keeps as its own (board 35), worded as the
+    /// settings' modes are; `None` while it follows the setting, or for a
+    /// draft.
+    pub fn mode_chip(&self) -> Option<ModeChip> {
+        let mode = self.thread(self.selected_thread()?)?.permission_mode?;
+        Some(match mode {
+            WirePermissionMode::Default => ModeChip {
+                label: "Supervised",
+                tooltip: "This thread’s mode: edits and commands that are not read-only ask first.",
+            },
+            WirePermissionMode::AcceptEdits => ModeChip {
+                label: "Accept edits",
+                tooltip: "This thread’s mode: file edits go ahead without asking; commands still ask.",
+            },
+        })
+    }
+
     /// Whether the selected thread is running a turn (waiting for a usage
     /// limit counts): its composer's send button is then Stop, as the
     /// design has it ("Stop replaces Send").
@@ -1076,7 +1105,11 @@ impl WorkspaceModel {
             return Vec::new();
         };
         self.thread(id).map_or_else(Vec::new, |thread| {
-            approvals::cards(&thread.approvals, |request_id| {
+            let project = thread
+                .project_id
+                .and_then(|project| self.project(project))
+                .map(|project| project.name.as_str());
+            approvals::cards(&thread.approvals, project, |request_id| {
                 self.submissions.answering(id, request_id)
             })
         })
@@ -1711,6 +1744,7 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         queue_paused: thread.queue_paused,
         auto_resume: thread.auto_resume,
         retry_turns: thread.retry_turns.clone(),
+        permission_mode: thread.permission_mode,
     }
 }
 
@@ -1777,6 +1811,7 @@ mod tests {
             queue_paused: false,
             auto_resume: None,
             retry_turns: Vec::new(),
+            permission_mode: None,
         }
     }
 
@@ -2318,6 +2353,37 @@ mod tests {
         );
     }
 
+    /// A thread that keeps a permission mode of its own shows it on its
+    /// composer (board 35); one that follows the setting shows nothing.
+    #[test]
+    fn a_threads_own_mode_shows_on_its_composer() {
+        let model = selected_thread_with(WireThreadStatus::Idle);
+        assert_eq!(model.mode_chip(), None);
+        let mut model = WorkspaceModel::fixture(0);
+        model.show_snapshot(
+            &[],
+            &[WireThread {
+                permission_mode: Some(WirePermissionMode::AcceptEdits),
+                ..thread(1, None, "t")
+            }],
+        );
+        model.select_thread(ThreadId::new(1));
+        assert_eq!(
+            model.mode_chip(),
+            Some(ModeChip {
+                label: "Accept edits",
+                tooltip: "This thread’s mode: file edits go ahead without asking; commands still ask."
+            })
+        );
+        model.upsert_thread(&WireThread {
+            permission_mode: Some(WirePermissionMode::Default),
+            ..thread(1, None, "t")
+        });
+        assert_eq!(model.mode_chip().map(|chip| chip.label), Some("Supervised"));
+        model.start_draft(Group::NoProject);
+        assert_eq!(model.mode_chip(), None);
+    }
+
     #[test]
     fn a_running_thread_can_be_stopped_and_an_idle_one_cannot() {
         let mut model = selected_thread_with(WireThreadStatus::Idle);
@@ -2489,7 +2555,7 @@ mod tests {
     #[test]
     fn a_plan_is_answered_from_its_card_or_the_composer() {
         use super::super::cards::{PLAN_PLACEHOLDER, PendingAsk, PlanState, plan_answer};
-        use oneiric_protocol::WirePlanMode;
+        use oneiric_protocol::WirePermissionMode;
         let model = WorkspaceModel::fixture_conversation("conversation-plan").unwrap();
         assert_eq!(model.pending_ask(), Some(PendingAsk::Plan("p1".into())));
         assert_eq!(model.message_placeholder(), PLAN_PLACEHOLDER);
@@ -2507,7 +2573,7 @@ mod tests {
         assert_eq!(
             plan_answer("  "),
             WireApprovalDecision::ApprovePlan {
-                mode: WirePlanMode::AcceptEdits
+                mode: WirePermissionMode::AcceptEdits
             }
         );
         assert_eq!(
@@ -2803,6 +2869,7 @@ mod tests {
             tool_call: None,
             kind: Default::default(),
             requested_at_ms: 0,
+            always: None,
         }
     }
 

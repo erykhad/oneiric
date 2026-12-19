@@ -24,6 +24,24 @@ pub struct ApprovalRequest {
     pub tool_call: Option<String>,
     /// What kind of answer it wants.
     pub kind: RequestKind,
+    /// What allowing it always would grant, if the provider suggests a
+    /// grant it can keep (a tool call only); then the request also takes
+    /// [`ApprovalDecision::AllowAlways`].
+    pub always: Option<AlwaysAllow>,
+}
+
+/// What "always allow" grants, as the provider suggests it. The provider
+/// gets its own suggestion back; the core keeps only what the thread
+/// itself must remember.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlwaysAllow {
+    /// The thread accepts edits from now on: its permission mode becomes
+    /// [`PermissionMode::AcceptEdits`], which its next starts set again.
+    AcceptEdits,
+    /// The provider keeps rules that allow calls like this one (Claude in
+    /// the project's settings file); `label` words what they cover
+    /// (`cargo test`).
+    Rules { label: String },
 }
 
 /// What kind of answer a request wants.
@@ -74,9 +92,12 @@ impl Answer {
     }
 }
 
-/// The permission mode an accepted plan leaves plan mode in.
+/// A permission mode a thread is switched to from oneiric: the one an
+/// accepted plan leaves plan mode in, or accepting edits from an
+/// approval's "always allow". The thread keeps it as its own
+/// (`Thread::permission_mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlanMode {
+pub enum PermissionMode {
     /// Edits and commands that are not read-only ask first (supervised).
     Default,
     /// File edits go ahead without asking.
@@ -97,12 +118,15 @@ pub struct PendingApproval {
 pub enum ApprovalDecision {
     /// Run the tool call, once.
     Allow,
+    /// Run the tool call, and grant what the request's `always` says, so
+    /// the same kind of call stops asking.
+    AllowAlways,
     /// Do not run it; the provider is told the user declined.
     Deny,
     /// The answers to the questions, in their order.
     Answer { answers: Vec<Answer> },
     /// Accept the plan and leave plan mode in `mode`.
-    ApprovePlan { mode: PlanMode },
+    ApprovePlan { mode: PermissionMode },
     /// Keep planning: with `feedback`, the provider is told what to
     /// change and goes on planning in the same turn; without, the turn
     /// stops (as Zed's "No, keep planning" does).
@@ -113,6 +137,8 @@ pub enum ApprovalDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalOutcome {
     Allowed,
+    /// Allowed, with what the request's `always` grants.
+    AllowedAlways,
     Denied,
     /// Nobody answered it: the provider withdrew it, or its turn ended
     /// (finished, failed, or interrupted by the daemon stopping) first.
@@ -123,7 +149,7 @@ pub enum ApprovalOutcome {
     },
     /// The plan was accepted, leaving plan mode in `mode`.
     PlanApproved {
-        mode: PlanMode,
+        mode: PermissionMode,
     },
     /// The plan was sent back, with what to change if the user said.
     PlanSentBack {
@@ -135,6 +161,7 @@ impl From<ApprovalDecision> for ApprovalOutcome {
     fn from(decision: ApprovalDecision) -> Self {
         match decision {
             ApprovalDecision::Allow => Self::Allowed,
+            ApprovalDecision::AllowAlways => Self::AllowedAlways,
             ApprovalDecision::Deny => Self::Denied,
             ApprovalDecision::Answer { answers } => Self::Answered { answers },
             ApprovalDecision::ApprovePlan { mode } => Self::PlanApproved { mode },

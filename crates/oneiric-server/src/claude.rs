@@ -45,8 +45,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use oneiric_core::{
-    ApprovalDecision, ApprovalRequest, Command, Effect, Event, PlanMode, Question, QuestionOption,
-    RequestKind, ThreadId, Timestamp, TurnOutcome, TurnUsage, WorkingFolder,
+    AlwaysAllow, ApprovalDecision, ApprovalRequest, Command, Effect, Event, Question,
+    QuestionOption, RequestKind, ThreadId, Timestamp, TurnOutcome, TurnUsage, WorkingFolder,
 };
 use oneiric_engine::{EffectContext, EffectFuture, Executor};
 use oneiric_provider_claude::{
@@ -188,6 +188,7 @@ impl Executor for ClaudeExecutor {
                 folder,
                 resume,
                 auto_resume,
+                permission_mode,
             } => {
                 let message = Message {
                     turn: *turn,
@@ -198,7 +199,7 @@ impl Executor for ClaudeExecutor {
                     cwd: cwd_of(folder),
                     resume: resume.clone(),
                     settings: Map::new(),
-                    ..self.inner.start_options(*auto_resume)
+                    ..self.inner.start_options(*auto_resume, *permission_mode)
                 };
                 self.run_turn(*thread_id, message, options, ctx)
             }
@@ -208,6 +209,7 @@ impl Executor for ClaudeExecutor {
                 folder,
                 session,
                 auto_resume,
+                permission_mode,
             } => {
                 let message = Message {
                     turn: *turn,
@@ -219,7 +221,7 @@ impl Executor for ClaudeExecutor {
                     resume: Some(session.clone()),
                     resume_interrupted_turn: true,
                     settings: Map::new(),
-                    ..self.inner.start_options(*auto_resume)
+                    ..self.inner.start_options(*auto_resume, *permission_mode)
                 };
                 self.run_turn(*thread_id, message, options, ctx)
             }
@@ -377,12 +379,18 @@ impl ClaudeExecutor {
 
 impl Inner {
     /// What the settings say a thread's `claude` starts with now, for a
-    /// thread whose own choice of auto-resume is `auto_resume`.
-    fn start_options(&self, auto_resume: Option<bool>) -> RunOptions {
+    /// thread whose own choice of auto-resume is `auto_resume` and whose
+    /// own permission mode is `permission_mode` (each `None` to follow
+    /// the setting).
+    fn start_options(
+        &self,
+        auto_resume: Option<bool>,
+        permission_mode: Option<oneiric_core::PermissionMode>,
+    ) -> RunOptions {
         let config = self.config.borrow();
         RunOptions {
             model: config.model.clone(),
-            permission_mode: config.permission_mode,
+            permission_mode: permission_mode.map_or(config.permission_mode, mode_for),
             auto_resume: Some(auto_resume.unwrap_or(config.auto_resume)),
             ..RunOptions::default()
         }
@@ -803,6 +811,14 @@ impl Owner {
                         description: approval.description,
                         tool_call: approval.tool_call,
                         kind: request_kind(approval.kind),
+                        always: approval.always.map(|always| match always {
+                            oneiric_provider_claude::AlwaysAllow::AcceptEdits => {
+                                AlwaysAllow::AcceptEdits
+                            }
+                            oneiric_provider_claude::AlwaysAllow::Rules { label } => {
+                                AlwaysAllow::Rules { label }
+                            }
+                        }),
                     },
                 };
                 match self.ctx.report(command).await {
@@ -1012,6 +1028,7 @@ fn with_stderr(message: String, stderr: &[String]) -> String {
 fn answer_for(decision: &ApprovalDecision) -> ApprovalAnswer {
     match decision {
         ApprovalDecision::Allow => ApprovalAnswer::Allow,
+        ApprovalDecision::AllowAlways => ApprovalAnswer::AllowAlways,
         ApprovalDecision::Deny => ApprovalAnswer::Deny,
         ApprovalDecision::Answer { answers } => ApprovalAnswer::Answer(
             answers
@@ -1022,13 +1039,18 @@ fn answer_for(decision: &ApprovalDecision) -> ApprovalAnswer {
                 })
                 .collect(),
         ),
-        ApprovalDecision::ApprovePlan { mode } => ApprovalAnswer::ApprovePlan(match mode {
-            PlanMode::Default => PermissionMode::Default,
-            PlanMode::AcceptEdits => PermissionMode::AcceptEdits,
-        }),
+        ApprovalDecision::ApprovePlan { mode } => ApprovalAnswer::ApprovePlan(mode_for(*mode)),
         ApprovalDecision::KeepPlanning { feedback } => {
             ApprovalAnswer::KeepPlanning(feedback.clone())
         }
+    }
+}
+
+/// Claude's name for a permission mode a thread keeps.
+fn mode_for(mode: oneiric_core::PermissionMode) -> PermissionMode {
+    match mode {
+        oneiric_core::PermissionMode::Default => PermissionMode::Default,
+        oneiric_core::PermissionMode::AcceptEdits => PermissionMode::AcceptEdits,
     }
 }
 
