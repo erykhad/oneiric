@@ -27,12 +27,15 @@
 //!             conversation-retried, conversation-interrupted, conversation-background,
 //!             conversation-offline, conversation-ask-single, conversation-ask-multi,
 //!             conversation-ask-answered, conversation-plan,
-//!             conversation-plan-approved, conversation-plan-feedback
+//!             conversation-plan-approved, conversation-plan-feedback,
+//!             subagents-list, subagent-open, subagent-running, subagents-empty
 //! ```
 //!
 //! The `conversation-*` components are the selected thread's conversation
 //! in each scenario the design canvas's Conversation page draws
-//! (`WorkspaceModel::fixture_conversation`).
+//! (`WorkspaceModel::fixture_conversation`); the `subagents-*` and
+//! `subagent-*` components are its subagents pane, as boards 22 to 24
+//! draw it (`WorkspaceModel::fixture_subagents`).
 //!
 //! `tokens` is the theme's token sheet (`oneiric_ui::theme::preview`);
 //! `usage-meter` is the status bar's usage meter in every state, each
@@ -89,7 +92,8 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           conversation-interrupted, \
                           conversation-background, conversation-offline, conversation-ask-single, \
                           conversation-ask-multi, conversation-ask-answered, conversation-plan, \
-                          conversation-plan-approved, conversation-plan-feedback";
+                          conversation-plan-approved, conversation-plan-feedback, \
+                          subagents-list, subagent-open, subagent-running, subagents-empty";
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
@@ -506,6 +510,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
         // The selected thread's conversation in each scenario of the
         // design canvas's Conversation page.
         _ => WorkspaceModel::fixture_conversation(component)
+            .or_else(|| WorkspaceModel::fixture_subagents(component))
             .map(|model| (model, WorkspaceModel::fixture_typed(component))),
     }
 }

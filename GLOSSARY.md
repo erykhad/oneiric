@@ -182,7 +182,8 @@
   provider plays back.
 - **Workspace**: the desktop window's three panes (`WorkspaceView` over
   `WorkspaceModel`): the sidebar of projects and threads, the centre, and
-  the right pane.
+  the right pane, which shows one panel at a time (the review, or the
+  subagents).
 - **Group**: a project's threads in the sidebar, or the threads in no
   project; it collapses as one.
 - **Draft**: a new thread being written in the centre pane for a group,

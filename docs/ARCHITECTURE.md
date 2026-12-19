@@ -492,6 +492,24 @@ and the thread's own checked (`view_model::auto_resume`); a choice sends
 moves when the row's `auto_resume` does. A thread's context menu has the
 same choices in an "Auto-resume" submenu, between Archive and Delete…,
 while it is not archived, so they can be set before a limit hits.
+The right pane shows one panel at a time, as Zed's dock does
+(`RightPanel`): the review (Changes and History) or the subagents, each
+with a button at the status bar's end that shows it, or hides the pane
+while it shows it; the subagents' says how many run. The subagents pane
+(`view_model::subagents::SubagentsModel`, `views::subagents`) lists the
+selected thread's tasks as the daemon sends them with its transcript:
+running first, in the order they started (a subagent with its type, what
+it is doing and how long it has run; a background command with how long),
+then the finished ones, the latest first (how each ended, its tool uses or
+"background", how long it took). A subagent's row opens it: a back
+chevron and its title, a line saying how it went (status, type, time,
+tool uses, tokens), then what Claude asked it and its conversation, laid
+out by the same rows as the thread's in a second `list`, ending
+"Reported to Claude" once it completed. `AppView` has the connection
+follow the open subagent (`watch_subagent`, sent again after every
+reconnect, and stopped when it closes or another thread is selected). A
+background command does not open: it shows its status only. With no tasks
+the pane says "No subagents in this thread yet".
 Enter or its send button goes through `WorkspaceModel::submit_message`,
 which sends `send_message` to that thread exactly as typed, by the same
 path as above; the daemon decides whether it may be sent (not when empty;

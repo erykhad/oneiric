@@ -126,6 +126,9 @@ fn icon_square<E: Styled + ParentElement>(
         .child(icon.size(icon_size.px()))
 }
 
+/// A badged [`IconButton`]'s inset either side, as the canvas's 5.
+const BADGE_X: Pixels = px(5.);
+
 /// Room for macOS's own window buttons, which sit over the top-left of a
 /// window that draws its own title bar.
 pub const TRAFFIC_LIGHTS: Pixels = px(78.);
@@ -1106,6 +1109,7 @@ pub struct IconButton {
     size: ControlSize,
     toggled: bool,
     disabled: bool,
+    badge: Option<SharedString>,
     tooltip: Option<ButtonTooltip>,
     on_click: Option<ClickHandler>,
 }
@@ -1119,9 +1123,18 @@ impl IconButton {
             size: ControlSize::Small,
             toggled: false,
             disabled: false,
+            badge: None,
             tooltip: None,
             on_click: None,
         }
+    }
+
+    /// A count after the icon, small and in the accent (how many
+    /// subagents run): the button widens to hold it, as the canvas's
+    /// status bar draws it.
+    pub fn badge(mut self, badge: Option<impl Into<SharedString>>) -> Self {
+        self.badge = badge.map(Into::into);
+        self
     }
 
     /// A tooltip under the pointer saying `text`, with the key bound to
@@ -1194,29 +1207,43 @@ impl RenderOnce for IconButton {
         };
         let handler = self.on_click;
         let disabled = self.disabled;
-        icon_square(
-            div().id(ElementId::Name(self.tag.selector.clone())),
-            self.size,
-            self.icon,
-            self.icon_size,
-        )
-        .text_color(color)
-        .when(toggled, |button| button.bg(colors.element_selected))
-        .when(!disabled, |button| {
-            button
-                .cursor_pointer()
-                .hover(move |style| style.bg(fill).text_color(text))
-                .on_click(button_click(handler))
-        })
-        .when_some(self.tooltip, |button, tooltip| {
-            button.tooltip(move |window, cx| {
-                let key = bound_key(tooltip.action.as_ref(), tooltip.context, window);
-                Tooltip::new(tooltip.text.clone())
-                    .key_binding(key.map(Kbd::label))
-                    .build(window, cx)
+        let button = div().id(ElementId::Name(self.tag.selector.clone()));
+        let button = match self.badge {
+            None => icon_square(button, self.size, self.icon, self.icon_size),
+            Some(badge) => button
+                .flex_none()
+                .h(self.size.height())
+                .px(BADGE_X)
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded(Radius::Control.px())
+                .child(self.icon.size(self.icon_size.px()))
+                .child(
+                    div()
+                        .typography(TextSize::Hint, cx)
+                        .text_color(colors.tone(Tone::Accent))
+                        .child(badge),
+                ),
+        };
+        button
+            .text_color(color)
+            .when(toggled, |button| button.bg(colors.element_selected))
+            .when(!disabled, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(fill).text_color(text))
+                    .on_click(button_click(handler))
             })
-        })
-        .tagged(self.tag)
+            .when_some(self.tooltip, |button, tooltip| {
+                button.tooltip(move |window, cx| {
+                    let key = bound_key(tooltip.action.as_ref(), tooltip.context, window);
+                    Tooltip::new(tooltip.text.clone())
+                        .key_binding(key.map(Kbd::label))
+                        .build(window, cx)
+                })
+            })
+            .tagged(self.tag)
     }
 }
 

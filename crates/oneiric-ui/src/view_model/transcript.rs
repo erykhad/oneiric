@@ -29,6 +29,8 @@ pub enum Row {
     LoadingEarlier,
     /// The user's message.
     User { text: String },
+    /// What the thread's agent asked a subagent, over its conversation.
+    Asked { text: String },
     /// The agent's line over what it showed in a turn: how long it took,
     /// or what it is doing now.
     AgentHeader {
@@ -442,8 +444,11 @@ impl TranscriptModel {
         rows
     }
 
-    fn open(&self, key: Key, opens_at_first: bool) -> bool {
-        opens_at_first != self.toggled.contains(&key)
+    /// How this window lays entries out: what it opened or closed.
+    fn layout(&self) -> Layout<'_> {
+        Layout {
+            toggled: &self.toggled,
+        }
     }
 
     fn turn_rows(
@@ -468,7 +473,8 @@ impl TranscriptModel {
                     turn: number,
                     index: 0,
                 };
-                self.entry_rows(key, first, false, true, now_ms, rows);
+                self.layout()
+                    .entry_rows(key, first, false, true, now_ms, rows);
                 skip = 1;
             }
             (None, _) => rows.push(Row::Marker {
@@ -563,7 +569,7 @@ impl TranscriptModel {
                         card: PlanCard {
                             request_id: request_id.clone(),
                             plan: plan.clone(),
-                            open: pending || self.open(key, false),
+                            open: pending || self.layout().open(key, false),
                             state,
                             waiting: retries.answering(request_id),
                         },
@@ -572,7 +578,7 @@ impl TranscriptModel {
                 }
                 _ => {}
             }
-            self.entry_rows(
+            self.layout().entry_rows(
                 key,
                 entry,
                 running,
@@ -600,8 +606,23 @@ impl TranscriptModel {
             ending_rows(&ending.outcome, now_ms, retries.button(number), rows);
         }
     }
+}
 
-    fn entry_rows(
+/// Lays entries out as rows: a turn's, or a subagent's. What is open
+/// starts as each kind of entry has it, unless the user toggled it.
+pub(super) struct Layout<'a> {
+    pub(super) toggled: &'a HashSet<Key>,
+}
+
+impl Layout<'_> {
+    fn open(&self, key: Key, opens_at_first: bool) -> bool {
+        opens_at_first != self.toggled.contains(&key)
+    }
+
+    /// The rows for `entry`, at `key`. `running` says its turn (or
+    /// subagent) still runs, so a call with no result is running, not
+    /// stopped; `by_itself`, that the agent began the turn itself.
+    pub(super) fn entry_rows(
         &self,
         key: Key,
         entry: &WireEntry,
