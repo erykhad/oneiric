@@ -50,6 +50,14 @@
   session and weekly windows) is used and when each resets, as the daemon
   last read it. One value per provider, replaced whole and read again after
   a restart; not an event. Clients that watch it get it over the protocol.
+- **Provider setup**: whether oneiric can run a provider, as the daemon
+  last checked it: where its program is and how it was found, its version
+  against the tested range, and the plan or platform the program reports.
+  Checked when first watched, when the provider's settings change, and on
+  Check again; one value per provider, not an event.
+- **Providers section**: the settings window's first section: a card per
+  provider oneiric runs with its setup and Check again, then that
+  provider's settings (`providers.<id>.*`).
 - **Command**: a request to change state; may be rejected.
 - **Event**: a committed fact; never rejected once stored.
 - **Decide**: the pure function from state and command to events.

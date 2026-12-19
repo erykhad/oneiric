@@ -201,3 +201,8 @@ worktree. Zed falls back to the home folder when a thread has no project
   so, and recorded. The replay of the recordings is behind
   `oneiric-provider-claude`'s `test-support` until a second provider
   needs `oneiric-provider-replay`.
+- Setting it up from the app (2026-12-19, ADR 0010): `providers.claude.path`
+  chooses the `claude` to run instead of looking on `PATH` and in
+  `~/.local/bin`, and the daemon reports where `claude` is, its version
+  against the tested range and the plan or platform its `initialize`
+  names, as data, without reading any account files.
