@@ -1,0 +1,17 @@
+[package]
+name = "oneiric-git"
+description = "Git, through the user's own git binary: worktrees for threads."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+oneiric-process.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

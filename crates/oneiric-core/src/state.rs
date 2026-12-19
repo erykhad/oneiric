@@ -29,6 +29,27 @@ pub struct Project {
     /// When it was archived; `None` while it is not. Its threads are
     /// hidden with it.
     pub archived_at: Option<Timestamp>,
+    /// Whether the last thread started in it asked for a worktree, so a
+    /// new thread can start the same way.
+    pub new_threads_in_worktree: bool,
+}
+
+/// A thread's own git worktree (ADR 0014).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worktree {
+    /// The branch it was made on.
+    pub branch: String,
+    pub state: WorktreeState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeState {
+    /// Being made; messages wait in the thread's queue.
+    Creating,
+    /// Ready at this absolute path, where the thread's provider runs.
+    Ready { path: String },
+    /// It could not be made, for this reason.
+    Failed { message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +92,8 @@ pub struct Thread {
     /// off (an interruption the user did not ask for), until it is
     /// retried. A turn the provider began itself has no message to send.
     pub retryable: BTreeMap<u64, String>,
+    /// Its own git worktree, if it asked for one.
+    pub worktree: Option<Worktree>,
 }
 
 impl Thread {
@@ -100,6 +123,12 @@ impl Thread {
 }
 
 impl State {
+    fn worktree_mut(&mut self, thread_id: ThreadId) -> Option<&mut Worktree> {
+        self.threads
+            .get_mut(&thread_id)
+            .and_then(|thread| thread.worktree.as_mut())
+    }
+
     pub fn apply(&mut self, event: &Event) {
         match event {
             Event::ProjectCreated {
@@ -117,6 +146,7 @@ impl State {
                         root: root.clone(),
                         created_at: *created_at,
                         archived_at: None,
+                        new_threads_in_worktree: false,
                     },
                 );
             }
@@ -150,8 +180,37 @@ impl State {
                         auto_resume: None,
                         permission_mode: None,
                         retryable: BTreeMap::new(),
+                        worktree: None,
                     },
                 );
+                if let Some(project) = project_id.and_then(|id| self.projects.get_mut(&id)) {
+                    project.new_threads_in_worktree = false;
+                }
+            }
+            Event::WorktreeRequested { thread_id, branch } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.worktree = Some(Worktree {
+                        branch: branch.clone(),
+                        state: WorktreeState::Creating,
+                    });
+                    if let Some(project) =
+                        thread.project_id.and_then(|id| self.projects.get_mut(&id))
+                    {
+                        project.new_threads_in_worktree = true;
+                    }
+                }
+            }
+            Event::WorktreeCreated { thread_id, path } => {
+                if let Some(worktree) = self.worktree_mut(*thread_id) {
+                    worktree.state = WorktreeState::Ready { path: path.clone() };
+                }
+            }
+            Event::WorktreeFailed { thread_id, message } => {
+                if let Some(worktree) = self.worktree_mut(*thread_id) {
+                    worktree.state = WorktreeState::Failed {
+                        message: message.clone(),
+                    };
+                }
             }
             Event::ThreadRenamed { thread_id, title } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {

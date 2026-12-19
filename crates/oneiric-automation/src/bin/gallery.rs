@@ -58,7 +58,9 @@ use gpui::{
 use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
 use oneiric_protocol::usage::WireUsageStatus;
-use oneiric_protocol::{ProjectId, ThreadId, WireProject, WireThread, WireThreadStatus};
+use oneiric_protocol::{
+    ProjectId, ThreadId, WireProject, WireThread, WireThreadStatus, WireWorktreeStatus,
+};
 use oneiric_ui::clock::unix_now_ms;
 use oneiric_ui::view_model::settings::{
     ClientPreferences, SETTINGS_CHANGED, SectionId, SettingsChange, SettingsModel,
@@ -444,6 +446,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
                 root: "C:\\work\\billing-service".into(),
                 created_at_ms: 0,
                 archived_at_ms: None,
+                new_threads_in_worktree: false,
             });
             Some((model, ""))
         }
@@ -463,6 +466,20 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
             model.select_thread(ThreadId::new(4));
             Some((model, ""))
         }
+        "thread-in-worktree" => Some((
+            WorkspaceModel::fixture_with_worktree(WireWorktreeStatus::Ready {
+                path: "C:\\Users\\you\\AppData\\Local\\Oneiric\\worktrees\\oneiric\\thread-4"
+                    .into(),
+            }),
+            "",
+        )),
+        "thread-worktree-failed" => Some((
+            WorkspaceModel::fixture_with_worktree(WireWorktreeStatus::Failed {
+                message: "fatal: not a git repository (or any of the parent directories): .git"
+                    .into(),
+            }),
+            "",
+        )),
         "thread-running" => Some((WorkspaceModel::fixture_with_turns(), "")),
         "thread-needs-approval" => Some((WorkspaceModel::fixture_with_approval(), "")),
         "thread-queued" => Some((WorkspaceModel::fixture_with_queue(false, false), "")),
@@ -483,6 +500,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
                 approvals: Vec::new(),
                 auto_resume: None,
                 permission_mode: None,
+                worktree: None,
             });
             Some((model, ""))
         }
@@ -499,6 +517,12 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
         "composer-in-project" => {
             let mut model = WorkspaceModel::fixture_with_projects();
             model.start_draft(Group::Project(ProjectId::new(2)));
+            Some((model, "Port the sidebar's project groups"))
+        }
+        "composer-worktree" => {
+            let mut model = WorkspaceModel::fixture_with_projects();
+            model.start_draft(Group::Project(ProjectId::new(2)));
+            model.set_draft_worktree(true);
             Some((model, "Port the sidebar's project groups"))
         }
         "composer-typed" => Some((WorkspaceModel::fixture(3), "Fix the login redirect")),

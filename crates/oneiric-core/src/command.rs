@@ -24,6 +24,25 @@ pub enum Command {
         title: String,
         project_id: Option<ProjectId>,
     },
+    /// Start a thread in project `project_id` that runs in a git worktree
+    /// of its own, on a new branch (ADR 0014). Messages sent before the
+    /// worktree is ready wait in the thread's queue.
+    CreateThreadInWorktree {
+        title: String,
+        project_id: ProjectId,
+    },
+    /// The thread's worktree is ready at `path` (an absolute path): what
+    /// [`crate::Effect::CreateWorktree`] reports. The first queued message,
+    /// if any, is sent.
+    RecordWorktree {
+        thread_id: ThreadId,
+        path: String,
+    },
+    /// The thread's worktree could not be made, for the reason `message`.
+    FailWorktree {
+        thread_id: ThreadId,
+        message: String,
+    },
     RenameThread {
         thread_id: ThreadId,
         title: String,

@@ -52,8 +52,13 @@ pub use file::{footprint, remove, restore, snapshot};
 /// requests with `always`, the `allowed_always` outcome and the
 /// `allow_always` decision, the `permission_mode_set` event and the turn
 /// effects' optional `permission_mode`, which a build at 11 cannot read
-/// (or would ignore); what was stored before reads as it did.
-pub const SCHEMA_VERSION: u32 = 12;
+/// (or would ignore); what was stored before reads as it did. 13 added a
+/// thread's own worktree: the `worktree_requested`, `worktree_created` and
+/// `worktree_failed` events, the `create_worktree` effect and the turn
+/// effects' optional `worktree`, which a build at 12 cannot read (or would
+/// ignore, running the turn in the project's root); what was stored before
+/// reads as it did.
+pub const SCHEMA_VERSION: u32 = 13;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

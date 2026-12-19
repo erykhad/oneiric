@@ -52,7 +52,7 @@ pub use effect::Effect;
 pub use event::{Event, Subject};
 pub use ids::{ProjectId, ThreadId, Timestamp};
 pub use root::ProjectRoot;
-pub use state::{Project, State, Thread};
+pub use state::{Project, State, Thread, Worktree, WorktreeState};
 pub use tasks::{Task, TaskState, ThreadTasks, ToolUse};
 pub use transcript::{
     Changed, Entry, FileChange, ItemKind, KnownTask, SubagentTranscript, TaskEnded, TaskNames,

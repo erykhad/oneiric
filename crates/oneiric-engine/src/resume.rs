@@ -56,7 +56,8 @@ pub enum Change {
     ProjectUpserted { seq: u64, project: Project },
     /// One thread as it is after the event at `seq`, its latest change: it
     /// moves to the top of the threads.
-    ThreadUpserted { seq: u64, thread: Thread },
+    /// Boxed: a thread is much the largest row.
+    ThreadUpserted { seq: u64, thread: Box<Thread> },
     /// The project was deleted by the event at `seq`; its threads were
     /// removed before it.
     ProjectRemoved { seq: u64, project_id: ProjectId },

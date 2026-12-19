@@ -176,6 +176,23 @@ pub enum Event {
         turn: u64,
         item: TranscriptItem,
     },
+    /// The thread asked for a git worktree of its project, on a new
+    /// branch `branch`, to run in (ADR 0014). It is committed with the
+    /// thread's [`Event::ThreadCreated`].
+    WorktreeRequested {
+        thread_id: ThreadId,
+        branch: String,
+    },
+    /// The thread's worktree is ready, at `path`.
+    WorktreeCreated {
+        thread_id: ThreadId,
+        path: String,
+    },
+    /// The thread's worktree could not be made, for the reason `message`.
+    WorktreeFailed {
+        thread_id: ThreadId,
+        message: String,
+    },
     /// The turn ended, with the provider's final reply and what it used
     /// when it said.
     TurnEnded {
@@ -227,6 +244,9 @@ impl Event {
             | Self::QueuedMessageSteered { thread_id, .. }
             | Self::QueuedMessageSent { thread_id, .. }
             | Self::TranscriptRecorded { thread_id, .. }
+            | Self::WorktreeRequested { thread_id, .. }
+            | Self::WorktreeCreated { thread_id, .. }
+            | Self::WorktreeFailed { thread_id, .. }
             | Self::TurnEnded { thread_id, .. } => Subject::Thread(*thread_id),
         }
     }

@@ -28,6 +28,7 @@ tracing-subscriber.workspace = true
 tempfile = { workspace = true, optional = true }
 oneiric-settings.workspace = true
 whoami.workspace = true
+oneiric-git.workspace = true
 
 [features]
 # An in-process daemon (test_support::TestDaemon), optionally running turns

@@ -194,6 +194,27 @@ expression: json_schema()
             "type": "object"
           },
           {
+            "description": "Start a thread in the project `project_id` that works in a git\nworktree of its own, on a new branch, outside the project's folder.\nThe thread's row shows the worktree being made, then ready or\nfailed; messages sent before it is ready wait in the queue.",
+            "properties": {
+              "project_id": {
+                "$ref": "#/$defs/ProjectId"
+              },
+              "title": {
+                "type": "string"
+              },
+              "type": {
+                "const": "create_thread_in_worktree",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "title",
+              "project_id"
+            ],
+            "type": "object"
+          },
+          {
             "properties": {
               "thread_id": {
                 "$ref": "#/$defs/ThreadId"
@@ -1628,6 +1649,10 @@ expression: json_schema()
           "name": {
             "type": "string"
           },
+          "new_threads_in_worktree": {
+            "description": "The last thread started in it asked for a worktree\n(`create_thread_in_worktree`), so a new one may start the same way.\nLeft out while false.",
+            "type": "boolean"
+          },
           "project_id": {
             "$ref": "#/$defs/ProjectId"
           },
@@ -2153,6 +2178,17 @@ expression: json_schema()
           },
           "title": {
             "type": "string"
+          },
+          "worktree": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireWorktree"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its own git worktree, if it was started in one; left out if not."
           }
         },
         "required": [
@@ -2786,6 +2822,75 @@ expression: json_schema()
             "required": [
               "status",
               "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireWorktree": {
+        "description": "A thread's own git worktree.",
+        "properties": {
+          "branch": {
+            "description": "The branch it was made on.",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/$defs/WireWorktreeStatus"
+          }
+        },
+        "required": [
+          "branch",
+          "status"
+        ],
+        "type": "object"
+      },
+      "WireWorktreeStatus": {
+        "description": "Whether a thread's worktree is there.",
+        "oneOf": [
+          {
+            "description": "Being made; messages wait in the thread's queue.",
+            "properties": {
+              "state": {
+                "const": "creating",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Ready at `path`, an absolute path on the daemon's machine, where the\nthread's agent works.",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "state": {
+                "const": "ready",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "path"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It could not be made, for the reason `message`; the thread takes no\nmessage.",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "state": {
+                "const": "failed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "message"
             ],
             "type": "object"
           }

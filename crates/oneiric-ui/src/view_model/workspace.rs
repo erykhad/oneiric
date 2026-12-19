@@ -38,7 +38,8 @@ use std::collections::HashSet;
 use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
     ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireMachine,
-    WirePermissionMode, WireProject, WireQueuedMessage, WireThread, WireThreadStatus,
+    WirePermissionMode, WireProject, WireQueuedMessage, WireThread, WireThreadStatus, WireWorktree,
+    WireWorktreeStatus,
 };
 
 use self::submissions::{Pending, Submissions};
@@ -77,6 +78,9 @@ pub struct ProjectRow {
     pub root: String,
     /// Archived: listed in the archive with all its threads.
     pub archived: bool,
+    /// Whether its last new thread asked for a worktree: a draft in it
+    /// starts with the same choice.
+    pub new_threads_in_worktree: bool,
 }
 
 /// A thread as the daemon sent it.
@@ -105,6 +109,19 @@ pub struct ThreadRow {
     /// The permission mode it keeps as its own; `None` follows the
     /// setting.
     pub permission_mode: Option<WirePermissionMode>,
+    /// Its own git worktree, if it was started in one.
+    pub worktree: Option<WireWorktree>,
+}
+
+/// What a thread's composer says about its worktree, at the end of its
+/// hint line (the design's "eng-412 · worktree").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeHint {
+    pub text: String,
+    /// The worktree's folder, or what it waits for, or why it failed.
+    pub tooltip: String,
+    /// It could not be made: shown as an error.
+    pub failed: bool,
 }
 
 /// The chip on a thread's composer that says the permission mode it keeps
@@ -202,10 +219,13 @@ pub enum Center {
     /// [`NO_PROJECT`]).
     Thread { title: String, project: String },
     /// A new thread in `project` (its name), to be run in `root` (`None`
-    /// for no project). The composer is shown.
+    /// for no project). The composer is shown. `worktree` is whether it is
+    /// to work in a git worktree of its own; `None` for no project, which
+    /// has no repository to make one of.
     Draft {
         project: String,
         root: Option<String>,
+        worktree: Option<bool>,
     },
 }
 
@@ -381,6 +401,9 @@ pub struct WorkspaceModel {
     /// starts closed.
     archived_open: bool,
     selection: Selection,
+    /// The draft's choice of a worktree, once the user made one; until
+    /// then it is its project's last choice.
+    draft_worktree: Option<bool>,
     /// The row whose name is being edited, if any: one at a time.
     renaming: Option<Target>,
     /// A thread this window created, to select when its row arrives (the
@@ -431,6 +454,7 @@ impl Default for WorkspaceModel {
             collapsed: HashSet::new(),
             archived_open: false,
             selection: Selection::Draft(Group::NoProject),
+            draft_worktree: None,
             renaming: None,
             opening: None,
             opened: None,
@@ -730,13 +754,17 @@ impl WorkspaceModel {
                     project: self.group_name(thread.map_or(Group::NoProject, ThreadRow::group)),
                 }
             }
-            Selection::Draft(group) => Center::Draft {
-                project: self.group_name(group),
-                root: group
-                    .project_id()
-                    .and_then(|id| self.project(id))
-                    .map(|project| project.root.clone()),
-            },
+            Selection::Draft(group) => {
+                let project = group.project_id().and_then(|id| self.project(id));
+                Center::Draft {
+                    project: self.group_name(group),
+                    root: project.map(|project| project.root.clone()),
+                    worktree: project.map(|project| {
+                        self.draft_worktree
+                            .unwrap_or(project.new_threads_in_worktree)
+                    }),
+                }
+            }
         }
     }
 
@@ -835,8 +863,15 @@ impl WorkspaceModel {
     /// thread will be.
     pub fn start_draft(&mut self, group: Group) {
         self.selection = Selection::Draft(group);
+        self.draft_worktree = None;
         self.archived_open = false;
         self.rebuild();
+    }
+
+    /// Choose whether the draft's thread works in a worktree of its own
+    /// (a draft in no project has none to choose).
+    pub fn set_draft_worktree(&mut self, worktree: bool) {
+        self.draft_worktree = Some(worktree);
     }
 
     /// Hide or show `group`'s threads.
@@ -863,9 +898,21 @@ impl WorkspaceModel {
         let Selection::Draft(group) = self.selection else {
             return None;
         };
-        let command = WireCommand::CreateThread {
-            title: title.to_owned(),
-            project_id: group.project_id(),
+        let command = match (group.project_id(), self.center()) {
+            (
+                Some(project_id),
+                Center::Draft {
+                    worktree: Some(true),
+                    ..
+                },
+            ) => WireCommand::CreateThreadInWorktree {
+                title: title.to_owned(),
+                project_id,
+            },
+            (project_id, _) => WireCommand::CreateThread {
+                title: title.to_owned(),
+                project_id,
+            },
         };
         let pending = Pending::Thread {
             title: title.to_owned(),
@@ -927,6 +974,29 @@ impl WorkspaceModel {
             WirePermissionMode::AcceptEdits => ModeChip {
                 label: "Accept edits",
                 tooltip: "This thread’s mode: file edits go ahead without asking; commands still ask.",
+            },
+        })
+    }
+
+    /// What the selected thread's composer says about its worktree; `None`
+    /// if it has none, or for a draft.
+    pub fn worktree_hint(&self) -> Option<WorktreeHint> {
+        let worktree = self.thread(self.selected_thread()?)?.worktree.as_ref()?;
+        Some(match &worktree.status {
+            WireWorktreeStatus::Creating => WorktreeHint {
+                text: format!("{} · making worktree…", worktree.branch),
+                tooltip: "Messages wait until the worktree is ready.".into(),
+                failed: false,
+            },
+            WireWorktreeStatus::Ready { path } => WorktreeHint {
+                text: format!("{} · worktree", worktree.branch),
+                tooltip: path.clone(),
+                failed: false,
+            },
+            WireWorktreeStatus::Failed { message } => WorktreeHint {
+                text: "Worktree failed".into(),
+                tooltip: message.clone(),
+                failed: true,
             },
         })
     }
@@ -1728,6 +1798,7 @@ fn project_row(project: &WireProject) -> ProjectRow {
         name: project.name.clone(),
         root: project.root.clone(),
         archived: project.archived_at_ms.is_some(),
+        new_threads_in_worktree: project.new_threads_in_worktree,
     }
 }
 
@@ -1745,6 +1816,7 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         auto_resume: thread.auto_resume,
         retry_turns: thread.retry_turns.clone(),
         permission_mode: thread.permission_mode,
+        worktree: thread.worktree.as_deref().cloned(),
     }
 }
 
@@ -1812,6 +1884,7 @@ mod tests {
             auto_resume: None,
             retry_turns: Vec::new(),
             permission_mode: None,
+            worktree: None,
         }
     }
 
@@ -1822,6 +1895,7 @@ mod tests {
             root: format!("C:\\work\\{name}"),
             created_at_ms: 0,
             archived_at_ms: None,
+            new_threads_in_worktree: false,
         }
     }
 
@@ -2039,6 +2113,7 @@ mod tests {
             Center::Draft {
                 project: "the-zed".into(),
                 root: Some("C:\\work\\the-zed".into()),
+                worktree: Some(false),
             }
         );
         assert!(sidebar(&model).contains(&"# the-zed (1) *".to_owned()));
@@ -2049,6 +2124,105 @@ mod tests {
                 title: "Fix login".into(),
                 project_id: Some(ProjectId::new(2)),
             }
+        );
+    }
+
+    /// A draft in a project offers its own worktree, starting as the
+    /// project's last thread did; chosen, the thread is created in one. A
+    /// draft in no project has no repository to make one of.
+    #[test]
+    fn a_draft_in_a_project_can_ask_for_a_worktree() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.upsert_project(&archived(project(2, "the-zed"), |p| {
+            p.new_threads_in_worktree = true;
+        }));
+        model.start_draft(Group::Project(ProjectId::new(2)));
+        assert!(matches!(
+            model.center(),
+            Center::Draft {
+                worktree: Some(true),
+                ..
+            }
+        ));
+        model.set_draft_worktree(false);
+        assert!(matches!(
+            model.center(),
+            Center::Draft {
+                worktree: Some(false),
+                ..
+            }
+        ));
+        model.set_draft_worktree(true);
+        let (_, command) = model.submit_create_thread("Fix login").unwrap();
+        assert_eq!(
+            command,
+            WireCommand::CreateThreadInWorktree {
+                title: "Fix login".into(),
+                project_id: ProjectId::new(2),
+            }
+        );
+        // A new draft starts from the project's choice again.
+        model.start_draft(Group::NoProject);
+        assert!(matches!(
+            model.center(),
+            Center::Draft { worktree: None, .. }
+        ));
+        model.set_draft_worktree(true);
+        let (_, command) = model.submit_create_thread("loose").unwrap();
+        assert!(matches!(
+            command,
+            WireCommand::CreateThread {
+                project_id: None,
+                ..
+            }
+        ));
+    }
+
+    /// The selected thread's composer says where it works: its branch in
+    /// its worktree, the worktree being made, or why it could not be.
+    #[test]
+    fn the_composer_says_which_worktree_the_thread_works_in() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.select_thread(ThreadId::new(1));
+        assert_eq!(model.worktree_hint(), None);
+        let with = |status| {
+            archived(thread(1, Some(1), "t"), |t| {
+                t.worktree = Some(Box::new(WireWorktree {
+                    branch: "oneiric/thread-1".into(),
+                    status,
+                }));
+            })
+        };
+        model.upsert_thread(&with(WireWorktreeStatus::Creating));
+        assert_eq!(
+            model.worktree_hint(),
+            Some(WorktreeHint {
+                text: "oneiric/thread-1 · making worktree…".into(),
+                tooltip: "Messages wait until the worktree is ready.".into(),
+                failed: false,
+            })
+        );
+        model.upsert_thread(&with(WireWorktreeStatus::Ready {
+            path: "C:\\wt\\app\\thread-1".into(),
+        }));
+        assert_eq!(
+            model.worktree_hint(),
+            Some(WorktreeHint {
+                text: "oneiric/thread-1 · worktree".into(),
+                tooltip: "C:\\wt\\app\\thread-1".into(),
+                failed: false,
+            })
+        );
+        model.upsert_thread(&with(WireWorktreeStatus::Failed {
+            message: "fatal: not a git repository".into(),
+        }));
+        assert_eq!(
+            model.worktree_hint(),
+            Some(WorktreeHint {
+                text: "Worktree failed".into(),
+                tooltip: "fatal: not a git repository".into(),
+                failed: true,
+            })
         );
     }
 

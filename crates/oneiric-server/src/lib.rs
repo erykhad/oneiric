@@ -21,8 +21,9 @@
 //! then each change. The connection only translates frames; [`wire`] maps
 //! domain types to wire types.
 //!
-//! Effects run on [`ClaudeExecutor`]: a thread's turns on the user's own
-//! `claude` (`oneiric-provider-claude`).
+//! Effects run on [`DaemonExecutor`]: a thread's worktree through the
+//! user's own `git` (`oneiric-git`), and its turns on [`ClaudeExecutor`],
+//! the user's own `claude` (`oneiric-provider-claude`).
 //!
 //! Binds to loopback by default. Pairing and scoped auth for remote clients
 //! are not implemented yet; do not expose this port beyond 127.0.0.1.
@@ -53,9 +54,11 @@ mod claude;
 pub mod test_support;
 mod transcript;
 mod wire;
+mod worktrees;
 
 pub use claude::{ClaudeExecutor, IDLE_STOP_AFTER};
 pub use transcript::{LiveStreaming, StreamingFeed};
+pub use worktrees::DaemonExecutor;
 
 /// What every connection shares: the engine, the settings, the plan usage,
 /// and the signal to close.

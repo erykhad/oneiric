@@ -7,7 +7,7 @@
 
 use oneiric_core::{
     AlwaysAllow, Answer, ApprovalDecision, Command, Event, PermissionMode, Project, ProjectId,
-    RequestKind, Thread, ThreadId, ThreadStatus,
+    RequestKind, Thread, ThreadId, ThreadStatus, Worktree, WorktreeState,
 };
 use oneiric_engine::{Change, CommittedEvent};
 use oneiric_protocol::providers::{
@@ -19,6 +19,7 @@ use oneiric_protocol::{
     self as protocol, ServerMessage, WireAlwaysAllow, WireAnswer, WireApproval,
     WireApprovalDecision, WireCommand, WireMachine, WirePermissionMode, WireProject, WireQuestion,
     WireQuestionOption, WireQueuedMessage, WireRequestKind, WireThread, WireThreadStatus,
+    WireWorktree, WireWorktreeStatus,
 };
 use oneiric_provider_claude::{
     FindError, FoundBy, PlanWindow, Program, SignIn, StatusReport, UsageReport, VersionError,
@@ -39,6 +40,12 @@ pub(crate) fn command(command: WireCommand) -> Command {
             title,
             project_id: project_id.map(project_id_from_wire),
         },
+        WireCommand::CreateThreadInWorktree { title, project_id } => {
+            Command::CreateThreadInWorktree {
+                title,
+                project_id: project_id_from_wire(project_id),
+            }
+        }
         WireCommand::RenameThread { thread_id, title } => Command::RenameThread {
             thread_id: thread_id_from_wire(thread_id),
             title,
@@ -151,6 +158,7 @@ pub(crate) fn project(project: &Project) -> WireProject {
         root: project.root.as_str().to_owned(),
         created_at_ms: project.created_at.as_millis(),
         archived_at_ms: project.archived_at.map(|at| at.as_millis()),
+        new_threads_in_worktree: project.new_threads_in_worktree,
     }
 }
 
@@ -203,6 +211,20 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
         auto_resume: thread.auto_resume,
         retry_turns: thread.retryable.keys().copied().collect(),
         permission_mode: thread.permission_mode.map(wire_permission_mode),
+        worktree: thread.worktree.as_ref().map(|w| Box::new(worktree(w))),
+    }
+}
+
+fn worktree(worktree: &Worktree) -> WireWorktree {
+    WireWorktree {
+        branch: worktree.branch.clone(),
+        status: match &worktree.state {
+            WorktreeState::Creating => WireWorktreeStatus::Creating,
+            WorktreeState::Ready { path } => WireWorktreeStatus::Ready { path: path.clone() },
+            WorktreeState::Failed { message } => WireWorktreeStatus::Failed {
+                message: message.clone(),
+            },
+        },
     }
 }
 
@@ -586,11 +608,12 @@ mod tests {
             provider_session: None,
             retryable: Default::default(),
             permission_mode: None,
+            worktree: None,
         };
         assert_eq!(
             change(&Change::ThreadUpserted {
                 seq: 9,
-                thread: row
+                thread: Box::new(row)
             }),
             ServerMessage::ThreadUpserted {
                 seq: 9,
@@ -607,6 +630,7 @@ mod tests {
                     auto_resume: Some(false),
                     retry_turns: Vec::new(),
                     permission_mode: None,
+                    worktree: None,
                 },
             }
         );
@@ -637,6 +661,7 @@ mod tests {
             provider_session: Some("s".into()),
             retryable: Default::default(),
             permission_mode: None,
+            worktree: None,
         };
         assert_eq!(
             thread(&waiting).status,
@@ -765,6 +790,7 @@ mod tests {
             root: ProjectRoot::from_stored("/work/oneiric".into()),
             created_at: Timestamp::from_millis(5),
             archived_at: None,
+            new_threads_in_worktree: false,
         };
         assert_eq!(
             change(&Change::ProjectUpserted {
@@ -779,6 +805,7 @@ mod tests {
                     root: "/work/oneiric".into(),
                     created_at_ms: 5,
                     archived_at_ms: None,
+                    new_threads_in_worktree: false,
                 },
             }
         );

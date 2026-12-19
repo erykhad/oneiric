@@ -95,7 +95,14 @@
   by the provider's id for it (Claude's `session_id`). A thread continues
   one provider session at a time; it is not the thread.
 - **Working folder**: the folder a thread's provider runs in: its project's
-  root, or the user's home folder for a thread in no project.
+  root, its own worktree, or the user's home folder for a thread in no project.
+- **Worktree (thread's)**: a git worktree of a thread's project on a
+  branch of its own (`oneiric/thread-<id>`), made by the daemon outside
+  the repository when the thread asks for one (ADR 0014). Being made,
+  ready (its working folder from then on) or failed. Opt-in per thread;
+  the project remembers its last thread's choice.
+- **`.worktreeinclude`**: a file at a repository's root naming, in
+  `.gitignore` syntax, the untracked files a new worktree gets a copy of.
 - **Pending request**: something a provider asked during a turn that waits
   for the user's answer: an approval, a question, or a plan to accept. It
   ends when answered, withdrawn by the provider, or when its turn ends

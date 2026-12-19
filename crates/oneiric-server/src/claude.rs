@@ -48,7 +48,7 @@ use oneiric_core::{
     AlwaysAllow, ApprovalDecision, ApprovalRequest, Command, Effect, Event, Question,
     QuestionOption, RequestKind, ThreadId, Timestamp, TurnOutcome, TurnUsage, WorkingFolder,
 };
-use oneiric_engine::{EffectContext, EffectFuture, Executor};
+use oneiric_engine::{EffectContext, EffectFuture, Executor, NoExecutor};
 use oneiric_provider_claude::{
     ApprovalAnswer, AskKind, ClaudeConfig, ConfigFeed, GivenAnswer, Launcher, Outcome,
     PermissionMode, Run, RunEvent, RunOptions, StartError, ToolApproval, TurnEnd, fixed_config,
@@ -259,6 +259,8 @@ impl Executor for ClaudeExecutor {
             }
             Effect::StopTurn { thread_id, turn } => self.stop_turn(*thread_id, *turn),
             Effect::EndRun { thread_id } => self.end_run(*thread_id),
+            // Not a turn: the daemon's executor runs it.
+            Effect::CreateWorktree { .. } => NoExecutor.run(effect, ctx),
         }
     }
 }
@@ -943,11 +945,12 @@ impl Owner {
     }
 }
 
-/// Where a thread's `claude` runs: its project's root, or `None` for the
-/// home folder.
+/// Where a thread's `claude` runs: its project's root or its worktree, or
+/// `None` for the home folder.
 fn cwd_of(folder: &WorkingFolder) -> Option<PathBuf> {
     match folder {
         WorkingFolder::Project(root) => Some(PathBuf::from(root.as_str())),
+        WorkingFolder::Worktree(path) => Some(PathBuf::from(path)),
         WorkingFolder::Home => None,
     }
 }

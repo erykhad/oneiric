@@ -48,6 +48,7 @@ fn clicking_new_thread_creates_the_thread_in_the_daemon(cx: &mut TestAppContext)
             approvals: Vec::new(),
             auto_resume: None,
             permission_mode: None,
+            worktree: None,
         }]
     );
 }

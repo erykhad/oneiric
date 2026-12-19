@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use oneiric_core::Timestamp;
-use oneiric_engine::{Clock, EngineHandle, NoExecutor};
+use oneiric_engine::{Clock, EngineHandle};
 use oneiric_protocol::settings::SettingOverride;
 pub use oneiric_provider_claude::testing::{FakeClaude, Recorded};
 pub use oneiric_provider_claude::{
@@ -149,8 +149,10 @@ pub struct TestDaemon {
     settings: Watched,
     /// What outranks the settings file, as `RUST_LOG` does in `oneiricd`.
     overrides: Vec<(String, SettingOverride)>,
-    /// What runs effects, kept across restarts; none without one.
+    /// What runs turns, kept across restarts; none without one.
     executor: Option<crate::ClaudeExecutor>,
+    /// Where threads' worktrees go; kept across restarts.
+    worktrees: tempfile::TempDir,
     /// The plan usage; kept across restarts.
     usage: UsageFeed,
     /// Claude's setup; kept across restarts.
@@ -239,6 +241,7 @@ impl TestDaemon {
             settings,
             overrides,
             executor: None,
+            worktrees: tempfile::tempdir().expect("temporary directory"),
             usage,
             providers,
             claude_config: None,
@@ -248,7 +251,7 @@ impl TestDaemon {
             store,
             daemon.daemon_settings(),
             (daemon.usage.clone(), daemon.providers.clone()),
-            None,
+            crate::DaemonExecutor::new(None, daemon.worktrees.path().to_owned()),
         );
         daemon
     }
@@ -345,7 +348,7 @@ impl TestDaemon {
             store,
             self.daemon_settings(),
             (self.usage.clone(), self.providers.clone()),
-            self.executor.clone(),
+            crate::DaemonExecutor::new(self.executor.clone(), self.worktrees.path().to_owned()),
         );
     }
 }
@@ -365,18 +368,11 @@ impl Running {
         store: Store,
         settings: crate::DaemonSettings,
         (usage, providers): (UsageFeed, StatusFeed),
-        executor: Option<crate::ClaudeExecutor>,
+        executor: crate::DaemonExecutor,
     ) -> Self {
         let clock = FixedClock(Timestamp::from_millis(FIXED_NOW_MS));
-        let streaming = executor
-            .as_ref()
-            .map(crate::ClaudeExecutor::streaming)
-            .unwrap_or_default();
-        let engine = match executor {
-            Some(executor) => oneiric_engine::spawn(store, clock, executor),
-            None => oneiric_engine::spawn(store, clock, NoExecutor),
-        }
-        .expect("engine");
+        let streaming = executor.streaming();
+        let engine = oneiric_engine::spawn(store, clock, executor).expect("engine");
         let (stop, stopped) = oneshot::channel::<()>();
         let served = engine.clone();
         let task = tokio::spawn(async move {

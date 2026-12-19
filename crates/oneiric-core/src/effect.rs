@@ -3,7 +3,7 @@
 //! runs them after the commit, and whatever they find out comes back as a
 //! [`Command`], decided like any other.
 
-use crate::{ApprovalDecision, Command, PermissionMode, ThreadId, WorkingFolder};
+use crate::{ApprovalDecision, Command, PermissionMode, ProjectRoot, ThreadId, WorkingFolder};
 
 /// A side effect a decision asks for, committed with its events so it
 /// exists if and only if they do, and run after the commit.
@@ -73,6 +73,17 @@ pub enum Effect {
     /// anything more: the thread was deleted. The executor hands it to
     /// the effect that owns the process, which closes it.
     EndRun { thread_id: ThreadId },
+    /// Make a git worktree of the repository at `repo` for the thread, on
+    /// a new branch `branch` from the repository's current commit, and
+    /// copy into it the files its `.worktreeinclude` names. The executor
+    /// chooses where it goes (outside the repository) and reports it with
+    /// [`Command::RecordWorktree`], or why it could not with
+    /// [`Command::FailWorktree`] (ADR 0014).
+    CreateWorktree {
+        thread_id: ThreadId,
+        repo: ProjectRoot,
+        branch: String,
+    },
 }
 
 impl Effect {
@@ -111,6 +122,12 @@ impl Effect {
             // the executor failed to deliver it, the turn cannot go on.
             Self::AnswerApproval { thread_id, .. } => Command::EndInterruptedTurn {
                 thread_id: *thread_id,
+            },
+            // It may have been made in part; it is not made again blindly,
+            // and the thread says what happened.
+            Self::CreateWorktree { thread_id, .. } => Command::FailWorktree {
+                thread_id: *thread_id,
+                message: "The daemon stopped before the worktree was ready.".into(),
             },
         }
     }
