@@ -710,6 +710,27 @@ impl WorkspaceModel {
         )
     }
 
+    /// Whether the selected thread is running a turn (waiting for a usage
+    /// limit counts): its composer's send button is then Stop, as the
+    /// design has it ("Stop replaces Send").
+    pub fn selected_running(&self) -> bool {
+        self.selected_thread()
+            .and_then(|id| self.thread(id))
+            .is_some_and(|thread| runs_turn(thread.status))
+    }
+
+    /// The command that stops the selected thread's turn (the Stop button,
+    /// Ctrl+.). `None` if no selected thread is running one, or there is
+    /// no connection (the status line says so). The turn may end before
+    /// the command arrives; the daemon then changes nothing.
+    pub fn submit_stop(&mut self) -> Option<(SubmissionId, WireCommand)> {
+        if !self.selected_running() {
+            return None;
+        }
+        let thread_id = self.selected_thread()?;
+        self.submit(Pending::Stop, WireCommand::StopTurn { thread_id })
+    }
+
     /// The approval cards over the selected thread's composer: what its
     /// agent waits for an answer to, oldest first. None for a draft.
     pub fn approvals(&self) -> Vec<ApprovalCard> {
@@ -1275,6 +1296,16 @@ fn group_name(projects: &[ProjectRow], group: Group) -> String {
             .map(|project| project.name.clone())
             .unwrap_or_default(),
         None => NO_PROJECT.to_owned(),
+    }
+}
+
+/// Whether a thread whose row says `status` is running a turn.
+fn runs_turn(status: WireThreadStatus) -> bool {
+    match status {
+        WireThreadStatus::Running
+        | WireThreadStatus::NeedsApproval
+        | WireThreadStatus::WaitingForUsageLimit { .. } => true,
+        WireThreadStatus::Idle => false,
     }
 }
 
@@ -1861,6 +1892,32 @@ mod tests {
             model.command_outcome(id, CommandOutcome::Accepted, ""),
             None
         );
+    }
+
+    #[test]
+    fn a_running_thread_can_be_stopped_and_an_idle_one_cannot() {
+        let mut model = selected_thread_with(WireThreadStatus::Idle);
+        assert!(!model.selected_running());
+        assert_eq!(model.submit_stop(), None);
+        for status in [
+            WireThreadStatus::Running,
+            WireThreadStatus::WaitingForUsageLimit { resets_at_ms: None },
+        ] {
+            let mut model = selected_thread_with(status);
+            assert!(model.selected_running());
+            let (id, command) = model.submit_stop().unwrap();
+            assert_eq!(
+                command,
+                WireCommand::StopTurn {
+                    thread_id: ThreadId::new(1)
+                }
+            );
+            // A stop that fails has nothing to put back.
+            let failed = CommandOutcome::Failed("x".into());
+            assert_eq!(model.command_outcome(id, failed, ""), None);
+        }
+        model.start_draft(Group::NoProject);
+        assert!(!model.selected_running());
     }
 
     /// The thread's row's second line: its age, then what it is doing.

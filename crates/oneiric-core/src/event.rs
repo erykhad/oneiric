@@ -106,6 +106,12 @@ pub enum Event {
         tool: String,
         reason: String,
     },
+    /// The user asked to stop the turn; the provider was asked to
+    /// interrupt it, and it ends when the provider says so.
+    TurnStopRequested {
+        thread_id: ThreadId,
+        turn: u64,
+    },
     /// The turn ended, with the provider's final reply and what it used
     /// when it said.
     TurnEnded {
@@ -146,6 +152,7 @@ impl Event {
             | Self::ApprovalRequested { thread_id, .. }
             | Self::ApprovalResolved { thread_id, .. }
             | Self::ToolCallDenied { thread_id, .. }
+            | Self::TurnStopRequested { thread_id, .. }
             | Self::TurnEnded { thread_id, .. } => Subject::Thread(*thread_id),
         }
     }

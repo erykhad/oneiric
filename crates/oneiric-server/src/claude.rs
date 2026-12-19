@@ -22,6 +22,11 @@
 //! the same way, and which answers `claude` only then. A request that
 //! cannot be recorded is denied at once, so `claude` never waits for an
 //! answer nobody can give.
+//!
+//! [`Effect::StopTurn`] is routed the same way: the request to interrupt
+//! a turn goes to the effect that owns the thread's process, which asks
+//! `claude` to interrupt it (once `claude` has begun it), and the turn
+//! ends as `claude` reports it (its pending approvals cancelled with it).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -95,6 +100,8 @@ enum Inbox {
         request_id: String,
         answer: ApprovalAnswer,
     },
+    /// Interrupt turn number `turn`, if it is the one running.
+    Stop { turn: u64 },
 }
 
 /// A turn handed to a thread's process.
@@ -168,6 +175,7 @@ impl Executor for ClaudeExecutor {
                 }
                 Box::pin(async { None })
             }
+            Effect::StopTurn { thread_id, turn } => self.stop_turn(*thread_id, *turn),
         }
     }
 }
@@ -193,7 +201,8 @@ impl ClaudeExecutor {
                 Err(mpsc::error::SendError(Inbox::Turn(message))) => {
                     return self.start(&mut threads, thread_id, message, options, None, ctx);
                 }
-                Err(mpsc::error::SendError(Inbox::Answer { .. })) => {
+                // A turn was sent, so a turn comes back.
+                Err(mpsc::error::SendError(Inbox::Answer { .. } | Inbox::Stop { .. })) => {
                     return Box::pin(async { None });
                 }
             },
@@ -201,6 +210,27 @@ impl ClaudeExecutor {
             None => None,
         };
         self.start(&mut threads, thread_id, message, options, previous, ctx)
+    }
+
+    /// Hand the request to stop turn `turn` to the thread's process. With
+    /// no process running (none started, or it is stopping after it went
+    /// idle), nothing runs the turn: it ends interrupted (refused, and so
+    /// harmless, if it has ended already).
+    fn stop_turn(&self, thread_id: ThreadId, turn: u64) -> EffectFuture {
+        let threads = self.inner.lock();
+        if let Some(SlotState::Live(inbox)) = threads.get(&thread_id).map(|slot| &slot.state)
+            && inbox.send(Inbox::Stop { turn }).is_ok()
+        {
+            return Box::pin(async { None });
+        }
+        let ended = Command::EndTurn {
+            thread_id,
+            turn,
+            outcome: TurnOutcome::Interrupted,
+            reply: None,
+            usage: None,
+        };
+        Box::pin(async move { Some(ended) })
     }
 }
 
@@ -233,6 +263,7 @@ impl ClaudeExecutor {
             process,
             ctx,
             current: None,
+            stop_wanted: None,
         };
         Box::pin(owner.own(messages, previous, options))
     }
@@ -282,6 +313,11 @@ struct Owner {
     ctx: EffectContext,
     /// The turn `claude` is running for the thread, if any.
     current: Option<u64>,
+    /// A turn the user asked to stop before `claude` had begun it: it is
+    /// interrupted as soon as `claude` begins it (an interrupt with no
+    /// turn running would stop nothing, and the next turn would be taken
+    /// for interrupted).
+    stop_wanted: Option<u64>,
 }
 
 impl Owner {
@@ -352,12 +388,20 @@ impl Owner {
                                 Err(_) => return self.exited(run, &mut messages).await,
                             }
                         }
+                        Some(Inbox::Stop { turn }) => self.stop_turn(&mut run, turn).await,
                     }
                 }
                 event = run.next_event() => match event {
                     Some(RunEvent::Idle) => {
                         if self.current.is_none() {
                             idle_since = Some(Instant::now());
+                        }
+                    }
+                    Some(RunEvent::TurnStarted) => {
+                        self.report(&mut run, RunEvent::TurnStarted).await;
+                        if self.stop_wanted.is_some() && self.stop_wanted == self.current {
+                            self.stop_wanted = None;
+                            self.interrupt(&mut run).await;
                         }
                     }
                     Some(event) => self.report(&mut run, event).await,
@@ -376,6 +420,35 @@ impl Owner {
                         None => idle_since = None,
                     }
                 }
+            }
+        }
+    }
+
+    /// The user asked to stop turn `turn`: interrupt it if `claude` is
+    /// running it, or as soon as `claude` begins it. A request for a turn
+    /// this process is not running (it has just ended) changes nothing.
+    async fn stop_turn(&mut self, run: &mut Run, turn: u64) {
+        if self.current != Some(turn) {
+            return;
+        }
+        if run.in_turn() {
+            self.interrupt(run).await;
+        } else {
+            self.stop_wanted = Some(turn);
+        }
+    }
+
+    /// Ask `claude` to interrupt its turn, waiting at most
+    /// [`TURN_END_GRACE`] for it to take the request; the turn then ends
+    /// as `claude` reports it.
+    async fn interrupt(&self, run: &mut Run) {
+        match tokio::time::timeout(TURN_END_GRACE, run.interrupt()).await {
+            Ok(Ok(())) => tracing::info!(thread = %self.thread_id, "claude interrupted the turn"),
+            Ok(Err(err)) => {
+                tracing::warn!(thread = %self.thread_id, %err, "claude refused the interrupt");
+            }
+            Err(_) => {
+                tracing::warn!(thread = %self.thread_id, "claude did not answer the interrupt")
             }
         }
     }
@@ -430,6 +503,7 @@ impl Owner {
                 }
             }
             RunEvent::TurnEnded(end) => {
+                self.stop_wanted = None;
                 let Some(turn) = self.current.take() else {
                     tracing::warn!(thread = %thread_id, "claude ended a turn no one started");
                     return;

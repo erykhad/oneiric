@@ -238,6 +238,34 @@ async fn a_tool_call_waits_for_approval_and_once_allowed_the_turn_finishes() {
 }
 
 #[tokio::test]
+async fn stopping_a_turn_interrupts_claude_and_the_thread_goes_back_to_idle() {
+    // interrupt.jsonl's turn runs `sleep 60` until the host interrupts it.
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "interrupt", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(
+        &mut client,
+        message(id, "Run this exact Bash command and nothing else: sleep 60"),
+    )
+    .await;
+    until_status(&mut client, id, WireThreadStatus::Running).await;
+    let stop = WireCommand::StopTurn { thread_id: id };
+    assert_eq!(send(&mut client, stop.clone()).await, Reply::Accepted);
+    until_status(&mut client, id, WireThreadStatus::Idle).await;
+
+    let events = daemon.events();
+    let thread_id = oneiric_core::ThreadId::new(id.get());
+    assert!(events.contains(&Event::TurnStopRequested { thread_id, turn: 1 }));
+    assert_eq!(turn_ends(&events)[..1], [(TurnOutcome::Interrupted, None)]);
+    // The process stays for the next message; a stop with nothing running
+    // changes nothing.
+    assert_eq!(claude.launches().len(), 1);
+    assert_eq!(send(&mut client, stop).await, Reply::Accepted);
+    assert_eq!(daemon.events().len(), events.len());
+}
+
+#[tokio::test]
 async fn a_denied_tool_call_is_recorded_and_the_turn_still_ends() {
     let claude = FakeClaude::playing([Recorded::new(VERSION, "tool-denied", 0)]);
     let daemon = TestDaemon::start_on_disk_with_claude(claude).await;

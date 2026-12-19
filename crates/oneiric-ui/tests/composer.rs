@@ -313,3 +313,36 @@ fn a_selected_threads_composer_sends_it_a_message(cx: &mut TestAppContext) {
     assert_eq!(message(cx), "Fix the login redirect");
     assert_eq!(composer_text(&view, cx), "");
 }
+
+/// While the selected thread runs a turn, Stop takes Send's place; it,
+/// or Ctrl+., stops the turn, and Enter still sends what is typed.
+#[gpui::test]
+fn a_running_threads_stop_button_and_ctrl_period_stop_its_turn(cx: &mut TestAppContext) {
+    let model = WorkspaceModel::fixture_with_turns();
+    let running = model.selected_thread().unwrap();
+    let (_view, recorder, cx) = open(cx, model);
+    assert!(cx.debug_bounds(selector::SEND_MESSAGE_BUTTON).is_none());
+
+    click(cx, selector::STOP_TURN_BUTTON);
+    click(cx, selector::MESSAGE_INPUT);
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-."
+    } else {
+        "ctrl-."
+    });
+    cx.simulate_input("Also add a test");
+    cx.simulate_keystrokes("enter");
+
+    let stop = WireCommand::StopTurn { thread_id: running };
+    assert_eq!(
+        recorder.sent(),
+        [
+            stop.clone(),
+            stop,
+            WireCommand::SendMessage {
+                thread_id: running,
+                text: "Also add a test".into(),
+            }
+        ]
+    );
+}

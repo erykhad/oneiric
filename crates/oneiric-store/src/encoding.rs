@@ -117,6 +117,10 @@ enum Stored {
         tool: String,
         reason: String,
     },
+    TurnStopRequested {
+        thread_id: u64,
+        turn: u64,
+    },
     TurnEnded {
         thread_id: u64,
         turn: u64,
@@ -389,6 +393,10 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             tool: tool.clone(),
             reason: reason.clone(),
         },
+        Event::TurnStopRequested { thread_id, turn } => Stored::TurnStopRequested {
+            thread_id: thread_id.get(),
+            turn: *turn,
+        },
         Event::TurnEnded {
             thread_id,
             turn,
@@ -538,6 +546,10 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             tool,
             reason,
         },
+        Stored::TurnStopRequested { thread_id, turn } => Event::TurnStopRequested {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+        },
         Stored::TurnEnded {
             thread_id,
             turn,
@@ -576,6 +588,10 @@ enum StoredEffect {
         request_id: String,
         decision: StoredDecision,
     },
+    StopTurn {
+        thread_id: u64,
+        turn: u64,
+    },
 }
 
 pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error> {
@@ -606,6 +622,10 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             turn: *turn,
             request_id: request_id.clone(),
             decision: (*decision).into(),
+        },
+        Effect::StopTurn { thread_id, turn } => StoredEffect::StopTurn {
+            thread_id: thread_id.get(),
+            turn: *turn,
         },
     };
     serde_json::to_string(&stored)
@@ -638,6 +658,10 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             turn,
             request_id,
             decision: decision.into(),
+        },
+        StoredEffect::StopTurn { thread_id, turn } => Effect::StopTurn {
+            thread_id: ThreadId::new(thread_id),
+            turn,
         },
     })
 }
@@ -842,6 +866,13 @@ mod tests {
                 r#"{"type":"tool_call_denied","thread_id":3,"turn":1,"tool":"Edit","reason":"no approvals yet"}"#,
             ),
             (
+                Event::TurnStopRequested {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                },
+                r#"{"type":"turn_stop_requested","thread_id":3,"turn":1}"#,
+            ),
+            (
                 Event::TurnEnded {
                     thread_id: ThreadId::new(3),
                     turn: 1,
@@ -929,10 +960,11 @@ mod tests {
                 | Event::ApprovalRequested { .. }
                 | Event::ApprovalResolved { .. }
                 | Event::ToolCallDenied { .. }
+                | Event::TurnStopRequested { .. }
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 27);
+        assert_eq!(pinned().len(), 28);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as
@@ -981,12 +1013,21 @@ mod tests {
                 },
                 r#"{"type":"answer_approval","thread_id":3,"turn":1,"request_id":"r-7","decision":"deny"}"#,
             ),
+            (
+                Effect::StopTurn {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                },
+                r#"{"type":"stop_turn","thread_id":3,"turn":2}"#,
+            ),
         ];
         for (effect, json) in pinned {
             // A new variant fails to compile here: pin its format, and bump
             // SCHEMA_VERSION so older builds refuse a log that holds it.
             match effect {
-                Effect::RunTurn { .. } | Effect::AnswerApproval { .. } => {}
+                Effect::RunTurn { .. }
+                | Effect::AnswerApproval { .. }
+                | Effect::StopTurn { .. } => {}
             }
             assert_eq!(encode_effect(&effect).unwrap(), json);
             assert_eq!(decode_effect(json).unwrap(), effect);

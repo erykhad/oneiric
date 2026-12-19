@@ -70,6 +70,9 @@ pub(crate) fn command(command: WireCommand) -> Command {
                 WireApprovalDecision::Deny => ApprovalDecision::Deny,
             },
         },
+        WireCommand::StopTurn { thread_id } => Command::StopTurn {
+            thread_id: thread_id_from_wire(thread_id),
+        },
     }
 }
 
@@ -355,6 +358,7 @@ mod tests {
                 started_at: Timestamp::from_millis(6),
                 waiting: Some(Some(Timestamp::from_millis(9_000))),
                 approvals: Vec::new(),
+                stopping: false,
             }),
             provider_session: Some("s".into()),
         };
@@ -370,6 +374,7 @@ mod tests {
                 started_at: Timestamp::from_millis(6),
                 waiting: None,
                 approvals: Vec::new(),
+                stopping: false,
             }),
             ..waiting.clone()
         };
@@ -388,6 +393,7 @@ mod tests {
                     },
                     requested_at: Timestamp::from_millis(8),
                 }],
+                stopping: false,
             }),
             ..waiting
         };
@@ -431,6 +437,18 @@ mod tests {
             Command::SendMessage {
                 thread_id: ThreadId::new(4),
                 text: " hi ".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_stop_names_its_thread() {
+        assert_eq!(
+            command(WireCommand::StopTurn {
+                thread_id: protocol::ThreadId::new(4),
+            }),
+            Command::StopTurn {
+                thread_id: ThreadId::new(4),
             }
         );
     }

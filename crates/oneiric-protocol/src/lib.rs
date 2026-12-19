@@ -34,7 +34,8 @@
 //! the client must discard what it had.
 //!
 //! A thread runs turns on its agent: [`WireCommand::SendMessage`] starts
-//! one, and the thread's row says what it is doing
+//! one, [`WireCommand::StopTurn`] stops it, and the thread's row says what
+//! it is doing
 //! ([`WireThread::status`]) as it changes. When the agent asks whether it
 //! may run a tool call, the row lists the request
 //! ([`WireThread::approvals`]) and its status is `needs_approval` until a
@@ -279,6 +280,13 @@ pub enum WireCommand {
         thread_id: ThreadId,
         request_id: String,
         decision: WireApprovalDecision,
+    },
+    /// Stop the thread's running turn: the agent is asked to interrupt
+    /// it, and its row goes back to `idle` when it has (any approval it
+    /// was waiting for is cancelled). Accepted, and nothing changes, when
+    /// no turn is running.
+    StopTurn {
+        thread_id: ThreadId,
     },
 }
 
@@ -531,6 +539,16 @@ mod tests {
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"needs_approval"},"approvals":[{"request_id":"r1","tool":"Bash","subject":"cargo test","requested_at_ms":5}]}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
         assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
+    }
+
+    #[test]
+    fn stop_turn_wire_format() {
+        let command = WireCommand::StopTurn {
+            thread_id: ThreadId::new(7),
+        };
+        let json = r#"{"type":"stop_turn","thread_id":7}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
     }
 
     #[test]

@@ -153,6 +153,20 @@ A thread runs turns on its provider, Claude, one at a time (ADR 0008):
    effect ends; the next message starts a new one with `--resume`. A
    `claude` that exits mid-turn fails the turn.
 
+**Stopping a turn.** `stop_turn { thread_id }` commits `TurnStopRequested`
+(the turn is marked stopping) and asks for `Effect::StopTurn`; with no turn
+running it changes nothing, and a second stop sends the request again with
+no new event. The executor routes the effect to the effect that owns the
+thread's `claude`, through the same inbox as later messages, and it ends at
+once. The owner sends `claude` its `interrupt` control request once
+`claude` has begun the turn (an interrupt before that would stop nothing,
+and the next turn would be taken for interrupted), and the turn ends
+`Interrupted` when `claude` says it has ended. The process stays for the
+next message. With no process for the thread (none started, or one
+stopping after it went idle), nothing can be running the turn, so the
+effect's result ends it interrupted. Approvals still pending when it ends are
+cancelled with it, as at any turn's end.
+
 **Approvals.** In the supervised mode Claude asks (`can_use_tool`) before
 an edit or a command it does not treat as read-only:
 
@@ -279,7 +293,11 @@ says it does, Deny and Allow) sits over the composer;
 `submit_approval` sends `resolve_approval`. A card's buttons wait while
 its answer is on its way, and the card goes when the row no longer lists
 it; a refusal shows in the notice. The canvas's key hints (Esc, Enter)
-are not drawn: the composer has the focus and takes those keys.
+are not drawn: the composer has the focus and takes those keys. While the selected thread runs a
+turn, Stop takes the send button's place (a filled button with a small
+square, tooltip "Stop · Ctrl ."), and it or Ctrl+. (Cmd+. on macOS; the
+`StopTurn` action) sends `stop_turn` through `WorkspaceModel::submit_stop`;
+Enter still sends what is typed.
 
 A project or thread is renamed in its sidebar row: Rename in the row's
 context menu (gpui-component's `ContextMenuExt`, so Shift+F10 opens it too),
