@@ -20,8 +20,8 @@
 //!   folder ([`RunOptions`], resuming its provider session), set to the
 //!   supervised permission mode, taking user messages and turning what
 //!   `claude` writes into [`RunEvent`]s, the adapter's canonical events.
-//!   Until approvals exist it denies every tool approval it is asked for
-//!   ([`APPROVALS_NOT_BUILT`]). A [`Launcher`] starts one: the user's own
+//!   It holds each tool approval `claude` asks for until [`Run::answer`]
+//!   gives the user's answer. A [`Launcher`] starts one: the user's own
 //!   `claude` ([`UsersClaude`]), or, behind `test-support`, a fake that
 //!   plays recordings (`testing::FakeClaude`). The daemon's executor
 //!   (in `oneiric-server`, the one crate that may reach the engine) drives
@@ -64,8 +64,9 @@ pub use monitor::{
 pub use oneiric_process::Stopped;
 pub use probe::{ProbeError, UsageProbe, probe_usage};
 pub use run::{
-    APPROVALS_NOT_BUILT, Launch, Launcher, Outcome, PERMISSION_MODE, Run, RunEvent, RunOptions,
-    StartError, TurnEnd, TurnUsage, USAGE_LIMIT_ERROR_PREFIXES, UsersClaude,
+    ApprovalAnswer, DENIED_MESSAGE, Launch, Launcher, Outcome, PERMISSION_MODE,
+    QUESTIONS_NOT_BUILT, Run, RunEvent, RunOptions, StartError, ToolApproval, TurnEnd, TurnUsage,
+    USAGE_LIMIT_ERROR_PREFIXES, UsersClaude,
 };
 pub use semver::Version;
 pub use session::{

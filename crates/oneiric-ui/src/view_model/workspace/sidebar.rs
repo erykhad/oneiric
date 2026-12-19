@@ -50,6 +50,7 @@ impl RowStatus {
                 };
                 (label, Tone::Warning)
             }
+            WireThreadStatus::NeedsApproval => ("Needs approval".to_owned(), Tone::Warning),
         };
         Some(Self { label, tone })
     }

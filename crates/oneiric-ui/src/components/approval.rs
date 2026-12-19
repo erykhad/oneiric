@@ -1,0 +1,235 @@
+//! [`Approval`]: the card that asks the user whether the agent may run a
+//! tool call, as the design canvas's "Approval" component (Page 3) draws
+//! it, and its gallery sheet ([`preview`]).
+
+use gpui::{
+    AnyElement, App, ClickEvent, IntoElement, ParentElement, Pixels, RenderOnce, Role, Styled,
+    Window, div, px,
+};
+
+use super::{ActionButton, ClickHandler};
+use crate::elements::{Accessible as _, Tag, selector};
+use crate::theme::{
+    ActiveColors as _, Color, ControlSize, HEADING_WEIGHT, Radius, StyledTypography as _, TextSize,
+};
+use crate::view_model::{ApprovalCard, Tone};
+
+/// What the card's buttons say, and its state.
+pub const ALLOW_LABEL: &str = "Allow";
+pub const DENY_LABEL: &str = "Deny";
+pub const NEEDS_APPROVAL_LABEL: &str = "Needs approval";
+
+/// The canvas's rows: what is asked, 34 tall, then its detail and the
+/// buttons, 36; 12 in from the sides (6 at the buttons' end).
+const ASK_HEIGHT: Pixels = px(34.);
+const ANSWER_HEIGHT: Pixels = px(36.);
+const INSET: Pixels = px(12.);
+const BUTTONS_INSET: Pixels = px(6.);
+
+/// One tool call waiting for the user: the tool and what it acts on, in
+/// monospace, with "Needs approval" in the warning tone; under a rule,
+/// what the agent says it does and the Deny and Allow buttons. While an
+/// answer is on its way, the buttons wait.
+#[derive(IntoElement)]
+pub struct Approval {
+    card: ApprovalCard,
+    on_allow: Option<ClickHandler>,
+    on_deny: Option<ClickHandler>,
+}
+
+impl Approval {
+    pub fn new(card: ApprovalCard) -> Self {
+        Self {
+            card,
+            on_allow: None,
+            on_deny: None,
+        }
+    }
+
+    pub fn on_allow(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_allow = Some(Box::new(handler));
+        self
+    }
+
+    pub fn on_deny(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_deny = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for Approval {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.colors();
+        let card = self.card;
+        let button = |selector: String, label: &'static str, handler: Option<ClickHandler>| {
+            let button = ActionButton::new(Tag::new(selector, Role::Button, label))
+                .control_size(ControlSize::Small)
+                .disabled(card.answering);
+            match handler {
+                Some(handler) => button.on_click(handler),
+                None => button,
+            }
+        };
+        let deny = button(
+            selector::deny_approval(&card.request_id),
+            DENY_LABEL,
+            self.on_deny,
+        )
+        .subtle();
+        let allow = button(
+            selector::allow_approval(&card.request_id),
+            ALLOW_LABEL,
+            self.on_allow,
+        );
+        let ask = div()
+            .h(ASK_HEIGHT)
+            .px(INSET)
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_none()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.color(Color::Muted))
+                    .child(card.tool.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .typography(TextSize::Code, cx)
+                    .text_color(colors.text_strong)
+                    .child(card.subject.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.tone(Tone::Warning))
+                    .child(NEEDS_APPROVAL_LABEL),
+            );
+        let answer = div()
+            .h(ANSWER_HEIGHT)
+            .pl(INSET)
+            .pr(BUTTONS_INSET)
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.color(Color::Muted))
+                    .children(card.detail.clone()),
+            )
+            .child(deny)
+            .child(allow);
+        let label = format!("{} wants to run {}", card.tool, card.subject);
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .rounded(Radius::Block.px())
+            .border_1()
+            .border_color(colors.border_variant)
+            .child(ask)
+            .child(div().h(px(1.)).bg(colors.border_variant))
+            .child(answer)
+            .tagged(Tag::new(
+                selector::approval(&card.request_id),
+                Role::Group,
+                label,
+            ))
+    }
+}
+
+/// The card in each state, for the gallery (`just gallery approval`).
+pub fn preview(_window: &mut Window, cx: &mut App) -> AnyElement {
+    let card =
+        |id: &str, tool: &str, subject: &str, detail: Option<&str>, answering| ApprovalCard {
+            request_id: id.into(),
+            tool: tool.into(),
+            subject: subject.into(),
+            detail: detail.map(Into::into),
+            answering,
+        };
+    let cases = [
+        (
+            "A command, with what the agent says it does",
+            card(
+                "a",
+                "Bash",
+                "cargo add gpui-component --features tree-sitter",
+                Some("Add the component library to oneiric-ui"),
+                false,
+            ),
+        ),
+        (
+            "An edit, with nothing more to say",
+            card(
+                "b",
+                "Edit",
+                "C:\\work\\oneiric\\crates\\oneiric-ui\\src\\views.rs",
+                None,
+                false,
+            ),
+        ),
+        (
+            "A long command, cut to its first line",
+            card(
+                "c",
+                "Bash",
+                "cd crates/oneiric-server && cargo nextest run --no-tests=warn --test turns --test settings …",
+                Some("Run the daemon's end-to-end tests"),
+                false,
+            ),
+        ),
+        (
+            "Answered: the buttons wait",
+            card(
+                "d",
+                "Write",
+                "C:\\work\\oneiric\\hello.txt",
+                Some("hello.txt"),
+                true,
+            ),
+        ),
+    ];
+    let colors = cx.colors();
+    let (background, text) = (colors.background, colors.text);
+    let mut sheet = div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .gap_6()
+        .p_5()
+        .bg(background)
+        .text_color(text);
+    for (name, card) in cases {
+        sheet = sheet.child(
+            div()
+                .w(px(640.))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .typography(TextSize::Ui, cx)
+                        .font_weight(HEADING_WEIGHT)
+                        .child(name),
+                )
+                .child(Approval::new(card)),
+        );
+    }
+    sheet.into_any_element()
+}

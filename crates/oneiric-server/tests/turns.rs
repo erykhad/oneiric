@@ -10,8 +10,11 @@
 use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
-use oneiric_core::{Event, TurnOutcome};
-use oneiric_protocol::{ServerMessage, ThreadId, WireCommand, WireThread, WireThreadStatus};
+use oneiric_core::{ApprovalOutcome, Event, TurnOutcome};
+use oneiric_protocol::{
+    ServerMessage, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireThread,
+    WireThreadStatus,
+};
 use oneiric_server::test_support::{FakeClaude, Recorded, TestDaemon};
 
 const VERSION: &str = "2.1.352";
@@ -292,6 +295,98 @@ async fn a_stop_pauses_the_queue_until_the_user_sends_again() {
     );
 }
 
+/// Wait (up to 10 s) for thread `id`'s row to need approval; the row.
+async fn until_asked(client: &mut Client<()>, id: ThreadId) -> WireThread {
+    let wait = async {
+        loop {
+            if let Incoming::Message(ServerMessage::ThreadUpserted { thread, .. }) =
+                client.next_message().await.unwrap()
+                && thread.thread_id == id
+                && thread.status == WireThreadStatus::NeedsApproval
+            {
+                return thread;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap_or_else(|_| panic!("thread {id:?} never needed approval"))
+}
+
+fn resolve(thread_id: ThreadId, request_id: &str, decision: WireApprovalDecision) -> WireCommand {
+    WireCommand::ResolveApproval {
+        thread_id,
+        request_id: request_id.into(),
+        decision,
+    }
+}
+
+/// How each approval in `events` ended: request id and outcome.
+fn approvals_resolved(events: &[Event]) -> Vec<(String, ApprovalOutcome)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ApprovalResolved {
+                request_id,
+                outcome,
+                ..
+            } => Some((request_id.clone(), *outcome)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// tool-allowed.jsonl's request to write `hello.txt`, once scrubbed.
+const WRITE_REQUEST: &str = "00000000-0000-0000-0000-000000000032";
+
+#[tokio::test]
+async fn a_tool_call_waits_for_approval_and_once_allowed_the_turn_finishes() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "tool-allowed", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(&mut client, message(id, "Write hi to hello.txt")).await;
+
+    let row = until_asked(&mut client, id).await;
+    assert_eq!(
+        row.approvals,
+        [WireApproval {
+            request_id: WRITE_REQUEST.into(),
+            tool: "Write".into(),
+            subject: "<project>\\hello.txt".into(),
+            description: Some("hello.txt".into()),
+            requested_at_ms: row.approvals[0].requested_at_ms,
+        }]
+    );
+    let reply = send(
+        &mut client,
+        resolve(id, WRITE_REQUEST, WireApprovalDecision::Allow),
+    )
+    .await;
+    assert_eq!(reply, Reply::Accepted);
+    until_status(&mut client, id, WireThreadStatus::Idle).await;
+
+    let events = daemon.events();
+    assert_eq!(
+        approvals_resolved(&events),
+        [(WRITE_REQUEST.into(), ApprovalOutcome::Allowed)]
+    );
+    assert_eq!(
+        turn_ends(&events),
+        [(TurnOutcome::Completed, Some("done".into()))]
+    );
+    // Answered once: again, there is nothing waiting.
+    let again = send(
+        &mut client,
+        resolve(id, WRITE_REQUEST, WireApprovalDecision::Deny),
+    )
+    .await;
+    assert!(
+        matches!(&again, Reply::Rejected(reason) if reason.contains("has no approval")),
+        "{again:?}"
+    );
+}
+
 #[tokio::test]
 async fn stopping_a_turn_interrupts_claude_and_the_thread_goes_back_to_idle() {
     // interrupt.jsonl's turn runs `sleep 60` until the host interrupts it.
@@ -331,18 +426,74 @@ async fn a_denied_tool_call_is_recorded_and_the_turn_still_ends() {
         message(id, "Use the Edit tool to change the heading"),
     )
     .await;
+    let row = until_asked(&mut client, id).await;
+    assert_eq!(row.approvals[0].tool, "Edit");
+    let request_id = row.approvals[0].request_id.clone();
+    let reply = send(
+        &mut client,
+        resolve(id, &request_id, WireApprovalDecision::Deny),
+    )
+    .await;
+    assert_eq!(reply, Reply::Accepted);
+    until_status(&mut client, id, WireThreadStatus::Idle).await;
+    let events = daemon.events();
+    assert_eq!(
+        approvals_resolved(&events),
+        [(request_id, ApprovalOutcome::Denied)]
+    );
+    assert_eq!(
+        turn_ends(&events),
+        [(TurnOutcome::Completed, Some("denied".into()))]
+    );
+}
+
+#[tokio::test]
+async fn an_approval_still_waiting_when_claude_exits_is_cancelled_with_the_turn() {
+    // tool-allowed cut at its request, then claude dies (synthetic).
+    let claude = FakeClaude::playing([Recorded::new("synthetic", "approval-exit", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(&mut client, message(id, "Write hi to hello.txt")).await;
+    until_status(&mut client, id, WireThreadStatus::Running).await;
+    // The turn failed, and its row says so.
+    until_status(&mut client, id, WireThreadStatus::Failed).await;
+
+    let events = daemon.events();
+    assert_eq!(
+        approvals_resolved(&events),
+        [(WRITE_REQUEST.into(), ApprovalOutcome::Cancelled)]
+    );
+    let ends = turn_ends(&events);
+    assert!(
+        matches!(&ends[..], [(TurnOutcome::Failed { message }, None)] if message.starts_with("claude exited")),
+        "{ends:?}"
+    );
+    // Nothing is left to answer.
+    let late = send(
+        &mut client,
+        resolve(id, WRITE_REQUEST, WireApprovalDecision::Allow),
+    )
+    .await;
+    assert!(matches!(late, Reply::Rejected(_)), "{late:?}");
+}
+
+#[tokio::test]
+async fn a_question_claude_asks_is_declined_at_once_until_it_can_be_shown() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "ask-user-question", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(&mut client, message(id, "Ask me which language I prefer")).await;
     until_status(&mut client, id, WireThreadStatus::Running).await;
     until_status(&mut client, id, WireThreadStatus::Idle).await;
     let events = daemon.events();
     assert!(events.iter().any(|event| matches!(
         event,
         Event::ToolCallDenied { tool, reason, .. }
-            if tool == "Edit" && reason.starts_with("oneiric can't ask for approval yet")
+            if tool == "AskUserQuestion" && reason.starts_with("oneiric can't show this")
     )));
-    assert_eq!(
-        turn_ends(&events),
-        [(TurnOutcome::Completed, Some("denied".into()))]
-    );
+    assert!(approvals_resolved(&events).is_empty());
 }
 
 #[tokio::test]

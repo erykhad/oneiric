@@ -29,13 +29,15 @@ pub use file::{footprint, remove, restore, snapshot};
 /// database at 1 migrates by gaining an empty outbox. 3 added the first
 /// effect, `run_turn` (and turns' events): nothing changes on disk, but a
 /// build at 2 could not read such an outbox row, so it must refuse the
-/// database (see `encoding`). 4 added stopping a turn: the `stop_turn`
-/// effect and the `turn_stop_requested` event, which a build at 3 cannot
-/// read. 5 added the queue's events (`message_queued` and the rest), which
-/// a build at 4 cannot read. 6 added archiving a thread once its turn
-/// ends (`thread_archive_requested`) and the `end_run` effect that stops a
-/// deleted thread's process.
-pub const SCHEMA_VERSION: u32 = 6;
+/// database (see `encoding`). 4 added approvals: the `answer_approval`
+/// effect and the `approval_requested` and `approval_resolved` events,
+/// none of which a build at 3 can read; nothing else changes on disk. 5
+/// added stopping a turn: the `stop_turn` effect and the
+/// `turn_stop_requested` event, which a build at 4 cannot read. 6 added the queue's
+/// events (`message_queued` and the rest), which a build at 5 cannot read. 7 added
+/// archiving a thread once its turn ends (`thread_archive_requested`) and
+/// the `end_run` effect that stops a deleted thread's process.
+pub const SCHEMA_VERSION: u32 = 7;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

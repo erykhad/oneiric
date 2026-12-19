@@ -28,7 +28,7 @@ pub struct Scenario {
 }
 
 /// Every scenario, in the order `record-claude` runs them.
-pub const ALL: [Scenario; 18] = [
+pub const ALL: [Scenario; 19] = [
     Scenario {
         name: "plain-turn",
         run: plain_turn,
@@ -37,6 +37,11 @@ pub const ALL: [Scenario; 18] = [
     Scenario {
         name: "tool-allowed",
         run: tool_allowed,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "approval-exit",
+        run: approval_exit,
         only_when_named: false,
     },
     Scenario {
@@ -170,6 +175,25 @@ fn tool_allowed(run: &mut Run) -> Result<()> {
         bail!("the allowed Write did not create hello.txt");
     }
     Ok(())
+}
+
+/// A tool approval still waiting when `claude` dies: `tool-allowed`'s
+/// prompt, and at its first `can_use_tool` request the recorder kills the
+/// process tree instead of answering, as a crash or a killed host ends it.
+fn approval_exit(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &[])?;
+    p.user(
+        "Use the Write tool to create a file named hello.txt containing exactly: hi. \
+         Then reply with: done",
+    )?;
+    p.until(TURN_TIMEOUT, |_, line| {
+        Ok(if is_tool_request(line) {
+            Step::Done
+        } else {
+            Step::Continue
+        })
+    })?;
+    p.kill("claude ends while a tool approval waits for its answer")
 }
 
 fn tool_denied(run: &mut Run) -> Result<()> {

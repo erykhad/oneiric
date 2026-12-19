@@ -1,7 +1,8 @@
 //! Ready-made models for the gallery and tests.
 
 use oneiric_protocol::{
-    ProjectId, ThreadId, WireMachine, WireProject, WireQueuedMessage, WireThread, WireThreadStatus,
+    ProjectId, ThreadId, WireApproval, WireMachine, WireProject, WireQueuedMessage, WireThread,
+    WireThreadStatus,
 };
 
 use super::WorkspaceModel;
@@ -31,6 +32,7 @@ impl WorkspaceModel {
                 status: Default::default(),
                 queue: Vec::new(),
                 queue_paused: false,
+                approvals: Vec::new(),
             })
             .collect();
         model.show_snapshot(&[], &threads);
@@ -59,6 +61,7 @@ impl WorkspaceModel {
             status: Default::default(),
             queue: Vec::new(),
             queue_paused: false,
+            approvals: Vec::new(),
         };
         model.show_snapshot(
             &[
@@ -103,6 +106,7 @@ impl WorkspaceModel {
             status: Default::default(),
             queue: Vec::new(),
             queue_paused: false,
+            approvals: Vec::new(),
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(3),
@@ -113,6 +117,7 @@ impl WorkspaceModel {
             status: Default::default(),
             queue: Vec::new(),
             queue_paused: false,
+            approvals: Vec::new(),
         });
         model.toggle_archived();
         model
@@ -138,6 +143,7 @@ impl WorkspaceModel {
             },
             queue: Vec::new(),
             queue_paused: false,
+            approvals: Vec::new(),
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(3),
@@ -150,6 +156,7 @@ impl WorkspaceModel {
             },
             queue: Vec::new(),
             queue_paused: false,
+            approvals: Vec::new(),
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(1),
@@ -160,6 +167,7 @@ impl WorkspaceModel {
             status: WireThreadStatus::Failed,
             queue: Vec::new(),
             queue_paused: false,
+            approvals: Vec::new(),
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(4),
@@ -168,6 +176,34 @@ impl WorkspaceModel {
             created_at_ms: minutes_ago(0),
             archived_at_ms: None,
             status: WireThreadStatus::Running,
+            queue: Vec::new(),
+            queue_paused: false,
+            approvals: Vec::new(),
+        });
+        model.set_now(now);
+        model.select_thread(ThreadId::new(4));
+        model
+    }
+
+    /// [`Self::fixture_with_projects`] with one thread (selected) whose
+    /// agent asks to run a command, for the gallery and tests.
+    pub fn fixture_with_approval() -> Self {
+        let mut model = Self::fixture_with_projects();
+        let now = unix_now_ms();
+        model.upsert_thread(&WireThread {
+            thread_id: ThreadId::new(4),
+            project_id: Some(ProjectId::new(1)),
+            title: "Projects and threads in the sidebar".into(),
+            created_at_ms: minutes_ago(0),
+            archived_at_ms: None,
+            status: WireThreadStatus::NeedsApproval,
+            approvals: vec![WireApproval {
+                request_id: "r1".into(),
+                tool: "Bash".into(),
+                subject: "cargo add gpui-component --features tree-sitter".into(),
+                description: Some("Add the component library to oneiric-ui".into()),
+                requested_at_ms: now,
+            }],
             queue: Vec::new(),
             queue_paused: false,
         });
@@ -210,6 +246,7 @@ impl WorkspaceModel {
             },
             queue,
             queue_paused: paused,
+            approvals: Vec::new(),
         });
         model
     }

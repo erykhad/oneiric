@@ -1,7 +1,10 @@
 //! What happened: [`Event`]s, committed facts that are never rejected, and
 //! the [`Subject`] each one changes.
 
-use crate::{ProjectId, ProjectRoot, ThreadId, Timestamp, TurnOutcome, TurnUsage};
+use crate::{
+    ApprovalOutcome, ApprovalRequest, ProjectId, ProjectRoot, ThreadId, Timestamp, TurnOutcome,
+    TurnUsage,
+};
 
 /// A fact that happened. Events are never rejected once committed.
 ///
@@ -84,8 +87,25 @@ pub enum Event {
         thread_id: ThreadId,
         turn: u64,
     },
-    /// The provider asked to run `tool` during the turn and was told no,
-    /// for `reason` (until approvals exist, every such request is denied).
+    /// The provider asked, during the turn, whether it may run a tool
+    /// call; the request waits for the user's answer.
+    ApprovalRequested {
+        thread_id: ThreadId,
+        turn: u64,
+        request: ApprovalRequest,
+        requested_at: Timestamp,
+    },
+    /// The turn's approval `request_id` no longer waits: the user allowed
+    /// or denied it, or it was cancelled (withdrawn, or its turn ended).
+    ApprovalResolved {
+        thread_id: ThreadId,
+        turn: u64,
+        request_id: String,
+        outcome: ApprovalOutcome,
+    },
+    /// The provider asked to run `tool` during the turn and was told no at
+    /// once, for `reason`, without asking the user (a question or a plan
+    /// to accept, which oneiric cannot show yet).
     ToolCallDenied {
         thread_id: ThreadId,
         turn: u64,
@@ -170,6 +190,8 @@ impl Event {
             | Self::ProviderSessionStarted { thread_id, .. }
             | Self::UsageLimitWaitStarted { thread_id, .. }
             | Self::UsageLimitWaitEnded { thread_id, .. }
+            | Self::ApprovalRequested { thread_id, .. }
+            | Self::ApprovalResolved { thread_id, .. }
             | Self::ToolCallDenied { thread_id, .. }
             | Self::TurnStopRequested { thread_id, .. }
             | Self::MessageQueued { thread_id, .. }
