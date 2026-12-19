@@ -1,6 +1,6 @@
 //! [`Approval`]: the card that asks the user whether the agent may run a
-//! tool call, as the design canvas's "Approval" component (Page 3) draws
-//! it, and its gallery sheet ([`preview`]).
+//! tool call, as the design canvas's "Approval" component (Page 3) and
+//! boards 12, 33 and 34 draw it, and its gallery sheet ([`preview`]).
 
 use gpui::{
     AnyElement, App, ClickEvent, IntoElement, ParentElement, Pixels, RenderOnce, Role, Styled,
@@ -12,7 +12,7 @@ use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
     ActiveColors as _, Color, ControlSize, HEADING_WEIGHT, Radius, StyledTypography as _, TextSize,
 };
-use crate::view_model::{ApprovalCard, Tone};
+use crate::view_model::{AlwaysButton, ApprovalCard, Tone};
 
 /// What the card's buttons say, and its state.
 pub const ALLOW_LABEL: &str = "Allow";
@@ -28,12 +28,15 @@ const BUTTONS_INSET: Pixels = px(6.);
 
 /// One tool call waiting for the user: the tool and what it acts on, in
 /// monospace, with "Needs approval" in the warning tone; under a rule,
-/// what the agent says it does and the Deny and Allow buttons. While an
-/// answer is on its way, the buttons wait.
+/// what the agent says it does and the Deny button, the button that
+/// allows it always when the agent offers that (its rule named, its
+/// tooltip saying what it does), and Allow. While an answer is on its
+/// way, the buttons wait.
 #[derive(IntoElement)]
 pub struct Approval {
     card: ApprovalCard,
     on_allow: Option<ClickHandler>,
+    on_always: Option<ClickHandler>,
     on_deny: Option<ClickHandler>,
 }
 
@@ -42,8 +45,17 @@ impl Approval {
         Self {
             card,
             on_allow: None,
+            on_always: None,
             on_deny: None,
         }
+    }
+
+    pub fn on_always(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_always = Some(Box::new(handler));
+        self
     }
 
     pub fn on_allow(
@@ -67,7 +79,7 @@ impl RenderOnce for Approval {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.colors();
         let card = self.card;
-        let button = |selector: String, label: &'static str, handler: Option<ClickHandler>| {
+        let button = |selector: String, label: &str, handler: Option<ClickHandler>| {
             let button = ActionButton::new(Tag::new(selector, Role::Button, label))
                 .control_size(ControlSize::Small)
                 .disabled(card.answering);
@@ -82,6 +94,30 @@ impl RenderOnce for Approval {
             self.on_deny,
         )
         .subtle();
+        let always = card.always.clone().map(
+            |AlwaysButton {
+                 label,
+                 rule,
+                 tooltip,
+             }| {
+                let always = button(
+                    selector::always_approval(&card.request_id),
+                    &match &rule {
+                        Some(rule) => format!("{label} {rule}"),
+                        None => label.to_owned(),
+                    },
+                    self.on_always,
+                )
+                .subtle()
+                .tooltip(tooltip);
+                // The label's words, then the rule in code type; the tag
+                // keeps both for assistive technology.
+                match rule {
+                    Some(rule) => always.text(label).code(rule),
+                    None => always,
+                }
+            },
+        );
         let allow = button(
             selector::allow_approval(&card.request_id),
             ALLOW_LABEL,
@@ -133,6 +169,7 @@ impl RenderOnce for Approval {
                     .children(card.detail.clone()),
             )
             .child(deny)
+            .children(always)
             .child(allow);
         let label = format!("{} wants to run {}", card.tool, card.subject);
         div()
@@ -161,8 +198,17 @@ pub fn preview(_window: &mut Window, cx: &mut App) -> AnyElement {
             tool: tool.into(),
             subject: subject.into(),
             detail: detail.map(Into::into),
+            always: None,
             answering,
         };
+    let always = |card: ApprovalCard, label, rule: Option<&str>, tooltip: &str| ApprovalCard {
+        always: Some(AlwaysButton {
+            label,
+            rule: rule.map(Into::into),
+            tooltip: tooltip.into(),
+        }),
+        ..card
+    };
     let cases = [
         (
             "A command, with what the agent says it does",
@@ -192,6 +238,36 @@ pub fn preview(_window: &mut Window, cx: &mut App) -> AnyElement {
                 "cd crates/oneiric-server && cargo nextest run --no-tests=warn --test turns --test settings …",
                 Some("Run the daemon's end-to-end tests"),
                 false,
+            ),
+        ),
+        (
+            "A command Claude offers a rule for (board 33)",
+            always(
+                card(
+                    "e",
+                    "Bash",
+                    "pnpm add ioredis",
+                    Some("Changes package.json, pnpm-lock.yaml · npm registry"),
+                    false,
+                ),
+                crate::view_model::ALWAYS_ALLOW_LABEL,
+                Some("pnpm add"),
+                "Don’t ask again in api-server for pnpm add. Claude saves the rule in the project’s settings.",
+            ),
+        ),
+        (
+            "An edit: allow all edits (board 34)",
+            always(
+                card(
+                    "f",
+                    "Edit",
+                    "src/server/middleware/rateLimit.ts",
+                    Some("rateLimit.ts"),
+                    false,
+                ),
+                crate::view_model::ALLOW_ALL_EDITS_LABEL,
+                None,
+                "This thread switches to Accept edits: file edits go ahead, commands still ask.",
             ),
         ),
         (

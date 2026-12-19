@@ -11,9 +11,10 @@ mod workspace;
 
 pub use menu_bar::MenuBar;
 pub use workspace::{
-    Account, ApprovalCard, Banner, Center, DELETE_THREAD_LABEL, DeletePrompt, FullScreenToggle,
-    Group, NEW_THREAD_LABEL, NO_PROJECT, PaletteThread, ProjectRow, Restore, RightPanel, RightTab,
-    RowMenu, RowStatus, Selection, SidebarBody, SidebarEntry, Target, ThreadRow, WorkspaceModel,
+    ALLOW_ALL_EDITS_LABEL, ALWAYS_ALLOW_LABEL, Account, AlwaysButton, ApprovalCard, Banner, Center,
+    DELETE_THREAD_LABEL, DeletePrompt, FullScreenToggle, Group, ModeChip, NEW_THREAD_LABEL,
+    NO_PROJECT, PaletteThread, ProjectRow, Restore, RightPanel, RightTab, RowMenu, RowStatus,
+    Selection, SidebarBody, SidebarEntry, Target, ThreadRow, WorkspaceModel,
 };
 pub use workspace::{
     CONVERSATION_FIXTURES, MESSAGE_PLACEHOLDER, QUEUE_PLACEHOLDER, QueueEntry, QueueList,

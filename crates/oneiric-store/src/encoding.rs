@@ -14,15 +14,17 @@
 //! restores the snapshot instead of migrating down).
 
 use oneiric_core::{
-    ApprovalRequest, Effect, Event, ProjectId, ProjectRoot, ThreadId, Timestamp, TurnOutcome,
-    TurnUsage, WorkingFolder,
+    AlwaysAllow, ApprovalRequest, Effect, Event, PermissionMode, ProjectId, ProjectRoot, ThreadId,
+    Timestamp, TurnOutcome, TurnUsage, WorkingFolder,
 };
 use serde::{Deserialize, Serialize};
 
 mod approval;
 mod transcript;
 
-use approval::{StoredApprovalOutcome, StoredDecision, StoredRequestKind};
+use approval::{
+    StoredAlways, StoredApprovalOutcome, StoredDecision, StoredPlanMode, StoredRequestKind,
+};
 use transcript::StoredItem;
 
 /// An event as stored in the `payload` column.
@@ -90,6 +92,11 @@ enum Stored {
         /// `null`: the thread follows the user's setting.
         auto_resume: Option<bool>,
     },
+    /// Schema 12.
+    PermissionModeSet {
+        thread_id: u64,
+        mode: StoredPlanMode,
+    },
     ProviderSessionStarted {
         thread_id: u64,
         session_id: String,
@@ -120,6 +127,10 @@ enum Stored {
         /// Absent for a tool call, as in every request before schema 10.
         #[serde(default, skip_serializing_if = "StoredRequestKind::is_tool")]
         kind: StoredRequestKind,
+        /// What allowing it always grants; absent when it offers nothing,
+        /// as in every request before schema 12.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        always: Option<StoredAlways>,
         /// Milliseconds since the Unix epoch.
         requested_at: u64,
     },
@@ -342,6 +353,10 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             thread_id: thread_id.get(),
             auto_resume: *auto_resume,
         },
+        Event::PermissionModeSet { thread_id, mode } => Stored::PermissionModeSet {
+            thread_id: thread_id.get(),
+            mode: (*mode).into(),
+        },
         Event::ProviderSessionStarted {
             thread_id,
             session_id,
@@ -376,6 +391,7 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             description: request.description.clone(),
             tool_call: request.tool_call.clone(),
             kind: (&request.kind).into(),
+            always: request.always.as_ref().map(StoredAlways::from),
             requested_at: requested_at.as_millis(),
         },
         Event::ApprovalResolved {
@@ -554,6 +570,10 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             thread_id: ThreadId::new(thread_id),
             auto_resume,
         },
+        Stored::PermissionModeSet { thread_id, mode } => Event::PermissionModeSet {
+            thread_id: ThreadId::new(thread_id),
+            mode: mode.into(),
+        },
         Stored::ProviderSessionStarted {
             thread_id,
             session_id,
@@ -583,6 +603,7 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             description,
             tool_call,
             kind,
+            always,
             requested_at,
         } => Event::ApprovalRequested {
             thread_id: ThreadId::new(thread_id),
@@ -594,6 +615,7 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
                 description,
                 tool_call,
                 kind: kind.into(),
+                always: always.map(AlwaysAllow::from),
             },
             requested_at: Timestamp::from_millis(requested_at),
         },
@@ -713,6 +735,10 @@ enum StoredEffect {
         /// (and in every row written before auto-resume existed).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auto_resume: Option<bool>,
+        /// The thread's own permission mode; absent: the setting's (and
+        /// in every row written before schema 12).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<StoredPlanMode>,
     },
     ResumeTurn {
         thread_id: u64,
@@ -722,6 +748,8 @@ enum StoredEffect {
         session: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auto_resume: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<StoredPlanMode>,
     },
     ApplyAutoResume {
         thread_id: u64,
@@ -752,6 +780,7 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             folder,
             resume,
             auto_resume,
+            permission_mode,
         } => StoredEffect::RunTurn {
             thread_id: thread_id.get(),
             turn: *turn,
@@ -759,6 +788,7 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             project_root: stored_root(folder),
             resume: resume.clone(),
             auto_resume: *auto_resume,
+            permission_mode: permission_mode.map(StoredPlanMode::from),
         },
         Effect::ResumeTurn {
             thread_id,
@@ -766,12 +796,14 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             folder,
             session,
             auto_resume,
+            permission_mode,
         } => StoredEffect::ResumeTurn {
             thread_id: thread_id.get(),
             turn: *turn,
             project_root: stored_root(folder),
             session: session.clone(),
             auto_resume: *auto_resume,
+            permission_mode: permission_mode.map(StoredPlanMode::from),
         },
         Effect::ApplyAutoResume {
             thread_id,
@@ -811,6 +843,7 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             project_root,
             resume,
             auto_resume,
+            permission_mode,
         } => Effect::RunTurn {
             thread_id: ThreadId::new(thread_id),
             turn,
@@ -818,6 +851,7 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             folder: folder_of(project_root),
             resume,
             auto_resume,
+            permission_mode: permission_mode.map(PermissionMode::from),
         },
         StoredEffect::ResumeTurn {
             thread_id,
@@ -825,12 +859,14 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             project_root,
             session,
             auto_resume,
+            permission_mode,
         } => Effect::ResumeTurn {
             thread_id: ThreadId::new(thread_id),
             turn,
             folder: folder_of(project_root),
             session,
             auto_resume,
+            permission_mode: permission_mode.map(PermissionMode::from),
         },
         StoredEffect::ApplyAutoResume {
             thread_id,
@@ -879,9 +915,9 @@ fn folder_of(project_root: Option<String>) -> WorkingFolder {
 mod tests {
     use super::*;
     use oneiric_core::{
-        Answer, ApprovalDecision, ApprovalOutcome, FileChange, ItemKind, PlanMode, Question,
-        QuestionOption, RequestKind, TaskEnded, TaskStarted, TaskStatus, ToolCall, ToolKind,
-        ToolStatus, TranscriptItem,
+        AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, FileChange, ItemKind,
+        PermissionMode, Question, QuestionOption, RequestKind, TaskEnded, TaskStarted, TaskStatus,
+        ToolCall, ToolKind, ToolStatus, TranscriptItem,
     };
 
     /// Every event variant and exactly the JSON it is stored as. A failure
@@ -1007,6 +1043,20 @@ mod tests {
                 r#"{"type":"auto_resume_set","thread_id":3,"auto_resume":null}"#,
             ),
             (
+                Event::PermissionModeSet {
+                    thread_id: ThreadId::new(3),
+                    mode: PermissionMode::AcceptEdits,
+                },
+                r#"{"type":"permission_mode_set","thread_id":3,"mode":"accept_edits"}"#,
+            ),
+            (
+                Event::PermissionModeSet {
+                    thread_id: ThreadId::new(3),
+                    mode: PermissionMode::Default,
+                },
+                r#"{"type":"permission_mode_set","thread_id":3,"mode":"default"}"#,
+            ),
+            (
                 Event::UsageLimitWaitStarted {
                     thread_id: ThreadId::new(3),
                     turn: 1,
@@ -1040,6 +1090,7 @@ mod tests {
                         description: Some("Run the tests".into()),
                         tool_call: None,
                         kind: RequestKind::Tool,
+                        always: None,
                     },
                     requested_at: Timestamp::from_millis(2_500),
                 },
@@ -1056,6 +1107,7 @@ mod tests {
                         description: None,
                         tool_call: None,
                         kind: RequestKind::Tool,
+                        always: None,
                     },
                     requested_at: Timestamp::from_millis(2_500),
                 },
@@ -1089,6 +1141,51 @@ mod tests {
                 r#"{"type":"approval_resolved","thread_id":3,"turn":1,"request_id":"r-8","outcome":"cancelled"}"#,
             ),
             (
+                Event::ApprovalResolved {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "r-9".into(),
+                    outcome: ApprovalOutcome::AllowedAlways,
+                },
+                r#"{"type":"approval_resolved","thread_id":3,"turn":1,"request_id":"r-9","outcome":"allowed_always"}"#,
+            ),
+            (
+                Event::ApprovalRequested {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request: ApprovalRequest {
+                        request_id: "r-9".into(),
+                        tool: "Bash".into(),
+                        subject: "cargo test -p api".into(),
+                        description: None,
+                        tool_call: Some("toolu_3".into()),
+                        kind: RequestKind::Tool,
+                        always: Some(AlwaysAllow::Rules {
+                            label: "cargo test".into(),
+                        }),
+                    },
+                    requested_at: Timestamp::from_millis(2_500),
+                },
+                r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"r-9","tool":"Bash","subject":"cargo test -p api","tool_call":"toolu_3","always":{"rules":{"label":"cargo test"}},"requested_at":2500}"#,
+            ),
+            (
+                Event::ApprovalRequested {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request: ApprovalRequest {
+                        request_id: "r-10".into(),
+                        tool: "Edit".into(),
+                        subject: "src/lib.rs".into(),
+                        description: Some("lib.rs".into()),
+                        tool_call: None,
+                        kind: RequestKind::Tool,
+                        always: Some(AlwaysAllow::AcceptEdits),
+                    },
+                    requested_at: Timestamp::from_millis(2_500),
+                },
+                r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"r-10","tool":"Edit","subject":"src/lib.rs","description":"lib.rs","always":"accept_edits","requested_at":2500}"#,
+            ),
+            (
                 Event::ApprovalRequested {
                     thread_id: ThreadId::new(3),
                     turn: 1,
@@ -1115,6 +1212,7 @@ mod tests {
                                 multi_select: true,
                             }],
                         },
+                        always: None,
                     },
                     requested_at: Timestamp::from_millis(2_500),
                 },
@@ -1133,6 +1231,7 @@ mod tests {
                         kind: RequestKind::Plan {
                             plan: "1. Add it".into(),
                         },
+                        always: None,
                     },
                     requested_at: Timestamp::from_millis(2_500),
                 },
@@ -1161,7 +1260,7 @@ mod tests {
                     turn: 1,
                     request_id: "p-1".into(),
                     outcome: ApprovalOutcome::PlanApproved {
-                        mode: PlanMode::AcceptEdits,
+                        mode: PermissionMode::AcceptEdits,
                     },
                 },
                 r#"{"type":"approval_resolved","thread_id":3,"turn":1,"request_id":"p-1","outcome":{"plan_approved":{"mode":"accept_edits"}}}"#,
@@ -1476,6 +1575,7 @@ mod tests {
                 | Event::TurnStarted { .. }
                 | Event::ProviderSessionStarted { .. }
                 | Event::AutoResumeSet { .. }
+                | Event::PermissionModeSet { .. }
                 | Event::UsageLimitWaitStarted { .. }
                 | Event::UsageLimitWaitEnded { .. }
                 | Event::ApprovalRequested { .. }
@@ -1493,7 +1593,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 51);
+        assert_eq!(pinned().len(), 56);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as
@@ -1512,6 +1612,7 @@ mod tests {
                     )),
                     resume: Some("0f8c".into()),
                     auto_resume: None,
+                    permission_mode: None,
                 },
                 r#"{"type":"run_turn","thread_id":3,"turn":2,"text":"Reply with: hello","project_root":"C:\\work\\app","resume":"0f8c"}"#,
             ),
@@ -1523,6 +1624,7 @@ mod tests {
                     folder: WorkingFolder::Home,
                     resume: None,
                     auto_resume: None,
+                    permission_mode: None,
                 },
                 r#"{"type":"run_turn","thread_id":3,"turn":1,"text":"hi"}"#,
             ),
@@ -1534,8 +1636,21 @@ mod tests {
                     folder: WorkingFolder::Home,
                     resume: None,
                     auto_resume: Some(false),
+                    permission_mode: None,
                 },
                 r#"{"type":"run_turn","thread_id":3,"turn":1,"text":"hi","auto_resume":false}"#,
+            ),
+            (
+                Effect::RunTurn {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    text: "hi".into(),
+                    folder: WorkingFolder::Home,
+                    resume: None,
+                    auto_resume: None,
+                    permission_mode: Some(PermissionMode::AcceptEdits),
+                },
+                r#"{"type":"run_turn","thread_id":3,"turn":1,"text":"hi","permission_mode":"accept_edits"}"#,
             ),
             (
                 Effect::ResumeTurn {
@@ -1546,6 +1661,7 @@ mod tests {
                     )),
                     session: "0f8c".into(),
                     auto_resume: Some(true),
+                    permission_mode: None,
                 },
                 r#"{"type":"resume_turn","thread_id":3,"turn":2,"project_root":"C:\\work\\app","session":"0f8c","auto_resume":true}"#,
             ),
@@ -1556,8 +1672,20 @@ mod tests {
                     folder: WorkingFolder::Home,
                     session: "0f8c".into(),
                     auto_resume: None,
+                    permission_mode: None,
                 },
                 r#"{"type":"resume_turn","thread_id":3,"turn":2,"session":"0f8c"}"#,
+            ),
+            (
+                Effect::ResumeTurn {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    folder: WorkingFolder::Home,
+                    session: "0f8c".into(),
+                    auto_resume: None,
+                    permission_mode: Some(PermissionMode::Default),
+                },
+                r#"{"type":"resume_turn","thread_id":3,"turn":2,"session":"0f8c","permission_mode":"default"}"#,
             ),
             (
                 Effect::ApplyAutoResume {
@@ -1581,6 +1709,15 @@ mod tests {
                     decision: ApprovalDecision::Allow,
                 },
                 r#"{"type":"answer_approval","thread_id":3,"turn":1,"request_id":"r-7","decision":"allow"}"#,
+            ),
+            (
+                Effect::AnswerApproval {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request_id: "r-9".into(),
+                    decision: ApprovalDecision::AllowAlways,
+                },
+                r#"{"type":"answer_approval","thread_id":3,"turn":1,"request_id":"r-9","decision":"allow_always"}"#,
             ),
             (
                 Effect::AnswerApproval {
@@ -1611,7 +1748,7 @@ mod tests {
                     turn: 1,
                     request_id: "p-1".into(),
                     decision: ApprovalDecision::ApprovePlan {
-                        mode: PlanMode::Default,
+                        mode: PermissionMode::Default,
                     },
                 },
                 r#"{"type":"answer_approval","thread_id":3,"turn":1,"request_id":"p-1","decision":{"approve_plan":{"mode":"default"}}}"#,

@@ -1597,12 +1597,16 @@ const PLACEHOLDER_RING: Pixels = px(10.);
 /// filled in neutral surface0 (colour is kept for state), or, with
 /// [`ActionButton::subtle`], Zed's default: nothing behind it until the
 /// pointer is over it. [`ActionButton::full_width`] stretches it across
-/// its parent.
+/// its parent. [`ActionButton::code`] adds words in code type after the
+/// label, and [`ActionButton::tooltip`] a tooltip.
 #[derive(IntoElement)]
 pub struct ActionButton {
     tag: Tag,
     subtle: bool,
     icon: Option<Icon>,
+    text: Option<SharedString>,
+    code: Option<SharedString>,
+    tooltip: Option<SharedString>,
     keys: Option<SharedString>,
     size: ControlSize,
     full_width: bool,
@@ -1617,6 +1621,9 @@ impl ActionButton {
             tag,
             subtle: false,
             icon: None,
+            text: None,
+            code: None,
+            tooltip: None,
             keys: None,
             size: ControlSize::Control,
             full_width: false,
@@ -1640,6 +1647,26 @@ impl ActionButton {
 
     pub fn icon(mut self, icon: impl Into<Icon>) -> Self {
         self.icon = Some(icon.into());
+        self
+    }
+
+    /// What it shows in place of its tag's label, when the label (for
+    /// assistive technology) says more than these words and
+    /// [`ActionButton::code`] together.
+    pub fn text(mut self, text: impl Into<SharedString>) -> Self {
+        self.text = Some(text.into());
+        self
+    }
+
+    /// Words in code type after the label (a command it names).
+    pub fn code(mut self, code: impl Into<SharedString>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+
+    /// What it does, shown while the pointer rests on it.
+    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
         self
     }
 
@@ -1710,8 +1737,19 @@ impl RenderOnce for ActionButton {
                 }
             })
             .children(self.icon.map(|icon| icon.size(IconSize::XSmall.px())))
-            .child(self.tag.label.clone())
+            .child(self.text.unwrap_or_else(|| self.tag.label.clone()))
+            .children(self.code.map(|code| {
+                div()
+                    .min_w_0()
+                    .max_w(px(200.))
+                    .truncate()
+                    .typography(TextSize::CodeSmall, cx)
+                    .child(code)
+            }))
             .children(self.keys.map(KeyCap::new))
+            .when_some(self.tooltip, |button, tooltip| {
+                button.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            })
             .tagged(self.tag)
     }
 }

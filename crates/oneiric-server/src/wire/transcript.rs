@@ -267,6 +267,7 @@ fn entry(entry: &Entry) -> WireEntry {
             request: super::request_kind(&request.kind),
             outcome: outcome.as_ref().map(|outcome| match outcome {
                 ApprovalOutcome::Allowed => WireApprovalOutcome::Allowed,
+                ApprovalOutcome::AllowedAlways => WireApprovalOutcome::AllowedAlways,
                 ApprovalOutcome::Denied => WireApprovalOutcome::Denied,
                 ApprovalOutcome::Cancelled => WireApprovalOutcome::Cancelled,
                 ApprovalOutcome::Answered { answers } => WireApprovalOutcome::Answered {

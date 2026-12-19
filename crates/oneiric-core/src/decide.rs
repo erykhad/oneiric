@@ -4,9 +4,9 @@
 //! arrive in [`DecideContext`], so deciding stays pure.
 
 use crate::{
-    ApprovalDecision, ApprovalOutcome, ApprovalRequest, Command, CurrentTurn, Effect, Event,
-    ProjectId, ProjectRoot, QueuedMessage, RequestKind, State, Thread, ThreadId, Timestamp,
-    TurnOutcome, WorkingFolder,
+    AlwaysAllow, ApprovalDecision, ApprovalOutcome, ApprovalRequest, Command, CurrentTurn, Effect,
+    Event, PermissionMode, ProjectId, ProjectRoot, QueuedMessage, RequestKind, State, Thread,
+    ThreadId, Timestamp, TurnOutcome, WorkingFolder,
 };
 
 /// How long after a usage limit's reset a turn that was waiting for it
@@ -361,6 +361,22 @@ pub fn decide(
                 request_id: request_id.clone(),
                 outcome: decision.clone().into(),
             }];
+            // The mode the answer switches the provider to is the
+            // thread's own from now on, for its next starts too.
+            let mode = match &decision {
+                ApprovalDecision::ApprovePlan { mode } => Some(*mode),
+                ApprovalDecision::AllowAlways => match pending.request.always {
+                    Some(AlwaysAllow::AcceptEdits) => Some(PermissionMode::AcceptEdits),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(mode) = mode.filter(|mode| thread.permission_mode != Some(*mode)) {
+                events.push(Event::PermissionModeSet {
+                    thread_id: *thread_id,
+                    mode,
+                });
+            }
             // A plan sent back with nothing to say stops the turn: the
             // provider is told to stop with the answer, as Zed's "No,
             // keep planning" does, so no interrupt of its own is sent.
@@ -727,6 +743,7 @@ fn resume_waiting(
         folder: working_folder(state, thread),
         session: thread.provider_session.clone()?,
         auto_resume: thread.auto_resume,
+        permission_mode: thread.permission_mode,
     })
 }
 
@@ -759,6 +776,7 @@ fn start_turn(state: &State, thread: &Thread, text: &str, ctx: DecideContext) ->
             folder,
             resume: thread.provider_session.clone(),
             auto_resume: thread.auto_resume,
+            permission_mode: thread.permission_mode,
         }],
     }
 }
@@ -831,6 +849,12 @@ fn fit_answer(
         reason: reason.to_owned(),
     };
     match (&request.kind, decision) {
+        (RequestKind::Tool, ApprovalDecision::AllowAlways) if request.always.is_some() => {
+            Ok(decision.clone())
+        }
+        (RequestKind::Tool, ApprovalDecision::AllowAlways) => {
+            Err(invalid("it offers nothing to always allow"))
+        }
         (RequestKind::Tool, ApprovalDecision::Allow | ApprovalDecision::Deny)
         | (RequestKind::Question { .. } | RequestKind::Plan { .. }, ApprovalDecision::Deny)
         | (RequestKind::Plan { .. }, ApprovalDecision::ApprovePlan { .. }) => Ok(decision.clone()),
@@ -1724,6 +1748,7 @@ mod tests {
                     folder: WorkingFolder::Home,
                     resume: None,
                     auto_resume: None,
+                    permission_mode: None,
                 }],
             }
         );
@@ -1758,6 +1783,7 @@ mod tests {
                 folder: WorkingFolder::Project(ProjectRoot::from_stored(abs("work/app"))),
                 resume: Some("s-1".into()),
                 auto_resume: None,
+                permission_mode: None,
             }]
         );
     }
@@ -1802,6 +1828,7 @@ mod tests {
             folder: WorkingFolder::Home,
             resume: None,
             auto_resume: None,
+            permission_mode: None,
         }
     }
 
@@ -2380,6 +2407,7 @@ mod tests {
             description: Some("lib.rs".into()),
             tool_call: None,
             kind: crate::RequestKind::Tool,
+            always: None,
         }
     }
 
@@ -3126,6 +3154,7 @@ mod tests {
                         folder: WorkingFolder::Home,
                         session: "s".into(),
                         auto_resume: None,
+                        permission_mode: None,
                     }],
                 },
                 "{now}"
@@ -3284,6 +3313,7 @@ mod tests {
                     folder: WorkingFolder::Home,
                     resume: None,
                     auto_resume: None,
+                    permission_mode: None,
                 }],
             })
         );
@@ -3477,7 +3507,7 @@ mod tests {
         }));
         assert!(invalid(crate::ApprovalDecision::Allow));
         assert!(invalid(crate::ApprovalDecision::ApprovePlan {
-            mode: crate::PlanMode::Default
+            mode: crate::PermissionMode::Default
         }));
     }
 
@@ -3496,17 +3526,21 @@ mod tests {
             decision,
         };
         let approve = crate::ApprovalDecision::ApprovePlan {
-            mode: crate::PlanMode::AcceptEdits,
+            mode: crate::PermissionMode::AcceptEdits,
         };
         assert_eq!(
             decide(&state, &resolve("p", approve.clone()), ctx(5)),
             Ok(Decision {
-                events: vec![resolved(
-                    "p",
-                    crate::ApprovalOutcome::PlanApproved {
-                        mode: crate::PlanMode::AcceptEdits
-                    }
-                )],
+                events: vec![
+                    resolved(
+                        "p",
+                        crate::ApprovalOutcome::PlanApproved {
+                            mode: crate::PermissionMode::AcceptEdits
+                        }
+                    ),
+                    // The thread keeps the mode for its next starts.
+                    mode_set(crate::PermissionMode::AcceptEdits),
+                ],
                 effects: vec![effect(approve)],
             })
         );
@@ -3566,5 +3600,180 @@ mod tests {
             ),
             Err(DecideError::InvalidAnswer { .. })
         ));
+    }
+
+    // Always allow.
+
+    /// Thread 1 running turn 1, asked `r1` (an edit), which offers
+    /// `always`.
+    fn offering(always: Option<crate::AlwaysAllow>) -> State {
+        let state = then(thread_in_no_project(), &send(1, "go"), 3);
+        let ask = Command::RequestApproval {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            request: crate::ApprovalRequest {
+                always,
+                ..request("r1")
+            },
+        };
+        then(state, &ask, 4)
+    }
+
+    fn answered(decision: crate::ApprovalDecision) -> Effect {
+        Effect::AnswerApproval {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            request_id: "r1".into(),
+            decision,
+        }
+    }
+
+    fn mode_set(mode: crate::PermissionMode) -> Event {
+        Event::PermissionModeSet {
+            thread_id: ThreadId::new(1),
+            mode,
+        }
+    }
+
+    fn mode_of(state: &State) -> Option<crate::PermissionMode> {
+        state.threads[&ThreadId::new(1)].permission_mode
+    }
+
+    /// The provider keeps a rule it suggested: the call is allowed, the
+    /// grant goes with the answer, and the thread keeps nothing.
+    #[test]
+    fn always_allowing_a_rule_allows_the_call_with_the_providers_grant() {
+        let state = offering(Some(crate::AlwaysAllow::Rules {
+            label: "cargo test".into(),
+        }));
+        let always = resolve("r1", crate::ApprovalDecision::AllowAlways);
+        assert_eq!(
+            decide(&state, &always, ctx(5)),
+            Ok(Decision {
+                events: vec![resolved("r1", crate::ApprovalOutcome::AllowedAlways)],
+                effects: vec![answered(crate::ApprovalDecision::AllowAlways)],
+            })
+        );
+        let state = then(state, &always, 5);
+        assert_eq!(status(&state), crate::ThreadStatus::Running);
+        assert_eq!(mode_of(&state), None);
+    }
+
+    /// Accepting edits from now on is the thread's own mode, which its
+    /// next start sets again.
+    #[test]
+    fn always_allowing_edits_keeps_the_thread_accepting_edits() {
+        let state = offering(Some(crate::AlwaysAllow::AcceptEdits));
+        let always = resolve("r1", crate::ApprovalDecision::AllowAlways);
+        assert_eq!(
+            decide(&state, &always, ctx(5)),
+            Ok(Decision {
+                events: vec![
+                    resolved("r1", crate::ApprovalOutcome::AllowedAlways),
+                    mode_set(crate::PermissionMode::AcceptEdits),
+                ],
+                effects: vec![answered(crate::ApprovalDecision::AllowAlways)],
+            })
+        );
+        let state = then(state, &always, 5);
+        assert_eq!(mode_of(&state), Some(crate::PermissionMode::AcceptEdits));
+        // Already its mode: nothing new to keep.
+        let ask_again = Command::RequestApproval {
+            thread_id: ThreadId::new(1),
+            turn: 1,
+            request: crate::ApprovalRequest {
+                always: Some(crate::AlwaysAllow::AcceptEdits),
+                ..request("r2")
+            },
+        };
+        let state = then(state, &ask_again, 6);
+        let again = Command::ResolveApproval {
+            thread_id: ThreadId::new(1),
+            request_id: "r2".into(),
+            decision: crate::ApprovalDecision::AllowAlways,
+        };
+        assert_eq!(
+            decide(&state, &again, ctx(7)).unwrap().events,
+            vec![Event::ApprovalResolved {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                request_id: "r2".into(),
+                outcome: crate::ApprovalOutcome::AllowedAlways,
+            }]
+        );
+        // The next turns start in it.
+        let state = then(state, &end(1, TurnOutcome::Completed), 8);
+        let effects = decide(&state, &send(1, "more"), ctx_at(9)).unwrap().effects;
+        assert!(
+            matches!(
+                &effects[..],
+                [Effect::RunTurn {
+                    permission_mode: Some(crate::PermissionMode::AcceptEdits),
+                    ..
+                }]
+            ),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn always_allow_answers_only_a_request_that_offers_it() {
+        let state = offering(None);
+        assert!(matches!(
+            decide(
+                &state,
+                &resolve("r1", crate::ApprovalDecision::AllowAlways),
+                ctx(5)
+            ),
+            Err(DecideError::InvalidAnswer { .. })
+        ));
+        let state = asking(
+            "q",
+            crate::RequestKind::Plan {
+                plan: "1. Add it".into(),
+            },
+        );
+        assert!(matches!(
+            decide(
+                &state,
+                &resolve("q", crate::ApprovalDecision::AllowAlways),
+                ctx(5)
+            ),
+            Err(DecideError::InvalidAnswer { .. })
+        ));
+    }
+
+    /// A plan approved in a mode leaves the thread in it, from its next
+    /// start too, as accepting edits from an approval does.
+    #[test]
+    fn an_approved_plan_keeps_the_thread_in_the_mode_chosen() {
+        let state = asking(
+            "p",
+            crate::RequestKind::Plan {
+                plan: "1. Add it".into(),
+            },
+        );
+        let approve = resolve(
+            "p",
+            crate::ApprovalDecision::ApprovePlan {
+                mode: crate::PermissionMode::Default,
+            },
+        );
+        let state = then(state, &approve, 5);
+        assert_eq!(mode_of(&state), Some(crate::PermissionMode::Default));
+        let state = then(state, &end(1, TurnOutcome::Completed), 6);
+        let effects = decide(&state, &send(1, "go on"), ctx_at(7))
+            .unwrap()
+            .effects;
+        assert!(
+            matches!(
+                &effects[..],
+                [Effect::RunTurn {
+                    permission_mode: Some(crate::PermissionMode::Default),
+                    ..
+                }]
+            ),
+            "{effects:?}"
+        );
     }
 }

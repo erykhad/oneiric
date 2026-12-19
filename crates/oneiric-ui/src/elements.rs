@@ -53,6 +53,8 @@ pub mod selector {
     pub const SEND_MESSAGE_BUTTON: &str = "send-message-button";
     /// What takes the send button's place while the thread runs a turn.
     pub const STOP_TURN_BUTTON: &str = "stop-turn-button";
+    /// The selected thread's own permission mode, on its composer.
+    pub const MODE_CHIP: &str = "mode-chip";
     pub const STATUS_LINE: &str = "status-line";
     /// The sidebar's empty state's button, on the first run: the same
     /// action as [`ADD_PROJECT_FOOTER_BUTTON`].
@@ -243,6 +245,10 @@ pub mod selector {
 
     pub fn deny_approval(request_id: &str) -> String {
         format!("deny-approval-{request_id}")
+    }
+
+    pub fn always_approval(request_id: &str) -> String {
+        format!("always-approval-{request_id}")
     }
 
     pub fn new_thread_in(group: Group) -> String {

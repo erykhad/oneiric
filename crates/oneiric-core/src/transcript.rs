@@ -714,6 +714,7 @@ mod tests {
             description: None,
             tool_call: None,
             kind: crate::RequestKind::Tool,
+            always: None,
         };
         let events = [
             started(1, Some("add redis")),

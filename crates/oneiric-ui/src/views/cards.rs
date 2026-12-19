@@ -21,7 +21,7 @@ use crate::view_model::cards::{
     PlanCard, PlanState, SEND_ANSWERS_LABEL, SKIP_LABEL,
 };
 use crate::view_model::transcript::Key;
-use oneiric_protocol::{WireApprovalDecision, WirePlanMode};
+use oneiric_protocol::{WireApprovalDecision, WirePermissionMode};
 
 const CHECK_ICON: &str = "icons/check.svg";
 const MINUS_ICON: &str = "icons/minus.svg";
@@ -417,7 +417,7 @@ impl WorkspaceView {
                     )
                     .subtle()
                     .on_click(answer(WireApprovalDecision::ApprovePlan {
-                        mode: WirePlanMode::Default,
+                        mode: WirePermissionMode::Default,
                     })),
                 )
                 .child(
@@ -427,7 +427,7 @@ impl WorkspaceView {
                     )
                     .keys("Enter")
                     .on_click(answer(WireApprovalDecision::ApprovePlan {
-                        mode: WirePlanMode::AcceptEdits,
+                        mode: WirePermissionMode::AcceptEdits,
                     })),
                 );
             // The buttons go under the line when the card is too narrow

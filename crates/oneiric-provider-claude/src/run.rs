@@ -12,6 +12,12 @@
 //! (`control_cancel_request`) is reported as [`RunEvent::ApprovalWithdrawn`],
 //! and those still held when the turn ends are dropped.
 //!
+//! A tool call whose `permission_suggestions` the adapter can word as one
+//! grant ([`AlwaysAllow`]: accepting edits, or allow rules) offers "always
+//! allow" (ADR 0013); [`ApprovalAnswer::AllowAlways`] sends those
+//! suggestions back unchanged as `updatedPermissions`, so Claude switches
+//! its mode or saves the rule where it suggests.
+//!
 //! Claude's questions (`AskUserQuestion`) and its plan to accept
 //! (`ExitPlanMode`) are held the same way, as [`AskKind::Questions`] and
 //! [`AskKind::Plan`]: the answers go back in `updatedInput` (as the Agent
@@ -223,6 +229,23 @@ pub struct ToolApproval {
     pub tool_call: Option<String>,
     /// What kind of answer it wants.
     pub kind: AskKind,
+    /// What [`ApprovalAnswer::AllowAlways`] grants, if Claude suggests a
+    /// grant oneiric can word and lets it be kept (a tool call only).
+    pub always: Option<AlwaysAllow>,
+}
+
+/// What "always allow" grants for a request: Claude's own suggestion
+/// (`permission_suggestions`), sent back unchanged when it is chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlwaysAllow {
+    /// Edits go ahead without asking for the rest of the session
+    /// (`setMode acceptEdits`, for the session).
+    AcceptEdits,
+    /// Rules that allow calls like this one (`addRules`), which Claude
+    /// keeps where it suggests (a command's: the project's
+    /// `.claude/settings.local.json`); `label` words what they cover
+    /// (`cargo test`).
+    Rules { label: String },
 }
 
 /// What kind of answer a [`ToolApproval`] wants.
@@ -266,6 +289,10 @@ pub struct GivenAnswer {
 pub enum ApprovalAnswer {
     /// Run it, with the input `claude` asked with.
     Allow,
+    /// Run it, and grant what its [`ToolApproval::always`] says: Claude's
+    /// suggestion goes back unchanged (`updatedPermissions`), so the same
+    /// kind of call stops asking.
+    AllowAlways,
     /// Do not run it; `claude` is told [`DENIED_MESSAGE`] (or, for
     /// questions, [`QUESTIONS_DECLINED`]).
     Deny,
@@ -354,6 +381,8 @@ pub(crate) struct Tracker {
 struct Held {
     input: Value,
     questions: bool,
+    /// Claude's suggestions, when they were offered as "always allow".
+    suggestions: Option<Value>,
 }
 
 /// How to answer a held request: the reply, then the permission mode to
@@ -486,6 +515,12 @@ impl Tracker {
                             let input = asked["input"].clone();
                             let kind = kind.unwrap_or_default();
                             let questions = matches!(kind, AskKind::Questions(_));
+                            let always = (kind == AskKind::Tool)
+                                .then(|| always_allow(asked))
+                                .flatten();
+                            let suggestions = always
+                                .is_some()
+                                .then(|| asked["permission_suggestions"].clone());
                             events.push(RunEvent::ApprovalRequested(ToolApproval {
                                 request_id: request_id.clone(),
                                 tool: tool_of(asked),
@@ -503,8 +538,16 @@ impl Tracker {
                                     .map(str::to_owned),
                                 tool_call: asked["tool_use_id"].as_str().map(str::to_owned),
                                 kind,
+                                always,
                             }));
-                            self.pending.insert(request_id, Held { input, questions });
+                            self.pending.insert(
+                                request_id,
+                                Held {
+                                    input,
+                                    questions,
+                                    suggestions,
+                                },
+                            );
                         }
                     }
                     // The adapter registers no hooks and no SDK MCP
@@ -549,10 +592,24 @@ impl Tracker {
     /// How to answer held request `request_id`, if it is held. A plan
     /// sent back without words stops the turn: it ends interrupted.
     pub(crate) fn answer(&mut self, request_id: &str, answer: ApprovalAnswer) -> Option<Answering> {
-        let Held { input, questions } = self.pending.remove(request_id)?;
+        let Held {
+            input,
+            questions,
+            suggestions,
+        } = self.pending.remove(request_id)?;
         let mut then_mode = None;
         let payload = match answer {
             ApprovalAnswer::Allow => json!({"behavior": "allow", "updatedInput": input}),
+            ApprovalAnswer::AllowAlways => match suggestions {
+                Some(suggestions) => json!({
+                    "behavior": "allow",
+                    "updatedInput": input,
+                    "updatedPermissions": suggestions,
+                    "decisionClassification": "user_permanent",
+                }),
+                // Nothing was offered to keep: allowed this once.
+                None => json!({"behavior": "allow", "updatedInput": input}),
+            },
             ApprovalAnswer::Deny if questions => {
                 json!({"behavior": "deny", "message": QUESTIONS_DECLINED})
             }
@@ -760,6 +817,67 @@ fn answered(mut input: Value, answers: &[GivenAnswer]) -> Value {
         }
     }
     input
+}
+
+/// What "always allow" grants for `request`, from Claude's
+/// `permission_suggestions`: edits accepted for the session, when every
+/// suggestion is that; allow rules, when every one adds those; else
+/// nothing. Nothing, too, when Claude says the request must not offer a
+/// lasting grant (`suppress_always_allow_rule`), would drop one
+/// (`auto_mode_unchecked`), or asks because of the user's own ask rule
+/// (`matched_ask_rule`).
+fn always_allow(request: &Value) -> Option<AlwaysAllow> {
+    if request["suppress_always_allow_rule"] == true
+        || request["auto_mode_unchecked"] == true
+        || !request["matched_ask_rule"].is_null()
+    {
+        return None;
+    }
+    let suggestions = request["permission_suggestions"]
+        .as_array()
+        .filter(|s| !s.is_empty())?;
+    let accept_edits = |s: &Value| {
+        s["type"] == "setMode" && s["mode"] == "acceptEdits" && s["destination"] == "session"
+    };
+    if suggestions.iter().all(accept_edits) {
+        return Some(AlwaysAllow::AcceptEdits);
+    }
+    let mut rules = Vec::new();
+    for suggestion in suggestions {
+        if suggestion["type"] != "addRules" || suggestion["behavior"] != "allow" {
+            return None;
+        }
+        rules.extend(suggestion["rules"].as_array()?.iter().cloned());
+    }
+    rules_label(&rules).map(|label| AlwaysAllow::Rules { label })
+}
+
+/// What allow rules (`{toolName, ruleContent}`) cover, in a few words:
+/// each rule's content without its trailing wildcard (`npm test:*` and
+/// `cargo test *` are commands that start so), a domain for a fetch, or
+/// the tool's name when the rule has no content; each once, joined with
+/// commas. `None` for no rules, or one with no tool.
+fn rules_label(rules: &[Value]) -> Option<String> {
+    let mut labels: Vec<String> = Vec::new();
+    for rule in rules {
+        let tool = rule["toolName"].as_str().filter(|t| !t.trim().is_empty())?;
+        let label = match rule["ruleContent"].as_str().map(str::trim) {
+            Some(content) if !content.is_empty() => {
+                let content = content.strip_prefix("domain:").unwrap_or(content);
+                let content = content
+                    .strip_suffix(":*")
+                    .or_else(|| content.strip_suffix('*'))
+                    .unwrap_or(content)
+                    .trim_end();
+                if content.is_empty() { tool } else { content }.to_owned()
+            }
+            _ => tool.to_owned(),
+        };
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    (!labels.is_empty()).then(|| labels.join(", "))
 }
 
 /// The tool a `can_use_tool` request names, as `claude` shows it.
@@ -1224,6 +1342,7 @@ mod tests {
                 description: Some("hello.txt".into()),
                 tool_call: Some("toolu_000000000000000000000002".into()),
                 kind: AskKind::Tool,
+                always: Some(AlwaysAllow::AcceptEdits),
             }))
         );
         assert_eq!(
@@ -1258,6 +1377,163 @@ mod tests {
                 answer: Ok(json!({"behavior": "deny", "message": DENIED_MESSAGE})),
             })
         );
+    }
+
+    #[test]
+    fn always_allowing_an_edit_sends_claudes_accept_edits_suggestion_back() {
+        let messages = outs(VERSION, "tool-allowed", 0);
+        let (asking, _) = split_at_approval(&messages);
+        let mut tracker = Tracker::default();
+        let (events, _) = track(&mut tracker, asking);
+        let Some(RunEvent::ApprovalRequested(approval)) = events.last() else {
+            panic!("no approval in {events:?}");
+        };
+        assert_eq!(approval.always, Some(AlwaysAllow::AcceptEdits));
+        assert_eq!(
+            reply_of(tracker.answer(WRITE_REQUEST, ApprovalAnswer::AllowAlways)),
+            Some(Reply::Answer {
+                request_id: WRITE_REQUEST.into(),
+                answer: Ok(json!({
+                    "behavior": "allow",
+                    "updatedInput": {"file_path": "<project>\\hello.txt", "content": "hi"},
+                    "updatedPermissions":
+                        [{"type": "setMode", "mode": "acceptEdits", "destination": "session"}],
+                    "decisionClassification": "user_permanent",
+                })),
+            })
+        );
+    }
+
+    #[test]
+    fn always_allowing_a_command_sends_claudes_rule_back_where_claude_keeps_it() {
+        let mut tracker = Tracker::default();
+        let (events, _) = track(&mut tracker, &outs(VERSION, "plan-mode", 0));
+        let bash = events
+            .iter()
+            .find_map(|e| match e {
+                RunEvent::ApprovalRequested(approval) if approval.tool == "Bash" => Some(approval),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            bash.always,
+            Some(AlwaysAllow::Rules {
+                label: "cargo test".into()
+            })
+        );
+        let answering = Tracker {
+            pending: HashMap::from([(
+                bash.request_id.clone(),
+                Held {
+                    input: json!({"command": "cargo test"}),
+                    questions: false,
+                    suggestions: Some(json!([{"type": "addRules",
+                        "rules": [{"toolName": "Bash", "ruleContent": "cargo test *"}],
+                        "behavior": "allow", "destination": "localSettings"}])),
+                },
+            )]),
+            ..Tracker::default()
+        }
+        .answer(&bash.request_id, ApprovalAnswer::AllowAlways);
+        let Some(Reply::Answer {
+            answer: Ok(answer), ..
+        }) = reply_of(answering)
+        else {
+            panic!("not answered");
+        };
+        assert_eq!(
+            answer["updatedPermissions"],
+            json!([{"type": "addRules",
+                "rules": [{"toolName": "Bash", "ruleContent": "cargo test *"}],
+                "behavior": "allow", "destination": "localSettings"}])
+        );
+    }
+
+    #[test]
+    fn always_allow_is_offered_only_for_what_claude_suggests_and_lets_it_keep() {
+        let asked = |extra: Value| {
+            let mut request = json!({"subtype": "can_use_tool", "tool_name": "Bash",
+                "input": {"command": "rm -rf build"}, "tool_use_id": "t1"});
+            if let (Some(request), Some(extra)) = (request.as_object_mut(), extra.as_object()) {
+                request.extend(extra.clone());
+            }
+            let line = json!({"type": "control_request", "request_id": "r1", "request": request});
+            let (events, _) = track(
+                &mut Tracker::default(),
+                &[message::decode(&line.to_string())],
+            );
+            match events.as_slice() {
+                [RunEvent::ApprovalRequested(approval)] => approval.always.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let rule = json!([{"type": "addRules", "rules": [{"toolName": "Bash",
+            "ruleContent": "rm:*"}], "behavior": "allow", "destination": "localSettings"}]);
+        assert_eq!(
+            asked(json!({"permission_suggestions": rule})),
+            Some(AlwaysAllow::Rules { label: "rm".into() })
+        );
+        // Nothing suggested, or Claude says not to offer it.
+        assert_eq!(asked(json!({})), None);
+        assert_eq!(asked(json!({"permission_suggestions": []})), None);
+        for flag in [
+            json!({"suppress_always_allow_rule": true}),
+            json!({"auto_mode_unchecked": true}),
+            json!({"matched_ask_rule": {"source": "userSettings", "tool_name": "Bash"}}),
+        ] {
+            let mut extra = flag.clone();
+            extra["permission_suggestions"] = rule.clone();
+            assert_eq!(asked(extra), None, "{flag}");
+        }
+        // Suggestions oneiric cannot word as one grant are not offered.
+        for suggestions in [
+            json!([{"type": "addDirectories", "directories": ["C:\\elsewhere"],
+                "destination": "session"}]),
+            json!([{"type": "setMode", "mode": "acceptEdits", "destination": "localSettings"}]),
+            json!([{"type": "setMode", "mode": "bypassPermissions", "destination": "session"}]),
+            json!([{"type": "addRules", "rules": [{"toolName": "Bash"}], "behavior": "deny",
+                "destination": "localSettings"}]),
+            json!([{"type": "setMode", "mode": "acceptEdits", "destination": "session"},
+                {"type": "addRules", "rules": [{"toolName": "Read"}], "behavior": "allow",
+                "destination": "session"}]),
+        ] {
+            assert_eq!(
+                asked(json!({"permission_suggestions": suggestions})),
+                None,
+                "{suggestions}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rule_is_worded_as_what_it_covers() {
+        let label = |rules: Value| rules_label(rules.as_array().unwrap());
+        assert_eq!(
+            label(json!([{"toolName": "Bash", "ruleContent": "npm test:*"}])),
+            Some("npm test".into())
+        );
+        assert_eq!(
+            label(json!([{"toolName": "Bash", "ruleContent": "cargo test *"}])),
+            Some("cargo test".into())
+        );
+        assert_eq!(
+            label(json!([{"toolName": "WebFetch", "ruleContent": "domain:docs.rs"}])),
+            Some("docs.rs".into())
+        );
+        assert_eq!(
+            label(json!([{"toolName": "WebSearch"}])),
+            Some("WebSearch".into())
+        );
+        assert_eq!(
+            label(json!([
+                {"toolName": "Bash", "ruleContent": "git add:*"},
+                {"toolName": "Bash", "ruleContent": "git commit:*"},
+                {"toolName": "Bash", "ruleContent": "git add *"},
+            ])),
+            Some("git add, git commit".into())
+        );
+        assert_eq!(label(json!([])), None);
+        assert_eq!(label(json!([{"ruleContent": "x"}])), None);
     }
 
     #[test]

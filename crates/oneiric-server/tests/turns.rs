@@ -12,8 +12,8 @@ use std::time::Duration;
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_core::{ApprovalOutcome, Event, TurnOutcome};
 use oneiric_protocol::{
-    ServerMessage, ThreadId, WireAnswer, WireApproval, WireApprovalDecision, WireCommand,
-    WirePlanMode, WireRequestKind, WireThread, WireThreadStatus,
+    ServerMessage, ThreadId, WireAlwaysAllow, WireAnswer, WireApproval, WireApprovalDecision,
+    WireCommand, WirePermissionMode, WireRequestKind, WireThread, WireThreadStatus,
 };
 use oneiric_server::test_support::{FakeClaude, PermissionMode, Recorded, TestDaemon};
 
@@ -357,6 +357,8 @@ async fn a_tool_call_waits_for_approval_and_once_allowed_the_turn_finishes() {
             description: Some("hello.txt".into()),
             tool_call: Some("toolu_000000000000000000000002".into()),
             kind: Default::default(),
+            // Claude suggests accepting edits for the session.
+            always: Some(WireAlwaysAllow::AcceptEdits),
             requested_at_ms: row.approvals[0].requested_at_ms,
         }]
     );
@@ -387,6 +389,54 @@ async fn a_tool_call_waits_for_approval_and_once_allowed_the_turn_finishes() {
         matches!(&again, Reply::Rejected(reason) if reason.contains("has no approval")),
         "{again:?}"
     );
+}
+
+/// "Always allow" on an edit gives Claude its own suggestion (accept edits
+/// for the session), and the thread keeps accepting edits: its next
+/// `claude`, after a restart, starts in that mode.
+#[tokio::test]
+async fn always_allowing_an_edit_keeps_the_thread_accepting_edits_after_a_restart() {
+    let claude = FakeClaude::playing([
+        Recorded::new(VERSION, "tool-allowed", 0),
+        Recorded::new(VERSION, "plain-turn", 0),
+    ]);
+    let mut daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(&mut client, message(id, "Write hi to hello.txt")).await;
+    let row = until_asked(&mut client, id).await;
+    assert_eq!(row.approvals[0].always, Some(WireAlwaysAllow::AcceptEdits));
+    assert_eq!(
+        send(
+            &mut client,
+            resolve(id, WRITE_REQUEST, WireApprovalDecision::AllowAlways),
+        )
+        .await,
+        Reply::Accepted
+    );
+    until_status(&mut client, id, WireThreadStatus::Idle).await;
+    assert_eq!(
+        approvals_resolved(&daemon.events()),
+        [(WRITE_REQUEST.into(), ApprovalOutcome::AllowedAlways)]
+    );
+    assert_eq!(
+        daemon_row(&daemon, id).await.permission_mode,
+        Some(WirePermissionMode::AcceptEdits)
+    );
+
+    daemon.restart().await;
+    let mut client = connect(&daemon).await;
+    send(
+        &mut client,
+        message(id, "Reply with exactly the word: hello"),
+    )
+    .await;
+    until_status(&mut client, id, WireThreadStatus::Running).await;
+    until_status(&mut client, id, WireThreadStatus::Idle).await;
+    let launches = claude.launches();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[0].permission_mode, PermissionMode::Default);
+    assert_eq!(launches[1].permission_mode, PermissionMode::AcceptEdits);
 }
 
 #[tokio::test]
@@ -553,7 +603,7 @@ async fn an_accepted_plan_lets_claude_go_on() {
         "{plan:?}"
     );
     let approve = WireApprovalDecision::ApprovePlan {
-        mode: WirePlanMode::AcceptEdits,
+        mode: WirePermissionMode::AcceptEdits,
     };
     assert_eq!(
         send(&mut client, resolve(id, &plan.request_id, approve)).await,
@@ -583,7 +633,7 @@ async fn an_accepted_plan_lets_claude_go_on() {
         (
             plan.request_id.clone(),
             ApprovalOutcome::PlanApproved {
-                mode: oneiric_core::PlanMode::AcceptEdits
+                mode: oneiric_core::PermissionMode::AcceptEdits
             }
         )
     );

@@ -130,13 +130,14 @@ A thread runs turns on its provider, Claude, one at a time (ADR 0008):
    choose one (`providers.claude.model`), `--allow-dangerously-skip-permissions`
    only when the settings choose the bypass mode, and `--resume <session
    id>` when there is one, then sends `initialize` and
-   `set_permission_mode` with the mode the settings choose
+   `set_permission_mode` with the thread's own mode, if it keeps one
+   (`RunTurn`'s `permission_mode`: an approved plan's, or accepting edits
+   from "always allow"; ADR 0013), else the mode the settings choose
    (`providers.claude.permissionMode`; `default`, supervised, unless they
-   choose another) before writing the message. The executor
-   (`ClaudeExecutor::with_config`) reads both from the daemon's settings
-   as each `claude` starts, so a change applies to the next start, and
-   until threads keep a mode of their own every start (a new thread, or
-   one resumed after it was idle) uses the setting. A `claude` that cannot
+   choose another), before writing the message. The executor
+   (`ClaudeExecutor::with_config`) reads the settings as each `claude`
+   starts, so a change applies to the next start of every thread that
+   keeps no mode of its own. A `claude` that cannot
    start fails the turn, with why; a mode it refuses (`auto` where it is
    not offered) fails the start with its reason and never falls back to
    another mode.
@@ -248,7 +249,8 @@ anything until its plan is approved (see "Questions and plans" below):
    record (no turn is recorded as running, or the commit fails) is
    denied at once, so Claude never waits for an answer nobody can give.
 3. A client sends `resolve_approval { thread_id, request_id, decision }`
-   (`allow` or `deny`). `decide` refuses a request the thread's running
+   (`allow`, `deny`, or `allow_always` when the request offers it, below).
+   `decide` refuses a request the thread's running
    turn does not hold (unknown, answered, or its turn ended); otherwise
    it commits `ApprovalResolved` and asks for `Effect::AnswerApproval`.
 4. The executor routes that effect to the thread's process, as it routes
@@ -265,11 +267,21 @@ anything until its plan is approved (see "Questions and plans" below):
    (`WithdrawApproval`). An `AnswerApproval` left pending by a previous
    run is reported interrupted at start, which ends its turn.
 
-"Always allow" is not offered yet: the only session-scoped suggestion
-Claude 2.1.352 sends (`permission_suggestions`) is `setMode acceptEdits`,
-a change of the thread's permission mode, which oneiric does not track
-yet; a rule suggestion (`addRules`) is for `localSettings`, a file in the
-project, not the session.
+**Always allow** (ADR 0013). A request whose `permission_suggestions`
+oneiric can word as one grant offers it (`ApprovalRequest::always`, the
+row's `always`): every suggestion `setMode acceptEdits` for the session
+(accepting edits), or every one `addRules` with `allow` (rules, worded as
+what they cover: `cargo test` for `Bash(cargo test *)`). Anything else, or
+a request with `suppress_always_allow_rule`, `auto_mode_unchecked` or
+`matched_ask_rule`, offers nothing; the adapter keeps the suggestions with
+the held request. `allow_always` commits `ApprovalResolved`
+(`allowed_always`), and, for accepting edits, `PermissionModeSet`: the
+thread keeps `accept_edits` as its own mode, which every later start of
+its `claude` sets. The `Run` answers `allow` with the input, Claude's
+suggestions unchanged as `updatedPermissions` and
+`decisionClassification: "user_permanent"`, so Claude switches the live
+process's mode or saves the rule where it suggests it (a command's in the
+project's `.claude/settings.local.json`).
 
 **Questions and plans.** A request that needs the user's input rather
 than a yes or no (`requires_user_interaction`) goes the same way, with a
@@ -296,9 +308,10 @@ and Claude plans on in the same turn. A plan sent back with nothing to
 say stops the turn, as Zed's "No, keep planning" does: `decide` also
 commits `TurnStopRequested` (the turn ends "Stopped by you", the queue
 pauses), and the `Run` denies with `interrupt` and ends the turn
-interrupted. The mode an approved plan sets lasts while that `claude`
-runs: threads do not keep a mode of their own yet (ADR 0010), so one
-started again after it was idle uses the settings' mode. Any other
+interrupted. An approved plan's mode becomes the thread's own
+(`PermissionModeSet`, as accepting edits from "always allow" does), so a
+`claude` started again after it was idle, or after a restart, starts in
+it rather than in the settings' mode. Any other
 request that needs the user is declined at once and recorded as
 `ToolCallDenied`.
 
@@ -487,7 +500,8 @@ the earliest row, "Loading earlier messages", asks for the page before
 the view where it was. A thread with no turns
 shows Zed's empty panel ("Send a message to start Claude"). An approval
 still waiting keeps its card over the composer; an answered one shows in
-its tool call's row. A wait for a usage limit's notice ends with
+its tool call's row, which says "Always allowed" after its target when
+the user chose that (board 35). A wait for a usage limit's notice ends with
 "Auto-resume ▾" (`TriggerFace::Picker`), whose menu, "After a usage
 limit", offers the thread's auto-resume (ADR 0012): Follow setting (saying
 whether the setting is on, which `AppView` hands the workspace with each
@@ -540,9 +554,13 @@ starts; nothing while idle. In the archive, a thread whose turn still
 runs (it was archived mid-turn) says "Finishing…" in the accent
 (`RowStatus::in_archive`). While the thread's
 agent waits for an answer, a card for each tool call it asks to run
-(`components::Approval`, the canvas's "Approval" component: the tool
-and its subject in monospace with "Needs approval", then what the agent
-says it does, Deny and Allow) sits over the composer;
+(`components::Approval`, the canvas's "Approval" component and boards
+12, 33 and 34: the tool and its subject in monospace with "Needs
+approval", then what the agent says it does, Deny, the button that allows
+it always when the agent offers that ("Always allow `pnpm add`", with
+Claude's rule in code type, or "Allow all edits"; its tooltip says what
+it does and where Claude keeps the rule), and Allow) sits over the
+composer;
 `WorkspaceModel::approvals` words them from the row's `approvals` and
 `submit_approval` sends `resolve_approval`. A card's buttons wait while
 its answer is on its way, and the card goes when the row no longer lists
@@ -574,7 +592,12 @@ stands for its tool call, which gets no row of its own. While the
 selected thread runs a turn, Stop takes the send button's place (a filled button with a small
 square, tooltip "Stop · Ctrl ."), and it or Ctrl+. (Cmd+. on macOS; the
 `StopTurn` action) sends `stop_turn` through `WorkspaceModel::submit_stop`;
-Enter still sends what is typed.
+Enter still sends what is typed. A thread that keeps a permission mode of
+its own (the row's `permission_mode`, ADR 0013) shows it at the start of
+the composer's toolbar, as board 35 does: a shield and the mode as the
+settings name it ("Accept edits", "Supervised"), with what it means in
+its tooltip (`WorkspaceModel::mode_chip`); one that follows the setting
+shows nothing there.
 
 A project or thread is renamed in its sidebar row: Rename in the row's
 context menu (gpui-component's `ContextMenuExt`, so Shift+F10 opens it too),
@@ -1066,7 +1089,8 @@ events and UI that show it, come in a later slice.
 
 Pairing, per-install tokens and scoped auth (the daemon must stay on 127.0.0.1
 until they exist),
-"always allow", a permission mode kept per thread (an approved plan's
-lasts while its `claude` runs), purging a deleted thread's transcript,
+seeing and removing the rules "always allow" had Claude save, choosing a
+thread's permission mode from its composer, purging a deleted thread's
+transcript,
 persisted projections, git, terminals, and auto-starting the daemon from
 the desktop app.

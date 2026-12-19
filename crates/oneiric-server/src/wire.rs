@@ -6,8 +6,8 @@
 //! of the protocol.
 
 use oneiric_core::{
-    Answer, ApprovalDecision, Command, Event, PlanMode, Project, ProjectId, RequestKind, Thread,
-    ThreadId, ThreadStatus,
+    AlwaysAllow, Answer, ApprovalDecision, Command, Event, PermissionMode, Project, ProjectId,
+    RequestKind, Thread, ThreadId, ThreadStatus,
 };
 use oneiric_engine::{Change, CommittedEvent};
 use oneiric_protocol::providers::{
@@ -16,9 +16,9 @@ use oneiric_protocol::providers::{
 use oneiric_protocol::settings::{SettingOverride, SettingStatus};
 use oneiric_protocol::usage::{WireProvider, WireUsage, WireUsageStatus, WireUsageWindow};
 use oneiric_protocol::{
-    self as protocol, ServerMessage, WireAnswer, WireApproval, WireApprovalDecision, WireCommand,
-    WireMachine, WirePlanMode, WireProject, WireQuestion, WireQuestionOption, WireQueuedMessage,
-    WireRequestKind, WireThread, WireThreadStatus,
+    self as protocol, ServerMessage, WireAlwaysAllow, WireAnswer, WireApproval,
+    WireApprovalDecision, WireCommand, WireMachine, WirePermissionMode, WireProject, WireQuestion,
+    WireQuestionOption, WireQueuedMessage, WireRequestKind, WireThread, WireThreadStatus,
 };
 use oneiric_provider_claude::{
     FindError, FoundBy, PlanWindow, Program, SignIn, StatusReport, UsageReport, VersionError,
@@ -186,6 +186,7 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
                 description: pending.request.description.clone(),
                 tool_call: pending.request.tool_call.clone(),
                 kind: request_kind(&pending.request.kind),
+                always: pending.request.always.as_ref().map(wire_always),
                 requested_at_ms: pending.requested_at.as_millis(),
             })
             .collect(),
@@ -201,6 +202,17 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
         queue_paused: thread.queue_paused,
         auto_resume: thread.auto_resume,
         retry_turns: thread.retryable.keys().copied().collect(),
+        permission_mode: thread.permission_mode.map(wire_plan_mode),
+    }
+}
+
+/// What "always allow" grants, as clients show it.
+fn wire_always(always: &AlwaysAllow) -> WireAlwaysAllow {
+    match always {
+        AlwaysAllow::AcceptEdits => WireAlwaysAllow::AcceptEdits,
+        AlwaysAllow::Rules { label } => WireAlwaysAllow::Rules {
+            label: label.clone(),
+        },
     }
 }
 
@@ -241,10 +253,10 @@ pub(crate) fn wire_answers(answers: &[Answer]) -> Vec<WireAnswer> {
         .collect()
 }
 
-pub(crate) fn wire_plan_mode(mode: PlanMode) -> WirePlanMode {
+pub(crate) fn wire_plan_mode(mode: PermissionMode) -> WirePermissionMode {
     match mode {
-        PlanMode::Default => WirePlanMode::Default,
-        PlanMode::AcceptEdits => WirePlanMode::AcceptEdits,
+        PermissionMode::Default => WirePermissionMode::Default,
+        PermissionMode::AcceptEdits => WirePermissionMode::AcceptEdits,
     }
 }
 
@@ -252,6 +264,7 @@ pub(crate) fn wire_plan_mode(mode: PlanMode) -> WirePlanMode {
 fn decision_from_wire(decision: WireApprovalDecision) -> ApprovalDecision {
     match decision {
         WireApprovalDecision::Allow => ApprovalDecision::Allow,
+        WireApprovalDecision::AllowAlways => ApprovalDecision::AllowAlways,
         WireApprovalDecision::Deny => ApprovalDecision::Deny,
         WireApprovalDecision::Answer { answers } => ApprovalDecision::Answer {
             answers: answers
@@ -264,8 +277,8 @@ fn decision_from_wire(decision: WireApprovalDecision) -> ApprovalDecision {
         },
         WireApprovalDecision::ApprovePlan { mode } => ApprovalDecision::ApprovePlan {
             mode: match mode {
-                WirePlanMode::Default => PlanMode::Default,
-                WirePlanMode::AcceptEdits => PlanMode::AcceptEdits,
+                WirePermissionMode::Default => PermissionMode::Default,
+                WirePermissionMode::AcceptEdits => PermissionMode::AcceptEdits,
             },
         },
         WireApprovalDecision::KeepPlanning { feedback } => {
@@ -568,6 +581,7 @@ mod tests {
             auto_resume: Some(false),
             provider_session: None,
             retryable: Default::default(),
+            permission_mode: None,
         };
         assert_eq!(
             change(&Change::ThreadUpserted {
@@ -588,6 +602,7 @@ mod tests {
                     queue_paused: false,
                     auto_resume: Some(false),
                     retry_turns: Vec::new(),
+                    permission_mode: None,
                 },
             }
         );
@@ -617,6 +632,7 @@ mod tests {
             auto_resume: None,
             provider_session: Some("s".into()),
             retryable: Default::default(),
+            permission_mode: None,
         };
         assert_eq!(
             thread(&waiting).status,
@@ -650,6 +666,7 @@ mod tests {
                         description: Some("lib.rs".into()),
                         tool_call: None,
                         kind: oneiric_core::RequestKind::Tool,
+                        always: None,
                     },
                     requested_at: Timestamp::from_millis(8),
                 }],
@@ -689,6 +706,7 @@ mod tests {
                 tool_call: None,
                 kind: WireRequestKind::Tool,
                 requested_at_ms: 8,
+                always: None,
             }]
         );
     }

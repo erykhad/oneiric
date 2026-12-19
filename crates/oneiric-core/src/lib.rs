@@ -43,8 +43,8 @@ mod transcript;
 mod turn;
 
 pub use approval::{
-    Answer, ApprovalDecision, ApprovalOutcome, ApprovalRequest, PendingApproval, PlanMode,
-    Question, QuestionOption, RequestKind,
+    AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, ApprovalRequest, PendingApproval,
+    PermissionMode, Question, QuestionOption, RequestKind,
 };
 pub use command::Command;
 pub use decide::{DecideContext, DecideError, Decision, RESUME_WITHIN_MS, decide};

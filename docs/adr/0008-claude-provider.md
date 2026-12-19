@@ -234,3 +234,7 @@ worktree. Zed falls back to the home folder when a thread has no project
   `~/.local/bin`, and the daemon reports where `claude` is, its version
   against the tested range and the plan or platform its `initialize`
   names, as data, without reading any account files.
+- Always allow (2026-12-19, ADR 0013): a request whose
+  `permission_suggestions` oneiric can word as one grant offers it, and
+  the answer sends Claude its suggestions unchanged as
+  `updatedPermissions`; accepting edits becomes the thread's own mode.

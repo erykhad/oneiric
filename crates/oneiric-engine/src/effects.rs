@@ -411,6 +411,7 @@ mod tests {
             folder: WorkingFolder::Home,
             resume: None,
             auto_resume: None,
+            permission_mode: None,
         }
     }
 

@@ -16,7 +16,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{WireAnswer, WirePlanMode, WireRequestKind};
+use crate::{WireAnswer, WirePermissionMode, WireRequestKind};
 
 /// One turn of a thread: the user's message, what the agent showed, and
 /// how it ended.
@@ -214,6 +214,8 @@ pub enum WireToolStatus {
 #[serde(rename_all = "snake_case")]
 pub enum WireApprovalOutcome {
     Allowed,
+    /// Allowed, with what the request's `always` granted.
+    AllowedAlways,
     Denied,
     /// Nobody answered it: the agent withdrew it, or the turn ended first.
     Cancelled,
@@ -224,7 +226,7 @@ pub enum WireApprovalOutcome {
     },
     /// The plan was accepted, leaving plan mode in `mode`.
     PlanApproved {
-        mode: WirePlanMode,
+        mode: WirePermissionMode,
     },
     /// The plan was sent back, with what to change if the user said.
     PlanSentBack {

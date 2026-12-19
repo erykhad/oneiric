@@ -2,8 +2,8 @@
 //! the [`Subject`] each one changes.
 
 use crate::{
-    ApprovalOutcome, ApprovalRequest, ProjectId, ProjectRoot, ThreadId, Timestamp, TranscriptItem,
-    TurnOutcome, TurnUsage,
+    ApprovalOutcome, ApprovalRequest, PermissionMode, ProjectId, ProjectRoot, ThreadId, Timestamp,
+    TranscriptItem, TurnOutcome, TurnUsage,
 };
 
 /// A fact that happened. Events are never rejected once committed.
@@ -60,6 +60,13 @@ pub enum Event {
     AutoResumeSet {
         thread_id: ThreadId,
         auto_resume: Option<bool>,
+    },
+    /// The thread's own permission mode is now `mode`: the user accepted
+    /// a plan in it, or chose to always allow edits. Its provider is
+    /// switched with the answer, and every later start sets it again.
+    PermissionModeSet {
+        thread_id: ThreadId,
+        mode: PermissionMode,
     },
     /// The thread's turn number `turn` began: with the user's message,
     /// or, with `text: None`, by the provider itself (a background task
@@ -203,6 +210,7 @@ impl Event {
             | Self::ThreadUnarchived { thread_id }
             | Self::ThreadDeleted { thread_id }
             | Self::AutoResumeSet { thread_id, .. }
+            | Self::PermissionModeSet { thread_id, .. }
             | Self::TurnStarted { thread_id, .. }
             | Self::ProviderSessionStarted { thread_id, .. }
             | Self::UsageLimitWaitStarted { thread_id, .. }

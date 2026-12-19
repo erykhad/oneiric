@@ -544,6 +544,19 @@ impl TranscriptModel {
                 _ => None,
             })
             .collect();
+        // The calls the user allowed always: their rows say so.
+        let allowed_always: Vec<&str> = turn
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                WireEntry::Approval {
+                    tool_call: Some(call),
+                    outcome: Some(WireApprovalOutcome::AllowedAlways),
+                    ..
+                } => Some(call.as_str()),
+                _ => None,
+            })
+            .collect();
         for (index, entry) in turn.entries.iter().enumerate().skip(skip) {
             let key = Key {
                 turn: number,
@@ -603,6 +616,7 @@ impl TranscriptModel {
                 }
                 _ => {}
             }
+            let first = rows.len();
             self.layout().entry_rows(
                 key,
                 entry,
@@ -611,6 +625,13 @@ impl TranscriptModel {
                 now_ms,
                 rows,
             );
+            if let WireEntry::Tool(call) = entry
+                && allowed_always.contains(&call.id.as_str())
+                && let Some(Row::Tool(row)) = rows.get_mut(first)
+            {
+                row.meta
+                    .get_or_insert_with(|| (ALLOWED_ALWAYS.to_owned(), None));
+            }
         }
         match streaming {
             Some(streaming) if streaming.thinking => rows.push(Row::Thinking {
@@ -832,6 +853,9 @@ fn civil(day: i64) -> (i64, i64, i64) {
     let year = yoe + era * 400 + i64::from(month <= 2);
     (year, month, date)
 }
+
+/// What the row of a call the user allowed always says after its target.
+const ALLOWED_ALWAYS: &str = "Always allowed";
 
 /// What a turn the agent began by itself says.
 const WENT_ON: &str = "Claude went on by itself";
@@ -1109,6 +1133,45 @@ mod tests {
                 ("Read".into(), ToolState::Done),
                 ("Denied".into(), ToolState::Denied),
             ]
+        );
+    }
+
+    /// A call allowed always says so on its row (board 35); later calls
+    /// the rule lets through ask nothing and say nothing.
+    #[test]
+    fn a_call_allowed_always_says_so_on_its_row() {
+        let approval = |id: &str, call: &str, outcome| WireEntry::Approval {
+            request_id: id.into(),
+            tool: "Bash".into(),
+            subject: "pnpm add ioredis".into(),
+            tool_call: Some(call.into()),
+            request: WireRequestKind::Tool,
+            outcome: Some(outcome),
+        };
+        let model = shown(
+            vec![turn(
+                header(1, Some("x"), Some(WireTurnOutcome::Completed)),
+                vec![
+                    approval("r1", "a", WireApprovalOutcome::AllowedAlways),
+                    tool("a", WireToolKind::Command, Some(WireToolStatus::Succeeded)),
+                    approval("r2", "b", WireApprovalOutcome::Allowed),
+                    tool("b", WireToolKind::Command, Some(WireToolStatus::Succeeded)),
+                    tool("c", WireToolKind::Command, Some(WireToolStatus::Succeeded)),
+                ],
+            )],
+            None,
+        );
+        let metas: Vec<_> = model
+            .rows(0, None, &Actions::NONE)
+            .into_iter()
+            .filter_map(|row| match row {
+                Row::Tool(tool) => Some(tool.meta),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            metas,
+            [Some(("Always allowed".to_owned(), None)), None, None]
         );
     }
 

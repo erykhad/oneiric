@@ -1,11 +1,14 @@
 //! How what an approval asks and how it was answered are stored
 //! (`approval_requested`, `approval_resolved`, the `answer_approval`
 //! effect). Questions and plans came with schema 10; a request stored
-//! before then reads as a tool call, and its answers as before. Own
-//! types, mapped explicitly, for the same reason as the events'.
+//! before then reads as a tool call, and its answers as before. What
+//! "always allow" grants, and allowing always, came with schema 12; a
+//! request stored before then offers nothing to always allow. Own types,
+//! mapped explicitly, for the same reason as the events'.
 
 use oneiric_core::{
-    Answer, ApprovalDecision, ApprovalOutcome, PlanMode, Question, QuestionOption, RequestKind,
+    AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, PermissionMode, Question,
+    QuestionOption, RequestKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +57,38 @@ pub(super) struct StoredAnswer {
     other: Option<String>,
 }
 
+/// What "always allow" grants: a word for accepting edits, an object for
+/// rules (schema 12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum StoredAlways {
+    AcceptEdits,
+    Rules { label: String },
+}
+
+impl From<&AlwaysAllow> for StoredAlways {
+    fn from(always: &AlwaysAllow) -> Self {
+        match always {
+            AlwaysAllow::AcceptEdits => Self::AcceptEdits,
+            AlwaysAllow::Rules { label } => Self::Rules {
+                label: label.clone(),
+            },
+        }
+    }
+}
+
+impl From<StoredAlways> for AlwaysAllow {
+    fn from(always: StoredAlways) -> Self {
+        match always {
+            StoredAlways::AcceptEdits => Self::AcceptEdits,
+            StoredAlways::Rules { label } => Self::Rules { label },
+        }
+    }
+}
+
+/// A permission mode: an accepted plan's, or a thread's own (the
+/// `permission_mode_set` event and the turn effects' `permission_mode`,
+/// schema 12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum StoredPlanMode {
@@ -67,6 +102,8 @@ pub(super) enum StoredPlanMode {
 #[serde(rename_all = "snake_case")]
 pub(super) enum StoredApprovalOutcome {
     Allowed,
+    /// Schema 12.
+    AllowedAlways,
     Denied,
     Cancelled,
     Answered {
@@ -87,6 +124,8 @@ pub(super) enum StoredApprovalOutcome {
 #[serde(rename_all = "snake_case")]
 pub(super) enum StoredDecision {
     Allow,
+    /// Schema 12.
+    AllowAlways,
     Deny,
     Answer {
         answers: Vec<StoredAnswer>,
@@ -174,16 +213,16 @@ fn answers(stored: Vec<StoredAnswer>) -> Vec<Answer> {
         .collect()
 }
 
-impl From<PlanMode> for StoredPlanMode {
-    fn from(mode: PlanMode) -> Self {
+impl From<PermissionMode> for StoredPlanMode {
+    fn from(mode: PermissionMode) -> Self {
         match mode {
-            PlanMode::Default => Self::Default,
-            PlanMode::AcceptEdits => Self::AcceptEdits,
+            PermissionMode::Default => Self::Default,
+            PermissionMode::AcceptEdits => Self::AcceptEdits,
         }
     }
 }
 
-impl From<StoredPlanMode> for PlanMode {
+impl From<StoredPlanMode> for PermissionMode {
     fn from(mode: StoredPlanMode) -> Self {
         match mode {
             StoredPlanMode::Default => Self::Default,
@@ -196,6 +235,7 @@ impl From<&ApprovalOutcome> for StoredApprovalOutcome {
     fn from(outcome: &ApprovalOutcome) -> Self {
         match outcome {
             ApprovalOutcome::Allowed => Self::Allowed,
+            ApprovalOutcome::AllowedAlways => Self::AllowedAlways,
             ApprovalOutcome::Denied => Self::Denied,
             ApprovalOutcome::Cancelled => Self::Cancelled,
             ApprovalOutcome::Answered { answers } => Self::Answered {
@@ -215,6 +255,7 @@ impl From<StoredApprovalOutcome> for ApprovalOutcome {
     fn from(outcome: StoredApprovalOutcome) -> Self {
         match outcome {
             StoredApprovalOutcome::Allowed => Self::Allowed,
+            StoredApprovalOutcome::AllowedAlways => Self::AllowedAlways,
             StoredApprovalOutcome::Denied => Self::Denied,
             StoredApprovalOutcome::Cancelled => Self::Cancelled,
             StoredApprovalOutcome::Answered { answers: stored } => Self::Answered {
@@ -232,6 +273,7 @@ impl From<&ApprovalDecision> for StoredDecision {
     fn from(decision: &ApprovalDecision) -> Self {
         match decision {
             ApprovalDecision::Allow => Self::Allow,
+            ApprovalDecision::AllowAlways => Self::AllowAlways,
             ApprovalDecision::Deny => Self::Deny,
             ApprovalDecision::Answer { answers } => Self::Answer {
                 answers: stored_answers(answers),
@@ -250,6 +292,7 @@ impl From<StoredDecision> for ApprovalDecision {
     fn from(decision: StoredDecision) -> Self {
         match decision {
             StoredDecision::Allow => Self::Allow,
+            StoredDecision::AllowAlways => Self::AllowAlways,
             StoredDecision::Deny => Self::Deny,
             StoredDecision::Answer { answers: stored } => Self::Answer {
                 answers: answers(stored),
