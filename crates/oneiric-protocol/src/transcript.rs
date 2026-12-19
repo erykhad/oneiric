@@ -7,6 +7,11 @@
 //!
 //! An entry's index in its turn never changes: a change names the one
 //! entry it added or changed ([`TranscriptChange`]).
+//!
+//! A thread's tasks ([`WireTask`]) are the subagents and background
+//! commands its turns started, each as the daemon says it stands; a
+//! subagent's own conversation is entries like a turn's, whose indexes
+//! never change either.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -259,4 +264,69 @@ pub struct WireStreaming {
     /// A thought (`true`) or the reply.
     pub thinking: bool,
     pub text: String,
+}
+
+/// A subagent or a background command a thread's turn started, as it
+/// stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireTask {
+    /// The agent's id for it.
+    pub task_id: String,
+    pub kind: WireTaskKind,
+    /// What it does, in the agent's words.
+    pub description: String,
+    /// A subagent's type (`general-purpose`), if the agent said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    /// It runs in the background: its turn may end before it does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
+    /// The turn that started it.
+    pub turn: u64,
+    /// How it ended; left out while it runs. One the daemon knows cannot
+    /// be running any more (its agent's process is gone) is `stopped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<WireTaskStatus>,
+    /// When it started, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    /// When it ended, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<u64>,
+    /// How long it ran, once it ended, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// How many tool calls its subagent made.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tool_uses: u32,
+    /// How many tokens its subagent used, once it ended, if the agent
+    /// said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    /// What its subagent is doing: its latest tool call, while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<WireTaskActivity>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// What a task is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireTaskKind {
+    /// A subagent: it has a conversation of its own.
+    Subagent,
+    /// A command run in the background: only its status is shown.
+    Command,
+}
+
+/// A running subagent's latest tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireTaskActivity {
+    pub tool: String,
+    pub tool_kind: WireToolKind,
+    /// What it acts on, in one line.
+    pub target: String,
 }

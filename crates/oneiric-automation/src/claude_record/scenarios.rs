@@ -28,7 +28,7 @@ pub struct Scenario {
 }
 
 /// Every scenario, in the order `record-claude` runs them.
-pub const ALL: [Scenario; 20] = [
+pub const ALL: [Scenario; 21] = [
     Scenario {
         name: "plain-turn",
         run: plain_turn,
@@ -72,6 +72,11 @@ pub const ALL: [Scenario; 20] = [
     Scenario {
         name: "subagent-background",
         run: subagent_background,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "background-command",
+        run: background_command,
         only_when_named: false,
     },
     Scenario {
@@ -355,6 +360,19 @@ fn until_notified_result(p: &mut Process<'_>) -> Result<()> {
         }
         Ok(Step::Continue)
     })
+}
+
+/// A command run in the background: its task starts in the turn, ends
+/// after it, and `claude` goes on with it by itself.
+fn background_command(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &[])?;
+    p.user(
+        "Run this exact Bash command with run_in_background set to true and nothing else: \
+         sleep 3 && echo done. Do not wait for it; end your turn. When it finishes, reply \
+         with only the word: done.",
+    )?;
+    until_notified_result(&mut p)?;
+    p.finish()
 }
 
 fn compact(run: &mut Run) -> Result<()> {

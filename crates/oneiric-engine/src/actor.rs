@@ -15,6 +15,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::effects::{Internal, Lost, Worker};
 use crate::history::History;
+use crate::tasks::{SubagentPage, TaskChange, TaskList, Tasks};
 use crate::transcripts::{self, TranscriptChange, TranscriptPage, Transcripts};
 use crate::{Change, Clock, CommittedEvent, EngineError};
 
@@ -35,6 +36,15 @@ pub(crate) enum Request {
         before: Option<u64>,
         reply: oneshot::Sender<Result<TranscriptPage, EngineError>>,
     },
+    Tasks {
+        thread_id: ThreadId,
+        reply: oneshot::Sender<Result<TaskList, EngineError>>,
+    },
+    Subagent {
+        thread_id: ThreadId,
+        task_id: String,
+        reply: oneshot::Sender<Result<Option<SubagentPage>, EngineError>>,
+    },
     /// Stop the engine (see [`crate::EngineHandle::shutdown`]); `reply`
     /// is answered once it has stopped and closed the store.
     Shutdown { reply: oneshot::Sender<()> },
@@ -54,20 +64,23 @@ pub(crate) struct CaughtUp {
 /// Events read from the store at once while loading the projection.
 const LOAD_BATCH: usize = 1_000;
 
-/// Fold the whole log into the projection and its [`History`].
-fn load(store: &Store) -> Result<(State, History), StoreError> {
+/// Fold the whole log into the projection, its [`History`] and the
+/// threads' tasks.
+fn load(store: &Store, tasks: &mut Tasks) -> Result<(State, History), StoreError> {
     let mut state = State::default();
     let mut history = History::default();
     let mut after = 0;
     loop {
         let batch = store.read_after(after, LOAD_BATCH)?;
         let Some(last) = batch.last() else {
+            tasks.loaded();
             return Ok((state, history));
         };
         after = last.seq;
         for stored in &batch {
             state.apply(&stored.event);
             history.record(stored.event.subject(), stored.seq);
+            tasks.learn(stored.seq, &stored.event);
         }
     }
 }
@@ -79,6 +92,7 @@ pub(crate) struct Actor<C> {
     clock: C,
     changes: broadcast::Sender<Change>,
     transcripts: Transcripts,
+    tasks: Tasks,
     worker: Worker,
     /// How long a stopping engine waits for its effects' results.
     grace: Duration,
@@ -93,10 +107,12 @@ impl<C: Clock> Actor<C> {
         clock: C,
         changes: broadcast::Sender<Change>,
         transcript_changes: broadcast::Sender<TranscriptChange>,
+        task_changes: broadcast::Sender<TaskChange>,
         worker: Worker,
         grace: Duration,
     ) -> Result<Self, StoreError> {
-        let (state, history) = load(&store)?;
+        let mut tasks = Tasks::new(task_changes);
+        let (state, history) = load(&store, &mut tasks)?;
         Ok(Self {
             store,
             state,
@@ -104,6 +120,7 @@ impl<C: Clock> Actor<C> {
             clock,
             changes,
             transcripts: Transcripts::new(transcript_changes),
+            tasks,
             worker,
             grace,
         })
@@ -157,6 +174,21 @@ impl<C: Clock> Actor<C> {
                 reply,
             } => {
                 let page = transcripts::page(&self.store, thread_id, before);
+                let _ = reply.send(page.map_err(EngineError::from));
+            }
+            Request::Tasks { thread_id, reply } => {
+                let list = self
+                    .store
+                    .latest_seq()
+                    .map(|seq| self.tasks.list(thread_id, seq));
+                let _ = reply.send(list.map_err(EngineError::from));
+            }
+            Request::Subagent {
+                thread_id,
+                task_id,
+                reply,
+            } => {
+                let page = self.tasks.subagent(&self.store, thread_id, &task_id);
                 let _ = reply.send(page.map_err(EngineError::from));
             }
             // `run` stops on it before handing requests here.
@@ -282,6 +314,7 @@ impl<C: Clock> Actor<C> {
             let _ = self.changes.send(self.changed(item.seq, subject));
             self.transcripts
                 .committed(&self.store, item.seq, &item.event);
+            self.tasks.committed(&self.store, item.seq, &item.event);
         }
         for (id, effect) in committed.effects.iter().zip(&decision.effects) {
             self.worker.start(*id, effect);

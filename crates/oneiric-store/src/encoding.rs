@@ -1345,6 +1345,9 @@ mod tests {
                             description: "Count files".into(),
                             agent: true,
                             background: true,
+                            agent_type: None,
+                            prompt: None,
+                            started_at: None,
                         }),
                     },
                 },
@@ -1360,10 +1363,51 @@ mod tests {
                             task_id: "k1".into(),
                             status: TaskStatus::Stopped,
                             summary: None,
+                            tokens: None,
+                            duration_ms: None,
+                            ended_at: None,
                         }),
                     },
                 },
                 r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"kind":"task_ended","task_id":"k1","status":"stopped"}}"#,
+            ),
+            (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    item: TranscriptItem {
+                        parent: None,
+                        kind: ItemKind::TaskStarted(TaskStarted {
+                            task_id: "k2".into(),
+                            tool_id: Some("toolu_2".into()),
+                            description: "Audit routes".into(),
+                            agent: true,
+                            background: false,
+                            agent_type: Some("general-purpose".into()),
+                            prompt: Some("Check each route".into()),
+                            started_at: Some(Timestamp::from_millis(2_000)),
+                        }),
+                    },
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"kind":"task_started","task_id":"k2","tool_id":"toolu_2","description":"Audit routes","agent":true,"background":false,"agent_type":"general-purpose","prompt":"Check each route","started_at":2000}}"#,
+            ),
+            (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    item: TranscriptItem {
+                        parent: None,
+                        kind: ItemKind::TaskEnded(TaskEnded {
+                            task_id: "k2".into(),
+                            status: TaskStatus::Completed,
+                            summary: Some("2 of 3 limited".into()),
+                            tokens: Some(14_100),
+                            duration_ms: Some(18_000),
+                            ended_at: Some(Timestamp::from_millis(20_000)),
+                        }),
+                    },
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"kind":"task_ended","task_id":"k2","status":"completed","summary":"2 of 3 limited","tokens":14100,"duration_ms":18000,"ended_at":20000}}"#,
             ),
             (
                 Event::TurnEnded {
@@ -1449,7 +1493,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 49);
+        assert_eq!(pinned().len(), 51);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as

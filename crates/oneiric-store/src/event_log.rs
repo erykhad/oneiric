@@ -280,6 +280,36 @@ impl Store {
         .collect()
     }
 
+    /// Thread `thread_id`'s events with `seq > after`, oldest first, at
+    /// most `limit` of them: a subagent's conversation, read forwards from
+    /// where its task started.
+    pub fn thread_events_after(
+        &self,
+        thread_id: ThreadId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, recorded_at, payload FROM events \
+             WHERE thread_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![to_i64(thread_id.get()), to_i64(after), to_i64(limit as u64)],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        rows.map(|row| {
+            let (seq, recorded_at, payload) = row?;
+            stored(seq, recorded_at, &payload)
+        })
+        .collect()
+    }
+
     pub fn latest_seq(&self) -> Result<u64, StoreError> {
         let seq: i64 =
             self.conn
@@ -754,6 +784,11 @@ mod tests {
             seqs(store.thread_events_before(thread, None, 2).unwrap()),
             [5, 3]
         );
+        assert_eq!(
+            seqs(store.thread_events_after(thread, 0, 10).unwrap()),
+            [1, 3, 5]
+        );
+        assert_eq!(seqs(store.thread_events_after(thread, 1, 1).unwrap()), [3]);
         assert_eq!(
             seqs(store.thread_events_before(thread, Some(3), 10).unwrap()),
             [1]

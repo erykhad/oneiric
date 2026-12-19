@@ -43,7 +43,19 @@
 - **Task**: work an agent runs apart from its turn's own steps: a subagent,
   or a command run in the background. A background task can end after its
   turn, and the provider may go on with what it found in a turn of its
-  own.
+  own. The daemon works out how each stands: running, ended (completed,
+  stopped, failed), or **lost** when its provider process cannot be
+  running any more (shown as stopped).
+- **Subagent**: an agent the thread's agent starts to do part of a turn
+  (Claude's Agent tool), in the foreground or the background. Its own
+  replies and tool calls are its **conversation**, kept apart from the
+  thread's (ADR 0011).
+- **Background task**: a task that runs in the background, so its turn
+  may end first; here mostly a **background command** (Bash with
+  `run_in_background`), which shows only its status.
+- **Subagents pane**: the desktop's right pane while its status bar button
+  shows it: the selected thread's tasks, running first, and a subagent
+  opened to its conversation.
 - **Turn outcome**: how a turn ended: completed, interrupted (the user
   stopped it, or the daemon stopped or died while it ran), usage-limited (a plan's limit stopped it)
   or failed (the provider reported an error, could not start, or exited).

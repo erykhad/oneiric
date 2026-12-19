@@ -26,7 +26,9 @@
 //! ([`QueuedMessage`]) and is sent when the turn completes. What a turn
 //! shows (its replies, thoughts and tool calls) is recorded piece by
 //! piece ([`TranscriptItem`]) and folded per turn into what a client
-//! shows ([`TurnTranscript`]).
+//! shows ([`TurnTranscript`]); the subagents and background commands its
+//! turns start are folded into the thread's tasks ([`ThreadTasks`]), and
+//! a subagent's own items into its conversation ([`SubagentTranscript`]).
 
 mod approval;
 mod command;
@@ -36,6 +38,7 @@ mod event;
 mod ids;
 mod root;
 mod state;
+mod tasks;
 mod transcript;
 mod turn;
 
@@ -50,9 +53,10 @@ pub use event::{Event, Subject};
 pub use ids::{ProjectId, ThreadId, Timestamp};
 pub use root::ProjectRoot;
 pub use state::{Project, State, Thread};
+pub use tasks::{Task, TaskState, ThreadTasks, ToolUse};
 pub use transcript::{
-    Changed, Entry, FileChange, ItemKind, KnownTask, TaskEnded, TaskNames, TaskStarted, TaskStatus,
-    ToolCall, ToolKind, ToolStatus, TranscriptItem, TurnEnding, TurnTranscript, fold_turns,
-    turn_of,
+    Changed, Entry, FileChange, ItemKind, KnownTask, SubagentTranscript, TaskEnded, TaskNames,
+    TaskStarted, TaskStatus, ToolCall, ToolKind, ToolStatus, TranscriptItem, TurnEnding,
+    TurnTranscript, fold_turns, turn_of,
 };
 pub use turn::{CurrentTurn, QueuedMessage, ThreadStatus, TurnOutcome, TurnUsage, WorkingFolder};

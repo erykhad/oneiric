@@ -1,16 +1,19 @@
 //! Transcripts onto the wire (ADR 0011): the core's folded turns and the
-//! engine's pages and changes as [`WireTurn`]s, and what streams.
+//! engine's pages and changes as [`WireTurn`]s, and what streams; a
+//! thread's tasks as [`WireTask`]s, and a subagent's conversation.
 
 use oneiric_core::{
-    ApprovalOutcome, Entry, TaskStatus, ToolKind, ToolStatus, TurnEnding, TurnOutcome,
-    TurnTranscript,
+    ApprovalOutcome, Entry, Task, TaskState, TaskStatus, ToolKind, ToolStatus, TurnEnding,
+    TurnOutcome, TurnTranscript,
 };
-use oneiric_engine::{TranscriptChange, TranscriptPage, TurnHeader};
+use oneiric_engine::{
+    SubagentPage, TaskChange, TaskList, TranscriptChange, TranscriptPage, TurnHeader,
+};
 use oneiric_protocol::ServerMessage;
 use oneiric_protocol::transcript::{
     self as wire, WireApprovalOutcome, WireEntry, WireEntryAt, WireFileChange, WireStreaming,
-    WireTaskStatus, WireToolCall, WireToolKind, WireToolStatus, WireTurn, WireTurnEnding,
-    WireTurnHeader, WireTurnOutcome, WireTurnUsage,
+    WireTask, WireTaskActivity, WireTaskKind, WireTaskStatus, WireToolCall, WireToolKind,
+    WireToolStatus, WireTurn, WireTurnEnding, WireTurnHeader, WireTurnOutcome, WireTurnUsage,
 };
 
 use crate::transcript::LiveStreaming;
@@ -47,6 +50,126 @@ pub(crate) fn streaming(live: &LiveStreaming) -> ServerMessage {
             thinking: streaming.thinking,
             text: streaming.text.clone(),
         }),
+    }
+}
+
+pub(crate) fn tasks(list: &TaskList) -> ServerMessage {
+    ServerMessage::Tasks {
+        thread_id: super::thread_id_to_wire(list.thread_id),
+        seq: list.seq,
+        tasks: list.tasks.iter().map(task).collect(),
+    }
+}
+
+/// A subagent's conversation; `task_id` asked for, which the thread may
+/// not have (then it has no entries).
+pub(crate) fn subagent(
+    thread_id: oneiric_core::ThreadId,
+    task_id: &str,
+    page: Option<&SubagentPage>,
+) -> ServerMessage {
+    ServerMessage::SubagentTranscript {
+        thread_id: super::thread_id_to_wire(thread_id),
+        task_id: task_id.to_owned(),
+        seq: page.map_or(0, |page| page.seq),
+        prompt: page.and_then(|page| page.task.prompt.clone()),
+        entries: page
+            .map(|page| page.entries.iter().map(entry).collect())
+            .unwrap_or_default(),
+    }
+}
+
+pub(crate) fn task_change(change: &TaskChange) -> ServerMessage {
+    match change {
+        TaskChange::Task {
+            thread_id,
+            seq,
+            task,
+        } => ServerMessage::TaskChanged {
+            thread_id: super::thread_id_to_wire(*thread_id),
+            seq: *seq,
+            task: self::task(task),
+        },
+        TaskChange::Entry {
+            thread_id,
+            seq,
+            task_id,
+            index,
+            entry,
+        } => ServerMessage::SubagentChanged {
+            thread_id: super::thread_id_to_wire(*thread_id),
+            task_id: task_id.clone(),
+            seq: *seq,
+            entry: WireEntryAt {
+                index: u32::try_from(*index).unwrap_or(u32::MAX),
+                entry: self::entry(entry),
+            },
+        },
+    }
+}
+
+/// A task as a client shows it: one the daemon knows cannot be running
+/// is stopped, and one that ended says how long it ran (the agent's
+/// figure, else from when it started and ended).
+fn task(task: &Task) -> WireTask {
+    let running = task.state == TaskState::Running;
+    let status = match task.state {
+        TaskState::Running => None,
+        TaskState::Ended(status) => Some(task_status(status)),
+        TaskState::Lost => Some(WireTaskStatus::Stopped),
+    };
+    let duration_ms = task.duration_ms.or_else(|| {
+        let (started, ended) = (task.started_at?, task.ended_at?);
+        Some(ended.as_millis().saturating_sub(started.as_millis()))
+    });
+    WireTask {
+        task_id: task.task_id.clone(),
+        kind: if task.agent {
+            WireTaskKind::Subagent
+        } else {
+            WireTaskKind::Command
+        },
+        description: task.description.clone(),
+        agent_type: task.agent_type.clone(),
+        background: task.background,
+        turn: task.turn,
+        status,
+        started_at_ms: task.started_at.map(|at| at.as_millis()),
+        ended_at_ms: task.ended_at.map(|at| at.as_millis()),
+        duration_ms: duration_ms.filter(|_| !running),
+        tool_uses: task.tool_uses,
+        tokens: task.tokens,
+        activity: task
+            .last_tool
+            .as_ref()
+            .filter(|_| running)
+            .map(|tool| WireTaskActivity {
+                tool: tool.tool.clone(),
+                tool_kind: tool_kind(tool.kind),
+                target: tool.target.clone(),
+            }),
+    }
+}
+
+fn task_status(status: TaskStatus) -> WireTaskStatus {
+    match status {
+        TaskStatus::Completed => WireTaskStatus::Completed,
+        TaskStatus::Stopped => WireTaskStatus::Stopped,
+        TaskStatus::Failed => WireTaskStatus::Failed,
+    }
+}
+
+fn tool_kind(kind: ToolKind) -> WireToolKind {
+    match kind {
+        ToolKind::Read => WireToolKind::Read,
+        ToolKind::Edit => WireToolKind::Edit,
+        ToolKind::Write => WireToolKind::Write,
+        ToolKind::Search => WireToolKind::Search,
+        ToolKind::Command => WireToolKind::Command,
+        ToolKind::Fetch => WireToolKind::Fetch,
+        ToolKind::Agent => WireToolKind::Agent,
+        ToolKind::Plan => WireToolKind::Plan,
+        ToolKind::Other => WireToolKind::Other,
     }
 }
 
@@ -119,17 +242,7 @@ fn entry(entry: &Entry) -> WireEntry {
         } => WireEntry::Tool(WireToolCall {
             id: call.id.clone(),
             tool: call.tool.clone(),
-            tool_kind: match call.kind {
-                ToolKind::Read => WireToolKind::Read,
-                ToolKind::Edit => WireToolKind::Edit,
-                ToolKind::Write => WireToolKind::Write,
-                ToolKind::Search => WireToolKind::Search,
-                ToolKind::Command => WireToolKind::Command,
-                ToolKind::Fetch => WireToolKind::Fetch,
-                ToolKind::Agent => WireToolKind::Agent,
-                ToolKind::Plan => WireToolKind::Plan,
-                ToolKind::Other => WireToolKind::Other,
-            },
+            tool_kind: tool_kind(call.kind),
             target: call.target.clone(),
             change: call.change.as_ref().map(|change| WireFileChange {
                 removed: change.removed.clone(),
@@ -181,11 +294,7 @@ fn entry(entry: &Entry) -> WireEntry {
             summary,
         } => WireEntry::TaskEnded {
             description: description.clone(),
-            status: match status {
-                TaskStatus::Completed => WireTaskStatus::Completed,
-                TaskStatus::Stopped => WireTaskStatus::Stopped,
-                TaskStatus::Failed => WireTaskStatus::Failed,
-            },
+            status: task_status(*status),
             summary: summary.clone(),
         },
     }

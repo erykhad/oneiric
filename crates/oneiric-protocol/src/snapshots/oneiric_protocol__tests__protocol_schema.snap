@@ -695,6 +695,29 @@ expression: json_schema()
         "type": "object"
       },
       {
+        "description": "Follow task `task_id` of thread `thread_id`: its subagent's\nconversation now, then each change to it. One at a time: another\nstops the last; `null` stops following.",
+        "properties": {
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "watch_subagent",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id"
+        ],
+        "type": "object"
+      },
+      {
         "description": "Set one setting in the daemon's settings file. The reply is\n`accepted`, `conflict` (the file changed since `expected_version`),\n`rejected` (no such setting, a value it cannot take, or a file that\nmust be fixed by hand) or `failed` (the file could not be written).",
         "properties": {
           "expected_version": {
@@ -1841,6 +1864,146 @@ expression: json_schema()
           "text"
         ],
         "type": "object"
+      },
+      "WireTask": {
+        "description": "A subagent or a background command a thread's turn started, as it\nstands.",
+        "properties": {
+          "activity": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireTaskActivity"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What its subagent is doing: its latest tool call, while it runs."
+          },
+          "agent_type": {
+            "description": "A subagent's type (`general-purpose`), if the agent said.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "background": {
+            "description": "It runs in the background: its turn may end before it does.",
+            "type": "boolean"
+          },
+          "description": {
+            "description": "What it does, in the agent's words.",
+            "type": "string"
+          },
+          "duration_ms": {
+            "description": "How long it ran, once it ended, if known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ended_at_ms": {
+            "description": "When it ended, if known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/$defs/WireTaskKind"
+          },
+          "started_at_ms": {
+            "description": "When it started, if known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireTaskStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How it ended; left out while it runs. One the daemon knows cannot\nbe running any more (its agent's process is gone) is `stopped`."
+          },
+          "task_id": {
+            "description": "The agent's id for it.",
+            "type": "string"
+          },
+          "tokens": {
+            "description": "How many tokens its subagent used, once it ended, if the agent\nsaid.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tool_uses": {
+            "description": "How many tool calls its subagent made.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "turn": {
+            "description": "The turn that started it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task_id",
+          "kind",
+          "description",
+          "turn"
+        ],
+        "type": "object"
+      },
+      "WireTaskActivity": {
+        "description": "A running subagent's latest tool call.",
+        "properties": {
+          "target": {
+            "description": "What it acts on, in one line.",
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "tool_kind": {
+            "$ref": "#/$defs/WireToolKind"
+          }
+        },
+        "required": [
+          "tool",
+          "tool_kind",
+          "target"
+        ],
+        "type": "object"
+      },
+      "WireTaskKind": {
+        "description": "What a task is.",
+        "oneOf": [
+          {
+            "const": "subagent",
+            "description": "A subagent: it has a conversation of its own.",
+            "type": "string"
+          },
+          {
+            "const": "command",
+            "description": "A command run in the background: only its status is shown.",
+            "type": "string"
+          }
+        ]
       },
       "WireTaskStatus": {
         "description": "How a task ended.",
@@ -3008,6 +3171,134 @@ expression: json_schema()
           "type",
           "thread_id",
           "turn"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The tasks of the thread a client follows (its subagents and\nbackground commands), in the order they started, as of the event\nat `seq`: they replace the ones the client knew.",
+        "properties": {
+          "seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tasks": {
+            "items": {
+              "$ref": "#/$defs/WireTask"
+            },
+            "type": "array"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "tasks",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "seq",
+          "tasks"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The event at `seq` changed (or started) a task of the thread a\nclient follows: it replaces the task with its `task_id`, or goes\nlast.",
+        "properties": {
+          "seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "task": {
+            "$ref": "#/$defs/WireTask"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "task_changed",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "seq",
+          "task"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The subagent a client follows, as of the event at `seq`: what it\nwas asked (`prompt`, if known) and its conversation so far. A task\nthe thread does not have, or a command, has no entries.",
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/$defs/WireEntry"
+            },
+            "type": "array"
+          },
+          "prompt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "subagent_transcript",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "task_id",
+          "seq",
+          "entries"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The event at `seq` added or changed an entry of the subagent a\nclient follows.",
+        "properties": {
+          "entry": {
+            "$ref": "#/$defs/WireEntryAt"
+          },
+          "seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "subagent_changed",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "task_id",
+          "seq",
+          "entry"
         ],
         "type": "object"
       },

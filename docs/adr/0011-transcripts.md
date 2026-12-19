@@ -119,7 +119,7 @@ How others keep it:
   persisted projections and pruning exist (ADR 0003); the 16 KiB cap and
   keeping subagents' pieces short bound the cost meanwhile.
 - A subagents pane can be folded from the same events (`parent`), without
-  a new store.
+  a new store. It was (2026-12-19; see "The subagents pane" below).
 - A turn that the daemon interrupted keeps what it showed up to then.
 - A deleted thread's transcript stays in the event log until ADR 0007's
   purge exists, as the user decided (2026-12-19): no client can reach it
@@ -127,3 +127,62 @@ How others keep it:
   is not there has no turns), and nothing
   rewrites stored events meanwhile. Purging it comes with persisted
   projections and pruning, as the deleted thread's title does.
+
+## The subagents pane (2026-12-19)
+
+The desktop's right pane lists a thread's subagents and background
+commands, and opens a subagent to its own conversation (the canvas's
+conversation boards 22 to 24). What `claude` 2.1.352 sends for them: a
+`system/task_started` (`task_type` `local_agent` or `local_bash`,
+`is_backgrounded`, the `tool_use_id` that started it, a subagent's
+`subagent_type` and `prompt`), `task_progress` while it runs, and a
+`task_notification` when it ends (`status`, `summary`, and `usage` with
+`total_tokens` and `duration_ms` for a subagent, `duration_ms` beside it
+for a command); a subagent's own messages carry its tool call as
+`parent_tool_use_id`, and a foreground subagent's last reply may not be
+sent at all (`subagent.jsonl`: its summary carries it). A command run in
+the foreground is a task too, but its tool call already shows it.
+
+- **The same events, with a little more.** A task's start keeps the
+  subagent's type and prompt (shortened like an output), its end what it
+  used (tokens, how long it ran); `decide` stamps both with the time it
+  commits them, so the executor stays clockless about it. The fields are
+  optional in the store's JSON, which earlier builds ignore, so they need
+  no schema bump.
+- **Tasks are folded per thread** (`oneiric_core::ThreadTasks`): each
+  task's kind, description, turn, times, state, how many tool calls its
+  subagent made and its latest one. The daemon works out each task's
+  state, not the client: running, ended (completed, stopped, failed), or
+  lost, when its provider process cannot be running any more (a turn that
+  failed, one the daemon interrupted, or any start of the daemon, since no
+  `claude` outlives it), which a client is told as stopped. A later end
+  for a lost task still says how it went.
+- **The engine indexes every thread's tasks** as it folds the log at
+  start and as it commits, with the `seq` each task started at.
+  `EngineHandle::tasks` reads a thread's list from the index;
+  `EngineHandle::subagent` folds a subagent's conversation
+  (`oneiric_core::SubagentTranscript`: the items under its tool call, as
+  a turn's are folded, then its summary if its items did not end with it)
+  from the store, reading the thread's events forwards from its start
+  (`Store::thread_events_after`) to its end. A running subagent's
+  conversation is kept folded, so each change names its entry
+  (`EngineHandle::task_changes`); it is dropped when the task ends.
+- **The protocol extends the transcript watch; a subagent has a watch of
+  its own.** After a thread's page, a watching client gets its tasks
+  (`tasks`), then each task as it changes (`task_changed`). A client
+  sends `watch_subagent { thread_id, task_id }` (one at a time; `null`
+  stops) and gets that subagent's prompt and conversation
+  (`subagent_transcript`), then each entry it adds or changes
+  (`subagent_changed`, by index). A subagent's conversation is not paged:
+  it is one task's, and its outputs are shortened like the thread's.
+  Nothing of a subagent streams, as before.
+- **A background command shows its status only.** It has no
+  conversation: `subagent_transcript` for it has no entries, and the
+  desktop does not open it.
+
+Considered: a request that pages a subagent's conversation like the
+thread's (a subagent rarely runs to a page's size, and an entry's index
+already never changes); tasks in the thread's row (every client would get
+every thread's tasks in its snapshot); finding a subagent's items by
+reading the thread backwards (an old subagent in a long thread would read
+everything after it).
