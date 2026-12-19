@@ -65,6 +65,13 @@
 //! until it watches another thread or none. Earlier pages come with
 //! [`ClientMessage::ReadTranscript`]. A page holds whole turns, oldest
 //! first; a change no newer than the page (by `seq`) is already in it.
+//! After the page come the thread's tasks ([`ServerMessage::Tasks`]: its
+//! subagents and background commands), then each change to one
+//! ([`ServerMessage::TaskChanged`]). A client that sends
+//! [`ClientMessage::WatchSubagent`] gets that task's subagent's
+//! conversation ([`ServerMessage::SubagentTranscript`]), then each change
+//! to it ([`ServerMessage::SubagentChanged`]), until it watches another or
+//! none.
 //!
 //! A client that sends [`ClientMessage::WatchUsage`] gets each provider's
 //! plan usage ([`ServerMessage::Usage`]) at once, if the daemon has read it
@@ -134,6 +141,13 @@ pub enum ClientMessage {
     /// Send the page of thread `thread_id`'s turns that ends before
     /// `before` (a page's `earlier`).
     ReadTranscript { thread_id: ThreadId, before: u64 },
+    /// Follow task `task_id` of thread `thread_id`: its subagent's
+    /// conversation now, then each change to it. One at a time: another
+    /// stops the last; `null` stops following.
+    WatchSubagent {
+        thread_id: ThreadId,
+        task_id: Option<String>,
+    },
     /// Set one setting in the daemon's settings file. The reply is
     /// `accepted`, `conflict` (the file changed since `expected_version`),
     /// `rejected` (no such setting, a value it cannot take, or a file that
@@ -272,6 +286,41 @@ pub enum ServerMessage {
         turn: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         streaming: Option<transcript::WireStreaming>,
+    },
+    /// The tasks of the thread a client follows (its subagents and
+    /// background commands), in the order they started, as of the event
+    /// at `seq`: they replace the ones the client knew.
+    Tasks {
+        thread_id: ThreadId,
+        seq: u64,
+        tasks: Vec<transcript::WireTask>,
+    },
+    /// The event at `seq` changed (or started) a task of the thread a
+    /// client follows: it replaces the task with its `task_id`, or goes
+    /// last.
+    TaskChanged {
+        thread_id: ThreadId,
+        seq: u64,
+        task: transcript::WireTask,
+    },
+    /// The subagent a client follows, as of the event at `seq`: what it
+    /// was asked (`prompt`, if known) and its conversation so far. A task
+    /// the thread does not have, or a command, has no entries.
+    SubagentTranscript {
+        thread_id: ThreadId,
+        task_id: String,
+        seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+        entries: Vec<transcript::WireEntry>,
+    },
+    /// The event at `seq` added or changed an entry of the subagent a
+    /// client follows.
+    SubagentChanged {
+        thread_id: ThreadId,
+        task_id: String,
+        seq: u64,
+        entry: transcript::WireEntryAt,
     },
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },
@@ -1149,5 +1198,96 @@ mod tests {
         };
         let json = r#"{"type":"transcript_streaming","thread_id":4,"turn":3,"streaming":{"thinking":false,"text":"Hel"}}"#;
         assert_eq!(serde_json::to_string(&streaming).unwrap(), json);
+    }
+
+    #[test]
+    fn tasks_wire_format_is_stable() {
+        use transcript::*;
+        let round_trip = |message: ServerMessage, json: &str| {
+            assert_eq!(serde_json::to_string(&message).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<ServerMessage>(json).unwrap(),
+                message
+            );
+        };
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::WatchSubagent {
+                thread_id: ThreadId::new(4),
+                task_id: Some("k1".into()),
+            })
+            .unwrap(),
+            r#"{"type":"watch_subagent","thread_id":4,"task_id":"k1"}"#
+        );
+        let running = WireTask {
+            task_id: "k1".into(),
+            kind: WireTaskKind::Subagent,
+            description: "Audit routes/reports".into(),
+            agent_type: Some("general-purpose".into()),
+            background: false,
+            turn: 2,
+            status: None,
+            started_at_ms: Some(1_000),
+            ended_at_ms: None,
+            duration_ms: None,
+            tool_uses: 1,
+            tokens: None,
+            activity: Some(WireTaskActivity {
+                tool: "Read".into(),
+                tool_kind: WireToolKind::Read,
+                target: "src/routes/reports.ts".into(),
+            }),
+        };
+        round_trip(
+            ServerMessage::Tasks {
+                thread_id: ThreadId::new(4),
+                seq: 30,
+                tasks: vec![running],
+            },
+            r#"{"type":"tasks","thread_id":4,"seq":30,"tasks":[{"task_id":"k1","kind":"subagent","description":"Audit routes/reports","agent_type":"general-purpose","turn":2,"started_at_ms":1000,"tool_uses":1,"activity":{"tool":"Read","tool_kind":"read","target":"src/routes/reports.ts"}}]}"#,
+        );
+        round_trip(
+            ServerMessage::TaskChanged {
+                thread_id: ThreadId::new(4),
+                seq: 31,
+                task: WireTask {
+                    task_id: "b1".into(),
+                    kind: WireTaskKind::Command,
+                    description: "pnpm dev".into(),
+                    agent_type: None,
+                    background: true,
+                    turn: 2,
+                    status: Some(WireTaskStatus::Failed),
+                    started_at_ms: Some(1_000),
+                    ended_at_ms: Some(3_000),
+                    duration_ms: Some(2_000),
+                    tool_uses: 0,
+                    tokens: None,
+                    activity: None,
+                },
+            },
+            r#"{"type":"task_changed","thread_id":4,"seq":31,"task":{"task_id":"b1","kind":"command","description":"pnpm dev","background":true,"turn":2,"status":"failed","started_at_ms":1000,"ended_at_ms":3000,"duration_ms":2000}}"#,
+        );
+        round_trip(
+            ServerMessage::SubagentTranscript {
+                thread_id: ThreadId::new(4),
+                task_id: "k1".into(),
+                seq: 32,
+                prompt: Some("Check export.ts".into()),
+                entries: vec![WireEntry::Text { text: "2".into() }],
+            },
+            r#"{"type":"subagent_transcript","thread_id":4,"task_id":"k1","seq":32,"prompt":"Check export.ts","entries":[{"kind":"text","text":"2"}]}"#,
+        );
+        round_trip(
+            ServerMessage::SubagentChanged {
+                thread_id: ThreadId::new(4),
+                task_id: "k1".into(),
+                seq: 33,
+                entry: WireEntryAt {
+                    index: 1,
+                    entry: WireEntry::Text { text: "3".into() },
+                },
+            },
+            r#"{"type":"subagent_changed","thread_id":4,"task_id":"k1","seq":33,"entry":{"index":1,"entry":{"kind":"text","text":"3"}}}"#,
+        );
     }
 }

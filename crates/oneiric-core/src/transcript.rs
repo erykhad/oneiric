@@ -26,6 +26,22 @@ impl TranscriptItem {
     pub fn main(kind: ItemKind) -> Self {
         Self { parent: None, kind }
     }
+
+    /// The item as committed at `now`: a task's start or end gets the time
+    /// (unless it has one), so a client can say how long a task ran.
+    #[must_use]
+    pub fn stamped(mut self, now: Timestamp) -> Self {
+        match &mut self.kind {
+            ItemKind::TaskStarted(started) => {
+                started.started_at.get_or_insert(now);
+            }
+            ItemKind::TaskEnded(ended) => {
+                ended.ended_at.get_or_insert(now);
+            }
+            _ => {}
+        }
+        self
+    }
 }
 
 /// What a [`TranscriptItem`] is.
@@ -122,6 +138,13 @@ pub struct TaskStarted {
     pub agent: bool,
     /// It runs in the background: the turn may end before it does.
     pub background: bool,
+    /// A subagent's type (`general-purpose`), if the provider says.
+    pub agent_type: Option<String>,
+    /// What the subagent was asked, shortened by the adapter.
+    pub prompt: Option<String>,
+    /// When it was committed: stamped by `decide`, so the executor leaves
+    /// it out. `None` in logs from before tasks were timed.
+    pub started_at: Option<Timestamp>,
 }
 
 /// A task that ended.
@@ -131,6 +154,12 @@ pub struct TaskEnded {
     pub status: TaskStatus,
     /// The provider's summary of what it found or did.
     pub summary: Option<String>,
+    /// How many tokens a subagent used, if the provider says.
+    pub tokens: Option<u64>,
+    /// How long it ran, if the provider says.
+    pub duration_ms: Option<u64>,
+    /// When it was committed, as [`TaskStarted::started_at`].
+    pub ended_at: Option<Timestamp>,
 }
 
 /// How a task ended.
@@ -326,33 +355,14 @@ impl TurnTranscript {
     }
 
     fn apply_item(&mut self, kind: &ItemKind, tasks: &TaskNames) -> Changed {
+        if let Some(changed) = fold_piece(&mut self.entries, kind) {
+            return changed;
+        }
         match kind {
-            ItemKind::Text { text } => self.push(Entry::Text { text: text.clone() }),
-            ItemKind::Thinking { text, duration_ms } => self.push(Entry::Thinking {
-                text: text.clone(),
-                duration_ms: *duration_ms,
-            }),
-            ItemKind::ToolCall(call) => self.push(Entry::Tool {
-                call: call.clone(),
-                status: None,
-                output: None,
-                background: false,
-            }),
-            ItemKind::ToolResult { id, status, output } => match self.tool_mut(id) {
-                Some((
-                    index,
-                    Entry::Tool {
-                        status: s,
-                        output: o,
-                        ..
-                    },
-                )) => {
-                    *s = Some(*status);
-                    o.clone_from(output);
-                    Changed::Entry(index)
-                }
-                _ => Changed::Nothing,
-            },
+            ItemKind::Text { .. }
+            | ItemKind::Thinking { .. }
+            | ItemKind::ToolCall(_)
+            | ItemKind::ToolResult { .. } => Changed::Nothing,
             ItemKind::TaskStarted(started) => {
                 self.own_tasks.push(started.task_id.clone());
                 self.mark_background(started)
@@ -399,9 +409,115 @@ impl TurnTranscript {
     }
 
     fn tool_mut(&mut self, id: &str) -> Option<(usize, &mut Entry)> {
-        let index =
-            self.position(|entry| matches!(entry, Entry::Tool { call, .. } if call.id == id))?;
-        Some((index, &mut self.entries[index]))
+        tool_mut(&mut self.entries, id)
+    }
+}
+
+/// Fold a piece of a conversation (the thread's own, or a subagent's)
+/// into its entries: a reply's text, a thought, a tool call, or a
+/// result, which changes its call's entry in place. `None` for a task's
+/// start or end, which each conversation takes in its own way.
+fn fold_piece(entries: &mut Vec<Entry>, kind: &ItemKind) -> Option<Changed> {
+    let push = |entries: &mut Vec<Entry>, entry| {
+        entries.push(entry);
+        Changed::Entry(entries.len() - 1)
+    };
+    Some(match kind {
+        ItemKind::Text { text } => push(entries, Entry::Text { text: text.clone() }),
+        ItemKind::Thinking { text, duration_ms } => push(
+            entries,
+            Entry::Thinking {
+                text: text.clone(),
+                duration_ms: *duration_ms,
+            },
+        ),
+        ItemKind::ToolCall(call) => push(
+            entries,
+            Entry::Tool {
+                call: call.clone(),
+                status: None,
+                output: None,
+                background: false,
+            },
+        ),
+        ItemKind::ToolResult { id, status, output } => match tool_mut(entries, id) {
+            Some((
+                index,
+                Entry::Tool {
+                    status: s,
+                    output: o,
+                    ..
+                },
+            )) => {
+                *s = Some(*status);
+                o.clone_from(output);
+                Changed::Entry(index)
+            }
+            _ => Changed::Nothing,
+        },
+        ItemKind::TaskStarted(_) | ItemKind::TaskEnded(_) => return None,
+    })
+}
+
+/// The latest entry for tool call `id`, and its index.
+fn tool_mut<'a>(entries: &'a mut [Entry], id: &str) -> Option<(usize, &'a mut Entry)> {
+    let index = entries
+        .iter()
+        .rposition(|entry| matches!(entry, Entry::Tool { call, .. } if call.id == id))?;
+    Some((index, &mut entries[index]))
+}
+
+/// One subagent's own conversation, folded from the items recorded under
+/// its tool call (`parent`), wherever they lie in the thread's turns: its
+/// replies, thoughts and tool calls, as a turn's are. Entries are only
+/// added or changed in place, so an entry's index never changes. When
+/// its task ends with a summary its own items did not end with (`claude`
+/// does not always send a subagent's last reply), the summary is its last
+/// entry: what it reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentTranscript {
+    /// Its task's id.
+    pub task_id: String,
+    /// The tool call that started it: its items' `parent`.
+    pub tool_id: String,
+    pub entries: Vec<Entry>,
+}
+
+impl SubagentTranscript {
+    pub fn new(task_id: String, tool_id: String) -> Self {
+        Self {
+            task_id,
+            tool_id,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Fold `event` (one of the thread's, in log order) into it, if it is
+    /// one of the subagent's items or its task's end.
+    pub fn apply(&mut self, event: &Event) -> Changed {
+        let Event::TranscriptRecorded { item, .. } = event else {
+            return Changed::Nothing;
+        };
+        match (&item.parent, &item.kind) {
+            (Some(parent), kind) if *parent == self.tool_id => {
+                fold_piece(&mut self.entries, kind).unwrap_or(Changed::Nothing)
+            }
+            (None, ItemKind::TaskEnded(ended)) if ended.task_id == self.task_id => {
+                match &ended.summary {
+                    Some(summary)
+                        if !matches!(self.entries.last(),
+                            Some(Entry::Text { text }) if text.trim() == summary.trim()) =>
+                    {
+                        self.entries.push(Entry::Text {
+                            text: summary.clone(),
+                        });
+                        Changed::Entry(self.entries.len() - 1)
+                    }
+                    _ => Changed::Nothing,
+                }
+            }
+            _ => Changed::Nothing,
+        }
     }
 }
 
@@ -658,6 +774,9 @@ mod tests {
             description: "Count project files".into(),
             agent: true,
             background: true,
+            agent_type: None,
+            prompt: None,
+            started_at: None,
         });
         let events = [
             started(1, Some("count in the background")),
@@ -679,6 +798,9 @@ mod tests {
                     task_id: "k1".into(),
                     status: TaskStatus::Completed,
                     summary: Some("2".into()),
+                    tokens: None,
+                    duration_ms: None,
+                    ended_at: None,
                 }),
             ),
             item(
@@ -718,6 +840,9 @@ mod tests {
                     task_id: "k1".into(),
                     status: TaskStatus::Stopped,
                     summary: None,
+                    tokens: None,
+                    duration_ms: None,
+                    ended_at: None,
                 }),
             ),
         ];
@@ -740,6 +865,9 @@ mod tests {
                     description: "Count".into(),
                     agent: true,
                     background: false,
+                    agent_type: None,
+                    prompt: None,
+                    started_at: None,
                 }),
             ),
             item(
@@ -748,6 +876,9 @@ mod tests {
                     task_id: "k2".into(),
                     status: TaskStatus::Completed,
                     summary: None,
+                    tokens: None,
+                    duration_ms: None,
+                    ended_at: None,
                 }),
             ),
         ];
@@ -770,6 +901,82 @@ mod tests {
             },
         ];
         assert!(fold_turns(&events)[0].entries.is_empty());
+    }
+
+    fn inner(turn: u64, kind: ItemKind) -> Event {
+        Event::TranscriptRecorded {
+            thread_id: THREAD,
+            turn,
+            item: TranscriptItem {
+                parent: Some("t1".into()),
+                kind,
+            },
+        }
+    }
+
+    fn task_ended(summary: Option<&str>) -> Event {
+        item(
+            1,
+            ItemKind::TaskEnded(TaskEnded {
+                task_id: "k1".into(),
+                status: TaskStatus::Completed,
+                summary: summary.map(str::to_owned),
+                tokens: None,
+                duration_ms: None,
+                ended_at: None,
+            }),
+        )
+    }
+
+    #[test]
+    fn a_subagents_conversation_is_its_own_items_across_turns() {
+        let mut subagent = SubagentTranscript::new("k1".into(), "t1".into());
+        let events = [
+            inner(1, call("s1", ToolKind::Search, "**/*")),
+            // The thread's own items are not the subagent's.
+            item(
+                1,
+                ItemKind::Text {
+                    text: "main".into(),
+                },
+            ),
+            inner(
+                1,
+                ItemKind::ToolResult {
+                    id: "s1".into(),
+                    status: ToolStatus::Succeeded,
+                    output: Some("a.rs".into()),
+                },
+            ),
+            // A background subagent goes on in a later turn.
+            inner(2, ItemKind::Text { text: "2".into() }),
+        ];
+        let changed: Vec<_> = events.iter().map(|e| subagent.apply(e)).collect();
+        assert_eq!(
+            changed,
+            [
+                Changed::Entry(0),
+                Changed::Nothing,
+                Changed::Entry(0),
+                Changed::Entry(1)
+            ]
+        );
+        assert!(matches!(
+            &subagent.entries[0],
+            Entry::Tool { status: Some(ToolStatus::Succeeded), output: Some(o), .. } if o == "a.rs"
+        ));
+        // Its report was its last reply: nothing more.
+        assert_eq!(subagent.apply(&task_ended(Some("2"))), Changed::Nothing);
+    }
+
+    #[test]
+    fn a_subagent_whose_last_reply_never_came_ends_with_its_summary() {
+        let mut subagent = SubagentTranscript::new("k1".into(), "t1".into());
+        subagent.apply(&inner(1, call("s1", ToolKind::Search, "**/*")));
+        assert_eq!(subagent.apply(&task_ended(Some("2"))), Changed::Entry(1));
+        assert_eq!(subagent.entries[1], Entry::Text { text: "2".into() });
+        let mut quiet = SubagentTranscript::new("k1".into(), "t1".into());
+        assert_eq!(quiet.apply(&task_ended(None)), Changed::Nothing);
     }
 
     #[test]

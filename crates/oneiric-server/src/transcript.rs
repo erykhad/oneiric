@@ -92,17 +92,25 @@ pub(crate) fn item(piece: TranscriptPiece, thinking_ms: Option<u64>) -> Transcri
             description,
             agent,
             background,
+            agent_type,
+            prompt,
         } => ItemKind::TaskStarted(TaskStarted {
             task_id,
             tool_id,
             description,
             agent,
             background,
+            agent_type,
+            prompt,
+            // `decide` stamps it as it commits.
+            started_at: None,
         }),
         PieceKind::TaskEnded {
             task_id,
             status,
             summary,
+            tokens,
+            duration_ms,
         } => ItemKind::TaskEnded(TaskEnded {
             task_id,
             status: match status {
@@ -111,6 +119,9 @@ pub(crate) fn item(piece: TranscriptPiece, thinking_ms: Option<u64>) -> Transcri
                 TaskOutcome::Failed => TaskStatus::Failed,
             },
             summary,
+            tokens,
+            duration_ms,
+            ended_at: None,
         }),
     };
     TranscriptItem {

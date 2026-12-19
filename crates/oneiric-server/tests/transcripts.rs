@@ -1,7 +1,8 @@
 //! Transcripts end to end (ADR 0011): a real daemon in-process, a client
 //! speaking the protocol, and a fake `claude` playing the 2.1.352
 //! recordings; what each turn shows is kept in the log and served to
-//! clients a page at a time.
+//! clients a page at a time, and the subagents and background commands
+//! its turns start are listed, each subagent with its own conversation.
 
 // Integration tests may start a real daemon (clippy.toml, disallowed-types).
 #![allow(clippy::disallowed_types)]
@@ -13,8 +14,8 @@ use std::time::Duration;
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_core::{Event, ItemKind, TaskStatus, ToolKind, ToolStatus, TranscriptItem};
 use oneiric_protocol::transcript::{
-    WireApprovalOutcome, WireEntry, WireStreaming, WireToolKind, WireToolStatus, WireTurn,
-    WireTurnOutcome,
+    WireApprovalOutcome, WireEntry, WireStreaming, WireTask, WireTaskKind, WireTaskStatus,
+    WireToolKind, WireToolStatus, WireTurn, WireTurnOutcome,
 };
 use oneiric_protocol::{
     ServerMessage, ThreadId, WireApprovalDecision, WireCommand, WireThread, WireThreadStatus,
@@ -323,4 +324,209 @@ async fn a_denied_approval_shows_as_answered_and_its_tool_as_denied() {
             _ => None,
         }),
     }));
+}
+
+/// The next message for thread `id` that `pick` takes, skipping the rest.
+async fn next_for<T>(
+    client: &mut Client<()>,
+    mut pick: impl FnMut(ServerMessage) -> Option<T>,
+) -> T {
+    let wait = async {
+        loop {
+            if let Incoming::Message(message) = client.next_message().await.unwrap()
+                && let Some(found) = pick(message)
+            {
+                return found;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap_or_else(|_| panic!("the message never came"))
+}
+
+/// Follow thread `id`'s transcript and wait for its tasks, which come
+/// after its page.
+async fn watch_tasks(client: &mut Client<()>, id: ThreadId) -> (u64, Vec<WireTask>) {
+    client.watch_transcript(Some(id)).await.unwrap();
+    next_for(client, |message| match message {
+        ServerMessage::Tasks {
+            thread_id,
+            seq,
+            tasks,
+        } if thread_id == id => Some((seq, tasks)),
+        _ => None,
+    })
+    .await
+}
+
+/// Follow subagent `task_id` of thread `id` and wait for its conversation.
+async fn watch_subagent(
+    client: &mut Client<()>,
+    id: ThreadId,
+    task_id: &str,
+) -> (Option<String>, Vec<WireEntry>) {
+    client
+        .watch_subagent(id, Some(task_id.into()))
+        .await
+        .unwrap();
+    next_for(client, |message| match message {
+        ServerMessage::SubagentTranscript {
+            thread_id,
+            prompt,
+            entries,
+            ..
+        } if thread_id == id => Some((prompt, entries)),
+        _ => None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_subagent_is_listed_with_how_it_went_and_opens_to_its_own_conversation() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "subagent", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    run_turn(&mut client, id, "count the files with a subagent").await;
+
+    let (_, tasks) = watch_tasks(&mut client, id).await;
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert_eq!(task.kind, WireTaskKind::Subagent);
+    assert_eq!(task.description, "Count project files");
+    assert_eq!(task.agent_type.as_deref(), Some("general-purpose"));
+    assert_eq!(task.status, Some(WireTaskStatus::Completed));
+    assert_eq!(
+        (task.tool_uses, task.tokens, task.duration_ms),
+        (1, Some(14_091), Some(2_311))
+    );
+    assert!(!task.background);
+    assert!(task.started_at_ms.is_some() && task.activity.is_none());
+
+    let (prompt, entries) = watch_subagent(&mut client, id, &task.task_id).await;
+    assert!(prompt.unwrap().starts_with("In the directory"));
+    assert!(matches!(
+        &entries[0],
+        WireEntry::Tool(call) if call.tool_kind == WireToolKind::Search
+            && call.status == Some(WireToolStatus::Succeeded)
+    ));
+    // `claude` sent no last reply of the subagent's: its summary is what it
+    // reported.
+    assert_eq!(entries.last(), Some(&WireEntry::Text { text: "2".into() }));
+    // The thread's own conversation keeps none of it.
+    let (_, turns) = watch(&mut client, id).await;
+    assert!(
+        !turns[0]
+            .entries
+            .iter()
+            .any(|e| matches!(e, WireEntry::Tool(c) if c.tool_kind == WireToolKind::Search))
+    );
+}
+
+#[tokio::test]
+async fn a_background_command_is_listed_with_its_status_only() {
+    let claude = FakeClaude::playing([Recorded::new("synthetic", "background-command", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    run_turn(&mut client, id, "sleep in the background").await;
+
+    let (_, tasks) = watch_tasks(&mut client, id).await;
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert_eq!(
+        (task.kind, task.background, task.status, task.duration_ms),
+        (
+            WireTaskKind::Command,
+            true,
+            Some(WireTaskStatus::Completed),
+            Some(3_014)
+        )
+    );
+    assert_eq!(task.description, "Sleep, then say done");
+    let (_, entries) = watch_subagent(&mut client, id, &task.task_id).await;
+    assert!(entries.is_empty());
+}
+
+#[tokio::test]
+async fn a_running_subagent_is_followed_as_it_goes() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "subagent-background", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    let (tasks_seq, tasks) = watch_tasks(&mut client, id).await;
+    assert!(tasks.is_empty());
+
+    let command = WireCommand::SendMessage {
+        thread_id: id,
+        text: "count in the background".into(),
+    };
+    client.send_command(command, ()).await.unwrap();
+    // It starts running.
+    let started = next_for(&mut client, |message| match message {
+        ServerMessage::TaskChanged {
+            thread_id,
+            seq,
+            task,
+        } if thread_id == id => {
+            assert!(seq > tasks_seq);
+            Some(task)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(started.status, None);
+    assert!(started.background);
+
+    // Open it while it runs: its conversation so far, then what it adds.
+    client
+        .watch_subagent(id, Some(started.task_id.clone()))
+        .await
+        .unwrap();
+    let mut entries = Vec::new();
+    let mut ended = None;
+    let mut seen_running_activity = false;
+    let wait = async {
+        loop {
+            match client.next_message().await.unwrap() {
+                Incoming::Message(ServerMessage::SubagentTranscript {
+                    entries: so_far, ..
+                }) => entries = so_far,
+                Incoming::Message(ServerMessage::SubagentChanged { entry, .. }) => {
+                    let index = entry.index as usize;
+                    if index < entries.len() {
+                        entries[index] = entry.entry;
+                    } else {
+                        assert_eq!(index, entries.len());
+                        entries.push(entry.entry);
+                    }
+                }
+                Incoming::Message(ServerMessage::TaskChanged { task, .. }) => {
+                    seen_running_activity |= task.status.is_none() && task.activity.is_some();
+                    if task.status.is_some() {
+                        ended = Some(task);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap_or_else(|_| panic!("the subagent never ended"));
+    let ended = ended.unwrap();
+    assert_eq!(ended.status, Some(WireTaskStatus::Completed));
+    assert_eq!(ended.tool_uses, 2);
+    assert!(seen_running_activity);
+    let calls: Vec<_> = entries
+        .iter()
+        .filter_map(|e| match e {
+            WireEntry::Tool(call) => Some(call.tool_kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, [WireToolKind::Search, WireToolKind::Command]);
+    assert_eq!(entries.last(), Some(&WireEntry::Text { text: "2".into() }));
 }

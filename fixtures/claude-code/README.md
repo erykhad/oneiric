@@ -178,9 +178,13 @@ values), and `claude_fixtures.rs` checks them like the recordings.
 | `usage-limit-stop.jsonl` | `usage-limit-stop` |
 | `usage-limit-turn-off.jsonl` | `usage-limit-turn-off`: `usage-limit-wait.jsonl` up to its first `api_retry`, then the two requests answered with success, an `error_during_execution` `result` as `2.1.352/interrupt.jsonl` ends, and idle |
 | `approval-exit.jsonl` | `approval-exit` (`claude` dying while a tool approval waits for its answer; the recorder kills the process tree at the `can_use_tool` request): `2.1.352/tool-allowed.jsonl` up to that request, then the kill's note and an `exit` with code `null` |
+| `background-command.jsonl` | `background-command`: a Bash command run in the background, which ends after the turn's `result` and which `claude` then goes on with by itself: `2.1.352/subagent-background.jsonl` with the Agent call, its subagent's messages and its notification replaced by a Bash call with `run_in_background`, a `local_bash` task (`is_backgrounded: true`) and its `task_notification` (shaped as `2.1.352/interrupt.jsonl`'s, `completed`), and the replies reworded; its partial messages are left out |
 | `steer.jsonl` | `steer`: a turn interrupted mid-tool, then the next message to the same process: `2.1.352/interrupt.jsonl`'s process up to its `idle`, then `2.1.352/two-turns.jsonl`'s second turn (its ids renumbered after the first part's), as steering a turn (interrupt, then send) would record it |
 
-What they cannot know and guess (and `steer.jsonl`: whether `claude` takes
+What they cannot know and guess (`background-command.jsonl`: whether
+`claude` stays in its turn while a background command runs, as it does for a
+background subagent, or goes idle, and the wording of the Bash result and of
+the notification's `output_file` and `summary`; and `steer.jsonl`: whether `claude` takes
 the next message as promptly after an interrupt, and what it sends between
 the two turns): the usage-limit message's wording after
 the `You've hit your` prefix, `api_retry`'s `attempt`, `max_retries` and

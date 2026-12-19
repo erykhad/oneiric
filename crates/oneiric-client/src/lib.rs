@@ -261,6 +261,19 @@ impl<K> Client<K> {
             .await
     }
 
+    /// Follow task `task_id` of thread `thread_id`'s subagent (`None`:
+    /// stop following): its conversation arrives as
+    /// [`ServerMessage::SubagentTranscript`], then
+    /// [`ServerMessage::SubagentChanged`] as it goes on.
+    pub async fn watch_subagent(
+        &mut self,
+        thread_id: ThreadId,
+        task_id: Option<String>,
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::WatchSubagent { thread_id, task_id })
+            .await
+    }
+
     /// Ask for the page of thread `thread_id`'s turns before `before` (a
     /// page's `earlier`); it arrives as [`ServerMessage::TranscriptPage`].
     pub async fn read_transcript(

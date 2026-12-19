@@ -26,22 +26,29 @@
 //! A thread's transcript is read a page of turns at a time
 //! ([`EngineHandle::transcript`]), and each change to a turn is published
 //! as its events are committed ([`EngineHandle::transcript_changes`]).
+//! Its tasks (subagents, background commands) are read whole
+//! ([`EngineHandle::tasks`]), a subagent's conversation likewise
+//! ([`EngineHandle::subagent`]), and each change to either is published
+//! as it is committed ([`EngineHandle::task_changes`]).
 //!
 //! Modules: `actor` is the engine thread, `effects` runs effects,
 //! `history` remembers where in the log each row last changed, `resume`
 //! turns that into each client's stream, `transcripts` reads and follows
-//! threads' transcripts, and `clock` is where time comes from.
+//! threads' transcripts, `tasks` their tasks, and `clock` is where time
+//! comes from.
 
 mod actor;
 mod clock;
 mod effects;
 mod history;
 mod resume;
+mod tasks;
 mod transcripts;
 
 pub use clock::{Clock, SystemClock};
 pub use effects::{EffectContext, EffectFuture, Executor, NoExecutor};
 pub use resume::{Change, Opened, ResumeStream};
+pub use tasks::{SubagentPage, TaskChange, TaskList};
 pub use transcripts::{PAGE_TURNS, TranscriptChange, TranscriptPage, TurnHeader};
 
 use std::sync::Arc;
@@ -88,6 +95,7 @@ pub struct EngineHandle {
     requests: mpsc::Sender<Request>,
     changes: broadcast::Sender<Change>,
     transcripts: broadcast::Sender<TranscriptChange>,
+    tasks: broadcast::Sender<TaskChange>,
     log_id: Arc<str>,
 }
 
@@ -132,6 +140,40 @@ impl EngineHandle {
     /// read the page again.
     pub fn transcript_changes(&self) -> broadcast::Receiver<TranscriptChange> {
         self.transcripts.subscribe()
+    }
+
+    /// `thread_id`'s tasks: the subagents and background commands its
+    /// turns started, each as it stands. A thread that does not exist has
+    /// none.
+    pub async fn tasks(&self, thread_id: ThreadId) -> Result<TaskList, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(Request::Tasks { thread_id, reply }, rx).await?
+    }
+
+    /// Task `task_id` of `thread_id`, with its subagent's conversation (a
+    /// command's has no entries); `None` if the thread has no such task.
+    pub async fn subagent(
+        &self,
+        thread_id: ThreadId,
+        task_id: String,
+    ) -> Result<Option<SubagentPage>, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(
+            Request::Subagent {
+                thread_id,
+                task_id,
+                reply,
+            },
+            rx,
+        )
+        .await?
+    }
+
+    /// Every change to any thread's tasks and their subagents'
+    /// conversations, from this call on. A receiver that falls behind
+    /// misses changes (`Lagged`), and should read them again.
+    pub fn task_changes(&self) -> broadcast::Receiver<TaskChange> {
+        self.tasks.subscribe()
     }
 
     pub(crate) async fn latest_seq(&self) -> Result<u64, EngineError> {
@@ -219,6 +261,7 @@ fn spawn_with(
     let log_id: Arc<str> = store.log_id().into();
     let (changes, _) = broadcast::channel(config.live_capacity);
     let (transcripts, _) = broadcast::channel(config.live_capacity);
+    let (tasks, _) = broadcast::channel(config.live_capacity);
     let (internal, internal_rx) = mpsc::channel(256);
     let worker = Worker::new(executor, effects_runtime, internal);
     let actor = Actor::new(
@@ -226,6 +269,7 @@ fn spawn_with(
         clock,
         changes.clone(),
         transcripts.clone(),
+        tasks.clone(),
         worker,
         config.grace,
     )?;
@@ -240,6 +284,7 @@ fn spawn_with(
         requests,
         changes,
         transcripts,
+        tasks,
         log_id,
     })
 }

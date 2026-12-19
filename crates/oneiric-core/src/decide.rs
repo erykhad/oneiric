@@ -506,7 +506,7 @@ pub fn decide(
             Ok(vec![Event::TranscriptRecorded {
                 thread_id: *thread_id,
                 turn,
-                item: item.clone(),
+                item: item.clone().stamped(ctx.now),
             }]
             .into())
         }
@@ -2229,6 +2229,37 @@ mod tests {
             decide(&state, &stale, ctx(4)),
             Err(DecideError::NotCurrentTurn { .. })
         ));
+    }
+
+    #[test]
+    fn a_tasks_start_and_end_are_stamped_when_committed() {
+        let state = then(thread_in_no_project(), &send(1, "hi"), 3);
+        let started = crate::TaskStarted {
+            task_id: "k1".into(),
+            tool_id: None,
+            description: "Count".into(),
+            agent: true,
+            background: false,
+            agent_type: None,
+            prompt: None,
+            started_at: None,
+        };
+        let record = Command::RecordTranscript {
+            thread_id: ThreadId::new(1),
+            turn: Some(1),
+            item: TranscriptItem::main(crate::ItemKind::TaskStarted(started.clone())),
+        };
+        let events = events_of(&state, &record, ctx_at(7)).unwrap();
+        let Event::TranscriptRecorded { item, .. } = &events[0] else {
+            panic!("{events:?}")
+        };
+        assert_eq!(
+            item.kind,
+            crate::ItemKind::TaskStarted(crate::TaskStarted {
+                started_at: Some(Timestamp::from_millis(7)),
+                ..started
+            })
+        );
     }
 
     #[test]

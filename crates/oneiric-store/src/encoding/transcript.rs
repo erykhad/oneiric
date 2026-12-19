@@ -1,9 +1,13 @@
 //! How a transcript item (`transcript_recorded`, schema 8) is stored. Its
 //! own types, mapped explicitly, for the same reason as the events'.
+//!
+//! A task's type, prompt and times, and what it used, came later (the
+//! subagents pane): optional fields, absent in what earlier builds wrote,
+//! and ignored by those builds, so they need no schema bump.
 
 use oneiric_core::{
-    FileChange, ItemKind, TaskEnded, TaskStarted, TaskStatus, ToolCall, ToolKind, ToolStatus,
-    TranscriptItem,
+    FileChange, ItemKind, TaskEnded, TaskStarted, TaskStatus, Timestamp, ToolCall, ToolKind,
+    ToolStatus, TranscriptItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -50,12 +54,26 @@ enum StoredKind {
         description: String,
         agent: bool,
         background: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+        /// Milliseconds since the Unix epoch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<u64>,
     },
     TaskEnded {
         task_id: String,
         status: StoredTaskStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        /// Milliseconds since the Unix epoch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended_at: Option<u64>,
     },
 }
 
@@ -129,11 +147,17 @@ impl From<&TranscriptItem> for StoredItem {
                 description: started.description.clone(),
                 agent: started.agent,
                 background: started.background,
+                agent_type: started.agent_type.clone(),
+                prompt: started.prompt.clone(),
+                started_at: started.started_at.map(Timestamp::as_millis),
             },
             ItemKind::TaskEnded(ended) => StoredKind::TaskEnded {
                 task_id: ended.task_id.clone(),
                 status: ended.status.into(),
                 summary: ended.summary.clone(),
+                tokens: ended.tokens,
+                duration_ms: ended.duration_ms,
+                ended_at: ended.ended_at.map(Timestamp::as_millis),
             },
         };
         Self {
@@ -177,21 +201,33 @@ impl From<StoredItem> for TranscriptItem {
                 description,
                 agent,
                 background,
+                agent_type,
+                prompt,
+                started_at,
             } => ItemKind::TaskStarted(TaskStarted {
                 task_id,
                 tool_id,
                 description,
                 agent,
                 background,
+                agent_type,
+                prompt,
+                started_at: started_at.map(Timestamp::from_millis),
             }),
             StoredKind::TaskEnded {
                 task_id,
                 status,
                 summary,
+                tokens,
+                duration_ms,
+                ended_at,
             } => ItemKind::TaskEnded(TaskEnded {
                 task_id,
                 status: status.into(),
                 summary,
+                tokens,
+                duration_ms,
+                ended_at: ended_at.map(Timestamp::from_millis),
             }),
         };
         Self {

@@ -27,7 +27,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-core` | Domain types, `decide` (events and the effects to run after them), `State::apply` | Do IO, spawn, read the clock |
 | `oneiric-protocol` | Wire messages, `PROTOCOL_VERSION`, JSON Schema | Contain behaviour or depend on the domain (`oneiric-core`) |
 | `oneiric-store` | The SQLite event log and its outbox, their on-disk formats (pinned by tests) and every SQL statement, including snapshot and restore under the database lock | Know about the network or updates |
-| `oneiric-engine` | The orchestrator thread; command ordering; publishing; the effect worker and the `Executor` interface real executors implement; each client's resume stream (where it starts, what it missed, live changes); threads' transcripts, a page of turns at a time and each change as it is committed | Open sockets, depend on UI |
+| `oneiric-engine` | The orchestrator thread; command ordering; publishing; the effect worker and the `Executor` interface real executors implement; each client's resume stream (where it starts, what it missed, live changes); threads' transcripts, a page of turns at a time and each change as it is committed; threads' tasks and subagents' conversations | Open sockets, depend on UI |
 | `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the Claude provider's executor (`ClaudeExecutor`: runs `Effect::RunTurn` and `Effect::ResumeTurn` on a thread's `claude`, the one mapping between adapter events and commands); the `oneiricd` binary and its graceful shutdown; `TestDaemon` (optionally on a fake `claude`) behind `test-support` | Decide anything itself |
 | `oneiric-settings` | The daemon's `settings.json`: reading it as JSONC into `oneiric_protocol::settings::Settings`, a default for whatever it cannot use, and a problem for each; watching it and keeping the last good settings when a change leaves it unusable; writing one setting while keeping the rest of the file (ADR 0006) | Know about the protocol's messages or the engine |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
@@ -393,6 +393,21 @@ conversation (`docs/adr/0011-transcripts.md`):
    `before`. `oneiric-server`'s `wire::transcript` is the one mapping:
    an interrupted turn says whether the user stopped it, and a failure's
    first line comes apart from the lines under it (`claude`'s stderr).
+6. A thread's tasks (its subagents and background commands) are folded
+   per thread (`oneiric_core::ThreadTasks`): each with its state, worked
+   out by the daemon (running; ended; or lost, shown as stopped, once its
+   `claude` cannot be running: after a failed turn, one the daemon
+   interrupted, or a restart), how many tool calls its subagent made and
+   its latest one. `decide` stamps a task's start and end with the time.
+   The engine indexes every thread's tasks with the projection, with the
+   `seq` each started at (`EngineHandle::tasks`), and reads a subagent's
+   conversation forwards from there (`EngineHandle::subagent`,
+   `Store::thread_events_after`, `oneiric_core::SubagentTranscript`). A
+   client that watches a thread gets its tasks after its page (`tasks`),
+   then each as it changes (`task_changed`); `watch_subagent { thread_id,
+   task_id }` sends a subagent's prompt and conversation
+   (`subagent_transcript`), then each entry it adds or changes
+   (`subagent_changed`).
 
 ## The desktop app, end to end
 
@@ -1029,7 +1044,6 @@ events and UI that show it, come in a later slice.
 Pairing, per-install tokens and scoped auth (the daemon must stay on 127.0.0.1
 until they exist),
 "always allow", a permission mode kept per thread (an approved plan's
-lasts while its `claude` runs), a subagents pane, purging a deleted
-thread's transcript,
+lasts while its `claude` runs), purging a deleted thread's transcript,
 persisted projections, git, terminals, and auto-starting the daemon from
 the desktop app.

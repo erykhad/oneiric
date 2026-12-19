@@ -16,8 +16,10 @@
 //! watched, when the provider's settings change, and when a client asks).
 //! One that follows a thread's transcript gets its newest page of turns,
 //! then each change the engine publishes and what the executor streams for
-//! it ([`StreamingFeed`]). The connection only translates frames; [`wire`]
-//! maps domain types to wire types.
+//! it ([`StreamingFeed`]), and its tasks (subagents, background commands)
+//! with each change; one that follows a subagent gets its conversation,
+//! then each change. The connection only translates frames; [`wire`] maps
+//! domain types to wire types.
 //!
 //! Effects run on [`ClaudeExecutor`]: a thread's turns on the user's own
 //! `claude` (`oneiric-provider-claude`).
@@ -36,7 +38,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use oneiric_engine::{EngineError, EngineHandle, TranscriptChange};
+use oneiric_engine::{EngineError, EngineHandle, TaskChange, TranscriptChange};
 use oneiric_protocol::settings::{ClaudePermissionMode, SettingOverride};
 use oneiric_protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
 use oneiric_provider_claude::{
@@ -264,6 +266,8 @@ struct Connection {
     streaming_feed: StreamingFeed,
     /// The thread whose transcript the client follows, if any.
     transcript: Option<Following>,
+    /// The subagent the client follows, if any.
+    subagent: Option<FollowingSubagent>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -275,6 +279,18 @@ struct Following {
     seq: u64,
     changes: broadcast::Receiver<TranscriptChange>,
     streaming: broadcast::Receiver<LiveStreaming>,
+    /// The log's last event when its tasks were read.
+    tasks_seq: u64,
+    tasks: broadcast::Receiver<TaskChange>,
+}
+
+/// A subagent a connection follows.
+struct FollowingSubagent {
+    thread_id: oneiric_core::ThreadId,
+    task_id: String,
+    /// The log's last event when its conversation was read.
+    seq: u64,
+    changes: broadcast::Receiver<TaskChange>,
 }
 
 impl Connection {
@@ -292,6 +308,7 @@ impl Connection {
             providers: None,
             streaming_feed: shared.streaming,
             transcript: None,
+            subagent: None,
             shutdown: shared.shutdown,
         }
     }
@@ -347,6 +364,9 @@ impl Connection {
                 }
                 followed = transcript_changed(&mut self.transcript) => {
                     self.transcript_changed(followed).await?;
+                }
+                change = subagent_changed(&mut self.subagent) => {
+                    self.subagent_changed(change).await?;
                 }
                 change = stream.next() => {
                     match change.map_err(ConnectionError::Engine)? {
@@ -470,6 +490,16 @@ impl Connection {
                     Ok(())
                 }
             },
+            Ok(ClientMessage::WatchSubagent { thread_id, task_id }) => match task_id {
+                Some(task_id) => {
+                    self.follow_subagent(wire::thread_from_wire(thread_id), task_id)
+                        .await
+                }
+                None => {
+                    self.subagent = None;
+                    Ok(())
+                }
+            },
             Ok(ClientMessage::ReadTranscript { thread_id, before }) => {
                 let page = self
                     .engine
@@ -545,9 +575,15 @@ impl Connection {
     async fn follow(&mut self, thread_id: oneiric_core::ThreadId) -> Result<(), ConnectionError> {
         let changes = self.engine.transcript_changes();
         let streaming = self.streaming_feed.subscribe();
+        let tasks = self.engine.task_changes();
         let page = self
             .engine
             .transcript(thread_id, None)
+            .await
+            .map_err(ConnectionError::Engine)?;
+        let list = self
+            .engine
+            .tasks(thread_id)
             .await
             .map_err(ConnectionError::Engine)?;
         self.transcript = Some(Following {
@@ -555,8 +591,64 @@ impl Connection {
             seq: page.seq,
             changes,
             streaming,
+            tasks_seq: list.seq,
+            tasks,
         });
-        self.send(&wire::transcript::page(&page, None)).await
+        self.send(&wire::transcript::page(&page, None)).await?;
+        self.send(&wire::transcript::tasks(&list)).await
+    }
+
+    /// Follow subagent `task_id` of `thread_id`: listen for its changes
+    /// first, so none falls between, then send its conversation.
+    async fn follow_subagent(
+        &mut self,
+        thread_id: oneiric_core::ThreadId,
+        task_id: String,
+    ) -> Result<(), ConnectionError> {
+        let changes = self.engine.task_changes();
+        let page = self
+            .engine
+            .subagent(thread_id, task_id.clone())
+            .await
+            .map_err(ConnectionError::Engine)?;
+        let message = wire::transcript::subagent(thread_id, &task_id, page.as_ref());
+        self.subagent = Some(FollowingSubagent {
+            thread_id,
+            // A task the thread does not have changes in nothing it sends.
+            seq: page.as_ref().map_or(0, |page| page.seq),
+            task_id,
+            changes,
+        });
+        self.send(&message).await
+    }
+
+    /// Send on a change to the followed subagent's conversation; one that
+    /// fell behind reads it again.
+    async fn subagent_changed(
+        &mut self,
+        change: Result<TaskChange, broadcast::error::RecvError>,
+    ) -> Result<(), ConnectionError> {
+        let Some(following) = &self.subagent else {
+            return Ok(());
+        };
+        match change {
+            Ok(change @ TaskChange::Entry { .. })
+                if change.thread_id() == following.thread_id
+                    && change.seq() > following.seq
+                    && matches!(&change, TaskChange::Entry { task_id, .. } if *task_id == following.task_id) =>
+            {
+                self.send(&wire::transcript::task_change(&change)).await
+            }
+            Ok(_) => Ok(()),
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                let (thread_id, task_id) = (following.thread_id, following.task_id.clone());
+                self.follow_subagent(thread_id, task_id).await
+            }
+            Err(broadcast::error::RecvError::Closed) => {
+                self.subagent = None;
+                Ok(())
+            }
+        }
     }
 
     /// Send on what changed in the followed thread's transcript; one
@@ -575,12 +667,19 @@ impl Connection {
             Followed::Streaming(live) if live.thread_id == thread_id => {
                 self.send(&wire::transcript::streaming(&live)).await
             }
+            Followed::Task(change)
+                if matches!(*change, TaskChange::Task { .. })
+                    && change.thread_id() == thread_id
+                    && change.seq() > following.tasks_seq =>
+            {
+                self.send(&wire::transcript::task_change(&change)).await
+            }
             Followed::Lagged => self.follow(thread_id).await,
             Followed::Closed => {
                 self.transcript = None;
                 Ok(())
             }
-            Followed::Change(_) | Followed::Streaming(_) => Ok(()),
+            Followed::Change(_) | Followed::Streaming(_) | Followed::Task(_) => Ok(()),
         }
     }
 
@@ -598,6 +697,7 @@ impl Connection {
 enum Followed {
     Change(Box<TranscriptChange>),
     Streaming(LiveStreaming),
+    Task(Box<TaskChange>),
     /// The connection fell behind and missed changes.
     Lagged,
     /// The engine or the executor stopped.
@@ -627,7 +727,23 @@ async fn transcript_changed(following: &mut Option<Following>) -> Followed {
                 Err(broadcast::error::RecvError::Lagged(_)) => Followed::Lagged,
                 Err(broadcast::error::RecvError::Closed) => Followed::Closed,
             },
+            change = following.tasks.recv() => return match change {
+                Ok(change) => Followed::Task(Box::new(change)),
+                Err(broadcast::error::RecvError::Lagged(_)) => Followed::Lagged,
+                Err(broadcast::error::RecvError::Closed) => Followed::Closed,
+            },
         }
+    }
+}
+
+/// Completes when something comes for the followed subagent (never, while
+/// none is followed).
+async fn subagent_changed(
+    following: &mut Option<FollowingSubagent>,
+) -> Result<TaskChange, broadcast::error::RecvError> {
+    match following {
+        Some(following) => following.changes.recv().await,
+        None => std::future::pending().await,
     }
 }
 

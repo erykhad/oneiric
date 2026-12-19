@@ -49,11 +49,19 @@ pub enum PieceKind {
         description: String,
         agent: bool,
         background: bool,
+        /// A subagent's type (`general-purpose`), if `claude` says.
+        agent_type: Option<String>,
+        /// What the subagent was asked, shortened to [`OUTPUT_LIMIT`].
+        prompt: Option<String>,
     },
     TaskEnded {
         task_id: String,
         status: TaskOutcome,
         summary: Option<String>,
+        /// How many tokens a subagent used, if `claude` says.
+        tokens: Option<u64>,
+        /// How long it ran, if `claude` says.
+        duration_ms: Option<u64>,
     },
 }
 
@@ -273,6 +281,8 @@ impl Transcriber {
                 description: value["description"].as_str().unwrap_or_default().to_owned(),
                 agent,
                 background,
+                agent_type: text_of(&value["subagent_type"]),
+                prompt: text_of(&value["prompt"]).map(|prompt| shorten(&prompt)),
             },
         })]
     }
@@ -294,13 +304,24 @@ impl Transcriber {
             kind: PieceKind::TaskEnded {
                 task_id: task_id.to_owned(),
                 status,
-                summary: value["summary"]
-                    .as_str()
-                    .filter(|summary| !summary.is_empty())
-                    .map(str::to_owned),
+                summary: text_of(&value["summary"]),
+                tokens: value["usage"]["total_tokens"].as_u64(),
+                // A subagent's is in its usage, a command's beside it.
+                duration_ms: value["usage"]["duration_ms"]
+                    .as_u64()
+                    .or_else(|| value["duration_ms"].as_u64()),
             },
         })]
     }
+}
+
+/// A string field's text, if it has any.
+fn text_of(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 /// The tool results in a `user` message.
@@ -585,8 +606,19 @@ mod tests {
                     agent,
                     background,
                     tool_id,
+                    agent_type,
+                    prompt,
                     ..
-                } => Some((description.clone(), *agent, *background, tool_id.clone())),
+                } => Some((
+                    description.clone(),
+                    *agent,
+                    *background,
+                    tool_id.clone(),
+                    agent_type.clone(),
+                    prompt
+                        .as_deref()
+                        .is_some_and(|p| p.starts_with("In the project")),
+                )),
                 _ => None,
             })
             .unwrap();
@@ -596,13 +628,19 @@ mod tests {
                 "Count project files".into(),
                 true,
                 true,
-                Some("toolu_000000000000000000000002".into())
+                Some("toolu_000000000000000000000002".into()),
+                Some("general-purpose".into()),
+                true,
             )
         );
-        assert!(pieces.iter().any(|p| matches!(
-            &p.kind,
-            PieceKind::TaskEnded { status: TaskOutcome::Completed, summary: Some(s), .. } if s == "2"
-        )));
+        assert!(pieces.iter().any(|p| p.kind
+            == PieceKind::TaskEnded {
+                task_id: "00000000000000002".into(),
+                status: TaskOutcome::Completed,
+                summary: Some("2".into()),
+                tokens: Some(12_715),
+                duration_ms: Some(3_338),
+            }));
         let inner: Vec<_> = pieces
             .iter()
             .filter(|p| p.parent.as_deref() == Some("toolu_000000000000000000000002"))
@@ -617,6 +655,31 @@ mod tests {
                 .iter()
                 .any(|p| matches!(&p.kind, PieceKind::ToolCall(c) if c.kind == ToolKind::Command))
         );
+    }
+
+    #[test]
+    fn a_background_command_starts_and_ends_with_how_long_it_ran() {
+        let all = transcribe("synthetic", "background-command");
+        let pieces = pieces(&all);
+        assert!(pieces.iter().any(|p| p.kind
+            == PieceKind::TaskStarted {
+                task_id: "b4k2x9q7m".into(),
+                tool_id: Some("toolu_000000000000000000000002".into()),
+                description: "Sleep, then say done".into(),
+                agent: false,
+                background: true,
+                agent_type: None,
+                prompt: None,
+            }));
+        assert!(pieces.iter().any(|p| matches!(
+            &p.kind,
+            PieceKind::TaskEnded {
+                status: TaskOutcome::Completed,
+                duration_ms: Some(3_014),
+                tokens: None,
+                ..
+            }
+        )));
     }
 
     #[test]
