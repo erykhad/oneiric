@@ -28,6 +28,7 @@
 use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
+use oneiric_protocol::git::WireGitStatus;
 use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{SettingStatus, Settings};
 use oneiric_protocol::transcript::{
@@ -121,6 +122,11 @@ pub enum Update {
         seq: u64,
         tasks: Vec<WireTask>,
     },
+    /// The followed thread's git status, as the daemon just read it.
+    GitStatus {
+        thread_id: ThreadId,
+        status: WireGitStatus,
+    },
     /// The event at `seq` changed a task of the followed thread.
     TaskChanged {
         thread_id: ThreadId,
@@ -151,6 +157,9 @@ enum Submission {
     Setting(SubmissionId, SettingWrite),
     /// Check the providers again; nothing replies but their statuses.
     CheckProviders,
+    /// Read the followed thread's git status again; nothing replies but
+    /// the status.
+    RefreshGitStatus,
     /// Follow this thread's transcript (or none); kept across reconnects.
     Follow(Option<ThreadId>),
     /// Follow this subagent (thread and task), or none; kept across
@@ -178,6 +187,7 @@ impl Submission {
             Submission::Command(id, _) => Some(Origin::Command(*id)),
             Submission::Setting(id, _) => Some(Origin::Setting(*id)),
             Submission::CheckProviders
+            | Submission::RefreshGitStatus
             | Submission::Follow(_)
             | Submission::FollowSubagent(_)
             | Submission::ReadTranscript { .. } => None,
@@ -216,6 +226,12 @@ impl CommandSender {
     /// their statuses. Dropped while not connected.
     pub fn check_providers(&self) -> Result<(), String> {
         self.submit(Submission::CheckProviders)
+    }
+
+    /// Ask the daemon to read the followed thread's git status again; it
+    /// arrives as [`Update::GitStatus`]. Dropped while not connected.
+    pub fn refresh_git_status(&self) {
+        let _ = self.submit(Submission::RefreshGitStatus);
     }
 
     /// Follow `thread_id`'s transcript (`None`: stop): its pages and
@@ -432,6 +448,9 @@ async fn serve(
                     Ok(Incoming::Message(ServerMessage::Tasks { thread_id, seq, tasks })) => {
                         Update::Tasks { thread_id, seq, tasks }
                     }
+                    Ok(Incoming::Message(ServerMessage::GitStatus { thread_id, status })) => {
+                        Update::GitStatus { thread_id, status }
+                    }
                     Ok(Incoming::Message(ServerMessage::TaskChanged { thread_id, seq, task })) => {
                         Update::TaskChanged { thread_id, seq, task }
                     }
@@ -507,6 +526,7 @@ async fn serve(
                         }
                     }
                     Submission::CheckProviders => client.check_providers().await,
+                    Submission::RefreshGitStatus => client.refresh_git_status().await,
                 };
                 if let Err(err) = sent {
                     // The frame may have gone out before the send failed:
@@ -564,9 +584,11 @@ async fn refusing_commands<T>(
             command = commands.recv() => match command? {
                 Submission::Follow(thread_id) => following.thread = thread_id,
                 Submission::FollowSubagent(subagent) => following.subagent = subagent,
-                // An earlier page and a check of the providers are dropped:
-                // the next connection sends the newest page, and the
-                // settings window offers Check again only while connected.
+                // An earlier page, a check of the providers and a git
+                // status refresh are dropped: the next connection sends the
+                // newest page and the git status as it follows the thread,
+                // and the settings window offers Check again only while
+                // connected.
                 submission => {
                     if let Some(origin) = submission.origin() {
                         let outcome = CommandOutcome::NotSent(NOT_CONNECTED.to_owned());

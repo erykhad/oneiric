@@ -67,7 +67,10 @@
 //! first; a change no newer than the page (by `seq`) is already in it.
 //! After the page come the thread's tasks ([`ServerMessage::Tasks`]: its
 //! subagents and background commands), then each change to one
-//! ([`ServerMessage::TaskChanged`]). A client that sends
+//! ([`ServerMessage::TaskChanged`]), and the git status of its working
+//! folder ([`ServerMessage::GitStatus`]), again after each turn ends, when
+//! its worktree becomes ready, and when the client sends
+//! [`ClientMessage::RefreshGitStatus`]. A client that sends
 //! [`ClientMessage::WatchSubagent`] gets that task's subagent's
 //! conversation ([`ServerMessage::SubagentTranscript`]), then each change
 //! to it ([`ServerMessage::SubagentChanged`]), until it watches another or
@@ -92,6 +95,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub mod git;
 pub mod providers;
 pub mod settings;
 pub mod transcript;
@@ -138,6 +142,10 @@ pub enum ClientMessage {
     /// each change and what its agent is writing. One thread at a time:
     /// another stops the last; `null` stops following.
     WatchTranscript { thread_id: Option<ThreadId> },
+    /// Read the git status of the thread the client follows again, and
+    /// send it (`git_status`), as after a turn. Nothing else replies;
+    /// with no thread followed it does nothing.
+    RefreshGitStatus,
     /// Send the page of thread `thread_id`'s turns that ends before
     /// `before` (a page's `earlier`).
     ReadTranscript { thread_id: ThreadId, before: u64 },
@@ -321,6 +329,14 @@ pub enum ServerMessage {
         task_id: String,
         seq: u64,
         entry: transcript::WireEntryAt,
+    },
+    /// The git status of the thread a client follows, as the daemon just
+    /// read it from the thread's working folder: it replaces the one the
+    /// client had for that thread. It is observed, not logged, so it
+    /// carries no `seq`.
+    GitStatus {
+        thread_id: ThreadId,
+        status: git::WireGitStatus,
     },
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },
@@ -1415,5 +1431,50 @@ mod tests {
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"permission_mode":"accept_edits"}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
         assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
+    }
+
+    #[test]
+    fn git_status_is_tagged_by_state_and_leaves_out_what_is_empty() {
+        use git::{WireChangeKind, WireChangedFile, WireGitStatus, WireRepoStatus, WireUpstream};
+        let status = ServerMessage::GitStatus {
+            thread_id: ThreadId::new(3),
+            status: WireGitStatus::Repository(WireRepoStatus {
+                branch: Some("oneiric/thread-3".into()),
+                upstream: Some(WireUpstream {
+                    name: "origin/main".into(),
+                    ahead: 2,
+                    behind: 0,
+                    gone: false,
+                }),
+                files: vec![
+                    WireChangedFile {
+                        path: "src/new.rs".into(),
+                        from: None,
+                        kind: WireChangeKind::Untracked,
+                        added: Some(12),
+                        removed: Some(0),
+                    },
+                    WireChangedFile {
+                        path: "logo.png".into(),
+                        from: Some("old.png".into()),
+                        kind: WireChangeKind::Renamed,
+                        added: None,
+                        removed: None,
+                    },
+                ],
+                omitted: 0,
+            }),
+        };
+        let json = r#"{"type":"git_status","thread_id":3,"status":{"state":"repository","branch":"oneiric/thread-3","upstream":{"name":"origin/main","ahead":2,"behind":0},"files":[{"path":"src/new.rs","kind":"untracked","added":12,"removed":0},{"path":"logo.png","from":"old.png","kind":"renamed"}]}}"#;
+        assert_eq!(serde_json::to_string(&status).unwrap(), json);
+        assert_eq!(serde_json::from_str::<ServerMessage>(json).unwrap(), status);
+        assert_eq!(
+            serde_json::to_string(&WireGitStatus::NotARepository).unwrap(),
+            r#"{"state":"not_a_repository"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::RefreshGitStatus).unwrap(),
+            r#"{"type":"refresh_git_status"}"#
+        );
     }
 }

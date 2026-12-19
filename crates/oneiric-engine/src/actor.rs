@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use oneiric_core::{
     Command, DecideContext, Decision, Project, State, Subject, Thread, ThreadId, Timestamp,
+    WorkingFolder,
 };
 use oneiric_store::{EffectId, Store, StoreError};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -44,6 +45,10 @@ pub(crate) enum Request {
         thread_id: ThreadId,
         task_id: String,
         reply: oneshot::Sender<Result<Option<SubagentPage>, EngineError>>,
+    },
+    WorkingFolder {
+        thread_id: ThreadId,
+        reply: oneshot::Sender<Option<WorkingFolder>>,
     },
     /// Stop the engine (see [`crate::EngineHandle::shutdown`]); `reply`
     /// is answered once it has stopped and closed the store.
@@ -190,6 +195,9 @@ impl<C: Clock> Actor<C> {
             } => {
                 let page = self.tasks.subagent(&self.store, thread_id, &task_id);
                 let _ = reply.send(page.map_err(EngineError::from));
+            }
+            Request::WorkingFolder { thread_id, reply } => {
+                let _ = reply.send(self.state.working_folder(thread_id));
             }
             // `run` stops on it before handing requests here.
             Request::Shutdown { .. } => {}

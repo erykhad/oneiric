@@ -29,7 +29,8 @@
 //!             conversation-ask-answered, conversation-plan,
 //!             conversation-plan-approved, conversation-plan-feedback, conversation-always-edit,
 //!             conversation-always-allowed, conversation-jump,
-//!             subagents-list, subagent-open, subagent-running, subagents-empty
+//!             subagents-list, subagent-open, subagent-running, subagents-empty,
+//!             changes-list, changes-clean, changes-not-a-repository, changes-many
 //! ```
 //!
 //! The `conversation-*` components are the selected thread's conversation
@@ -37,7 +38,9 @@
 //! (`WorkspaceModel::fixture_conversation`), `conversation-jump` the
 //! history scrolled up to its top, with "Jump to latest"; the `subagents-*` and
 //! `subagent-*` components are its subagents pane, as boards 22 to 24
-//! draw it (`WorkspaceModel::fixture_subagents`).
+//! draw it (`WorkspaceModel::fixture_subagents`); the `changes-*` ones its
+//! review pane's Changes tab over a git status
+//! (`WorkspaceModel::fixture_changes`).
 //!
 //! `tokens` is the theme's token sheet (`oneiric_ui::theme::preview`);
 //! `usage-meter` is the status bar's usage meter in every state, each
@@ -98,7 +101,8 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           conversation-ask-multi, conversation-ask-answered, conversation-plan, \
                           conversation-plan-approved, conversation-plan-feedback, \
                           conversation-always-edit, conversation-always-allowed, conversation-jump, \
-                          subagents-list, subagent-open, subagent-running, subagents-empty";
+                          subagents-list, subagent-open, subagent-running, subagents-empty, \
+                          changes-list, changes-clean, changes-not-a-repository, changes-many";
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
@@ -543,6 +547,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
         // design canvas's Conversation page.
         _ => WorkspaceModel::fixture_conversation(component)
             .or_else(|| WorkspaceModel::fixture_subagents(component))
+            .or_else(|| WorkspaceModel::fixture_changes(component))
             .map(|model| (model, WorkspaceModel::fixture_typed(component))),
     }
 }

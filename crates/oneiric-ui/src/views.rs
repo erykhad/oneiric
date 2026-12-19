@@ -45,8 +45,9 @@
 //!   approval), as the design's two-line rows do.
 //! - Right: one panel at a time ([`crate::view_model::RightPanel`]), as
 //!   Zed's dock shows them. The review: Changes and History tabs
-//!   ([`crate::view_model::RightTab`]), each saying it has nothing yet, as
-//!   Zed's empty panels do; after them, a button that lets the pane fill
+//!   ([`crate::view_model::RightTab`]): Changes lists the selected
+//!   thread's changed files under its branch (`changes`), History says it
+//!   has nothing yet, as Zed's empty panels do; after them, a button that lets the pane fill
 //!   the window and a "More" menu. Or the subagents (`subagents`): the
 //!   selected thread's subagents and background commands, a subagent
 //!   opening to its conversation.
@@ -57,6 +58,7 @@
 //!   it.
 
 mod cards;
+mod changes;
 mod conversation;
 pub mod settings;
 use crate::view_model::auto_resume::{
@@ -130,6 +132,9 @@ pub enum WorkspaceEvent {
     /// `before`: the conversation is scrolled to its earliest row. It
     /// arrives through [`WorkspaceView::transcript_page`].
     ReadTranscript { thread_id: ThreadId, before: u64 },
+    /// Ask the daemon to read the followed thread's git status again. It
+    /// arrives through [`WorkspaceView::git_status`].
+    RefreshGitStatus,
 }
 
 actions!(
@@ -697,6 +702,17 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.model.subagents_mut().tasks(thread_id, seq, tasks);
+        cx.notify();
+    }
+
+    /// The daemon read the followed thread's git status.
+    pub fn git_status(
+        &mut self,
+        thread_id: ThreadId,
+        status: oneiric_protocol::git::WireGitStatus,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.changes_mut().set(thread_id, status);
         cx.notify();
     }
 
@@ -1732,9 +1748,10 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    /// The right pane: its tabs, Changes and History, each saying it has
-    /// nothing yet, as Zed's empty panels do, until the daemon sends what
-    /// belongs there.
+    /// The right pane: its tabs, Changes and History. Changes shows the
+    /// selected thread's git status (`changes`); History, and Changes
+    /// while no thread is selected, say they have nothing yet, as Zed's
+    /// empty panels do.
     fn render_right(&mut self, cx: &mut Context<Self>) -> Pane {
         if self.model.right_panel() == RightPanel::Subagents {
             return self.render_subagents(cx);
@@ -1776,9 +1793,12 @@ impl WorkspaceView {
                 }),
             )
         });
-        Pane::new()
-            .body(tabs.end(toggle).end(more))
-            .body(EmptyState::new(open.placeholder()))
+        let body = if open == RightTab::Changes && self.model.selected_thread().is_some() {
+            self.render_changes(cx)
+        } else {
+            EmptyState::new(open.placeholder()).into_any_element()
+        };
+        Pane::new().body(tabs.end(toggle).end(more)).body(body)
     }
 
     fn toggle_right_panel_full_screen(&mut self, cx: &mut Context<Self>) {

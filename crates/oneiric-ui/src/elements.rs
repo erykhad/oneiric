@@ -207,6 +207,16 @@ pub mod selector {
     pub const SUBAGENT_BACK: &str = "subagent-back";
     pub const SUBAGENT_CONVERSATION: &str = "subagent-conversation";
 
+    /// The Changes tab's list of files, a virtualized list, and its
+    /// refresh button.
+    pub const CHANGES: &str = "changes";
+    pub const CHANGES_REFRESH: &str = "changes-refresh";
+
+    /// A file's row in the Changes tab, by its index in the list.
+    pub fn change_file(index: usize) -> String {
+        format!("change-file-{index}")
+    }
+
     /// A task's row in the subagents pane, by its id.
     pub fn subagent(task_id: &str) -> String {
         format!("subagent-{task_id}")

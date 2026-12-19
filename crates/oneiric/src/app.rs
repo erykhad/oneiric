@@ -360,6 +360,9 @@ impl AppView {
             } => self
                 .workspace
                 .update(cx, |view, cx| view.tasks(thread_id, seq, tasks, cx)),
+            Update::GitStatus { thread_id, status } => self
+                .workspace
+                .update(cx, |view, cx| view.git_status(thread_id, status, cx)),
             Update::TaskChanged {
                 thread_id,
                 seq,
@@ -418,6 +421,7 @@ impl AppView {
             WorkspaceEvent::ReadTranscript { thread_id, before } => {
                 self.commands.read_transcript(*thread_id, *before);
             }
+            WorkspaceEvent::RefreshGitStatus => self.commands.refresh_git_status(),
         }
     }
 

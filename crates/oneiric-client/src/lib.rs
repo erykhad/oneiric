@@ -249,10 +249,17 @@ impl<K> Client<K> {
         self.send(&ClientMessage::CheckProviders).await
     }
 
+    /// Ask the daemon to read the followed thread's git status again; it
+    /// arrives as [`ServerMessage::GitStatus`].
+    pub async fn refresh_git_status(&mut self) -> Result<(), ClientError> {
+        self.send(&ClientMessage::RefreshGitStatus).await
+    }
+
     /// Follow thread `thread_id`'s transcript (`None`: stop following):
     /// its newest page arrives as [`ServerMessage::TranscriptPage`], then
     /// [`ServerMessage::TranscriptChanged`] and
-    /// [`ServerMessage::TranscriptStreaming`] as its turns run.
+    /// [`ServerMessage::TranscriptStreaming`] as its turns run, and its git
+    /// status as [`ServerMessage::GitStatus`].
     pub async fn watch_transcript(
         &mut self,
         thread_id: Option<ThreadId>,
