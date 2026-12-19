@@ -21,8 +21,27 @@
 - **Turn**: one prompt to a provider and everything it produces until it
   ends. A thread runs one at a time, numbered from 1; a message starts
   one, and the provider can start one itself (going on with a background
-  task). The log keeps the message, the outcome, the final reply and the
-  usage, not what streamed in between.
+  task). The log keeps the message, each finished piece of what it showed
+  (its transcript), the outcome, the final reply and the usage; what
+  streams while a piece is unfinished is not kept.
+- **Transcript**: what a thread's turns showed, kept for clients to show
+  the conversation (ADR 0011). Read a page of whole turns at a time,
+  newest first, and followed live while a client watches the thread.
+- **Transcript item**: one finished piece of a turn, as the executor
+  records it (`TranscriptRecorded`): a reply's text, a thought, a tool
+  call, its result, a task starting or ending. A subagent's items belong
+  to its tool call (`parent`), apart from the thread's own conversation.
+- **Entry**: one thing a turn's transcript shows, folded from its events
+  (`TurnTranscript`): a tool call with its result, an approval with its
+  answer, a usage-limit wait, a reply's text. Its index in its turn never
+  changes, so a live change names the one entry it touched.
+- **Streaming (transcript)**: the reply or thought an agent is writing, as
+  far as it has got; sent to watching clients and never kept, since the
+  finished piece replaces it.
+- **Task**: work an agent runs apart from its turn's own steps: a subagent,
+  or a command run in the background. A background task can end after its
+  turn, and the provider may go on with what it found in a turn of its
+  own.
 - **Turn outcome**: how a turn ended: completed, interrupted (the user
   stopped it, or the daemon stopped or died while it ran), usage-limited (a plan's limit stopped it)
   or failed (the provider reported an error, could not start, or exited).

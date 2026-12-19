@@ -23,27 +23,33 @@
 //! then each one as it changes. It decides where each client starts and
 //! sends each change once.
 //!
+//! A thread's transcript is read a page of turns at a time
+//! ([`EngineHandle::transcript`]), and each change to a turn is published
+//! as its events are committed ([`EngineHandle::transcript_changes`]).
+//!
 //! Modules: `actor` is the engine thread, `effects` runs effects,
 //! `history` remembers where in the log each row last changed, `resume`
-//! turns that into each client's stream, and `clock` is where time comes
-//! from.
+//! turns that into each client's stream, `transcripts` reads and follows
+//! threads' transcripts, and `clock` is where time comes from.
 
 mod actor;
 mod clock;
 mod effects;
 mod history;
 mod resume;
+mod transcripts;
 
 pub use clock::{Clock, SystemClock};
 pub use effects::{EffectContext, EffectFuture, Executor, NoExecutor};
 pub use resume::{Change, Opened, ResumeStream};
+pub use transcripts::{PAGE_TURNS, TranscriptChange, TranscriptPage, TurnHeader};
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use actor::{Actor, CaughtUp, Request};
 use effects::Worker;
-use oneiric_core::{Command, DecideError, Event};
+use oneiric_core::{Command, DecideError, Event, ThreadId};
 use oneiric_store::{Store, StoreError};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -81,6 +87,7 @@ pub struct CommittedEvent {
 pub struct EngineHandle {
     requests: mpsc::Sender<Request>,
     changes: broadcast::Sender<Change>,
+    transcripts: broadcast::Sender<TranscriptChange>,
     log_id: Arc<str>,
 }
 
@@ -98,6 +105,33 @@ impl EngineHandle {
     pub(crate) async fn catch_up(&self, after: u64) -> Result<CaughtUp, EngineError> {
         let (reply, rx) = oneshot::channel();
         self.call(Request::CatchUp { after, reply }, rx).await?
+    }
+
+    /// A page of `thread_id`'s turns: the newest ones before `before` (a
+    /// page's `earlier`), or the newest of all with `None`. A thread that
+    /// does not exist has no turns.
+    pub async fn transcript(
+        &self,
+        thread_id: ThreadId,
+        before: Option<u64>,
+    ) -> Result<TranscriptPage, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(
+            Request::Transcript {
+                thread_id,
+                before,
+                reply,
+            },
+            rx,
+        )
+        .await?
+    }
+
+    /// Every change to any thread's transcript, from this call on. A
+    /// receiver that falls behind misses changes (`Lagged`), and should
+    /// read the page again.
+    pub fn transcript_changes(&self) -> broadcast::Receiver<TranscriptChange> {
+        self.transcripts.subscribe()
     }
 
     pub(crate) async fn latest_seq(&self) -> Result<u64, EngineError> {
@@ -184,9 +218,17 @@ fn spawn_with(
         .map_err(SpawnError::Thread)?;
     let log_id: Arc<str> = store.log_id().into();
     let (changes, _) = broadcast::channel(config.live_capacity);
+    let (transcripts, _) = broadcast::channel(config.live_capacity);
     let (internal, internal_rx) = mpsc::channel(256);
     let worker = Worker::new(executor, effects_runtime, internal);
-    let actor = Actor::new(store, clock, changes.clone(), worker, config.grace)?;
+    let actor = Actor::new(
+        store,
+        clock,
+        changes.clone(),
+        transcripts.clone(),
+        worker,
+        config.grace,
+    )?;
     let (requests, rx) = mpsc::channel::<Request>(256);
 
     std::thread::Builder::new()
@@ -197,6 +239,7 @@ fn spawn_with(
     Ok(EngineHandle {
         requests,
         changes,
+        transcripts,
         log_id,
     })
 }

@@ -32,6 +32,7 @@ use crate::config::{ConfigFeed, PermissionMode};
 use crate::message::{Message, SessionState};
 use crate::session::{Closed, ControlError, Session, SpawnError};
 use crate::spawn::SessionOptions;
+use crate::transcript::{Streaming, Transcribed, Transcriber, TranscriptPiece};
 
 /// What Claude is told when the user denies a tool call.
 pub const DENIED_MESSAGE: &str = "The user denied this tool call.";
@@ -146,6 +147,11 @@ pub enum RunEvent {
     /// `claude` is idle: no turn and no background task. The process may
     /// be stopped and later resumed with `--resume`.
     Idle,
+    /// A finished piece of the turn, for its transcript.
+    Transcript(TranscriptPiece),
+    /// The reply or thought `claude` is writing, as far as it has got;
+    /// `None` once nothing streams. Not kept.
+    Streaming(Option<Streaming>),
 }
 
 /// A tool call `claude` asks to run, in the words a person is shown.
@@ -480,7 +486,7 @@ fn tool_of(request: &Value) -> String {
 
 /// What a tool call acts on: the first of [`SUBJECT_FIELDS`] its input
 /// has, else the input as JSON.
-fn subject_of(input: &Value) -> String {
+pub(crate) fn subject_of(input: &Value) -> String {
     SUBJECT_FIELDS
         .iter()
         .find_map(|field| input[*field].as_str().filter(|value| !value.is_empty()))
@@ -544,6 +550,8 @@ pub enum StartError {
 pub struct Run {
     session: Session,
     tracker: Tracker,
+    /// What each turn shows, for its transcript.
+    transcript: Transcriber,
     events: VecDeque<RunEvent>,
 }
 
@@ -589,6 +597,7 @@ impl Run {
         Ok(Self {
             session,
             tracker: Tracker::default(),
+            transcript: Transcriber::default(),
             events: VecDeque::new(),
         })
     }
@@ -612,6 +621,17 @@ impl Run {
                 return Some(event);
             }
             let message = self.session.next_message().await?;
+            // What the message shows comes before what it does (a turn's
+            // last reply before the turn's end).
+            self.events.extend(
+                self.transcript
+                    .observe(&message)
+                    .into_iter()
+                    .map(|t| match t {
+                        Transcribed::Piece(piece) => RunEvent::Transcript(piece),
+                        Transcribed::Streaming(streaming) => RunEvent::Streaming(streaming),
+                    }),
+            );
             let (events, replies) = self.tracker.observe(&message);
             for Reply::Answer { request_id, answer } in replies {
                 if self.session.respond(&request_id, answer).is_err() {

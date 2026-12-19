@@ -27,7 +27,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-core` | Domain types, `decide` (events and the effects to run after them), `State::apply` | Do IO, spawn, read the clock |
 | `oneiric-protocol` | Wire messages, `PROTOCOL_VERSION`, JSON Schema | Contain behaviour or depend on the domain (`oneiric-core`) |
 | `oneiric-store` | The SQLite event log and its outbox, their on-disk formats (pinned by tests) and every SQL statement, including snapshot and restore under the database lock | Know about the network or updates |
-| `oneiric-engine` | The orchestrator thread; command ordering; publishing; the effect worker and the `Executor` interface real executors implement; each client's resume stream (where it starts, what it missed, live changes) | Open sockets, depend on UI |
+| `oneiric-engine` | The orchestrator thread; command ordering; publishing; the effect worker and the `Executor` interface real executors implement; each client's resume stream (where it starts, what it missed, live changes); threads' transcripts, a page of turns at a time and each change as it is committed | Open sockets, depend on UI |
 | `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the Claude provider's executor (`ClaudeExecutor`: runs `Effect::RunTurn` on a thread's `claude`, the one mapping between adapter events and commands); the `oneiricd` binary and its graceful shutdown; `TestDaemon` (optionally on a fake `claude`) behind `test-support` | Decide anything itself |
 | `oneiric-settings` | The daemon's `settings.json`: reading it as JSONC into `oneiric_protocol::settings::Settings`, a default for whatever it cannot use, and a problem for each; watching it and keeping the last good settings when a change leaves it unusable; writing one setting while keeping the rest of the file (ADR 0006) | Know about the protocol's messages or the engine |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
@@ -152,8 +152,9 @@ A thread runs turns on its provider, Claude, one at a time (ADR 0008):
    `session_state_changed: idle` (it sends that only with
    `CLAUDE_CODE_SDK_READS_SESSION_STATE=1`, which the adapter sets), not at
    its first `result`: a background subagent can make `claude` go on after
-   one. The log keeps the user's text, the outcome, the last result's text
-   and the turn's usage (tokens, and its cost from
+   one. The log keeps the user's text, each finished piece of the turn
+   (see "Transcripts" below), the outcome, the last result's text and the
+   turn's usage (tokens, and its cost from
    `model_usage_since_last_result`); streamed deltas are not kept. A turn
    `claude` begins by itself (going on with a finished background task)
    is recorded as one with no text. A failed or usage-limited turn stays
@@ -287,6 +288,34 @@ interrupts a running turn (the `interrupt` control request) and gives it
 and gives it 5 s to exit before killing its tree, within the engine's
 10 s grace period. Windows ends a process soon after the console closes,
 so what does not finish then is reported interrupted at the next start.
+
+## Transcripts
+
+What a thread's turns showed is kept so clients can show the
+conversation (`docs/adr/0011-transcripts.md`):
+
+1. `oneiric_provider_claude::Run` works out, from what `claude` writes,
+   each finished piece of a turn (`RunEvent::Transcript`: a reply's text,
+   a thought, a tool call worded as a kind and a target, relative to the
+   working folder, its result with its output shortened to 16 KiB, a task
+   starting or ending; a subagent's pieces under its tool call) and the
+   reply or thought in progress (`RunEvent::Streaming`). The adapter's
+   transcript module does no IO, so the recordings test it line by line.
+2. The executor records each piece (`RecordTranscript`, committed as
+   `TranscriptRecorded` for the running turn, or the last one when none
+   runs), with how long a thought streamed, and sends what streams, at
+   most every 50 ms, on its `StreamingFeed` to the connections watching
+   the thread. Nothing that streams is committed.
+3. `oneiric_core::TurnTranscript` folds a turn's events into entries (a
+   tool call with its result, an approval with its answer, a usage-limit
+   wait); an entry's index never changes. The projection keeps no
+   transcript.
+4. The store indexes events by thread (schema 8), and the engine reads a
+   page of whole turns, newest first (`EngineHandle::transcript`: up to 20
+   turns, or 2,000 events once it has a whole turn; `earlier` is where the
+   next page ends). As each event is committed it folds the change into
+   the thread's latest turn and publishes the turn's fields with the one
+   entry it touched (`EngineHandle::transcript_changes`).
 
 ## The desktop app, end to end
 
@@ -862,7 +891,6 @@ events and UI that show it, come in a later slice.
 Pairing, per-install tokens and scoped auth (the daemon must stay on 127.0.0.1
 until they exist),
 questions and plans to accept (declined at once until then), "always
-allow", a transcript view, persisted projections, git,
-terminals, and auto-starting the daemon from the desktop app. Transcripts,
-when they come, are fetched per thread and paged backwards with a cursor
-(the latest page first), not sent whole like the snapshot.
+allow", a subagents pane, purging a deleted thread's transcript,
+persisted projections, git, terminals, and auto-starting the daemon from
+the desktop app.

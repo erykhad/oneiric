@@ -425,6 +425,30 @@ pub fn decide(
                 .into(),
             )
         }
+        Command::RecordTranscript {
+            thread_id,
+            turn,
+            item,
+        } => {
+            let turn = match turn {
+                Some(turn) => current_turn(state, *thread_id, *turn)?.turn,
+                None => match existing_thread(state, *thread_id)?.turns {
+                    0 => {
+                        return Err(DecideError::NotCurrentTurn {
+                            thread_id: *thread_id,
+                            turn: 0,
+                        });
+                    }
+                    last => last,
+                },
+            };
+            Ok(vec![Event::TranscriptRecorded {
+                thread_id: *thread_id,
+                turn,
+                item: item.clone(),
+            }]
+            .into())
+        }
         Command::RecordToolDenied {
             thread_id,
             turn,
@@ -884,8 +908,8 @@ fn non_empty(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Subject;
     use crate::root::abs;
+    use crate::{Subject, TranscriptItem};
 
     /// What `decide` commits for `command`: its events. None of the
     /// commands these tests send asks for an effect.
@@ -2006,6 +2030,63 @@ mod tests {
             status(&then(state, &start, 5)),
             crate::ThreadStatus::Running
         );
+    }
+
+    fn text_item(text: &str) -> TranscriptItem {
+        TranscriptItem::main(crate::ItemKind::Text { text: text.into() })
+    }
+
+    #[test]
+    fn a_running_turns_transcript_item_is_recorded() {
+        let state = then(thread_in_no_project(), &send(1, "hi"), 3);
+        let record = Command::RecordTranscript {
+            thread_id: ThreadId::new(1),
+            turn: Some(1),
+            item: text_item("hello"),
+        };
+        assert_eq!(
+            events_of(&state, &record, ctx(4)).unwrap(),
+            vec![Event::TranscriptRecorded {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                item: text_item("hello"),
+            }]
+        );
+        let stale = Command::RecordTranscript {
+            thread_id: ThreadId::new(1),
+            turn: Some(2),
+            item: text_item("late"),
+        };
+        assert!(matches!(
+            decide(&state, &stale, ctx(4)),
+            Err(DecideError::NotCurrentTurn { .. })
+        ));
+    }
+
+    #[test]
+    fn an_item_with_no_turn_belongs_to_the_last_one() {
+        let state = then(thread_in_no_project(), &send(1, "hi"), 3);
+        let state = then(state, &end(1, TurnOutcome::Completed), 4);
+        let record = Command::RecordTranscript {
+            thread_id: ThreadId::new(1),
+            turn: None,
+            item: text_item("a background task ended"),
+        };
+        assert_eq!(
+            events_of(&state, &record, ctx(5)).unwrap(),
+            vec![Event::TranscriptRecorded {
+                thread_id: ThreadId::new(1),
+                turn: 1,
+                item: text_item("a background task ended"),
+            }]
+        );
+        // A thread with no turn yet has nothing to put it in.
+        let fresh = Command::RecordTranscript {
+            thread_id: ThreadId::new(1),
+            turn: None,
+            item: text_item("x"),
+        };
+        assert!(decide(&thread_in_no_project(), &fresh, ctx(5)).is_err());
     }
 
     #[test]

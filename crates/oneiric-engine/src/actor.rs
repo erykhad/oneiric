@@ -7,12 +7,15 @@
 
 use std::time::Duration;
 
-use oneiric_core::{Command, DecideContext, Decision, Project, State, Subject, Thread, Timestamp};
+use oneiric_core::{
+    Command, DecideContext, Decision, Project, State, Subject, Thread, ThreadId, Timestamp,
+};
 use oneiric_store::{EffectId, Store, StoreError};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::effects::{Internal, Lost, Worker};
 use crate::history::History;
+use crate::transcripts::{self, TranscriptChange, TranscriptPage, Transcripts};
 use crate::{Change, Clock, CommittedEvent, EngineError};
 
 pub(crate) enum Request {
@@ -26,6 +29,11 @@ pub(crate) enum Request {
     },
     LatestSeq {
         reply: oneshot::Sender<Result<u64, EngineError>>,
+    },
+    Transcript {
+        thread_id: ThreadId,
+        before: Option<u64>,
+        reply: oneshot::Sender<Result<TranscriptPage, EngineError>>,
     },
     /// Stop the engine (see [`crate::EngineHandle::shutdown`]); `reply`
     /// is answered once it has stopped and closed the store.
@@ -70,6 +78,7 @@ pub(crate) struct Actor<C> {
     history: History,
     clock: C,
     changes: broadcast::Sender<Change>,
+    transcripts: Transcripts,
     worker: Worker,
     /// How long a stopping engine waits for its effects' results.
     grace: Duration,
@@ -83,6 +92,7 @@ impl<C: Clock> Actor<C> {
         store: Store,
         clock: C,
         changes: broadcast::Sender<Change>,
+        transcript_changes: broadcast::Sender<TranscriptChange>,
         worker: Worker,
         grace: Duration,
     ) -> Result<Self, StoreError> {
@@ -93,6 +103,7 @@ impl<C: Clock> Actor<C> {
             history,
             clock,
             changes,
+            transcripts: Transcripts::new(transcript_changes),
             worker,
             grace,
         })
@@ -139,6 +150,14 @@ impl<C: Clock> Actor<C> {
             }
             Request::LatestSeq { reply } => {
                 let _ = reply.send(self.store.latest_seq().map_err(EngineError::from));
+            }
+            Request::Transcript {
+                thread_id,
+                before,
+                reply,
+            } => {
+                let page = transcripts::page(&self.store, thread_id, before);
+                let _ = reply.send(page.map_err(EngineError::from));
             }
             // `run` stops on it before handing requests here.
             Request::Shutdown { .. } => {}
@@ -261,6 +280,8 @@ impl<C: Clock> Actor<C> {
             self.history.record(subject, item.seq);
             // No subscribers is fine; they catch up when they connect.
             let _ = self.changes.send(self.changed(item.seq, subject));
+            self.transcripts
+                .committed(&self.store, item.seq, &item.event);
         }
         for (id, effect) in committed.effects.iter().zip(&decision.effects) {
             self.worker.start(*id, effect);

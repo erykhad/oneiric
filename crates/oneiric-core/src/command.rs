@@ -2,7 +2,8 @@
 //! [`crate::decide`] accepts or rejects.
 
 use crate::{
-    ApprovalDecision, ApprovalRequest, ProjectId, ThreadId, Timestamp, TurnOutcome, TurnUsage,
+    ApprovalDecision, ApprovalRequest, ProjectId, ThreadId, Timestamp, TranscriptItem, TurnOutcome,
+    TurnUsage,
 };
 
 /// A request to change state. Commands may be rejected.
@@ -138,6 +139,15 @@ pub enum Command {
         thread_id: ThreadId,
         turn: u64,
         request_id: String,
+    },
+    /// A finished piece of a turn, for the thread's transcript. With
+    /// `turn`, it belongs to that turn, which must be running; with
+    /// `None` (a background task that ended while no turn ran), to the
+    /// thread's last turn.
+    RecordTranscript {
+        thread_id: ThreadId,
+        turn: Option<u64>,
+        item: TranscriptItem,
     },
     /// The provider asked to run `tool` and was told no, for `reason`.
     RecordToolDenied {

@@ -1,0 +1,792 @@
+//! Transcripts: what a thread's turns showed, kept so a client can show
+//! the conversation (ADR 0011). The executor records each finished piece
+//! of a turn (a reply's text, a thought, a tool call, its result, a
+//! background task starting or ending) as a [`TranscriptItem`]; what
+//! streams while a piece is unfinished is never recorded.
+//!
+//! [`TurnTranscript`] folds one turn's events, in log order, into the
+//! entries a client shows ([`Entry`]): a tool call and its result become
+//! one entry, an approval and its answer another. Entries are only added
+//! or changed in place, so an entry's index in its turn never changes and
+//! a client can take a change to one entry on its own.
+
+use crate::{ApprovalOutcome, ApprovalRequest, Event, Timestamp, TurnOutcome, TurnUsage};
+
+/// One finished piece of a turn, as the provider's adapter worked it out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptItem {
+    /// The tool call (a subagent) this belongs to, or `None` for the
+    /// thread's own conversation.
+    pub parent: Option<String>,
+    pub kind: ItemKind,
+}
+
+impl TranscriptItem {
+    /// A piece of the thread's own conversation.
+    pub fn main(kind: ItemKind) -> Self {
+        Self { parent: None, kind }
+    }
+}
+
+/// What a [`TranscriptItem`] is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemKind {
+    /// A block of the agent's reply (Markdown).
+    Text { text: String },
+    /// The agent thought; `text` is what it showed of it (providers often
+    /// show nothing), and `duration_ms` how long it took, if known.
+    Thinking {
+        text: Option<String>,
+        duration_ms: Option<u64>,
+    },
+    /// The agent called a tool.
+    ToolCall(ToolCall),
+    /// A tool call's result.
+    ToolResult {
+        /// The call's id ([`ToolCall::id`]).
+        id: String,
+        status: ToolStatus,
+        /// What it printed or returned, shortened by the adapter.
+        output: Option<String>,
+    },
+    /// A task (a subagent, or a command) started; it may run on after
+    /// the turn, in the background.
+    TaskStarted(TaskStarted),
+    /// A task ended.
+    TaskEnded(TaskEnded),
+}
+
+/// A tool call, in the words a person is shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    /// The provider's id for the call; its result names it.
+    pub id: String,
+    /// The tool, as the provider names it (`Bash`, `Edit`, `mcp__x__y`).
+    pub tool: String,
+    pub kind: ToolKind,
+    /// What it acts on, in one line: a file, a command, a pattern.
+    pub target: String,
+    /// For a change to a file: what it replaces and with what, shortened.
+    pub change: Option<FileChange>,
+}
+
+/// What kind of thing a tool call does, so a client can word it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolKind {
+    Read,
+    Edit,
+    Write,
+    Search,
+    Command,
+    Fetch,
+    /// Starts a subagent.
+    Agent,
+    /// Updates the agent's plan or to-do list.
+    Plan,
+    Other,
+}
+
+/// A change to a file a tool call makes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    /// The text it replaces (empty for a new file).
+    pub removed: String,
+    /// The text it puts there.
+    pub added: String,
+    /// How many lines it removes and adds, counted before shortening.
+    pub lines_removed: u32,
+    pub lines_added: u32,
+}
+
+/// How a tool call went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolStatus {
+    Succeeded,
+    Failed,
+    /// The user (or a rule) did not allow it.
+    Denied,
+    /// It was stopped while it ran (the turn was interrupted).
+    Stopped,
+}
+
+/// A task that started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskStarted {
+    /// The provider's id for the task.
+    pub task_id: String,
+    /// The tool call that started it, if the provider says.
+    pub tool_id: Option<String>,
+    /// What it does, in the provider's words.
+    pub description: String,
+    /// A subagent (`true`) or a command.
+    pub agent: bool,
+    /// It runs in the background: the turn may end before it does.
+    pub background: bool,
+}
+
+/// A task that ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskEnded {
+    pub task_id: String,
+    pub status: TaskStatus,
+    /// The provider's summary of what it found or did.
+    pub summary: Option<String>,
+}
+
+/// How a task ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskStatus {
+    Completed,
+    Stopped,
+    Failed,
+}
+
+/// One thing a turn shows, folded from its events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    Text {
+        text: String,
+    },
+    Thinking {
+        text: Option<String>,
+        duration_ms: Option<u64>,
+    },
+    /// A tool call, and how it went once its result came (`None` while it
+    /// runs).
+    Tool {
+        call: ToolCall,
+        status: Option<ToolStatus>,
+        output: Option<String>,
+        /// It started a task that runs in the background.
+        background: bool,
+    },
+    /// The agent asked whether it may run a tool call; `outcome` is the
+    /// answer once there is one.
+    Approval {
+        request: ApprovalRequest,
+        outcome: Option<ApprovalOutcome>,
+    },
+    /// A tool call refused at once, without asking.
+    Denied {
+        tool: String,
+        reason: String,
+    },
+    /// The turn waited for a plan's usage limit to reset; `over` once it
+    /// went on.
+    UsageLimitWait {
+        resets_at: Option<Timestamp>,
+        over: bool,
+    },
+    /// A background task, started in an earlier turn, ended.
+    TaskEnded {
+        description: Option<String>,
+        status: TaskStatus,
+        summary: Option<String>,
+    },
+}
+
+/// How a turn ended, as its transcript shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnEnding {
+    pub outcome: TurnOutcome,
+    pub ended_at: Timestamp,
+    pub usage: Option<TurnUsage>,
+}
+
+/// One turn's transcript, folded from its events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnTranscript {
+    pub turn: u64,
+    /// The user's message; `None` for a turn the provider began itself.
+    pub prompt: Option<String>,
+    pub started_at: Timestamp,
+    /// The user asked to stop it.
+    pub stop_requested: bool,
+    pub ending: Option<TurnEnding>,
+    pub entries: Vec<Entry>,
+    /// The tasks this turn started, so one that ends here is known to be
+    /// its own, whatever else the fold has seen.
+    own_tasks: Vec<String>,
+}
+
+/// What applying one event to a turn changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Changed {
+    /// Nothing the transcript shows.
+    Nothing,
+    /// The turn's own fields (prompt, stop, ending).
+    Turn,
+    /// The entry at this index, added or changed.
+    Entry(usize),
+}
+
+impl TurnTranscript {
+    /// The transcript a turn starts with, from its `TurnStarted` event.
+    pub fn started(turn: u64, prompt: Option<String>, started_at: Timestamp) -> Self {
+        Self {
+            turn,
+            prompt,
+            started_at,
+            stop_requested: false,
+            ending: None,
+            entries: Vec::new(),
+            own_tasks: Vec::new(),
+        }
+    }
+
+    /// Fold `event` (one of this turn's, in log order) into the
+    /// transcript. `tasks` names the tasks started so far in the
+    /// thread, so a background task ending in a later turn can say what
+    /// it was.
+    pub fn apply(&mut self, event: &Event, tasks: &TaskNames) -> Changed {
+        match event {
+            Event::TranscriptRecorded { item, turn, .. } if *turn == self.turn => {
+                if item.parent.is_some() {
+                    return Changed::Nothing;
+                }
+                self.apply_item(&item.kind, tasks)
+            }
+            Event::ToolCallDenied {
+                turn, tool, reason, ..
+            } if *turn == self.turn => self.push(Entry::Denied {
+                tool: tool.clone(),
+                reason: reason.clone(),
+            }),
+            Event::ApprovalRequested { turn, request, .. } if *turn == self.turn => {
+                self.push(Entry::Approval {
+                    request: request.clone(),
+                    outcome: None,
+                })
+            }
+            Event::ApprovalResolved {
+                turn,
+                request_id,
+                outcome,
+                ..
+            } if *turn == self.turn => self
+                .position(|entry| {
+                    matches!(entry, Entry::Approval { request, outcome: None }
+                        if request.request_id == *request_id)
+                })
+                .map_or(Changed::Nothing, |index| {
+                    if let Entry::Approval { outcome: o, .. } = &mut self.entries[index] {
+                        *o = Some(*outcome);
+                    }
+                    Changed::Entry(index)
+                }),
+            Event::UsageLimitWaitStarted {
+                turn, resets_at, ..
+            } if *turn == self.turn => self.push(Entry::UsageLimitWait {
+                resets_at: *resets_at,
+                over: false,
+            }),
+            Event::UsageLimitWaitEnded { turn, .. } if *turn == self.turn => self
+                .position(|entry| matches!(entry, Entry::UsageLimitWait { over: false, .. }))
+                .map_or(Changed::Nothing, |index| {
+                    if let Entry::UsageLimitWait { over, .. } = &mut self.entries[index] {
+                        *over = true;
+                    }
+                    Changed::Entry(index)
+                }),
+            Event::TurnStopRequested { turn, .. } if *turn == self.turn => {
+                self.stop_requested = true;
+                Changed::Turn
+            }
+            Event::TurnEnded {
+                turn,
+                outcome,
+                reply,
+                usage,
+                ended_at,
+                ..
+            } if *turn == self.turn => {
+                // A turn recorded before transcripts were kept has only
+                // its final reply: show that.
+                if self.entries.is_empty()
+                    && let Some(reply) = reply.as_ref().filter(|_| {
+                        matches!(outcome, TurnOutcome::Completed | TurnOutcome::Interrupted)
+                    })
+                {
+                    self.entries.push(Entry::Text {
+                        text: reply.clone(),
+                    });
+                }
+                self.ending = Some(TurnEnding {
+                    outcome: outcome.clone(),
+                    ended_at: *ended_at,
+                    usage: *usage,
+                });
+                Changed::Turn
+            }
+            _ => Changed::Nothing,
+        }
+    }
+
+    fn apply_item(&mut self, kind: &ItemKind, tasks: &TaskNames) -> Changed {
+        match kind {
+            ItemKind::Text { text } => self.push(Entry::Text { text: text.clone() }),
+            ItemKind::Thinking { text, duration_ms } => self.push(Entry::Thinking {
+                text: text.clone(),
+                duration_ms: *duration_ms,
+            }),
+            ItemKind::ToolCall(call) => self.push(Entry::Tool {
+                call: call.clone(),
+                status: None,
+                output: None,
+                background: false,
+            }),
+            ItemKind::ToolResult { id, status, output } => match self.tool_mut(id) {
+                Some((
+                    index,
+                    Entry::Tool {
+                        status: s,
+                        output: o,
+                        ..
+                    },
+                )) => {
+                    *s = Some(*status);
+                    o.clone_from(output);
+                    Changed::Entry(index)
+                }
+                _ => Changed::Nothing,
+            },
+            ItemKind::TaskStarted(started) => {
+                self.own_tasks.push(started.task_id.clone());
+                self.mark_background(started)
+            }
+            // A task this turn did not start (a background task from an
+            // earlier one): say here that it ended. Whether there is an
+            // entry depends on this turn's own events alone, so every fold
+            // of the turn (a page, or the live one) has the same entries;
+            // only its name depends on what else the fold has seen.
+            ItemKind::TaskEnded(ended) if !self.own_tasks.contains(&ended.task_id) => {
+                self.push(Entry::TaskEnded {
+                    description: tasks
+                        .get(&ended.task_id)
+                        .map(|task| task.description.clone()),
+                    status: ended.status,
+                    summary: ended.summary.clone(),
+                })
+            }
+            ItemKind::TaskEnded(_) => Changed::Nothing,
+        }
+    }
+
+    /// A background task's tool call says it runs in the background.
+    fn mark_background(&mut self, started: &TaskStarted) -> Changed {
+        match &started.tool_id {
+            Some(tool_id) if started.background => match self.tool_mut(tool_id) {
+                Some((index, Entry::Tool { background, .. })) => {
+                    *background = true;
+                    Changed::Entry(index)
+                }
+                _ => Changed::Nothing,
+            },
+            _ => Changed::Nothing,
+        }
+    }
+
+    fn push(&mut self, entry: Entry) -> Changed {
+        self.entries.push(entry);
+        Changed::Entry(self.entries.len() - 1)
+    }
+
+    fn position(&self, wanted: impl Fn(&Entry) -> bool) -> Option<usize> {
+        self.entries.iter().rposition(wanted)
+    }
+
+    fn tool_mut(&mut self, id: &str) -> Option<(usize, &mut Entry)> {
+        let index =
+            self.position(|entry| matches!(entry, Entry::Tool { call, .. } if call.id == id))?;
+        Some((index, &mut self.entries[index]))
+    }
+}
+
+/// The tasks a thread's turns started, so an ending can name its task.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskNames {
+    tasks: std::collections::HashMap<String, KnownTask>,
+}
+
+/// What is known of a task from its start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownTask {
+    /// The turn it started in.
+    pub turn: u64,
+    pub description: String,
+    pub background: bool,
+}
+
+impl TaskNames {
+    /// Remember the task `event` starts, if it starts one.
+    pub fn learn(&mut self, event: &Event) {
+        if let Event::TranscriptRecorded { turn, item, .. } = event
+            && item.parent.is_none()
+            && let ItemKind::TaskStarted(started) = &item.kind
+        {
+            self.tasks.insert(
+                started.task_id.clone(),
+                KnownTask {
+                    turn: *turn,
+                    description: started.description.clone(),
+                    background: started.background,
+                },
+            );
+        }
+    }
+
+    pub fn get(&self, task_id: &str) -> Option<&KnownTask> {
+        self.tasks.get(task_id)
+    }
+}
+
+/// The turn `event` belongs to, if it is one a transcript shows.
+pub fn turn_of(event: &Event) -> Option<u64> {
+    match event {
+        Event::TurnStarted { turn, .. }
+        | Event::TranscriptRecorded { turn, .. }
+        | Event::ToolCallDenied { turn, .. }
+        | Event::ApprovalRequested { turn, .. }
+        | Event::ApprovalResolved { turn, .. }
+        | Event::UsageLimitWaitStarted { turn, .. }
+        | Event::UsageLimitWaitEnded { turn, .. }
+        | Event::TurnStopRequested { turn, .. }
+        | Event::TurnEnded { turn, .. } => Some(*turn),
+        _ => None,
+    }
+}
+
+/// Fold one thread's events, oldest first, into its turns' transcripts.
+/// Events before the first `TurnStarted` given (an earlier page's) are
+/// skipped.
+pub fn fold_turns<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<TurnTranscript> {
+    let mut tasks = TaskNames::default();
+    let mut turns: Vec<TurnTranscript> = Vec::new();
+    for event in events {
+        tasks.learn(event);
+        if let Event::TurnStarted {
+            turn,
+            text,
+            started_at,
+            ..
+        } = event
+        {
+            turns.push(TurnTranscript::started(*turn, text.clone(), *started_at));
+        } else if let Some(last) = turns.last_mut() {
+            last.apply(event, &tasks);
+        }
+    }
+    turns
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ThreadId;
+
+    const THREAD: ThreadId = ThreadId::new(1);
+
+    fn at(ms: u64) -> Timestamp {
+        Timestamp::from_millis(ms)
+    }
+
+    fn started(turn: u64, text: Option<&str>) -> Event {
+        Event::TurnStarted {
+            thread_id: THREAD,
+            turn,
+            text: text.map(str::to_owned),
+            started_at: at(turn * 1000),
+        }
+    }
+
+    fn item(turn: u64, kind: ItemKind) -> Event {
+        Event::TranscriptRecorded {
+            thread_id: THREAD,
+            turn,
+            item: TranscriptItem::main(kind),
+        }
+    }
+
+    fn call(id: &str, kind: ToolKind, target: &str) -> ItemKind {
+        ItemKind::ToolCall(ToolCall {
+            id: id.into(),
+            tool: "Bash".into(),
+            kind,
+            target: target.into(),
+            change: None,
+        })
+    }
+
+    fn ended(turn: u64, outcome: TurnOutcome, reply: Option<&str>) -> Event {
+        Event::TurnEnded {
+            thread_id: THREAD,
+            turn,
+            outcome,
+            reply: reply.map(str::to_owned),
+            usage: None,
+            ended_at: at(turn * 1000 + 500),
+        }
+    }
+
+    #[test]
+    fn a_tool_call_and_its_result_are_one_entry() {
+        let events = [
+            started(1, Some("run the tests")),
+            item(
+                1,
+                ItemKind::Text {
+                    text: "Running them.".into(),
+                },
+            ),
+            item(1, call("t1", ToolKind::Command, "cargo test")),
+            item(
+                1,
+                ItemKind::ToolResult {
+                    id: "t1".into(),
+                    status: ToolStatus::Failed,
+                    output: Some("1 failed".into()),
+                },
+            ),
+            ended(1, TurnOutcome::Completed, Some("Running them.")),
+        ];
+        let turns = fold_turns(&events);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].prompt.as_deref(), Some("run the tests"));
+        assert_eq!(turns[0].entries.len(), 2);
+        assert!(matches!(
+            &turns[0].entries[1],
+            Entry::Tool { status: Some(ToolStatus::Failed), output: Some(out), .. } if out == "1 failed"
+        ));
+        assert_eq!(
+            turns[0].ending.as_ref().map(|e| e.outcome.clone()),
+            Some(TurnOutcome::Completed)
+        );
+    }
+
+    #[test]
+    fn a_result_changes_its_calls_entry_in_place() {
+        let mut turn = TurnTranscript::started(1, None, at(0));
+        let tasks = TaskNames::default();
+        assert_eq!(
+            turn.apply(&item(1, call("t1", ToolKind::Read, "a.rs")), &tasks),
+            Changed::Entry(0)
+        );
+        assert_eq!(
+            turn.apply(&item(1, ItemKind::Text { text: "x".into() }), &tasks),
+            Changed::Entry(1)
+        );
+        let result = item(
+            1,
+            ItemKind::ToolResult {
+                id: "t1".into(),
+                status: ToolStatus::Succeeded,
+                output: None,
+            },
+        );
+        assert_eq!(turn.apply(&result, &tasks), Changed::Entry(0));
+    }
+
+    #[test]
+    fn an_approval_and_its_answer_are_one_entry() {
+        let request = ApprovalRequest {
+            request_id: "r1".into(),
+            tool: "Bash".into(),
+            subject: "pnpm add ioredis".into(),
+            description: None,
+        };
+        let events = [
+            started(1, Some("add redis")),
+            Event::ApprovalRequested {
+                thread_id: THREAD,
+                turn: 1,
+                request: request.clone(),
+                requested_at: at(1100),
+            },
+            Event::ApprovalResolved {
+                thread_id: THREAD,
+                turn: 1,
+                request_id: "r1".into(),
+                outcome: ApprovalOutcome::Denied,
+            },
+        ];
+        let turns = fold_turns(&events);
+        assert_eq!(
+            turns[0].entries,
+            [Entry::Approval {
+                request,
+                outcome: Some(ApprovalOutcome::Denied)
+            }]
+        );
+    }
+
+    #[test]
+    fn a_turn_from_before_transcripts_shows_its_final_reply() {
+        let events = [
+            started(1, Some("hi")),
+            ended(1, TurnOutcome::Completed, Some("hello")),
+        ];
+        assert_eq!(
+            fold_turns(&events)[0].entries,
+            [Entry::Text {
+                text: "hello".into()
+            }]
+        );
+        // A failure's reply is its error, which the ending already says.
+        let failed = [
+            started(1, Some("hi")),
+            ended(
+                1,
+                TurnOutcome::Failed {
+                    message: "boom".into(),
+                },
+                Some("boom"),
+            ),
+        ];
+        assert!(fold_turns(&failed)[0].entries.is_empty());
+    }
+
+    #[test]
+    fn a_background_task_ending_in_a_later_turn_says_so_there() {
+        let task = ItemKind::TaskStarted(TaskStarted {
+            task_id: "k1".into(),
+            tool_id: Some("t1".into()),
+            description: "Count project files".into(),
+            agent: true,
+            background: true,
+        });
+        let events = [
+            started(1, Some("count in the background")),
+            item(1, call("t1", ToolKind::Agent, "Count project files")),
+            item(1, task),
+            item(
+                1,
+                ItemKind::ToolResult {
+                    id: "t1".into(),
+                    status: ToolStatus::Succeeded,
+                    output: None,
+                },
+            ),
+            ended(1, TurnOutcome::Completed, None),
+            started(2, None),
+            item(
+                2,
+                ItemKind::TaskEnded(TaskEnded {
+                    task_id: "k1".into(),
+                    status: TaskStatus::Completed,
+                    summary: Some("2".into()),
+                }),
+            ),
+            item(
+                2,
+                ItemKind::Text {
+                    text: "2 files.".into(),
+                },
+            ),
+        ];
+        let turns = fold_turns(&events);
+        assert!(matches!(
+            &turns[0].entries[0],
+            Entry::Tool {
+                background: true,
+                ..
+            }
+        ));
+        assert_eq!(turns[1].prompt, None);
+        assert_eq!(
+            turns[1].entries[0],
+            Entry::TaskEnded {
+                description: Some("Count project files".into()),
+                status: TaskStatus::Completed,
+                summary: Some("2".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_task_ending_that_its_turn_did_not_start_is_an_entry_even_unnamed() {
+        // The page starts after the turn that started it.
+        let events = [
+            started(3, None),
+            item(
+                3,
+                ItemKind::TaskEnded(TaskEnded {
+                    task_id: "k1".into(),
+                    status: TaskStatus::Stopped,
+                    summary: None,
+                }),
+            ),
+        ];
+        assert_eq!(
+            fold_turns(&events)[0].entries,
+            [Entry::TaskEnded {
+                description: None,
+                status: TaskStatus::Stopped,
+                summary: None,
+            }]
+        );
+        // One its own turn started is not.
+        let own = [
+            started(1, Some("count")),
+            item(
+                1,
+                ItemKind::TaskStarted(TaskStarted {
+                    task_id: "k2".into(),
+                    tool_id: None,
+                    description: "Count".into(),
+                    agent: true,
+                    background: false,
+                }),
+            ),
+            item(
+                1,
+                ItemKind::TaskEnded(TaskEnded {
+                    task_id: "k2".into(),
+                    status: TaskStatus::Completed,
+                    summary: None,
+                }),
+            ),
+        ];
+        assert!(fold_turns(&own)[0].entries.is_empty());
+    }
+
+    #[test]
+    fn a_subagents_items_stay_out_of_the_conversation() {
+        let events = [
+            started(1, Some("audit")),
+            Event::TranscriptRecorded {
+                thread_id: THREAD,
+                turn: 1,
+                item: TranscriptItem {
+                    parent: Some("t1".into()),
+                    kind: ItemKind::Text {
+                        text: "inner".into(),
+                    },
+                },
+            },
+        ];
+        assert!(fold_turns(&events)[0].entries.is_empty());
+    }
+
+    #[test]
+    fn a_usage_limit_wait_ends_in_place() {
+        let events = [
+            started(1, Some("hi")),
+            Event::UsageLimitWaitStarted {
+                thread_id: THREAD,
+                turn: 1,
+                resets_at: Some(at(9_000)),
+            },
+            Event::UsageLimitWaitEnded {
+                thread_id: THREAD,
+                turn: 1,
+            },
+        ];
+        assert_eq!(
+            fold_turns(&events)[0].entries,
+            [Entry::UsageLimitWait {
+                resets_at: Some(at(9_000)),
+                over: true
+            }]
+        );
+    }
+}
