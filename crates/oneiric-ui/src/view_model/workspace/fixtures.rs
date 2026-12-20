@@ -1469,10 +1469,15 @@ impl WorkspaceModel {
     /// [`GITHUB_FIXTURES`]' states, for the gallery and tests; `None` for
     /// a name that is not one.
     pub fn fixture_github(name: &str) -> Option<Self> {
+        use oneiric_protocol::git::{
+            WireGitAction, WireGitRun, WireGitRunState, WireGitStatus, WireGitStep,
+        };
         use oneiric_protocol::github::{
-            WireChecks, WireGhCli, WireGhSignIn, WireGithub, WirePullRequest,
+            WireChecks, WireGhCli, WireGhSignIn, WireGithub, WireMergeState, WirePullRequest,
             WirePullRequestState as State, WireReviewDecision, WireThreadPullRequest,
         };
+
+        use crate::view_model::changes::fixture_status;
 
         let pull = |thread: u64, number: u64, state, checks, review| WireThreadPullRequest {
             thread_id: ThreadId::new(thread),
@@ -1485,9 +1490,10 @@ impl WorkspaceModel {
                 checks,
                 base_branch: "main".into(),
                 head_branch: format!("oneiric/thread-{thread}"),
+                merge_state: None,
             },
         };
-        let github = |pull_requests| WireGithub {
+        let github = |pull_requests: Vec<WireThreadPullRequest>| WireGithub {
             checking: false,
             checked_at_ms: Some(minutes_ago(1)),
             cli: WireGhCli::Found {
@@ -1498,6 +1504,7 @@ impl WorkspaceModel {
                 },
             },
             pull_requests,
+            on_github: Vec::new(),
             read_at_ms: Some(minutes_ago(1)),
             stale: false,
             problem: None,
@@ -1525,14 +1532,81 @@ impl WorkspaceModel {
                 )]));
                 Some(model)
             }
+            // Board 2's GitHub states (ADR 0019), on thread 4's branch,
+            // which goes to GitHub with gh signed in.
+            "changes-open-pr"
+            | "changes-update-branch"
+            | "changes-ready-to-merge"
+            | "changes-pr-chain"
+            | "pull-request-editor" => {
+                let mut model = Self::fixture_changes("changes-list")?;
+                let thread_id = ThreadId::new(4);
+                let WireGitStatus::Repository(mut clean) = fixture_status() else {
+                    return None;
+                };
+                clean.files.clear();
+                if let Some(upstream) = clean.upstream.as_mut() {
+                    upstream.ahead = 0;
+                }
+                let with_pull = |merge_state, checks, review| {
+                    let mut thread = pull(4, 131, State::Open, checks, review);
+                    thread.pull_request.merge_state = Some(merge_state);
+                    vec![thread]
+                };
+                let pulls = match name {
+                    "changes-update-branch" => {
+                        model
+                            .changes_mut()
+                            .set(thread_id, WireGitStatus::Repository(clean));
+                        with_pull(WireMergeState::Behind, Some(WireChecks::Passing), None)
+                    }
+                    "changes-ready-to-merge" => {
+                        model
+                            .changes_mut()
+                            .set(thread_id, WireGitStatus::Repository(clean));
+                        with_pull(
+                            WireMergeState::Clean,
+                            Some(WireChecks::Passing),
+                            Some(WireReviewDecision::Approved),
+                        )
+                    }
+                    _ => Vec::new(),
+                };
+                if name == "changes-pr-chain"
+                    && let Some(thread) = model.threads.iter_mut().find(|row| row.id == thread_id)
+                {
+                    thread.git = Some(WireGitRun {
+                        action: WireGitAction::CommitPushAndOpenPullRequest,
+                        started_at_ms: minutes_ago(0),
+                        steps: vec![WireGitStep::Committed {
+                            sha: "e52aa13".into(),
+                            subject: "Rate-limit /api/export".into(),
+                        }],
+                        outcome: WireGitRunState::Running,
+                    });
+                }
+                let mut report = github(pulls);
+                report.on_github = vec![thread_id];
+                model.set_github(&report);
+                Some(model)
+            }
             _ => None,
         }
     }
 }
 
 /// Where pull requests show, as the gallery renders it: the sidebar's
-/// rows, and the Changes tab's branch row.
-pub const GITHUB_FIXTURES: [&str; 2] = ["sidebar-pull-requests", "changes-pull-request"];
+/// rows, the Changes tab's branch row, and the git button's GitHub states
+/// with board 3's editor.
+pub const GITHUB_FIXTURES: [&str; 7] = [
+    "sidebar-pull-requests",
+    "changes-pull-request",
+    "changes-open-pr",
+    "changes-update-branch",
+    "changes-ready-to-merge",
+    "changes-pr-chain",
+    "pull-request-editor",
+];
 
 /// The Changes tab's states the gallery renders: files changed, a clean
 /// worktree behind its upstream, a folder in no repository, a list

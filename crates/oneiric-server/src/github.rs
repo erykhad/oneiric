@@ -30,10 +30,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use oneiric_core::{ThreadId, WorkingFolder};
 use oneiric_engine::{EngineError, EngineHandle};
 use oneiric_git::Git;
-use oneiric_github::{Checks, GhCheck, Head, PrState, PullRequest, Repo, Review, SignIn};
+use oneiric_github::{
+    Checks, GhCheck, Head, MergeState, PrState, PullRequest, Repo, Review, SignIn,
+};
 use oneiric_protocol::github::{
-    WireChecks, WireGhCli, WireGhSignIn, WireGithub, WirePullRequest, WirePullRequestState,
-    WireReviewDecision, WireThreadPullRequest,
+    WireChecks, WireGhCli, WireGhSignIn, WireGithub, WireMergeState, WirePullRequest,
+    WirePullRequestState, WireReviewDecision, WireThreadPullRequest,
 };
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -45,13 +47,16 @@ use tokio::time::Instant;
 pub const PULL_REQUESTS_INTERVAL: Duration = Duration::from_secs(60);
 
 /// What the GitHub monitor runs: the user's `gh` (or a fake), how often,
-/// and the wall clock.
+/// the wall clock, and how others ask it for a round now. The git
+/// button's executor shares it, to run `gh` and ask for a round once a
+/// GitHub action ends (ADR 0019).
 #[derive(Clone)]
 pub struct GithubServices {
     pub gh: Arc<dyn oneiric_github::Gh>,
     pub interval: Duration,
     /// The wall clock, in milliseconds since the Unix epoch.
     pub now_ms: fn() -> u64,
+    pub refresh: GithubRefresh,
 }
 
 impl GithubServices {
@@ -61,7 +66,29 @@ impl GithubServices {
             gh: Arc::new(oneiric_github::UsersGh),
             interval: PULL_REQUESTS_INTERVAL,
             now_ms: system_now_ms,
+            refresh: GithubRefresh::default(),
         }
+    }
+}
+
+/// Asks the GitHub monitor for a round now. Clones ask the same monitor.
+#[derive(Clone, Default)]
+pub struct GithubRefresh(Arc<Wake>);
+
+#[derive(Default)]
+struct Wake {
+    /// Woken when someone starts watching or asks for a round.
+    notify: Notify,
+    /// A round was asked for.
+    asked: AtomicBool,
+}
+
+impl GithubRefresh {
+    /// Check `gh` and read the pull requests again now (once the round
+    /// running, if any, ends), if anyone watches.
+    pub fn ask(&self) {
+        self.0.asked.store(true, Ordering::SeqCst);
+        self.0.notify.notify_one();
     }
 }
 
@@ -82,6 +109,8 @@ pub(crate) struct GithubReport {
     pub cli: Option<GhCheck>,
     /// Each thread's pull request, with the branch it is for, by thread.
     pub pull_requests: BTreeMap<ThreadId, (Head, PullRequest)>,
+    /// Every thread whose branch goes to GitHub, pull request or not.
+    pub on_github: BTreeSet<ThreadId>,
     pub read_at_ms: Option<u64>,
     /// The last read failed, and why.
     pub problem: Option<String>,
@@ -97,10 +126,7 @@ pub(crate) struct GithubFeed {
 
 struct Shared {
     latest: watch::Sender<GithubReport>,
-    /// Woken when someone starts watching or asks for a round.
-    wake: Notify,
-    /// A client asked for a round now.
-    asked: AtomicBool,
+    refresh: GithubRefresh,
 }
 
 struct AbortOnDrop(JoinHandle<()>);
@@ -117,15 +143,14 @@ impl GithubFeed {
     /// the monitor keeps going for as long as any receiver lives.
     pub(crate) fn watch(&self) -> watch::Receiver<GithubReport> {
         let receiver = self.shared.latest.subscribe();
-        self.shared.wake.notify_one();
+        self.shared.refresh.0.notify.notify_one();
         receiver
     }
 
     /// Check `gh` and read the pull requests again now (once the round
     /// running, if any, ends), if anyone watches.
     pub(crate) fn refresh(&self) {
-        self.shared.asked.store(true, Ordering::SeqCst);
-        self.shared.wake.notify_one();
+        self.shared.refresh.ask();
     }
 }
 
@@ -134,8 +159,7 @@ impl GithubFeed {
 pub(crate) fn monitor(services: GithubServices, engine: EngineHandle) -> GithubFeed {
     let shared = Arc::new(Shared {
         latest: watch::channel(GithubReport::default()).0,
-        wake: Notify::new(),
-        asked: AtomicBool::new(false),
+        refresh: services.refresh.clone(),
     });
     let task = tokio::spawn(run(services, engine, Arc::clone(&shared)));
     GithubFeed {
@@ -146,19 +170,20 @@ pub(crate) fn monitor(services: GithubServices, engine: EngineHandle) -> GithubF
 
 async fn run(services: GithubServices, engine: EngineHandle, shared: Arc<Shared>) {
     let latest = &shared.latest;
+    let wake = &shared.refresh.0;
     let mut last_round: Option<Instant> = None;
     // `gh` is checked on the first round, and again after a failed read.
     let mut check_gh = true;
     loop {
         while latest.receiver_count() == 0 {
-            shared.wake.notified().await;
+            wake.notify.notified().await;
         }
-        let asked = shared.asked.swap(false, Ordering::SeqCst);
+        let asked = wake.asked.swap(false, Ordering::SeqCst);
         if !asked && let Some(last) = last_round {
             tokio::select! {
                 () = tokio::time::sleep_until(last + services.interval) => {}
                 // Asked for a round, or a new watcher: look again.
-                () = shared.wake.notified() => continue,
+                () = wake.notify.notified() => continue,
                 // Everyone left before it was due: wait for a watcher.
                 () = latest.closed() => continue,
             }
@@ -176,7 +201,8 @@ async fn run(services: GithubServices, engine: EngineHandle, shared: Arc<Shared>
         }
         if report.cli.as_ref().is_some_and(GhCheck::signed_in) {
             match read(&services, &engine).await {
-                Ok(found) => {
+                Ok((on_github, found)) => {
+                    report.on_github = on_github;
                     report.pull_requests = found;
                     report.read_at_ms = Some((services.now_ms)());
                     report.problem = None;
@@ -191,6 +217,7 @@ async fn run(services: GithubServices, engine: EngineHandle, shared: Arc<Shared>
         } else {
             // Nothing can be read: `cli` says why.
             report.pull_requests.clear();
+            report.on_github.clear();
             report.problem = None;
         }
         latest.send_if_modified(|current| {
@@ -212,17 +239,19 @@ impl From<EngineError> for Problem {
     }
 }
 
-/// Every shown thread's pull request: where each folder's branch is
-/// pushed, then one query (per [`oneiric_github::MAX_HEADS_PER_QUERY`]
-/// branches) for those on GitHub.
+/// Every thread whose branch goes to GitHub, and every shown thread's
+/// pull request: where each folder's branch is pushed, then one query
+/// (per [`oneiric_github::MAX_HEADS_PER_QUERY`] branches) for those on
+/// GitHub.
 async fn read(
     services: &GithubServices,
     engine: &EngineHandle,
-) -> Result<BTreeMap<ThreadId, (Head, PullRequest)>, Problem> {
+) -> Result<(BTreeSet<ThreadId>, BTreeMap<ThreadId, (Head, PullRequest)>), Problem> {
     let folders = engine.project_folders().await?;
     let heads = tokio::task::spawn_blocking(move || heads(&folders))
         .await
         .map_err(|err| Problem::Read(format!("reading the threads' branches failed: {err}")))?;
+    let on_github = heads.keys().copied().collect();
     let distinct: Vec<Head> = heads
         .values()
         .cloned()
@@ -230,7 +259,7 @@ async fn read(
         .into_iter()
         .collect();
     if distinct.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok((on_github, BTreeMap::new()));
     }
     let found = oneiric_github::pull_requests(services.gh.as_ref(), &distinct)
         .await
@@ -240,13 +269,14 @@ async fn read(
         .zip(found)
         .filter_map(|(head, pull)| Some((head, pull?)))
         .collect();
-    Ok(heads
+    let pulls = heads
         .into_iter()
         .filter_map(|(thread_id, head)| {
             let pull = by_head.get(&head)?.clone();
             Some((thread_id, (head, pull)))
         })
-        .collect())
+        .collect();
+    Ok((on_github, pulls))
 }
 
 /// The GitHub branch each thread's folder pushes to, if it has one.
@@ -283,7 +313,7 @@ fn heads(folders: &[(ThreadId, WorkingFolder)]) -> BTreeMap<ThreadId, Head> {
     heads
 }
 
-fn head_of(git: &Git, dir: &std::path::Path) -> Option<Head> {
+pub(crate) fn head_of(git: &Git, dir: &std::path::Path) -> Option<Head> {
     let target = match git.push_target(dir) {
         Ok(target) => target?,
         Err(err) => {
@@ -335,6 +365,11 @@ fn wire(report: &GithubReport) -> WireGithub {
                 pull_request: pull_request(head, pull),
             })
             .collect(),
+        on_github: report
+            .on_github
+            .iter()
+            .map(|thread_id| oneiric_protocol::ThreadId::new(thread_id.get()))
+            .collect(),
         read_at_ms: report.read_at_ms,
         stale: report.problem.is_some() && report.read_at_ms.is_some(),
         problem: report.problem.clone(),
@@ -364,6 +399,15 @@ fn pull_request(head: &Head, pull: &PullRequest) -> WirePullRequest {
         }),
         base_branch: pull.base_branch.clone(),
         head_branch: head.branch.clone(),
+        merge_state: pull.merge_state.map(|state| match state {
+            MergeState::Clean => WireMergeState::Clean,
+            MergeState::Unstable => WireMergeState::Unstable,
+            MergeState::Behind => WireMergeState::Behind,
+            MergeState::Blocked => WireMergeState::Blocked,
+            MergeState::Dirty => WireMergeState::Dirty,
+            MergeState::Draft => WireMergeState::Draft,
+            MergeState::Unknown => WireMergeState::Unknown,
+        }),
     }
 }
 
@@ -451,6 +495,7 @@ mod tests {
             review: Some(Review::Approved),
             checks: Some(Checks::Failing),
             base_branch: "main".into(),
+            merge_state: Some(MergeState::Blocked),
         };
         let report = GithubReport {
             checking: false,
@@ -463,11 +508,19 @@ mod tests {
                 },
             }),
             pull_requests: BTreeMap::from([(ThreadId::new(3), (head, pull))]),
+            on_github: BTreeSet::from([ThreadId::new(3), ThreadId::new(4)]),
             read_at_ms: Some(5),
             problem: Some("timed out".into()),
         };
         let wired = wire(&report);
         assert!(wired.stale, "read once, then failed");
+        assert_eq!(
+            wired.on_github,
+            [
+                oneiric_protocol::ThreadId::new(3),
+                oneiric_protocol::ThreadId::new(4)
+            ]
+        );
         assert_eq!(
             wired.pull_requests,
             [WireThreadPullRequest {
@@ -481,6 +534,7 @@ mod tests {
                     checks: Some(WireChecks::Failing),
                     base_branch: "main".into(),
                     head_branch: "eng-412".into(),
+                    merge_state: Some(WireMergeState::Blocked),
                 },
             }]
         );

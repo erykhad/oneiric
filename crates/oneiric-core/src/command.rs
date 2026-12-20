@@ -2,8 +2,8 @@
 //! [`crate::decide`] accepts or rejects.
 
 use crate::{
-    ApprovalDecision, ApprovalRequest, GitAction, GitStep, ProjectId, ThreadId, Timestamp,
-    TranscriptItem, TurnOutcome, TurnUsage,
+    ApprovalDecision, ApprovalRequest, GitAction, GitStep, ProjectId, PullRequestText, ThreadId,
+    Timestamp, TranscriptItem, TurnOutcome, TurnUsage,
 };
 
 /// A request to change state. Commands may be rejected.
@@ -51,13 +51,16 @@ pub enum Command {
     /// committing every change, with `message` or one a small model
     /// drafts, after moving the changes to a branch of the thread's own
     /// when `new_branch` (for a commit made from the default branch);
-    /// pushing; or pulling. One at a time, and only while no turn runs;
-    /// messages sent meanwhile wait in the queue.
+    /// pushing; pulling; or, on GitHub (ADR 0019), opening the branch's
+    /// pull request with `pull_request`, updating its branch or merging
+    /// it. One at a time, and only while no turn runs; messages sent
+    /// meanwhile wait in the queue.
     RunGitAction {
         thread_id: ThreadId,
         action: GitAction,
         message: Option<String>,
         new_branch: bool,
+        pull_request: Option<PullRequestText>,
     },
     /// A step of the thread's running git action is done: what
     /// [`crate::Effect::RunGitAction`] reports as it goes.

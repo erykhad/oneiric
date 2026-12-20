@@ -84,6 +84,13 @@ pub enum Update {
         thread_id: ThreadId,
         draft: Result<(String, String), String>,
     },
+    /// The pull request drafted for a thread
+    /// ([`CommandSender::draft_pull_request`]): its title, the branch it
+    /// would merge into and its description, or why there is none.
+    PullRequestDraft {
+        thread_id: ThreadId,
+        draft: Result<PullRequestDraft, String>,
+    },
     /// The daemon's settings, as they now are.
     Settings {
         settings: Settings,
@@ -181,6 +188,16 @@ enum Submission {
     },
     /// Ask for a commit message drafted for this thread's changes.
     DraftCommitMessage(ThreadId),
+    /// Ask for this thread's pull request's title and description.
+    DraftPullRequest(ThreadId),
+}
+
+/// A pull request's drafted text, as [`Update::PullRequestDraft`] brings it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestDraft {
+    pub title: String,
+    pub base: String,
+    pub body: String,
 }
 
 /// Whose request a reply answers: the workspace and the settings window
@@ -191,6 +208,8 @@ enum Origin {
     Setting(SubmissionId),
     /// A commit message drafted for this thread.
     Draft(ThreadId),
+    /// A pull request drafted for this thread.
+    PullRequestDraft(ThreadId),
 }
 
 impl Submission {
@@ -200,6 +219,7 @@ impl Submission {
             Submission::Command(id, _) => Some(Origin::Command(*id)),
             Submission::Setting(id, _) => Some(Origin::Setting(*id)),
             Submission::DraftCommitMessage(thread_id) => Some(Origin::Draft(*thread_id)),
+            Submission::DraftPullRequest(thread_id) => Some(Origin::PullRequestDraft(*thread_id)),
             Submission::CheckProviders
             | Submission::RefreshGitStatus
             | Submission::Follow(_)
@@ -219,6 +239,10 @@ impl Origin {
                 thread_id,
                 draft: Err(problem(&outcome)),
             },
+            Origin::PullRequestDraft(thread_id) => Update::PullRequestDraft {
+                thread_id,
+                draft: Err(problem(&outcome)),
+            },
         }
     }
 
@@ -231,6 +255,13 @@ impl Origin {
                     draft: Ok((subject, body)),
                 }
             }
+            (
+                Origin::PullRequestDraft(thread_id),
+                Reply::PullRequestDraft { title, base, body },
+            ) => Update::PullRequestDraft {
+                thread_id,
+                draft: Ok(PullRequestDraft { title, base, body }),
+            },
             (origin, reply) => origin.outcome(outcome(reply)),
         }
     }
@@ -290,6 +321,12 @@ impl CommandSender {
     /// as [`Update::CommitDraft`], or why there is none.
     pub fn draft_commit_message(&self, thread_id: ThreadId) {
         let _ = self.submit(Submission::DraftCommitMessage(thread_id));
+    }
+
+    /// Ask for the title and description of `thread_id`'s pull request;
+    /// it arrives as [`Update::PullRequestDraft`], or why there is none.
+    pub fn draft_pull_request(&self, thread_id: ThreadId) {
+        let _ = self.submit(Submission::DraftPullRequest(thread_id));
     }
 
     fn submit(&self, submission: Submission) -> Result<(), String> {
@@ -554,6 +591,11 @@ async fn serve(
                             .draft_commit_message(thread_id, Origin::Draft(thread_id))
                             .await
                     }
+                    Submission::DraftPullRequest(thread_id) => {
+                        client
+                            .draft_pull_request(thread_id, Origin::PullRequestDraft(thread_id))
+                            .await
+                    }
                     Submission::Command(id, command) => {
                         client.send_command(command, Origin::Command(id)).await
                     }
@@ -627,7 +669,9 @@ fn outcome(reply: Reply) -> CommandOutcome {
         Reply::Conflict => CommandOutcome::Rejected(SETTINGS_CHANGED.to_owned()),
         // Only a draft request gets this, and it is read as a draft
         // ([`Origin::reply`]) before it gets here.
-        Reply::CommitMessageDraft { .. } => CommandOutcome::Accepted,
+        Reply::CommitMessageDraft { .. } | Reply::PullRequestDraft { .. } => {
+            CommandOutcome::Accepted
+        }
     }
 }
 

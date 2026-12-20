@@ -235,7 +235,7 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Run `action` with git in the thread's working folder (ADR 0017):\ncommitting every change with `message`, or one a small model drafts\nwhen it is left out, after moving the changes to a new branch of the\nthread's own when `new_branch` (offered when committing on the\ndefault branch in the project's own folder); pushing; or pulling.\nRefused while a turn or another git action runs, or for a thread in\nno project. The row's `git` shows it running; each step and the\noutcome also show in the transcript's last turn.",
+            "description": "Run `action` with git in the thread's working folder (ADR 0017):\ncommitting every change with `message`, or one a small model drafts\nwhen it is left out, after moving the changes to a new branch of the\nthread's own when `new_branch` (offered when committing on the\ndefault branch in the project's own folder); pushing; pulling; or,\nthrough the user's `gh` (ADR 0019), opening the branch's pull\nrequest with `pull_request` (needed, with a title, by the actions\nthat open one), updating its branch on GitHub or merging it.\nRefused while a turn or another git action runs, or for a thread in\nno project. The row's `git` shows it running; each step and the\noutcome also show in the transcript's last turn.",
             "properties": {
               "action": {
                 "$ref": "#/$defs/WireGitAction"
@@ -248,6 +248,16 @@ expression: json_schema()
               },
               "new_branch": {
                 "type": "boolean"
+              },
+              "pull_request": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WirePullRequestText"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "thread_id": {
                 "$ref": "#/$defs/ThreadId"
@@ -594,6 +604,46 @@ expression: json_schema()
             "const": "pull",
             "description": "Fast-forward the branch to its upstream.",
             "type": "string"
+          },
+          {
+            "const": "open_pull_request",
+            "description": "Open the branch's pull request (the branch is pushed already),\nwith `pull_request`'s text.",
+            "type": "string"
+          },
+          {
+            "const": "push_and_open_pull_request",
+            "description": "Push the branch, then open its pull request.",
+            "type": "string"
+          },
+          {
+            "const": "commit_push_and_open_pull_request",
+            "description": "Commit every change, push the branch, then open its pull request.",
+            "type": "string"
+          },
+          {
+            "const": "update_branch",
+            "description": "Have GitHub rebase the pull request's branch onto its base, then\npull it here: nothing is force-pushed from here.",
+            "type": "string"
+          },
+          {
+            "const": "update_branch_by_merge",
+            "description": "Have GitHub merge the base into the pull request's branch, then\npull it here.",
+            "type": "string"
+          },
+          {
+            "const": "squash_and_merge",
+            "description": "Merge the pull request on GitHub as one squashed commit.",
+            "type": "string"
+          },
+          {
+            "const": "merge_commit",
+            "description": "Merge the pull request on GitHub with a merge commit.",
+            "type": "string"
+          },
+          {
+            "const": "rebase_and_merge",
+            "description": "Merge the pull request on GitHub by rebasing its commits.",
+            "type": "string"
           }
         ]
       },
@@ -611,6 +661,26 @@ expression: json_schema()
             "type": "string"
           }
         ]
+      },
+      "WirePullRequestText": {
+        "description": "What a pull request is opened with: its title and description (the\nuser's, maybe edited from `pull_request_draft`), and whether it opens\nas a draft.",
+        "properties": {
+          "body": {
+            "default": "",
+            "description": "Markdown; may be empty.",
+            "type": "string"
+          },
+          "draft": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "type": "object"
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -910,6 +980,29 @@ expression: json_schema()
           },
           "type": {
             "const": "draft_commit_message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "thread_id"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Draft the title and description of the pull request for thread\n`thread_id`'s branch (ADR 0019): its commits since it left the\nrepository's default branch and its changes, uncommitted ones\nincluded, written up by a small model through the user's own\n`claude`. Nothing changes. The reply is `pull_request_draft`,\n`rejected` (no such thread, a thread in no project, a branch with\nnothing of its own) or `failed` (git or `claude` could not make\none, in `reason`).",
+        "properties": {
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "draft_pull_request",
             "type": "string"
           }
         },
@@ -1820,6 +1913,46 @@ expression: json_schema()
             "const": "pull",
             "description": "Fast-forward the branch to its upstream.",
             "type": "string"
+          },
+          {
+            "const": "open_pull_request",
+            "description": "Open the branch's pull request (the branch is pushed already),\nwith `pull_request`'s text.",
+            "type": "string"
+          },
+          {
+            "const": "push_and_open_pull_request",
+            "description": "Push the branch, then open its pull request.",
+            "type": "string"
+          },
+          {
+            "const": "commit_push_and_open_pull_request",
+            "description": "Commit every change, push the branch, then open its pull request.",
+            "type": "string"
+          },
+          {
+            "const": "update_branch",
+            "description": "Have GitHub rebase the pull request's branch onto its base, then\npull it here: nothing is force-pushed from here.",
+            "type": "string"
+          },
+          {
+            "const": "update_branch_by_merge",
+            "description": "Have GitHub merge the base into the pull request's branch, then\npull it here.",
+            "type": "string"
+          },
+          {
+            "const": "squash_and_merge",
+            "description": "Merge the pull request on GitHub as one squashed commit.",
+            "type": "string"
+          },
+          {
+            "const": "merge_commit",
+            "description": "Merge the pull request on GitHub with a merge commit.",
+            "type": "string"
+          },
+          {
+            "const": "rebase_and_merge",
+            "description": "Merge the pull request on GitHub by rebasing its commits.",
+            "type": "string"
           }
         ]
       },
@@ -2040,6 +2173,98 @@ expression: json_schema()
               "commits"
             ],
             "type": "object"
+          },
+          {
+            "description": "Pull request `number` was opened, at `url`.",
+            "properties": {
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "step": {
+                "const": "pull_request_opened",
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "number",
+              "url"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The branch already had pull request `number` open, so none was\nopened.",
+            "properties": {
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "step": {
+                "const": "pull_request_found",
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "number",
+              "url"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "GitHub brought pull request `number`'s branch up to date.",
+            "properties": {
+              "method": {
+                "$ref": "#/$defs/WireUpdateMethod"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "step": {
+                "const": "branch_updated",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "number",
+              "method"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "GitHub merged pull request `number`.",
+            "properties": {
+              "method": {
+                "$ref": "#/$defs/WireMergeMethod"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "step": {
+                "const": "pull_request_merged",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "number",
+              "method"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -2061,6 +2286,13 @@ expression: json_schema()
           },
           "cli": {
             "$ref": "#/$defs/WireGhCli"
+          },
+          "on_github": {
+            "description": "Every thread whose branch goes to a repository on github.com (it\nis pushed there, or would be by its first push), with a pull\nrequest or not, as last read: where the git button offers to open\none (ADR 0019). Left out when none.",
+            "items": {
+              "$ref": "#/$defs/ThreadId"
+            },
+            "type": "array"
           },
           "problem": {
             "description": "Why the last read of the pull requests failed, for people.",
@@ -2115,6 +2347,55 @@ expression: json_schema()
           "host"
         ],
         "type": "object"
+      },
+      "WireMergeMethod": {
+        "description": "How GitHub merged a pull request.",
+        "enum": [
+          "squash",
+          "merge",
+          "rebase"
+        ],
+        "type": "string"
+      },
+      "WireMergeState": {
+        "description": "GitHub's `mergeStateStatus` for a pull request.",
+        "oneOf": [
+          {
+            "const": "clean",
+            "description": "Mergeable, with passing checks.",
+            "type": "string"
+          },
+          {
+            "const": "unstable",
+            "description": "Mergeable, though checks that are not required fail.",
+            "type": "string"
+          },
+          {
+            "const": "behind",
+            "description": "Its branch must be brought up to date with the base first.",
+            "type": "string"
+          },
+          {
+            "const": "blocked",
+            "description": "The base branch's rules block it: a review or check is missing.",
+            "type": "string"
+          },
+          {
+            "const": "dirty",
+            "description": "It conflicts with the base.",
+            "type": "string"
+          },
+          {
+            "const": "draft",
+            "description": "A draft, which cannot be merged.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "GitHub is still working it out.",
+            "type": "string"
+          }
+        ]
       },
       "WireMissing": {
         "description": "Why no program can be run.",
@@ -2366,6 +2647,17 @@ expression: json_schema()
           "head_branch": {
             "description": "Its branch, as named on GitHub.",
             "type": "string"
+          },
+          "merge_state": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireMergeState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether GitHub would merge it now, and if not, why; left out when\nGitHub did not say."
           },
           "number": {
             "format": "uint64",
@@ -3432,6 +3724,14 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireUpdateMethod": {
+        "description": "How GitHub brought a branch up to date with its base.",
+        "enum": [
+          "rebase",
+          "merge"
+        ],
+        "type": "string"
+      },
       "WireUpstream": {
         "description": "The branch a branch tracks, and how far apart they are.",
         "properties": {
@@ -4350,6 +4650,37 @@ expression: json_schema()
           "type",
           "request_id",
           "subject",
+          "body"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "A pull request drafted for a `draft_pull_request`: its title and\nits description (GitHub Markdown), for the user to edit before\nopening it.",
+        "properties": {
+          "base": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "const": "pull_request_draft",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "title",
+          "base",
           "body"
         ],
         "type": "object"

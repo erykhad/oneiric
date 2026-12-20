@@ -87,6 +87,13 @@ pub enum Reply {
     /// The commit message drafted for a `draft_commit_message`: its first
     /// line and its body (empty if it has none). Nothing was committed.
     CommitMessageDraft { subject: String, body: String },
+    /// The pull request drafted for a `draft_pull_request`: its title,
+    /// the branch it would merge into, and its description.
+    PullRequestDraft {
+        title: String,
+        base: String,
+        body: String,
+    },
 }
 
 /// What arrives on a connection.
@@ -225,6 +232,22 @@ impl<K> Client<K> {
         key: K,
     ) -> Result<(), ClientError> {
         self.request(key, |request_id| ClientMessage::DraftCommitMessage {
+            request_id,
+            thread_id,
+        })
+        .await
+    }
+
+    /// Ask for the title and description of thread `thread_id`'s pull
+    /// request. Its reply arrives as [`Incoming::Reply`] with `key`:
+    /// [`Reply::PullRequestDraft`], or why there is none
+    /// ([`Reply::Rejected`], [`Reply::Failed`]).
+    pub async fn draft_pull_request(
+        &mut self,
+        thread_id: ThreadId,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::DraftPullRequest {
             request_id,
             thread_id,
         })
@@ -389,6 +412,19 @@ impl<K> Client<K> {
                 request_id,
                 Reply::CommitMessageDraft {
                     subject: subject.clone(),
+                    body: body.clone(),
+                },
+            ),
+            ServerMessage::PullRequestDraft {
+                request_id,
+                ref title,
+                ref base,
+                ref body,
+            } => (
+                request_id,
+                Reply::PullRequestDraft {
+                    title: title.clone(),
+                    base: base.clone(),
                     body: body.clone(),
                 },
             ),

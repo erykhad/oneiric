@@ -1,14 +1,17 @@
 //! The selected thread's git button (ADR 0017): the branch row the
 //! Changes tab ends with, what a click sends, the "Commit straight to
-//! main?" question, and the message a commit can be given first.
+//! main?" question, the message a commit can be given first, and the
+//! title and description a pull request is opened with (ADR 0019; board
+//! 3's "New pull request", in a dialog until the Pull requests panel
+//! exists).
 
-use oneiric_protocol::git::WireGitStatus;
+use oneiric_protocol::git::{WireGitStatus, WirePullRequestText};
 use oneiric_protocol::{ThreadId, WireCommand};
 
 use super::WorkspaceModel;
 use super::submissions::Pending;
 use crate::view_model::SubmissionId;
-use crate::view_model::git_bar::{GitBar, GitChoice, git_bar, guards};
+use crate::view_model::git_bar::{GitBar, GitChoice, OnGithub, git_bar, guards};
 
 /// What a click on a git step leads to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +21,9 @@ pub enum GitClick {
     /// Ask the daemon to draft a message for this thread, for the message
     /// editor that just opened.
     Draft(ThreadId),
+    /// Ask the daemon to draft this thread's pull request, for the pull
+    /// request editor that just opened.
+    DraftPullRequest(ThreadId),
     /// Nothing to send now: a question or the editor opened, or nothing
     /// can run.
     Nothing,
@@ -55,6 +61,26 @@ pub struct CommitEditor {
     pub problem: Option<String>,
 }
 
+/// A pull request's title and description, written (or edited from a
+/// draft) before it is opened (board 3's "New pull request").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestEditor {
+    pub thread_id: ThreadId,
+    /// What opening it is the end of: open, push & open, or commit, push
+    /// & open.
+    pub choice: GitChoice,
+    /// Whether the changes move to a branch of the thread's own first.
+    pub new_branch: bool,
+    /// The drafted title once it came; `None` while it is drafted.
+    pub title: Option<String>,
+    /// The drafted description, once it came.
+    pub body: Option<String>,
+    /// The branch it would merge into, once the draft says.
+    pub base: Option<String>,
+    /// Why no draft came, if none did (the user writes one).
+    pub problem: Option<String>,
+}
+
 impl WorkspaceModel {
     /// The selected thread's git status, as last read.
     fn git_status(&self) -> Option<&WireGitStatus> {
@@ -73,7 +99,10 @@ impl WorkspaceModel {
             self.git_status(),
             &thread.status,
             thread.git.as_ref(),
-            self.pull_request(thread.id),
+            OnGithub {
+                ready: self.on_github(thread.id),
+                pull: self.pull_request(thread.id),
+            },
         )
     }
 
@@ -123,7 +152,19 @@ impl WorkspaceModel {
             });
             return GitClick::Draft(thread_id);
         }
-        self.send_git(thread_id, choice, None, new_branch)
+        if choice.opens_pull_request() {
+            self.pull_request_editor = Some(PullRequestEditor {
+                thread_id,
+                choice,
+                new_branch,
+                title: None,
+                body: None,
+                base: None,
+                problem: None,
+            });
+            return GitClick::DraftPullRequest(thread_id);
+        }
+        self.send_git(thread_id, choice, None, new_branch, None)
     }
 
     fn send_git(
@@ -132,12 +173,14 @@ impl WorkspaceModel {
         choice: GitChoice,
         message: Option<String>,
         new_branch: bool,
+        pull_request: Option<WirePullRequestText>,
     ) -> GitClick {
         let command = WireCommand::RunGitAction {
             thread_id,
             action: choice.action(),
             message,
             new_branch,
+            pull_request,
         };
         match self.submit(Pending::Git, command) {
             Some((id, command)) => GitClick::Send(id, command),
@@ -192,11 +235,76 @@ impl WorkspaceModel {
             GitChoice::CommitWithMessage,
             Some(message.trim().to_owned()),
             editor.new_branch,
+            None,
         )
     }
 
     pub fn cancel_commit_message(&mut self) {
         self.commit_editor = None;
+    }
+
+    /// The pull request editor, while it is open.
+    pub fn pull_request_editor(&self) -> Option<&PullRequestEditor> {
+        self.pull_request_editor.as_ref()
+    }
+
+    /// The daemon drafted `title` and `body` for `thread_id`'s pull
+    /// request into `base`: the editor starts from it, if it is still open
+    /// for that thread.
+    pub fn pull_request_drafted(
+        &mut self,
+        thread_id: ThreadId,
+        title: &str,
+        base: &str,
+        body: &str,
+    ) {
+        if let Some(editor) = self.open_pull_request_editor(thread_id) {
+            editor.title = Some(title.to_owned());
+            editor.body = Some(body.to_owned());
+            editor.base = Some(base.to_owned());
+        }
+    }
+
+    /// No draft came for `thread_id`, for `reason`: the user writes one.
+    pub fn pull_request_draft_failed(&mut self, thread_id: ThreadId, reason: &str) {
+        if let Some(editor) = self.open_pull_request_editor(thread_id) {
+            editor.title = Some(String::new());
+            editor.body = Some(String::new());
+            editor.problem = Some(reason.to_owned());
+        }
+    }
+
+    fn open_pull_request_editor(&mut self, thread_id: ThreadId) -> Option<&mut PullRequestEditor> {
+        self.pull_request_editor
+            .as_mut()
+            .filter(|editor| editor.thread_id == thread_id)
+    }
+
+    /// Open the pull request with `title` and `body` (the editor's text),
+    /// as a draft when `draft`. Nothing is sent without a title; the
+    /// editor stays open.
+    pub fn submit_pull_request(&mut self, title: &str, body: &str, draft: bool) -> GitClick {
+        if title.trim().is_empty() {
+            return GitClick::Nothing;
+        }
+        let Some(editor) = self.pull_request_editor.take() else {
+            return GitClick::Nothing;
+        };
+        self.send_git(
+            editor.thread_id,
+            editor.choice,
+            None,
+            editor.new_branch,
+            Some(WirePullRequestText {
+                title: title.trim().to_owned(),
+                body: body.trim().to_owned(),
+                draft,
+            }),
+        )
+    }
+
+    pub fn cancel_pull_request(&mut self) {
+        self.pull_request_editor = None;
     }
 }
 
@@ -235,6 +343,81 @@ mod tests {
         model
     }
 
+    /// The pull request is opened from its editor, with the drafted text
+    /// the user kept or wrote; a commit from the default branch asks
+    /// first, as any commit does.
+    #[test]
+    fn opening_a_pull_request_writes_its_text_first() {
+        let mut model = on_branch("eng-412");
+        let thread = ThreadId::new(4);
+        assert_eq!(
+            model.click_git(GitChoice::CommitPushAndOpenPullRequest),
+            GitClick::DraftPullRequest(thread)
+        );
+        model.pull_request_drafted(thread, "Rate-limit exports", "main", "## Summary");
+        let editor = model.pull_request_editor().unwrap();
+        assert_eq!(editor.title.as_deref(), Some("Rate-limit exports"));
+        assert_eq!(editor.base.as_deref(), Some("main"));
+        assert_eq!(
+            model.submit_pull_request("  ", "body", false),
+            GitClick::Nothing,
+            "a title is needed"
+        );
+        assert_eq!(
+            sent(model.submit_pull_request(" Rate-limit exports ", "## Summary\n", true)),
+            WireCommand::RunGitAction {
+                thread_id: thread,
+                action: WireGitAction::CommitPushAndOpenPullRequest,
+                message: None,
+                new_branch: false,
+                pull_request: Some(WirePullRequestText {
+                    title: "Rate-limit exports".into(),
+                    body: "## Summary".into(),
+                    draft: true,
+                }),
+            }
+        );
+        assert_eq!(model.pull_request_editor(), None);
+
+        let mut main = on_branch("main");
+        assert_eq!(
+            main.click_git(GitChoice::CommitPushAndOpenPullRequest),
+            GitClick::Nothing
+        );
+        assert_eq!(
+            main.answer_git_guard(GuardAnswer::NewBranch),
+            GitClick::DraftPullRequest(thread)
+        );
+        main.pull_request_draft_failed(thread, "claude is not signed in");
+        let editor = main.pull_request_editor().unwrap();
+        assert!(editor.new_branch);
+        assert_eq!(editor.problem.as_deref(), Some("claude is not signed in"));
+        main.cancel_pull_request();
+        assert_eq!(main.pull_request_editor(), None);
+    }
+
+    /// Updating and merging send at once; they need no text.
+    #[test]
+    fn updating_and_merging_send_at_once() {
+        let mut model = on_branch("eng-412");
+        for (choice, action) in [
+            (GitChoice::UpdateBranch, WireGitAction::UpdateBranch),
+            (
+                GitChoice::UpdateBranchByMerge,
+                WireGitAction::UpdateBranchByMerge,
+            ),
+            (GitChoice::SquashAndMerge, WireGitAction::SquashAndMerge),
+        ] {
+            let command = sent(model.click_git(choice));
+            assert!(
+                matches!(command, WireCommand::RunGitAction { action: a, pull_request: None, .. } if a == action),
+                "{command:?}"
+            );
+            // The next waits for the outcome of this one.
+            model = on_branch("eng-412");
+        }
+    }
+
     fn sent(click: GitClick) -> WireCommand {
         match click {
             GitClick::Send(_, command) => command,
@@ -254,6 +437,7 @@ mod tests {
                 action: WireGitAction::CommitAndPush,
                 message: None,
                 new_branch: false,
+                pull_request: None,
             }
         );
     }
@@ -318,6 +502,7 @@ mod tests {
                 action: WireGitAction::Commit,
                 message: Some("Add y".into()),
                 new_branch: false,
+                pull_request: None,
             }
         );
         assert_eq!(model.commit_editor(), None);

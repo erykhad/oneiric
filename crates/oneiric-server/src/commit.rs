@@ -1,15 +1,17 @@
-//! Drafting a commit message for a thread (ADR 0016): a query, answered
-//! to the one connection that asked, never an event. The thread's working
-//! folder comes from the engine's projection; what a commit there would
-//! hold from the user's `git` (`oneiric-git`); the message from a small
-//! model through the user's own `claude` (`oneiric-provider-claude`).
+//! Drafting a commit message for a thread (ADR 0016), or its branch's
+//! pull request (ADR 0019): a query, answered to the one connection that
+//! asked, never an event. The thread's working folder comes from the
+//! engine's projection; what a commit there would hold, or what the
+//! branch holds against the default branch, from the user's `git`
+//! (`oneiric-git`); the text from a small model through the user's own
+//! `claude` (`oneiric-provider-claude`).
 
 use std::path::PathBuf;
 
 use oneiric_core::WorkingFolder;
 use oneiric_git::Git;
 use oneiric_protocol::ServerMessage;
-use oneiric_provider_claude::{ChangesToDescribe, CommitDrafter, CommitMessage};
+use oneiric_provider_claude::{BranchToDescribe, ChangesToDescribe, CommitDrafter, CommitMessage};
 
 /// How much of the diff the model is shown: about 25,000 tokens, a
 /// fraction of a cent on the small model. The summary of changed files is
@@ -25,22 +27,26 @@ pub(crate) enum NoDraft {
     Failed(String),
 }
 
+/// The folder of the thread asked about (`None`: there is no such
+/// thread), if it can be in a repository.
+fn repository_dir(folder: Option<WorkingFolder>) -> Result<PathBuf, NoDraft> {
+    match folder {
+        None => Err(NoDraft::Rejected("There is no such thread.".into())),
+        Some(WorkingFolder::Home) => Err(NoDraft::Rejected(
+            "A thread in no project has no repository to commit to.".into(),
+        )),
+        Some(WorkingFolder::Project(root)) => Ok(PathBuf::from(root.as_str())),
+        Some(WorkingFolder::Worktree(path)) => Ok(PathBuf::from(path)),
+    }
+}
+
 /// Draft a commit message for what has changed in `folder`, the working
 /// folder of the thread asked about (`None`: there is no such thread).
 pub(crate) async fn draft(
     drafter: &dyn CommitDrafter,
     folder: Option<WorkingFolder>,
 ) -> Result<CommitMessage, NoDraft> {
-    let dir = match folder {
-        None => return Err(NoDraft::Rejected("There is no such thread.".into())),
-        Some(WorkingFolder::Home) => {
-            return Err(NoDraft::Rejected(
-                "A thread in no project has no repository to commit to.".into(),
-            ));
-        }
-        Some(WorkingFolder::Project(root)) => PathBuf::from(root.as_str()),
-        Some(WorkingFolder::Worktree(path)) => PathBuf::from(path),
-    };
+    let dir = repository_dir(folder)?;
     let read_in = dir.clone();
     // Git blocks until it exits.
     let changes =
@@ -64,6 +70,69 @@ pub(crate) async fn draft(
         .map_err(|err| NoDraft::Failed(err.to_string()))
 }
 
+/// A pull request drafted for the branch checked out in `folder`, the
+/// working folder of the thread asked about: its title (`subject`) and
+/// description (`body`), with the branch it would merge into (the
+/// repository's default branch).
+pub(crate) async fn draft_pull_request(
+    drafter: &dyn CommitDrafter,
+    folder: Option<WorkingFolder>,
+) -> Result<(String, CommitMessage), NoDraft> {
+    let dir = repository_dir(folder)?;
+    let read_in = dir.clone();
+    let branch = tokio::task::spawn_blocking(move || {
+        let git = Git::find()?;
+        let Some(base) = git.default_branch(&read_in) else {
+            return Ok(None);
+        };
+        git.branch_to_describe(&read_in, &base, DIFF_LIMIT)
+            .map(Some)
+    })
+    .await
+    .map_err(|err| NoDraft::Failed(format!("reading the branch did not finish: {err}")))?
+    .map_err(|err| NoDraft::Failed(err.to_string()))?
+    .ok_or_else(|| {
+        NoDraft::Rejected("This repository has no default branch to open it against.".into())
+    })?;
+    if branch.is_empty() {
+        return Err(NoDraft::Rejected(format!(
+            "This branch has nothing that {} does not.",
+            branch.base
+        )));
+    }
+    let base = branch.base.clone();
+    let branch = BranchToDescribe {
+        base: branch.base,
+        commits: branch.commits,
+        stat: branch.stat,
+        diff: branch.diff,
+        truncated: branch.truncated,
+        untracked: branch.untracked,
+    };
+    let drafted = drafter
+        .draft_pull_request(dir, branch)
+        .await
+        .map_err(|err| NoDraft::Failed(err.to_string()))?;
+    Ok((base, drafted))
+}
+
+/// The reply to `draft_pull_request` `request_id`.
+pub(crate) fn pull_request_reply(
+    request_id: u64,
+    drafted: Result<(String, CommitMessage), NoDraft>,
+) -> ServerMessage {
+    match drafted {
+        Ok((base, text)) => ServerMessage::PullRequestDraft {
+            request_id,
+            title: text.subject,
+            base,
+            body: text.body,
+        },
+        Err(NoDraft::Rejected(reason)) => ServerMessage::Rejected { request_id, reason },
+        Err(NoDraft::Failed(reason)) => ServerMessage::Failed { request_id, reason },
+    }
+}
+
 /// The reply to request `request_id`.
 pub(crate) fn reply(request_id: u64, drafted: Result<CommitMessage, NoDraft>) -> ServerMessage {
     match drafted {
@@ -81,6 +150,8 @@ pub(crate) fn reply(request_id: u64, drafted: Result<CommitMessage, NoDraft>) ->
 mod tests {
     use oneiric_provider_claude::{DraftError, Drafting};
 
+    use super::BranchToDescribe;
+
     use super::*;
 
     /// A drafter that must not be reached.
@@ -90,6 +161,10 @@ mod tests {
         fn draft(&self, _: PathBuf, _: ChangesToDescribe) -> Drafting {
             panic!("no draft should be asked for")
         }
+
+        fn draft_pull_request(&self, _: PathBuf, _: BranchToDescribe) -> Drafting {
+            panic!("no draft should be asked for")
+        }
     }
 
     /// A drafter that fails as a signed-out `claude` does.
@@ -97,6 +172,10 @@ mod tests {
 
     impl CommitDrafter for SignedOut {
         fn draft(&self, _: PathBuf, _: ChangesToDescribe) -> Drafting {
+            Box::pin(async { Err(DraftError::NotLoggedIn("Not logged in".into())) })
+        }
+
+        fn draft_pull_request(&self, _: PathBuf, _: BranchToDescribe) -> Drafting {
             Box::pin(async { Err(DraftError::NotLoggedIn("Not logged in".into())) })
         }
     }
@@ -110,6 +189,58 @@ mod tests {
         assert!(matches!(
             draft(&Unreached, Some(WorkingFolder::Home)).await,
             Err(NoDraft::Rejected(reason)) if reason.contains("no project")
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_draft_needs_a_branch_with_something_of_its_own() {
+        assert_eq!(
+            draft_pull_request(&Unreached, None).await,
+            Err(NoDraft::Rejected("There is no such thread.".into()))
+        );
+        let repo = tempfile::tempdir().unwrap();
+        let git = oneiric_process::resolve_program("git").unwrap();
+        let run = |args: &[&str]| {
+            let ran = oneiric_process::Spawn::background(&git)
+                .current_dir(repo.path())
+                .args(args.iter().copied())
+                .run()
+                .unwrap();
+            assert!(ran.success(), "{ran:?}");
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "t@example.com"]);
+        run(&["config", "user.name", "T"]);
+        std::fs::write(repo.path().join("a.txt"), "a").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "first"]);
+        run(&["switch", "-q", "-c", "eng-1"]);
+        let folder = WorkingFolder::Worktree(repo.path().to_str().unwrap().to_owned());
+        assert_eq!(
+            draft_pull_request(&Unreached, Some(folder.clone())).await,
+            Err(NoDraft::Rejected(
+                "This branch has nothing that main does not.".into()
+            ))
+        );
+        std::fs::write(repo.path().join("b.txt"), "b").unwrap();
+        let drafted = draft_pull_request(&SignedOut, Some(folder)).await;
+        assert!(
+            matches!(&drafted, Err(NoDraft::Failed(reason)) if reason.contains("not signed in")),
+            "{drafted:?}"
+        );
+        assert!(matches!(
+            pull_request_reply(
+                2,
+                Ok((
+                    "main".into(),
+                    CommitMessage {
+                        subject: "T".into(),
+                        body: "B".into()
+                    }
+                ))
+            ),
+            ServerMessage::PullRequestDraft { request_id: 2, ref title, ref base, ref body }
+                if title == "T" && base == "main" && body == "B"
         ));
     }
 

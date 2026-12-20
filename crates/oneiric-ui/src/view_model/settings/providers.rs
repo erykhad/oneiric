@@ -395,6 +395,7 @@ mod tests {
             checked_at_ms: Some(1),
             cli,
             pull_requests: Vec::new(),
+            on_github: Vec::new(),
             read_at_ms: None,
             stale: false,
             problem: None,

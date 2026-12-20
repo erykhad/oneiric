@@ -44,7 +44,7 @@ use oneiric_protocol::{
     WireWorktreeStatus,
 };
 
-pub use self::git::{CommitEditor, GitClick, GitGuard, GuardAnswer};
+pub use self::git::{CommitEditor, GitClick, GitGuard, GuardAnswer, PullRequestEditor};
 use self::submissions::{Pending, Submissions};
 use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
 use super::cards::PendingAsk;
@@ -444,6 +444,9 @@ pub struct WorkspaceModel {
     /// Each thread's pull request, as the daemon last read it through the
     /// user's `gh` (ADR 0018).
     pull_requests: HashMap<ThreadId, WirePullRequest>,
+    /// Threads whose branch goes to GitHub, while `gh` is signed in: the
+    /// git button offers to open, update and merge their pull requests.
+    on_github: HashSet<ThreadId>,
     /// `providers.claude.autoResume` as the daemon last sent it, for what
     /// following the setting means.
     auto_resume_setting: Option<bool>,
@@ -460,6 +463,8 @@ pub struct WorkspaceModel {
     git_guard: Option<GitGuard>,
     /// The commit message being written, while it is.
     commit_editor: Option<CommitEditor>,
+    /// The pull request editor, while it is open.
+    pull_request_editor: Option<PullRequestEditor>,
     /// The subagent the daemon was last asked to follow.
     subagent_followed: Option<(ThreadId, String)>,
 }
@@ -489,6 +494,7 @@ impl Default for WorkspaceModel {
             machine: None,
             usage: None,
             pull_requests: HashMap::new(),
+            on_github: HashSet::new(),
             auto_resume_setting: None,
             now_ms: 0,
             transcript: TranscriptModel::default(),
@@ -496,6 +502,7 @@ impl Default for WorkspaceModel {
             changes: ChangesModel::default(),
             git_guard: None,
             commit_editor: None,
+            pull_request_editor: None,
             subagent_followed: None,
         }
     }
@@ -631,6 +638,7 @@ impl WorkspaceModel {
     pub fn set_status(&mut self, status: ConnectionStatus) {
         if status != ConnectionStatus::Connected {
             self.usage = None;
+            self.on_github.clear();
             if !self.pull_requests.is_empty() {
                 self.pull_requests.clear();
                 self.rebuild();
@@ -1562,7 +1570,24 @@ impl WorkspaceModel {
             .iter()
             .map(|pull| (pull.thread_id, pull.pull_request.clone()))
             .collect();
+        let signed_in = matches!(
+            github.cli,
+            oneiric_protocol::github::WireGhCli::Found {
+                sign_in: oneiric_protocol::github::WireGhSignIn::SignedIn { .. },
+                ..
+            }
+        );
+        self.on_github = if signed_in {
+            github.on_github.iter().copied().collect()
+        } else {
+            HashSet::new()
+        };
         self.rebuild();
+    }
+
+    /// Whether thread `id`'s branch goes to GitHub and `gh` is signed in.
+    pub fn on_github(&self, id: ThreadId) -> bool {
+        self.on_github.contains(&id)
     }
 
     /// Thread `id`'s pull request, as the daemon last read it.
@@ -3010,6 +3035,7 @@ mod tests {
                 thread_id: ThreadId::new(1),
                 pull_request: pull,
             }],
+            on_github: Vec::new(),
             read_at_ms: Some(0),
             stale: false,
             problem: None,
@@ -3017,6 +3043,36 @@ mod tests {
     }
 
     /// The canvas's sidebar: an idle thread's meta is its pull request.
+    /// The git button offers GitHub's steps only for a branch on GitHub
+    /// while `gh` is signed in, and forgets them when the connection goes.
+    #[test]
+    fn a_branch_is_on_github_only_while_gh_is_signed_in() {
+        use oneiric_protocol::github::{WireGhCli, WireGhSignIn};
+        let mut model = WorkspaceModel::fixture(2);
+        model.set_status(ConnectionStatus::Connected);
+        let mut github = github_with(crate::view_model::pull_request::fixture(
+            9,
+            oneiric_protocol::github::WirePullRequestState::Open,
+            None,
+            None,
+        ));
+        github.on_github = vec![ThreadId::new(1)];
+        model.set_github(&github);
+        assert!(!model.on_github(ThreadId::new(1)), "gh not checked yet");
+        github.cli = WireGhCli::Found {
+            path: "gh".into(),
+            version: None,
+            sign_in: WireGhSignIn::SignedIn {
+                login: "octocat".into(),
+            },
+        };
+        model.set_github(&github);
+        assert!(model.on_github(ThreadId::new(1)));
+        assert!(!model.on_github(ThreadId::new(2)));
+        model.set_status(ConnectionStatus::Disconnected("gone".into()));
+        assert!(!model.on_github(ThreadId::new(1)));
+    }
+
     #[test]
     fn an_idle_threads_row_shows_its_pull_request() {
         use oneiric_protocol::github::{WireChecks, WirePullRequestState};

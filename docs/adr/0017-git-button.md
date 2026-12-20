@@ -80,3 +80,6 @@ Decided with the user before this slice (2026-12-20):
 - Not yet: staging part of the changes, the canvas's GitHub states
   (pull requests, "Update branch", merging), a branch name drafted from
   the thread, and listing a thread's commits.
+
+GitHub's steps (opening, updating and merging a pull request) and board
+2's labels for them: ADR 0019.

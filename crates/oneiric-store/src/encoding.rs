@@ -14,8 +14,8 @@
 //! restores the snapshot instead of migrating down).
 
 use oneiric_core::{
-    AlwaysAllow, ApprovalRequest, Effect, Event, PermissionMode, ProjectId, ProjectRoot, ThreadId,
-    Timestamp, TurnOutcome, TurnUsage, WorkingFolder,
+    AlwaysAllow, ApprovalRequest, Effect, Event, PermissionMode, ProjectId, ProjectRoot,
+    PullRequestText, ThreadId, Timestamp, TurnOutcome, TurnUsage, WorkingFolder,
 };
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +26,7 @@ mod transcript;
 use approval::{
     StoredAlways, StoredApprovalOutcome, StoredDecision, StoredPermissionMode, StoredRequestKind,
 };
-use git::{StoredGitAction, StoredGitStep};
+use git::{StoredGitAction, StoredGitStep, StoredPullRequestText};
 use transcript::StoredItem;
 
 /// An event as stored in the `payload` column.
@@ -918,6 +918,9 @@ enum StoredEffect {
         message: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         new_branch: Option<String>,
+        /// Schema 16: the pull request an action opens.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pull_request: Option<StoredPullRequestText>,
     },
 }
 
@@ -1008,6 +1011,7 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             action,
             message,
             new_branch,
+            pull_request,
         } => StoredEffect::RunGitAction {
             thread_id: thread_id.get(),
             project_root: stored_root(folder),
@@ -1015,6 +1019,7 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             action: (*action).into(),
             message: message.clone(),
             new_branch: new_branch.clone(),
+            pull_request: pull_request.as_ref().map(StoredPullRequestText::from),
         },
     };
     serde_json::to_string(&stored)
@@ -1108,12 +1113,14 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             action,
             message,
             new_branch,
+            pull_request,
         } => Effect::RunGitAction {
             thread_id: ThreadId::new(thread_id),
             folder: folder_of(project_root, worktree),
             action: action.into(),
             message,
             new_branch,
+            pull_request: pull_request.map(PullRequestText::from),
         },
     })
 }
@@ -1148,8 +1155,9 @@ mod tests {
     use super::*;
     use oneiric_core::{
         AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, FileChange, GitAction, GitStep,
-        ItemKind, PermissionMode, Question, QuestionOption, RequestKind, TaskEnded, TaskStarted,
-        TaskStatus, ToolCall, ToolKind, ToolStatus, TranscriptItem,
+        ItemKind, MergeMethod, PermissionMode, PullRequestText, Question, QuestionOption,
+        RequestKind, TaskEnded, TaskStarted, TaskStatus, ToolCall, ToolKind, ToolStatus,
+        TranscriptItem, UpdateMethod,
     };
 
     /// Every event variant and exactly the JSON it is stored as. A failure
@@ -1863,6 +1871,155 @@ mod tests {
                 },
                 r#"{"type":"git_action_ended","thread_id":3,"turn":2,"failure":"rejected"}"#,
             ),
+            (
+                Event::GitActionStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    action: GitAction::OpenPullRequest,
+                    started_at: Timestamp::from_millis(1_700_000_000_000),
+                },
+                r#"{"type":"git_action_started","thread_id":3,"turn":2,"action":"open_pull_request","started_at":1700000000000}"#,
+            ),
+            (
+                Event::GitActionStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    action: GitAction::PushAndOpenPullRequest,
+                    started_at: Timestamp::from_millis(1_700_000_000_000),
+                },
+                r#"{"type":"git_action_started","thread_id":3,"turn":2,"action":"push_and_open_pull_request","started_at":1700000000000}"#,
+            ),
+            (
+                Event::GitActionStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    action: GitAction::CommitPushAndOpenPullRequest,
+                    started_at: Timestamp::from_millis(1_700_000_000_000),
+                },
+                r#"{"type":"git_action_started","thread_id":3,"turn":2,"action":"commit_push_and_open_pull_request","started_at":1700000000000}"#,
+            ),
+            (
+                Event::GitActionStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    action: GitAction::UpdateBranch(UpdateMethod::Rebase),
+                    started_at: Timestamp::from_millis(1_700_000_000_000),
+                },
+                r#"{"type":"git_action_started","thread_id":3,"turn":2,"action":"update_branch_rebase","started_at":1700000000000}"#,
+            ),
+            (
+                Event::GitActionStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    action: GitAction::UpdateBranch(UpdateMethod::Merge),
+                    started_at: Timestamp::from_millis(1_700_000_000_000),
+                },
+                r#"{"type":"git_action_started","thread_id":3,"turn":2,"action":"update_branch_merge","started_at":1700000000000}"#,
+            ),
+            (
+                Event::GitActionStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    action: GitAction::MergePullRequest(MergeMethod::Squash),
+                    started_at: Timestamp::from_millis(1_700_000_000_000),
+                },
+                r#"{"type":"git_action_started","thread_id":3,"turn":2,"action":"merge_squash","started_at":1700000000000}"#,
+            ),
+            (
+                Event::GitActionStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    action: GitAction::MergePullRequest(MergeMethod::Merge),
+                    started_at: Timestamp::from_millis(1_700_000_000_000),
+                },
+                r#"{"type":"git_action_started","thread_id":3,"turn":2,"action":"merge_commit","started_at":1700000000000}"#,
+            ),
+            (
+                Event::GitActionStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    action: GitAction::MergePullRequest(MergeMethod::Rebase),
+                    started_at: Timestamp::from_millis(1_700_000_000_000),
+                },
+                r#"{"type":"git_action_started","thread_id":3,"turn":2,"action":"merge_rebase","started_at":1700000000000}"#,
+            ),
+            (
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    step: GitStep::PullRequestOpened {
+                        number: 131,
+                        url: "https://github.com/o/n/pull/131".into(),
+                    },
+                },
+                r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"pull_request_opened","number":131,"url":"https://github.com/o/n/pull/131"}}"#,
+            ),
+            (
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    step: GitStep::PullRequestFound {
+                        number: 131,
+                        url: "https://github.com/o/n/pull/131".into(),
+                    },
+                },
+                r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"pull_request_found","number":131,"url":"https://github.com/o/n/pull/131"}}"#,
+            ),
+            (
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    step: GitStep::BranchUpdated {
+                        number: 131,
+                        method: UpdateMethod::Rebase,
+                    },
+                },
+                r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"branch_updated","number":131,"method":"rebase"}}"#,
+            ),
+            (
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    step: GitStep::BranchUpdated {
+                        number: 131,
+                        method: UpdateMethod::Merge,
+                    },
+                },
+                r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"branch_updated","number":131,"method":"merge"}}"#,
+            ),
+            (
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    step: GitStep::PullRequestMerged {
+                        number: 131,
+                        method: MergeMethod::Squash,
+                    },
+                },
+                r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"pull_request_merged","number":131,"method":"squash"}}"#,
+            ),
+            (
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    step: GitStep::PullRequestMerged {
+                        number: 131,
+                        method: MergeMethod::Merge,
+                    },
+                },
+                r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"pull_request_merged","number":131,"method":"merge"}}"#,
+            ),
+            (
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    step: GitStep::PullRequestMerged {
+                        number: 131,
+                        method: MergeMethod::Rebase,
+                    },
+                },
+                r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"pull_request_merged","number":131,"method":"rebase"}}"#,
+            ),
         ]
     }
 
@@ -1917,7 +2074,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 66);
+        assert_eq!(pinned().len(), 81);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as
@@ -2159,6 +2316,7 @@ mod tests {
                     action: GitAction::Commit,
                     message: Some("Fix it".into()),
                     new_branch: Some("oneiric/thread-3".into()),
+                    pull_request: None,
                 },
                 r#"{"type":"run_git_action","thread_id":3,"project_root":"C:\\work\\app","action":"commit","message":"Fix it","new_branch":"oneiric/thread-3"}"#,
             ),
@@ -2169,8 +2327,39 @@ mod tests {
                     action: GitAction::Pull,
                     message: None,
                     new_branch: None,
+                    pull_request: None,
                 },
                 r#"{"type":"run_git_action","thread_id":3,"worktree":"C:\\wt\\app\\thread-3","action":"pull"}"#,
+            ),
+            (
+                Effect::RunGitAction {
+                    thread_id: ThreadId::new(3),
+                    folder: WorkingFolder::Worktree("C:\\wt\\app\\thread-3".into()),
+                    action: GitAction::CommitPushAndOpenPullRequest,
+                    message: None,
+                    new_branch: None,
+                    pull_request: Some(PullRequestText {
+                        title: "Rate-limit exports".into(),
+                        body: "Summary\n\nWhy.".into(),
+                        draft: true,
+                    }),
+                },
+                r#"{"type":"run_git_action","thread_id":3,"worktree":"C:\\wt\\app\\thread-3","action":"commit_push_and_open_pull_request","pull_request":{"title":"Rate-limit exports","body":"Summary\n\nWhy.","draft":true}}"#,
+            ),
+            (
+                Effect::RunGitAction {
+                    thread_id: ThreadId::new(3),
+                    folder: WorkingFolder::Worktree("C:\\wt\\app\\thread-3".into()),
+                    action: GitAction::OpenPullRequest,
+                    message: None,
+                    new_branch: None,
+                    pull_request: Some(PullRequestText {
+                        title: "T".into(),
+                        body: String::new(),
+                        draft: false,
+                    }),
+                },
+                r#"{"type":"run_git_action","thread_id":3,"worktree":"C:\\wt\\app\\thread-3","action":"open_pull_request","pull_request":{"title":"T","body":"","draft":false}}"#,
             ),
         ];
         for (effect, json) in pinned {

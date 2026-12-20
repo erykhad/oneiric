@@ -28,16 +28,16 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-protocol` | Wire messages, `PROTOCOL_VERSION`, JSON Schema | Contain behaviour or depend on the domain (`oneiric-core`) |
 | `oneiric-store` | The SQLite event log and its outbox, their on-disk formats (pinned by tests) and every SQL statement, including snapshot and restore under the database lock | Know about the network or updates |
 | `oneiric-engine` | The orchestrator thread; command ordering; publishing; the effect worker and the `Executor` interface real executors implement; each client's resume stream (where it starts, what it missed, live changes); threads' transcripts, a page of turns at a time and each change as it is committed; threads' tasks and subagents' conversations | Open sockets, depend on UI |
-| `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the Claude provider's executor (`ClaudeExecutor`: runs `Effect::RunTurn` and `Effect::ResumeTurn` on a thread's `claude`, the one mapping between adapter events and commands); the daemon's executor (`DaemonExecutor`: making and removing threads' worktrees through `oneiric-git`, git actions, the rest on `ClaudeExecutor`); drafting a thread's commit message (a query: its working folder from the engine, its changes through `oneiric-git`, the message from the adapter's `CommitDrafter`; ADR 0016); reading the followed thread's git status for each connection (`git_status`); the daemon-wide GitHub monitor (`github`: every shown thread's pull request in one query through `oneiric-github`, while clients watch; ADR 0018); the `oneiricd` binary and its graceful shutdown; `TestDaemon` (optionally on a fake `claude`) behind `test-support` | Decide anything itself |
+| `oneiric-server` | WebSocket protocol and handshake, the one mapping between domain and wire types; the Claude provider's executor (`ClaudeExecutor`: runs `Effect::RunTurn` and `Effect::ResumeTurn` on a thread's `claude`, the one mapping between adapter events and commands); the daemon's executor (`DaemonExecutor`: making and removing threads' worktrees through `oneiric-git`, git actions, GitHub's steps through the user's `gh` included, the rest on `ClaudeExecutor`); drafting a thread's commit message (a query: its working folder from the engine, its changes through `oneiric-git`, the message from the adapter's `CommitDrafter`; ADR 0016); reading the followed thread's git status for each connection (`git_status`); the daemon-wide GitHub monitor (`github`: every shown thread's pull request in one query through `oneiric-github`, while clients watch; ADR 0018); the `oneiricd` binary and its graceful shutdown; `TestDaemon` (optionally on a fake `claude`) behind `test-support` | Decide anything itself |
 | `oneiric-settings` | The daemon's `settings.json`: reading it as JSONC into `oneiric_protocol::settings::Settings`, a default for whatever it cannot use, and a problem for each; watching it and keeping the last good settings when a change leaves it unusable; writing one setting while keeping the rest of the file (ADR 0006) | Know about the protocol's messages or the engine |
 | `oneiric-loopback` | The local-only request policy (no `Origin`, loopback `Host`) for every HTTP surface | Know about the protocol or GPUI |
 | `oneiric-client` | Rust protocol client used by the desktop app and tests | Depend on the engine |
 | `oneiric-ui` | GPUI views, view-models | Talk to the daemon directly |
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries; `record-claude`, which records the real Claude Code CLI's protocol into `fixtures/claude-code/` | Be depended on by anything that ships |
-| `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, the status check (where `claude` is and how it was found, its version, the plan or platform `initialize` reports) and its monitor, the daemon's settings for Claude as what starts a `claude` reads them (`ClaudeConfig`), and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, requests held until answered (tool calls, Claude's questions, its plan, which leaves plan mode with `set_permission_mode` once approved), auto-resume told at start and with `apply_flag_settings`, a turn re-run after a restart, and `RunEvent`s, its canonical events); drafting a commit message in one print-mode run with a small model and no tools (`CommitDrafter`, `UsersClaudeDrafter`; ADR 0016); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
-| `oneiric-git` | Git through the user's own `git` binary (ADR 0014): making a thread's worktree on a new branch and copying in what `.worktreeinclude` names, removing it and its branch; reading a folder's status, its branch, upstream and changed files with line counts (ADR 0015); what a commit of a working folder would hold (`Changes`: the stat, the diff against `HEAD` cut at a line, untracked names; ADR 0016); what the git button runs: moving the changes to a new branch, committing every change, pushing and pulling (ADR 0017); where a folder's branch is pushed (`push_target`, ADR 0018); git's own message when it refuses | Spawn anything but through `oneiric-process`, or know about threads or the engine |
-| `oneiric-github` | GitHub through the user's own `gh` (ADR 0018): finding it, its version and `gh auth status`; a repository's `owner/name` from a remote's URL; every branch's pull request (number, title, state, review decision, checks rollup, base branch, URL) in one batched GraphQL query, values as variables; behind `test-support`, a fake `gh` that answers as the real one does (`testing::FakeGh`) | Store or read a token, make a request of its own, spawn anything but through `oneiric-process`, or know about threads or the engine |
+| `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, the status check (where `claude` is and how it was found, its version, the plan or platform `initialize` reports) and its monitor, the daemon's settings for Claude as what starts a `claude` reads them (`ClaudeConfig`), and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, requests held until answered (tool calls, Claude's questions, its plan, which leaves plan mode with `set_permission_mode` once approved), auto-resume told at start and with `apply_flag_settings`, a turn re-run after a restart, and `RunEvent`s, its canonical events); drafting a commit message, or a pull request's title and description, in one print-mode run with a small model and no tools (`CommitDrafter`, `UsersClaudeDrafter`; ADR 0016, 0019); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
+| `oneiric-git` | Git through the user's own `git` binary (ADR 0014): making a thread's worktree on a new branch and copying in what `.worktreeinclude` names, removing it and its branch; reading a folder's status, its branch, upstream and changed files with line counts (ADR 0015); what a commit of a working folder would hold (`Changes`: the stat, the diff against `HEAD` cut at a line, untracked names; ADR 0016); what the git button runs: moving the changes to a new branch, committing every change, pushing and pulling (ADR 0017); where a folder's branch is pushed (`push_target`, ADR 0018); what a branch holds against the default branch, and pulling it after GitHub rewrote it (ADR 0019); git's own message when it refuses | Spawn anything but through `oneiric-process`, or know about threads or the engine |
+| `oneiric-github` | GitHub through the user's own `gh` (ADR 0018): finding it, its version and `gh auth status`; a repository's `owner/name` from a remote's URL; every branch's pull request (number, title, state, review decision, checks rollup, merge state, base branch, URL) in one batched GraphQL query, values as variables; the `gh pr` commands the git button runs: create, update-branch and merge (ADR 0019); behind `test-support`, a fake `gh` that answers as the real one does (`testing::FakeGh`) | Store or read a token, make a request of its own, spawn anything but through `oneiric-process`, or know about threads or the engine |
 | `oneiric-process` | Spawning, waiting for and killing processes; agent processes as process trees (piped stdio, a Windows job object or a Unix process group, killed whole on stop or drop); resolving a program on `PATH`, refusing `.cmd`/`.bat` | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater (and the desktop app, for its config directory): the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
@@ -168,6 +168,26 @@ shows the action as one entry. Messages sent meanwhile wait in the queue.
 The client works out the button's label and the "Commit straight to
 main?" guard from the git status, which names the default branch and
 whether there is a remote.
+
+GitHub's steps are git actions too (ADR 0019): opening the branch's pull
+request (alone, after a push, or after a commit and a push: a chain run
+as one action, its steps done, running and to come shown under the
+row), updating its branch on GitHub (`gh pr update-branch [--rebase]`,
+then `git pull --rebase --autostash`) and merging it (`gh pr merge
+--squash|--merge|--rebase`). The executor looks the branch's pull
+request up itself (`push_target`, then the monitor's one-point query)
+and runs every `gh pr` command with `-R owner/name` and the number,
+through `oneiric-github`; when the action ends it asks the pull request
+monitor for a round (`GithubRefresh`), so the button shows the new state
+at once. The pull request's title and description are a query like a
+commit message's: `draft_pull_request` reads what the branch holds
+against the default branch (`oneiric-git`'s `branch_to_describe`) and
+has the small model write them (`CommitDrafter::draft_pull_request`);
+the reply is `pull_request_draft`, which the desktop app shows in board
+3's form, a dialog until the Pull requests panel exists. The labels come
+from the status, the pull request (with GitHub's `merge_state`) and
+whether the thread's branch goes to GitHub with `gh` signed in
+(`github`'s `on_github`).
 
 ## Turns
 
@@ -938,8 +958,9 @@ all of them share the user's 5,000 GraphQL points an hour.
 
 - **Cadence.** Only while some client watches (`watch_github`): a round
   when the first does, then every minute, and at once on
-  `refresh_pull_requests` (the Changes panel's refresh) or
-  `check_providers`; never two at once.
+  `refresh_pull_requests` (the Changes panel's refresh),
+  `check_providers` or the end of a git action that went to GitHub (ADR
+  0019); never two at once.
 - **A round.** `gh` is checked (found on `PATH`, `gh --version`, `gh auth
   status --json hosts`) on the first round, when asked, and after a
   failed query. Signed in, the monitor asks the engine for the working
@@ -950,7 +971,9 @@ all of them share the user's 5,000 GraphQL points an hour.
   query (`gh api graphql`, a field per repository and branch, values as
   variables, at most 50 branches a query).
 - **Wire.** `github`: the `gh` check, each thread's pull request (number,
-  title, URL, state, review decision, checks, base and head branch), when
+  title, URL, state, review decision, checks, base and head branch,
+  GitHub's merge state), the threads whose branch goes to github.com
+  (`on_github`, pull request or not), when
   they were read, and why the last read failed (they are kept, stale).
   Sent at once and on every change; the desktop app's connection thread
   watches it on every connection and gives it to the workspace and the

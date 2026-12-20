@@ -7,7 +7,9 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::draft::{self, ChangesToDescribe, CommitDrafter, DraftError, Drafting};
+use crate::draft::{
+    self, BranchToDescribe, ChangesToDescribe, CommitDrafter, DraftError, Drafting,
+};
 use crate::replay;
 use crate::run::{Launch, Launcher, Run, RunOptions};
 use crate::session::Session;
@@ -150,9 +152,9 @@ impl Launcher for FakeClaude {
     }
 }
 
-impl CommitDrafter for FakeClaude {
-    fn draft(&self, cwd: PathBuf, changes: ChangesToDescribe) -> Drafting {
-        let prompt = draft::prompt(&changes);
+impl FakeClaude {
+    /// Keep a draft's folder and prompt, and print what was given.
+    fn print_draft(&self, cwd: PathBuf, prompt: String) -> Drafting {
         self.drafts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -167,5 +169,15 @@ impl CommitDrafter for FakeClaude {
                 .ok_or_else(|| DraftError::Start("the fake claude has no draft to print".into()))?;
             draft::read_output(&output, "", true)
         })
+    }
+}
+
+impl CommitDrafter for FakeClaude {
+    fn draft(&self, cwd: PathBuf, changes: ChangesToDescribe) -> Drafting {
+        self.print_draft(cwd, draft::prompt(&changes))
+    }
+
+    fn draft_pull_request(&self, cwd: PathBuf, branch: BranchToDescribe) -> Drafting {
+        self.print_draft(cwd, draft::pull_request_prompt(&branch))
     }
 }

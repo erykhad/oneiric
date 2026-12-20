@@ -4,7 +4,8 @@
 //! [`Command`], decided like any other.
 
 use crate::{
-    ApprovalDecision, Command, GitAction, PermissionMode, ProjectRoot, ThreadId, WorkingFolder,
+    ApprovalDecision, Command, GitAction, PermissionMode, ProjectRoot, PullRequestText, ThreadId,
+    WorkingFolder,
 };
 
 /// A side effect a decision asks for, committed with its events so it
@@ -102,7 +103,9 @@ pub enum Effect {
     },
     /// Run git action `action` in `folder` (ADR 0017): move the changes to
     /// the new branch `new_branch` first, if given; commit every change
-    /// with `message`, or one a small model drafts; push; or pull. The
+    /// with `message`, or one a small model drafts; push; pull; or, on
+    /// GitHub through the user's `gh` (ADR 0019), open the branch's pull
+    /// request with `pull_request`, update its branch, or merge it. The
     /// executor reports each step done with [`Command::RecordGitStep`]
     /// and the end with [`Command::EndGitAction`].
     RunGitAction {
@@ -111,6 +114,7 @@ pub enum Effect {
         action: GitAction,
         message: Option<String>,
         new_branch: Option<String>,
+        pull_request: Option<PullRequestText>,
     },
 }
 

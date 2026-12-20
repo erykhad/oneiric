@@ -108,6 +108,12 @@ pub mod selector {
     pub const COMMIT_MESSAGE_INPUT: &str = "commit-message-input";
     pub const COMMIT_MESSAGE_SUBMIT: &str = "commit-message-submit";
     pub const COMMIT_MESSAGE_CANCEL: &str = "commit-message-cancel";
+    /// The pull request editor's fields and buttons (ADR 0019).
+    pub const PULL_REQUEST_TITLE: &str = "pull-request-title";
+    pub const PULL_REQUEST_BODY: &str = "pull-request-body";
+    pub const PULL_REQUEST_SUBMIT: &str = "pull-request-submit";
+    pub const PULL_REQUEST_DRAFT: &str = "pull-request-draft";
+    pub const PULL_REQUEST_CANCEL: &str = "pull-request-cancel";
     /// The delete dialog's buttons.
     pub const DELETE_CANCEL: &str = "delete-cancel";
     pub const DELETE_CONFIRM: &str = "delete-confirm";

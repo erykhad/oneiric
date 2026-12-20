@@ -213,6 +213,18 @@ pub enum ClientMessage {
         request_id: u64,
         thread_id: ThreadId,
     },
+    /// Draft the title and description of the pull request for thread
+    /// `thread_id`'s branch (ADR 0019): its commits since it left the
+    /// repository's default branch and its changes, uncommitted ones
+    /// included, written up by a small model through the user's own
+    /// `claude`. Nothing changes. The reply is `pull_request_draft`,
+    /// `rejected` (no such thread, a thread in no project, a branch with
+    /// nothing of its own) or `failed` (git or `claude` could not make
+    /// one, in `reason`).
+    DraftPullRequest {
+        request_id: u64,
+        thread_id: ThreadId,
+    },
 }
 
 /// Messages the daemon sends to a client.
@@ -383,6 +395,15 @@ pub enum ServerMessage {
         subject: String,
         body: String,
     },
+    /// A pull request drafted for a `draft_pull_request`: its title and
+    /// its description (GitHub Markdown), for the user to edit before
+    /// opening it.
+    PullRequestDraft {
+        request_id: u64,
+        title: String,
+        base: String,
+        body: String,
+    },
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },
 }
@@ -424,7 +445,10 @@ pub enum WireCommand {
     /// committing every change with `message`, or one a small model drafts
     /// when it is left out, after moving the changes to a new branch of the
     /// thread's own when `new_branch` (offered when committing on the
-    /// default branch in the project's own folder); pushing; or pulling.
+    /// default branch in the project's own folder); pushing; pulling; or,
+    /// through the user's `gh` (ADR 0019), opening the branch's pull
+    /// request with `pull_request` (needed, with a title, by the actions
+    /// that open one), updating its branch on GitHub or merging it.
     /// Refused while a turn or another git action runs, or for a thread in
     /// no project. The row's `git` shows it running; each step and the
     /// outcome also show in the transcript's last turn.
@@ -435,6 +459,8 @@ pub enum WireCommand {
         message: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         new_branch: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pull_request: Option<git::WirePullRequestText>,
     },
     /// Hide a project, and its threads with it, until it is unarchived. It
     /// takes no new threads meanwhile. Archiving what is archived (or
@@ -1143,6 +1169,91 @@ mod tests {
         assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
     }
 
+    /// Opening, updating and merging a pull request (ADR 0019) are git
+    /// actions; only opening one carries its text.
+    #[test]
+    fn github_git_actions_wire_format() {
+        let command = WireCommand::RunGitAction {
+            thread_id: ThreadId::new(7),
+            action: git::WireGitAction::CommitPushAndOpenPullRequest,
+            message: None,
+            new_branch: false,
+            pull_request: Some(git::WirePullRequestText {
+                title: "Rate-limit exports".into(),
+                body: "Why.".into(),
+                draft: true,
+            }),
+        };
+        let json = r#"{"type":"run_git_action","thread_id":7,"action":"commit_push_and_open_pull_request","pull_request":{"title":"Rate-limit exports","body":"Why.","draft":true}}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+        for (action, name) in [
+            (git::WireGitAction::OpenPullRequest, "open_pull_request"),
+            (
+                git::WireGitAction::PushAndOpenPullRequest,
+                "push_and_open_pull_request",
+            ),
+            (git::WireGitAction::UpdateBranch, "update_branch"),
+            (
+                git::WireGitAction::UpdateBranchByMerge,
+                "update_branch_by_merge",
+            ),
+            (git::WireGitAction::SquashAndMerge, "squash_and_merge"),
+            (git::WireGitAction::MergeCommit, "merge_commit"),
+            (git::WireGitAction::RebaseAndMerge, "rebase_and_merge"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&action).unwrap(),
+                format!("\"{name}\"")
+            );
+        }
+        let steps = [
+            (
+                git::WireGitStep::PullRequestOpened {
+                    number: 131,
+                    url: "https://github.com/o/n/pull/131".into(),
+                },
+                r#"{"step":"pull_request_opened","number":131,"url":"https://github.com/o/n/pull/131"}"#,
+            ),
+            (
+                git::WireGitStep::BranchUpdated {
+                    number: 131,
+                    method: git::WireUpdateMethod::Rebase,
+                },
+                r#"{"step":"branch_updated","number":131,"method":"rebase"}"#,
+            ),
+            (
+                git::WireGitStep::PullRequestMerged {
+                    number: 131,
+                    method: git::WireMergeMethod::Squash,
+                },
+                r#"{"step":"pull_request_merged","number":131,"method":"squash"}"#,
+            ),
+        ];
+        for (step, json) in steps {
+            assert_eq!(serde_json::to_string(&step).unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn draft_pull_request_wire_format() {
+        let request = ClientMessage::DraftPullRequest {
+            request_id: 4,
+            thread_id: ThreadId::new(7),
+        };
+        let json = r#"{"type":"draft_pull_request","request_id":4,"thread_id":7}"#;
+        assert_eq!(serde_json::to_string(&request).unwrap(), json);
+        let draft = ServerMessage::PullRequestDraft {
+            request_id: 4,
+            title: "Rate-limit exports".into(),
+            base: "main".into(),
+            body: "## Summary".into(),
+        };
+        let json = r###"{"type":"pull_request_draft","request_id":4,"title":"Rate-limit exports","base":"main","body":"## Summary"}"###;
+        assert_eq!(serde_json::to_string(&draft).unwrap(), json);
+        assert_eq!(serde_json::from_str::<ServerMessage>(json).unwrap(), draft);
+    }
+
     #[test]
     fn draft_commit_message_wire_format() {
         let request = ClientMessage::DraftCommitMessage {
@@ -1246,8 +1357,10 @@ mod tests {
                     checks: Some(github::WireChecks::Failing),
                     base_branch: "main".into(),
                     head_branch: "eng-412".into(),
+                    merge_state: None,
                 },
             }],
+            on_github: Vec::new(),
             read_at_ms: Some(1_000),
             stale: false,
             problem: None,

@@ -9,7 +9,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use oneiric_protocol::git::{WireGitAction, WireGitRun, WireGitRunState, WireGitStep};
+use oneiric_protocol::git::{
+    WireGitAction, WireGitRun, WireGitRunState, WireGitStep, WireMergeMethod, WireUpdateMethod,
+};
 use oneiric_protocol::transcript::{
     TranscriptChange, WireApprovalOutcome, WireEntry, WireStreaming, WireTaskStatus, WireToolCall,
     WireToolKind, WireToolStatus, WireTurn, WireTurnOutcome,
@@ -18,6 +20,7 @@ use oneiric_protocol::{ThreadId, WireAnswer, WireQuestion, WireRequestKind};
 
 use super::Tone;
 use super::cards::{AnsweredCard, AskCard, AskProgress, PlanCard, PlanState};
+use super::git_bar;
 use super::usage::format_duration;
 
 /// What the conversation says while a thread has no turns yet.
@@ -751,6 +754,15 @@ impl Layout<'_> {
     /// A git action the user ran, as one row: what it is doing, what it
     /// did, or where it stopped, with git's words open below.
     fn git_rows(&self, key: Key, run: &WireGitRun, rows: &mut Vec<Row>) {
+        if !matches!(
+            run.action,
+            WireGitAction::Commit
+                | WireGitAction::CommitAndPush
+                | WireGitAction::Push
+                | WireGitAction::Pull
+        ) {
+            return self.github_rows(key, run, rows);
+        }
         let mut subject = None;
         let mut sha = None;
         let mut pushed_to = None;
@@ -767,6 +779,11 @@ impl Layout<'_> {
                     pushed_to = Some(format!("{remote}/{branch}"));
                 }
                 WireGitStep::Pulled { commits } => pulled = Some(*commits),
+                // GitHub's steps are only in GitHub's actions.
+                WireGitStep::PullRequestOpened { .. }
+                | WireGitStep::PullRequestFound { .. }
+                | WireGitStep::BranchUpdated { .. }
+                | WireGitStep::PullRequestMerged { .. } => {}
             }
         }
         let commits = matches!(
@@ -790,6 +807,8 @@ impl Layout<'_> {
             }
             (WireGitRunState::Failed { .. }, _) if pushing => (ToolState::Failed, "Push failed"),
             (WireGitRunState::Failed { .. }, _) => (ToolState::Failed, "Commit failed"),
+            // Handled by `github_rows`.
+            (WireGitRunState::Succeeded, _) => (ToolState::Done, "Done"),
         };
         let target = match (&run.outcome, run.action) {
             (WireGitRunState::Failed { message }, _) => first_line(message),
@@ -815,6 +834,89 @@ impl Layout<'_> {
         let failed = match &run.outcome {
             WireGitRunState::Failed { message } => Some(message),
             _ => None,
+        };
+        let open = failed.is_some() && self.open(key, true);
+        rows.push(Row::Tool(ToolRow {
+            key,
+            state,
+            verb: verb.to_owned(),
+            target,
+            code: false,
+            counts: None,
+            meta: (!meta.is_empty()).then(|| (meta.join(" · "), None)),
+            opens: failed.is_some(),
+            open,
+        }));
+        if let Some(message) = failed.filter(|_| open) {
+            rows.push(Row::Output {
+                key,
+                text: message.clone(),
+                tone: Some(Tone::Error),
+            });
+        }
+    }
+
+    /// A git action that went to GitHub (ADR 0019), as one row: the stage
+    /// it is at or stopped at, else what it did to the pull request, with
+    /// what came before it (the commit, the push) beside.
+    fn github_rows(&self, key: Key, run: &WireGitRun, rows: &mut Vec<Row>) {
+        let mut meta = Vec::new();
+        let mut done = None;
+        for step in &run.steps {
+            match step {
+                WireGitStep::BranchCreated { .. } => meta.push("new branch".to_owned()),
+                WireGitStep::Committed { sha, .. } => meta.push(sha.clone()),
+                WireGitStep::Pushed { remote, branch } => meta.push(format!("{remote}/{branch}")),
+                WireGitStep::Pulled { commits } => meta.push(match commits {
+                    0 => "already up to date".to_owned(),
+                    1 => "pulled 1 commit".to_owned(),
+                    n => format!("pulled {n} commits"),
+                }),
+                WireGitStep::PullRequestOpened { number, .. } => {
+                    done = Some(("Opened pull request", format!("#{number}")));
+                }
+                WireGitStep::PullRequestFound { number, .. } => {
+                    done = Some(("Pull request already open", format!("#{number}")));
+                }
+                WireGitStep::BranchUpdated { number, method } => {
+                    done = Some((
+                        match method {
+                            WireUpdateMethod::Rebase => "Rebased on GitHub",
+                            WireUpdateMethod::Merge => "Merged the base in on GitHub",
+                        },
+                        format!("#{number}"),
+                    ));
+                }
+                WireGitStep::PullRequestMerged { number, method } => {
+                    done = Some((
+                        match method {
+                            WireMergeMethod::Squash => "Squashed and merged",
+                            WireMergeMethod::Merge => "Merged",
+                            WireMergeMethod::Rebase => "Rebased and merged",
+                        },
+                        format!("#{number}"),
+                    ));
+                }
+            }
+        }
+        let stage = git_bar::stage_under_way(run);
+        let failed = match &run.outcome {
+            WireGitRunState::Failed { message } => Some(message),
+            _ => None,
+        };
+        let (state, verb, target) = match (&run.outcome, stage, done) {
+            (WireGitRunState::Running, Some(stage), done) => (
+                ToolState::Running,
+                stage.verb(),
+                done.map(|(_, number)| number).unwrap_or_default(),
+            ),
+            (WireGitRunState::Failed { message }, stage, _) => (
+                ToolState::Failed,
+                stage.map_or("Git failed", git_bar::Stage::failed),
+                first_line(message),
+            ),
+            (_, _, Some((verb, number))) => (ToolState::Done, verb, number),
+            (_, _, None) => (ToolState::Done, "Done", String::new()),
         };
         let open = failed.is_some() && self.open(key, true);
         rows.push(Row::Tool(ToolRow {
@@ -1208,6 +1310,91 @@ mod tests {
             remote: "origin".into(),
             branch: "eng-412".into(),
         }
+    }
+
+    /// GitHub's actions (ADR 0019) say what they did to the pull request,
+    /// with the commit and the push before it beside; a failure names the
+    /// stage it stopped at.
+    #[test]
+    fn a_github_action_is_one_row_saying_what_became_of_the_pull_request() {
+        let verb_target_meta = |rows: Vec<Row>| match &rows[0] {
+            Row::Tool(row) => (
+                row.verb.clone(),
+                row.target.clone(),
+                row.meta.as_ref().map(|(meta, _)| meta.clone()),
+                row.state,
+            ),
+            other => panic!("{other:?}"),
+        };
+        let opened = WireGitStep::PullRequestOpened {
+            number: 42,
+            url: "https://github.com/o/n/pull/42".into(),
+        };
+        assert_eq!(
+            verb_target_meta(git_rows(git_run(
+                WireGitAction::CommitPushAndOpenPullRequest,
+                vec![committed(), pushed(), opened],
+                WireGitRunState::Succeeded,
+            ))),
+            (
+                "Opened pull request".into(),
+                "#42".into(),
+                Some("abc1234 · origin/eng-412".into()),
+                ToolState::Done
+            )
+        );
+        assert_eq!(
+            verb_target_meta(git_rows(git_run(
+                WireGitAction::CommitPushAndOpenPullRequest,
+                vec![committed()],
+                WireGitRunState::Running,
+            ))),
+            (
+                "Pushing".into(),
+                String::new(),
+                Some("abc1234".into()),
+                ToolState::Running
+            )
+        );
+        assert_eq!(
+            verb_target_meta(git_rows(git_run(
+                WireGitAction::UpdateBranch,
+                vec![
+                    WireGitStep::BranchUpdated {
+                        number: 42,
+                        method: WireUpdateMethod::Rebase
+                    },
+                    WireGitStep::Pulled { commits: 2 }
+                ],
+                WireGitRunState::Succeeded,
+            ))),
+            (
+                "Rebased on GitHub".into(),
+                "#42".into(),
+                Some("pulled 2 commits".into()),
+                ToolState::Done
+            )
+        );
+        let blocked = git_rows(git_run(
+            WireGitAction::SquashAndMerge,
+            Vec::new(),
+            WireGitRunState::Failed {
+                message: "GitHub will not merge it yet: a review is required".into(),
+            },
+        ));
+        assert_eq!(
+            verb_target_meta(blocked.clone()),
+            (
+                "Merge failed".into(),
+                "GitHub will not merge it yet: a review is required".into(),
+                None,
+                ToolState::Failed
+            )
+        );
+        assert!(
+            matches!(blocked.last(), Some(Row::Output { .. })),
+            "the reason, open"
+        );
     }
 
     /// A git action the user ran shows as one row in the turn it follows:

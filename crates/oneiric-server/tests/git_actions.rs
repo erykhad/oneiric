@@ -127,6 +127,7 @@ fn run_git(thread: ThreadId, action: WireGitAction, new_branch: bool) -> WireCom
         action,
         message: None,
         new_branch,
+        pull_request: None,
     }
 }
 

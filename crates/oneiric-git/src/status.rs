@@ -156,13 +156,13 @@ impl Git {
                 _ => counts.get(&file.path).copied().flatten(),
             };
         }
-        status.default_branch = self.default_branch(dir);
+        status.default_branch = self.default_branch_of(dir);
         status.has_remote = self.default_remote(dir)?.is_some();
         Ok(Status::Repository(status))
     }
 
     /// What `origin/HEAD` names, else `main` or `master` if there is one.
-    fn default_branch(&self, dir: &Path) -> Option<String> {
+    pub(crate) fn default_branch_of(&self, dir: &Path) -> Option<String> {
         if let Ok(out) = self.run(
             dir,
             [

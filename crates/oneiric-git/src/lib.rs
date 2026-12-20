@@ -4,7 +4,9 @@
 //! folder's status (ADR 0015), and reading what a commit of a working
 //! folder would hold, to describe it (ADR 0016); and what the git button
 //! runs: committing every change, pushing and pulling (ADR 0017); and
-//! where a folder's branch is pushed, for its pull request (ADR 0018).
+//! where a folder's branch is pushed, for its pull request (ADR 0018);
+//! and, for opening and updating that pull request (ADR 0019), what the
+//! branch holds against its base and pulling it after GitHub rewrote it.
 //!
 //! The CLI, not a library: it is what the user's other tools run, it reads
 //! their configuration and hooks, and it refuses to clobber uncommitted
@@ -20,10 +22,12 @@ use std::path::{Path, PathBuf};
 use oneiric_process::{ResolveError, Spawn};
 
 mod actions;
+mod branch;
 mod push_target;
 mod status;
 
 pub use actions::{Commit, Pushed};
+pub use branch::BranchChanges;
 pub use push_target::PushTarget;
 pub use status::{ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Status, Upstream};
 

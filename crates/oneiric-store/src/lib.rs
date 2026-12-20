@@ -61,8 +61,12 @@ pub use file::{footprint, remove, restore, snapshot};
 /// `remove_worktree` effect, which a build at 13 cannot read. 15 added the
 /// git button's actions: the `git_action_started`, `git_step_done` and
 /// `git_action_ended` events and the `run_git_action` effect, which a
-/// build at 14 cannot read.
-pub const SCHEMA_VERSION: u32 = 15;
+/// build at 14 cannot read. 16 added GitHub's actions (ADR 0019): opening,
+/// updating and merging a pull request as `git_action_started` actions,
+/// their `git_step_done` steps and the `run_git_action` effect's
+/// `pull_request`, which a build at 15 cannot read (or would drop,
+/// opening a pull request with no title).
+pub const SCHEMA_VERSION: u32 = 16;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

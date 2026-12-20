@@ -25,6 +25,12 @@ pub struct WireGithub {
     /// The pull request of each thread whose branch has one, by thread;
     /// a thread left out has none (or its branch is not on GitHub).
     pub pull_requests: Vec<WireThreadPullRequest>,
+    /// Every thread whose branch goes to a repository on github.com (it
+    /// is pushed there, or would be by its first push), with a pull
+    /// request or not, as last read: where the git button offers to open
+    /// one (ADR 0019). Left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_github: Vec<ThreadId>,
     /// When the pull requests were last read, in milliseconds since the
     /// Unix epoch; `null` before they have been.
     pub read_at_ms: Option<u64>,
@@ -92,6 +98,30 @@ pub struct WirePullRequest {
     pub base_branch: String,
     /// Its branch, as named on GitHub.
     pub head_branch: String,
+    /// Whether GitHub would merge it now, and if not, why; left out when
+    /// GitHub did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_state: Option<WireMergeState>,
+}
+
+/// GitHub's `mergeStateStatus` for a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireMergeState {
+    /// Mergeable, with passing checks.
+    Clean,
+    /// Mergeable, though checks that are not required fail.
+    Unstable,
+    /// Its branch must be brought up to date with the base first.
+    Behind,
+    /// The base branch's rules block it: a review or check is missing.
+    Blocked,
+    /// It conflicts with the base.
+    Dirty,
+    /// A draft, which cannot be merged.
+    Draft,
+    /// GitHub is still working it out.
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]

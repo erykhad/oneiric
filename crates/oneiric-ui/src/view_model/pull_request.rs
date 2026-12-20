@@ -111,6 +111,7 @@ pub(crate) fn fixture(
         checks,
         base_branch: "main".into(),
         head_branch: "eng-412".into(),
+        merge_state: None,
     }
 }
 

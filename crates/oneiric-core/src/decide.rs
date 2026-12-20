@@ -5,8 +5,9 @@
 
 use crate::{
     AlwaysAllow, ApprovalDecision, ApprovalOutcome, ApprovalRequest, Command, CurrentTurn, Effect,
-    Event, GitAction, GitRun, PermissionMode, ProjectId, ProjectRoot, QueuedMessage, RequestKind,
-    State, Thread, ThreadId, Timestamp, TurnOutcome, WorkingFolder, Worktree, WorktreeState,
+    Event, GitAction, GitRun, PermissionMode, ProjectId, ProjectRoot, PullRequestText,
+    QueuedMessage, RequestKind, State, Thread, ThreadId, Timestamp, TurnOutcome, WorkingFolder,
+    Worktree, WorktreeState,
 };
 
 /// How long after a usage limit's reset a turn that was waiting for it
@@ -80,6 +81,8 @@ pub enum DecideError {
     GitActionRunning(ThreadId),
     #[error("{0} is archived; unarchive it to run git in it")]
     Archived(ThreadId),
+    #[error("a pull request needs a title")]
+    NoPullRequestTitle,
 }
 
 /// What a command commits: its events, and the effects to run once they
@@ -365,12 +368,16 @@ pub fn decide(
             action,
             message,
             new_branch,
+            pull_request,
         } => run_git_action(
             state,
             *thread_id,
-            *action,
-            message.as_deref(),
-            *new_branch,
+            GitRequest {
+                action: *action,
+                message: message.as_deref(),
+                new_branch: *new_branch,
+                pull_request: pull_request.as_ref(),
+            },
             ctx,
         ),
         Command::RecordGitStep { thread_id, step } => {
@@ -852,18 +859,31 @@ fn git_running(thread: &Thread) -> bool {
     thread.git.as_ref().is_some_and(GitRun::running)
 }
 
+/// What the user asked git to do, as [`Command::RunGitAction`] says.
+struct GitRequest<'a> {
+    action: GitAction,
+    message: Option<&'a str>,
+    new_branch: bool,
+    pull_request: Option<&'a PullRequestText>,
+}
+
 /// Run git action `action` in `thread_id`'s working folder (ADR 0017),
 /// which must be a repository's (its project's, or its ready worktree),
 /// while neither a turn nor another git action runs. Only a commit takes
-/// a message or moves the changes to the thread's own branch.
+/// a message or moves the changes to the thread's own branch; only
+/// opening a pull request takes its text, and needs a title (ADR 0019).
 fn run_git_action(
     state: &State,
     thread_id: ThreadId,
-    action: GitAction,
-    message: Option<&str>,
-    new_branch: bool,
+    request: GitRequest<'_>,
     ctx: DecideContext,
 ) -> Result<Decision, DecideError> {
+    let GitRequest {
+        action,
+        message,
+        new_branch,
+        pull_request,
+    } = request;
     let thread = existing_thread(state, thread_id)?;
     if hidden(state, thread) {
         return Err(DecideError::Archived(thread_id));
@@ -893,6 +913,18 @@ fn run_git_action(
     if message.is_some_and(|message| message.trim().is_empty()) {
         return Err(DecideError::EmptyMessage);
     }
+    let pull_request = if action.opens_pull_request() {
+        match pull_request {
+            Some(text) if !text.title.trim().is_empty() => Some(PullRequestText {
+                title: text.title.trim().to_owned(),
+                body: text.body.trim().to_owned(),
+                draft: text.draft,
+            }),
+            _ => return Err(DecideError::NoPullRequestTitle),
+        }
+    } else {
+        None
+    };
     Ok(Decision {
         events: vec![Event::GitActionStarted {
             thread_id,
@@ -906,6 +938,7 @@ fn run_git_action(
             action,
             message: message.map(|message| message.trim().to_owned()),
             new_branch: (new_branch && action.commits()).then(|| crate::thread_branch(thread_id)),
+            pull_request,
         }],
     })
 }
@@ -1382,7 +1415,9 @@ fn non_empty(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::root::abs;
-    use crate::{Entry, GitRunState, GitStep, Subject, TranscriptItem, fold_turns};
+    use crate::{
+        Entry, GitRunState, GitStep, MergeMethod, Subject, TranscriptItem, UpdateMethod, fold_turns,
+    };
 
     /// What `decide` commits for `command`: its events. None of the
     /// commands these tests send asks for an effect.
@@ -4539,6 +4574,7 @@ mod tests {
             action,
             message: None,
             new_branch: false,
+            pull_request: None,
         }
     }
 
@@ -4581,6 +4617,7 @@ mod tests {
                     action: GitAction::CommitAndPush,
                     message: None,
                     new_branch: None,
+                    pull_request: None,
                 }],
             }
         );
@@ -4591,6 +4628,7 @@ mod tests {
             action: GitAction::Commit,
             message: Some("Fix it".into()),
             new_branch: false,
+            pull_request: None,
         };
         assert_eq!(
             decide(&ready, &command, ctx(4)).unwrap().effects,
@@ -4600,6 +4638,7 @@ mod tests {
                 action: GitAction::Commit,
                 message: Some("Fix it".into()),
                 new_branch: None,
+                pull_request: None,
             }]
         );
     }
@@ -4613,6 +4652,7 @@ mod tests {
             action: GitAction::Commit,
             message: None,
             new_branch: true,
+            pull_request: None,
         };
         let decision = decide(&thread_in_checkout(), &command, ctx(3)).unwrap();
         assert!(matches!(
@@ -4624,6 +4664,7 @@ mod tests {
             action: GitAction::Push,
             message: None,
             new_branch: true,
+            pull_request: None,
         };
         assert!(matches!(
             &decide(&thread_in_checkout(), &push, ctx(3))
@@ -4669,6 +4710,7 @@ mod tests {
             action: GitAction::Commit,
             message: Some("  \n".into()),
             new_branch: false,
+            pull_request: None,
         };
         assert_eq!(
             decide(&thread_in_checkout(), &blank, ctx(3)),
@@ -4764,6 +4806,7 @@ mod tests {
             action: GitAction::Pull,
             message: None,
             new_branch: None,
+            pull_request: None,
         };
         assert_eq!(
             effect.interrupted(),
@@ -4771,6 +4814,183 @@ mod tests {
                 thread_id: ThreadId::new(2),
                 failure: Some("The daemon stopped before the git action finished.".into()),
             }
+        );
+    }
+
+    // GitHub's actions (ADR 0019).
+
+    fn pr_text(title: &str) -> PullRequestText {
+        PullRequestText {
+            title: title.into(),
+            body: "  ## Summary\n\nWhy.\n ".into(),
+            draft: true,
+        }
+    }
+
+    fn run_pr(action: GitAction, text: Option<PullRequestText>) -> Command {
+        Command::RunGitAction {
+            thread_id: ThreadId::new(2),
+            action,
+            message: None,
+            new_branch: true,
+            pull_request: text,
+        }
+    }
+
+    /// Opening a pull request, alone or at the end of a chain, takes its
+    /// title and description, trimmed; a chain that commits still moves
+    /// the changes to the thread's own branch when asked.
+    #[test]
+    fn opening_a_pull_request_takes_its_text() {
+        let decision = decide(
+            &thread_in_checkout(),
+            &run_pr(
+                GitAction::CommitPushAndOpenPullRequest,
+                Some(pr_text(" Rate-limit exports ")),
+            ),
+            ctx(3),
+        )
+        .unwrap();
+        assert_eq!(
+            decision.effects,
+            [Effect::RunGitAction {
+                thread_id: ThreadId::new(2),
+                folder: WorkingFolder::Project(ProjectRoot::from_stored(abs("work/app"))),
+                action: GitAction::CommitPushAndOpenPullRequest,
+                message: None,
+                new_branch: Some("oneiric/thread-2".into()),
+                pull_request: Some(PullRequestText {
+                    title: "Rate-limit exports".into(),
+                    body: "## Summary\n\nWhy.".into(),
+                    draft: true,
+                }),
+            }]
+        );
+        let push_and_open = decide(
+            &thread_in_checkout(),
+            &run_pr(GitAction::PushAndOpenPullRequest, Some(pr_text("T"))),
+            ctx(3),
+        )
+        .unwrap();
+        assert!(matches!(
+            &push_and_open.effects[..],
+            [Effect::RunGitAction {
+                new_branch: None,
+                pull_request: Some(_),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn a_pull_request_needs_a_title() {
+        for action in [
+            GitAction::OpenPullRequest,
+            GitAction::PushAndOpenPullRequest,
+            GitAction::CommitPushAndOpenPullRequest,
+        ] {
+            assert_eq!(
+                decide(&thread_in_checkout(), &run_pr(action, None), ctx(3)),
+                Err(DecideError::NoPullRequestTitle)
+            );
+            assert_eq!(
+                decide(
+                    &thread_in_checkout(),
+                    &run_pr(action, Some(pr_text(" \n"))),
+                    ctx(3)
+                ),
+                Err(DecideError::NoPullRequestTitle)
+            );
+        }
+    }
+
+    /// Updating the branch and merging take no text, and any given is
+    /// dropped; they follow the same rules as every git action.
+    #[test]
+    fn updating_and_merging_run_like_any_git_action() {
+        for action in [
+            GitAction::UpdateBranch(UpdateMethod::Rebase),
+            GitAction::UpdateBranch(UpdateMethod::Merge),
+            GitAction::MergePullRequest(MergeMethod::Squash),
+            GitAction::MergePullRequest(MergeMethod::Merge),
+            GitAction::MergePullRequest(MergeMethod::Rebase),
+        ] {
+            let decision = decide(
+                &thread_in_checkout(),
+                &run_pr(action, Some(pr_text("T"))),
+                ctx(3),
+            )
+            .unwrap();
+            assert_eq!(
+                decision.effects,
+                [Effect::RunGitAction {
+                    thread_id: ThreadId::new(2),
+                    folder: WorkingFolder::Project(ProjectRoot::from_stored(abs("work/app"))),
+                    action,
+                    message: None,
+                    new_branch: None,
+                    pull_request: None,
+                }]
+            );
+            let in_turn = applied(thread_in_checkout(), &send(2, "hi"), 3);
+            assert_eq!(
+                decide(&in_turn, &run_pr(action, None), ctx(4)),
+                Err(DecideError::TurnRunning(ThreadId::new(2)))
+            );
+        }
+        let merging = applied(
+            thread_in_checkout(),
+            &run_pr(GitAction::MergePullRequest(MergeMethod::Squash), None),
+            3,
+        );
+        assert_eq!(
+            decide(
+                &merging,
+                &run_pr(GitAction::UpdateBranch(UpdateMethod::Rebase), None),
+                ctx(4)
+            ),
+            Err(DecideError::GitActionRunning(ThreadId::new(2)))
+        );
+    }
+
+    #[test]
+    fn what_each_action_does() {
+        use GitAction::*;
+        let all = [
+            Commit,
+            CommitAndPush,
+            Push,
+            Pull,
+            OpenPullRequest,
+            PushAndOpenPullRequest,
+            CommitPushAndOpenPullRequest,
+            UpdateBranch(UpdateMethod::Rebase),
+            MergePullRequest(MergeMethod::Squash),
+        ];
+        let flags: Vec<(bool, bool, bool, bool)> = all
+            .iter()
+            .map(|a| {
+                (
+                    a.commits(),
+                    a.pushes(),
+                    a.opens_pull_request(),
+                    a.uses_github(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                (true, false, false, false),
+                (true, true, false, false),
+                (false, true, false, false),
+                (false, false, false, false),
+                (false, false, true, true),
+                (false, true, true, true),
+                (true, true, true, true),
+                (false, false, false, true),
+                (false, false, false, true),
+            ]
         );
     }
 

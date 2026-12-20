@@ -1603,6 +1603,7 @@ const PLACEHOLDER_RING: Pixels = px(10.);
 pub struct ActionButton {
     tag: Tag,
     subtle: bool,
+    success: bool,
     icon: Option<Icon>,
     text: Option<SharedString>,
     code: Option<SharedString>,
@@ -1620,6 +1621,7 @@ impl ActionButton {
         Self {
             tag,
             subtle: false,
+            success: false,
             icon: None,
             text: None,
             code: None,
@@ -1642,6 +1644,13 @@ impl ActionButton {
     /// Nothing behind it until the pointer is over it.
     pub fn subtle(mut self) -> Self {
         self.subtle = true;
+        self
+    }
+
+    /// Filled in the success colour: the one step that finishes the work
+    /// (board 2's "Squash and merge" once a pull request is ready).
+    pub fn success(mut self) -> Self {
+        self.success = true;
         self
     }
 
@@ -1698,7 +1707,13 @@ impl ActionButton {
 impl RenderOnce for ActionButton {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.colors();
-        let (fill, hover, text) = if self.subtle {
+        let (fill, hover, text) = if self.success {
+            (
+                Some(colors.success),
+                colors.success.opacity(0.9),
+                colors.text_on_filled,
+            )
+        } else if self.subtle {
             (None, colors.ghost_element_hover, colors.text)
         } else {
             (

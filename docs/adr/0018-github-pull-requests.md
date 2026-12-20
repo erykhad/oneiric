@@ -106,3 +106,6 @@ Decided with the user before this slice (2026-12-20):
 - GitHub Enterprise hosts, `url.<base>.insteadOf` rewrites of a remote's
   URL, and labels that need new actions (board 2's "Commit, push & open
   PR", "Update branch", "Squash and merge") come later.
+
+The git button's GitHub steps, the monitor's refresh when they end, and
+the labels this left for later: ADR 0019.

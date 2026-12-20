@@ -21,7 +21,7 @@ use oneiric_git::Git;
 use oneiric_provider_claude::CommitDrafter;
 use tokio::sync::OwnedMutexGuard;
 
-use crate::ClaudeExecutor;
+use crate::{ClaudeExecutor, GithubServices};
 
 /// Each thread's worktree lock, while one of its worktree effects runs.
 type Busy = Arc<Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>>;
@@ -34,6 +34,9 @@ pub struct DaemonExecutor {
     worktrees: PathBuf,
     /// What drafts a commit's message when the git button gives none.
     drafter: Arc<dyn CommitDrafter>,
+    /// The user's `gh`, for the git button's GitHub steps, and the pull
+    /// request monitor to refresh once they end (ADR 0019).
+    github: GithubServices,
     /// One lock per thread with a worktree effect running, so removing a
     /// thread's worktree waits for making it to end (a thread deleted
     /// while its worktree is made).
@@ -42,17 +45,20 @@ pub struct DaemonExecutor {
 
 impl DaemonExecutor {
     /// An executor that puts threads' worktrees under `worktrees` (an
-    /// absolute path), runs turns on `claude` and drafts commit messages
-    /// with `drafter`.
+    /// absolute path), runs turns on `claude`, drafts commit messages
+    /// with `drafter`, and runs the git button's GitHub steps with
+    /// `github`'s `gh`.
     pub fn new(
         claude: Option<ClaudeExecutor>,
         worktrees: PathBuf,
         drafter: Arc<dyn CommitDrafter>,
+        github: GithubServices,
     ) -> Self {
         Self {
             claude,
             worktrees,
             drafter,
+            github,
             busy: Arc::default(),
         }
     }
@@ -167,6 +173,7 @@ impl Executor for DaemonExecutor {
                     action,
                     message,
                     new_branch,
+                    pull_request,
                 },
                 _,
             ) => {
@@ -176,9 +183,13 @@ impl Executor for DaemonExecutor {
                     action: *action,
                     message: message.clone(),
                     new_branch: new_branch.clone(),
+                    pull_request: pull_request.clone(),
                 };
                 let drafter = Arc::clone(&self.drafter);
-                Box::pin(async move { Some(crate::git_actions::run(request, drafter, ctx).await) })
+                let github = self.github.clone();
+                Box::pin(async move {
+                    Some(crate::git_actions::run(request, drafter, github, ctx).await)
+                })
             }
             (_, Some(claude)) => claude.run(effect, ctx),
             (_, None) => NoExecutor.run(effect, ctx),

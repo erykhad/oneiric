@@ -111,6 +111,7 @@ fn pull(number: u64, state: PrState, checks: Option<Checks>) -> PullRequest {
         review: None,
         checks,
         base_branch: "main".into(),
+        merge_state: None,
     }
 }
 

@@ -153,6 +153,14 @@ impl CommitDrafter for NoClaude {
     fn draft(&self, _: std::path::PathBuf, _: ChangesToDescribe) -> Drafting {
         Box::pin(async { Err(DraftError::NotFound(FindError::NotInstalled)) })
     }
+
+    fn draft_pull_request(
+        &self,
+        _: std::path::PathBuf,
+        _: oneiric_provider_claude::BranchToDescribe,
+    ) -> Drafting {
+        Box::pin(async { Err(DraftError::NotFound(FindError::NotInstalled)) })
+    }
 }
 
 /// A daemon on an ephemeral loopback port, by default with an in-memory
@@ -295,6 +303,7 @@ impl TestDaemon {
                 None,
                 daemon.worktrees.path().to_owned(),
                 daemon.drafter.clone(),
+                daemon.github.clone(),
             ),
         );
         daemon
@@ -336,6 +345,21 @@ impl TestDaemon {
         daemon.drafter = Arc::new(claude.clone());
         daemon.executor = Some(crate::ClaudeExecutor::with_config(claude, config));
         // Started again on the same log with the executor in place.
+        daemon.restart().await;
+        daemon
+    }
+
+    /// A daemon on disk whose turns run on and drafts come from `claude`
+    /// (as [`TestDaemon::start_on_disk_with_claude`]) and whose GitHub is
+    /// `gh`'s (as [`TestDaemon::start_with_github`]): the git button's
+    /// GitHub steps end to end (ADR 0019).
+    pub async fn start_on_disk_with_claude_and_github(claude: FakeClaude, gh: FakeGh) -> Self {
+        let mut daemon = Self::start_on_disk().await;
+        let config = crate::DaemonSettings::of(&daemon.settings).claude_config();
+        daemon.claude_config = Some(config.clone());
+        daemon.drafter = Arc::new(claude.clone());
+        daemon.executor = Some(crate::ClaudeExecutor::with_config(claude, config));
+        daemon.github = github_services(gh);
         daemon.restart().await;
         daemon
     }
@@ -413,6 +437,7 @@ impl TestDaemon {
                 self.executor.clone(),
                 self.worktrees.path().to_owned(),
                 self.drafter.clone(),
+                self.github.clone(),
             ),
         );
     }
@@ -475,6 +500,7 @@ fn github_services(gh: FakeGh) -> crate::GithubServices {
         gh: Arc::new(gh),
         interval: FAKE_GITHUB_INTERVAL,
         now_ms: || FIXED_NOW_MS,
+        refresh: crate::GithubRefresh::default(),
     }
 }
 

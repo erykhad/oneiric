@@ -115,12 +115,25 @@
   its working folder (`draft_commit_message`, ADR 0016). A query: it
   commits nothing, and the user edits it before committing.
 - **Git button**: the button at the bottom of a thread's Changes tab
-  whose label is the next git step (Commit & push, Push, Pull, Up to
-  date), with every step in its menu (ADR 0017).
+  whose label is the next git step (Commit & push, Push, Pull, Commit,
+  push & open PR, Update branch, Squash and merge, Up to date), with
+  every step in its menu (ADR 0017, 0019).
 - **Git action**: what the git button runs in a thread's working folder:
-  commit (every change), commit and push, push, or pull. Logged as
-  events, one at a time and never during a turn; shown on the thread's
-  row and as one entry in its last turn.
+  commit (every change), commit and push, push, or pull; or, through the
+  user's `gh`, open the branch's pull request (alone or at the end of a
+  chain), update its branch on GitHub and pull it, or merge it (ADR
+  0019). Logged as events, one at a time and never during a turn; shown
+  on the thread's row and as one entry in its last turn.
+- **Chain**: a git action of several steps ("Commit, push & open PR"),
+  run as one; the button shows the steps done, the one running and those
+  to come.
+- **Pull request draft**: a title and Markdown description a small model
+  writes, through the user's own `claude`, for what a thread's branch
+  holds against the default branch (`draft_pull_request`, ADR 0019). A
+  query; the user edits it before the pull request opens.
+- **Update branch**: GitHub's own update of a pull request's branch with
+  its base (by rebase, or by merging the base in), which the git button
+  then pulls here; nothing is force-pushed from oneiric.
 - **Pull request (thread's)**: the open (else newest) pull request of
   the branch a thread's working folder pushes to, as GitHub says through
   the user's own `gh`: number, title, state (open, draft, merged,

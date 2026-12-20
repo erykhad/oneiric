@@ -31,7 +31,9 @@
 //!             conversation-always-allowed, conversation-jump,
 //!             subagents-list, subagent-open, subagent-running, subagents-empty,
 //!             changes-list, changes-clean, changes-not-a-repository, changes-many,
-//!             changes-git-running, changes-git-failed
+//!             changes-git-running, changes-git-failed,
+//!             changes-open-pr, changes-update-branch, changes-ready-to-merge,
+//!             changes-pr-chain, pull-request-editor
 //! ```
 //!
 //! The `conversation-*` components are the selected thread's conversation
@@ -66,6 +68,7 @@ use oneiric_protocol::{
     ProjectId, ThreadId, WireProject, WireThread, WireThreadStatus, WireWorktreeStatus,
 };
 use oneiric_ui::clock::unix_now_ms;
+use oneiric_ui::view_model::git_bar::GitChoice;
 use oneiric_ui::view_model::settings::{
     ClientPreferences, SETTINGS_CHANGED, SectionId, SettingsChange, SettingsModel,
 };
@@ -104,7 +107,9 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           conversation-always-edit, conversation-always-allowed, conversation-jump, \
                           subagents-list, subagent-open, subagent-running, subagents-empty, \
                           changes-list, changes-clean, changes-not-a-repository, changes-many, \
-                          changes-git-running, changes-git-failed";
+                          changes-git-running, changes-git-failed, \
+                          changes-open-pr, changes-update-branch, changes-ready-to-merge, \
+                          changes-pr-chain, pull-request-editor";
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
@@ -119,6 +124,9 @@ enum Component {
     Deleting(Box<WorkspaceModel>, Target),
     /// The workspace over a model, with the command palette open.
     Palette(Box<WorkspaceModel>),
+    /// The workspace over a model, with board 3's pull request editor
+    /// open on a draft.
+    PullRequestEditor(Box<WorkspaceModel>),
     /// The workspace over a model, its conversation scrolled to the top.
     ScrolledUp(Box<WorkspaceModel>),
     /// The settings window over a model, with text in its search box, on
@@ -177,6 +185,8 @@ fn component(name: &str) -> Option<Component> {
                 Target::Thread(ThreadId::new(4)),
             ))
         }
+        "pull-request-editor" => WorkspaceModel::fixture_github(name)
+            .map(|model| Component::PullRequestEditor(Box::new(model))),
         "delete-project" => Some(Component::Deleting(
             Box::new(WorkspaceModel::fixture_with_projects()),
             Target::Project(ProjectId::new(1)),
@@ -449,6 +459,7 @@ fn providers_fixture(component: &str) -> Option<SettingsModel> {
                     sign_in,
                 },
                 pull_requests: Vec::new(),
+                on_github: Vec::new(),
                 read_at_ms: None,
                 stale: false,
                 problem: None,
@@ -616,6 +627,7 @@ fn main() {
                 | Component::Renaming(..)
                 | Component::Deleting(..)
                 | Component::Palette(..)
+                | Component::PullRequestEditor(..)
                 | Component::ScrolledUp(..) => size(px(1200.0), px(720.0)),
                 Component::Settings(..) => SETTINGS_WINDOW,
                 Component::Preview(_) => size(px(1280.0), px(980.0)),
@@ -634,8 +646,12 @@ fn main() {
                 },
                 move |window, cx| {
                     // A dialog slides in: capture it once it is still.
-                    let settle =
-                        matches!(component, Component::Deleting(..) | Component::Palette(..));
+                    let settle = matches!(
+                        component,
+                        Component::Deleting(..)
+                            | Component::Palette(..)
+                            | Component::PullRequestEditor(..)
+                    );
                     if let Some(path) = out {
                         if settle {
                             window
@@ -701,6 +717,34 @@ fn main() {
                             window.defer(cx, move |window, cx| {
                                 opening
                                     .update(cx, |view, cx| view.open_command_palette(window, cx));
+                            });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::PullRequestEditor(model) => {
+                            let view = cx.new(|cx| WorkspaceView::new(*model, window, cx));
+                            let opening = view.clone();
+                            window.defer(cx, move |window, cx| {
+                                opening.update(cx, |view, cx| {
+                                    view.click_git(
+                                        GitChoice::CommitPushAndOpenPullRequest,
+                                        window,
+                                        cx,
+                                    );
+                                    view.pull_request_draft(
+                                        ThreadId::new(4),
+                                        Ok((
+                                            "Rate-limit /api/export per org".into(),
+                                            "main".into(),
+                                            "## Summary\n\n- Redis-backed limiter, 10 requests \
+                                             per minute per org\n- 429 with Retry-After in \
+                                             seconds\n\n## Testing\n\n- pnpm vitest rateLimit · \
+                                             6 passed"
+                                                .into(),
+                                        )),
+                                        window,
+                                        cx,
+                                    );
+                                });
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }

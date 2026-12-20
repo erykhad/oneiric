@@ -326,6 +326,12 @@ impl AppView {
             Update::CommitDraft { thread_id, draft } => self.workspace.update(cx, |view, cx| {
                 view.commit_draft(thread_id, draft, window, cx);
             }),
+            Update::PullRequestDraft { thread_id, draft } => {
+                self.workspace.update(cx, |view, cx| {
+                    let draft = draft.map(|draft| (draft.title, draft.base, draft.body));
+                    view.pull_request_draft(thread_id, draft, window, cx);
+                });
+            }
             Update::Usage(usage) => self
                 .workspace
                 .update(cx, |view, cx| view.set_usage(usage, cx)),
@@ -431,6 +437,9 @@ impl AppView {
             }
             WorkspaceEvent::DraftCommitMessage { thread_id } => {
                 self.commands.draft_commit_message(*thread_id);
+            }
+            WorkspaceEvent::DraftPullRequest { thread_id } => {
+                self.commands.draft_pull_request(*thread_id);
             }
             WorkspaceEvent::ReadTranscript { thread_id, before } => {
                 self.commands.read_transcript(*thread_id, *before);

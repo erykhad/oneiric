@@ -51,7 +51,10 @@ pub use command::Command;
 pub use decide::{DecideContext, DecideError, Decision, RESUME_WITHIN_MS, decide};
 pub use effect::Effect;
 pub use event::{Event, Subject};
-pub use git::{GitAction, GitRun, GitRunState, GitStep, thread_branch};
+pub use git::{
+    GitAction, GitRun, GitRunState, GitStep, MergeMethod, PullRequestText, UpdateMethod,
+    thread_branch,
+};
 pub use ids::{ProjectId, ThreadId, Timestamp};
 pub use root::ProjectRoot;
 pub use state::{Project, State, Thread, Worktree, WorktreeState};

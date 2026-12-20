@@ -72,7 +72,7 @@ mod wire;
 mod worktrees;
 
 pub use claude::{ClaudeExecutor, IDLE_STOP_AFTER};
-pub use github::{GithubServices, PULL_REQUESTS_INTERVAL};
+pub use github::{GithubRefresh, GithubServices, PULL_REQUESTS_INTERVAL};
 pub use transcript::{LiveStreaming, StreamingFeed};
 pub use worktrees::DaemonExecutor;
 
@@ -631,6 +631,25 @@ impl Connection {
                 let drafter = self.drafter.clone();
                 let task = self.drafts.spawn(async move {
                     commit::reply(request_id, commit::draft(drafter.as_ref(), folder).await)
+                });
+                self.draft_requests.insert(task.id(), request_id);
+                Ok(())
+            }
+            Ok(ClientMessage::DraftPullRequest {
+                request_id,
+                thread_id,
+            }) => {
+                let folder = self
+                    .engine
+                    .working_folder(wire::thread_from_wire(thread_id))
+                    .await
+                    .map_err(ConnectionError::Engine)?;
+                let drafter = self.drafter.clone();
+                let task = self.drafts.spawn(async move {
+                    commit::pull_request_reply(
+                        request_id,
+                        commit::draft_pull_request(drafter.as_ref(), folder).await,
+                    )
                 });
                 self.draft_requests.insert(task.id(), request_id);
                 Ok(())

@@ -7,11 +7,13 @@
 
 use oneiric_core::{
     AlwaysAllow, Answer, ApprovalDecision, Command, Event, GitAction, GitRun, GitRunState, GitStep,
-    PermissionMode, Project, ProjectId, RequestKind, Thread, ThreadId, ThreadStatus, Worktree,
-    WorktreeState,
+    MergeMethod, PermissionMode, Project, ProjectId, PullRequestText, RequestKind, Thread,
+    ThreadId, ThreadStatus, UpdateMethod, Worktree, WorktreeState,
 };
 use oneiric_engine::{Change, CommittedEvent};
-use oneiric_protocol::git::{WireGitAction, WireGitRun, WireGitRunState, WireGitStep};
+use oneiric_protocol::git::{
+    WireGitAction, WireGitRun, WireGitRunState, WireGitStep, WireMergeMethod, WireUpdateMethod,
+};
 use oneiric_protocol::providers::{
     WireFoundBy, WireMissing, WireModel, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
 };
@@ -57,11 +59,17 @@ pub(crate) fn command(command: WireCommand) -> Command {
             action,
             message,
             new_branch,
+            pull_request,
         } => Command::RunGitAction {
             thread_id: thread_id_from_wire(thread_id),
             action: git_action_from_wire(action),
             message,
             new_branch,
+            pull_request: pull_request.map(|text| PullRequestText {
+                title: text.title,
+                body: text.body,
+                draft: text.draft,
+            }),
         },
         WireCommand::ArchiveProject { project_id } => Command::ArchiveProject {
             project_id: project_id_from_wire(project_id),
@@ -235,6 +243,31 @@ fn git_action_from_wire(action: WireGitAction) -> GitAction {
         WireGitAction::CommitAndPush => GitAction::CommitAndPush,
         WireGitAction::Push => GitAction::Push,
         WireGitAction::Pull => GitAction::Pull,
+        WireGitAction::OpenPullRequest => GitAction::OpenPullRequest,
+        WireGitAction::PushAndOpenPullRequest => GitAction::PushAndOpenPullRequest,
+        WireGitAction::CommitPushAndOpenPullRequest => GitAction::CommitPushAndOpenPullRequest,
+        WireGitAction::UpdateBranch => GitAction::UpdateBranch(UpdateMethod::Rebase),
+        WireGitAction::UpdateBranchByMerge => GitAction::UpdateBranch(UpdateMethod::Merge),
+        WireGitAction::SquashAndMerge => GitAction::MergePullRequest(MergeMethod::Squash),
+        WireGitAction::MergeCommit => GitAction::MergePullRequest(MergeMethod::Merge),
+        WireGitAction::RebaseAndMerge => GitAction::MergePullRequest(MergeMethod::Rebase),
+    }
+}
+
+fn git_action_to_wire(action: GitAction) -> WireGitAction {
+    match action {
+        GitAction::Commit => WireGitAction::Commit,
+        GitAction::CommitAndPush => WireGitAction::CommitAndPush,
+        GitAction::Push => WireGitAction::Push,
+        GitAction::Pull => WireGitAction::Pull,
+        GitAction::OpenPullRequest => WireGitAction::OpenPullRequest,
+        GitAction::PushAndOpenPullRequest => WireGitAction::PushAndOpenPullRequest,
+        GitAction::CommitPushAndOpenPullRequest => WireGitAction::CommitPushAndOpenPullRequest,
+        GitAction::UpdateBranch(UpdateMethod::Rebase) => WireGitAction::UpdateBranch,
+        GitAction::UpdateBranch(UpdateMethod::Merge) => WireGitAction::UpdateBranchByMerge,
+        GitAction::MergePullRequest(MergeMethod::Squash) => WireGitAction::SquashAndMerge,
+        GitAction::MergePullRequest(MergeMethod::Merge) => WireGitAction::MergeCommit,
+        GitAction::MergePullRequest(MergeMethod::Rebase) => WireGitAction::RebaseAndMerge,
     }
 }
 
@@ -242,12 +275,7 @@ fn git_action_from_wire(action: WireGitAction) -> GitAction {
 /// transcript.
 pub(crate) fn git_run(run: &GitRun) -> WireGitRun {
     WireGitRun {
-        action: match run.action {
-            GitAction::Commit => WireGitAction::Commit,
-            GitAction::CommitAndPush => WireGitAction::CommitAndPush,
-            GitAction::Push => WireGitAction::Push,
-            GitAction::Pull => WireGitAction::Pull,
-        },
+        action: git_action_to_wire(run.action),
         started_at_ms: run.started_at.as_millis(),
         steps: run
             .steps
@@ -265,6 +293,29 @@ pub(crate) fn git_run(run: &GitRun) -> WireGitRun {
                     branch: branch.clone(),
                 },
                 GitStep::Pulled { commits } => WireGitStep::Pulled { commits: *commits },
+                GitStep::PullRequestOpened { number, url } => WireGitStep::PullRequestOpened {
+                    number: *number,
+                    url: url.clone(),
+                },
+                GitStep::PullRequestFound { number, url } => WireGitStep::PullRequestFound {
+                    number: *number,
+                    url: url.clone(),
+                },
+                GitStep::BranchUpdated { number, method } => WireGitStep::BranchUpdated {
+                    number: *number,
+                    method: match method {
+                        UpdateMethod::Rebase => WireUpdateMethod::Rebase,
+                        UpdateMethod::Merge => WireUpdateMethod::Merge,
+                    },
+                },
+                GitStep::PullRequestMerged { number, method } => WireGitStep::PullRequestMerged {
+                    number: *number,
+                    method: match method {
+                        MergeMethod::Squash => WireMergeMethod::Squash,
+                        MergeMethod::Merge => WireMergeMethod::Merge,
+                        MergeMethod::Rebase => WireMergeMethod::Rebase,
+                    },
+                },
             })
             .collect(),
         outcome: match &run.state {
@@ -594,6 +645,27 @@ mod tests {
     use oneiric_provider_claude::PlanUsage;
 
     use super::*;
+
+    /// Every git action keeps its name both ways.
+    #[test]
+    fn every_git_action_round_trips_through_the_wire() {
+        for action in [
+            WireGitAction::Commit,
+            WireGitAction::CommitAndPush,
+            WireGitAction::Push,
+            WireGitAction::Pull,
+            WireGitAction::OpenPullRequest,
+            WireGitAction::PushAndOpenPullRequest,
+            WireGitAction::CommitPushAndOpenPullRequest,
+            WireGitAction::UpdateBranch,
+            WireGitAction::UpdateBranchByMerge,
+            WireGitAction::SquashAndMerge,
+            WireGitAction::MergeCommit,
+            WireGitAction::RebaseAndMerge,
+        ] {
+            assert_eq!(git_action_to_wire(git_action_from_wire(action)), action);
+        }
+    }
 
     #[test]
     fn usage_goes_out_as_the_provider_worked_it_out() {

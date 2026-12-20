@@ -59,6 +59,30 @@ pub struct PullRequest {
     pub checks: Option<Checks>,
     /// The branch it would merge into.
     pub base_branch: String,
+    /// Whether GitHub would merge it now, and if not, why; `None` when
+    /// GitHub did not say.
+    pub merge_state: Option<MergeState>,
+}
+
+/// GitHub's `mergeStateStatus`: whether the pull request can be merged
+/// now, and what stands in the way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeState {
+    /// Mergeable, with passing checks.
+    Clean,
+    /// Mergeable, but some checks that are not required fail.
+    Unstable,
+    /// Mergeable once its branch is brought up to date with the base
+    /// (the base branch's protection asks for that).
+    Behind,
+    /// Blocked by the base branch's rules: a review or check missing.
+    Blocked,
+    /// Conflicts with the base.
+    Dirty,
+    /// A draft cannot be merged.
+    Draft,
+    /// GitHub is still working it out.
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,7 +185,7 @@ impl<'a> Query<'a> {
         }
         format!(
             "query({}) {{ rateLimit {{ cost remaining resetAt }} {fields}}} fragment pulls on PullRequestConnection {{ nodes {{ \
-             number title url state isDraft reviewDecision baseRefName isCrossRepository \
+             number title url state isDraft reviewDecision mergeStateStatus baseRefName isCrossRepository \
              commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state }} }} }} }} }} }}",
             variables.join(", ")
         )
@@ -279,6 +303,8 @@ struct Node {
     #[serde(default)]
     is_draft: bool,
     review_decision: Option<String>,
+    #[serde(default)]
+    merge_state_status: Option<String>,
     base_ref_name: String,
     #[serde(default)]
     is_cross_repository: bool,
@@ -348,6 +374,15 @@ fn pick(nodes: &[Option<Node>]) -> Option<PullRequest> {
                 _ => None,
             }),
         base_branch: node.base_ref_name.clone(),
+        merge_state: node.merge_state_status.as_deref().map(|state| match state {
+            "CLEAN" | "HAS_HOOKS" => MergeState::Clean,
+            "UNSTABLE" => MergeState::Unstable,
+            "BEHIND" => MergeState::Behind,
+            "BLOCKED" => MergeState::Blocked,
+            "DIRTY" => MergeState::Dirty,
+            "DRAFT" => MergeState::Draft,
+            _ => MergeState::Unknown,
+        }),
     })
 }
 
@@ -371,6 +406,9 @@ mod tests {
         let query = Query::new(&heads);
         let text = query.text();
         assert!(text.contains("rateLimit { cost remaining resetAt }"));
+        // Checked against GitHub (2026-12-20): still one point, and no
+        // preview header needed.
+        assert!(text.contains(" mergeStateStatus "));
         assert!(text.starts_with(
             "query($o0: String!, $n0: String!, $h0_0: String!, $h0_1: String!, $h0_2: String!, \
              $o1: String!, $n1: String!, $h1_0: String!)"
@@ -421,6 +459,8 @@ mod tests {
                 review: None,
                 checks: Some(Checks::Pending),
                 base_branch: "main".into(),
+                // Recorded before the query asked for it.
+                merge_state: None,
             })
         );
         assert_eq!(found[1], None, "a repository GitHub could not resolve");
@@ -437,6 +477,7 @@ mod tests {
             "number": number, "title": format!("PR {number}"),
             "url": format!("https://github.com/o/n/pull/{number}"),
             "state": state, "isDraft": draft, "reviewDecision": "CHANGES_REQUESTED",
+            "mergeStateStatus": "BEHIND",
             "baseRefName": "main", "isCrossRepository": fork,
             "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "FAILURE" } } }] }
         })
@@ -466,6 +507,7 @@ mod tests {
                 Some(Checks::Failing)
             )
         );
+        assert_eq!(found.merge_state, Some(MergeState::Behind));
         let latest = read(vec![
             node(8, "CLOSED", false, false),
             node(5, "MERGED", false, false),

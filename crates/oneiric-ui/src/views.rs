@@ -140,6 +140,10 @@ pub enum WorkspaceEvent {
     /// for the commit message editor. It arrives through
     /// [`WorkspaceView::commit_draft`].
     DraftCommitMessage { thread_id: ThreadId },
+    /// Ask the daemon to draft `thread_id`'s pull request, for the pull
+    /// request editor. It arrives through
+    /// [`WorkspaceView::pull_request_draft`].
+    DraftPullRequest { thread_id: ThreadId },
 }
 
 actions!(
@@ -469,6 +473,8 @@ pub struct WorkspaceView {
     message: Entity<InputState>,
     /// The commit message editor's field, while it is open.
     commit_input: git::CommitInput,
+    /// The pull request editor's fields, while it is open.
+    pull_request_inputs: git::PullRequestInputs,
     /// The placeholder it was last given ([`Self::sync_message_placeholder`]).
     message_placeholder: &'static str,
     /// The field in the row being renamed; one rename at a time.
@@ -571,6 +577,7 @@ impl WorkspaceView {
             composer,
             message,
             commit_input: None,
+            pull_request_inputs: None,
             message_placeholder: MESSAGE_PLACEHOLDER,
             rename,
             focus: cx.focus_handle(),

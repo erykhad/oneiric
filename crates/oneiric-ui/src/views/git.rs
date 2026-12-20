@@ -1,7 +1,9 @@
 //! The git button (ADR 0017; the design canvas's board 2): the branch row
 //! at the bottom of the Changes tab, with the next step as its button and
 //! every step in its menu; what a running action has done; why the last
-//! one stopped; "Commit straight to main?"; and the commit message editor.
+//! one stopped; "Commit straight to main?"; the commit message editor;
+//! and the pull request editor (board 3's "New pull request", ADR 0019),
+//! in a dialog until the Pull requests panel exists.
 //!
 //! What each part says comes from [`crate::view_model::git_bar`] and the
 //! workspace model; the view only draws it and turns clicks into
@@ -15,7 +17,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dialog::DialogFooter;
-use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, Sizable as _, WindowExt as _};
@@ -25,11 +27,13 @@ use crate::components::{ActionButton, MenuTrigger, TriggerFace};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{ActiveColors as _, Color, IconSize, StyledTypography as _, TextSize};
 use crate::view_model::Tone;
-use crate::view_model::git_bar::GitChoice;
+use crate::view_model::git_bar::{GitChoice, StepState};
 use crate::view_model::{GitClick, GuardAnswer};
 
 const GIT_BRANCH_ICON: &str = "icons/git-branch.svg";
 const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
+const CHECK_ICON: &str = "icons/check.svg";
+const PULL_REQUEST_WIDTH: Pixels = px(560.);
 /// The branch row: 40, a toolbar row with room for a control.
 const BAR_HEIGHT: Pixels = px(40.);
 const DIALOG_WIDTH: Pixels = px(420.);
@@ -51,6 +55,8 @@ impl WorkspaceView {
         .disabled(!free || next.is_none());
         if !free || next.is_none() {
             button = button.subtle();
+        } else if bar.primary {
+            button = button.success();
         }
         if let Some(busy) = bar.busy.clone() {
             button = button.tooltip(busy);
@@ -67,13 +73,16 @@ impl WorkspaceView {
             TriggerFace::Icon(Box::new(Icon::empty().path(CHEVRON_DOWN_ICON))),
         )
         .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
-            for (choice, can) in menu_items.clone() {
+            for item in menu_items.clone() {
                 let view = view.clone();
-                menu = menu.item(PopupMenuItem::new(choice.label()).disabled(!can).on_click(
-                    move |_, window, cx| {
-                        let _ = view.update(cx, |this, cx| this.click_git(choice, window, cx));
-                    },
-                ));
+                let choice = item.choice;
+                menu = menu.item(
+                    PopupMenuItem::new(item.label)
+                        .disabled(!item.enabled)
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| this.click_git(choice, window, cx));
+                        }),
+                );
             }
             menu
         });
@@ -119,12 +128,43 @@ impl WorkspaceView {
             .child(button)
             .child(menu);
         let lines = bar.progress.iter().map(|line| {
+            let (mark, text) = match line.state {
+                StepState::Done => (
+                    svg()
+                        .path(CHECK_ICON)
+                        .size(IconSize::XSmall.px())
+                        .text_color(colors.color(Color::Tone(Tone::Success)))
+                        .into_any_element(),
+                    colors.color(Color::Muted),
+                ),
+                StepState::Doing => (
+                    div()
+                        .size(IconSize::XSmall.px())
+                        .rounded_full()
+                        .border_2()
+                        .border_color(colors.color(Color::Tone(Tone::Info)))
+                        .into_any_element(),
+                    colors.text,
+                ),
+                StepState::ToCome => (
+                    div()
+                        .size(IconSize::XSmall.px())
+                        .rounded_full()
+                        .border_1()
+                        .border_color(colors.border_strong)
+                        .into_any_element(),
+                    colors.color(Color::Disabled),
+                ),
+            };
             div()
                 .px_3()
-                .truncate()
+                .flex()
+                .items_center()
+                .gap_2()
                 .typography(TextSize::Meta, cx)
-                .text_color(colors.color(Color::Muted))
-                .child(line.clone())
+                .text_color(text)
+                .child(div().flex_none().child(mark))
+                .child(div().min_w_0().truncate().child(line.text.clone()))
         });
         let failure = bar.failure.clone().map(|message| {
             let first = message.lines().next().unwrap_or_default().to_owned();
@@ -152,8 +192,9 @@ impl WorkspaceView {
         )
     }
 
-    /// The user picked `choice`: send it, or ask first, or write a message.
-    fn click_git(&mut self, choice: GitChoice, window: &mut Window, cx: &mut Context<Self>) {
+    /// The user picked `choice`: send it, or ask first, or write a message
+    /// or a pull request first.
+    pub fn click_git(&mut self, choice: GitChoice, window: &mut Window, cx: &mut Context<Self>) {
         let click = self.model.click_git(choice);
         self.git_clicked(click, window, cx);
         if self.model.git_guard().is_some() {
@@ -167,6 +208,10 @@ impl WorkspaceView {
             GitClick::Draft(thread_id) => {
                 cx.emit(WorkspaceEvent::DraftCommitMessage { thread_id });
                 self.open_commit_editor(window, cx);
+            }
+            GitClick::DraftPullRequest(thread_id) => {
+                cx.emit(WorkspaceEvent::DraftPullRequest { thread_id });
+                self.open_pull_request_editor(window, cx);
             }
             GitClick::Nothing => {}
         }
@@ -349,5 +394,170 @@ impl WorkspaceView {
     }
 }
 
+impl WorkspaceView {
+    /// Board 3's "New pull request": its title and description, drafted
+    /// by a small model and edited here, then opened (or opened as a
+    /// draft) as the last step of the chain the user picked. A dialog
+    /// until the Pull requests panel exists.
+    fn open_pull_request_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.model.pull_request_editor().cloned() else {
+            return;
+        };
+        let title = cx.new(|cx| InputState::new(window, cx).placeholder("Drafting a title…"));
+        let body = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(10)
+                .placeholder("Drafting a description…")
+        });
+        self.pull_request_inputs = Some((title.clone(), body.clone()));
+        let view = cx.entity().downgrade();
+        let choice = editor.choice;
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let colors = cx.colors();
+            let submit = {
+                let view = view.clone();
+                let (title, body) = (title.clone(), body.clone());
+                move |draft: bool, window: &mut Window, cx: &mut App| {
+                    let title = title.read(cx).value().to_string();
+                    let body = body.read(cx).value().to_string();
+                    let mut sent = false;
+                    let _ = view.update(cx, |this, cx| {
+                        let click = this.model.submit_pull_request(&title, &body, draft);
+                        sent = matches!(click, GitClick::Send(..));
+                        this.git_clicked(click, window, cx);
+                    });
+                    if sent {
+                        window.close_dialog(cx);
+                    }
+                }
+            };
+            let open = view
+                .upgrade()
+                .and_then(|view| view.read(cx).model.pull_request_editor().cloned());
+            let problem = open.as_ref().and_then(|editor| editor.problem.clone());
+            let heading = match open.as_ref().and_then(|editor| editor.base.clone()) {
+                Some(base) => format!("New pull request into {base}"),
+                None => "New pull request".to_owned(),
+            };
+            let label = |text: &'static str| {
+                div()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.text_muted)
+                    .child(text)
+            };
+            let cancel_view = view.clone();
+            let as_draft = submit.clone();
+            dialog
+                .title(div().typography(TextSize::Ui, cx).child(heading))
+                .w(PULL_REQUEST_WIDTH)
+                .on_close(move |_, _window, cx| {
+                    let _ = cancel_view.update(cx, |this, cx| {
+                        this.model.cancel_pull_request();
+                        this.pull_request_inputs = None;
+                        cx.notify();
+                    });
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(label("Title"))
+                        .child(div().child(Input::new(&title)).tagged(Tag::new(
+                            selector::PULL_REQUEST_TITLE,
+                            Role::TextInput,
+                            "Pull request title",
+                        )))
+                        .child(label("Description"))
+                        .child(
+                            div()
+                                .h(px(220.))
+                                .child(Textarea::new(&body).h_full())
+                                .tagged(Tag::new(
+                                    selector::PULL_REQUEST_BODY,
+                                    Role::TextInput,
+                                    "Pull request description",
+                                )),
+                        )
+                        .children(problem.map(|problem| {
+                            div()
+                                .typography(TextSize::Meta, cx)
+                                .text_color(colors.color(Color::Tone(Tone::Error)))
+                                .child(format!("No draft: {problem}"))
+                        }))
+                        .children(choice.pull_request_note().map(|note| {
+                            div()
+                                .typography(TextSize::Meta, cx)
+                                .text_color(colors.text_muted)
+                                .child(note)
+                        })),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new(selector::PULL_REQUEST_CANCEL)
+                                .label("Cancel")
+                                .outline()
+                                .small()
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new(selector::PULL_REQUEST_DRAFT)
+                                .label("Draft")
+                                .outline()
+                                .small()
+                                .on_click(move |_, window, cx| as_draft(true, window, cx)),
+                        )
+                        .child(
+                            Button::new(selector::PULL_REQUEST_SUBMIT)
+                                .label(choice.label())
+                                .primary()
+                                .small()
+                                .on_click(move |_, window, cx| submit(false, window, cx)),
+                        ),
+                )
+        });
+    }
+
+    /// The daemon drafted `thread_id`'s pull request (title, base and
+    /// description), or said why it could not: the editor starts from it.
+    pub fn pull_request_draft(
+        &mut self,
+        thread_id: oneiric_protocol::ThreadId,
+        draft: Result<(String, String, String), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match &draft {
+            Ok((title, base, body)) => self
+                .model
+                .pull_request_drafted(thread_id, title, base, body),
+            Err(reason) => self.model.pull_request_draft_failed(thread_id, reason),
+        }
+        let text = self
+            .model
+            .pull_request_editor()
+            .filter(|editor| editor.thread_id == thread_id)
+            .map(|editor| (editor.title.clone(), editor.body.clone()));
+        if let (Some((Some(title), Some(body))), Some((title_input, body_input))) =
+            (text, self.pull_request_inputs.as_ref())
+        {
+            title_input.update(cx, |input, cx| {
+                input.set_placeholder("Title", window, cx);
+                input.set_value(title, window, cx);
+            });
+            body_input.update(cx, |input, cx| {
+                input.set_placeholder("Describe the change (Markdown)", window, cx);
+                input.set_value(body, window, cx);
+            });
+        }
+        cx.notify();
+    }
+}
+
 /// The input the commit message editor writes in, while it is open.
 pub(super) type CommitInput = Option<Entity<TextareaState>>;
+
+/// The pull request editor's title and description fields, while it is
+/// open.
+pub(super) type PullRequestInputs = Option<(Entity<InputState>, Entity<TextareaState>)>;

@@ -1,5 +1,6 @@
-//! A commit message for a working folder's changes, drafted by a small
-//! model through the user's own `claude` (ADR 0016): one print-mode run
+//! A commit message for a working folder's changes (ADR 0016), or the
+//! title and description of a branch's pull request (ADR 0019), drafted
+//! by a small model through the user's own `claude`: one print-mode run
 //! with no tools, no session saved and no MCP servers, the changes on
 //! stdin, and one JSON result on stdout. It uses the login `claude`
 //! already has; nothing is sent anywhere else.
@@ -40,6 +41,37 @@ Add no trailers such as Co-Authored-By or Signed-off-by, and do not mention AI o
 change. When recent commit subjects of the repository are given, follow their conventions, such \
 as a prefix like \"feat:\" or a scope, and their capitalisation, within the same limits.";
 
+/// What the model is told when it writes a pull request: its whole
+/// system prompt, as for a commit message.
+pub(crate) const PULL_REQUEST_INSTRUCTIONS: &str = "You write the title and description of a \
+GitHub pull request for the branch you are given. Reply with the title on the first line, then a \
+blank line, then the description, and nothing else. The title is at most 72 characters, says \
+what the change does in the imperative mood (\"Add\", \"Fix\"), and has no period at the end \
+and no prefix such as \"Title:\". The description is GitHub Markdown: a \"## Summary\" section \
+of a few bullet points saying what changed and why, then a \"## Testing\" section only when the \
+commits or changes show how it was tested. Keep it short and factual; do not invent tests, \
+issues or numbers. Use no code fence around the reply. Do not mention AI or who wrote the \
+change, and add no trailers such as Co-Authored-By.";
+
+/// What a branch's pull request would hold, as the daemon read it from
+/// git: its commits since it left the base branch and its changes since
+/// then, uncommitted ones included.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BranchToDescribe {
+    /// The branch it would merge into.
+    pub base: String,
+    /// The branch's commits' messages, oldest first.
+    pub commits: Vec<String>,
+    /// The summary of changed tracked files, whole.
+    pub stat: String,
+    /// Their changes, as a unified diff, maybe cut.
+    pub diff: String,
+    /// Whether `diff` was cut.
+    pub truncated: bool,
+    /// Untracked files that are not ignored.
+    pub untracked: Vec<String>,
+}
+
 /// What a commit would hold, as the daemon read it from git.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChangesToDescribe {
@@ -56,7 +88,8 @@ pub struct ChangesToDescribe {
     pub recent_subjects: Vec<String>,
 }
 
-/// A drafted commit message.
+/// A drafted commit message, or a pull request's text: `subject` is then
+/// its title and `body` its description.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitMessage {
     /// The first line.
@@ -76,15 +109,15 @@ pub enum DraftError {
     #[error("claude is not signed in ({0}); run claude in a terminal and sign in with /login")]
     NotLoggedIn(String),
     /// `claude` answered with no message.
-    #[error("claude wrote no commit message")]
+    #[error("claude wrote nothing")]
     Empty,
-    #[error("claude did not finish the commit message within {}s", .after.as_secs())]
+    #[error("claude did not finish the draft within {}s", .after.as_secs())]
     TimedOut { after: Duration },
     /// `claude` could not be started.
     #[error("claude could not be started: {0}")]
     Start(String),
     /// `claude` ran and failed: what it said.
-    #[error("claude could not draft a commit message: {0}")]
+    #[error("claude could not draft it: {0}")]
     Failed(String),
 }
 
@@ -96,6 +129,10 @@ pub type Drafting = Pin<Box<dyn Future<Output = Result<CommitMessage, DraftError
 pub trait CommitDrafter: Send + Sync + 'static {
     /// Draft a message for `changes`, running in the working folder `cwd`.
     fn draft(&self, cwd: PathBuf, changes: ChangesToDescribe) -> Drafting;
+
+    /// Draft a pull request's title (`subject`) and description (`body`)
+    /// for `branch`, running in the working folder `cwd`.
+    fn draft_pull_request(&self, cwd: PathBuf, branch: BranchToDescribe) -> Drafting;
 }
 
 /// The user's own `claude`, found again (at the path the settings name as
@@ -112,8 +149,10 @@ impl UsersClaudeDrafter {
     }
 }
 
-impl CommitDrafter for UsersClaudeDrafter {
-    fn draft(&self, cwd: PathBuf, changes: ChangesToDescribe) -> Drafting {
+impl UsersClaudeDrafter {
+    /// Run a draft's `claude` in `cwd` with `instructions` as its system
+    /// prompt and `input` on stdin.
+    fn run(&self, cwd: PathBuf, instructions: &'static str, input: String) -> Drafting {
         let explicit = self.config.borrow().path.clone();
         Box::pin(async move {
             let claude = Claude::find(explicit.as_deref())?;
@@ -121,11 +160,21 @@ impl CommitDrafter for UsersClaudeDrafter {
             let spawn = with_env(
                 Spawn::background(claude.program())
                     .current_dir(cwd)
-                    .args(command_args()),
+                    .args(command_args_with(instructions)),
                 &[],
             );
-            run_draft(spawn, prompt(&changes), DRAFT_TIMEOUT).await
+            run_draft(spawn, input, DRAFT_TIMEOUT).await
         })
+    }
+}
+
+impl CommitDrafter for UsersClaudeDrafter {
+    fn draft(&self, cwd: PathBuf, changes: ChangesToDescribe) -> Drafting {
+        self.run(cwd, INSTRUCTIONS, prompt(&changes))
+    }
+
+    fn draft_pull_request(&self, cwd: PathBuf, branch: BranchToDescribe) -> Drafting {
+        self.run(cwd, PULL_REQUEST_INSTRUCTIONS, pull_request_prompt(&branch))
     }
 }
 
@@ -134,7 +183,13 @@ impl CommitDrafter for UsersClaudeDrafter {
 /// at all, no session saved to disk, none of the user's MCP servers or
 /// slash commands; [`INSTRUCTIONS`] as the system prompt. The changes go
 /// on stdin, which has no length limit, unlike a command line.
+#[cfg(test)]
 pub(crate) fn command_args() -> Vec<OsString> {
+    command_args_with(INSTRUCTIONS)
+}
+
+/// The same flags, with `instructions` as the system prompt.
+pub(crate) fn command_args_with(instructions: &str) -> Vec<OsString> {
     [
         "-p",
         "--model",
@@ -147,7 +202,7 @@ pub(crate) fn command_args() -> Vec<OsString> {
         "--strict-mcp-config",
         "--disable-slash-commands",
         "--system-prompt",
-        INSTRUCTIONS,
+        instructions,
     ]
     .into_iter()
     .map(OsString::from)
@@ -191,6 +246,36 @@ pub(crate) fn prompt(changes: &ChangesToDescribe) -> String {
                 "\n[The diff was cut to fit; the list of changed files above is complete.]\n",
             );
         }
+    }
+    prompt
+}
+
+/// What a pull request draft's `claude` reads on stdin: the base, the
+/// branch's commits, then its changes, the summary of files first.
+pub(crate) fn pull_request_prompt(branch: &BranchToDescribe) -> String {
+    let mut prompt = format!(
+        "Write the pull request for this branch, which would merge into {}.\n",
+        branch.base
+    );
+    if !branch.commits.is_empty() {
+        prompt.push_str("\nIts commits, oldest first:\n");
+        for message in &branch.commits {
+            prompt.push_str("---\n");
+            prompt.push_str(message.trim_end());
+            prompt.push('\n');
+        }
+    }
+    let changes = ChangesToDescribe {
+        stat: branch.stat.clone(),
+        diff: branch.diff.clone(),
+        truncated: branch.truncated,
+        untracked: branch.untracked.clone(),
+        recent_subjects: Vec::new(),
+    };
+    // The same sections as a commit's, after the first line.
+    let described = self::prompt(&changes);
+    if let Some((_, sections)) = described.split_once('\n') {
+        prompt.push_str(sections);
     }
     prompt
 }
@@ -391,6 +476,49 @@ mod tests {
              feat(ui): show status\nfix: retry\n\
              \nChanged files:\n a.rs | 1 +\n"
         );
+    }
+
+    #[test]
+    fn a_pull_request_prompt_gives_the_base_the_commits_then_the_changes() {
+        let prompt = pull_request_prompt(&BranchToDescribe {
+            base: "main".into(),
+            commits: vec!["Add a limiter\n\nTen a minute.".into(), "Test it".into()],
+            stat: " src/a.rs | 2 +-\n".into(),
+            diff: "+new\n".into(),
+            truncated: false,
+            untracked: vec!["notes.md".into()],
+        });
+        assert_eq!(
+            prompt,
+            "Write the pull request for this branch, which would merge into main.\n\
+             \nIts commits, oldest first:\n---\nAdd a limiter\n\nTen a minute.\n---\nTest it\n\
+             \nChanged files:\n src/a.rs | 2 +-\n\
+             \nNew files:\nnotes.md\n\
+             \nDiff:\n+new\n"
+        );
+    }
+
+    #[test]
+    fn a_pull_request_is_asked_for_in_markdown_with_no_attribution() {
+        for asked in [
+            "72",
+            "imperative",
+            "## Summary",
+            "Markdown",
+            "AI",
+            "Co-Authored-By",
+        ] {
+            assert!(PULL_REQUEST_INSTRUCTIONS.contains(asked), "{asked}");
+        }
+        let args: Vec<String> = command_args_with(PULL_REQUEST_INSTRUCTIONS)
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect();
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some(PULL_REQUEST_INSTRUCTIONS)
+        );
+        assert!(args.iter().any(|arg| arg == DRAFT_MODEL));
     }
 
     #[test]

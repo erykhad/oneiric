@@ -36,7 +36,8 @@
 //!   it.
 //!
 //! - [`CommitDrafter`] drafts a commit message for a working folder's
-//!   changes with a small model ([`DRAFT_MODEL`]) in one print-mode run of
+//!   changes, or a branch's pull request title and description (ADR
+//!   0019), with a small model ([`DRAFT_MODEL`]) in one print-mode run of
 //!   the user's own `claude` with no tools ([`UsersClaudeDrafter`]; ADR
 //!   0016).
 //!
@@ -73,8 +74,8 @@ pub use control::{
     Usage, UsageWindow,
 };
 pub use draft::{
-    ChangesToDescribe, CommitDrafter, CommitMessage, DRAFT_MODEL, DRAFT_TIMEOUT, DraftError,
-    Drafting, UsersClaudeDrafter,
+    BranchToDescribe, ChangesToDescribe, CommitDrafter, CommitMessage, DRAFT_MODEL, DRAFT_TIMEOUT,
+    DraftError, Drafting, UsersClaudeDrafter,
 };
 pub use message::{
     ApiRetry, Assistant, ControlRequest, ControlResponse, Message, RateLimitEvent, RateLimitInfo,
