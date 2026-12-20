@@ -1,7 +1,8 @@
 //! The daemon's executor: [`DaemonExecutor`] runs [`Effect::CreateWorktree`],
-//! [`Effect::RemoveWorktree`] and [`Effect::RunGitAction`] itself, through
-//! the user's `git` (`oneiric-git`), and hands every other effect, a
-//! thread's turns, to the Claude provider's executor.
+//! [`Effect::RemoveWorktree`], [`Effect::RunGitAction`] and the turn
+//! snapshots ([`Effect::SnapshotTurn`], [`Effect::DropSnapshots`], ADR 0018)
+//! itself, through the user's `git` (`oneiric-git`), and hands every other
+//! effect, a thread's turns, to the Claude provider's executor.
 //!
 //! A thread's worktree goes in the daemon's worktrees folder (the state
 //! directory's `worktrees`), outside every repository, at
@@ -23,7 +24,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use crate::ClaudeExecutor;
 
-/// Each thread's worktree lock, while one of its worktree effects runs.
+/// Each thread's lock, while one of its worktree or snapshot effects runs.
 type Busy = Arc<Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>>;
 
 /// Runs the daemon's effects: worktrees here, turns on Claude's executor
@@ -230,7 +231,12 @@ impl Executor for DaemonExecutor {
             (Effect::DropSnapshots { thread_id, repo }, _) => {
                 let thread_id = *thread_id;
                 let repo = PathBuf::from(repo.as_str());
+                // After any snapshot of the thread still running, so none
+                // is written after the drop.
+                let held = self.hold(thread_id);
+                let busy = Arc::clone(&self.busy);
                 Box::pin(async move {
+                    let held = held.await;
                     let dropped = tokio::task::spawn_blocking(move || {
                         Git::find()?.drop_snapshots(&repo, thread_id.get())
                     })
@@ -238,6 +244,7 @@ impl Executor for DaemonExecutor {
                     if let Ok(Err(err)) = dropped {
                         tracing::debug!(%thread_id, %err, "could not drop a deleted thread's snapshots");
                     }
+                    release(&busy, thread_id, held);
                     None
                 })
             }

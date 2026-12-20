@@ -204,11 +204,17 @@ impl WorkspaceView {
         let changes = self.model.changes();
         let menu = changes.mode_menu();
         let view = cx.entity().downgrade();
+        let refresh = view.clone();
         MenuTrigger::new(
             Tag::new(selector::CHANGES_MODE, Role::Button, changes.mode_label()),
             TriggerFace::Picker,
         )
         .dropdown_menu_with_anchor(Anchor::TopLeft, move |popup, window, cx| {
+            // A turn's end snapshot may land after the status that asked
+            // for the sources: the next opening offers it.
+            let _ = refresh.update(cx, |this, cx| {
+                this.request_changes(ChangesRequest::Sources, cx);
+            });
             let choose = |source: WireChangesSource| {
                 let view = view.clone();
                 move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
@@ -221,18 +227,20 @@ impl WorkspaceView {
                     .checked(menu.uncommitted)
                     .on_click(choose(WireChangesSource::Uncommitted)),
             );
-            let branches = menu.branches.clone();
-            let base = choose_list(
-                window,
-                cx,
-                branches.into_iter().map(|(branch, chosen)| {
-                    let source = WireChangesSource::Base {
-                        branch: branch.clone(),
-                    };
-                    (branch, chosen, choose(source))
-                }),
-            );
-            popup = popup.item(PopupMenuItem::submenu(COMPARE_LABEL, base));
+            if !menu.branches.is_empty() {
+                let branches = menu.branches.clone();
+                let base = choose_list(
+                    window,
+                    cx,
+                    branches.into_iter().map(|(branch, chosen)| {
+                        let source = WireChangesSource::Base {
+                            branch: branch.clone(),
+                        };
+                        (branch, chosen, choose(source))
+                    }),
+                );
+                popup = popup.item(PopupMenuItem::submenu(COMPARE_LABEL, base));
+            }
             if !menu.commits.is_empty() {
                 let commits = menu.commits.clone();
                 let list = choose_list(

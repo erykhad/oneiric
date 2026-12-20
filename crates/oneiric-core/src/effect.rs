@@ -205,6 +205,24 @@ impl Effect {
 mod tests {
     use super::*;
 
+    /// A snapshot the daemon stopped before is not taken again: its
+    /// interruption changes nothing.
+    #[test]
+    fn an_interrupted_snapshot_changes_nothing() {
+        let snapshot = Effect::SnapshotTurn {
+            thread_id: ThreadId::new(2),
+            turn: 1,
+            folder: WorkingFolder::Home,
+            point: TurnPoint::End,
+        };
+        assert_eq!(
+            snapshot.interrupted(),
+            Command::NoteSnapshotMissed {
+                thread_id: ThreadId::new(2)
+            }
+        );
+    }
+
     #[test]
     fn an_interrupted_turn_ends_the_threads_running_turn() {
         let run = Effect::RunTurn {

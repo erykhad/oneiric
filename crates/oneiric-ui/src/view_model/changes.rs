@@ -304,6 +304,9 @@ impl ChangesModel {
     /// (a turn or a commit may have come), and a branch's files, which
     /// reach up to the working tree.
     pub fn after_status(&self) -> Vec<ChangesRequest> {
+        if !matches!(self.status, Some(WireGitStatus::Repository(_))) {
+            return Vec::new();
+        }
         let mut requests = vec![ChangesRequest::Sources];
         if matches!(self.source, WireChangesSource::Base { .. }) {
             requests.push(ChangesRequest::Changes(self.source.clone()));

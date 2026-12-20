@@ -150,21 +150,14 @@ pub fn snapshot_effects(state: &State, decision: &Decision) -> Vec<Effect> {
     if points.is_empty() {
         return effects;
     }
-    // A thread made by this decision is not in `state` yet.
-    let made;
-    let state = if points
-        .iter()
-        .all(|(thread_id, ..)| state.threads.contains_key(thread_id))
-    {
-        state
-    } else {
-        let mut next = state.clone();
-        for event in &decision.events {
-            next.apply(event);
-        }
-        made = next;
-        &made
-    };
+    // Where each turn runs is where the decision leaves the thread: a
+    // thread it makes, or a worktree it records ready while starting the
+    // queued message there.
+    let mut after = state.clone();
+    for event in &decision.events {
+        after.apply(event);
+    }
+    let state = &after;
     let snapshots: Vec<Effect> = points
         .into_iter()
         .filter_map(|(thread_id, turn, point)| {
@@ -4760,6 +4753,28 @@ mod tests {
         }]);
         let home = decide(&projectless, &send(1, "hi"), ctx(2)).unwrap();
         assert!(snapshot_effects(&projectless, &home).is_empty());
+    }
+
+    /// A message queued while the worktree was made starts once it is
+    /// ready, in the same decision: the start snapshot is of the
+    /// worktree, not the project's own checkout.
+    #[test]
+    fn a_turn_started_as_the_worktree_becomes_ready_is_snapshotted_there() {
+        let queued = applied(thread_in_new_worktree(), &send(2, "hi"), 3);
+        let path = abs("wt/app/thread-2");
+        let ready = Command::RecordWorktree {
+            thread_id: ThreadId::new(2),
+            path: path.clone(),
+        };
+        let decision = decide(&queued, &ready, ctx(4)).unwrap();
+        assert!(matches!(
+            &snapshot_effects(&queued, &decision)[..],
+            [Effect::SnapshotTurn {
+                folder: WorkingFolder::Worktree(at),
+                point: TurnPoint::Start,
+                ..
+            }] if *at == path
+        ));
     }
 
     /// The rule staging asks too: the folder while git may change it, or

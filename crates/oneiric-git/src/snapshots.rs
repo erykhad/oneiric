@@ -127,13 +127,16 @@ impl Git {
     /// What commit `sha` changed against its parent (everything, for a
     /// first commit).
     pub fn commit_changes(&self, dir: &Path, sha: &str) -> Result<FileChanges, GitError> {
-        self.tree_changes(dir, &["--root", sha])
+        let sha = not_an_option(sha)?;
+        // A merge against its first parent: what it brought in.
+        self.tree_changes(dir, &["--diff-merges=first-parent", "--root", sha])
     }
 
     /// What differs between where the checked-out branch left `base` (their
     /// merge base) and the working tree, untracked files included, as
     /// Zed's branch mode shows it.
     pub fn base_changes(&self, dir: &Path, base: &str) -> Result<FileChanges, GitError> {
+        let base = not_an_option(base)?;
         let out = self.run(dir, ["merge-base", base, "HEAD"])?;
         let merge_base = String::from_utf8_lossy(&out).trim().to_owned();
         let tree = self.working_tree(dir)?;
@@ -148,20 +151,28 @@ impl Git {
             dir,
             [
                 "for-each-ref",
-                "--format=%(refname:short)",
+                "--format=%(refname)",
                 "refs/heads",
                 "refs/remotes",
             ],
         )?;
-        let default = self.default_branch(dir);
         let mut branches: Vec<String> = String::from_utf8_lossy(&out)
             .lines()
             .map(str::trim)
-            // `origin/HEAD` names another branch, as `origin` alone does
-            // in older gits.
-            .filter(|name| !name.is_empty() && !name.ends_with("/HEAD") && *name != "origin")
+            // A remote's `HEAD` names another of its branches.
+            .filter(|name| !name.ends_with("/HEAD"))
+            .filter_map(|name| {
+                name.strip_prefix("refs/heads/")
+                    .or_else(|| name.strip_prefix("refs/remotes/"))
+            })
             .map(str::to_owned)
             .collect();
+        // The default branch, here or only on the remote.
+        let default = self.default_branch(dir).and_then(|default| {
+            [default.clone(), format!("origin/{default}")]
+                .into_iter()
+                .find(|name| branches.contains(name))
+        });
         if let Some(default) = &default
             && let Some(at) = branches.iter().position(|name| name == default)
         {
@@ -173,7 +184,11 @@ impl Git {
             .ok()
             .map(|out| String::from_utf8_lossy(&out).trim().to_owned());
         let range = match (&default, &current) {
-            (Some(default), Some(current)) if default != current => format!("{default}..HEAD"),
+            (Some(default), Some(current))
+                if default != current && default != &format!("origin/{current}") =>
+            {
+                format!("{default}..HEAD")
+            }
             _ => "HEAD".to_owned(),
         };
         let max = format!("--max-count={MAX_COMMITS}");
@@ -204,7 +219,10 @@ impl Git {
                 self.run_env(dir, ["read-tree", "--empty"], &env)?;
             }
         }
-        self.run_env(dir, ["add", "-A", "--", ":/"], &env)?;
+        // A file another process holds open (a dev server's log, a
+        // database) is skipped, not the whole snapshot: git still exits
+        // non-zero then, so whether the tree can be written decides.
+        let _ = self.run_env(dir, ["add", "-A", "--ignore-errors", "--", ":/"], &env);
         let out = self.run_env(dir, ["write-tree"], &env)?;
         Ok(String::from_utf8_lossy(&out).trim().to_owned())
     }
@@ -230,6 +248,17 @@ impl Git {
         files.truncate(MAX_FILES);
         Ok(FileChanges { files, omitted })
     }
+}
+
+/// `arg`, a branch or commit a client named, unless git would read it as
+/// an option.
+fn not_an_option(arg: &str) -> Result<&str, GitError> {
+    if arg.starts_with('-') {
+        return Err(GitError::Failed(format!(
+            "{arg:?} is not a branch or commit."
+        )));
+    }
+    Ok(arg)
 }
 
 /// A scratch index in the repository's git folder, removed when dropped.
@@ -290,12 +319,6 @@ fn parse_name_status(out: &[u8]) -> Vec<ChangedFile> {
                     Some(from.into_owned()),
                 ));
             }
-            Some('C') => {
-                let (Some(_), Some(to)) = (fields.next(), fields.next()) else {
-                    break;
-                };
-                files.push(file(ChangeKind::Added, to.into_owned(), None));
-            }
             Some(kind) => {
                 let Some(path) = fields.next() else {
                     break;
@@ -303,7 +326,6 @@ fn parse_name_status(out: &[u8]) -> Vec<ChangedFile> {
                 let kind = match kind {
                     'A' => ChangeKind::Added,
                     'D' => ChangeKind::Deleted,
-                    'U' => ChangeKind::Conflicted,
                     _ => ChangeKind::Modified,
                 };
                 files.push(file(kind, path.into_owned(), None));
@@ -428,6 +450,26 @@ mod tests {
         assert_eq!(changes.files[0].from.as_deref(), Some("a.txt"));
         let first = git.commit_changes(root, "HEAD~1").unwrap();
         assert_eq!(paths(&first), [("a.txt".into(), ChangeKind::Added)]);
+        assert!(git.commit_changes(root, "--output=x").is_err());
+    }
+
+    #[test]
+    fn a_merge_is_what_it_brought_in() {
+        let repo = repo();
+        let git = git();
+        let root = repo.path();
+        git.run(root, ["switch", "-q", "-c", "side"]).unwrap();
+        fs::write(root.join("side.txt"), "side\n").unwrap();
+        git.run(root, ["add", "."]).unwrap();
+        git.run(root, ["commit", "-q", "-m", "on the side"])
+            .unwrap();
+        git.run(root, ["switch", "-q", "main"]).unwrap();
+        fs::write(root.join("main.txt"), "main\n").unwrap();
+        git.run(root, ["add", "."]).unwrap();
+        git.run(root, ["commit", "-q", "-m", "on main"]).unwrap();
+        git.run(root, ["merge", "-q", "--no-edit", "side"]).unwrap();
+        let merged = git.commit_changes(root, "HEAD").unwrap();
+        assert_eq!(paths(&merged), [("side.txt".into(), ChangeKind::Added)]);
     }
 
     /// Zed's branch mode: since the branch left its base, committed or
