@@ -80,6 +80,14 @@ pub enum DecideError {
     GitActionRunning(ThreadId),
     #[error("{0} is archived; unarchive it to run git in it")]
     Archived(ThreadId),
+    #[error(
+        "{0} works in its project's own folder; only a thread in a worktree of its own merges its branch"
+    )]
+    NotInWorktree(ThreadId),
+    #[error(
+        "the worktree of {0} was removed after its branch was merged; start a new thread to go on"
+    )]
+    WorktreeRemoved(ThreadId),
 }
 
 /// What a command commits: its events, and the effects to run once they
@@ -693,6 +701,9 @@ fn send_message(
     ) {
         return Err(DecideError::WorktreeFailed(thread_id));
     }
+    if removed(thread) {
+        return Err(DecideError::WorktreeRemoved(thread_id));
+    }
     // A turn running, a worktree still being made or git running: it
     // waits its turn.
     if thread.turn.is_some() || creating(thread) || git_running(thread) {
@@ -733,6 +744,9 @@ fn send_queued_now(
         }
         if git_running(thread) {
             return Err(DecideError::GitActionRunning(thread_id));
+        }
+        if removed(thread) {
+            return Err(DecideError::WorktreeRemoved(thread_id));
         }
         let mut decision = start_turn(state, thread, &message.text, ctx);
         decision.events.insert(
@@ -852,10 +866,24 @@ fn git_running(thread: &Thread) -> bool {
     thread.git.as_ref().is_some_and(GitRun::running)
 }
 
+/// Whether `thread`'s worktree was removed after a merge (ADR 0018).
+fn removed(thread: &Thread) -> bool {
+    matches!(
+        thread.worktree,
+        Some(Worktree {
+            state: WorktreeState::Removed { .. },
+            ..
+        })
+    )
+}
+
 /// Run git action `action` in `thread_id`'s working folder (ADR 0017),
 /// which must be a repository's (its project's, or its ready worktree),
-/// while neither a turn nor another git action runs. Only a commit takes
-/// a message or moves the changes to the thread's own branch.
+/// while neither a turn nor another git action runs. Only a commit, a
+/// squash or a merge commit takes a message, and only a commit moves the
+/// changes to the thread's own branch. Merging needs the thread's own
+/// worktree (ADR 0018); removing it after ends the thread's provider
+/// process first, which holds the folder.
 fn run_git_action(
     state: &State,
     thread_id: ThreadId,
@@ -877,7 +905,18 @@ fn run_git_action(
             state: WorktreeState::Failed { .. },
             ..
         }) => return Err(DecideError::WorktreeFailed(thread_id)),
-        _ => {}
+        Some(Worktree {
+            state: WorktreeState::Removed { .. },
+            ..
+        }) => return Err(DecideError::WorktreeRemoved(thread_id)),
+        Some(Worktree {
+            state: WorktreeState::Ready { .. },
+            ..
+        }) => {}
+        None if matches!(action, GitAction::Merge(_)) => {
+            return Err(DecideError::NotInWorktree(thread_id));
+        }
+        None => {}
     }
     let folder = working_folder(state, thread);
     if folder == WorkingFolder::Home {
@@ -889,10 +928,11 @@ fn run_git_action(
     if git_running(thread) {
         return Err(DecideError::GitActionRunning(thread_id));
     }
-    let message = message.filter(|_| action.commits());
+    let message = message.filter(|_| action.takes_message());
     if message.is_some_and(|message| message.trim().is_empty()) {
         return Err(DecideError::EmptyMessage);
     }
+    let removing = matches!(action, GitAction::Merge(merge) if merge.remove_worktree);
     Ok(Decision {
         events: vec![Event::GitActionStarted {
             thread_id,
@@ -900,13 +940,19 @@ fn run_git_action(
             action,
             started_at: ctx.now,
         }],
-        effects: vec![Effect::RunGitAction {
-            thread_id,
-            folder,
-            action,
-            message: message.map(|message| message.trim().to_owned()),
-            new_branch: (new_branch && action.commits()).then(|| crate::thread_branch(thread_id)),
-        }],
+        effects: removing
+            .then(|| end_run(thread))
+            .flatten()
+            .into_iter()
+            .chain([Effect::RunGitAction {
+                thread_id,
+                folder,
+                action,
+                message: message.map(|message| message.trim().to_owned()),
+                new_branch: (new_branch && action.commits())
+                    .then(|| crate::thread_branch(thread_id)),
+            }])
+            .collect(),
     })
 }
 
@@ -928,7 +974,12 @@ fn end_git_action(
         turn: thread.turns,
         failure: failure.map(str::to_owned),
     }]);
-    let next = thread.queue.first().filter(|_| !thread.queue_paused);
+    // A merge that removed the worktree left it nowhere to run: what was
+    // queued stays.
+    let next = thread
+        .queue
+        .first()
+        .filter(|_| !thread.queue_paused && !removed(thread));
     if let Some(message) = next.filter(|_| thread.turn.is_none() && !hidden(state, thread)) {
         decision.events.push(Event::QueuedMessageSent {
             thread_id,
@@ -1217,7 +1268,9 @@ fn remove_worktree(state: &State, thread: &Thread) -> Option<Effect> {
     let worktree = thread.worktree.as_ref()?;
     let project = state.projects.get(&thread.project_id?)?;
     let path = match &worktree.state {
-        WorktreeState::Ready { path } => Some(path.clone()),
+        // Removed after a merge: only its branch is left, and git's list
+        // is pruned.
+        WorktreeState::Ready { path } | WorktreeState::Removed { path } => Some(path.clone()),
         WorktreeState::Creating | WorktreeState::Failed { .. } => None,
     };
     Some(Effect::RemoveWorktree {
@@ -1382,7 +1435,10 @@ fn non_empty(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::root::abs;
-    use crate::{Entry, GitRunState, GitStep, Subject, TranscriptItem, fold_turns};
+    use crate::{
+        Entry, GitRunState, GitStep, MergeOptions, MergeStrategy, Subject, TranscriptItem,
+        fold_turns,
+    };
 
     /// What `decide` commits for `command`: its events. None of the
     /// commands these tests send asks for an effect.
@@ -4746,6 +4802,154 @@ mod tests {
                 steps: vec![committed()],
                 state: GitRunState::Succeeded,
             }))
+        );
+    }
+
+    // Merging locally (ADR 0018).
+
+    fn merge(remove_worktree: bool) -> GitAction {
+        GitAction::Merge(MergeOptions {
+            strategy: MergeStrategy::Squash,
+            push: false,
+            remove_worktree,
+        })
+    }
+
+    /// Thread 2 in its own worktree, ready at `path`, after one turn.
+    fn thread_in_ready_worktree(path: &str) -> State {
+        let state = applied(thread_in_new_worktree(), &record_worktree(2, path), 3);
+        let state = applied(state, &send(2, "hi"), 4);
+        applied(
+            state,
+            &Command::EndTurn {
+                thread_id: ThreadId::new(2),
+                turn: 1,
+                outcome: TurnOutcome::Completed,
+                reply: None,
+                usage: None,
+            },
+            5,
+        )
+    }
+
+    /// Board 4: a thread in its own worktree merges its branch there;
+    /// removing the worktree after ends its provider process first.
+    #[test]
+    fn a_merge_runs_in_the_threads_worktree() {
+        let path = abs("state/worktrees/app/thread-2");
+        let state = thread_in_ready_worktree(&path);
+        let command = Command::RunGitAction {
+            thread_id: ThreadId::new(2),
+            action: merge(true),
+            message: Some(" Squash it \n".into()),
+            new_branch: true,
+        };
+        assert_eq!(
+            decide(&state, &command, ctx(6)).unwrap().effects,
+            [
+                Effect::EndRun {
+                    thread_id: ThreadId::new(2)
+                },
+                Effect::RunGitAction {
+                    thread_id: ThreadId::new(2),
+                    folder: WorkingFolder::Worktree(path),
+                    action: merge(true),
+                    message: Some("Squash it".into()),
+                    new_branch: None,
+                },
+            ]
+        );
+        assert_eq!(
+            decide(&state, &run_git(2, merge(false)), ctx(6))
+                .unwrap()
+                .effects
+                .len(),
+            1,
+            "a kept worktree keeps its process"
+        );
+        // A rebase makes no commit of its own, so it takes no message.
+        let rebase = Command::RunGitAction {
+            thread_id: ThreadId::new(2),
+            action: GitAction::Merge(MergeOptions {
+                strategy: MergeStrategy::Rebase,
+                push: true,
+                remove_worktree: false,
+            }),
+            message: Some("ignored".into()),
+            new_branch: false,
+        };
+        assert!(matches!(
+            &decide(&state, &rebase, ctx(6)).unwrap().effects[..],
+            [Effect::RunGitAction { message: None, .. }]
+        ));
+    }
+
+    #[test]
+    fn only_a_thread_in_a_ready_worktree_merges() {
+        assert_eq!(
+            decide(&thread_in_checkout(), &run_git(2, merge(false)), ctx(3)),
+            Err(DecideError::NotInWorktree(ThreadId::new(2)))
+        );
+        assert_eq!(
+            decide(&thread_in_new_worktree(), &run_git(2, merge(false)), ctx(3)),
+            Err(DecideError::WorktreeNotReady(ThreadId::new(2)))
+        );
+    }
+
+    /// Once its worktree is removed the thread has nowhere to run: it takes
+    /// no message and no git action, and what was queued stays; deleting
+    /// it later still deletes its branch.
+    #[test]
+    fn a_removed_worktree_leaves_the_thread_nowhere_to_run() {
+        let path = abs("state/worktrees/app/thread-2");
+        let state = applied(thread_in_ready_worktree(&path), &run_git(2, merge(true)), 6);
+        let state = applied(state, &send(2, "queued"), 7);
+        let merged = GitStep::Merged {
+            into: "main".into(),
+            sha: "e7f0c21".into(),
+            commits: 1,
+        };
+        let state = applied(state, &git_step(2, merged), 8);
+        let state = applied(state, &git_step(2, GitStep::WorktreeRemoved), 9);
+        assert_eq!(
+            state.threads[&ThreadId::new(2)].worktree,
+            Some(Worktree {
+                branch: "oneiric/thread-2".into(),
+                state: WorktreeState::Removed { path: path.clone() },
+            })
+        );
+        assert_eq!(
+            decide(&state, &end_git(2, None), ctx(10)).unwrap().events,
+            [Event::GitActionEnded {
+                thread_id: ThreadId::new(2),
+                turn: 1,
+                failure: None,
+            }],
+            "the queued message is not sent"
+        );
+        let state = applied(state, &end_git(2, None), 10);
+        assert_eq!(
+            decide(&state, &send(2, "more"), ctx(11)),
+            Err(DecideError::WorktreeRemoved(ThreadId::new(2)))
+        );
+        let send_now = Command::SendQueuedMessageNow {
+            thread_id: ThreadId::new(2),
+            message_id: 1,
+        };
+        assert_eq!(
+            decide(&state, &send_now, ctx(11)),
+            Err(DecideError::WorktreeRemoved(ThreadId::new(2)))
+        );
+        assert_eq!(
+            decide(&state, &run_git(2, GitAction::Push), ctx(11)),
+            Err(DecideError::WorktreeRemoved(ThreadId::new(2)))
+        );
+        assert_eq!(
+            decide(&state, &delete_thread(2), ctx(11))
+                .unwrap()
+                .effects
+                .last(),
+            Some(&remove_worktree(2, Some(&path)))
         );
     }
 }

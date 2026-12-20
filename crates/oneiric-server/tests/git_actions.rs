@@ -1,7 +1,8 @@
 //! The git button end to end (ADR 0017): a real daemon in-process, a
 //! client speaking the protocol, the user's real `git` committing,
-//! pushing and pulling in repositories in a temporary folder, and a fake
-//! `claude` drafting the messages (never a real model call).
+//! pushing, pulling and merging locally (ADR 0018) in repositories in a
+//! temporary folder, and a fake `claude` drafting the messages (never a
+//! real model call).
 
 // Integration tests may start a real daemon (clippy.toml, disallowed-types).
 #![allow(clippy::disallowed_types)]
@@ -13,8 +14,12 @@ use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_process::{Spawn, resolve_program};
-use oneiric_protocol::git::{WireGitAction, WireGitRun, WireGitRunState, WireGitStep};
-use oneiric_protocol::{ProjectId, ServerMessage, ThreadId, WireCommand, WireThread};
+use oneiric_protocol::git::{
+    WireGitAction, WireGitRun, WireGitRunState, WireGitStep, WireMergeStrategy,
+};
+use oneiric_protocol::{
+    ProjectId, ServerMessage, ThreadId, WireCommand, WireThread, WireWorktreeStatus,
+};
 use oneiric_server::test_support::{FakeClaude, Recorded, TestDaemon, draft_output};
 
 const VERSION: &str = "2.1.352";
@@ -43,7 +48,9 @@ async fn send(client: &mut Client<()>, command: WireCommand) -> Reply {
         .expect("no reply")
 }
 
-/// Wait (up to 60 s) for thread `id`'s git action to end, and return it.
+/// Wait (up to 120 s: a merge runs some twenty git commands, which take
+/// most of a second each where a virus scanner looks at every one) for
+/// thread `id`'s git action to end, and return it.
 async fn ended(client: &mut Client<()>, id: ThreadId) -> WireGitRun {
     let wait = async {
         loop {
@@ -56,7 +63,7 @@ async fn ended(client: &mut Client<()>, id: ThreadId) -> WireGitRun {
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(60), wait)
+    tokio::time::timeout(Duration::from_secs(120), wait)
         .await
         .expect("the git action never ended")
 }
@@ -250,5 +257,167 @@ async fn a_thread_in_no_project_has_nothing_to_run_git_in() {
     assert!(matches!(
         send(&mut client, run_git(thread, WireGitAction::Commit, false)).await,
         Reply::Rejected(reason) if reason.contains("no project")
+    ));
+}
+
+// Merging locally (ADR 0018).
+
+/// Project 1 at `root`, and a thread in a worktree of its own, once ready:
+/// the thread and its worktree's folder.
+async fn thread_in_worktree(client: &mut Client<()>, root: &Path) -> (ThreadId, PathBuf) {
+    let project = WireCommand::CreateProject {
+        root: root.to_str().unwrap().to_owned(),
+        name: None,
+    };
+    assert_eq!(send(client, project).await, Reply::Accepted);
+    let thread = WireCommand::CreateThreadInWorktree {
+        title: "t".into(),
+        project_id: ProjectId::new(1),
+    };
+    let Reply::Created(id) = send(client, thread).await else {
+        panic!("no thread");
+    };
+    let path = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Incoming::Message(ServerMessage::ThreadUpserted { thread, .. }) =
+                client.next_message().await.unwrap()
+                && thread.thread_id == id
+                && let Some(WireWorktreeStatus::Ready { path }) =
+                    thread.worktree.map(|worktree| worktree.status)
+            {
+                return PathBuf::from(path);
+            }
+        }
+    })
+    .await
+    .expect("the worktree was never ready");
+    (id, path)
+}
+
+fn merge(thread: ThreadId, strategy: WireMergeStrategy, message: Option<&str>) -> WireCommand {
+    WireCommand::RunGitAction {
+        thread_id: thread,
+        action: WireGitAction::Merge {
+            strategy,
+            push: true,
+            remove_worktree: true,
+        },
+        message: message.map(str::to_owned),
+        new_branch: false,
+    }
+}
+
+/// Board 4's default: the thread's commits are squashed into one on main,
+/// with a message drafted from them; main moves in the project's folder
+/// and is pushed; the worktree goes, its branch stays, and the thread
+/// takes no more messages.
+#[tokio::test]
+async fn a_squash_merge_lands_on_main_pushes_it_and_removes_the_worktree() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = repository_with_origin(folder.path());
+    let claude = claude("Add the thread's notes\n\nTwo files.");
+    let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let mut client = connect(&daemon).await;
+    let (thread, worktree) = thread_in_worktree(&mut client, &root).await;
+    for name in ["a.md", "b.md"] {
+        std::fs::write(worktree.join(name), "note\n").unwrap();
+        git(&worktree, &["add", "."]);
+        git(&worktree, &["commit", "-q", "-m", &format!("Add {name}")]);
+    }
+
+    let reply = send(&mut client, merge(thread, WireMergeStrategy::Squash, None)).await;
+    assert_eq!(reply, Reply::Accepted);
+    let run = ended(&mut client, thread).await;
+    assert_eq!(run.outcome, WireGitRunState::Succeeded, "{run:?}");
+    assert!(
+        matches!(
+            &run.steps[..],
+            [
+                WireGitStep::Merged { into, commits: 1, .. },
+                WireGitStep::Pushed { remote, branch },
+                WireGitStep::WorktreeRemoved,
+            ] if into == "main" && remote == "origin" && branch == "main"
+        ),
+        "{run:?}"
+    );
+    assert_eq!(
+        git(&root, &["log", "--format=%s", "main"])
+            .lines()
+            .collect::<Vec<_>>(),
+        ["Add the thread's notes", "first"]
+    );
+    assert!(root.join("b.md").exists(), "the project's folder moved on");
+    let origin = folder.path().join("origin.git");
+    assert_eq!(
+        git(&origin, &["log", "-1", "--format=%s", "main"]).trim(),
+        "Add the thread's notes"
+    );
+    assert!(
+        claude.drafts()[0].prompt.contains("Add b.md"),
+        "drafted from the commits"
+    );
+    assert!(!worktree.exists(), "the worktree is gone");
+    let branch = format!("oneiric/thread-{}", thread.get());
+    assert_eq!(
+        git(&root, &["branch", "--list", &branch])
+            .trim()
+            .trim_start_matches("+ "),
+        branch,
+        "the branch is kept"
+    );
+    let message = WireCommand::SendMessage {
+        thread_id: thread,
+        text: "more".into(),
+    };
+    assert!(matches!(
+        send(&mut client, message).await,
+        Reply::Rejected(reason) if reason.contains("removed")
+    ));
+}
+
+/// A conflict stops the merge before anything changes, naming the files;
+/// the worktree stays. Resolving it is a later slice (board 9).
+#[tokio::test]
+async fn a_conflicting_merge_changes_nothing_and_says_where() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = repository_with_origin(folder.path());
+    let daemon = TestDaemon::start_on_disk_with_claude(claude("x")).await;
+    let mut client = connect(&daemon).await;
+    let (thread, worktree) = thread_in_worktree(&mut client, &root).await;
+    std::fs::write(worktree.join("README.md"), "thread\n").unwrap();
+    git(&worktree, &["commit", "-q", "-am", "Thread's readme"]);
+    std::fs::write(root.join("README.md"), "main\n").unwrap();
+    git(&root, &["commit", "-q", "-am", "Main's readme"]);
+
+    send(
+        &mut client,
+        merge(thread, WireMergeStrategy::MergeCommit, Some("Merge it")),
+    )
+    .await;
+    let run = ended(&mut client, thread).await;
+    assert!(
+        matches!(&run.outcome, WireGitRunState::Failed { message } if message.contains("README.md")),
+        "{run:?}"
+    );
+    assert!(run.steps.is_empty());
+    assert_eq!(
+        git(&root, &["log", "-1", "--format=%s", "main"]).trim(),
+        "Main's readme"
+    );
+    assert!(worktree.exists());
+}
+
+/// Only a thread in a worktree of its own merges: one in the project's
+/// own folder is on the default branch already.
+#[tokio::test]
+async fn a_thread_in_the_projects_folder_cannot_merge() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = repository_with_origin(folder.path());
+    let daemon = TestDaemon::start_on_disk_with_claude(claude("x")).await;
+    let mut client = connect(&daemon).await;
+    let thread = thread_in(&mut client, &root).await;
+    assert!(matches!(
+        send(&mut client, merge(thread, WireMergeStrategy::Squash, None)).await,
+        Reply::Rejected(reason) if reason.contains("worktree")
     ));
 }

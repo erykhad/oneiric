@@ -31,7 +31,8 @@
 //!             conversation-always-allowed, conversation-jump,
 //!             subagents-list, subagent-open, subagent-running, subagents-empty,
 //!             changes-list, changes-clean, changes-not-a-repository, changes-many,
-//!             changes-git-running, changes-git-failed
+//!             changes-git-running, changes-git-failed, changes-merge,
+//!             changes-git-merging
 //! ```
 //!
 //! The `conversation-*` components are the selected thread's conversation
@@ -41,7 +42,8 @@
 //! `subagent-*` components are its subagents pane, as boards 22 to 24
 //! draw it (`WorkspaceModel::fixture_subagents`); the `changes-*` ones its
 //! review pane's Changes tab over a git status
-//! (`WorkspaceModel::fixture_changes`).
+//! (`WorkspaceModel::fixture_changes`), `changes-merge` with board 4's
+//! merge choices open.
 //!
 //! `tokens` is the theme's token sheet (`oneiric_ui::theme::preview`);
 //! `usage-meter` is the status bar's usage meter in every state, each
@@ -104,7 +106,8 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           conversation-always-edit, conversation-always-allowed, conversation-jump, \
                           subagents-list, subagent-open, subagent-running, subagents-empty, \
                           changes-list, changes-clean, changes-not-a-repository, changes-many, \
-                          changes-git-running, changes-git-failed";
+                          changes-git-running, changes-git-failed, changes-merge, \
+                          changes-git-merging";
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
@@ -119,6 +122,8 @@ enum Component {
     Deleting(Box<WorkspaceModel>, Target),
     /// The workspace over a model, with the command palette open.
     Palette(Box<WorkspaceModel>),
+    /// The workspace over a model, with board 4's merge choices open.
+    Merging(Box<WorkspaceModel>),
     /// The workspace over a model, its conversation scrolled to the top.
     ScrolledUp(Box<WorkspaceModel>),
     /// The settings window over a model, with text in its search box, on
@@ -186,6 +191,9 @@ fn component(name: &str) -> Option<Component> {
         "command-palette" => Some(Component::Palette(Box::new(
             WorkspaceModel::fixture_with_projects(),
         ))),
+        "changes-merge" => {
+            WorkspaceModel::fixture_changes(name).map(|model| Component::Merging(Box::new(model)))
+        }
         "delete-thread" => Some(Component::Deleting(
             Box::new(WorkspaceModel::fixture_with_projects()),
             Target::Thread(ThreadId::new(3)),
@@ -583,6 +591,7 @@ fn main() {
                 | Component::Renaming(..)
                 | Component::Deleting(..)
                 | Component::Palette(..)
+                | Component::Merging(..)
                 | Component::ScrolledUp(..) => size(px(1200.0), px(720.0)),
                 Component::Settings(..) => SETTINGS_WINDOW,
                 Component::Preview(_) => size(px(1280.0), px(980.0)),
@@ -601,8 +610,10 @@ fn main() {
                 },
                 move |window, cx| {
                     // A dialog slides in: capture it once it is still.
-                    let settle =
-                        matches!(component, Component::Deleting(..) | Component::Palette(..));
+                    let settle = matches!(
+                        component,
+                        Component::Deleting(..) | Component::Palette(..) | Component::Merging(..)
+                    );
                     if let Some(path) = out {
                         if settle {
                             window
@@ -668,6 +679,14 @@ fn main() {
                             window.defer(cx, move |window, cx| {
                                 opening
                                     .update(cx, |view, cx| view.open_command_palette(window, cx));
+                            });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::Merging(model) => {
+                            let view = cx.new(|cx| WorkspaceView::new(*model, window, cx));
+                            let opening = view.clone();
+                            window.defer(cx, move |window, cx| {
+                                opening.update(cx, |view, cx| view.open_merge_locally(window, cx));
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }

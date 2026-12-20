@@ -16,12 +16,14 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use oneiric_process::{ResolveError, Spawn};
+use oneiric_process::{Finished, ResolveError, Spawn};
 
 mod actions;
+mod merge;
 mod status;
 
 pub use actions::{Commit, Pushed};
+pub use merge::{MergeStrategy, Merged};
 pub use status::{ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Status, Upstream};
 
 /// The file at a repository's root that names, in `.gitignore` syntax, the
@@ -73,28 +75,27 @@ impl Git {
         I: IntoIterator<Item = A>,
         A: AsRef<OsStr>,
     {
-        let finished = Spawn::background(&self.program)
+        let finished = self.output(dir, args)?;
+        if finished.success() {
+            return Ok(finished.stdout);
+        }
+        Err(refusal(&finished))
+    }
+
+    /// Run git in `dir` with `args`, whatever it exits with.
+    fn output<I, A>(&self, dir: &Path, args: I) -> Result<Finished, GitError>
+    where
+        I: IntoIterator<Item = A>,
+        A: AsRef<OsStr>,
+    {
+        Spawn::background(&self.program)
             .current_dir(dir)
             .args(args.into_iter().map(|arg| arg.as_ref().to_owned()))
             // Never wait for a password or an editor nobody can see.
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_EDITOR", "true")
             .run()
-            .map_err(GitError::Spawn)?;
-        if finished.success() {
-            return Ok(finished.stdout);
-        }
-        let said = if finished.stderr.iter().all(u8::is_ascii_whitespace) {
-            &finished.stdout
-        } else {
-            &finished.stderr
-        };
-        let message = String::from_utf8_lossy(said).trim().to_owned();
-        Err(GitError::Failed(if message.is_empty() {
-            format!("git exited with {:?}", finished.code)
-        } else {
-            message
-        }))
+            .map_err(GitError::Spawn)
     }
 
     /// Make a worktree of the repository at `repo` at `path`, on a new
@@ -281,6 +282,68 @@ impl Git {
             recent_subjects,
         })
     }
+}
+
+impl Git {
+    /// What merging the branch checked out in `dir` into the local branch
+    /// `base` would bring, to describe it in a squashed commit's message
+    /// (ADR 0018): its changes since it left `base`, and its own commit
+    /// subjects, newest first, in place of the latest ones. The diff is
+    /// cut as [`Git::changes_to_describe`] cuts it.
+    pub fn branch_changes_to_describe(
+        &self,
+        dir: &Path,
+        base: &str,
+        limit: usize,
+    ) -> Result<Changes, GitError> {
+        let range = format!("refs/heads/{base}...HEAD");
+        let diff = |extra: &[&str]| {
+            let mut args = vec![
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+            ];
+            args.extend_from_slice(extra);
+            args.push(&range);
+            self.run(dir, args)
+                .map(|out| String::from_utf8_lossy(&out).into_owned())
+        };
+        let stat = diff(&["--stat=200"])?;
+        let full = diff(&[])?;
+        let log = self.run(
+            dir,
+            ["log", "--format=%s", &format!("refs/heads/{base}..HEAD")],
+        )?;
+        let (diff, truncated) = cut_at_line(full, limit);
+        Ok(Changes {
+            stat,
+            diff,
+            truncated,
+            untracked: Vec::new(),
+            recent_subjects: String::from_utf8_lossy(&log)
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+        })
+    }
+}
+
+/// What git said when it refused: stderr, or stdout if that was all.
+fn refusal(finished: &Finished) -> GitError {
+    let said = if finished.stderr.iter().all(u8::is_ascii_whitespace) {
+        &finished.stdout
+    } else {
+        &finished.stderr
+    };
+    let message = String::from_utf8_lossy(said).trim().to_owned();
+    GitError::Failed(if message.is_empty() {
+        format!("git exited with {:?}", finished.code)
+    } else {
+        message
+    })
 }
 
 /// How many of the latest commit subjects come with [`Changes`].

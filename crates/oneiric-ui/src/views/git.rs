@@ -1,7 +1,8 @@
 //! The git button (ADR 0017; the design canvas's board 2): the branch row
 //! at the bottom of the Changes tab, with the next step as its button and
 //! every step in its menu; what a running action has done; why the last
-//! one stopped; "Commit straight to main?"; and the commit message editor.
+//! one stopped; "Commit straight to main?"; the commit message editor;
+//! and board 4's choices for merging the thread's branch locally.
 //!
 //! What each part says comes from [`crate::view_model::git_bar`] and the
 //! workspace model; the view only draws it and turns clicks into
@@ -14,9 +15,11 @@ use gpui::{
     px, svg,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::DialogFooter;
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::switch::Switch;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, Sizable as _, WindowExt as _};
 
@@ -141,12 +144,21 @@ impl WorkspaceView {
         )
     }
 
+    /// Open board 4's choices for merging the selected thread's branch
+    /// locally, as its menu's "Merge locally…" does (for the gallery).
+    pub fn open_merge_locally(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.click_git(GitChoice::MergeLocally, window, cx);
+    }
+
     /// The user picked `choice`: send it, or ask first, or write a message.
     fn click_git(&mut self, choice: GitChoice, window: &mut Window, cx: &mut Context<Self>) {
         let click = self.model.click_git(choice);
         self.git_clicked(click, window, cx);
         if self.model.git_guard().is_some() {
             self.open_git_guard(window, cx);
+        }
+        if self.model.merge_editor().is_some() {
+            self.open_merge_dialog(window, cx);
         }
     }
 
@@ -308,6 +320,235 @@ impl WorkspaceView {
                         ),
                 )
         });
+    }
+
+    /// Board 4, "Merge into main": the branch and what it brings, the
+    /// message (unless rebasing), removing the worktree after, where the
+    /// default branch moves; then pushing it after, the strategy, and the
+    /// button.
+    fn open_merge_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(placeholder) = self
+            .model
+            .merge_editor()
+            .map(|editor| editor.message_placeholder())
+        else {
+            return;
+        };
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(4)
+                .placeholder(placeholder)
+        });
+        self.merge_input = Some(input.clone());
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let Some(editor) = view
+                .upgrade()
+                .and_then(|view| view.read(cx).model.merge_editor().cloned())
+            else {
+                return dialog;
+            };
+            let colors = cx.colors();
+            let muted = colors.color(Color::Muted);
+            let update = {
+                let view = view.clone();
+                move |cx: &mut App, change: &dyn Fn(&mut WorkspaceView, &mut Context<WorkspaceView>)| {
+                    let _ = view.update(cx, |this, cx| {
+                        change(this, cx);
+                        cx.notify();
+                    });
+                }
+            };
+            let submit = {
+                let view = view.clone();
+                let input = input.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    let text = input.read(cx).value().to_string();
+                    let _ = view.update(cx, |this, cx| {
+                        let click = this.model.submit_merge(&text);
+                        this.merge_input = None;
+                        this.git_clicked(click, window, cx);
+                    });
+                    window.close_dialog(cx);
+                }
+            };
+            let route = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .typography(TextSize::Ui, cx)
+                .text_color(muted)
+                .child(
+                    svg()
+                        .flex_none()
+                        .path(GIT_BRANCH_ICON)
+                        .size(IconSize::Small.px())
+                        .text_color(muted),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(colors.text)
+                        .child(editor.branch.clone()),
+                )
+                .child("→")
+                .child(div().text_color(colors.text).child(editor.into.clone()))
+                .child(div().flex_1())
+                .child(div().flex_none().child(editor.count()));
+            let message = editor.takes_message().then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .typography(TextSize::Meta, cx)
+                            .text_color(muted)
+                            .child("Commit message"),
+                    )
+                    .child(
+                        div()
+                            .h(px(104.))
+                            .child(Textarea::new(&input).h_full())
+                            .tagged(Tag::new(
+                                selector::MERGE_MESSAGE_INPUT,
+                                Role::TextInput,
+                                "Commit message",
+                            )),
+                    )
+            });
+            let remove = {
+                let update = update.clone();
+                Checkbox::new(selector::MERGE_REMOVE_WORKTREE)
+                    .label("Then remove the worktree")
+                    .checked(editor.remove_worktree)
+                    .on_click(move |_, _, cx| {
+                        update(cx, &|this, _| this.model.toggle_merge_remove_worktree());
+                    })
+            };
+            let note = div()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(colors.color(Color::Tone(Tone::Warning)).opacity(0.08))
+                .typography(TextSize::Meta, cx)
+                .text_color(colors.text_muted)
+                .child(editor.note());
+            let push = editor.can_push.then(|| {
+                let update = update.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.text_muted)
+                    .child(
+                        Switch::new(selector::MERGE_PUSH)
+                            .checked(editor.push)
+                            .small()
+                            .on_click(move |_, _, cx| {
+                                update(cx, &|this, _| this.model.toggle_merge_push());
+                            }),
+                    )
+                    .child(format!("Push {} after", editor.into))
+                    .tagged(Tag::new(
+                        selector::MERGE_PUSH,
+                        Role::Switch,
+                        format!("Push {} after", editor.into),
+                    ))
+            });
+            let strategies = editor.strategies();
+            let strategy_view = view.clone();
+            let strategy = Button::new(selector::MERGE_STRATEGY)
+                .icon(Icon::empty().path(CHEVRON_DOWN_ICON))
+                .outline()
+                .small()
+                .tooltip("How it merges")
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+                    for (strategy, label, chosen) in strategies.clone() {
+                        let view = strategy_view.clone();
+                        menu = menu.item(PopupMenuItem::new(label).checked(chosen).on_click(
+                            move |_, window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.model.choose_merge_strategy(strategy);
+                                    this.merge_strategy_chosen(window, cx);
+                                });
+                            },
+                        ));
+                    }
+                    menu
+                });
+            let cancel_view = view.clone();
+            dialog
+                .title(div().typography(TextSize::Ui, cx).child(editor.title()))
+                .w(DIALOG_WIDTH)
+                .on_close(move |_, _window, cx| {
+                    let _ = cancel_view.update(cx, |this, cx| {
+                        this.model.cancel_merge();
+                        this.merge_input = None;
+                        cx.notify();
+                    });
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(route)
+                        .children(message)
+                        .child(remove)
+                        .child(note),
+                )
+                .footer(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .typography(TextSize::Meta, cx)
+                                .text_color(muted)
+                                .child(editor.summary()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .children(push)
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new(selector::MERGE_CANCEL)
+                                        .label("Cancel")
+                                        .outline()
+                                        .small()
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(strategy)
+                                .child(
+                                    Button::new(selector::MERGE_SUBMIT)
+                                        .label(editor.submit_label())
+                                        .primary()
+                                        .small()
+                                        .on_click(move |_, window, cx| submit(window, cx)),
+                                ),
+                        ),
+                )
+        });
+    }
+
+    /// A strategy was chosen: the message box says what fills it if empty.
+    fn merge_strategy_chosen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Some(editor), Some(input)) = (self.model.merge_editor(), self.merge_input.as_ref())
+        {
+            let placeholder = editor.message_placeholder();
+            input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx)
+            });
+        }
+        cx.notify();
     }
 
     /// The daemon drafted a message for `thread_id` (subject and body), or

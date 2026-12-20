@@ -50,6 +50,10 @@ pub struct RepoStatus {
     pub default_branch: Option<String>,
     /// Whether it has a remote a branch can be pushed to (ADR 0017).
     pub has_remote: bool,
+    /// Commits on the branch that the local default branch lacks: what
+    /// merging it there would bring (ADR 0018). `None` on the default
+    /// branch itself, on a detached head, or with no local default branch.
+    pub ahead_of_default: Option<u32>,
 }
 
 /// The branch a branch tracks, and how far apart they are.
@@ -158,11 +162,12 @@ impl Git {
         }
         status.default_branch = self.default_branch(dir);
         status.has_remote = self.default_remote(dir)?.is_some();
+        status.ahead_of_default = self.ahead_of_default(dir, &status);
         Ok(Status::Repository(status))
     }
 
     /// What `origin/HEAD` names, else `main` or `master` if there is one.
-    fn default_branch(&self, dir: &Path) -> Option<String> {
+    pub fn default_branch(&self, dir: &Path) -> Option<String> {
         if let Ok(out) = self.run(
             dir,
             [
@@ -190,6 +195,28 @@ impl Git {
             .ok()
             .map(|_| branch.to_owned())
         })
+    }
+
+    /// Commits on `status`'s branch that the local default branch lacks.
+    fn ahead_of_default(&self, dir: &Path, status: &RepoStatus) -> Option<u32> {
+        let (Some(branch), Some(default)) = (&status.branch, &status.default_branch) else {
+            return None;
+        };
+        if branch == default {
+            return None;
+        }
+        let out = self
+            .run(
+                dir,
+                [
+                    "--no-optional-locks",
+                    "rev-list",
+                    "--count",
+                    &format!("refs/heads/{default}..HEAD"),
+                ],
+            )
+            .ok()?;
+        String::from_utf8_lossy(&out).trim().parse().ok()
     }
 
     /// The root of the repository `dir` is in.
@@ -561,6 +588,26 @@ mod tests {
             "from origin/HEAD"
         );
         assert!(status.has_remote);
+    }
+
+    /// What merging into the default branch would bring (ADR 0018).
+    #[test]
+    fn commits_ahead_of_the_default_branch_are_counted() {
+        let repo = repo();
+        assert_eq!(repo_status(repo.path()).ahead_of_default, None, "on main");
+        git()
+            .run(repo.path(), ["checkout", "-q", "-b", "feature"])
+            .unwrap();
+        assert_eq!(repo_status(repo.path()).ahead_of_default, Some(0));
+        for subject in ["one", "two"] {
+            git()
+                .run(
+                    repo.path(),
+                    ["commit", "-q", "--allow-empty", "-m", subject],
+                )
+                .unwrap();
+        }
+        assert_eq!(repo_status(repo.path()).ahead_of_default, Some(2));
     }
 
     #[test]

@@ -51,6 +51,11 @@ pub struct WireRepoStatus {
     /// Whether there is a remote to push to. Left out while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_remote: bool,
+    /// Commits on the branch that the local default branch lacks: what
+    /// merging it there would bring (ADR 0018). Left out on the default
+    /// branch, on a detached head, or with no local default branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ahead_of_default: Option<u32>,
 }
 
 /// What the git button runs in a thread's working folder (ADR 0017).
@@ -65,6 +70,31 @@ pub enum WireGitAction {
     Push,
     /// Fast-forward the branch to its upstream.
     Pull,
+    /// Merge the thread's branch into the repository's default branch
+    /// locally, without a pull request (ADR 0018): only for a thread in a
+    /// worktree of its own.
+    Merge {
+        strategy: WireMergeStrategy,
+        /// Push the default branch to its remote after.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        push: bool,
+        /// Remove the thread's worktree after, keeping its branch; the
+        /// thread then takes no more messages.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remove_worktree: bool,
+    },
+}
+
+/// How a thread's branch goes into the default branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireMergeStrategy {
+    /// One new commit holding all of the branch's (a `message` applies).
+    Squash,
+    /// The branch rebased onto the default branch, every commit kept.
+    Rebase,
+    /// A merge commit joining the two (a `message` applies).
+    MergeCommit,
 }
 
 /// A step of a git action that is done.
@@ -79,6 +109,15 @@ pub enum WireGitStep {
     Pushed { remote: String, branch: String },
     /// The branch was fast-forwarded by `commits` commits.
     Pulled { commits: u64 },
+    /// The thread's branch went into the default branch `into`, which now
+    /// ends at `sha` (abbreviated), `commits` commits further on.
+    Merged {
+        into: String,
+        sha: String,
+        commits: u64,
+    },
+    /// The thread's worktree was removed after the merge.
+    WorktreeRemoved,
 }
 
 /// How a git action stands.

@@ -9,7 +9,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use oneiric_protocol::git::{WireGitAction, WireGitRun, WireGitRunState, WireGitStep};
+use oneiric_protocol::git::{
+    WireGitAction, WireGitRun, WireGitRunState, WireGitStep, WireMergeStrategy,
+};
 use oneiric_protocol::transcript::{
     TranscriptChange, WireApprovalOutcome, WireEntry, WireStreaming, WireTaskStatus, WireToolCall,
     WireToolKind, WireToolStatus, WireTurn, WireTurnOutcome,
@@ -751,6 +753,9 @@ impl Layout<'_> {
     /// A git action the user ran, as one row: what it is doing, what it
     /// did, or where it stopped, with git's words open below.
     fn git_rows(&self, key: Key, run: &WireGitRun, rows: &mut Vec<Row>) {
+        if let WireGitAction::Merge { strategy, .. } = run.action {
+            return self.merge_rows(key, run, strategy, rows);
+        }
         let mut subject = None;
         let mut sha = None;
         let mut pushed_to = None;
@@ -767,6 +772,7 @@ impl Layout<'_> {
                     pushed_to = Some(format!("{remote}/{branch}"));
                 }
                 WireGitStep::Pulled { commits } => pulled = Some(*commits),
+                WireGitStep::Merged { .. } | WireGitStep::WorktreeRemoved => {}
             }
         }
         let commits = matches!(
@@ -785,6 +791,10 @@ impl Layout<'_> {
             }
             (WireGitRunState::Succeeded, WireGitAction::Push) => (ToolState::Done, "Pushed"),
             (WireGitRunState::Succeeded, WireGitAction::Pull) => (ToolState::Done, "Pulled"),
+            // A merge has rows of its own (`merge_rows`).
+            (WireGitRunState::Succeeded, WireGitAction::Merge { .. }) => {
+                (ToolState::Done, "Merged")
+            }
             (WireGitRunState::Failed { .. }, WireGitAction::Pull) => {
                 (ToolState::Failed, "Pull failed")
             }
@@ -812,6 +822,95 @@ impl Layout<'_> {
         if new_branch {
             meta.push("new branch".to_owned());
         }
+        self.git_row(key, run, (state, verb, target), &meta, rows);
+    }
+
+    /// A merge into the default branch (ADR 0018), as one row: "Squashed
+    /// into main", with the new commit, the push and the worktree's
+    /// removal after it; or the step under way, or where it stopped.
+    fn merge_rows(
+        &self,
+        key: Key,
+        run: &WireGitRun,
+        strategy: WireMergeStrategy,
+        rows: &mut Vec<Row>,
+    ) {
+        let mut into = None;
+        let mut meta = Vec::new();
+        let mut pushed = false;
+        let mut removed = false;
+        for step in &run.steps {
+            match step {
+                WireGitStep::Merged {
+                    into: branch, sha, ..
+                } => {
+                    into = Some(branch.clone());
+                    meta.push(sha.clone());
+                }
+                WireGitStep::Pushed { remote, branch } => {
+                    pushed = true;
+                    meta.push(format!("pushed to {remote}/{branch}"));
+                }
+                WireGitStep::WorktreeRemoved => {
+                    removed = true;
+                    meta.push("worktree removed".to_owned());
+                }
+                _ => {}
+            }
+        }
+        let WireGitAction::Merge {
+            push,
+            remove_worktree,
+            ..
+        } = run.action
+        else {
+            return;
+        };
+        // The step under way, or the one that failed.
+        let doing = if into.is_none() {
+            0
+        } else if push && !pushed {
+            1
+        } else if remove_worktree && !removed {
+            2
+        } else {
+            3
+        };
+        let (state, verb) = match (&run.outcome, doing) {
+            (WireGitRunState::Running, 0) => (ToolState::Running, "Merging"),
+            (WireGitRunState::Running, 1) => (ToolState::Running, "Pushing"),
+            (WireGitRunState::Running, _) => (ToolState::Running, "Removing the worktree"),
+            (WireGitRunState::Failed { .. }, 0) => (ToolState::Failed, "Merge failed"),
+            (WireGitRunState::Failed { .. }, 1) => (ToolState::Failed, "Push failed"),
+            (WireGitRunState::Failed { .. }, _) => {
+                (ToolState::Failed, "Removing the worktree failed")
+            }
+            (WireGitRunState::Succeeded, _) => (
+                ToolState::Done,
+                match strategy {
+                    WireMergeStrategy::Squash => "Squashed into",
+                    WireMergeStrategy::Rebase => "Rebased onto",
+                    WireMergeStrategy::MergeCommit => "Merged into",
+                },
+            ),
+        };
+        let target = match &run.outcome {
+            WireGitRunState::Failed { message } => first_line(message),
+            _ => into.unwrap_or_default(),
+        };
+        self.git_row(key, run, (state, verb, target), &meta, rows);
+    }
+
+    /// A git action's row (its state, verb and target, then `meta`), with
+    /// git's words open below it if it failed.
+    fn git_row(
+        &self,
+        key: Key,
+        run: &WireGitRun,
+        (state, verb, target): (ToolState, &str, String),
+        meta: &[String],
+        rows: &mut Vec<Row>,
+    ) {
         let failed = match &run.outcome {
             WireGitRunState::Failed { message } => Some(message),
             _ => None,
@@ -1282,6 +1381,71 @@ mod tests {
         assert!(
             matches!(&failed[1], Row::Output { text, tone: Some(Tone::Error), .. } if text.contains("hint: pull")),
             "a failure shows git's whole message: {failed:?}"
+        );
+    }
+
+    /// A merge into the default branch says how it went in, with the new
+    /// commit, the push and the worktree's removal (ADR 0018).
+    #[test]
+    fn a_merge_is_one_row_saying_how_it_went_in() {
+        let row = |rows: Vec<Row>| match rows.into_iter().next() {
+            Some(Row::Tool(row)) => (row.state, row.verb, row.target, row.meta.map(|m| m.0)),
+            other => panic!("{other:?}"),
+        };
+        let squash = WireGitAction::Merge {
+            strategy: WireMergeStrategy::Squash,
+            push: true,
+            remove_worktree: true,
+        };
+        let merged = WireGitStep::Merged {
+            into: "main".into(),
+            sha: "e7f0c21".into(),
+            commits: 1,
+        };
+        let main = WireGitStep::Pushed {
+            remote: "origin".into(),
+            branch: "main".into(),
+        };
+        assert_eq!(
+            row(git_rows(git_run(squash, vec![], WireGitRunState::Running))).1,
+            "Merging"
+        );
+        assert_eq!(
+            row(git_rows(git_run(
+                squash,
+                vec![merged.clone()],
+                WireGitRunState::Running
+            )))
+            .1,
+            "Pushing"
+        );
+        assert_eq!(
+            row(git_rows(git_run(
+                squash,
+                vec![merged, main, WireGitStep::WorktreeRemoved],
+                WireGitRunState::Succeeded
+            ))),
+            (
+                ToolState::Done,
+                "Squashed into".to_owned(),
+                "main".to_owned(),
+                Some("e7f0c21 · pushed to origin/main · worktree removed".to_owned())
+            )
+        );
+        assert_eq!(
+            row(git_rows(git_run(
+                squash,
+                vec![],
+                WireGitRunState::Failed {
+                    message: "It conflicts with the default branch in a.rs.".into()
+                }
+            ))),
+            (
+                ToolState::Failed,
+                "Merge failed".to_owned(),
+                "It conflicts with the default branch in a.rs.".to_owned(),
+                None
+            )
         );
     }
 

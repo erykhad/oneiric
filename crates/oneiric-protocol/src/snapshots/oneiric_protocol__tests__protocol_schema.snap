@@ -594,6 +594,55 @@ expression: json_schema()
             "const": "pull",
             "description": "Fast-forward the branch to its upstream.",
             "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Merge the thread's branch into the repository's default branch\nlocally, without a pull request (ADR 0018): only for a thread in a\nworktree of its own.",
+            "properties": {
+              "merge": {
+                "properties": {
+                  "push": {
+                    "description": "Push the default branch to its remote after.",
+                    "type": "boolean"
+                  },
+                  "remove_worktree": {
+                    "description": "Remove the thread's worktree after, keeping its branch; the\nthread then takes no more messages.",
+                    "type": "boolean"
+                  },
+                  "strategy": {
+                    "$ref": "#/$defs/WireMergeStrategy"
+                  }
+                },
+                "required": [
+                  "strategy"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "merge"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireMergeStrategy": {
+        "description": "How a thread's branch goes into the default branch.",
+        "oneOf": [
+          {
+            "const": "squash",
+            "description": "One new commit holding all of the branch's (a `message` applies).",
+            "type": "string"
+          },
+          {
+            "const": "rebase",
+            "description": "The branch rebased onto the default branch, every commit kept.",
+            "type": "string"
+          },
+          {
+            "const": "merge_commit",
+            "description": "A merge commit joining the two (a `message` applies).",
+            "type": "string"
           }
         ]
       },
@@ -1670,6 +1719,35 @@ expression: json_schema()
             "const": "pull",
             "description": "Fast-forward the branch to its upstream.",
             "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Merge the thread's branch into the repository's default branch\nlocally, without a pull request (ADR 0018): only for a thread in a\nworktree of its own.",
+            "properties": {
+              "merge": {
+                "properties": {
+                  "push": {
+                    "description": "Push the default branch to its remote after.",
+                    "type": "boolean"
+                  },
+                  "remove_worktree": {
+                    "description": "Remove the thread's worktree after, keeping its branch; the\nthread then takes no more messages.",
+                    "type": "boolean"
+                  },
+                  "strategy": {
+                    "$ref": "#/$defs/WireMergeStrategy"
+                  }
+                },
+                "required": [
+                  "strategy"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "merge"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -1890,6 +1968,46 @@ expression: json_schema()
               "commits"
             ],
             "type": "object"
+          },
+          {
+            "description": "The thread's branch went into the default branch `into`, which now\nends at `sha` (abbreviated), `commits` commits further on.",
+            "properties": {
+              "commits": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "into": {
+                "type": "string"
+              },
+              "sha": {
+                "type": "string"
+              },
+              "step": {
+                "const": "merged",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "into",
+              "sha",
+              "commits"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The thread's worktree was removed after the merge.",
+            "properties": {
+              "step": {
+                "const": "worktree_removed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -1910,6 +2028,26 @@ expression: json_schema()
           "host"
         ],
         "type": "object"
+      },
+      "WireMergeStrategy": {
+        "description": "How a thread's branch goes into the default branch.",
+        "oneOf": [
+          {
+            "const": "squash",
+            "description": "One new commit holding all of the branch's (a `message` applies).",
+            "type": "string"
+          },
+          {
+            "const": "rebase",
+            "description": "The branch rebased onto the default branch, every commit kept.",
+            "type": "string"
+          },
+          {
+            "const": "merge_commit",
+            "description": "A merge commit joining the two (a `message` applies).",
+            "type": "string"
+          }
+        ]
       },
       "WireMissing": {
         "description": "Why no program can be run.",
@@ -2211,6 +2349,15 @@ expression: json_schema()
       "WireRepoStatus": {
         "description": "The status of the repository a thread works in.",
         "properties": {
+          "ahead_of_default": {
+            "description": "Commits on the branch that the local default branch lacks: what\nmerging it there would bring (ADR 0018). Left out on the default\nbranch, on a detached head, or with no local default branch.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "branch": {
             "description": "The branch checked out; left out when the head is detached.",
             "type": [
@@ -3404,6 +3551,23 @@ expression: json_schema()
             "required": [
               "state",
               "message"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It was removed from `path` after the thread's branch was merged\n(ADR 0018); the branch is kept, and the thread takes no message.",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "state": {
+                "const": "removed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "path"
             ],
             "type": "object"
           }

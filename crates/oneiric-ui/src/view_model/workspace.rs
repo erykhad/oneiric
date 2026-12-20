@@ -43,7 +43,7 @@ use oneiric_protocol::{
     WireWorktreeStatus,
 };
 
-pub use self::git::{CommitEditor, GitClick, GitGuard, GuardAnswer};
+pub use self::git::{CommitEditor, GitClick, GitGuard, GuardAnswer, MergeEditor};
 use self::submissions::{Pending, Submissions};
 use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
 use super::cards::PendingAsk;
@@ -454,6 +454,8 @@ pub struct WorkspaceModel {
     git_guard: Option<GitGuard>,
     /// The commit message being written, while it is.
     commit_editor: Option<CommitEditor>,
+    /// Board 4's choices for merging locally, while they are made.
+    merge_editor: Option<MergeEditor>,
     /// The subagent the daemon was last asked to follow.
     subagent_followed: Option<(ThreadId, String)>,
 }
@@ -489,6 +491,7 @@ impl Default for WorkspaceModel {
             changes: ChangesModel::default(),
             git_guard: None,
             commit_editor: None,
+            merge_editor: None,
             subagent_followed: None,
         }
     }
@@ -1022,6 +1025,13 @@ impl WorkspaceModel {
                 text: "Worktree failed".into(),
                 tooltip: message.clone(),
                 failed: true,
+            },
+            WireWorktreeStatus::Removed { .. } => WorktreeHint {
+                text: format!("{} · merged, worktree removed", worktree.branch),
+                tooltip: "Its branch was merged and its worktree removed, so it takes no \
+                          more messages. Start a new thread to go on."
+                    .into(),
+                failed: false,
             },
         })
     }

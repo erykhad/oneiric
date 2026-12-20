@@ -1148,8 +1148,9 @@ mod tests {
     use super::*;
     use oneiric_core::{
         AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, FileChange, GitAction, GitStep,
-        ItemKind, PermissionMode, Question, QuestionOption, RequestKind, TaskEnded, TaskStarted,
-        TaskStatus, ToolCall, ToolKind, ToolStatus, TranscriptItem,
+        ItemKind, MergeOptions, MergeStrategy, PermissionMode, Question, QuestionOption,
+        RequestKind, TaskEnded, TaskStarted, TaskStatus, ToolCall, ToolKind, ToolStatus,
+        TranscriptItem,
     };
 
     /// Every event variant and exactly the JSON it is stored as. A failure
@@ -1863,6 +1864,39 @@ mod tests {
                 },
                 r#"{"type":"git_action_ended","thread_id":3,"turn":2,"failure":"rejected"}"#,
             ),
+            (
+                Event::GitActionStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    action: GitAction::Merge(MergeOptions {
+                        strategy: MergeStrategy::Squash,
+                        push: false,
+                        remove_worktree: true,
+                    }),
+                    started_at: Timestamp::from_millis(1_700_000_000_000),
+                },
+                r#"{"type":"git_action_started","thread_id":3,"turn":2,"action":{"merge":{"strategy":"squash","remove_worktree":true}},"started_at":1700000000000}"#,
+            ),
+            (
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    step: GitStep::Merged {
+                        into: "main".into(),
+                        sha: "e7f0c21".into(),
+                        commits: 1,
+                    },
+                },
+                r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"merged","into":"main","sha":"e7f0c21","commits":1}}"#,
+            ),
+            (
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    step: GitStep::WorktreeRemoved,
+                },
+                r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"worktree_removed"}}"#,
+            ),
         ]
     }
 
@@ -1917,7 +1951,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 66);
+        assert_eq!(pinned().len(), 69);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as

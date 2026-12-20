@@ -106,6 +106,14 @@ pub mod selector {
     pub const COMMIT_MESSAGE_INPUT: &str = "commit-message-input";
     pub const COMMIT_MESSAGE_SUBMIT: &str = "commit-message-submit";
     pub const COMMIT_MESSAGE_CANCEL: &str = "commit-message-cancel";
+    /// Board 4's merge choices: the message, the worktree's removal, the
+    /// push after, the strategy menu and the buttons.
+    pub const MERGE_MESSAGE_INPUT: &str = "merge-message-input";
+    pub const MERGE_REMOVE_WORKTREE: &str = "merge-remove-worktree";
+    pub const MERGE_PUSH: &str = "merge-push";
+    pub const MERGE_STRATEGY: &str = "merge-strategy";
+    pub const MERGE_SUBMIT: &str = "merge-submit";
+    pub const MERGE_CANCEL: &str = "merge-cancel";
     /// The delete dialog's buttons.
     pub const DELETE_CANCEL: &str = "delete-cancel";
     pub const DELETE_CONFIRM: &str = "delete-confirm";

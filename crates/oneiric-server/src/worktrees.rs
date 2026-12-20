@@ -176,6 +176,7 @@ impl Executor for DaemonExecutor {
                     action: *action,
                     message: message.clone(),
                     new_branch: new_branch.clone(),
+                    worktrees: self.worktrees.clone(),
                 };
                 let drafter = Arc::clone(&self.drafter);
                 Box::pin(async move { Some(crate::git_actions::run(request, drafter, ctx).await) })
@@ -266,7 +267,7 @@ impl Removal {
 /// it fails while the folder is there. If git cannot (the repository is
 /// gone, or the folder was never registered), the folder, which is the
 /// daemon's own, is deleted by hand.
-fn remove_folder(git: &Git, repo: &Path, path: &Path) -> Result<(), String> {
+pub(crate) fn remove_folder(git: &Git, repo: &Path, path: &Path) -> Result<(), String> {
     let mut attempt = 1;
     let refused = loop {
         match git.remove_worktree(repo, path) {
@@ -290,7 +291,7 @@ fn remove_folder(git: &Git, repo: &Path, path: &Path) -> Result<(), String> {
 
 /// Whether `path` is a worktree's place in `worktrees`: absolute, below a
 /// project's folder there, with no `..` that could lead out of it.
-fn within(worktrees: &Path, path: &Path) -> bool {
+pub(crate) fn within(worktrees: &Path, path: &Path) -> bool {
     path.is_absolute()
         && path.strip_prefix(worktrees).is_ok_and(|inside| {
             inside.components().count() >= 2

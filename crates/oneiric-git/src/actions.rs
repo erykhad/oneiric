@@ -82,7 +82,7 @@ impl Git {
     }
 
     /// The checked-out branch's name; a detached HEAD is an error.
-    fn current_branch(&self, dir: &Path) -> Result<String, GitError> {
+    pub(crate) fn current_branch(&self, dir: &Path) -> Result<String, GitError> {
         self.run(dir, ["symbolic-ref", "--quiet", "--short", "HEAD"])
             .map(|out| String::from_utf8_lossy(&out).trim().to_owned())
             .map_err(|_| {
@@ -90,7 +90,7 @@ impl Git {
             })
     }
 
-    fn head(&self, dir: &Path) -> Result<String, GitError> {
+    pub(crate) fn head(&self, dir: &Path) -> Result<String, GitError> {
         let out = self.run(dir, ["rev-parse", "HEAD"])?;
         Ok(String::from_utf8_lossy(&out).trim().to_owned())
     }

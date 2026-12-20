@@ -111,6 +111,7 @@ fn repo_status(status: RepoStatus) -> WireRepoStatus {
         omitted: u32::try_from(status.omitted).unwrap_or(u32::MAX),
         default_branch: status.default_branch,
         has_remote: status.has_remote,
+        ahead_of_default: status.ahead_of_default,
     }
 }
 
@@ -159,6 +160,7 @@ mod tests {
             omitted: 7,
             default_branch: None,
             has_remote: false,
+            ahead_of_default: Some(5),
         })));
         assert_eq!(
             wire,
@@ -180,6 +182,7 @@ mod tests {
                 omitted: 7,
                 default_branch: None,
                 has_remote: false,
+                ahead_of_default: Some(5),
             })
         );
     }

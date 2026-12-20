@@ -764,6 +764,9 @@ pub enum WireWorktreeStatus {
     /// It could not be made, for the reason `message`; the thread takes no
     /// message.
     Failed { message: String },
+    /// It was removed from `path` after the thread's branch was merged
+    /// (ADR 0018); the branch is kept, and the thread takes no message.
+    Removed { path: String },
 }
 
 /// A tool call the agent asks to run, waiting for the user's answer, in
@@ -1533,6 +1536,7 @@ mod tests {
                 omitted: 0,
                 default_branch: None,
                 has_remote: false,
+                ahead_of_default: None,
             }),
         };
         let json = r#"{"type":"git_status","thread_id":3,"status":{"state":"repository","branch":"oneiric/thread-3","upstream":{"name":"origin/main","ahead":2,"behind":0},"files":[{"path":"src/new.rs","kind":"untracked","added":12,"removed":0},{"path":"logo.png","from":"old.png","kind":"renamed"}]}}"#;
@@ -1545,6 +1549,29 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ClientMessage::RefreshGitStatus).unwrap(),
             r#"{"type":"refresh_git_status"}"#
+        );
+    }
+
+    /// Merging locally (ADR 0018) is the one git action with options.
+    #[test]
+    fn a_merge_carries_its_options() {
+        use git::{WireGitAction, WireMergeStrategy};
+        let command = WireCommand::RunGitAction {
+            thread_id: ThreadId::new(3),
+            action: WireGitAction::Merge {
+                strategy: WireMergeStrategy::Squash,
+                push: false,
+                remove_worktree: true,
+            },
+            message: None,
+            new_branch: false,
+        };
+        let json = r#"{"type":"run_git_action","thread_id":3,"action":{"merge":{"strategy":"squash","remove_worktree":true}}}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+        assert_eq!(
+            serde_json::to_string(&WireGitAction::Push).unwrap(),
+            r#""push""#
         );
     }
 }

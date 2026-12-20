@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    CurrentTurn, Event, GitRun, PendingApproval, PermissionMode, ProjectId, ProjectRoot,
+    CurrentTurn, Event, GitRun, GitStep, PendingApproval, PermissionMode, ProjectId, ProjectRoot,
     QueuedMessage, ThreadId, ThreadStatus, Timestamp, TurnOutcome,
 };
 
@@ -50,6 +50,9 @@ pub enum WorktreeState {
     Ready { path: String },
     /// It could not be made, for this reason.
     Failed { message: String },
+    /// It was removed after its branch was merged (ADR 0018), from this
+    /// path; the thread takes no more messages.
+    Removed { path: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,6 +244,12 @@ impl State {
             Event::GitStepDone {
                 thread_id, step, ..
             } => {
+                if *step == GitStep::WorktreeRemoved
+                    && let Some(worktree) = self.worktree_mut(*thread_id)
+                    && let WorktreeState::Ready { path } = &worktree.state
+                {
+                    worktree.state = WorktreeState::Removed { path: path.clone() };
+                }
                 if let Some(run) = self.git_mut(*thread_id) {
                     run.steps.push(step.clone());
                 }

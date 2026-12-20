@@ -6,10 +6,13 @@
 //! what git action the thread runs or ran last (its row); this lays the
 //! row out: which step comes next, which steps the menu offers, what a
 //! running action has done, and why the last one stopped, if it did.
+//! A thread in a worktree of its own can also merge its branch into the
+//! default branch from the menu (ADR 0018; board 4).
 
 use oneiric_protocol::WireThreadStatus;
 use oneiric_protocol::git::{
-    WireGitAction, WireGitRun, WireGitRunState, WireGitStatus, WireGitStep, WireRepoStatus,
+    WireGitAction, WireGitRun, WireGitRunState, WireGitStatus, WireGitStep, WireMergeStrategy,
+    WireRepoStatus,
 };
 
 /// What the user can ask the git button for.
@@ -21,6 +24,9 @@ pub enum GitChoice {
     CommitWithMessage,
     Push,
     Pull,
+    /// Merge the thread's branch into the default branch, without a pull
+    /// request: opens board 4's choices first.
+    MergeLocally,
 }
 
 impl GitChoice {
@@ -31,6 +37,7 @@ impl GitChoice {
             Self::CommitWithMessage => "Commit with message…",
             Self::Push => "Push",
             Self::Pull => "Pull",
+            Self::MergeLocally => "Merge locally…",
         }
     }
 
@@ -43,13 +50,19 @@ impl GitChoice {
     }
 
     /// The action it runs (a message is written first for
-    /// [`GitChoice::CommitWithMessage`]).
+    /// [`GitChoice::CommitWithMessage`]; for [`GitChoice::MergeLocally`],
+    /// board 4's defaults, which the user changes first).
     pub fn action(self) -> WireGitAction {
         match self {
             Self::Commit | Self::CommitWithMessage => WireGitAction::Commit,
             Self::CommitAndPush => WireGitAction::CommitAndPush,
             Self::Push => WireGitAction::Push,
             Self::Pull => WireGitAction::Pull,
+            Self::MergeLocally => WireGitAction::Merge {
+                strategy: WireMergeStrategy::Squash,
+                push: false,
+                remove_worktree: true,
+            },
         }
     }
 }
@@ -79,12 +92,14 @@ pub const UP_TO_DATE_LABEL: &str = "Up to date";
 pub const TURN_RUNNING_LABEL: &str = "Git waits until the turn ends";
 
 /// The branch row for a thread whose folder stands as `status` says, in
-/// the state `thread_status` says, running or having run `run`. `None`
-/// unless the folder is in a repository.
+/// the state `thread_status` says, running or having run `run`, working in
+/// a worktree of its own if `in_worktree`. `None` unless the folder is in
+/// a repository.
 pub fn git_bar(
     status: Option<&WireGitStatus>,
     thread_status: &WireThreadStatus,
     run: Option<&WireGitRun>,
+    in_worktree: bool,
 ) -> Option<GitBar> {
     let Some(WireGitStatus::Repository(repo)) = status else {
         return None;
@@ -123,7 +138,7 @@ pub fn git_bar(
         Some(TURN_RUNNING_LABEL.to_owned())
     };
     let free = busy.is_none();
-    let menu = vec![
+    let mut menu = vec![
         (GitChoice::Commit, free && changed > 0),
         (
             GitChoice::CommitAndPush,
@@ -133,6 +148,14 @@ pub fn git_bar(
         (GitChoice::Push, free && can_push),
         (GitChoice::Pull, free && upstream.is_some()),
     ];
+    // Only commits are merged, so it waits for the changes to be
+    // committed.
+    if in_worktree {
+        menu.push((
+            GitChoice::MergeLocally,
+            free && changed == 0 && repo.ahead_of_default.is_some_and(|ahead| ahead > 0),
+        ));
+    }
     Some(GitBar {
         branch: repo
             .branch
@@ -190,15 +213,18 @@ fn summary(changed: usize, ahead: u32, behind: u32) -> Option<String> {
 
 /// What the button says while `run` runs.
 fn running_label(run: &WireGitRun) -> &'static str {
-    let committed = run
-        .steps
-        .iter()
-        .any(|step| matches!(step, WireGitStep::Committed { .. }));
+    let done = |wanted: fn(&WireGitStep) -> bool| run.steps.iter().any(wanted);
+    let committed = done(|step| matches!(step, WireGitStep::Committed { .. }));
+    let merged = done(|step| matches!(step, WireGitStep::Merged { .. }));
+    let pushed = done(|step| matches!(step, WireGitStep::Pushed { .. }));
     match run.action {
         WireGitAction::Pull => "Pulling…",
         WireGitAction::Push => "Pushing…",
         WireGitAction::CommitAndPush if committed => "Pushing…",
         WireGitAction::Commit | WireGitAction::CommitAndPush => "Committing…",
+        WireGitAction::Merge { push, .. } if merged && push && !pushed => "Pushing…",
+        WireGitAction::Merge { .. } if merged => "Removing worktree…",
+        WireGitAction::Merge { .. } => "Merging…",
     }
 }
 
@@ -211,6 +237,8 @@ fn progress(run: &WireGitRun) -> Vec<String> {
             WireGitStep::Committed { sha, subject } => format!("Committed {sha} · {subject}"),
             WireGitStep::Pushed { remote, branch } => format!("Pushed to {remote}/{branch}"),
             WireGitStep::Pulled { commits } => format!("Pulled {commits} commits"),
+            WireGitStep::Merged { into, sha, .. } => format!("Merged into {into} · {sha}"),
+            WireGitStep::WorktreeRemoved => "Removed the worktree".to_owned(),
         })
         .collect()
 }
@@ -242,11 +270,12 @@ mod tests {
             omitted: 0,
             default_branch: Some("main".into()),
             has_remote,
+            ahead_of_default: None,
         })
     }
 
     fn bar(status: WireGitStatus) -> GitBar {
-        git_bar(Some(&status), &WireThreadStatus::Idle, None).unwrap()
+        git_bar(Some(&status), &WireThreadStatus::Idle, None, false).unwrap()
     }
 
     /// Board 2: one button, always the next step.
@@ -302,7 +331,7 @@ mod tests {
     #[test]
     fn a_turn_or_an_action_running_keeps_the_button_waiting() {
         let status = repo(4, Some((0, 0)), true);
-        let in_turn = git_bar(Some(&status), &WireThreadStatus::Running, None).unwrap();
+        let in_turn = git_bar(Some(&status), &WireThreadStatus::Running, None, false).unwrap();
         assert_eq!(in_turn.busy.as_deref(), Some(TURN_RUNNING_LABEL));
         assert!(in_turn.menu.iter().all(|(_, can)| !can));
         let run = WireGitRun {
@@ -314,7 +343,7 @@ mod tests {
             }],
             outcome: WireGitRunState::Running,
         };
-        let running = git_bar(Some(&status), &WireThreadStatus::Idle, Some(&run)).unwrap();
+        let running = git_bar(Some(&status), &WireThreadStatus::Idle, Some(&run), false).unwrap();
         assert_eq!(running.label, "Pushing…");
         assert_eq!(running.progress, ["Committed abc1234 · Add x"]);
         assert!(running.busy.is_some());
@@ -331,7 +360,7 @@ mod tests {
             },
         };
         let status = repo(0, Some((1, 0)), true);
-        let bar = git_bar(Some(&status), &WireThreadStatus::Idle, Some(&run)).unwrap();
+        let bar = git_bar(Some(&status), &WireThreadStatus::Idle, Some(&run), false).unwrap();
         assert_eq!(bar.failure.as_deref(), Some("rejected"));
         assert_eq!(bar.label, "Push", "the button is ready again");
     }
@@ -358,16 +387,61 @@ mod tests {
         );
     }
 
+    /// Board 4: a thread in its own worktree merges its committed branch
+    /// from the menu; a thread in the project's folder is offered nothing.
+    #[test]
+    fn a_worktrees_committed_branch_can_be_merged_locally() {
+        let ahead = |files, ahead| {
+            let mut status = repo(files, Some((0, 0)), true);
+            if let WireGitStatus::Repository(repo) = &mut status {
+                repo.ahead_of_default = ahead;
+            }
+            status
+        };
+        let merge = |status: WireGitStatus, in_worktree| {
+            git_bar(Some(&status), &WireThreadStatus::Idle, None, in_worktree)
+                .unwrap()
+                .menu
+                .into_iter()
+                .find(|(choice, _)| *choice == GitChoice::MergeLocally)
+                .map(|(_, can)| can)
+        };
+        assert_eq!(merge(ahead(0, Some(5)), true), Some(true));
+        assert_eq!(merge(ahead(2, Some(5)), true), Some(false), "commit first");
+        assert_eq!(
+            merge(ahead(0, Some(0)), true),
+            Some(false),
+            "nothing to merge"
+        );
+        assert_eq!(merge(ahead(0, Some(5)), false), None);
+
+        let run = WireGitRun {
+            action: GitChoice::MergeLocally.action(),
+            started_at_ms: 0,
+            steps: vec![WireGitStep::Merged {
+                into: "main".into(),
+                sha: "e7f0c21".into(),
+                commits: 1,
+            }],
+            outcome: WireGitRunState::Running,
+        };
+        let status = ahead(0, Some(5));
+        let running = git_bar(Some(&status), &WireThreadStatus::Idle, Some(&run), true).unwrap();
+        assert_eq!(running.label, "Removing worktree…");
+        assert_eq!(running.progress, ["Merged into main · e7f0c21"]);
+    }
+
     #[test]
     fn no_repository_has_no_git_button() {
         assert_eq!(
             git_bar(
                 Some(&WireGitStatus::NotARepository),
                 &WireThreadStatus::Idle,
-                None
+                None,
+                false
             ),
             None
         );
-        assert_eq!(git_bar(None, &WireThreadStatus::Idle, None), None);
+        assert_eq!(git_bar(None, &WireThreadStatus::Idle, None, false), None);
     }
 }

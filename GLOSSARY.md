@@ -120,7 +120,13 @@
 - **Git action**: what the git button runs in a thread's working folder:
   commit (every change), commit and push, push, or pull. Logged as
   events, one at a time and never during a turn; shown on the thread's
-  row and as one entry in its last turn.
+  row and as one entry in its last turn. A thread in its own worktree
+  can also merge locally.
+- **Merge locally**: put a thread's branch into the repository's default
+  branch with no pull request (ADR 0018): squashed, rebased or with a
+  merge commit, built in the thread's worktree and fast-forwarded into
+  the default branch; optionally pushing it and removing the worktree
+  (its branch is kept), after which the thread takes no message.
 - **Pending request**: something a provider asked during a turn that waits
   for the user's answer: an approval, a question, or a plan to accept. It
   ends when answered, withdrawn by the provider, or when its turn ends

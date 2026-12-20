@@ -64,6 +64,39 @@ pub(crate) async fn draft(
         .map_err(|err| NoDraft::Failed(err.to_string()))
 }
 
+/// Draft the message of a squash merging the branch checked out in `dir`
+/// into `base` (ADR 0018), from what the branch brings and its own
+/// commits' subjects.
+pub(crate) async fn draft_merge(
+    drafter: &dyn CommitDrafter,
+    dir: PathBuf,
+    base: String,
+) -> Result<String, String> {
+    let read_in = dir.clone();
+    let changes = tokio::task::spawn_blocking(move || {
+        Git::find()?.branch_changes_to_describe(&read_in, &base, DIFF_LIMIT)
+    })
+    .await
+    .map_err(|err| format!("reading the branch did not finish: {err}"))?
+    .map_err(|err| err.to_string())?;
+    let changes = ChangesToDescribe {
+        stat: changes.stat,
+        diff: changes.diff,
+        truncated: changes.truncated,
+        untracked: changes.untracked,
+        recent_subjects: changes.recent_subjects,
+    };
+    let message = drafter
+        .draft(dir, changes)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(if message.body.is_empty() {
+        message.subject
+    } else {
+        format!("{}\n\n{}", message.subject, message.body)
+    })
+}
+
 /// The reply to request `request_id`.
 pub(crate) fn reply(request_id: u64, drafted: Result<CommitMessage, NoDraft>) -> ServerMessage {
     match drafted {

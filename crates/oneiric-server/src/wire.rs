@@ -7,11 +7,13 @@
 
 use oneiric_core::{
     AlwaysAllow, Answer, ApprovalDecision, Command, Event, GitAction, GitRun, GitRunState, GitStep,
-    PermissionMode, Project, ProjectId, RequestKind, Thread, ThreadId, ThreadStatus, Worktree,
-    WorktreeState,
+    MergeOptions, MergeStrategy, PermissionMode, Project, ProjectId, RequestKind, Thread, ThreadId,
+    ThreadStatus, Worktree, WorktreeState,
 };
 use oneiric_engine::{Change, CommittedEvent};
-use oneiric_protocol::git::{WireGitAction, WireGitRun, WireGitRunState, WireGitStep};
+use oneiric_protocol::git::{
+    WireGitAction, WireGitRun, WireGitRunState, WireGitStep, WireMergeStrategy,
+};
 use oneiric_protocol::providers::{
     WireFoundBy, WireMissing, WireModel, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
 };
@@ -235,6 +237,19 @@ fn git_action_from_wire(action: WireGitAction) -> GitAction {
         WireGitAction::CommitAndPush => GitAction::CommitAndPush,
         WireGitAction::Push => GitAction::Push,
         WireGitAction::Pull => GitAction::Pull,
+        WireGitAction::Merge {
+            strategy,
+            push,
+            remove_worktree,
+        } => GitAction::Merge(MergeOptions {
+            strategy: match strategy {
+                WireMergeStrategy::Squash => MergeStrategy::Squash,
+                WireMergeStrategy::Rebase => MergeStrategy::Rebase,
+                WireMergeStrategy::MergeCommit => MergeStrategy::MergeCommit,
+            },
+            push,
+            remove_worktree,
+        }),
     }
 }
 
@@ -247,6 +262,15 @@ pub(crate) fn git_run(run: &GitRun) -> WireGitRun {
             GitAction::CommitAndPush => WireGitAction::CommitAndPush,
             GitAction::Push => WireGitAction::Push,
             GitAction::Pull => WireGitAction::Pull,
+            GitAction::Merge(merge) => WireGitAction::Merge {
+                strategy: match merge.strategy {
+                    MergeStrategy::Squash => WireMergeStrategy::Squash,
+                    MergeStrategy::Rebase => WireMergeStrategy::Rebase,
+                    MergeStrategy::MergeCommit => WireMergeStrategy::MergeCommit,
+                },
+                push: merge.push,
+                remove_worktree: merge.remove_worktree,
+            },
         },
         started_at_ms: run.started_at.as_millis(),
         steps: run
@@ -265,6 +289,12 @@ pub(crate) fn git_run(run: &GitRun) -> WireGitRun {
                     branch: branch.clone(),
                 },
                 GitStep::Pulled { commits } => WireGitStep::Pulled { commits: *commits },
+                GitStep::Merged { into, sha, commits } => WireGitStep::Merged {
+                    into: into.clone(),
+                    sha: sha.clone(),
+                    commits: *commits,
+                },
+                GitStep::WorktreeRemoved => WireGitStep::WorktreeRemoved,
             })
             .collect(),
         outcome: match &run.state {
@@ -286,6 +316,7 @@ fn worktree(worktree: &Worktree) -> WireWorktree {
             WorktreeState::Failed { message } => WireWorktreeStatus::Failed {
                 message: message.clone(),
             },
+            WorktreeState::Removed { path } => WireWorktreeStatus::Removed { path: path.clone() },
         },
     }
 }

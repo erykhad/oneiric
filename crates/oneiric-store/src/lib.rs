@@ -61,8 +61,10 @@ pub use file::{footprint, remove, restore, snapshot};
 /// `remove_worktree` effect, which a build at 13 cannot read. 15 added the
 /// git button's actions: the `git_action_started`, `git_step_done` and
 /// `git_action_ended` events and the `run_git_action` effect, which a
-/// build at 14 cannot read.
-pub const SCHEMA_VERSION: u32 = 15;
+/// build at 14 cannot read. 16 added merging locally (ADR 0018): the
+/// `merge` git action and the `merged` and `worktree_removed` steps, which
+/// a build at 15 cannot read.
+pub const SCHEMA_VERSION: u32 = 16;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

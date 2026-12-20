@@ -1391,7 +1391,7 @@ impl WorkspaceModel {
     pub fn fixture_changes(name: &str) -> Option<Self> {
         use oneiric_protocol::git::{
             WireChangeKind, WireChangedFile, WireGitAction, WireGitRun, WireGitRunState,
-            WireGitStatus, WireGitStep,
+            WireGitStatus, WireGitStep, WireMergeStrategy,
         };
 
         use crate::view_model::changes::fixture_status;
@@ -1412,6 +1412,18 @@ impl WorkspaceModel {
                 WireGitStatus::Repository(repo)
             }
             "changes-not-a-repository" => WireGitStatus::NotARepository,
+            // A thread in its own worktree, every change committed, five
+            // commits ahead of main (board 4).
+            "changes-merge" | "changes-git-merging" => {
+                let WireGitStatus::Repository(mut repo) = fixture_status() else {
+                    return None;
+                };
+                repo.branch = Some("oneiric/thread-4".into());
+                repo.files.clear();
+                repo.upstream = None;
+                repo.ahead_of_default = Some(5);
+                WireGitStatus::Repository(repo)
+            }
             "changes-many" => {
                 let WireGitStatus::Repository(mut repo) = fixture_status() else {
                     return None;
@@ -1455,10 +1467,33 @@ impl WorkspaceModel {
                         .into(),
                 },
             }),
+            "changes-git-merging" => Some(WireGitRun {
+                action: WireGitAction::Merge {
+                    strategy: WireMergeStrategy::Squash,
+                    push: true,
+                    remove_worktree: true,
+                },
+                started_at_ms: minutes_ago(0),
+                steps: vec![WireGitStep::Merged {
+                    into: "main".into(),
+                    sha: "e7f0c21".into(),
+                    commits: 1,
+                }],
+                outcome: WireGitRunState::Running,
+            }),
             _ => None,
         };
+        let in_worktree = matches!(name, "changes-merge" | "changes-git-merging");
         if let Some(thread) = model.threads.iter_mut().find(|row| row.id == thread_id) {
             thread.git = run;
+            if in_worktree {
+                thread.worktree = Some(WireWorktree {
+                    branch: "oneiric/thread-4".into(),
+                    status: WireWorktreeStatus::Ready {
+                        path: "C:/Users/you/.oneiric/worktrees/acme-web/thread-4".into(),
+                    },
+                });
+            }
         }
         Some(model)
     }
@@ -1466,14 +1501,18 @@ impl WorkspaceModel {
 
 /// The Changes tab's states the gallery renders: files changed, a clean
 /// worktree behind its upstream, a folder in no repository, a list
-/// long enough to scroll, and the git button running and after a failure.
-pub const CHANGES_FIXTURES: [&str; 6] = [
+/// long enough to scroll, the git button running and after a failure,
+/// and a thread's worktree ready to merge locally (board 4: the gallery
+/// opens its choices) and merging.
+pub const CHANGES_FIXTURES: [&str; 8] = [
     "changes-list",
     "changes-clean",
     "changes-not-a-repository",
     "changes-many",
     "changes-git-running",
     "changes-git-failed",
+    "changes-merge",
+    "changes-git-merging",
 ];
 
 /// The subagents pane's states the gallery renders: its list, a finished

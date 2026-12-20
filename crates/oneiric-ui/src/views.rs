@@ -469,6 +469,8 @@ pub struct WorkspaceView {
     message: Entity<InputState>,
     /// The commit message editor's field, while it is open.
     commit_input: git::CommitInput,
+    /// The message box of board 4's merge choices, while they are open.
+    merge_input: git::CommitInput,
     /// The placeholder it was last given ([`Self::sync_message_placeholder`]).
     message_placeholder: &'static str,
     /// The field in the row being renamed; one rename at a time.
@@ -571,6 +573,7 @@ impl WorkspaceView {
             composer,
             message,
             commit_input: None,
+            merge_input: None,
             message_placeholder: MESSAGE_PLACEHOLDER,
             rename,
             focus: cx.focus_handle(),
