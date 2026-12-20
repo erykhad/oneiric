@@ -192,6 +192,7 @@ async fn a_fresh_frame_shows_changes_made_since_the_last_paint(cx: &mut TestAppC
                 auto_resume: None,
                 permission_mode: None,
                 worktree: None,
+                git: None,
             };
             view.upsert_thread(&thread, window, cx);
         });

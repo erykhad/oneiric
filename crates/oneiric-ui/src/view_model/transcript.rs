@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use oneiric_protocol::git::{WireGitAction, WireGitRun, WireGitRunState, WireGitStep};
 use oneiric_protocol::transcript::{
     TranscriptChange, WireApprovalOutcome, WireEntry, WireStreaming, WireTaskStatus, WireToolCall,
     WireToolKind, WireToolStatus, WireTurn, WireTurnOutcome,
@@ -743,6 +744,117 @@ impl Layout<'_> {
                 };
                 rows.push(Row::Marker { text });
             }
+            WireEntry::Git(run) => self.git_rows(key, run, rows),
+        }
+    }
+
+    /// A git action the user ran, as one row: what it is doing, what it
+    /// did, or where it stopped, with git's words open below.
+    fn git_rows(&self, key: Key, run: &WireGitRun, rows: &mut Vec<Row>) {
+        let mut subject = None;
+        let mut sha = None;
+        let mut pushed_to = None;
+        let mut pulled = None;
+        let mut fetched = None;
+        let mut new_branch = false;
+        for step in &run.steps {
+            match step {
+                WireGitStep::BranchCreated { .. } => new_branch = true,
+                WireGitStep::Committed { sha: s, subject: t } => {
+                    sha = Some(s.clone());
+                    subject = Some(t.clone());
+                }
+                WireGitStep::Pushed { remote, branch } => {
+                    pushed_to = Some(format!("{remote}/{branch}"));
+                }
+                WireGitStep::Pulled { commits } => pulled = Some(*commits),
+                WireGitStep::Fetched { remote } => fetched = Some(remote.clone()),
+                WireGitStep::Uncommitted { sha: s, subject: t } => {
+                    sha = Some(s.clone());
+                    subject = Some(t.clone());
+                }
+            }
+        }
+        let commits = matches!(
+            run.action,
+            WireGitAction::Commit | WireGitAction::CommitAndPush
+        );
+        // The step under way, or the one that failed.
+        let pushing = !commits || sha.is_some();
+        let (state, verb) = match (&run.outcome, run.action) {
+            (WireGitRunState::Running, WireGitAction::Pull) => (ToolState::Running, "Pulling"),
+            (WireGitRunState::Running, WireGitAction::Fetch) => (ToolState::Running, "Fetching"),
+            (WireGitRunState::Running, WireGitAction::Uncommit) => {
+                (ToolState::Running, "Uncommitting")
+            }
+            (WireGitRunState::Succeeded, WireGitAction::Fetch) => (ToolState::Done, "Fetched"),
+            (WireGitRunState::Succeeded, WireGitAction::Uncommit) => {
+                (ToolState::Done, "Uncommitted")
+            }
+            (WireGitRunState::Failed { .. }, WireGitAction::Fetch) => {
+                (ToolState::Failed, "Fetch failed")
+            }
+            (WireGitRunState::Failed { .. }, WireGitAction::Uncommit) => {
+                (ToolState::Failed, "Uncommit failed")
+            }
+            (WireGitRunState::Running, _) if pushing => (ToolState::Running, "Pushing"),
+            (WireGitRunState::Running, _) => (ToolState::Running, "Committing"),
+            (WireGitRunState::Succeeded, WireGitAction::Commit) => (ToolState::Done, "Committed"),
+            (WireGitRunState::Succeeded, WireGitAction::CommitAndPush) => {
+                (ToolState::Done, "Committed and pushed")
+            }
+            (WireGitRunState::Succeeded, WireGitAction::Push) => (ToolState::Done, "Pushed"),
+            (WireGitRunState::Succeeded, WireGitAction::Pull) => (ToolState::Done, "Pulled"),
+            (WireGitRunState::Failed { .. }, WireGitAction::Pull) => {
+                (ToolState::Failed, "Pull failed")
+            }
+            (WireGitRunState::Failed { .. }, _) if pushing => (ToolState::Failed, "Push failed"),
+            (WireGitRunState::Failed { .. }, _) => (ToolState::Failed, "Commit failed"),
+        };
+        let target = match (&run.outcome, run.action) {
+            (WireGitRunState::Failed { message }, _) => first_line(message),
+            (_, WireGitAction::Pull) => match pulled {
+                Some(0) => "already up to date".to_owned(),
+                Some(1) => "1 commit".to_owned(),
+                Some(n) => format!("{n} commits"),
+                None => String::new(),
+            },
+            (_, WireGitAction::Push) => pushed_to.clone().unwrap_or_default(),
+            (_, WireGitAction::Fetch) => fetched.unwrap_or_default(),
+            _ => subject.unwrap_or_default(),
+        };
+        let mut meta: Vec<String> = sha.into_iter().collect();
+        if run.action == WireGitAction::CommitAndPush
+            && run.outcome == WireGitRunState::Succeeded
+            && let Some(to) = pushed_to
+        {
+            meta.push(to);
+        }
+        if new_branch {
+            meta.push("new branch".to_owned());
+        }
+        let failed = match &run.outcome {
+            WireGitRunState::Failed { message } => Some(message),
+            _ => None,
+        };
+        let open = failed.is_some() && self.open(key, true);
+        rows.push(Row::Tool(ToolRow {
+            key,
+            state,
+            verb: verb.to_owned(),
+            target,
+            code: false,
+            counts: None,
+            meta: (!meta.is_empty()).then(|| (meta.join(" · "), None)),
+            opens: failed.is_some(),
+            open,
+        }));
+        if let Some(message) = failed.filter(|_| open) {
+            rows.push(Row::Output {
+                key,
+                text: message.clone(),
+                tone: Some(Tone::Error),
+            });
         }
     }
 
@@ -1074,6 +1186,154 @@ mod tests {
                     text: "Done.".into()
                 },
             ]
+        );
+    }
+
+    fn git_rows(run: WireGitRun) -> Vec<Row> {
+        let model = shown(
+            vec![turn(
+                header(1, Some("x"), Some(WireTurnOutcome::Completed)),
+                vec![WireEntry::Git(run)],
+            )],
+            None,
+        );
+        model
+            .rows(0, None, &Actions::NONE)
+            .into_iter()
+            .filter(|row| matches!(row, Row::Tool(_) | Row::Output { .. }))
+            .collect()
+    }
+
+    fn git_run(
+        action: WireGitAction,
+        steps: Vec<WireGitStep>,
+        outcome: WireGitRunState,
+    ) -> WireGitRun {
+        WireGitRun {
+            action,
+            started_at_ms: 0,
+            steps,
+            outcome,
+        }
+    }
+
+    fn committed() -> WireGitStep {
+        WireGitStep::Committed {
+            sha: "abc1234".into(),
+            subject: "Add the limiter".into(),
+        }
+    }
+
+    fn pushed() -> WireGitStep {
+        WireGitStep::Pushed {
+            remote: "origin".into(),
+            branch: "eng-412".into(),
+        }
+    }
+
+    /// A git action the user ran shows as one row in the turn it follows:
+    /// what it is doing, what it did, or where it stopped.
+    #[test]
+    fn a_git_action_is_one_row_saying_how_it_went() {
+        let row = |rows: Vec<Row>| match rows.into_iter().next() {
+            Some(Row::Tool(row)) => (row.state, row.verb, row.target, row.meta.map(|m| m.0)),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            row(git_rows(git_run(
+                WireGitAction::CommitAndPush,
+                vec![committed()],
+                WireGitRunState::Running
+            ))),
+            (
+                ToolState::Running,
+                "Pushing".to_owned(),
+                "Add the limiter".to_owned(),
+                Some("abc1234".to_owned())
+            )
+        );
+        assert_eq!(
+            row(git_rows(git_run(
+                WireGitAction::CommitAndPush,
+                vec![
+                    WireGitStep::BranchCreated {
+                        branch: "oneiric/thread-2".into()
+                    },
+                    committed(),
+                    pushed()
+                ],
+                WireGitRunState::Succeeded
+            ))),
+            (
+                ToolState::Done,
+                "Committed and pushed".to_owned(),
+                "Add the limiter".to_owned(),
+                Some("abc1234 · origin/eng-412 · new branch".to_owned())
+            )
+        );
+        assert_eq!(
+            row(git_rows(git_run(
+                WireGitAction::Pull,
+                vec![WireGitStep::Pulled { commits: 3 }],
+                WireGitRunState::Succeeded
+            ))),
+            (
+                ToolState::Done,
+                "Pulled".to_owned(),
+                "3 commits".to_owned(),
+                None
+            )
+        );
+        assert_eq!(
+            row(git_rows(git_run(
+                WireGitAction::Fetch,
+                vec![WireGitStep::Fetched {
+                    remote: "origin".into()
+                }],
+                WireGitRunState::Succeeded
+            ))),
+            (
+                ToolState::Done,
+                "Fetched".to_owned(),
+                "origin".to_owned(),
+                None
+            )
+        );
+        assert_eq!(
+            row(git_rows(git_run(
+                WireGitAction::Uncommit,
+                vec![WireGitStep::Uncommitted {
+                    sha: "abc1234".into(),
+                    subject: "Add the limiter".into()
+                }],
+                WireGitRunState::Succeeded
+            ))),
+            (
+                ToolState::Done,
+                "Uncommitted".to_owned(),
+                "Add the limiter".to_owned(),
+                Some("abc1234".to_owned())
+            )
+        );
+        let failed = git_rows(git_run(
+            WireGitAction::CommitAndPush,
+            vec![committed()],
+            WireGitRunState::Failed {
+                message: "rejected: fetch first\nhint: pull".into(),
+            },
+        ));
+        assert_eq!(
+            row(failed.clone()),
+            (
+                ToolState::Failed,
+                "Push failed".to_owned(),
+                "rejected: fetch first".to_owned(),
+                Some("abc1234".to_owned())
+            )
+        );
+        assert!(
+            matches!(&failed[1], Row::Output { text, tone: Some(Tone::Error), .. } if text.contains("hint: pull")),
+            "a failure shows git's whole message: {failed:?}"
         );
     }
 

@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    CurrentTurn, Event, PendingApproval, PermissionMode, ProjectId, ProjectRoot, QueuedMessage,
-    ThreadId, ThreadStatus, Timestamp, TurnOutcome,
+    CurrentTurn, Event, GitRun, PendingApproval, PermissionMode, ProjectId, ProjectRoot,
+    QueuedMessage, ThreadId, ThreadStatus, Timestamp, TurnOutcome,
 };
 
 /// Projection of all projects and threads, rebuilt by folding events.
@@ -94,6 +94,8 @@ pub struct Thread {
     pub retryable: BTreeMap<u64, String>,
     /// Its own git worktree, if it asked for one.
     pub worktree: Option<Worktree>,
+    /// The git action it runs, or the last one it ran (ADR 0017).
+    pub git: Option<GitRun>,
 }
 
 impl Thread {
@@ -130,6 +132,10 @@ impl State {
     pub fn working_folder(&self, thread_id: ThreadId) -> Option<crate::WorkingFolder> {
         let thread = self.threads.get(&thread_id)?;
         Some(crate::decide::working_folder(self, thread))
+    }
+
+    fn git_mut(&mut self, thread_id: ThreadId) -> Option<&mut GitRun> {
+        self.threads.get_mut(&thread_id)?.git.as_mut()
     }
 
     fn worktree_mut(&mut self, thread_id: ThreadId) -> Option<&mut Worktree> {
@@ -190,6 +196,7 @@ impl State {
                         permission_mode: None,
                         retryable: BTreeMap::new(),
                         worktree: None,
+                        git: None,
                     },
                 );
                 if let Some(project) = project_id.and_then(|id| self.projects.get_mut(&id)) {
@@ -219,6 +226,30 @@ impl State {
                     worktree.state = WorktreeState::Failed {
                         message: message.clone(),
                     };
+                }
+            }
+            Event::GitActionStarted {
+                thread_id,
+                action,
+                started_at,
+                ..
+            } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.git = Some(GitRun::started(*action, *started_at));
+                }
+            }
+            Event::GitStepDone {
+                thread_id, step, ..
+            } => {
+                if let Some(run) = self.git_mut(*thread_id) {
+                    run.steps.push(step.clone());
+                }
+            }
+            Event::GitActionEnded {
+                thread_id, failure, ..
+            } => {
+                if let Some(run) = self.git_mut(*thread_id) {
+                    run.end(failure.as_deref());
                 }
             }
             Event::ThreadRenamed { thread_id, title } => {

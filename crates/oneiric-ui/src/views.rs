@@ -60,6 +60,7 @@
 mod cards;
 mod changes;
 mod conversation;
+mod git;
 pub mod settings;
 use crate::view_model::auto_resume::{
     self, AUTO_RESUME_HEADING, AUTO_RESUME_LABEL, AutoResumeChoice, AutoResumeOption,
@@ -132,9 +133,17 @@ pub enum WorkspaceEvent {
     /// `before`: the conversation is scrolled to its earliest row. It
     /// arrives through [`WorkspaceView::transcript_page`].
     ReadTranscript { thread_id: ThreadId, before: u64 },
-    /// Ask the daemon to read the followed thread's git status again. It
-    /// arrives through [`WorkspaceView::git_status`].
-    RefreshGitStatus,
+    /// Stage (or, with `staged` false, unstage) `paths` in `thread_id`'s
+    /// working folder (a checkbox or Stage All); its status follows.
+    StageFiles {
+        thread_id: ThreadId,
+        paths: Vec<String>,
+        staged: bool,
+    },
+    /// Ask the daemon to draft a commit message for `thread_id`'s changes,
+    /// for the commit message editor. It arrives through
+    /// [`WorkspaceView::commit_draft`].
+    DraftCommitMessage { thread_id: ThreadId },
 }
 
 actions!(
@@ -462,6 +471,8 @@ pub struct WorkspaceView {
     composer: Entity<InputState>,
     /// The selected thread's composer: what is typed there is a message.
     message: Entity<InputState>,
+    /// The Changes tab's commit box (board 0).
+    commit_box: git::CommitBox,
     /// The placeholder it was last given ([`Self::sync_message_placeholder`]).
     message_placeholder: &'static str,
     /// The field in the row being renamed; one rename at a time.
@@ -563,6 +574,7 @@ impl WorkspaceView {
             model,
             composer,
             message,
+            commit_box: git::CommitBox::new(window, cx),
             message_placeholder: MESSAGE_PLACEHOLDER,
             rename,
             focus: cx.focus_handle(),
@@ -1752,19 +1764,28 @@ impl WorkspaceView {
     /// selected thread's git status (`changes`); History, and Changes
     /// while no thread is selected, say they have nothing yet, as Zed's
     /// empty panels do.
-    fn render_right(&mut self, cx: &mut Context<Self>) -> Pane {
+    fn render_right(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Pane {
         if self.model.right_panel() == RightPanel::Subagents {
             return self.render_subagents(cx);
         }
         let open = self.model.right_tab();
+        let changed = self
+            .model
+            .selected_thread()
+            .and(self.model.changes().count())
+            .filter(|count| *count > 0);
         let tabs = RightTab::ALL
             .into_iter()
             .fold(PanelTabs::new(), |tabs, tab| {
-                tabs.tab(
+                let tabs = tabs.tab(
                     Tag::new(selector::right_tab(tab.label()), Role::Tab, tab.label()),
                     tab == open,
                     cx.listener(move |this, _, _window, cx| this.select_right_tab(tab, cx)),
-                )
+                );
+                match tab {
+                    RightTab::Changes => tabs.count(changed.map(|count| format!("({count})"))),
+                    RightTab::History => tabs,
+                }
             });
         let full_screen = self.model.full_screen_toggle();
         let full_screen_icon = match full_screen {
@@ -1794,7 +1815,7 @@ impl WorkspaceView {
             )
         });
         let body = if open == RightTab::Changes && self.model.selected_thread().is_some() {
-            self.render_changes(cx)
+            self.render_changes(window, cx)
         } else {
             EmptyState::new(open.placeholder()).into_any_element()
         };
@@ -2719,7 +2740,7 @@ impl Render for WorkspaceView {
         // screen, the right pane alone.
         let full_screen = self.model.right_panel_full_screen();
         let main = if full_screen {
-            self.render_right(cx).into_any_element()
+            self.render_right(window, cx).into_any_element()
         } else {
             h_resizable("workspace-main")
                 .child(resizable_panel().child(self.render_center(window, cx)))
@@ -2729,7 +2750,7 @@ impl Render for WorkspaceView {
                         .size_range(RIGHT_MIN_WIDTH..RIGHT_MAX_WIDTH)
                         .fixed()
                         .visible(self.model.right_panel_open())
-                        .child(self.render_right(cx)),
+                        .child(self.render_right(window, cx)),
                 )
                 .into_any_element()
         };

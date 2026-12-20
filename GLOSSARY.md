@@ -114,6 +114,19 @@
   through the user's own `claude`, for everything a thread has changed in
   its working folder (`draft_commit_message`, ADR 0016). A query: it
   commits nothing, and the user edits it before committing.
+- **Git button**: the Changes tab's split buttons, as Zed's (ADR 0017):
+  the remote button by the branch (Fetch, ↑N Push, ↓N Pull, Publish),
+  and Commit ("Commit Tracked" with nothing staged) with Commit & push
+  in its menu; and Uncommit on the last commit.
+- **Staging**: what the Changes tab's checkboxes do, as Zed's: put a
+  file's change in git's index, or take it out, for the next commit.
+  Observed, not recorded; refused while a turn or git action runs.
+- **Git action**: what the git button runs in a thread's working folder:
+  commit (what is staged, or every tracked change), commit and push,
+  push, pull, fetch, or uncommit (undo the last commit, keeping its
+  changes). Logged as
+  events, one at a time and never during a turn; shown on the thread's
+  row and as one entry in its last turn.
 - **Pending request**: something a provider asked during a turn that waits
   for the user's answer: an approval, a question, or a plan to accept. It
   ends when answered, withdrawn by the provider, or when its turn ends

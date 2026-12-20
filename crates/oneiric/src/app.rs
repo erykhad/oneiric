@@ -323,6 +323,9 @@ impl AppView {
             Update::Outcome(id, outcome) => self.workspace.update(cx, |view, cx| {
                 view.command_outcome(id, outcome, window, cx);
             }),
+            Update::CommitDraft { thread_id, draft } => self.workspace.update(cx, |view, cx| {
+                view.commit_draft(thread_id, draft, window, cx);
+            }),
             Update::Usage(usage) => self
                 .workspace
                 .update(cx, |view, cx| view.set_usage(usage, cx)),
@@ -418,10 +421,19 @@ impl AppView {
                     });
                 }
             }
+            WorkspaceEvent::DraftCommitMessage { thread_id } => {
+                self.commands.draft_commit_message(*thread_id);
+            }
             WorkspaceEvent::ReadTranscript { thread_id, before } => {
                 self.commands.read_transcript(*thread_id, *before);
             }
-            WorkspaceEvent::RefreshGitStatus => self.commands.refresh_git_status(),
+            WorkspaceEvent::StageFiles {
+                thread_id,
+                paths,
+                staged,
+            } => self
+                .commands
+                .stage_files(*thread_id, paths.clone(), *staged),
         }
     }
 

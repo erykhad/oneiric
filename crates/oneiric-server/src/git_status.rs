@@ -13,9 +13,10 @@ use std::path::PathBuf;
 
 use oneiric_core::{ThreadId, WorkingFolder};
 use oneiric_engine::{EngineError, EngineHandle};
-use oneiric_git::{ChangeKind, Git, GitError, RepoStatus, Status};
+use oneiric_git::{ChangeKind, Git, GitError, RepoStatus, Staging, Status};
 use oneiric_protocol::git::{
-    WireChangeKind, WireChangedFile, WireGitStatus, WireRepoStatus, WireUpstream,
+    WireChangeKind, WireChangedFile, WireCommit, WireGitStatus, WireRepoStatus, WireStaging,
+    WireUpstream,
 };
 
 /// A status read for a thread.
@@ -57,6 +58,43 @@ pub(crate) async fn read(
         folder,
         status,
     }))
+}
+
+/// Stage (or, with `staged` false, unstage) `paths` in `thread_id`'s
+/// working folder, if git may change it now ([`oneiric_core::git_folder`]:
+/// a repository's, while no turn or git action runs). The index is
+/// observed, like the status, so nothing is recorded. Returns why not, if
+/// it did not.
+pub(crate) async fn stage(
+    engine: &EngineHandle,
+    thread_id: ThreadId,
+    paths: Vec<String>,
+    staged: bool,
+) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let folder = engine
+        .git_folder(thread_id)
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())?;
+    let dir = match folder {
+        WorkingFolder::Project(root) => PathBuf::from(root.as_str()),
+        WorkingFolder::Worktree(path) => PathBuf::from(path),
+        WorkingFolder::Home => return Err("a thread in no project has no repository".into()),
+    };
+    tokio::task::spawn_blocking(move || {
+        let git = Git::find()?;
+        if staged {
+            git.stage(&dir, &paths)
+        } else {
+            git.unstage(&dir, &paths)
+        }
+    })
+    .await
+    .map_err(|err| format!("git did not finish: {err}"))?
+    .map_err(|err| err.to_string())
 }
 
 /// The message that sends `read` to the client.
@@ -106,9 +144,21 @@ fn repo_status(status: RepoStatus) -> WireRepoStatus {
                 },
                 added: file.lines.map(|lines| lines.added),
                 removed: file.lines.map(|lines| lines.removed),
+                staging: match file.staging {
+                    Staging::Unstaged => WireStaging::Unstaged,
+                    Staging::Staged => WireStaging::Staged,
+                    Staging::Partial => WireStaging::Partial,
+                },
             })
             .collect(),
         omitted: u32::try_from(status.omitted).unwrap_or(u32::MAX),
+        default_branch: status.default_branch,
+        has_remote: status.has_remote,
+        last_commit: status.last_commit.map(|commit| WireCommit {
+            sha: commit.sha,
+            subject: commit.subject,
+            has_parent: commit.has_parent,
+        }),
     }
 }
 
@@ -153,8 +203,16 @@ mod tests {
                     added: 3,
                     removed: 4,
                 }),
+                staging: Staging::Partial,
             }],
             omitted: 7,
+            default_branch: None,
+            has_remote: false,
+            last_commit: Some(oneiric_git::Commit {
+                sha: "abc1234".into(),
+                subject: "Add x".into(),
+                has_parent: true,
+            }),
         })));
         assert_eq!(
             wire,
@@ -172,8 +230,16 @@ mod tests {
                     kind: WireChangeKind::Renamed,
                     added: Some(3),
                     removed: Some(4),
+                    staging: WireStaging::Partial,
                 }],
                 omitted: 7,
+                default_branch: None,
+                has_remote: false,
+                last_commit: Some(WireCommit {
+                    sha: "abc1234".into(),
+                    subject: "Add x".into(),
+                    has_parent: true,
+                }),
             })
         );
     }

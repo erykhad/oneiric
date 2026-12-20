@@ -1,7 +1,7 @@
-//! The daemon's executor: [`DaemonExecutor`] runs [`Effect::CreateWorktree`]
-//! and [`Effect::RemoveWorktree`] itself, through the user's `git`
-//! (`oneiric-git`), and hands every other effect, a thread's turns, to the
-//! Claude provider's executor.
+//! The daemon's executor: [`DaemonExecutor`] runs [`Effect::CreateWorktree`],
+//! [`Effect::RemoveWorktree`] and [`Effect::RunGitAction`] itself, through
+//! the user's `git` (`oneiric-git`), and hands every other effect, a
+//! thread's turns, to the Claude provider's executor.
 //!
 //! A thread's worktree goes in the daemon's worktrees folder (the state
 //! directory's `worktrees`), outside every repository, at
@@ -18,6 +18,7 @@ use std::time::Duration;
 use oneiric_core::{Command, Effect, ProjectRoot, ThreadId};
 use oneiric_engine::{EffectContext, EffectFuture, Executor, NoExecutor};
 use oneiric_git::Git;
+use oneiric_provider_claude::CommitDrafter;
 use tokio::sync::OwnedMutexGuard;
 
 use crate::ClaudeExecutor;
@@ -31,6 +32,8 @@ type Busy = Arc<Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>>;
 pub struct DaemonExecutor {
     claude: Option<ClaudeExecutor>,
     worktrees: PathBuf,
+    /// What drafts a commit's message when the git button gives none.
+    drafter: Arc<dyn CommitDrafter>,
     /// One lock per thread with a worktree effect running, so removing a
     /// thread's worktree waits for making it to end (a thread deleted
     /// while its worktree is made).
@@ -39,11 +42,17 @@ pub struct DaemonExecutor {
 
 impl DaemonExecutor {
     /// An executor that puts threads' worktrees under `worktrees` (an
-    /// absolute path) and runs turns on `claude`.
-    pub fn new(claude: Option<ClaudeExecutor>, worktrees: PathBuf) -> Self {
+    /// absolute path), runs turns on `claude` and drafts commit messages
+    /// with `drafter`.
+    pub fn new(
+        claude: Option<ClaudeExecutor>,
+        worktrees: PathBuf,
+        drafter: Arc<dyn CommitDrafter>,
+    ) -> Self {
         Self {
             claude,
             worktrees,
+            drafter,
             busy: Arc::default(),
         }
     }
@@ -150,6 +159,26 @@ impl Executor for DaemonExecutor {
                     release(&busy, thread_id, held);
                     None
                 })
+            }
+            (
+                Effect::RunGitAction {
+                    thread_id,
+                    folder,
+                    action,
+                    message,
+                    new_branch,
+                },
+                _,
+            ) => {
+                let request = crate::git_actions::GitRequest {
+                    thread_id: *thread_id,
+                    folder: folder.clone(),
+                    action: *action,
+                    message: message.clone(),
+                    new_branch: new_branch.clone(),
+                };
+                let drafter = Arc::clone(&self.drafter);
+                Box::pin(async move { Some(crate::git_actions::run(request, drafter, ctx).await) })
             }
             (_, Some(claude)) => claude.run(effect, ctx),
             (_, None) => NoExecutor.run(effect, ctx),

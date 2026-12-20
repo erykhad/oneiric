@@ -143,6 +143,9 @@ pub enum WireEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
     },
+    /// A git action the user ran from the git button after the turn
+    /// (ADR 0017): its steps so far and how it went.
+    Git(crate::git::WireGitRun),
 }
 
 /// A tool call and how it went.

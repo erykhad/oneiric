@@ -78,6 +78,12 @@ pub enum Update {
     ThreadRemoved(ThreadId),
     /// What became of a command the UI handed over.
     Outcome(SubmissionId, CommandOutcome),
+    /// The commit message drafted for a thread ([`CommandSender::draft_commit_message`]),
+    /// as subject and body, or why there is none.
+    CommitDraft {
+        thread_id: ThreadId,
+        draft: Result<(String, String), String>,
+    },
     /// The daemon's settings, as they now are.
     Settings {
         settings: Settings,
@@ -157,9 +163,13 @@ enum Submission {
     Setting(SubmissionId, SettingWrite),
     /// Check the providers again; nothing replies but their statuses.
     CheckProviders,
-    /// Read the followed thread's git status again; nothing replies but
-    /// the status.
-    RefreshGitStatus,
+    /// Stage or unstage these paths of this thread's folder; nothing
+    /// replies but the status.
+    StageFiles {
+        thread_id: ThreadId,
+        paths: Vec<String>,
+        staged: bool,
+    },
     /// Follow this thread's transcript (or none); kept across reconnects.
     Follow(Option<ThreadId>),
     /// Follow this subagent (thread and task), or none; kept across
@@ -170,6 +180,8 @@ enum Submission {
         thread_id: ThreadId,
         before: u64,
     },
+    /// Ask for a commit message drafted for this thread's changes.
+    DraftCommitMessage(ThreadId),
 }
 
 /// Whose request a reply answers: the workspace and the settings window
@@ -178,6 +190,8 @@ enum Submission {
 enum Origin {
     Command(SubmissionId),
     Setting(SubmissionId),
+    /// A commit message drafted for this thread.
+    Draft(ThreadId),
 }
 
 impl Submission {
@@ -186,8 +200,9 @@ impl Submission {
         match self {
             Submission::Command(id, _) => Some(Origin::Command(*id)),
             Submission::Setting(id, _) => Some(Origin::Setting(*id)),
+            Submission::DraftCommitMessage(thread_id) => Some(Origin::Draft(*thread_id)),
             Submission::CheckProviders
-            | Submission::RefreshGitStatus
+            | Submission::StageFiles { .. }
             | Submission::Follow(_)
             | Submission::FollowSubagent(_)
             | Submission::ReadTranscript { .. } => None,
@@ -201,6 +216,23 @@ impl Origin {
         match self {
             Origin::Command(id) => Update::Outcome(id, outcome),
             Origin::Setting(id) => Update::SettingOutcome(id, outcome),
+            Origin::Draft(thread_id) => Update::CommitDraft {
+                thread_id,
+                draft: Err(problem(&outcome)),
+            },
+        }
+    }
+
+    /// The update for `reply`, which answers this submission.
+    fn reply(self, reply: Reply) -> Update {
+        match (self, reply) {
+            (Origin::Draft(thread_id), Reply::CommitMessageDraft { subject, body }) => {
+                Update::CommitDraft {
+                    thread_id,
+                    draft: Ok((subject, body)),
+                }
+            }
+            (origin, reply) => origin.outcome(outcome(reply)),
         }
     }
 }
@@ -228,10 +260,14 @@ impl CommandSender {
         self.submit(Submission::CheckProviders)
     }
 
-    /// Ask the daemon to read the followed thread's git status again; it
+    /// Stage (or unstage) `paths` in `thread_id`'s folder; its status
     /// arrives as [`Update::GitStatus`]. Dropped while not connected.
-    pub fn refresh_git_status(&self) {
-        let _ = self.submit(Submission::RefreshGitStatus);
+    pub fn stage_files(&self, thread_id: ThreadId, paths: Vec<String>, staged: bool) {
+        let _ = self.submit(Submission::StageFiles {
+            thread_id,
+            paths,
+            staged,
+        });
     }
 
     /// Follow `thread_id`'s transcript (`None`: stop): its pages and
@@ -252,6 +288,12 @@ impl CommandSender {
     /// as [`Update::TranscriptPage`], if the connection holds.
     pub fn read_transcript(&self, thread_id: ThreadId, before: u64) {
         let _ = self.submit(Submission::ReadTranscript { thread_id, before });
+    }
+
+    /// Ask for a commit message for what `thread_id` changed; it arrives
+    /// as [`Update::CommitDraft`], or why there is none.
+    pub fn draft_commit_message(&self, thread_id: ThreadId) {
+        let _ = self.submit(Submission::DraftCommitMessage(thread_id));
     }
 
     fn submit(&self, submission: Submission) -> Result<(), String> {
@@ -402,7 +444,7 @@ async fn serve(
                 // The client tracks the highest seq it received.
                 *resume = client.resume_point();
                 let update = match incoming {
-                    Ok(Incoming::Reply(origin, reply)) => origin.outcome(outcome(reply)),
+                    Ok(Incoming::Reply(origin, reply)) => origin.reply(reply),
                     Ok(Incoming::Message(ServerMessage::Snapshot { projects, threads, .. })) => {
                         Update::Snapshot { projects, threads }
                     }
@@ -507,6 +549,11 @@ async fn serve(
                     Submission::ReadTranscript { thread_id, before } => {
                         client.read_transcript(thread_id, before).await
                     }
+                    Submission::DraftCommitMessage(thread_id) => {
+                        client
+                            .draft_commit_message(thread_id, Origin::Draft(thread_id))
+                            .await
+                    }
                     Submission::Command(id, command) => {
                         client.send_command(command, Origin::Command(id)).await
                     }
@@ -526,7 +573,11 @@ async fn serve(
                         }
                     }
                     Submission::CheckProviders => client.check_providers().await,
-                    Submission::RefreshGitStatus => client.refresh_git_status().await,
+                    Submission::StageFiles {
+                        thread_id,
+                        paths,
+                        staged,
+                    } => client.stage_files(thread_id, paths, staged).await,
                 };
                 if let Err(err) = sent {
                     // The frame may have gone out before the send failed:
@@ -555,6 +606,17 @@ async fn serve(
     stop
 }
 
+/// Why `outcome` brought no draft, in words for the user.
+fn problem(outcome: &CommandOutcome) -> String {
+    match outcome {
+        CommandOutcome::Rejected(reason)
+        | CommandOutcome::Failed(reason)
+        | CommandOutcome::NotSent(reason)
+        | CommandOutcome::Unknown(reason) => reason.clone(),
+        CommandOutcome::Accepted | CommandOutcome::Created(_) => "No message came back.".to_owned(),
+    }
+}
+
 fn outcome(reply: Reply) -> CommandOutcome {
     match reply {
         Reply::Accepted => CommandOutcome::Accepted,
@@ -564,8 +626,8 @@ fn outcome(reply: Reply) -> CommandOutcome {
         // Only a settings write gets this, and the settings as the file now
         // is arrived before it.
         Reply::Conflict => CommandOutcome::Rejected(SETTINGS_CHANGED.to_owned()),
-        // Only a draft request gets this, and the app sends none yet (the
-        // commit button will); nothing was committed.
+        // Only a draft request gets this, and it is read as a draft
+        // ([`Origin::reply`]) before it gets here.
         Reply::CommitMessageDraft { .. } => CommandOutcome::Accepted,
     }
 }

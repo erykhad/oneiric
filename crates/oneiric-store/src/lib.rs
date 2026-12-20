@@ -58,8 +58,11 @@ pub use file::{footprint, remove, restore, snapshot};
 /// effects' optional `worktree`, which a build at 12 cannot read (or would
 /// ignore, running the turn in the project's root); what was stored before
 /// reads as it did. 14 added removing a deleted thread's worktree: the
-/// `remove_worktree` effect, which a build at 13 cannot read.
-pub const SCHEMA_VERSION: u32 = 14;
+/// `remove_worktree` effect, which a build at 13 cannot read. 15 added the
+/// git button's actions: the `git_action_started`, `git_step_done` and
+/// `git_action_ended` events and the `run_git_action` effect, which a
+/// build at 14 cannot read.
+pub const SCHEMA_VERSION: u32 = 15;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

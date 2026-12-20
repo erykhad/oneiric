@@ -298,6 +298,7 @@ fn entry(entry: &Entry) -> WireEntry {
             status: task_status(*status),
             summary: summary.clone(),
         },
+        Entry::Git(run) => WireEntry::Git(super::git_run(run)),
     }
 }
 

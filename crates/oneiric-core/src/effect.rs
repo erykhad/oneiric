@@ -3,7 +3,9 @@
 //! runs them after the commit, and whatever they find out comes back as a
 //! [`Command`], decided like any other.
 
-use crate::{ApprovalDecision, Command, PermissionMode, ProjectRoot, ThreadId, WorkingFolder};
+use crate::{
+    ApprovalDecision, Command, GitAction, PermissionMode, ProjectRoot, ThreadId, WorkingFolder,
+};
 
 /// A side effect a decision asks for, committed with its events so it
 /// exists if and only if they do, and run after the commit.
@@ -98,6 +100,19 @@ pub enum Effect {
         path: Option<String>,
         branch: String,
     },
+    /// Run git action `action` in `folder` (ADR 0017): move the changes to
+    /// the new branch `new_branch` first, if given; commit what is staged
+    /// (every tracked change when nothing is)
+    /// with `message`, or one a small model drafts; push; or pull. The
+    /// executor reports each step done with [`Command::RecordGitStep`]
+    /// and the end with [`Command::EndGitAction`].
+    RunGitAction {
+        thread_id: ThreadId,
+        folder: WorkingFolder,
+        action: GitAction,
+        message: Option<String>,
+        new_branch: Option<String>,
+    },
 }
 
 impl Effect {
@@ -150,6 +165,13 @@ impl Effect {
             // refused and changes nothing, as for `EndRun`.
             Self::RemoveWorktree { thread_id, .. } => Command::EndInterruptedTurn {
                 thread_id: *thread_id,
+            },
+            // It may have stopped at any step; git keeps what was done
+            // (a commit, a push), which the next status read shows. It is
+            // not run again: the user decides.
+            Self::RunGitAction { thread_id, .. } => Command::EndGitAction {
+                thread_id: *thread_id,
+                failure: Some("The daemon stopped before the git action finished.".into()),
             },
         }
     }

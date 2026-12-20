@@ -5,8 +5,8 @@
 
 use crate::{
     AlwaysAllow, ApprovalDecision, ApprovalOutcome, ApprovalRequest, Command, CurrentTurn, Effect,
-    Event, PermissionMode, ProjectId, ProjectRoot, QueuedMessage, RequestKind, State, Thread,
-    ThreadId, Timestamp, TurnOutcome, WorkingFolder, Worktree, WorktreeState,
+    Event, GitAction, GitRun, PermissionMode, ProjectId, ProjectRoot, QueuedMessage, RequestKind,
+    State, Thread, ThreadId, Timestamp, TurnOutcome, WorkingFolder, Worktree, WorktreeState,
 };
 
 /// How long after a usage limit's reset a turn that was waiting for it
@@ -72,6 +72,14 @@ pub enum DecideError {
     WorktreeNotReady(ThreadId),
     #[error("the worktree of {0} could not be made, so it has nowhere to run")]
     WorktreeFailed(ThreadId),
+    #[error("{0} is in no project, so it has no repository to run git in")]
+    NoRepository(ThreadId),
+    #[error("{0} is running a turn; git waits until it ends")]
+    TurnRunning(ThreadId),
+    #[error("{0} is already running a git action")]
+    GitActionRunning(ThreadId),
+    #[error("{0} is archived; unarchive it to run git in it")]
+    Archived(ThreadId),
 }
 
 /// What a command commits: its events, and the effects to run once they
@@ -146,7 +154,7 @@ pub fn decide(
             let project = open_project(state, *project_id)?;
             let title = validated_title(title)?;
             let thread_id = ctx.next_thread_id;
-            let branch = format!("oneiric/thread-{}", thread_id.get());
+            let branch = crate::thread_branch(thread_id);
             Ok(Decision {
                 events: vec![
                     Event::ThreadCreated {
@@ -351,6 +359,31 @@ pub fn decide(
                     .into_iter()
                     .collect(),
             })
+        }
+        Command::RunGitAction {
+            thread_id,
+            action,
+            message,
+            new_branch,
+        } => run_git_action(
+            state,
+            *thread_id,
+            *action,
+            message.as_deref(),
+            *new_branch,
+            ctx,
+        ),
+        Command::RecordGitStep { thread_id, step } => {
+            let thread = existing_thread(state, *thread_id)?;
+            Ok(unless(!git_running(thread), || Event::GitStepDone {
+                thread_id: *thread_id,
+                turn: thread.turns,
+                step: step.clone(),
+            })
+            .into())
+        }
+        Command::EndGitAction { thread_id, failure } => {
+            end_git_action(state, *thread_id, failure.as_deref(), ctx)
         }
         Command::RetryTurn { thread_id, turn } => {
             let text = existing_thread(state, *thread_id)?
@@ -660,8 +693,9 @@ fn send_message(
     ) {
         return Err(DecideError::WorktreeFailed(thread_id));
     }
-    // A turn running, or a worktree still being made: it waits its turn.
-    if thread.turn.is_some() || creating(thread) {
+    // A turn running, a worktree still being made or git running: it
+    // waits its turn.
+    if thread.turn.is_some() || creating(thread) || git_running(thread) {
         return Ok(vec![Event::MessageQueued {
             thread_id,
             message_id: thread.queued + 1,
@@ -696,6 +730,9 @@ fn send_queued_now(
     let Some(current) = &thread.turn else {
         if creating(thread) {
             return Err(DecideError::WorktreeNotReady(thread_id));
+        }
+        if git_running(thread) {
+            return Err(DecideError::GitActionRunning(thread_id));
         }
         let mut decision = start_turn(state, thread, &message.text, ctx);
         decision.events.insert(
@@ -808,6 +845,111 @@ pub(crate) fn working_folder(state: &State, thread: &Thread) -> WorkingFolder {
         Some(project) => WorkingFolder::Project(project.root.clone()),
         None => WorkingFolder::Home,
     }
+}
+
+/// Whether `thread` runs a git action.
+fn git_running(thread: &Thread) -> bool {
+    thread.git.as_ref().is_some_and(GitRun::running)
+}
+
+/// The folder git may change for `thread_id` now (ADR 0017): its working
+/// folder, which must be a repository's (its project's, or its ready
+/// worktree), while it is not archived and neither a turn nor a git
+/// action runs. A git action and staging (which the daemon runs without
+/// a decision, as the index is observed, not recorded) both ask this.
+pub fn git_folder(state: &State, thread_id: ThreadId) -> Result<WorkingFolder, DecideError> {
+    let thread = existing_thread(state, thread_id)?;
+    if hidden(state, thread) {
+        return Err(DecideError::Archived(thread_id));
+    }
+    match &thread.worktree {
+        Some(Worktree {
+            state: WorktreeState::Creating,
+            ..
+        }) => return Err(DecideError::WorktreeNotReady(thread_id)),
+        Some(Worktree {
+            state: WorktreeState::Failed { .. },
+            ..
+        }) => return Err(DecideError::WorktreeFailed(thread_id)),
+        _ => {}
+    }
+    let folder = working_folder(state, thread);
+    if folder == WorkingFolder::Home {
+        return Err(DecideError::NoRepository(thread_id));
+    }
+    if thread.turn.is_some() {
+        return Err(DecideError::TurnRunning(thread_id));
+    }
+    if git_running(thread) {
+        return Err(DecideError::GitActionRunning(thread_id));
+    }
+    Ok(folder)
+}
+
+/// Run git action `action` in `thread_id`'s working folder (ADR 0017),
+/// which must be a repository's (its project's, or its ready worktree),
+/// while neither a turn nor another git action runs. Only a commit takes
+/// a message or moves the changes to the thread's own branch.
+fn run_git_action(
+    state: &State,
+    thread_id: ThreadId,
+    action: GitAction,
+    message: Option<&str>,
+    new_branch: bool,
+    ctx: DecideContext,
+) -> Result<Decision, DecideError> {
+    let folder = git_folder(state, thread_id)?;
+    let thread = existing_thread(state, thread_id)?;
+    let message = message.filter(|_| action.commits());
+    if message.is_some_and(|message| message.trim().is_empty()) {
+        return Err(DecideError::EmptyMessage);
+    }
+    Ok(Decision {
+        events: vec![Event::GitActionStarted {
+            thread_id,
+            turn: thread.turns,
+            action,
+            started_at: ctx.now,
+        }],
+        effects: vec![Effect::RunGitAction {
+            thread_id,
+            folder,
+            action,
+            message: message.map(|message| message.trim().to_owned()),
+            new_branch: (new_branch && action.commits()).then(|| crate::thread_branch(thread_id)),
+        }],
+    })
+}
+
+/// `thread_id`'s git action ended: record it, and send the first queued
+/// message, unless the queue is paused or the thread is hidden. A report
+/// for no running action (twice) changes nothing.
+fn end_git_action(
+    state: &State,
+    thread_id: ThreadId,
+    failure: Option<&str>,
+    ctx: DecideContext,
+) -> Result<Decision, DecideError> {
+    let thread = existing_thread(state, thread_id)?;
+    if !git_running(thread) {
+        return Ok(Decision::default());
+    }
+    let mut decision = Decision::from(vec![Event::GitActionEnded {
+        thread_id,
+        turn: thread.turns,
+        failure: failure.map(str::to_owned),
+    }]);
+    let next = thread.queue.first().filter(|_| !thread.queue_paused);
+    if let Some(message) = next.filter(|_| thread.turn.is_none() && !hidden(state, thread)) {
+        decision.events.push(Event::QueuedMessageSent {
+            thread_id,
+            message_id: message.id,
+        });
+        let started = start_turn(state, thread, &message.text, ctx);
+        decision.events.extend(started.events);
+        decision.effects.extend(started.effects);
+    }
+    Ok(decision)
 }
 
 /// Whether `thread`'s worktree is being made.
@@ -1251,7 +1393,7 @@ fn non_empty(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::root::abs;
-    use crate::{Subject, TranscriptItem};
+    use crate::{Entry, GitRunState, GitStep, Subject, TranscriptItem, fold_turns};
 
     /// What `decide` commits for `command`: its events. None of the
     /// commands these tests send asks for an effect.
@@ -4325,6 +4467,321 @@ mod tests {
                 ctx(5)
             ),
             Err(DecideError::UnknownThread(ThreadId::new(2)))
+        );
+    }
+
+    // Git actions (ADR 0017).
+
+    /// Project 1 at `work/app`, and thread 2 in it, in its folder.
+    fn thread_in_checkout() -> State {
+        after(&[
+            create_project(&abs("work/app")),
+            Command::CreateThread {
+                title: "t".into(),
+                project_id: Some(ProjectId::new(1)),
+            },
+        ])
+    }
+
+    fn run_git(thread: u64, action: GitAction) -> Command {
+        Command::RunGitAction {
+            thread_id: ThreadId::new(thread),
+            action,
+            message: None,
+            new_branch: false,
+        }
+    }
+
+    fn git_step(thread: u64, step: GitStep) -> Command {
+        Command::RecordGitStep {
+            thread_id: ThreadId::new(thread),
+            step,
+        }
+    }
+
+    fn end_git(thread: u64, failure: Option<&str>) -> Command {
+        Command::EndGitAction {
+            thread_id: ThreadId::new(thread),
+            failure: failure.map(str::to_owned),
+        }
+    }
+
+    fn committed() -> GitStep {
+        GitStep::Committed {
+            sha: "abc1234".into(),
+            subject: "Add x".into(),
+        }
+    }
+
+    #[test]
+    fn a_git_action_runs_in_the_threads_working_folder() {
+        let state = thread_in_checkout();
+        assert_eq!(
+            decide(&state, &run_git(2, GitAction::CommitAndPush), ctx(3)).unwrap(),
+            Decision {
+                events: vec![Event::GitActionStarted {
+                    thread_id: ThreadId::new(2),
+                    turn: 0,
+                    action: GitAction::CommitAndPush,
+                    started_at: Timestamp::from_millis(1_000),
+                }],
+                effects: vec![Effect::RunGitAction {
+                    thread_id: ThreadId::new(2),
+                    folder: WorkingFolder::Project(ProjectRoot::from_stored(abs("work/app"))),
+                    action: GitAction::CommitAndPush,
+                    message: None,
+                    new_branch: None,
+                }],
+            }
+        );
+        let path = abs("wt/thread-2");
+        let ready = applied(thread_in_new_worktree(), &record_worktree(2, &path), 3);
+        let command = Command::RunGitAction {
+            thread_id: ThreadId::new(2),
+            action: GitAction::Commit,
+            message: Some("Fix it".into()),
+            new_branch: false,
+        };
+        assert_eq!(
+            decide(&ready, &command, ctx(4)).unwrap().effects,
+            [Effect::RunGitAction {
+                thread_id: ThreadId::new(2),
+                folder: WorkingFolder::Worktree(path),
+                action: GitAction::Commit,
+                message: Some("Fix it".into()),
+                new_branch: None,
+            }]
+        );
+    }
+
+    /// Committing from the default branch can move the changes to a
+    /// branch of the thread's own first.
+    #[test]
+    fn a_commit_can_move_the_changes_to_the_threads_own_branch() {
+        let command = Command::RunGitAction {
+            thread_id: ThreadId::new(2),
+            action: GitAction::Commit,
+            message: None,
+            new_branch: true,
+        };
+        let decision = decide(&thread_in_checkout(), &command, ctx(3)).unwrap();
+        assert!(matches!(
+            &decision.effects[..],
+            [Effect::RunGitAction { new_branch: Some(branch), .. }] if branch == "oneiric/thread-2"
+        ));
+        let push = Command::RunGitAction {
+            thread_id: ThreadId::new(2),
+            action: GitAction::Push,
+            message: None,
+            new_branch: true,
+        };
+        assert!(matches!(
+            &decide(&thread_in_checkout(), &push, ctx(3))
+                .unwrap()
+                .effects[..],
+            [Effect::RunGitAction {
+                new_branch: None,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn a_git_action_needs_a_repository_and_a_quiet_thread() {
+        let projectless = after(&[Command::CreateThread {
+            title: "t".into(),
+            project_id: None,
+        }]);
+        assert_eq!(
+            decide(&projectless, &run_git(1, GitAction::Commit), ctx(2)),
+            Err(DecideError::NoRepository(ThreadId::new(1)))
+        );
+        let running = applied(thread_in_checkout(), &run_git(2, GitAction::Commit), 3);
+        assert_eq!(
+            decide(&running, &run_git(2, GitAction::Push), ctx(4)),
+            Err(DecideError::GitActionRunning(ThreadId::new(2)))
+        );
+        let in_turn = applied(thread_in_checkout(), &send(2, "hi"), 3);
+        assert_eq!(
+            decide(&in_turn, &run_git(2, GitAction::Commit), ctx(4)),
+            Err(DecideError::TurnRunning(ThreadId::new(2)))
+        );
+        assert_eq!(
+            decide(
+                &thread_in_new_worktree(),
+                &run_git(2, GitAction::Commit),
+                ctx(3)
+            ),
+            Err(DecideError::WorktreeNotReady(ThreadId::new(2)))
+        );
+        let blank = Command::RunGitAction {
+            thread_id: ThreadId::new(2),
+            action: GitAction::Commit,
+            message: Some("  \n".into()),
+            new_branch: false,
+        };
+        assert_eq!(
+            decide(&thread_in_checkout(), &blank, ctx(3)),
+            Err(DecideError::EmptyMessage)
+        );
+    }
+
+    /// The rule staging asks too: the folder while git may change it, or
+    /// why not, as a git action is refused.
+    #[test]
+    fn git_folder_says_where_git_may_run_now() {
+        let quiet = thread_in_checkout();
+        assert_eq!(
+            git_folder(&quiet, ThreadId::new(2)).ok(),
+            quiet.working_folder(ThreadId::new(2))
+        );
+        let in_turn = applied(thread_in_checkout(), &send(2, "hi"), 3);
+        assert_eq!(
+            git_folder(&in_turn, ThreadId::new(2)),
+            Err(DecideError::TurnRunning(ThreadId::new(2)))
+        );
+        let running = applied(thread_in_checkout(), &run_git(2, GitAction::Fetch), 3);
+        assert_eq!(
+            git_folder(&running, ThreadId::new(2)),
+            Err(DecideError::GitActionRunning(ThreadId::new(2)))
+        );
+        assert_eq!(
+            git_folder(&thread_in_new_worktree(), ThreadId::new(2)),
+            Err(DecideError::WorktreeNotReady(ThreadId::new(2)))
+        );
+    }
+
+    #[test]
+    fn a_git_action_records_its_steps_and_how_it_ended() {
+        let state = applied(
+            thread_in_checkout(),
+            &run_git(2, GitAction::CommitAndPush),
+            3,
+        );
+        assert_eq!(
+            decide(&state, &git_step(2, committed()), ctx(4)).unwrap(),
+            Decision::from(vec![Event::GitStepDone {
+                thread_id: ThreadId::new(2),
+                turn: 0,
+                step: committed(),
+            }])
+        );
+        let state = applied(state, &git_step(2, committed()), 4);
+        let state = applied(state, &end_git(2, Some("rejected")), 5);
+        assert_eq!(
+            state.threads[&ThreadId::new(2)].git,
+            Some(GitRun {
+                action: GitAction::CommitAndPush,
+                started_at: Timestamp::from_millis(1_000),
+                steps: vec![committed()],
+                state: GitRunState::Failed {
+                    message: "rejected".into()
+                },
+            })
+        );
+        // Reports after it ended change nothing.
+        assert_eq!(
+            decide(&state, &git_step(2, committed()), ctx(6)).unwrap(),
+            Decision::default()
+        );
+        assert_eq!(
+            decide(&state, &end_git(2, None), ctx(6)).unwrap(),
+            Decision::default()
+        );
+        // And the next action may start.
+        assert!(decide(&state, &run_git(2, GitAction::Push), ctx(6)).is_ok());
+    }
+
+    /// A message sent while git runs waits, and goes once it is done.
+    #[test]
+    fn messages_wait_for_a_git_action_to_end() {
+        let state = applied(thread_in_checkout(), &run_git(2, GitAction::Commit), 3);
+        assert_eq!(
+            decide(&state, &send(2, "next"), ctx(4)).unwrap().events,
+            [Event::MessageQueued {
+                thread_id: ThreadId::new(2),
+                message_id: 1,
+                text: "next".into(),
+            }]
+        );
+        let queued = applied(state, &send(2, "next"), 4);
+        let send_now = Command::SendQueuedMessageNow {
+            thread_id: ThreadId::new(2),
+            message_id: 1,
+        };
+        assert_eq!(
+            decide(&queued, &send_now, ctx(5)),
+            Err(DecideError::GitActionRunning(ThreadId::new(2)))
+        );
+        let ended = decide(&queued, &end_git(2, None), ctx(5)).unwrap();
+        assert_eq!(
+            ended.events[..2],
+            [
+                Event::GitActionEnded {
+                    thread_id: ThreadId::new(2),
+                    turn: 0,
+                    failure: None,
+                },
+                Event::QueuedMessageSent {
+                    thread_id: ThreadId::new(2),
+                    message_id: 1,
+                },
+            ]
+        );
+        assert!(matches!(&ended.effects[..], [Effect::RunTurn { text, .. }] if text == "next"));
+    }
+
+    #[test]
+    fn a_git_action_the_daemon_stopped_during_ends_failed() {
+        let effect = Effect::RunGitAction {
+            thread_id: ThreadId::new(2),
+            folder: WorkingFolder::Home,
+            action: GitAction::Pull,
+            message: None,
+            new_branch: None,
+        };
+        assert_eq!(
+            effect.interrupted(),
+            Command::EndGitAction {
+                thread_id: ThreadId::new(2),
+                failure: Some("The daemon stopped before the git action finished.".into()),
+            }
+        );
+    }
+
+    /// A git action shows in the thread's last turn, as one entry.
+    #[test]
+    fn a_git_action_is_an_entry_of_the_last_turn() {
+        let mut state = thread_in_checkout();
+        let mut events = Vec::new();
+        let commands = [
+            send(2, "hi"),
+            Command::EndTurn {
+                thread_id: ThreadId::new(2),
+                turn: 1,
+                outcome: TurnOutcome::Completed,
+                reply: None,
+                usage: None,
+            },
+            run_git(2, GitAction::Commit),
+            git_step(2, committed()),
+            end_git(2, None),
+        ];
+        for (at, command) in commands.iter().enumerate() {
+            for event in decide(&state, command, ctx(at as u64 + 3)).unwrap().events {
+                state.apply(&event);
+                events.push(event);
+            }
+        }
+        let turns = fold_turns(&events);
+        assert_eq!(
+            turns[0].entries.last(),
+            Some(&Entry::Git(GitRun {
+                action: GitAction::Commit,
+                started_at: Timestamp::from_millis(1_000),
+                steps: vec![committed()],
+                state: GitRunState::Succeeded,
+            }))
         );
     }
 }

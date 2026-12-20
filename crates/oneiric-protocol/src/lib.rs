@@ -69,8 +69,9 @@
 //! subagents and background commands), then each change to one
 //! ([`ServerMessage::TaskChanged`]), and the git status of its working
 //! folder ([`ServerMessage::GitStatus`]), again after each turn ends, when
-//! its worktree becomes ready, and when the client sends
-//! [`ClientMessage::RefreshGitStatus`]. A client that sends
+//! its worktree becomes ready, when the client sends
+//! [`ClientMessage::RefreshGitStatus`], and after
+//! [`ClientMessage::StageFiles`]. A client that sends
 //! [`ClientMessage::WatchSubagent`] gets that task's subagent's
 //! conversation ([`ServerMessage::SubagentTranscript`]), then each change
 //! to it ([`ServerMessage::SubagentChanged`]), until it watches another or
@@ -146,6 +147,17 @@ pub enum ClientMessage {
     /// send it (`git_status`), as after a turn. Nothing else replies;
     /// with no thread followed it does nothing.
     RefreshGitStatus,
+    /// Stage (`staged: true`) or unstage the files `paths` of thread
+    /// `thread_id`'s working folder (paths as the status names them), as
+    /// Zed's git panel's checkboxes do, then send the followed thread's
+    /// status (`git_status`). Refused, with the status sent all the same, for a
+    /// thread whose folder git may not change now: in no repository,
+    /// archived, or while a turn or a git action runs (ADR 0017).
+    StageFiles {
+        thread_id: ThreadId,
+        paths: Vec<String>,
+        staged: bool,
+    },
     /// Send the page of thread `thread_id`'s turns that ends before
     /// `before` (a page's `earlier`).
     ReadTranscript { thread_id: ThreadId, before: u64 },
@@ -395,6 +407,24 @@ pub enum WireCommand {
     RenameThread {
         thread_id: ThreadId,
         title: String,
+    },
+    /// Run `action` with git in the thread's working folder (ADR 0017):
+    /// committing what is staged (every tracked change when nothing is)
+    /// with `message`, or one a small model drafts when it is left out,
+    /// after moving the changes to a new branch of the thread's own when
+    /// `new_branch` (offered when committing on the default branch in the
+    /// project's own folder); pushing; pulling; fetching; or undoing the
+    /// last commit.
+    /// Refused while a turn or another git action runs, or for a thread in
+    /// no project. The row's `git` shows it running; each step and the
+    /// outcome also show in the transcript's last turn.
+    RunGitAction {
+        thread_id: ThreadId,
+        action: git::WireGitAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        new_branch: bool,
     },
     /// Hide a project, and its threads with it, until it is unarchived. It
     /// takes no new threads meanwhile. Archiving what is archived (or
@@ -722,6 +752,10 @@ pub struct WireThread {
     // Boxed to keep the row, and every message holding one, small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<Box<WireWorktree>>,
+    /// The git action it runs, or the last one it ran (ADR 0017).
+    // Boxed, as `worktree`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<Box<git::WireGitRun>>,
 }
 
 /// A thread's own git worktree.
@@ -898,6 +932,7 @@ mod tests {
             approvals: Vec::new(),
             permission_mode: None,
             worktree: None,
+            git: None,
         };
         let running = thread(WireThreadStatus::Running);
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"}}"#;
@@ -959,6 +994,7 @@ mod tests {
             retry_turns: Vec::new(),
             permission_mode: None,
             worktree: None,
+            git: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"needs_approval"},"approvals":[{"request_id":"r1","tool":"Bash","subject":"cargo test","requested_at_ms":5}]}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
@@ -1052,6 +1088,7 @@ mod tests {
             approvals: Vec::new(),
             permission_mode: None,
             worktree: None,
+            git: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"},"queue":[{"message_id":1,"text":"a","sending":true},{"message_id":2,"text":"b"}],"queue_paused":true}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
@@ -1158,6 +1195,7 @@ mod tests {
             approvals: Vec::new(),
             permission_mode: None,
             worktree: None,
+            git: None,
         };
         let json =
             r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;
@@ -1470,6 +1508,7 @@ mod tests {
             retry_turns: Vec::new(),
             permission_mode: Some(WirePermissionMode::AcceptEdits),
             worktree: None,
+            git: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"permission_mode":"accept_edits"}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
@@ -1496,6 +1535,7 @@ mod tests {
                         kind: WireChangeKind::Untracked,
                         added: Some(12),
                         removed: Some(0),
+                        staging: git::WireStaging::Staged,
                     },
                     WireChangedFile {
                         path: "logo.png".into(),
@@ -1503,12 +1543,20 @@ mod tests {
                         kind: WireChangeKind::Renamed,
                         added: None,
                         removed: None,
+                        staging: git::WireStaging::Unstaged,
                     },
                 ],
                 omitted: 0,
+                default_branch: None,
+                has_remote: false,
+                last_commit: Some(git::WireCommit {
+                    sha: "e52aa13".into(),
+                    subject: "Rate-limit /api/export".into(),
+                    has_parent: true,
+                }),
             }),
         };
-        let json = r#"{"type":"git_status","thread_id":3,"status":{"state":"repository","branch":"oneiric/thread-3","upstream":{"name":"origin/main","ahead":2,"behind":0},"files":[{"path":"src/new.rs","kind":"untracked","added":12,"removed":0},{"path":"logo.png","from":"old.png","kind":"renamed"}]}}"#;
+        let json = r#"{"type":"git_status","thread_id":3,"status":{"state":"repository","branch":"oneiric/thread-3","upstream":{"name":"origin/main","ahead":2,"behind":0},"files":[{"path":"src/new.rs","kind":"untracked","added":12,"removed":0,"staging":"staged"},{"path":"logo.png","from":"old.png","kind":"renamed"}],"last_commit":{"sha":"e52aa13","subject":"Rate-limit /api/export","has_parent":true}}}"#;
         assert_eq!(serde_json::to_string(&status).unwrap(), json);
         assert_eq!(serde_json::from_str::<ServerMessage>(json).unwrap(), status);
         assert_eq!(
@@ -1518,6 +1566,15 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ClientMessage::RefreshGitStatus).unwrap(),
             r#"{"type":"refresh_git_status"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::StageFiles {
+                thread_id: ThreadId::new(3),
+                paths: vec!["src/new.rs".into()],
+                staged: true,
+            })
+            .unwrap(),
+            r#"{"type":"stage_files","thread_id":3,"paths":["src/new.rs"],"staged":true}"#
         );
     }
 }

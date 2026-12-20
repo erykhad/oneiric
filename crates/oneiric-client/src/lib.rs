@@ -275,6 +275,23 @@ impl<K> Client<K> {
         self.send(&ClientMessage::RefreshGitStatus).await
     }
 
+    /// Stage (or, with `staged` false, unstage) `paths` in thread
+    /// `thread_id`'s working folder; its status follows as
+    /// [`ServerMessage::GitStatus`].
+    pub async fn stage_files(
+        &mut self,
+        thread_id: oneiric_protocol::ThreadId,
+        paths: Vec<String>,
+        staged: bool,
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::StageFiles {
+            thread_id,
+            paths,
+            staged,
+        })
+        .await
+    }
+
     /// Follow thread `thread_id`'s transcript (`None`: stop following):
     /// its newest page arrives as [`ServerMessage::TranscriptPage`], then
     /// [`ServerMessage::TranscriptChanged`] and

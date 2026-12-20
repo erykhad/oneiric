@@ -20,10 +20,12 @@ pub use workspace::{
     CHANGES_FIXTURES, CONVERSATION_FIXTURES, MESSAGE_PLACEHOLDER, QUEUE_PLACEHOLDER, QueueEntry,
     QueueList, SUBAGENTS_FIXTURES,
 };
+pub use workspace::{CommitBoxState, CommitDraft, GitClick, GitGuard, GuardAnswer};
 
 pub mod auto_resume;
 pub mod cards;
 pub mod changes;
+pub mod git_bar;
 pub mod settings;
 pub mod subagents;
 pub mod transcript;

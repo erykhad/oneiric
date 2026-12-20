@@ -5,6 +5,9 @@
 //! The daemon reads it; a client only renders it. It is observed, not
 //! recorded: it is in no event and carries no `seq`, and each one replaces
 //! the last the client had for that thread.
+//!
+//! Also what the git button runs ([`WireGitAction`]) and how a run goes
+//! ([`WireGitRun`]), on the thread's row and in its transcript (ADR 0017).
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -40,6 +43,89 @@ pub struct WireRepoStatus {
     /// How many more files differ than `files` lists; left out when none.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub omitted: u32,
+    /// The repository's default branch (`origin/HEAD`'s, else `main` or
+    /// `master`), if known: committing on it in the project's own folder
+    /// is worth a second thought.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    /// Whether there is a remote to push to. Left out while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_remote: bool,
+    /// The commit checked out; left out before the first commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_commit: Option<WireCommit>,
+}
+
+/// A commit, as the Changes panel names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireCommit {
+    /// Its abbreviated hash.
+    pub sha: String,
+    /// Its first line.
+    pub subject: String,
+    /// Whether it has a parent, so it can be undone. Left out while not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_parent: bool,
+}
+
+/// What the git button runs in a thread's working folder (ADR 0017).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireGitAction {
+    /// Commit what is staged, or every tracked change when nothing is
+    /// (a new file only once staged).
+    Commit,
+    /// Commit as `commit` does, then push the branch.
+    CommitAndPush,
+    /// Push the branch, setting its upstream on the first push.
+    Push,
+    /// Fast-forward the branch to its upstream.
+    Pull,
+    /// Fetch from the branch's remote.
+    Fetch,
+    /// Undo the last commit, keeping its changes.
+    Uncommit,
+}
+
+/// A step of a git action that is done.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum WireGitStep {
+    /// The changes moved to a new branch of the thread's own.
+    BranchCreated { branch: String },
+    /// A commit was made: its abbreviated hash and its subject.
+    Committed { sha: String, subject: String },
+    /// The branch was pushed to the remote.
+    Pushed { remote: String, branch: String },
+    /// The branch was fast-forwarded by `commits` commits.
+    Pulled { commits: u64 },
+    /// The remote was fetched.
+    Fetched { remote: String },
+    /// A commit was undone: its abbreviated hash and its subject.
+    Uncommitted { sha: String, subject: String },
+}
+
+/// How a git action stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WireGitRunState {
+    Running,
+    Succeeded,
+    /// It stopped, for this reason (git's own words, mostly).
+    Failed {
+        message: String,
+    },
+}
+
+/// A git action a thread runs, or ran last.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireGitRun {
+    pub action: WireGitAction,
+    pub started_at_ms: u64,
+    /// The steps done so far, in order; left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<WireGitStep>,
+    pub outcome: WireGitRunState,
 }
 
 /// The branch a branch tracks, and how far apart they are.
@@ -74,6 +160,28 @@ pub struct WireChangedFile {
     /// Lines it removes against the last commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removed: Option<u32>,
+    /// How much of its change is staged; left out while none is.
+    #[serde(default, skip_serializing_if = "WireStaging::is_unstaged")]
+    pub staging: WireStaging,
+}
+
+/// How much of a file's change is staged (in git's index), to be
+/// committed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireStaging {
+    /// None of it (an untracked file too).
+    #[default]
+    Unstaged,
+    Staged,
+    /// Some of it: the index and the working tree both differ.
+    Partial,
+}
+
+impl WireStaging {
+    fn is_unstaged(&self) -> bool {
+        *self == Self::Unstaged
+    }
 }
 
 /// How a file differs from the last commit.

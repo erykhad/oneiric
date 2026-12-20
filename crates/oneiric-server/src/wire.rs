@@ -6,10 +6,12 @@
 //! of the protocol.
 
 use oneiric_core::{
-    AlwaysAllow, Answer, ApprovalDecision, Command, Event, PermissionMode, Project, ProjectId,
-    RequestKind, Thread, ThreadId, ThreadStatus, Worktree, WorktreeState,
+    AlwaysAllow, Answer, ApprovalDecision, Command, Event, GitAction, GitRun, GitRunState, GitStep,
+    PermissionMode, Project, ProjectId, RequestKind, Thread, ThreadId, ThreadStatus, Worktree,
+    WorktreeState,
 };
 use oneiric_engine::{Change, CommittedEvent};
+use oneiric_protocol::git::{WireGitAction, WireGitRun, WireGitRunState, WireGitStep};
 use oneiric_protocol::providers::{
     WireFoundBy, WireMissing, WireModel, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
 };
@@ -49,6 +51,17 @@ pub(crate) fn command(command: WireCommand) -> Command {
         WireCommand::RenameThread { thread_id, title } => Command::RenameThread {
             thread_id: thread_id_from_wire(thread_id),
             title,
+        },
+        WireCommand::RunGitAction {
+            thread_id,
+            action,
+            message,
+            new_branch,
+        } => Command::RunGitAction {
+            thread_id: thread_id_from_wire(thread_id),
+            action: git_action_from_wire(action),
+            message,
+            new_branch,
         },
         WireCommand::ArchiveProject { project_id } => Command::ArchiveProject {
             project_id: project_id_from_wire(project_id),
@@ -212,6 +225,66 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
         retry_turns: thread.retryable.keys().copied().collect(),
         permission_mode: thread.permission_mode.map(wire_permission_mode),
         worktree: thread.worktree.as_ref().map(|w| Box::new(worktree(w))),
+        git: thread.git.as_ref().map(|run| Box::new(git_run(run))),
+    }
+}
+
+fn git_action_from_wire(action: WireGitAction) -> GitAction {
+    match action {
+        WireGitAction::Commit => GitAction::Commit,
+        WireGitAction::CommitAndPush => GitAction::CommitAndPush,
+        WireGitAction::Push => GitAction::Push,
+        WireGitAction::Pull => GitAction::Pull,
+        WireGitAction::Fetch => GitAction::Fetch,
+        WireGitAction::Uncommit => GitAction::Uncommit,
+    }
+}
+
+/// A git action as clients show it, on the thread's row and in its
+/// transcript.
+pub(crate) fn git_run(run: &GitRun) -> WireGitRun {
+    WireGitRun {
+        action: match run.action {
+            GitAction::Commit => WireGitAction::Commit,
+            GitAction::CommitAndPush => WireGitAction::CommitAndPush,
+            GitAction::Push => WireGitAction::Push,
+            GitAction::Pull => WireGitAction::Pull,
+            GitAction::Fetch => WireGitAction::Fetch,
+            GitAction::Uncommit => WireGitAction::Uncommit,
+        },
+        started_at_ms: run.started_at.as_millis(),
+        steps: run
+            .steps
+            .iter()
+            .map(|step| match step {
+                GitStep::BranchCreated { branch } => WireGitStep::BranchCreated {
+                    branch: branch.clone(),
+                },
+                GitStep::Committed { sha, subject } => WireGitStep::Committed {
+                    sha: sha.clone(),
+                    subject: subject.clone(),
+                },
+                GitStep::Pushed { remote, branch } => WireGitStep::Pushed {
+                    remote: remote.clone(),
+                    branch: branch.clone(),
+                },
+                GitStep::Pulled { commits } => WireGitStep::Pulled { commits: *commits },
+                GitStep::Fetched { remote } => WireGitStep::Fetched {
+                    remote: remote.clone(),
+                },
+                GitStep::Uncommitted { sha, subject } => WireGitStep::Uncommitted {
+                    sha: sha.clone(),
+                    subject: subject.clone(),
+                },
+            })
+            .collect(),
+        outcome: match &run.state {
+            GitRunState::Running => WireGitRunState::Running,
+            GitRunState::Succeeded => WireGitRunState::Succeeded,
+            GitRunState::Failed { message } => WireGitRunState::Failed {
+                message: message.clone(),
+            },
+        },
     }
 }
 
@@ -609,6 +682,7 @@ mod tests {
             retryable: Default::default(),
             permission_mode: None,
             worktree: None,
+            git: None,
         };
         assert_eq!(
             change(&Change::ThreadUpserted {
@@ -631,6 +705,7 @@ mod tests {
                     retry_turns: Vec::new(),
                     permission_mode: None,
                     worktree: None,
+                    git: None,
                 },
             }
         );
@@ -662,6 +737,7 @@ mod tests {
             retryable: Default::default(),
             permission_mode: None,
             worktree: None,
+            git: None,
         };
         assert_eq!(
             thread(&waiting).status,
