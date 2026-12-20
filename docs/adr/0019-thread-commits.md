@@ -107,7 +107,7 @@ button's commits logged actions of the thread.
 
 - No schema change: nothing new is stored.
 - Protocol 1 gains `WireRepoStatus::commits` (`WireBranchCommits`,
-  `WireCommit`, `WireCommitAuthor`) and `commits_unavailable`,
+  `WireHistoryCommit`, `WireCommitAuthor`) and `commits_unavailable`,
   additively.
 - A status read runs three more git processes (`config`, and `log`
   twice, the second skipped when the local commits alone pass the

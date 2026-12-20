@@ -35,7 +35,7 @@
 
 use std::collections::HashSet;
 
-use oneiric_protocol::git::WireGitRun;
+use oneiric_protocol::git::{WireChangesSource, WireGitRun};
 use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
     ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireMachine,
@@ -47,7 +47,7 @@ pub use self::git::{CommitBoxState, CommitDraft, GitClick, GitGuard, GuardAnswer
 use self::submissions::{Pending, Submissions};
 use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
 use super::cards::PendingAsk;
-use super::changes::ChangesModel;
+use super::changes::{ChangesModel, ChangesRequest};
 use super::commits;
 use super::subagents::SubagentsModel;
 use super::transcript::{Actions, Row as TranscriptRow, TranscriptModel};
@@ -584,12 +584,11 @@ impl WorkspaceModel {
     /// Changes tab, as Zed's row opens the commit's diff: what to read
     /// for it, unless it is already shown. The hash is git's abbreviation,
     /// as the mode menu's commits name theirs.
-    pub fn open_commit(&mut self, short_sha: &str) -> Option<super::changes::ChangesRequest> {
+    pub fn open_commit(&mut self, short_sha: &str) -> Option<ChangesRequest> {
         self.right_tab = RightTab::Changes;
-        self.changes
-            .choose_source(oneiric_protocol::git::WireChangesSource::Commit {
-                sha: short_sha.to_owned(),
-            })
+        self.changes.choose_source(WireChangesSource::Commit {
+            sha: short_sha.to_owned(),
+        })
     }
 
     /// The selected thread's subagents and background commands.
