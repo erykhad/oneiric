@@ -275,6 +275,50 @@ impl<K> Client<K> {
         self.send(&ClientMessage::RefreshGitStatus).await
     }
 
+    /// Stage (or, with `staged` false, unstage) `paths` in thread
+    /// `thread_id`'s working folder; its status follows as
+    /// [`ServerMessage::GitStatus`].
+    pub async fn stage_files(
+        &mut self,
+        thread_id: oneiric_protocol::ThreadId,
+        paths: Vec<String>,
+        staged: bool,
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::StageFiles {
+            thread_id,
+            paths,
+            staged,
+        })
+        .await
+    }
+
+    /// Read thread `thread_id`'s changes from `source` (a branch against
+    /// its base, a commit, a turn); they arrive as
+    /// [`ServerMessage::Changes`].
+    pub async fn read_changes(
+        &mut self,
+        request_id: u64,
+        thread_id: oneiric_protocol::ThreadId,
+        source: oneiric_protocol::git::WireChangesSource,
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::ReadChanges {
+            request_id,
+            thread_id,
+            source,
+        })
+        .await
+    }
+
+    /// Read what the Changes tab's mode menu offers for thread
+    /// `thread_id`; it arrives as [`ServerMessage::ChangeSources`].
+    pub async fn read_change_sources(
+        &mut self,
+        thread_id: oneiric_protocol::ThreadId,
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::ReadChangeSources { thread_id })
+            .await
+    }
+
     /// Follow thread `thread_id`'s transcript (`None`: stop following):
     /// its newest page arrives as [`ServerMessage::TranscriptPage`], then
     /// [`ServerMessage::TranscriptChanged`] and

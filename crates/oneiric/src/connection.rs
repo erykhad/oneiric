@@ -28,7 +28,9 @@
 use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
-use oneiric_protocol::git::WireGitStatus;
+use oneiric_protocol::git::{
+    WireChangeSources, WireChangesSource, WireGitStatus, WireSourceChanges,
+};
 use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{SettingStatus, Settings};
 use oneiric_protocol::transcript::{
@@ -133,6 +135,18 @@ pub enum Update {
         thread_id: ThreadId,
         status: WireGitStatus,
     },
+    /// A thread's changes from a source other than the working tree.
+    Changes {
+        request_id: u64,
+        thread_id: ThreadId,
+        source: WireChangesSource,
+        changes: WireSourceChanges,
+    },
+    /// What the Changes tab's mode menu offers for a thread.
+    ChangeSources {
+        thread_id: ThreadId,
+        sources: WireChangeSources,
+    },
     /// The event at `seq` changed a task of the followed thread.
     TaskChanged {
         thread_id: ThreadId,
@@ -163,9 +177,23 @@ enum Submission {
     Setting(SubmissionId, SettingWrite),
     /// Check the providers again; nothing replies but their statuses.
     CheckProviders,
-    /// Read the followed thread's git status again; nothing replies but
-    /// the status.
-    RefreshGitStatus,
+    /// Stage or unstage these paths of this thread's folder; nothing
+    /// replies but the status.
+    StageFiles {
+        thread_id: ThreadId,
+        paths: Vec<String>,
+        staged: bool,
+    },
+    /// Read this thread's changes from this source; nothing replies but
+    /// the changes.
+    ReadChanges {
+        request_id: u64,
+        thread_id: ThreadId,
+        source: WireChangesSource,
+    },
+    /// Read what this thread's mode menu offers; nothing replies but the
+    /// sources.
+    ReadChangeSources(ThreadId),
     /// Follow this thread's transcript (or none); kept across reconnects.
     Follow(Option<ThreadId>),
     /// Follow this subagent (thread and task), or none; kept across
@@ -198,7 +226,9 @@ impl Submission {
             Submission::Setting(id, _) => Some(Origin::Setting(*id)),
             Submission::DraftCommitMessage(thread_id) => Some(Origin::Draft(*thread_id)),
             Submission::CheckProviders
-            | Submission::RefreshGitStatus
+            | Submission::StageFiles { .. }
+            | Submission::ReadChanges { .. }
+            | Submission::ReadChangeSources(_)
             | Submission::Follow(_)
             | Submission::FollowSubagent(_)
             | Submission::ReadTranscript { .. } => None,
@@ -256,10 +286,30 @@ impl CommandSender {
         self.submit(Submission::CheckProviders)
     }
 
-    /// Ask the daemon to read the followed thread's git status again; it
+    /// Read `thread_id`'s changes from `source`; they arrive as
+    /// [`Update::Changes`]. Dropped while not connected.
+    pub fn read_changes(&self, request_id: u64, thread_id: ThreadId, source: WireChangesSource) {
+        let _ = self.submit(Submission::ReadChanges {
+            request_id,
+            thread_id,
+            source,
+        });
+    }
+
+    /// Read what `thread_id`'s mode menu offers; it arrives as
+    /// [`Update::ChangeSources`]. Dropped while not connected.
+    pub fn read_change_sources(&self, thread_id: ThreadId) {
+        let _ = self.submit(Submission::ReadChangeSources(thread_id));
+    }
+
+    /// Stage (or unstage) `paths` in `thread_id`'s folder; its status
     /// arrives as [`Update::GitStatus`]. Dropped while not connected.
-    pub fn refresh_git_status(&self) {
-        let _ = self.submit(Submission::RefreshGitStatus);
+    pub fn stage_files(&self, thread_id: ThreadId, paths: Vec<String>, staged: bool) {
+        let _ = self.submit(Submission::StageFiles {
+            thread_id,
+            paths,
+            staged,
+        });
     }
 
     /// Follow `thread_id`'s transcript (`None`: stop): its pages and
@@ -485,6 +535,20 @@ async fn serve(
                     Ok(Incoming::Message(ServerMessage::GitStatus { thread_id, status })) => {
                         Update::GitStatus { thread_id, status }
                     }
+                    Ok(Incoming::Message(ServerMessage::Changes {
+                        request_id,
+                        thread_id,
+                        source,
+                        changes,
+                    })) => Update::Changes {
+                        request_id,
+                        thread_id,
+                        source,
+                        changes,
+                    },
+                    Ok(Incoming::Message(ServerMessage::ChangeSources { thread_id, sources })) => {
+                        Update::ChangeSources { thread_id, sources }
+                    }
                     Ok(Incoming::Message(ServerMessage::TaskChanged { thread_id, seq, task })) => {
                         Update::TaskChanged { thread_id, seq, task }
                     }
@@ -565,7 +629,19 @@ async fn serve(
                         }
                     }
                     Submission::CheckProviders => client.check_providers().await,
-                    Submission::RefreshGitStatus => client.refresh_git_status().await,
+                    Submission::StageFiles {
+                        thread_id,
+                        paths,
+                        staged,
+                    } => client.stage_files(thread_id, paths, staged).await,
+                    Submission::ReadChanges {
+                        request_id,
+                        thread_id,
+                        source,
+                    } => client.read_changes(request_id, thread_id, source).await,
+                    Submission::ReadChangeSources(thread_id) => {
+                        client.read_change_sources(thread_id).await
+                    }
                 };
                 if let Err(err) = sent {
                     // The frame may have gone out before the send failed:

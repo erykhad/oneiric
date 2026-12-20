@@ -36,7 +36,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric` | The shipped desktop binary and its library: `run`, the root view `AppView`, connection thread, logging, the app's client preferences (`desktop.json`) | Hold logic a view-model could, or anything dev-only |
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries; `record-claude`, which records the real Claude Code CLI's protocol into `fixtures/claude-code/` | Be depended on by anything that ships |
 | `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, the status check (where `claude` is and how it was found, its version, the plan or platform `initialize` reports) and its monitor, the daemon's settings for Claude as what starts a `claude` reads them (`ClaudeConfig`), and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, requests held until answered (tool calls, Claude's questions, its plan, which leaves plan mode with `set_permission_mode` once approved), auto-resume told at start and with `apply_flag_settings`, a turn re-run after a restart, and `RunEvent`s, its canonical events); drafting a commit message in one print-mode run with a small model and no tools (`CommitDrafter`, `UsersClaudeDrafter`; ADR 0016); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
-| `oneiric-git` | Git through the user's own `git` binary (ADR 0014): making a thread's worktree on a new branch and copying in what `.worktreeinclude` names, removing it and its branch; reading a folder's status, its branch, upstream and changed files with line counts (ADR 0015), and its commit history, local commits apart from remote ones, with who made each (ADR 0018); what a commit of a working folder would hold (`Changes`: the stat, the diff against `HEAD` cut at a line, untracked names; ADR 0016); what the git button runs: moving the changes to a new branch, committing every change, pushing and pulling (ADR 0017); git's own message when it refuses | Spawn anything but through `oneiric-process`, or know about threads or the engine |
+| `oneiric-git` | Git through the user's own `git` binary (ADR 0014): making a thread's worktree on a new branch and copying in what `.worktreeinclude` names, removing it and its branch; reading a folder's status, its branch, upstream and changed files with line counts (ADR 0015), and its commit history, local commits apart from remote ones, with who made each (ADR 0019); what a commit of a working folder would hold (`Changes`: the stat, the diff against `HEAD` cut at a line, untracked names; ADR 0016); what the git button runs: moving the changes to a new branch, staging and unstaging files, committing what is staged (or every tracked change), pushing and pulling (ADR 0017); git's own message when it refuses | Spawn anything but through `oneiric-process`, or know about threads or the engine |
 | `oneiric-process` | Spawning, waiting for and killing processes; agent processes as process trees (piped stdio, a Windows job object or a Unix process group, killed whole on stop or drop); resolving a program on `PATH`, refusing `.cmd`/`.bat` | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater (and the desktop app, for its config directory): the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
@@ -127,14 +127,14 @@ project's root) as `git_status`, read by `oneiric-server`'s
 `git_status` through `oneiric-git` (`git status --porcelain=v2`, line
 counts from `git diff --numstat HEAD`). It is read when the thread is
 followed, when its row changes while no turn runs (a turn ended, its
-worktree became ready), as soon as its worktree is ready mid-turn, and on
-`refresh_git_status`; never on a timer. A thread in no project, a folder
+worktree became ready), as soon as its worktree is ready mid-turn, on
+`refresh_git_status`, and after `stage_files`; never on a timer. A thread in no project, a folder
 in no repository and git failing each say so instead of listing files.
 The status carries the commits `HEAD` reaches, at most 500, newest
 first, the local ones (on no remote-tracking branch) apart from the
 remote ones, each with who made it: Claude when a `Co-Authored-By`
 trailer names Claude, else the user by `user.email`, else the author's
-name (`docs/adr/0018-thread-commits.md`); the desktop's History tab
+name (`docs/adr/0019-thread-commits.md`); the desktop's History tab
 lists them as Zed's does.
 
 ## Commit message drafts
@@ -157,22 +157,40 @@ a connection that closes kills its drafts' `claude`.
 
 ## The git button
 
-The Changes tab ends with a branch row whose button is the thread's next
-git step (ADR 0017). A client sends `run_git_action { thread_id, action,
+The Changes tab ends as Zed's git panel does (ADR 0017): the branch with
+Zed's remote button (fetch, push, pull), a commit editor whose message
+(or a drafted one) the Commit button commits with, Commit & push in its
+menu, and the commit checked out, which Uncommit undoes. Its checkboxes send `stage_files`, which the server runs itself
+(`git_status::stage`) once `EngineHandle::git_folder` (the core's
+`git_folder` rule) allows it, then sends the status. A client sends `run_git_action { thread_id, action,
 message?, new_branch }`; `decide` refuses it for a thread in no project,
 while a turn or another git action runs, or while its worktree is not
 ready, and otherwise commits `GitActionStarted` with
 `Effect::RunGitAction`. `DaemonExecutor` runs it in the thread's working
 folder through `oneiric-git` (`git_actions`): optionally `git switch -c
-oneiric/thread-<id>`, then `git add -A` and `git commit` with the given
+oneiric/thread-<id>`, then `git commit` of what is staged (`git add -u`
+first when nothing is) with the given
 message or one drafted as above, `git push` (`-u origin <branch>` the
-first time) or `git pull --ff-only`, reporting `RecordGitStep` for each
+first time), `git pull --ff-only`, `git fetch`, or `git reset HEAD^`
+(Uncommit), reporting `RecordGitStep` for each
 step and `EndGitAction` at the end. The thread's row carries its running
 or last action (`git`); the events name its last turn, whose transcript
 shows the action as one entry. Messages sent meanwhile wait in the queue.
-The client works out the button's label and the "Commit straight to
-main?" guard from the git status, which names the default branch and
-whether there is a remote.
+The client works out the buttons and the "Commit straight to main?"
+guard from the git status, which names the default branch, whether there
+is a remote, and the last commit.
+
+## Turn snapshots and change sources
+
+At each turn's start and end the engine adds `Effect::SnapshotTurn`
+(`oneiric_core::snapshot_effects`, ADR 0018) before the decision's own
+effects; `DaemonExecutor` snapshots the working tree through a scratch
+index into a tree pinned under `refs/oneiric/threads/<id>/turns/<n>/`
+(`oneiric-git`'s `snapshots`), one at a time per thread, and drops a
+deleted thread's (`Effect::DropSnapshots`). A client reads a branch's
+changes since its base, a commit's or a turn's with `read_changes`, and
+what to offer with `read_change_sources`; the server reads both off the
+connection's loop (`git_status::changes`, `git_status::sources`).
 
 ## Turns
 
@@ -588,12 +606,17 @@ The right pane shows one panel at a time, as Zed's dock does
 with a button at the status bar's end that shows it, or hides the pane
 while it shows it; the subagents' says how many run. The Changes tab
 (`view_model::changes::ChangesModel`, `views::changes`) shows the selected
-thread's `git_status`: a row with its branch, how far it is from its
-upstream (↑ ahead, ↓ behind), how many files differ and a refresh button
-(`refresh_git_status`), then the tracked and the untracked files under
-their titles and counts, each with its kind's mark, its name, its folder
-and its line counts, in a virtualized list; "No changes" when clean, and a
-line saying why when there is no repository. The subagents pane
+thread's `git_status` as Zed's git panel does: a header with Zed's mode
+menu ("Uncommitted", or a branch's, a commit's or a turn's changes read
+with `read_changes`, ADR 0018), the lines changed, its view options menu (list or
+tree, by path or name, grouped as tracked and untracked or not) and
+Stage All; the files
+under their titles and counts, each with its kind's mark, its name, its
+folder and its line counts, or under their folders in the tree, in a
+virtualized list, the sections folding but no file or folder, each with
+a checkbox that stages it; then the git foot (`view_model::git_bar`,
+`views::git`): the branch, the commit editor, and the last commit. "No changes" when
+clean, and a line saying why when there is no repository. The subagents pane
 (`view_model::subagents::SubagentsModel`, `views::subagents`) lists the
 selected thread's tasks as the daemon sends them with its transcript:
 running first, in the order they started (a subagent with its type, what

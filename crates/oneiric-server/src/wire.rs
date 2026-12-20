@@ -235,6 +235,8 @@ fn git_action_from_wire(action: WireGitAction) -> GitAction {
         WireGitAction::CommitAndPush => GitAction::CommitAndPush,
         WireGitAction::Push => GitAction::Push,
         WireGitAction::Pull => GitAction::Pull,
+        WireGitAction::Fetch => GitAction::Fetch,
+        WireGitAction::Uncommit => GitAction::Uncommit,
     }
 }
 
@@ -247,6 +249,8 @@ pub(crate) fn git_run(run: &GitRun) -> WireGitRun {
             GitAction::CommitAndPush => WireGitAction::CommitAndPush,
             GitAction::Push => WireGitAction::Push,
             GitAction::Pull => WireGitAction::Pull,
+            GitAction::Fetch => WireGitAction::Fetch,
+            GitAction::Uncommit => WireGitAction::Uncommit,
         },
         started_at_ms: run.started_at.as_millis(),
         steps: run
@@ -265,6 +269,13 @@ pub(crate) fn git_run(run: &GitRun) -> WireGitRun {
                     branch: branch.clone(),
                 },
                 GitStep::Pulled { commits } => WireGitStep::Pulled { commits: *commits },
+                GitStep::Fetched { remote } => WireGitStep::Fetched {
+                    remote: remote.clone(),
+                },
+                GitStep::Uncommitted { sha, subject } => WireGitStep::Uncommitted {
+                    sha: sha.clone(),
+                    subject: subject.clone(),
+                },
             })
             .collect(),
         outcome: match &run.state {

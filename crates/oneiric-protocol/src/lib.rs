@@ -69,8 +69,9 @@
 //! subagents and background commands), then each change to one
 //! ([`ServerMessage::TaskChanged`]), and the git status of its working
 //! folder ([`ServerMessage::GitStatus`]), again after each turn ends, when
-//! its worktree becomes ready, and when the client sends
-//! [`ClientMessage::RefreshGitStatus`]. A client that sends
+//! its worktree becomes ready, when the client sends
+//! [`ClientMessage::RefreshGitStatus`], and after
+//! [`ClientMessage::StageFiles`]. A client that sends
 //! [`ClientMessage::WatchSubagent`] gets that task's subagent's
 //! conversation ([`ServerMessage::SubagentTranscript`]), then each change
 //! to it ([`ServerMessage::SubagentChanged`]), until it watches another or
@@ -146,6 +147,17 @@ pub enum ClientMessage {
     /// send it (`git_status`), as after a turn. Nothing else replies;
     /// with no thread followed it does nothing.
     RefreshGitStatus,
+    /// Stage (`staged: true`) or unstage the files `paths` of thread
+    /// `thread_id`'s working folder (paths as the status names them), as
+    /// Zed's git panel's checkboxes do, then send the followed thread's
+    /// status (`git_status`). Refused, with the status sent all the same, for a
+    /// thread whose folder git may not change now: in no repository,
+    /// archived, or while a turn or a git action runs (ADR 0017).
+    StageFiles {
+        thread_id: ThreadId,
+        paths: Vec<String>,
+        staged: bool,
+    },
     /// Send the page of thread `thread_id`'s turns that ends before
     /// `before` (a page's `earlier`).
     ReadTranscript { thread_id: ThreadId, before: u64 },
@@ -193,6 +205,22 @@ pub enum ClientMessage {
         request_id: u64,
         thread_id: ThreadId,
     },
+    /// Read thread `thread_id`'s changes from `source` (ADR 0018): a
+    /// branch against its base, a commit, or a turn. The reply is
+    /// `changes`, naming the same request, thread and source; other
+    /// messages keep arriving meanwhile, and replies to several reads may
+    /// come in any order. `uncommitted` is the git status's, which this
+    /// does not read.
+    ReadChanges {
+        request_id: u64,
+        thread_id: ThreadId,
+        source: git::WireChangesSource,
+    },
+    /// Read what the Changes tab's mode menu offers for thread
+    /// `thread_id`: its repository's branches, the checked-out branch's
+    /// commits, and its turns with snapshots. The reply is
+    /// `change_sources`.
+    ReadChangeSources { thread_id: ThreadId },
 }
 
 /// Messages the daemon sends to a client.
@@ -351,6 +379,18 @@ pub enum ServerMessage {
         thread_id: ThreadId,
         status: git::WireGitStatus,
     },
+    /// The changes a `read_changes` asked for.
+    Changes {
+        request_id: u64,
+        thread_id: ThreadId,
+        source: git::WireChangesSource,
+        changes: git::WireSourceChanges,
+    },
+    /// What a `read_change_sources` asked for.
+    ChangeSources {
+        thread_id: ThreadId,
+        sources: git::WireChangeSources,
+    },
     /// A commit message drafted for a `draft_commit_message`: its first
     /// line, and what follows the blank line after it (empty if nothing
     /// does), as plain text for the user to edit.
@@ -397,10 +437,12 @@ pub enum WireCommand {
         title: String,
     },
     /// Run `action` with git in the thread's working folder (ADR 0017):
-    /// committing every change with `message`, or one a small model drafts
-    /// when it is left out, after moving the changes to a new branch of the
-    /// thread's own when `new_branch` (offered when committing on the
-    /// default branch in the project's own folder); pushing; or pulling.
+    /// committing what is staged (every tracked change when nothing is)
+    /// with `message`, or one a small model drafts when it is left out,
+    /// after moving the changes to a new branch of the thread's own when
+    /// `new_branch` (offered when committing on the default branch in the
+    /// project's own folder); pushing; pulling; fetching; or undoing the
+    /// last commit.
     /// Refused while a turn or another git action runs, or for a thread in
     /// no project. The row's `git` shows it running; each step and the
     /// outcome also show in the transcript's last turn.
@@ -1521,6 +1563,7 @@ mod tests {
                         kind: WireChangeKind::Untracked,
                         added: Some(12),
                         removed: Some(0),
+                        staging: git::WireStaging::Staged,
                     },
                     WireChangedFile {
                         path: "logo.png".into(),
@@ -1528,16 +1571,22 @@ mod tests {
                         kind: WireChangeKind::Renamed,
                         added: None,
                         removed: None,
+                        staging: git::WireStaging::Unstaged,
                     },
                 ],
                 omitted: 0,
                 default_branch: None,
                 has_remote: false,
+                last_commit: Some(git::WireCommit {
+                    sha: "e52aa13".into(),
+                    subject: "Rate-limit /api/export".into(),
+                    has_parent: true,
+                }),
                 commits: None,
                 commits_unavailable: None,
             }),
         };
-        let json = r#"{"type":"git_status","thread_id":3,"status":{"state":"repository","branch":"oneiric/thread-3","upstream":{"name":"origin/main","ahead":2,"behind":0},"files":[{"path":"src/new.rs","kind":"untracked","added":12,"removed":0},{"path":"logo.png","from":"old.png","kind":"renamed"}]}}"#;
+        let json = r#"{"type":"git_status","thread_id":3,"status":{"state":"repository","branch":"oneiric/thread-3","upstream":{"name":"origin/main","ahead":2,"behind":0},"files":[{"path":"src/new.rs","kind":"untracked","added":12,"removed":0,"staging":"staged"},{"path":"logo.png","from":"old.png","kind":"renamed"}],"last_commit":{"sha":"e52aa13","subject":"Rate-limit /api/export","has_parent":true}}}"#;
         assert_eq!(serde_json::to_string(&status).unwrap(), json);
         assert_eq!(serde_json::from_str::<ServerMessage>(json).unwrap(), status);
         assert_eq!(
@@ -1548,20 +1597,29 @@ mod tests {
             serde_json::to_string(&ClientMessage::RefreshGitStatus).unwrap(),
             r#"{"type":"refresh_git_status"}"#
         );
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::StageFiles {
+                thread_id: ThreadId::new(3),
+                paths: vec!["src/new.rs".into()],
+                staged: true,
+            })
+            .unwrap(),
+            r#"{"type":"stage_files","thread_id":3,"paths":["src/new.rs"],"staged":true}"#
+        );
     }
 
     #[test]
     fn branch_commits_say_who_made_each_and_leave_out_what_is_empty() {
-        use git::{WireBranchCommits, WireCommit, WireCommitAuthor};
+        use git::{WireBranchCommits, WireCommitAuthor, WireHistoryCommit};
         let commits = WireBranchCommits {
-            local: vec![WireCommit {
+            local: vec![WireHistoryCommit {
                 sha: "e7f0c21aa".into(),
                 short_sha: "e7f0c21".into(),
                 subject: "Remove unused import".into(),
                 author: WireCommitAuthor::Claude,
                 committed_at_ms: 5,
             }],
-            remote: vec![WireCommit {
+            remote: vec![WireHistoryCommit {
                 sha: "8d2b771bb".into(),
                 short_sha: "8d2b771".into(),
                 subject: "Wire limiter".into(),

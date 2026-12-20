@@ -1,4 +1,4 @@
-//! The review pane's History tab (ADR 0018), as Zed's git panel draws its
+//! The review pane's History tab (ADR 0019), as Zed's git panel draws its
 //! History tab: the commits the thread's `HEAD` reaches in a virtualized
 //! list, the local ones under a plain "Local" title and the ones a remote
 //! has under "Remote" (no chevron, no count: they do not fold). Each commit

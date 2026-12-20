@@ -16,7 +16,7 @@ use std::io::Read as _;
 use std::path::Path;
 
 use crate::commits::BranchCommits;
-use crate::{Git, GitError};
+use crate::{Commit, Git, GitError};
 
 /// The most files a status lists; the rest are only counted
 /// ([`RepoStatus::omitted`]), so a folder of untracked output nobody
@@ -51,10 +51,12 @@ pub struct RepoStatus {
     pub default_branch: Option<String>,
     /// Whether it has a remote a branch can be pushed to (ADR 0017).
     pub has_remote: bool,
-    /// The commits `HEAD` reaches, local apart from remote (ADR 0018);
+    /// The commit checked out; `None` before the first commit.
+    pub last_commit: Option<Commit>,
+    /// The commits `HEAD` reaches, local apart from remote (ADR 0019);
     /// `None` with no commit yet, git's message if reading them failed
     /// (the rest of the status stands).
-    pub commits: Option<Result<Box<BranchCommits>, String>>,
+    pub commits: Option<Box<Result<BranchCommits, String>>>,
 }
 
 /// The branch a branch tracks, and how far apart they are.
@@ -82,6 +84,36 @@ pub struct ChangedFile {
     /// How many lines it adds and removes, against the last commit; `None`
     /// for a binary file, or one too large to count.
     pub lines: Option<LineCounts>,
+    /// Whether its change is in the index, to be committed.
+    pub staging: Staging,
+}
+
+/// How much of a file's change is staged (in the index).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Staging {
+    /// None of it: only in the working tree (or untracked).
+    #[default]
+    Unstaged,
+    /// All of it.
+    Staged,
+    /// Some: the index differs from the last commit, and the working tree
+    /// from the index.
+    Partial,
+}
+
+impl Staging {
+    /// From a porcelain entry's `XY`: the index's change, then the working
+    /// tree's, `.` for none.
+    fn of(xy: &str) -> Self {
+        let mut chars = xy.chars();
+        let staged = chars.next().is_some_and(|x| x != '.');
+        let unstaged = chars.next().is_some_and(|y| y != '.');
+        match (staged, unstaged) {
+            (true, false) => Self::Staged,
+            (true, true) => Self::Partial,
+            (false, _) => Self::Unstaged,
+        }
+    }
 }
 
 /// How a file differs from the last commit, staged or not.
@@ -163,18 +195,20 @@ impl Git {
         }
         status.default_branch = self.default_branch(dir);
         status.has_remote = self.default_remote(dir)?.is_some();
+        // Only the panel's last row needs it: a failure loses that row,
+        // not the status. Likewise the history: its failure is shown in
+        // its place (ADR 0019).
         if !parsed.initial {
-            status.commits = Some(
-                self.branch_commits(dir)
-                    .map(Box::new)
-                    .map_err(|err| err.to_string()),
-            );
+            status.last_commit = self.head_commit(dir).ok();
+            status.commits = Some(Box::new(
+                self.branch_commits(dir).map_err(|err| err.to_string()),
+            ));
         }
         Ok(Status::Repository(status))
     }
 
     /// What `origin/HEAD` names, else `main` or `master` if there is one.
-    fn default_branch(&self, dir: &Path) -> Option<String> {
+    pub(crate) fn default_branch(&self, dir: &Path) -> Option<String> {
         if let Ok(out) = self.run(
             dir,
             [
@@ -230,12 +264,13 @@ fn parse_porcelain(out: &[u8]) -> Porcelain {
         .filter(|field| !field.is_empty())
         .map(String::from_utf8_lossy);
     while let Some(field) = fields.next() {
-        let mut file = |kind, path: &str, from| {
+        let mut file = |kind, path: &str, from, staging| {
             status.files.push(ChangedFile {
                 path: path.to_owned(),
                 from,
                 kind,
                 lines: None,
+                staging,
             });
         };
         if let Some(header) = field.strip_prefix("# ") {
@@ -254,7 +289,7 @@ fn parse_porcelain(out: &[u8]) -> Porcelain {
             if let [xy, .., path] = parts.as_slice()
                 && parts.len() == 8
             {
-                file(kind_of(xy), path, None);
+                file(kind_of(xy), path, None, Staging::of(xy));
             }
         } else if let Some(rest) = field.strip_prefix("2 ") {
             // XY sub mH mI mW hH hI Xscore path, then the original path.
@@ -269,16 +304,16 @@ fn parse_porcelain(out: &[u8]) -> Porcelain {
                     ChangeKind::Renamed
                 };
                 let from = (kind == ChangeKind::Renamed).then_some(from).flatten();
-                file(kind, path, from);
+                file(kind, path, from, Staging::of(xy));
             }
         } else if let Some(rest) = field.strip_prefix("u ") {
             // XY sub m1 m2 m3 mW h1 h2 h3 path
             let parts: Vec<&str> = rest.splitn(10, ' ').collect();
             if let (10, Some(path)) = (parts.len(), parts.last()) {
-                file(ChangeKind::Conflicted, path, None);
+                file(ChangeKind::Conflicted, path, None, Staging::Unstaged);
             }
         } else if let Some(path) = field.strip_prefix("? ") {
-            file(ChangeKind::Untracked, path, None);
+            file(ChangeKind::Untracked, path, None, Staging::Unstaged);
         }
     }
     status.upstream = upstream_name.map(|name| {
@@ -322,7 +357,7 @@ fn kind_of(xy: &str) -> ChangeKind {
 
 /// Read `git diff --numstat -z` output: each path's counts, `None` for a
 /// binary file. A rename is keyed by its new path.
-fn parse_numstat(out: &[u8]) -> HashMap<String, Option<LineCounts>> {
+pub(crate) fn parse_numstat(out: &[u8]) -> HashMap<String, Option<LineCounts>> {
     let mut counts = HashMap::new();
     let mut fields = out.split(|byte| *byte == 0).map(String::from_utf8_lossy);
     while let Some(field) = fields.next() {
@@ -352,7 +387,7 @@ fn parse_numstat(out: &[u8]) -> HashMap<String, Option<LineCounts>> {
 
 /// An untracked file's lines, all added; `None` if it cannot be read, is
 /// over [`MAX_COUNTED_BYTES`] or looks binary (it has a NUL byte).
-fn count_lines(path: &Path) -> Option<LineCounts> {
+pub(crate) fn count_lines(path: &Path) -> Option<LineCounts> {
     let file = fs::File::open(path).ok()?;
     if file.metadata().ok()?.len() > MAX_COUNTED_BYTES {
         return None;
@@ -417,6 +452,9 @@ mod tests {
         assert_eq!(status.branch.as_deref(), Some("main"));
         assert_eq!(status.upstream, None);
         assert!(status.files.is_empty());
+        let last = status.last_commit.unwrap();
+        assert_eq!(last.subject, "first");
+        assert!(last.sha.len() >= 7, "abbreviated: {}", last.sha);
     }
 
     #[test]
@@ -472,6 +510,21 @@ mod tests {
             ["README.md", "renamed.txt", "src/new.rs", "staged.txt"],
             "sorted by path"
         );
+    }
+
+    #[test]
+    fn each_file_says_how_much_of_it_is_staged() {
+        let repo = repo();
+        let root = repo.path();
+        fs::write(root.join("README.md"), "one\ntwo\n").unwrap();
+        fs::write(root.join("old.txt"), "changed\n").unwrap();
+        fs::write(root.join("new.txt"), "new\n").unwrap();
+        git().run(root, ["add", "README.md", "old.txt"]).unwrap();
+        fs::write(root.join("old.txt"), "changed again\n").unwrap();
+        let status = repo_status(root);
+        assert_eq!(file(&status, "README.md").staging, Staging::Staged);
+        assert_eq!(file(&status, "old.txt").staging, Staging::Partial);
+        assert_eq!(file(&status, "new.txt").staging, Staging::Unstaged);
     }
 
     #[test]
@@ -593,6 +646,7 @@ mod tests {
         let status = repo_status(dir.path());
         assert_eq!(status.branch.as_deref(), Some("main"));
         assert_eq!(file(&status, "a.txt").kind, ChangeKind::Untracked);
+        assert_eq!(status.last_commit, None);
     }
 
     #[test]

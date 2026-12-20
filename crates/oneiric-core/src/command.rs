@@ -48,10 +48,12 @@ pub enum Command {
         title: String,
     },
     /// Run `action` with git in the thread's working folder (ADR 0017):
-    /// committing every change, with `message` or one a small model
+    /// committing what is staged (every tracked change when nothing is),
+    /// with `message` or one a small model
     /// drafts, after moving the changes to a branch of the thread's own
     /// when `new_branch` (for a commit made from the default branch);
-    /// pushing; or pulling. One at a time, and only while no turn runs;
+    /// pushing; pulling; fetching; or undoing the last commit. One at a
+    /// time, and only while no turn runs;
     /// messages sent meanwhile wait in the queue.
     RunGitAction {
         thread_id: ThreadId,
@@ -229,6 +231,12 @@ pub enum Command {
     /// if any, ends interrupted. What [`crate::Effect::interrupted`] gives
     /// for a turn's effect.
     EndInterruptedTurn {
+        thread_id: ThreadId,
+    },
+    /// A turn snapshot (or dropping a deleted thread's) did not run: the
+    /// daemon stopped first. It changes nothing (ADR 0018); what
+    /// [`crate::Effect::interrupted`] gives for those effects.
+    NoteSnapshotMissed {
         thread_id: ThreadId,
     },
 }

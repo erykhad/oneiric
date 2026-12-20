@@ -43,7 +43,7 @@ use oneiric_protocol::{
     WireWorktreeStatus,
 };
 
-pub use self::git::{CommitEditor, GitClick, GitGuard, GuardAnswer};
+pub use self::git::{CommitBoxState, CommitDraft, GitClick, GitGuard, GuardAnswer};
 use self::submissions::{Pending, Submissions};
 use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
 use super::cards::PendingAsk;
@@ -459,8 +459,12 @@ pub struct WorkspaceModel {
     changes: ChangesModel,
     /// The git button's question, while it waits for an answer.
     git_guard: Option<GitGuard>,
-    /// The commit message being written, while it is.
-    commit_editor: Option<CommitEditor>,
+    /// The commit message the daemon is asked to draft, or why it could
+    /// not.
+    commit_draft: Option<CommitDraft>,
+    /// The commit box: whose message it holds, and the commit a message
+    /// was sent over.
+    commit_box: CommitBoxState,
     /// The subagent the daemon was last asked to follow.
     subagent_followed: Option<(ThreadId, String)>,
 }
@@ -496,7 +500,8 @@ impl Default for WorkspaceModel {
             subagents: SubagentsModel::default(),
             changes: ChangesModel::default(),
             git_guard: None,
-            commit_editor: None,
+            commit_draft: None,
+            commit_box: CommitBoxState::default(),
             subagent_followed: None,
         }
     }
@@ -563,7 +568,7 @@ impl WorkspaceModel {
     }
 
     /// What the History tab shows: the commits the selected thread's
-    /// `HEAD` reaches, local apart from remote (ADR 0018), or why there
+    /// `HEAD` reaches, local apart from remote (ADR 0019), or why there
     /// are none.
     pub fn commits_body(&self) -> commits::CommitsBody {
         commits::body(self.changes.status())

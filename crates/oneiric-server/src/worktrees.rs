@@ -1,7 +1,8 @@
 //! The daemon's executor: [`DaemonExecutor`] runs [`Effect::CreateWorktree`],
-//! [`Effect::RemoveWorktree`] and [`Effect::RunGitAction`] itself, through
-//! the user's `git` (`oneiric-git`), and hands every other effect, a
-//! thread's turns, to the Claude provider's executor.
+//! [`Effect::RemoveWorktree`], [`Effect::RunGitAction`] and the turn
+//! snapshots ([`Effect::SnapshotTurn`], [`Effect::DropSnapshots`], ADR 0018)
+//! itself, through the user's `git` (`oneiric-git`), and hands every other
+//! effect, a thread's turns, to the Claude provider's executor.
 //!
 //! A thread's worktree goes in the daemon's worktrees folder (the state
 //! directory's `worktrees`), outside every repository, at
@@ -23,7 +24,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use crate::ClaudeExecutor;
 
-/// Each thread's worktree lock, while one of its worktree effects runs.
+/// Each thread's lock, while one of its worktree or snapshot effects runs.
 type Busy = Arc<Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>>;
 
 /// Runs the daemon's effects: worktrees here, turns on Claude's executor
@@ -57,26 +58,9 @@ impl DaemonExecutor {
         }
     }
 
-    /// Thread `thread_id`'s worktree lock: taken now if it is free, so
-    /// effects started in commit order hold it in that order, else once
-    /// the effect holding it ends.
-    /// Release it with [`release`] when the effect ends: an effect waiting
-    /// for it holds the lock itself, and a later one makes a new one.
+    /// Thread `thread_id`'s lock ([`hold`]).
     fn hold(&self, thread_id: ThreadId) -> impl Future<Output = OwnedMutexGuard<()>> + use<> {
-        let lock = Arc::clone(
-            self.busy
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(thread_id)
-                .or_default(),
-        );
-        let now = Arc::clone(&lock).try_lock_owned();
-        async move {
-            match now {
-                Ok(guard) => guard,
-                Err(_) => lock.lock_owned().await,
-            }
-        }
+        hold(&self.busy, thread_id)
     }
 
     /// What threads' turns stream as they run (nothing, with no Claude).
@@ -180,18 +164,110 @@ impl Executor for DaemonExecutor {
                 let drafter = Arc::clone(&self.drafter);
                 Box::pin(async move { Some(crate::git_actions::run(request, drafter, ctx).await) })
             }
+            (
+                Effect::SnapshotTurn {
+                    thread_id,
+                    turn,
+                    folder,
+                    point,
+                },
+                _,
+            ) => {
+                let (thread_id, turn, point) = (*thread_id, *turn, *point);
+                let dir = match folder {
+                    oneiric_core::WorkingFolder::Project(root) => PathBuf::from(root.as_str()),
+                    oneiric_core::WorkingFolder::Worktree(path) => PathBuf::from(path),
+                    oneiric_core::WorkingFolder::Home => return Box::pin(async { None }),
+                };
+                // One at a time per thread, in the order asked: a turn's
+                // end before the next one's start.
+                let held = self.hold(thread_id);
+                let busy = Arc::clone(&self.busy);
+                Box::pin(async move {
+                    let held = held.await;
+                    let point_ref = oneiric_git::turn_ref(
+                        thread_id.get(),
+                        turn,
+                        match point {
+                            oneiric_core::TurnPoint::Start => oneiric_git::TurnPoint::Start,
+                            oneiric_core::TurnPoint::End => oneiric_git::TurnPoint::End,
+                        },
+                    );
+                    let taken = tokio::task::spawn_blocking(move || {
+                        Git::find()?.snapshot(&dir, &point_ref)
+                    })
+                    .await;
+                    match taken {
+                        Ok(Ok(())) => {}
+                        // A folder in no repository has no snapshots.
+                        Ok(Err(err)) => {
+                            tracing::debug!(%thread_id, turn, %err, "no turn snapshot");
+                        }
+                        Err(panicked) => {
+                            tracing::warn!(%thread_id, turn, %panicked, "a turn snapshot failed");
+                        }
+                    }
+                    release(&busy, thread_id, held);
+                    None
+                })
+            }
+            (Effect::DropSnapshots { thread_id, repo }, _) => {
+                let thread_id = *thread_id;
+                let repo = PathBuf::from(repo.as_str());
+                // After any snapshot of the thread still running, so none
+                // is written after the drop.
+                let held = self.hold(thread_id);
+                let busy = Arc::clone(&self.busy);
+                Box::pin(async move {
+                    let held = held.await;
+                    let dropped = tokio::task::spawn_blocking(move || {
+                        Git::find()?.drop_snapshots(&repo, thread_id.get())
+                    })
+                    .await;
+                    if let Ok(Err(err)) = dropped {
+                        tracing::debug!(%thread_id, %err, "could not drop a deleted thread's snapshots");
+                    }
+                    release(&busy, thread_id, held);
+                    None
+                })
+            }
             (_, Some(claude)) => claude.run(effect, ctx),
             (_, None) => NoExecutor.run(effect, ctx),
         }
     }
 }
 
-/// Release thread `thread_id`'s worktree lock `held`, and forget it.
+/// Thread `thread_id`'s lock: taken now if it is free, so effects started
+/// in commit order hold it in that order, else once those before it end.
+/// Release it with [`release`] when the effect ends.
+fn hold(busy: &Busy, thread_id: ThreadId) -> impl Future<Output = OwnedMutexGuard<()>> + use<> {
+    let lock = Arc::clone(
+        busy.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(thread_id)
+            .or_default(),
+    );
+    let now = Arc::clone(&lock).try_lock_owned();
+    async move {
+        match now {
+            Ok(guard) => guard,
+            Err(_) => lock.lock_owned().await,
+        }
+    }
+}
+
+/// Release thread `thread_id`'s lock `held`, and forget it once nothing
+/// else holds or waits for it: an effect still waiting keeps it, so one
+/// started later queues behind that one rather than running beside it.
 fn release(busy: &Busy, thread_id: ThreadId, held: OwnedMutexGuard<()>) {
+    let mut locks = busy.lock().unwrap_or_else(PoisonError::into_inner);
     drop(held);
-    busy.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&thread_id);
+    if locks
+        .get(&thread_id)
+        .is_some_and(|lock| Arc::strong_count(lock) == 1)
+    {
+        locks.remove(&thread_id);
+    }
 }
 
 /// Where thread `thread_id`'s worktree of `repo` goes under `worktrees`.
@@ -303,6 +379,31 @@ fn within(worktrees: &Path, path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Three effects of one thread, the second waiting when the first ends:
+    /// the third waits for the second, never runs beside it, and the lock
+    /// is forgotten once all are done.
+    #[tokio::test]
+    async fn a_threads_effects_hold_its_lock_one_at_a_time() {
+        let busy = Busy::default();
+        let thread = ThreadId::new(3);
+        let first = hold(&busy, thread).await;
+        let second = tokio::spawn(hold(&busy, thread));
+        tokio::task::yield_now().await;
+        release(&busy, thread, first);
+        let second = second.await.unwrap();
+        let mut third = Box::pin(hold(&busy, thread));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), third.as_mut())
+                .await
+                .is_err(),
+            "the third waits for the second"
+        );
+        release(&busy, thread, second);
+        let third = third.await;
+        release(&busy, thread, third);
+        assert!(busy.lock().unwrap().is_empty(), "forgotten");
+    }
 
     #[test]
     fn a_worktree_goes_under_its_projects_folder_name_and_thread() {

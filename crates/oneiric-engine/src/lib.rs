@@ -188,6 +188,17 @@ impl EngineHandle {
             .await
     }
 
+    /// The folder git may change for `thread_id` now, or why not, as
+    /// [`oneiric_core::git_folder`] says of the projection: what staging
+    /// asks before it runs.
+    pub async fn git_folder(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Result<WorkingFolder, DecideError>, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(Request::GitFolder { thread_id, reply }, rx).await
+    }
+
     pub(crate) async fn latest_seq(&self) -> Result<u64, EngineError> {
         let (reply, rx) = oneshot::channel();
         self.call(Request::LatestSeq { reply }, rx).await?

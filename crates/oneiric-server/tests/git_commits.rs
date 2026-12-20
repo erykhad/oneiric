@@ -1,4 +1,4 @@
-//! A thread's commits end to end (ADR 0018): a real daemon in-process, a
+//! A thread's commits end to end (ADR 0019): a real daemon in-process, a
 //! client speaking the protocol, the user's real `git` in a repository in
 //! a temporary folder with a bare remote, and the thread in a worktree of
 //! its own. The commits come with the git status (ADR 0015), at the same
@@ -15,7 +15,7 @@ use std::time::Duration;
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_process::{Spawn, resolve_program};
 use oneiric_protocol::git::{
-    WireBranchCommits, WireCommit, WireCommitAuthor, WireGitAction, WireGitStatus,
+    WireBranchCommits, WireCommitAuthor, WireGitAction, WireGitStatus, WireHistoryCommit,
 };
 use oneiric_protocol::{ProjectId, ServerMessage, ThreadId, WireCommand};
 use oneiric_server::test_support::TestDaemon;
@@ -90,7 +90,7 @@ async fn until_commits(
                 && let Some(commits) = repo.commits
                 && done(&commits)
             {
-                return commits;
+                return *commits;
             }
         }
     };
@@ -201,7 +201,7 @@ async fn a_threads_commits_say_who_made_each_and_follow_the_git_button() {
     );
 }
 
-fn subjects(commits: &[WireCommit]) -> Vec<&str> {
+fn subjects(commits: &[WireHistoryCommit]) -> Vec<&str> {
     commits
         .iter()
         .map(|commit| commit.subject.as_str())

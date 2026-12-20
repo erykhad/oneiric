@@ -30,7 +30,7 @@
 //!             conversation-plan-approved, conversation-plan-feedback, conversation-always-edit,
 //!             conversation-always-allowed, conversation-jump,
 //!             subagents-list, subagent-open, subagent-running, subagents-empty,
-//!             changes-list, changes-clean, changes-not-a-repository, changes-many,
+//!             changes-list, changes-tree, changes-base, changes-clean, changes-not-a-repository, changes-many,
 //!             changes-git-running, changes-git-failed,
 //!             history-commits, history-empty, history-many
 //! ```
@@ -105,7 +105,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           conversation-plan-approved, conversation-plan-feedback, \
                           conversation-always-edit, conversation-always-allowed, conversation-jump, \
                           subagents-list, subagent-open, subagent-running, subagents-empty, \
-                          changes-list, changes-clean, changes-not-a-repository, changes-many, \
+                          changes-list, changes-tree, changes-base, changes-clean, changes-not-a-repository, changes-many, \
                           changes-git-running, changes-git-failed, \
                           history-commits, history-empty, history-many";
 

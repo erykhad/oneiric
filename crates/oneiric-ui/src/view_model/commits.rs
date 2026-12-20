@@ -1,4 +1,4 @@
-//! The review pane's History tab (ADR 0018), as Zed's git panel draws its
+//! The review pane's History tab (ADR 0019), as Zed's git panel draws its
 //! History tab: the commits the selected thread's `HEAD` reaches, as the
 //! daemon reads them with its git status ([`WireBranchCommits`]), the
 //! ones never pushed under a "Local" title and the ones a remote has
@@ -11,7 +11,9 @@
 //! ago", "Yesterday") and its short hash. With nothing to list it says
 //! why.
 
-use oneiric_protocol::git::{WireBranchCommits, WireCommit, WireCommitAuthor, WireGitStatus};
+use oneiric_protocol::git::{
+    WireBranchCommits, WireCommitAuthor, WireGitStatus, WireHistoryCommit,
+};
 
 use super::changes::NOT_A_REPOSITORY_LABEL;
 use super::transcript::{civil, local_day};
@@ -133,7 +135,7 @@ pub fn rows(status: Option<&WireGitStatus>, now_ms: u64, utc_offset_ms: i64) -> 
 
 /// `user_name` is git's `user.name`, for the user's own commits.
 fn line(
-    commit: &WireCommit,
+    commit: &WireHistoryCommit,
     user_name: Option<&str>,
     unpushed: bool,
     now_ms: u64,
@@ -222,7 +224,7 @@ pub fn relative_time(then_ms: u64, now_ms: u64, utc_offset_ms: i64) -> String {
 /// has (the user's, and a colleague's three days ago).
 pub fn fixture_commits(now_ms: u64) -> WireBranchCommits {
     const MINUTE: u64 = 60_000;
-    let commit = |sha: &str, subject: &str, author, minutes: u64| WireCommit {
+    let commit = |sha: &str, subject: &str, author, minutes: u64| WireHistoryCommit {
         sha: format!("{sha}{}", "0".repeat(33)),
         short_sha: sha.to_owned(),
         subject: subject.to_owned(),
@@ -284,8 +286,9 @@ mod tests {
             omitted: 0,
             default_branch: Some("main".into()),
             has_remote: true,
-            commits,
+            commits: commits.map(Box::new),
             commits_unavailable: None,
+            last_commit: None,
         })
     }
 

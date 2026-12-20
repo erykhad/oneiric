@@ -50,6 +50,10 @@ pub(crate) enum Request {
         thread_id: ThreadId,
         reply: oneshot::Sender<Option<WorkingFolder>>,
     },
+    GitFolder {
+        thread_id: ThreadId,
+        reply: oneshot::Sender<Result<WorkingFolder, oneiric_core::DecideError>>,
+    },
     /// Stop the engine (see [`crate::EngineHandle::shutdown`]); `reply`
     /// is answered once it has stopped and closed the store.
     Shutdown { reply: oneshot::Sender<()> },
@@ -199,6 +203,9 @@ impl<C: Clock> Actor<C> {
             Request::WorkingFolder { thread_id, reply } => {
                 let _ = reply.send(self.state.working_folder(thread_id));
             }
+            Request::GitFolder { thread_id, reply } => {
+                let _ = reply.send(oneiric_core::git_folder(&self.state, thread_id));
+            }
             // `run` stops on it before handing requests here.
             Request::Shutdown { .. } => {}
         }
@@ -295,7 +302,11 @@ impl<C: Clock> Actor<C> {
             next_thread_id: self.state.next_thread_id(),
             next_project_id: self.state.next_project_id(),
         };
-        let decision = oneiric_core::decide(&self.state, command, ctx)?;
+        let mut decision = oneiric_core::decide(&self.state, command, ctx)?;
+        // Turn snapshots (ADR 0018) go first, so a turn's start snapshot
+        // is asked for before its provider runs.
+        let snapshots = oneiric_core::snapshot_effects(&self.state, &decision);
+        decision.effects.splice(0..0, snapshots);
         self.commit(now, decision, finishes)
     }
 

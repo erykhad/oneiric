@@ -1,4 +1,4 @@
-//! A folder's commit history (ADR 0018): the commits `HEAD` reaches,
+//! A folder's commit history (ADR 0019): the commits `HEAD` reaches,
 //! newest first, in two groups. **Local** ones no remote-tracking branch
 //! has, so they were never pushed anywhere. **Remote** ones a remote has,
 //! whichever branch it is on. Each commit has its subject, who made it,
@@ -12,7 +12,7 @@ use crate::{Git, GitError};
 /// The most commits listed, local and remote together; past it the
 /// history is only said to go on ([`BranchCommits::more`]), so a long
 /// history cannot make the status huge.
-pub const MAX_COMMITS: usize = 500;
+pub const MAX_HISTORY: usize = 500;
 
 /// The email Claude Code signs its `Co-Authored-By` trailer with.
 const CLAUDE_EMAIL: &str = "noreply@anthropic.com";
@@ -25,7 +25,7 @@ pub struct BranchCommits {
     pub local: Vec<BranchCommit>,
     /// The commits a remote-tracking branch has, newest first.
     pub remote: Vec<BranchCommit>,
-    /// Whether the history goes on past [`MAX_COMMITS`].
+    /// Whether the history goes on past [`MAX_HISTORY`].
     pub more: bool,
     /// The repository's `user.name`, for the user's own commits.
     pub user_name: Option<String>,
@@ -73,7 +73,7 @@ const LOG_FORMAT: &str = "--format=%x1e%H%x1f%h%x1f%ct%x1f%an%x1f%ae%x1f%s%x1f\
 impl Git {
     /// The commits `HEAD` reaches in `dir`, which has at least one.
     pub(crate) fn branch_commits(&self, dir: &Path) -> Result<BranchCommits, GitError> {
-        self.commits_up_to(dir, MAX_COMMITS)
+        self.commits_up_to(dir, MAX_HISTORY)
     }
 
     /// [`Git::branch_commits`], listing at most `limit`: the local
@@ -296,7 +296,7 @@ mod tests {
 
     fn commits(dir: &Path) -> Option<BranchCommits> {
         match git().status(dir).unwrap() {
-            Status::Repository(status) => status.commits.map(|commits| *commits.unwrap()),
+            Status::Repository(status) => status.commits.map(|commits| commits.unwrap()),
             Status::NotARepository => panic!("not a repository"),
         }
     }

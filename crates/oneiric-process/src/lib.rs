@@ -73,6 +73,8 @@ pub struct Spawn {
     current_dir: Option<PathBuf>,
     /// Environment changes: a value to set, or `None` to remove.
     env: Vec<(OsString, Option<OsString>)>,
+    /// What [`Spawn::run`] writes to the program's stdin; none: no stdin.
+    input: Option<Vec<u8>>,
     kind: Kind,
 }
 
@@ -117,8 +119,15 @@ impl Spawn {
             output: Output::Null,
             current_dir: None,
             env: Vec::new(),
+            input: None,
             kind,
         }
+    }
+
+    /// Give [`Spawn::run`]'s program `input` on its stdin, then close it.
+    pub fn input(mut self, input: impl Into<Vec<u8>>) -> Self {
+        self.input = Some(input.into());
+        self
     }
 
     pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
@@ -310,7 +319,11 @@ impl Spawn {
     #[allow(clippy::disallowed_methods)] // this crate is the sanctioned place
     pub fn run(self) -> io::Result<Finished> {
         let mut command = std::process::Command::new(&self.program);
-        command.args(&self.args).stdin(Stdio::null());
+        command.args(&self.args).stdin(if self.input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
         if let Some(dir) = &self.current_dir {
             command.current_dir(dir);
         }
@@ -321,7 +334,28 @@ impl Spawn {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let output = command.output()?;
+        let output = match self.input {
+            None => command.output()?,
+            Some(input) => {
+                command.stdout(Stdio::piped()).stderr(Stdio::piped());
+                let mut child = command.spawn()?;
+                // Written on its own thread, so a program that writes a lot
+                // before reading all of it cannot block on a full pipe.
+                let writer = child.stdin.take().map(|mut stdin| {
+                    std::thread::spawn(move || {
+                        use std::io::Write as _;
+                        stdin.write_all(&input)
+                    })
+                });
+                let output = child.wait_with_output()?;
+                if let Some(writer) = writer {
+                    writer
+                        .join()
+                        .map_err(|_| io::Error::other("writing stdin panicked"))??;
+                }
+                output
+            }
+        };
         Ok(Finished {
             code: output.status.code(),
             stdout: output.stdout,
@@ -670,6 +704,21 @@ mod tests {
         assert!(!finished.success());
         assert!(String::from_utf8_lossy(&finished.stdout).contains("out"));
         assert!(String::from_utf8_lossy(&finished.stderr).contains("err"));
+    }
+
+    #[test]
+    fn run_gives_its_input_on_stdin() {
+        // git, which the daemon needs anyway, hashes its stdin.
+        let finished = Spawn::background(resolve_program("git").unwrap())
+            .args(["hash-object", "--stdin"])
+            .input("hello\n")
+            .run()
+            .unwrap();
+        assert!(finished.success(), "{finished:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&finished.stdout).trim(),
+            "ce013625030ba8dba906f756967f9e9ca394464a"
+        );
     }
 
     fn print_env(key: &str) -> Spawn {

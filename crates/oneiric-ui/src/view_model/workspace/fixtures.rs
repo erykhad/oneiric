@@ -1427,14 +1427,89 @@ impl WorkspaceModel {
                         },
                         added: Some(n % 40 + 1),
                         removed: Some(n % 7),
+                        staging: oneiric_protocol::git::WireStaging::Unstaged,
                     })
                     .collect();
                 repo.omitted = 25;
                 WireGitStatus::Repository(repo)
             }
+            "changes-list" => {
+                // Two files staged and one in part, as Zed draws checks.
+                let WireGitStatus::Repository(mut repo) = fixture_status() else {
+                    return None;
+                };
+                for file in &mut repo.files {
+                    file.staging = match file.path.as_str() {
+                        "package.json" | "src/server/middleware/rateLimit.ts" => {
+                            oneiric_protocol::git::WireStaging::Staged
+                        }
+                        "src/server/routes/export.ts" => {
+                            oneiric_protocol::git::WireStaging::Partial
+                        }
+                        _ => oneiric_protocol::git::WireStaging::Unstaged,
+                    };
+                }
+                WireGitStatus::Repository(repo)
+            }
             _ => fixture_status(),
         };
         model.changes_mut().set(thread_id, status);
+        if name == "changes-base" {
+            use oneiric_protocol::git::{
+                WireChangeKind, WireChangedFile, WireChangesSource, WireSourceChanges, WireStaging,
+            };
+            let base = WireChangesSource::Base {
+                branch: "main".into(),
+            };
+            let file = |path: &str, kind, added, removed| WireChangedFile {
+                path: path.into(),
+                from: None,
+                kind,
+                added: Some(added),
+                removed: Some(removed),
+                staging: WireStaging::Unstaged,
+            };
+            let changes = model.changes_mut();
+            let Some(crate::view_model::changes::ChangesRequest::Changes { request_id, .. }) =
+                changes.choose_source(base.clone())
+            else {
+                return None;
+            };
+            changes.changes_read(
+                request_id,
+                thread_id,
+                &base,
+                WireSourceChanges::Files {
+                    files: vec![
+                        file("package.json", WireChangeKind::Modified, 1, 0),
+                        file(
+                            "src/server/middleware/rateLimit.ts",
+                            WireChangeKind::Added,
+                            48,
+                            0,
+                        ),
+                        file(
+                            "src/server/routes/export.ts",
+                            WireChangeKind::Modified,
+                            6,
+                            2,
+                        ),
+                        file(
+                            "src/server/routes/export.test.ts",
+                            WireChangeKind::Added,
+                            31,
+                            0,
+                        ),
+                    ],
+                    omitted: 0,
+                },
+            );
+        }
+        if name == "changes-tree" {
+            model
+                .changes_mut()
+                .choose(crate::view_model::changes::ViewChoice::Tree);
+        }
         let run = match name {
             "changes-git-running" => Some(WireGitRun {
                 action: WireGitAction::CommitAndPush,
@@ -1467,7 +1542,7 @@ impl WorkspaceModel {
     /// commits over remote ones, a repository with no commit yet, and a
     /// history long enough to scroll, past the daemon's cap.
     pub fn fixture_history(name: &str) -> Option<Self> {
-        use oneiric_protocol::git::{WireCommit, WireCommitAuthor, WireGitStatus};
+        use oneiric_protocol::git::{WireCommitAuthor, WireGitStatus, WireHistoryCommit};
 
         use super::RightTab;
         use crate::view_model::changes::fixture_status;
@@ -1485,7 +1560,7 @@ impl WorkspaceModel {
         match name {
             "history-empty" => commits = None,
             "history-many" => {
-                let commit = |n: u64| WireCommit {
+                let commit = |n: u64| WireHistoryCommit {
                     sha: format!("{n:07x}{}", "0".repeat(33)),
                     short_sha: format!("{n:07x}"),
                     subject: format!("Regenerate module {n:03}"),
@@ -1504,7 +1579,7 @@ impl WorkspaceModel {
             }
             _ => {}
         }
-        repo.commits = commits;
+        repo.commits = commits.map(Box::new);
         model
             .changes_mut()
             .set(ThreadId::new(4), WireGitStatus::Repository(repo));
@@ -1518,9 +1593,13 @@ pub const HISTORY_FIXTURES: [&str; 3] = ["history-commits", "history-empty", "hi
 
 /// The Changes tab's states the gallery renders: files changed, a clean
 /// worktree behind its upstream, a folder in no repository, a list
-/// long enough to scroll, and the git button running and after a failure.
-pub const CHANGES_FIXTURES: [&str; 6] = [
+/// long enough to scroll, the git button running and after a failure, the
+/// files as a tree (the view options' Tree), and a branch's changes since
+/// its base (the mode menu's Compare Against Base).
+pub const CHANGES_FIXTURES: [&str; 8] = [
     "changes-list",
+    "changes-tree",
+    "changes-base",
     "changes-clean",
     "changes-not-a-repository",
     "changes-many",

@@ -1,4 +1,4 @@
-# 0018: A thread's commit history is read with its git status, local commits apart from remote ones, and who made each is told from its trailer and author
+# 0019: A thread's commit history is read with its git status, local commits apart from remote ones, and who made each is told from its trailer and author
 
 Status: accepted (2026-12-20)
 
@@ -80,8 +80,9 @@ button's commits logged actions of the thread.
   is Claude's spark or the person's initial. The design canvas's board
   14 (day dividers, line counts, checks) is set aside for Zed's look;
   checks come with GitHub. Zed's rows open the commit's diff on a click
-  and carry its tags; neither is read yet, so the tooltip shows the
-  subject and hash, and a click does nothing.
+  and carry its tags; neither is wired yet, so the tooltip shows the
+  subject and hash, and a click does nothing. The Changes tab's commit
+  source (ADR 0018) is where a click would open.
 
 ## Alternatives rejected
 

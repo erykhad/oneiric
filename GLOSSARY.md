@@ -112,7 +112,7 @@
   first, in two groups: **local** ones no remote-tracking branch has
   (never pushed) and **remote** ones a remote has. Each says who made
   it: Claude (a `Co-Authored-By` trailer names Claude), the user (their
-  `user.email`), or someone else. Read with the git status (ADR 0018);
+  `user.email`), or someone else. Read with the git status (ADR 0019);
   the desktop app's History tab lists them as Zed's does.
 - **`.worktreeinclude`**: a file at a repository's root naming, in
   `.gitignore` syntax, the untracked files a new worktree gets a copy of.
@@ -120,11 +120,23 @@
   through the user's own `claude`, for everything a thread has changed in
   its working folder (`draft_commit_message`, ADR 0016). A query: it
   commits nothing, and the user edits it before committing.
-- **Git button**: the button at the bottom of a thread's Changes tab
-  whose label is the next git step (Commit & push, Push, Pull, Up to
-  date), with every step in its menu (ADR 0017).
+- **Git button**: the Changes tab's split buttons, as Zed's (ADR 0017):
+  the remote button by the branch (Fetch, ↑N Push, ↓N Pull, Publish),
+  and Commit ("Commit Tracked" with nothing staged) with Commit & push
+  in its menu; and Uncommit on the last commit.
+- **Change source**: whose changes the Changes tab lists, from its mode
+  menu (ADR 0018): uncommitted (the working tree), a branch since its
+  base ("Since main"), one commit, or one turn.
+- **Turn snapshot**: the thread's working tree as a git tree, taken at a
+  turn's start and end and kept under the thread's own ref; a turn's
+  changes are the difference between them.
+- **Staging**: what the Changes tab's checkboxes do, as Zed's: put a
+  file's change in git's index, or take it out, for the next commit.
+  Observed, not recorded; refused while a turn or git action runs.
 - **Git action**: what the git button runs in a thread's working folder:
-  commit (every change), commit and push, push, or pull. Logged as
+  commit (what is staged, or every tracked change), commit and push,
+  push, pull, fetch, or uncommit (undo the last commit, keeping its
+  changes). Logged as
   events, one at a time and never during a turn; shown on the thread's
   row and as one entry in its last turn.
 - **Pending request**: something a provider asked during a turn that waits

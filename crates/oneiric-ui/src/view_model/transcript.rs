@@ -755,6 +755,7 @@ impl Layout<'_> {
         let mut sha = None;
         let mut pushed_to = None;
         let mut pulled = None;
+        let mut fetched = None;
         let mut new_branch = false;
         for step in &run.steps {
             match step {
@@ -767,6 +768,11 @@ impl Layout<'_> {
                     pushed_to = Some(format!("{remote}/{branch}"));
                 }
                 WireGitStep::Pulled { commits } => pulled = Some(*commits),
+                WireGitStep::Fetched { remote } => fetched = Some(remote.clone()),
+                WireGitStep::Uncommitted { sha: s, subject: t } => {
+                    sha = Some(s.clone());
+                    subject = Some(t.clone());
+                }
             }
         }
         let commits = matches!(
@@ -777,6 +783,20 @@ impl Layout<'_> {
         let pushing = !commits || sha.is_some();
         let (state, verb) = match (&run.outcome, run.action) {
             (WireGitRunState::Running, WireGitAction::Pull) => (ToolState::Running, "Pulling"),
+            (WireGitRunState::Running, WireGitAction::Fetch) => (ToolState::Running, "Fetching"),
+            (WireGitRunState::Running, WireGitAction::Uncommit) => {
+                (ToolState::Running, "Uncommitting")
+            }
+            (WireGitRunState::Succeeded, WireGitAction::Fetch) => (ToolState::Done, "Fetched"),
+            (WireGitRunState::Succeeded, WireGitAction::Uncommit) => {
+                (ToolState::Done, "Uncommitted")
+            }
+            (WireGitRunState::Failed { .. }, WireGitAction::Fetch) => {
+                (ToolState::Failed, "Fetch failed")
+            }
+            (WireGitRunState::Failed { .. }, WireGitAction::Uncommit) => {
+                (ToolState::Failed, "Uncommit failed")
+            }
             (WireGitRunState::Running, _) if pushing => (ToolState::Running, "Pushing"),
             (WireGitRunState::Running, _) => (ToolState::Running, "Committing"),
             (WireGitRunState::Succeeded, WireGitAction::Commit) => (ToolState::Done, "Committed"),
@@ -800,6 +820,7 @@ impl Layout<'_> {
                 None => String::new(),
             },
             (_, WireGitAction::Push) => pushed_to.clone().unwrap_or_default(),
+            (_, WireGitAction::Fetch) => fetched.unwrap_or_default(),
             _ => subject.unwrap_or_default(),
         };
         let mut meta: Vec<String> = sha.into_iter().collect();
@@ -1261,6 +1282,37 @@ mod tests {
                 "Pulled".to_owned(),
                 "3 commits".to_owned(),
                 None
+            )
+        );
+        assert_eq!(
+            row(git_rows(git_run(
+                WireGitAction::Fetch,
+                vec![WireGitStep::Fetched {
+                    remote: "origin".into()
+                }],
+                WireGitRunState::Succeeded
+            ))),
+            (
+                ToolState::Done,
+                "Fetched".to_owned(),
+                "origin".to_owned(),
+                None
+            )
+        );
+        assert_eq!(
+            row(git_rows(git_run(
+                WireGitAction::Uncommit,
+                vec![WireGitStep::Uncommitted {
+                    sha: "abc1234".into(),
+                    subject: "Add the limiter".into()
+                }],
+                WireGitRunState::Succeeded
+            ))),
+            (
+                ToolState::Done,
+                "Uncommitted".to_owned(),
+                "Add the limiter".to_owned(),
+                Some("abc1234".to_owned())
             )
         );
         let failed = git_rows(git_run(

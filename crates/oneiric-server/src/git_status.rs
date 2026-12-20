@@ -9,18 +9,19 @@
 //! worktree became ready), when its worktree becomes ready mid-turn, and
 //! when the client sends `refresh_git_status`; never on a timer. The
 //! commits its `HEAD` reaches, local apart from remote, come with it
-//! (ADR 0018).
+//! (ADR 0019).
 
 use std::path::PathBuf;
 
 use oneiric_core::{ThreadId, WorkingFolder};
 use oneiric_engine::{EngineError, EngineHandle};
 use oneiric_git::{
-    Author, BranchCommit, BranchCommits, ChangeKind, Git, GitError, RepoStatus, Status,
+    Author, BranchCommit, BranchCommits, ChangeKind, Git, GitError, RepoStatus, Staging, Status,
 };
 use oneiric_protocol::git::{
-    WireBranchCommits, WireChangeKind, WireChangedFile, WireCommit, WireCommitAuthor,
-    WireGitStatus, WireRepoStatus, WireUpstream,
+    WireBranchCommits, WireChangeKind, WireChangeSources, WireChangedFile, WireChangesSource,
+    WireCommit, WireCommitAuthor, WireGitStatus, WireHistoryCommit, WireRepoStatus,
+    WireSourceChanges, WireStaging, WireUpstream,
 };
 
 /// A status read for a thread.
@@ -64,6 +65,43 @@ pub(crate) async fn read(
     }))
 }
 
+/// Stage (or, with `staged` false, unstage) `paths` in `thread_id`'s
+/// working folder, if git may change it now ([`oneiric_core::git_folder`]:
+/// a repository's, while no turn or git action runs). The index is
+/// observed, like the status, so nothing is recorded. Returns why not, if
+/// it did not.
+pub(crate) async fn stage(
+    engine: &EngineHandle,
+    thread_id: ThreadId,
+    paths: Vec<String>,
+    staged: bool,
+) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let folder = engine
+        .git_folder(thread_id)
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())?;
+    let dir = match folder {
+        WorkingFolder::Project(root) => PathBuf::from(root.as_str()),
+        WorkingFolder::Worktree(path) => PathBuf::from(path),
+        WorkingFolder::Home => return Err("a thread in no project has no repository".into()),
+    };
+    tokio::task::spawn_blocking(move || {
+        let git = Git::find()?;
+        if staged {
+            git.stage(&dir, &paths)
+        } else {
+            git.unstage(&dir, &paths)
+        }
+    })
+    .await
+    .map_err(|err| format!("git did not finish: {err}"))?
+    .map_err(|err| err.to_string())
+}
+
 /// The message that sends `read` to the client.
 pub(crate) fn message(read: Read) -> oneiric_protocol::ServerMessage {
     oneiric_protocol::ServerMessage::GitStatus {
@@ -87,8 +125,8 @@ fn status(read: Result<Status, GitError>) -> WireGitStatus {
 }
 
 fn repo_status(status: RepoStatus) -> WireRepoStatus {
-    let (commits, commits_unavailable) = match status.commits {
-        Some(Ok(commits)) => (Some(branch_commits(*commits)), None),
+    let (commits, commits_unavailable) = match status.commits.map(|commits| *commits) {
+        Some(Ok(commits)) => (Some(Box::new(branch_commits(commits))), None),
         Some(Err(message)) => (None, Some(message)),
         None => (None, None),
     };
@@ -100,33 +138,21 @@ fn repo_status(status: RepoStatus) -> WireRepoStatus {
             behind: upstream.behind,
             gone: upstream.gone,
         }),
-        files: status
-            .files
-            .into_iter()
-            .map(|file| WireChangedFile {
-                path: file.path,
-                from: file.from,
-                kind: match file.kind {
-                    ChangeKind::Modified => WireChangeKind::Modified,
-                    ChangeKind::Added => WireChangeKind::Added,
-                    ChangeKind::Deleted => WireChangeKind::Deleted,
-                    ChangeKind::Renamed => WireChangeKind::Renamed,
-                    ChangeKind::Untracked => WireChangeKind::Untracked,
-                    ChangeKind::Conflicted => WireChangeKind::Conflicted,
-                },
-                added: file.lines.map(|lines| lines.added),
-                removed: file.lines.map(|lines| lines.removed),
-            })
-            .collect(),
+        files: status.files.into_iter().map(wire_file).collect(),
         omitted: u32::try_from(status.omitted).unwrap_or(u32::MAX),
         default_branch: status.default_branch,
         has_remote: status.has_remote,
         commits,
         commits_unavailable,
+        last_commit: status.last_commit.map(|commit| WireCommit {
+            sha: commit.sha,
+            subject: commit.subject,
+            has_parent: commit.has_parent,
+        }),
     }
 }
 
-/// The commits `HEAD` reaches, local apart from remote (ADR 0018).
+/// The commits `HEAD` reaches, local apart from remote (ADR 0019).
 fn branch_commits(commits: BranchCommits) -> WireBranchCommits {
     WireBranchCommits {
         local: commits.local.into_iter().map(commit).collect(),
@@ -136,8 +162,8 @@ fn branch_commits(commits: BranchCommits) -> WireBranchCommits {
     }
 }
 
-fn commit(commit: BranchCommit) -> WireCommit {
-    WireCommit {
+fn commit(commit: BranchCommit) -> WireHistoryCommit {
+    WireHistoryCommit {
         sha: commit.sha,
         short_sha: commit.short_sha,
         subject: commit.subject,
@@ -147,6 +173,126 @@ fn commit(commit: BranchCommit) -> WireCommit {
             Author::Other(name) => WireCommitAuthor::Other { name },
         },
         committed_at_ms: commit.committed_at_ms,
+    }
+}
+
+/// A changed file, for the wire.
+fn wire_file(file: oneiric_git::ChangedFile) -> WireChangedFile {
+    WireChangedFile {
+        path: file.path,
+        from: file.from,
+        kind: match file.kind {
+            ChangeKind::Modified => WireChangeKind::Modified,
+            ChangeKind::Added => WireChangeKind::Added,
+            ChangeKind::Deleted => WireChangeKind::Deleted,
+            ChangeKind::Renamed => WireChangeKind::Renamed,
+            ChangeKind::Untracked => WireChangeKind::Untracked,
+            ChangeKind::Conflicted => WireChangeKind::Conflicted,
+        },
+        added: file.lines.map(|lines| lines.added),
+        removed: file.lines.map(|lines| lines.removed),
+        staging: match file.staging {
+            Staging::Unstaged => WireStaging::Unstaged,
+            Staging::Staged => WireStaging::Staged,
+            Staging::Partial => WireStaging::Partial,
+        },
+    }
+}
+
+/// The folder git reads thread `thread_id`'s repository from: its working
+/// folder, unless it is in no project.
+async fn repo_dir(engine: &EngineHandle, thread_id: ThreadId) -> Result<PathBuf, String> {
+    match engine
+        .working_folder(thread_id)
+        .await
+        .map_err(|err| err.to_string())?
+    {
+        Some(WorkingFolder::Project(root)) => Ok(PathBuf::from(root.as_str())),
+        Some(WorkingFolder::Worktree(path)) => Ok(PathBuf::from(path)),
+        Some(WorkingFolder::Home) => Err("A thread in no project has no repository.".into()),
+        None => Err("There is no such thread.".into()),
+    }
+}
+
+/// Read thread `thread_id`'s changes from `source` (ADR 0018), as the
+/// reply to `read_changes`.
+pub(crate) async fn changes(
+    engine: &EngineHandle,
+    request_id: u64,
+    thread_id: ThreadId,
+    source: WireChangesSource,
+) -> oneiric_protocol::ServerMessage {
+    let read = async {
+        let dir = repo_dir(engine, thread_id).await?;
+        let wanted = source.clone();
+        tokio::task::spawn_blocking(move || {
+            let git = Git::find().map_err(|err| err.to_string())?;
+            let read = match wanted {
+                WireChangesSource::Uncommitted => {
+                    return Err("The uncommitted changes are the git status.".to_owned());
+                }
+                WireChangesSource::Base { branch } => git.base_changes(&dir, &branch),
+                WireChangesSource::Commit { sha } => git.commit_changes(&dir, &sha),
+                WireChangesSource::Turn { turn } => git.turn_changes(&dir, thread_id.get(), turn),
+            };
+            read.map_err(|err| err.to_string())
+        })
+        .await
+        .map_err(|err| format!("git did not finish: {err}"))?
+    };
+    let changes = match read.await {
+        Ok(changes) => WireSourceChanges::Files {
+            files: changes.files.into_iter().map(wire_file).collect(),
+            omitted: u32::try_from(changes.omitted).unwrap_or(u32::MAX),
+        },
+        Err(message) => WireSourceChanges::Unavailable { message },
+    };
+    oneiric_protocol::ServerMessage::Changes {
+        request_id,
+        thread_id: oneiric_protocol::ThreadId::new(thread_id.get()),
+        source,
+        changes,
+    }
+}
+
+/// Read what the mode menu offers for thread `thread_id`, as the reply to
+/// `read_change_sources`: nothing to offer when git cannot say.
+pub(crate) async fn sources(
+    engine: &EngineHandle,
+    thread_id: ThreadId,
+) -> oneiric_protocol::ServerMessage {
+    let read = async {
+        let dir = repo_dir(engine, thread_id).await?;
+        tokio::task::spawn_blocking(move || {
+            let git = Git::find().map_err(|err| err.to_string())?;
+            let sources = git.sources(&dir).map_err(|err| err.to_string())?;
+            let turns = git
+                .snapshotted_turns(&dir, thread_id.get())
+                .unwrap_or_default();
+            Ok::<_, String>(WireChangeSources {
+                branches: sources.branches,
+                commits: sources
+                    .commits
+                    .into_iter()
+                    .map(|commit| WireCommit {
+                        sha: commit.sha,
+                        subject: commit.subject,
+                        has_parent: commit.has_parent,
+                    })
+                    .collect(),
+                turns,
+            })
+        })
+        .await
+        .map_err(|err| format!("git did not finish: {err}"))?
+    };
+    let sources = read.await.unwrap_or_else(|message| {
+        tracing::debug!(%thread_id, %message, "no change sources");
+        WireChangeSources::default()
+    });
+    oneiric_protocol::ServerMessage::ChangeSources {
+        thread_id: oneiric_protocol::ThreadId::new(thread_id.get()),
+        sources,
     }
 }
 
@@ -191,11 +337,17 @@ mod tests {
                     added: 3,
                     removed: 4,
                 }),
+                staging: Staging::Partial,
             }],
             omitted: 7,
             default_branch: None,
             has_remote: false,
-            commits: Some(Ok(Box::new(BranchCommits {
+            last_commit: Some(oneiric_git::Commit {
+                sha: "abc1234".into(),
+                subject: "Add x".into(),
+                has_parent: true,
+            }),
+            commits: Some(Box::new(Ok(BranchCommits {
                 local: vec![BranchCommit {
                     sha: "abcdef1234".into(),
                     short_sha: "abcdef1".into(),
@@ -230,19 +382,25 @@ mod tests {
                     kind: WireChangeKind::Renamed,
                     added: Some(3),
                     removed: Some(4),
+                    staging: WireStaging::Partial,
                 }],
                 omitted: 7,
                 default_branch: None,
                 has_remote: false,
-                commits: Some(WireBranchCommits {
-                    local: vec![WireCommit {
+                last_commit: Some(WireCommit {
+                    sha: "abc1234".into(),
+                    subject: "Add x".into(),
+                    has_parent: true,
+                }),
+                commits: Some(Box::new(WireBranchCommits {
+                    local: vec![WireHistoryCommit {
                         sha: "abcdef1234".into(),
                         short_sha: "abcdef1".into(),
                         subject: "Add a limiter".into(),
                         author: WireCommitAuthor::Claude,
                         committed_at_ms: 9,
                     }],
-                    remote: vec![WireCommit {
+                    remote: vec![WireHistoryCommit {
                         sha: "1234".into(),
                         short_sha: "123".into(),
                         subject: "Theirs".into(),
@@ -251,7 +409,7 @@ mod tests {
                     }],
                     more: true,
                     user_name: None,
-                }),
+                })),
                 commits_unavailable: None,
             })
         );
@@ -262,7 +420,7 @@ mod tests {
     fn commits_git_could_not_read_say_why_and_leave_the_rest() {
         let status = RepoStatus {
             branch: Some("main".into()),
-            commits: Some(Err("fatal: bad object HEAD".into())),
+            commits: Some(Box::new(Err("fatal: bad object HEAD".into()))),
             ..RepoStatus::default()
         };
         let wire = repo_status(status);

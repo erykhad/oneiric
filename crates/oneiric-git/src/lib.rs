@@ -1,10 +1,11 @@
 //! Git, through the user's own `git` binary (ADR 0014): making a thread's
 //! worktree and copying into it the untracked files its repository's
 //! `.worktreeinclude` names, removing it and its branch again, reading a
-//! folder's status (ADR 0015) and its commit history (ADR 0018),
-//! and reading what a commit of a working folder would hold, to describe
-//! it (ADR 0016); and what the git button
-//! runs: committing every change, pushing and pulling (ADR 0017).
+//! folder's status (ADR 0015) and its commit history (ADR 0019),
+//! and reading what a commit of a working
+//! folder would hold, to describe it (ADR 0016); and what the git button
+//! runs: staging, committing what is staged, pushing, pulling, fetching
+//! and undoing the last commit (ADR 0017).
 //!
 //! The CLI, not a library: it is what the user's other tools run, it reads
 //! their configuration and hooks, and it refuses to clobber uncommitted
@@ -21,11 +22,15 @@ use oneiric_process::{ResolveError, Spawn};
 
 mod actions;
 mod commits;
+mod snapshots;
 mod status;
 
 pub use actions::{Commit, Pushed};
-pub use commits::{Author, BranchCommit, BranchCommits, MAX_COMMITS};
-pub use status::{ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Status, Upstream};
+pub use commits::{Author, BranchCommit, BranchCommits, MAX_HISTORY};
+pub use snapshots::{FileChanges, MAX_BRANCHES, MAX_COMMITS, Sources, TurnPoint, turn_ref};
+pub use status::{
+    ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Staging, Status, Upstream,
+};
 
 /// The file at a repository's root that names, in `.gitignore` syntax, the
 /// untracked files (such as `.env`) a new worktree gets a copy of: the
@@ -76,15 +81,52 @@ impl Git {
         I: IntoIterator<Item = A>,
         A: AsRef<OsStr>,
     {
-        let finished = Spawn::background(&self.program)
+        self.run_env(dir, args, &[])
+    }
+
+    /// [`Git::run`], with `env` set for git too (a scratch index).
+    fn run_env<I, A>(
+        &self,
+        dir: &Path,
+        args: I,
+        env: &[(&str, &OsStr)],
+    ) -> Result<Vec<u8>, GitError>
+    where
+        I: IntoIterator<Item = A>,
+        A: AsRef<OsStr>,
+    {
+        self.run_with(dir, args, env, None, &[0])
+    }
+
+    /// Run git in `dir` with `args`, `env` set and `input` on its stdin,
+    /// taking any exit code in `ok` as success (`git add --ignore-errors`
+    /// exits 1 when it skipped a file, 128 when it failed).
+    fn run_with<I, A>(
+        &self,
+        dir: &Path,
+        args: I,
+        env: &[(&str, &OsStr)],
+        input: Option<&[u8]>,
+        ok: &[i32],
+    ) -> Result<Vec<u8>, GitError>
+    where
+        I: IntoIterator<Item = A>,
+        A: AsRef<OsStr>,
+    {
+        let mut spawn = Spawn::background(&self.program)
             .current_dir(dir)
             .args(args.into_iter().map(|arg| arg.as_ref().to_owned()))
             // Never wait for a password or an editor nobody can see.
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_EDITOR", "true")
-            .run()
-            .map_err(GitError::Spawn)?;
-        if finished.success() {
+            .env("GIT_EDITOR", "true");
+        for (key, value) in env {
+            spawn = spawn.env(*key, *value);
+        }
+        if let Some(input) = input {
+            spawn = spawn.input(input.to_vec());
+        }
+        let finished = spawn.run().map_err(GitError::Spawn)?;
+        if finished.code.is_some_and(|code| ok.contains(&code)) {
             return Ok(finished.stdout);
         }
         let said = if finished.stderr.iter().all(u8::is_ascii_whitespace) {

@@ -121,6 +121,77 @@ expression: json_schema()
           }
         ]
       },
+      "WireChangesSource": {
+        "description": "Whose changes the Changes tab lists (ADR 0018), as Zed's mode menu\nchooses them, with commits and turns besides.",
+        "oneOf": [
+          {
+            "description": "The working tree against the last commit: the git status.",
+            "properties": {
+              "kind": {
+                "const": "uncommitted",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "What differs from where the checked-out branch left `branch`\n(their merge base) up to the working tree, untracked files too.",
+            "properties": {
+              "branch": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "base",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "branch"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "What commit `sha` changed against its parent (a merge, against its\nfirst parent: what it brought in).",
+            "properties": {
+              "kind": {
+                "const": "commit",
+                "type": "string"
+              },
+              "sha": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "sha"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "What the thread's turn `turn` changed: its snapshots at its start\nand end.",
+            "properties": {
+              "kind": {
+                "const": "turn",
+                "type": "string"
+              },
+              "turn": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "turn"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WireCommand": {
         "oneOf": [
           {
@@ -235,7 +306,7 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Run `action` with git in the thread's working folder (ADR 0017):\ncommitting every change with `message`, or one a small model drafts\nwhen it is left out, after moving the changes to a new branch of the\nthread's own when `new_branch` (offered when committing on the\ndefault branch in the project's own folder); pushing; or pulling.\nRefused while a turn or another git action runs, or for a thread in\nno project. The row's `git` shows it running; each step and the\noutcome also show in the transcript's last turn.",
+            "description": "Run `action` with git in the thread's working folder (ADR 0017):\ncommitting what is staged (every tracked change when nothing is)\nwith `message`, or one a small model drafts when it is left out,\nafter moving the changes to a new branch of the thread's own when\n`new_branch` (offered when committing on the default branch in the\nproject's own folder); pushing; pulling; fetching; or undoing the\nlast commit.\nRefused while a turn or another git action runs, or for a thread in\nno project. The row's `git` shows it running; each step and the\noutcome also show in the transcript's last turn.",
             "properties": {
               "action": {
                 "$ref": "#/$defs/WireGitAction"
@@ -577,12 +648,12 @@ expression: json_schema()
         "oneOf": [
           {
             "const": "commit",
-            "description": "Commit every change (new files too, ignored ones not).",
+            "description": "Commit what is staged, or every tracked change when nothing is\n(a new file only once staged).",
             "type": "string"
           },
           {
             "const": "commit_and_push",
-            "description": "Commit every change, then push the branch.",
+            "description": "Commit as `commit` does, then push the branch.",
             "type": "string"
           },
           {
@@ -593,6 +664,16 @@ expression: json_schema()
           {
             "const": "pull",
             "description": "Fast-forward the branch to its upstream.",
+            "type": "string"
+          },
+          {
+            "const": "fetch",
+            "description": "Fetch from the branch's remote.",
+            "type": "string"
+          },
+          {
+            "const": "uncommit",
+            "description": "Undo the last commit, keeping its changes.",
             "type": "string"
           }
         ]
@@ -766,6 +847,34 @@ expression: json_schema()
         "type": "object"
       },
       {
+        "description": "Stage (`staged: true`) or unstage the files `paths` of thread\n`thread_id`'s working folder (paths as the status names them), as\nZed's git panel's checkboxes do, then send the followed thread's\nstatus (`git_status`). Refused, with the status sent all the same, for a\nthread whose folder git may not change now: in no repository,\narchived, or while a turn or a git action runs (ADR 0017).",
+        "properties": {
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "staged": {
+            "type": "boolean"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "stage_files",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "paths",
+          "staged"
+        ],
+        "type": "object"
+      },
+      {
         "description": "Send the page of thread `thread_id`'s turns that ends before\n`before` (a page's `earlier`).",
         "properties": {
           "before": {
@@ -890,6 +999,50 @@ expression: json_schema()
         "required": [
           "type",
           "request_id",
+          "thread_id"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Read thread `thread_id`'s changes from `source` (ADR 0018): a\nbranch against its base, a commit, or a turn. The reply is\n`changes`, naming the same request, thread and source; other\nmessages keep arriving meanwhile, and replies to several reads may\ncome in any order. `uncommitted` is the git status's, which this\ndoes not read.",
+        "properties": {
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "$ref": "#/$defs/WireChangesSource"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "read_changes",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "thread_id",
+          "source"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Read what the Changes tab's mode menu offers for thread\n`thread_id`: its repository's branches, the checked-out branch's\ncommits, and its turns with snapshots. The reply is\n`change_sources`.",
+        "properties": {
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "read_change_sources",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
           "thread_id"
         ],
         "type": "object"
@@ -1313,12 +1466,12 @@ expression: json_schema()
         ]
       },
       "WireBranchCommits": {
-        "description": "The commits a thread's `HEAD` reaches, newest first, at most 500 in\nall (ADR 0018).",
+        "description": "The commits a thread's `HEAD` reaches, newest first, at most 500 in\nall (ADR 0019).",
         "properties": {
           "local": {
             "description": "The commits on no remote-tracking branch: never pushed anywhere.\nWith no remote at all, every commit.",
             "items": {
-              "$ref": "#/$defs/WireCommit"
+              "$ref": "#/$defs/WireHistoryCommit"
             },
             "type": "array"
           },
@@ -1329,7 +1482,7 @@ expression: json_schema()
           "remote": {
             "description": "The commits a remote-tracking branch has.",
             "items": {
-              "$ref": "#/$defs/WireCommit"
+              "$ref": "#/$defs/WireHistoryCommit"
             },
             "type": "array"
           },
@@ -1371,6 +1524,40 @@ expression: json_schema()
           }
         ]
       },
+      "WireChangeSources": {
+        "description": "What the Changes tab's mode menu offers for a thread's repository.",
+        "properties": {
+          "branches": {
+            "description": "Its branches, the default first, then the most recently committed\nto, at most 100; not the one checked out.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "commits": {
+            "description": "The checked-out branch's own commits (not on the default branch),\nor, on the default branch, its latest: newest first, at most 50.",
+            "items": {
+              "$ref": "#/$defs/WireCommit"
+            },
+            "type": "array"
+          },
+          "turns": {
+            "description": "The thread's turns with snapshots at both ends, oldest first.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "branches",
+          "commits",
+          "turns"
+        ],
+        "type": "object"
+      },
       "WireChangedFile": {
         "description": "A file that differs from the last commit.",
         "properties": {
@@ -1405,6 +1592,10 @@ expression: json_schema()
               "integer",
               "null"
             ]
+          },
+          "staging": {
+            "$ref": "#/$defs/WireStaging",
+            "description": "How much of its change is staged; left out while none is."
           }
         },
         "required": [
@@ -1413,23 +1604,86 @@ expression: json_schema()
         ],
         "type": "object"
       },
-      "WireCommit": {
-        "description": "One commit.",
-        "properties": {
-          "author": {
-            "$ref": "#/$defs/WireCommitAuthor"
+      "WireChangesSource": {
+        "description": "Whose changes the Changes tab lists (ADR 0018), as Zed's mode menu\nchooses them, with commits and turns besides.",
+        "oneOf": [
+          {
+            "description": "The working tree against the last commit: the git status.",
+            "properties": {
+              "kind": {
+                "const": "uncommitted",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
           },
-          "committed_at_ms": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
+          {
+            "description": "What differs from where the checked-out branch left `branch`\n(their merge base) up to the working tree, untracked files too.",
+            "properties": {
+              "branch": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "base",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "branch"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "What commit `sha` changed against its parent (a merge, against its\nfirst parent: what it brought in).",
+            "properties": {
+              "kind": {
+                "const": "commit",
+                "type": "string"
+              },
+              "sha": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "sha"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "What the thread's turn `turn` changed: its snapshots at its start\nand end.",
+            "properties": {
+              "kind": {
+                "const": "turn",
+                "type": "string"
+              },
+              "turn": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "turn"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireCommit": {
+        "description": "A commit, as the Changes panel names it.",
+        "properties": {
+          "has_parent": {
+            "description": "Whether it has a parent, so it can be undone. Left out while not.",
+            "type": "boolean"
           },
           "sha": {
-            "description": "Its full hash.",
-            "type": "string"
-          },
-          "short_sha": {
-            "description": "Its hash as git abbreviates it.",
+            "description": "Its abbreviated hash.",
             "type": "string"
           },
           "subject": {
@@ -1439,15 +1693,12 @@ expression: json_schema()
         },
         "required": [
           "sha",
-          "short_sha",
-          "subject",
-          "author",
-          "committed_at_ms"
+          "subject"
         ],
         "type": "object"
       },
       "WireCommitAuthor": {
-        "description": "Who made a commit, as the daemon tells it (ADR 0018).",
+        "description": "Who made a commit, as the daemon tells it (ADR 0019).",
         "oneOf": [
           {
             "description": "The user: its author is the repository's `user.email`.",
@@ -1765,12 +2016,12 @@ expression: json_schema()
         "oneOf": [
           {
             "const": "commit",
-            "description": "Commit every change (new files too, ignored ones not).",
+            "description": "Commit what is staged, or every tracked change when nothing is\n(a new file only once staged).",
             "type": "string"
           },
           {
             "const": "commit_and_push",
-            "description": "Commit every change, then push the branch.",
+            "description": "Commit as `commit` does, then push the branch.",
             "type": "string"
           },
           {
@@ -1781,6 +2032,16 @@ expression: json_schema()
           {
             "const": "pull",
             "description": "Fast-forward the branch to its upstream.",
+            "type": "string"
+          },
+          {
+            "const": "fetch",
+            "description": "Fetch from the branch's remote.",
+            "type": "string"
+          },
+          {
+            "const": "uncommit",
+            "description": "Undo the last commit, keeping its changes.",
             "type": "string"
           }
         ]
@@ -2002,8 +2263,79 @@ expression: json_schema()
               "commits"
             ],
             "type": "object"
+          },
+          {
+            "description": "The remote was fetched.",
+            "properties": {
+              "remote": {
+                "type": "string"
+              },
+              "step": {
+                "const": "fetched",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "remote"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A commit was undone: its abbreviated hash and its subject.",
+            "properties": {
+              "sha": {
+                "type": "string"
+              },
+              "step": {
+                "const": "uncommitted",
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "sha",
+              "subject"
+            ],
+            "type": "object"
           }
         ]
+      },
+      "WireHistoryCommit": {
+        "description": "One commit of the history.",
+        "properties": {
+          "author": {
+            "$ref": "#/$defs/WireCommitAuthor"
+          },
+          "committed_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sha": {
+            "description": "Its full hash.",
+            "type": "string"
+          },
+          "short_sha": {
+            "description": "Its hash as git abbreviates it.",
+            "type": "string"
+          },
+          "subject": {
+            "description": "Its first line.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sha",
+          "short_sha",
+          "subject",
+          "author",
+          "committed_at_ms"
+        ],
+        "type": "object"
       },
       "WireMachine": {
         "description": "The machine a daemon runs on and the user it runs as. Not an account:\nit names the daemon, for people.",
@@ -2339,7 +2671,7 @@ expression: json_schema()
                 "type": "null"
               }
             ],
-            "description": "The commits `HEAD` reaches, local apart from remote (ADR 0018);\nleft out with no commit yet."
+            "description": "The commits `HEAD` reaches, local apart from remote (ADR 0019);\nleft out with no commit yet."
           },
           "commits_unavailable": {
             "description": "Why the commits could not be read, as git said it, when the rest\nof the status could; `commits` is then left out.",
@@ -2365,6 +2697,17 @@ expression: json_schema()
           "has_remote": {
             "description": "Whether there is a remote to push to. Left out while false.",
             "type": "boolean"
+          },
+          "last_commit": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireCommit"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The commit checked out; left out before the first commit."
           },
           "omitted": {
             "description": "How many more files differ than `files` lists; left out when none.",
@@ -2527,6 +2870,75 @@ expression: json_schema()
               "reason"
             ],
             "type": "object"
+          }
+        ]
+      },
+      "WireSourceChanges": {
+        "description": "The files of a source other than the working tree.",
+        "oneOf": [
+          {
+            "description": "The files, sorted by path, at most 2,000, none staged.",
+            "properties": {
+              "files": {
+                "items": {
+                  "$ref": "#/$defs/WireChangedFile"
+                },
+                "type": "array"
+              },
+              "omitted": {
+                "description": "How many more files changed; left out when none.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "state": {
+                "const": "files",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "files"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Git could not say (no such branch or commit, a turn with no\nsnapshots, not a repository): why.",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "state": {
+                "const": "unavailable",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "message"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireStaging": {
+        "description": "How much of a file's change is staged (in git's index), to be\ncommitted.",
+        "oneOf": [
+          {
+            "enum": [
+              "staged"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "unstaged",
+            "description": "None of it (an untracked file too).",
+            "type": "string"
+          },
+          {
+            "const": "partial",
+            "description": "Some of it: the index and the working tree both differ.",
+            "type": "string"
           }
         ]
       },
@@ -4135,6 +4547,58 @@ expression: json_schema()
           "type",
           "thread_id",
           "status"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The changes a `read_changes` asked for.",
+        "properties": {
+          "changes": {
+            "$ref": "#/$defs/WireSourceChanges"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "$ref": "#/$defs/WireChangesSource"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "changes",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "thread_id",
+          "source",
+          "changes"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "What a `read_change_sources` asked for.",
+        "properties": {
+          "sources": {
+            "$ref": "#/$defs/WireChangeSources"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "change_sources",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "sources"
         ],
         "type": "object"
       },

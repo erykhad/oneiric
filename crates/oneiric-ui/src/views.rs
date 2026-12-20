@@ -135,9 +135,24 @@ pub enum WorkspaceEvent {
     /// `before`: the conversation is scrolled to its earliest row. It
     /// arrives through [`WorkspaceView::transcript_page`].
     ReadTranscript { thread_id: ThreadId, before: u64 },
-    /// Ask the daemon to read the followed thread's git status again. It
-    /// arrives through [`WorkspaceView::git_status`].
-    RefreshGitStatus,
+    /// Stage (or, with `staged` false, unstage) `paths` in `thread_id`'s
+    /// working folder (a checkbox or Stage All); its status follows.
+    StageFiles {
+        thread_id: ThreadId,
+        paths: Vec<String>,
+        staged: bool,
+    },
+    /// Read `thread_id`'s changes from `source` (a branch against its
+    /// base, a commit, a turn); they arrive through
+    /// [`WorkspaceView::changes_read`].
+    ReadChanges {
+        request_id: u64,
+        thread_id: ThreadId,
+        source: oneiric_protocol::git::WireChangesSource,
+    },
+    /// Read what `thread_id`'s Changes mode menu offers; it arrives
+    /// through [`WorkspaceView::change_sources`].
+    ReadChangeSources { thread_id: ThreadId },
     /// Ask the daemon to draft a commit message for `thread_id`'s changes,
     /// for the commit message editor. It arrives through
     /// [`WorkspaceView::commit_draft`].
@@ -469,8 +484,10 @@ pub struct WorkspaceView {
     composer: Entity<InputState>,
     /// The selected thread's composer: what is typed there is a message.
     message: Entity<InputState>,
-    /// The commit message editor's field, while it is open.
-    commit_input: git::CommitInput,
+    /// The Changes tab's commit box (board 0).
+    commit_box: git::CommitBox,
+    /// The Changes tab's mode menu, while it is open.
+    mode_menu: Option<gpui::WeakEntity<gpui_component::menu::PopupMenu>>,
     /// The placeholder it was last given ([`Self::sync_message_placeholder`]).
     message_placeholder: &'static str,
     /// The field in the row being renamed; one rename at a time.
@@ -572,7 +589,8 @@ impl WorkspaceView {
             model,
             composer,
             message,
-            commit_input: None,
+            commit_box: git::CommitBox::new(window, cx),
+            mode_menu: None,
             message_placeholder: MESSAGE_PLACEHOLDER,
             rename,
             focus: cx.focus_handle(),
@@ -723,6 +741,48 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.model.changes_mut().set(thread_id, status);
+        if self.model.changes().thread_id() == Some(thread_id) {
+            for request in self.model.changes_mut().after_status() {
+                self.request_changes(request, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The daemon read `thread_id`'s changes from `source`.
+    pub fn changes_read(
+        &mut self,
+        request_id: u64,
+        thread_id: ThreadId,
+        source: oneiric_protocol::git::WireChangesSource,
+        changes: oneiric_protocol::git::WireSourceChanges,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .changes_mut()
+            .changes_read(request_id, thread_id, &source, changes);
+        cx.notify();
+    }
+
+    /// The daemon read what `thread_id`'s Changes mode menu offers.
+    pub fn change_sources(
+        &mut self,
+        thread_id: ThreadId,
+        sources: oneiric_protocol::git::WireChangeSources,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.changes_mut().sources_read(thread_id, sources);
+        // The mode menu, if open, offers what just came.
+        if let Some(menu) = self.mode_menu.as_ref().and_then(gpui::WeakEntity::upgrade) {
+            let items = self.model.changes().mode_menu();
+            let view = cx.entity().downgrade();
+            menu.update(cx, |menu, cx| {
+                menu.rebuild(window, cx, move |popup, window, cx| {
+                    changes::fill_mode_menu(popup, items, view, window, cx)
+                });
+            });
+        }
         cx.notify();
     }
 
@@ -1762,19 +1822,28 @@ impl WorkspaceView {
     /// selected thread's git status (`changes`), History its commits
     /// (`commits`); with no thread selected they say they have
     /// nothing yet, as Zed's empty panels do.
-    fn render_right(&mut self, cx: &mut Context<Self>) -> Pane {
+    fn render_right(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Pane {
         if self.model.right_panel() == RightPanel::Subagents {
             return self.render_subagents(cx);
         }
         let open = self.model.right_tab();
+        let changed = self
+            .model
+            .selected_thread()
+            .and(self.model.changes().count())
+            .filter(|count| *count > 0);
         let tabs = RightTab::ALL
             .into_iter()
             .fold(PanelTabs::new(), |tabs, tab| {
-                tabs.tab(
+                let tabs = tabs.tab(
                     Tag::new(selector::right_tab(tab.label()), Role::Tab, tab.label()),
                     tab == open,
                     cx.listener(move |this, _, _window, cx| this.select_right_tab(tab, cx)),
-                )
+                );
+                match tab {
+                    RightTab::Changes => tabs.count(changed.map(|count| format!("({count})"))),
+                    RightTab::History => tabs,
+                }
             });
         let full_screen = self.model.full_screen_toggle();
         let full_screen_icon = match full_screen {
@@ -1807,7 +1876,7 @@ impl WorkspaceView {
             _ if self.model.selected_thread().is_none() => {
                 EmptyState::new(open.placeholder()).into_any_element()
             }
-            RightTab::Changes => self.render_changes(cx),
+            RightTab::Changes => self.render_changes(window, cx),
             RightTab::History => self.render_commits(cx),
         };
         Pane::new().body(tabs.end(toggle).end(more)).body(body)
@@ -2731,7 +2800,7 @@ impl Render for WorkspaceView {
         // screen, the right pane alone.
         let full_screen = self.model.right_panel_full_screen();
         let main = if full_screen {
-            self.render_right(cx).into_any_element()
+            self.render_right(window, cx).into_any_element()
         } else {
             h_resizable("workspace-main")
                 .child(resizable_panel().child(self.render_center(window, cx)))
@@ -2741,7 +2810,7 @@ impl Render for WorkspaceView {
                         .size_range(RIGHT_MIN_WIDTH..RIGHT_MAX_WIDTH)
                         .fixed()
                         .visible(self.model.right_panel_open())
-                        .child(self.render_right(cx)),
+                        .child(self.render_right(window, cx)),
                 )
                 .into_any_element()
         };
