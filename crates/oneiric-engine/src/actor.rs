@@ -50,6 +50,10 @@ pub(crate) enum Request {
         thread_id: ThreadId,
         reply: oneshot::Sender<Option<WorkingFolder>>,
     },
+    GitFolder {
+        thread_id: ThreadId,
+        reply: oneshot::Sender<Result<WorkingFolder, oneiric_core::DecideError>>,
+    },
     /// Stop the engine (see [`crate::EngineHandle::shutdown`]); `reply`
     /// is answered once it has stopped and closed the store.
     Shutdown { reply: oneshot::Sender<()> },
@@ -198,6 +202,9 @@ impl<C: Clock> Actor<C> {
             }
             Request::WorkingFolder { thread_id, reply } => {
                 let _ = reply.send(self.state.working_folder(thread_id));
+            }
+            Request::GitFolder { thread_id, reply } => {
+                let _ = reply.send(oneiric_core::git_folder(&self.state, thread_id));
             }
             // `run` stops on it before handing requests here.
             Request::Shutdown { .. } => {}

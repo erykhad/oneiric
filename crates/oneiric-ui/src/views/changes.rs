@@ -16,21 +16,23 @@
 //! [`crate::view_model::changes`].
 
 use gpui::{
-    Anchor, AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement, Pixels,
-    Role, StatefulInteractiveElement as _, Styled, Window, div, px, size, svg,
+    Anchor, AnyElement, App, Context, ElementId, InteractiveElement as _, IntoElement,
+    ParentElement, Pixels, Role, StatefulInteractiveElement as _, Styled, Window, div, px, size,
+    svg,
 };
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, v_virtual_list};
 
 use super::{WorkspaceEvent, WorkspaceView};
-use crate::components::{EmptyState, IconButton, MenuTrigger, TriggerFace};
+use crate::components::{Checkbox, EmptyState, MenuTrigger, SplitButton, TriggerFace};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
     ActiveColors as _, BarHeight, Color, IconSize, StyledTypography as _, TextSize,
 };
 use crate::view_model::changes::{
-    Badge, ChangeRow, ChangesBody, FileRow, REFRESH_LABEL, VIEW_OPTIONS_LABEL,
+    Badge, ChangeRow, ChangesBody, CheckState, FileRow, Section, Stage, UNCOMMITTED_LABEL,
+    VIEW_OPTIONS_LABEL,
 };
 
 const PLUS_ICON: &str = "icons/plus.svg";
@@ -38,8 +40,10 @@ const MINUS_ICON: &str = "icons/minus.svg";
 const ARROW_RIGHT_ICON: &str = "icons/arrow-right.svg";
 const X_ICON: &str = "icons/x.svg";
 const FOLDER_ICON: &str = "icons/folder.svg";
-const REFRESH_ICON: &str = "icons/refresh-cw.svg";
-const FILTER_ICON: &str = "icons/list-filter.svg";
+const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
+const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
+const VIEW_OPTIONS_ICON: &str = "icons/settings-2.svg";
+const STAGE_MENU_LABEL: &str = "More staging actions";
 /// Every row: Zed's `list_item_height`, 1.75rem.
 const ROW_HEIGHT: Pixels = px(28.);
 /// A row's start: Zed's `pl_2p5`.
@@ -77,21 +81,74 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    /// Zed's changes header: its buttons at the end, refresh and the view
-    /// options menu.
+    /// Whether git waits (a turn or a git action runs), so the checkboxes
+    /// and Stage All take no clicks.
+    fn git_busy(&self) -> bool {
+        self.model.git_bar().is_none_or(|bar| bar.busy.is_some())
+    }
+
+    /// Zed's changes header: its buttons at the end, refresh, the view
+    /// options menu and Stage All (Unstage All once all is staged).
     fn render_changes_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let refresh = IconButton::new(
-            Tag::new(selector::CHANGES_REFRESH, Role::Button, REFRESH_LABEL),
-            Icon::empty().path(REFRESH_ICON),
+        let colors = cx.colors().clone();
+        let busy = self.git_busy();
+        let changes = self.model.changes();
+        let mode = MenuTrigger::new(
+            Tag::new(selector::CHANGES_MODE, Role::Button, UNCOMMITTED_LABEL),
+            TriggerFace::Picker,
         )
-        .on_click(cx.listener(|_this, _, _window, cx| {
-            cx.emit(WorkspaceEvent::RefreshGitStatus);
-        }));
+        .dropdown_menu_with_anchor(Anchor::TopLeft, |menu, _, _| {
+            menu.item(PopupMenuItem::new(UNCOMMITTED_LABEL).checked(true))
+        });
+        let diff_stat = changes.diff_stat().map(|(added, removed)| {
+            div()
+                .flex_none()
+                .flex()
+                .gap_1()
+                .typography(TextSize::Meta, cx)
+                .child(
+                    div()
+                        .text_color(colors.tone(crate::view_model::Tone::Added))
+                        .child(added),
+                )
+                .child(
+                    div()
+                        .text_color(colors.tone(crate::view_model::Tone::Deleted))
+                        .child(removed),
+                )
+        });
+        let stage_all = changes.stage_all().map(|(label, _)| {
+            let view = cx.entity().downgrade();
+            let items = changes.stage_menu();
+            let menu = MenuTrigger::new(
+                Tag::new(selector::STAGE_ALL_MENU, Role::Button, STAGE_MENU_LABEL),
+                TriggerFace::SplitEnd,
+            )
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                for (label, stage) in items.clone() {
+                    let view = view.clone();
+                    let can = stage.is_some() && !busy;
+                    menu = menu.item(PopupMenuItem::new(label).disabled(!can).on_click(
+                        move |_, _, cx| {
+                            let stage = stage.clone();
+                            let _ = view.update(cx, |this, cx| this.stage_files(stage, cx));
+                        },
+                    ));
+                }
+                menu
+            });
+            SplitButton::new(Tag::new(selector::STAGE_ALL, Role::Button, label), menu)
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, _window, cx| {
+                    let stage = this.model.changes().stage_all().map(|(_, stage)| stage);
+                    this.stage_files(stage, cx);
+                }))
+        });
         let view = cx.entity().downgrade();
-        let menu_view = self.model.changes().view_menu();
+        let menu_view = changes.view_menu();
         let view_options = MenuTrigger::new(
             Tag::new(selector::VIEW_OPTIONS, Role::Button, VIEW_OPTIONS_LABEL),
-            TriggerFace::Icon(Box::new(Icon::empty().path(FILTER_ICON))),
+            TriggerFace::Icon(Box::new(Icon::empty().path(VIEW_OPTIONS_ICON))),
         )
         .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
             for (index, section) in menu_view.iter().enumerate() {
@@ -113,18 +170,45 @@ impl WorkspaceView {
             }
             menu
         });
+        // Zed's `render_changes_header`: pl_1, pr_2, its mode menu and
+        // diff stat at the start, view options and Stage All at the end.
         div()
             .h(BarHeight::Header.height())
             .flex_none()
             .flex()
             .items_center()
-            .justify_end()
+            .justify_between()
             .gap_1()
             .pl_1()
             .pr_2()
-            .child(refresh)
-            .child(view_options)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(mode)
+                    .children(diff_stat),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(view_options)
+                    .children(stage_all),
+            )
             .into_any_element()
+    }
+
+    /// Stage or unstage as a checkbox or Stage All asks, unless git waits.
+    fn stage_files(&mut self, stage: Option<Stage>, cx: &mut Context<Self>) {
+        if let Some((thread_id, Stage { paths, staged })) = self.model.stage(stage) {
+            cx.emit(WorkspaceEvent::StageFiles {
+                thread_id,
+                paths,
+                staged,
+            });
+        }
     }
 
     /// The files, sections and folders and all, in a virtualized list.
@@ -143,14 +227,18 @@ impl WorkspaceView {
                     sizes,
                     move |this, range: std::ops::Range<usize>, _window, cx| {
                         let rows = this.model.changes().rows();
+                        let busy = this.git_busy();
                         range
                             .filter_map(|index| {
                                 Some(match rows.get(index)?.clone() {
-                                    ChangeRow::Section { title, count } => {
-                                        section(title, count, cx)
-                                    }
+                                    ChangeRow::Section {
+                                        section: key,
+                                        count,
+                                        checked,
+                                        collapsed,
+                                    } => section(key, count, checked, collapsed, busy, cx),
                                     ChangeRow::Folder { name, depth } => folder(name, depth, cx),
-                                    ChangeRow::File(file) => file_row(index, file, cx),
+                                    ChangeRow::File(file) => file_row(index, file, busy, cx),
                                     ChangeRow::Omitted(text) => omitted(text, cx),
                                 })
                             })
@@ -168,19 +256,73 @@ impl WorkspaceView {
     }
 }
 
-/// A section's title and count, as Zed's list header: "Tracked 2".
-fn section(title: &'static str, count: usize, cx: &App) -> AnyElement {
-    let colors = cx.colors();
+/// A section's header, as Zed's list header: a chevron, its title, its
+/// count, and a checkbox that stages or unstages all its files. A click
+/// folds it or unfolds it.
+fn section(
+    key: Section,
+    count: usize,
+    checked: CheckState,
+    collapsed: bool,
+    busy: bool,
+    cx: &mut Context<WorkspaceView>,
+) -> AnyElement {
+    let colors = cx.colors().clone();
+    let checkbox = Checkbox::new(
+        Tag::new(
+            selector::change_section_checkbox(key.title()),
+            Role::CheckBox,
+            format!("Stage {}", key.title()),
+        ),
+        checked,
+    )
+    .disabled(busy)
+    .on_click(cx.listener(move |this, _, _window, cx| {
+        let stage = this.model.changes().toggle_section(key);
+        this.stage_files(stage, cx);
+    }));
     div()
+        .id(ElementId::Name(
+            selector::change_section(key.title()).into(),
+        ))
+        .w_full()
         .h(ROW_HEIGHT)
         .pl(ROW_START)
         .pr(ROW_END)
         .flex()
         .items_center()
+        .justify_between()
         .gap_2()
-        .typography(TextSize::Meta, cx)
-        .text_color(colors.color(Color::Muted))
-        .child(div().flex_1().child(title))
+        .cursor_pointer()
+        .hover(move |style| style.bg(colors.ghost_element_hover))
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            this.model.changes_mut().toggle_collapsed(key);
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    svg()
+                        .flex_none()
+                        .path(if collapsed {
+                            CHEVRON_RIGHT_ICON
+                        } else {
+                            CHEVRON_DOWN_ICON
+                        })
+                        .size(IconSize::XSmall.px())
+                        .text_color(colors.color(Color::Muted)),
+                )
+                .child(
+                    div()
+                        .typography(TextSize::Meta, cx)
+                        .text_color(colors.color(Color::Muted))
+                        .child(key.title()),
+                ),
+        )
         .child(
             // Zed's `Chip`.
             div()
@@ -191,8 +333,10 @@ fn section(title: &'static str, count: usize, cx: &App) -> AnyElement {
                 .border_color(colors.border)
                 .bg(colors.element_background)
                 .typography(TextSize::Hint, cx)
+                .text_color(colors.color(Color::Muted))
                 .child(count.to_string()),
         )
+        .child(checkbox)
         .into_any_element()
 }
 
@@ -223,8 +367,13 @@ fn folder(name: String, depth: usize, cx: &App) -> AnyElement {
 /// A file's row, as Zed's status entry: its kind's mark, its name, its
 /// folder, its line counts; its whole path and kind in a tooltip. A
 /// deleted file is struck through, its folder dimmed, as Zed has it.
-fn file_row(index: usize, file: FileRow, cx: &App) -> AnyElement {
-    let colors = cx.colors();
+fn file_row(
+    index: usize,
+    file: FileRow,
+    busy: bool,
+    cx: &mut Context<WorkspaceView>,
+) -> AnyElement {
+    let colors = cx.colors().clone();
     let tone = colors.tone(file.badge.tone());
     let deleted = file.badge == Badge::Deleted;
     let mark = match file.badge {
@@ -271,6 +420,20 @@ fn file_row(index: usize, file: FileRow, cx: &App) -> AnyElement {
                     .child(removed),
             )
     });
+    let path = file.path.clone();
+    let checkbox = Checkbox::new(
+        Tag::new(
+            selector::change_file_checkbox(index),
+            Role::CheckBox,
+            format!("Stage {}", file.path),
+        ),
+        file.checked,
+    )
+    .disabled(busy)
+    .on_click(cx.listener(move |this, _, _window, cx| {
+        let stage = this.model.changes().toggle_file(&path);
+        this.stage_files(stage, cx);
+    }));
     let title = file.title.clone();
     let name = div().flex_none().child(file.name.clone());
     let name = if deleted { name.line_through() } else { name };
@@ -294,7 +457,7 @@ fn file_row(index: usize, file: FileRow, cx: &App) -> AnyElement {
         .gap_1p5()
         .typography(TextSize::Ui, cx)
         .text_color(colors.text)
-        .hover(|style| style.bg(colors.ghost_element_hover))
+        .hover(move |style| style.bg(colors.ghost_element_hover))
         .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
         .child(
             div()
@@ -308,6 +471,7 @@ fn file_row(index: usize, file: FileRow, cx: &App) -> AnyElement {
                 .child(folder),
         )
         .children(lines)
+        .child(checkbox)
         .tagged(Tag::new(
             selector::change_file(index),
             Role::ListItem,

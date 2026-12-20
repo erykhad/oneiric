@@ -22,7 +22,9 @@ mod actions;
 mod status;
 
 pub use actions::{Commit, Pushed};
-pub use status::{ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Status, Upstream};
+pub use status::{
+    ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Staging, Status, Upstream,
+};
 
 /// The file at a repository's root that names, in `.gitignore` syntax, the
 /// untracked files (such as `.env`) a new worktree gets a copy of: the

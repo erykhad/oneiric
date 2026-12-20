@@ -427,7 +427,13 @@ impl AppView {
             WorkspaceEvent::ReadTranscript { thread_id, before } => {
                 self.commands.read_transcript(*thread_id, *before);
             }
-            WorkspaceEvent::RefreshGitStatus => self.commands.refresh_git_status(),
+            WorkspaceEvent::StageFiles {
+                thread_id,
+                paths,
+                staged,
+            } => self
+                .commands
+                .stage_files(*thread_id, paths.clone(), *staged),
         }
     }
 

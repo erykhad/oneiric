@@ -8,6 +8,7 @@ use oneiric_protocol::{ThreadId, WireCommand};
 use super::WorkspaceModel;
 use super::submissions::Pending;
 use crate::view_model::SubmissionId;
+use crate::view_model::changes::Stage;
 use crate::view_model::git_bar::{GitBar, GitChoice, git_bar, guards};
 
 /// What a click on a git step leads to.
@@ -104,6 +105,18 @@ impl WorkspaceModel {
             return GitClick::Nothing;
         }
         self.send_git(thread_id, choice, message, false)
+    }
+
+    /// Stage or unstage as a checkbox or Stage All asks (`stage`), in the
+    /// selected thread's folder: `None` while git waits (a turn or a git
+    /// action runs) or nothing is asked.
+    pub fn stage(&self, stage: Option<Stage>) -> Option<(ThreadId, Stage)> {
+        let stage = stage?;
+        let bar = self.git_bar()?;
+        if bar.busy.is_some() {
+            return None;
+        }
+        Some((self.selected_thread()?, stage))
     }
 
     /// The question a commit asked, while it waits for an answer.
@@ -273,6 +286,7 @@ mod tests {
                     kind: WireChangeKind::Modified,
                     added: None,
                     removed: None,
+                    staging: oneiric_protocol::git::WireStaging::Unstaged,
                 }],
                 omitted: 0,
                 default_branch: Some("main".into()),
@@ -375,6 +389,7 @@ mod tests {
             repo.last_commit = Some(oneiric_protocol::git::WireCommit {
                 sha: sha.into(),
                 subject: "Add x".into(),
+                has_parent: true,
             });
         }
         model.changes_mut().set(thread, status);
@@ -425,6 +440,28 @@ mod tests {
         assert_eq!(model.commit_drafted(thread_id, "Add x", ""), None);
         model.select_thread(thread_id);
         assert!(!model.commit_drafting(), "it came and went");
+    }
+
+    #[test]
+    fn staging_goes_to_the_selected_thread_unless_git_waits() {
+        let mut model = on_branch("eng-412");
+        let thread_id = model.selected_thread().unwrap();
+        let stage = model.changes().toggle_file("a.rs");
+        assert_eq!(
+            model.stage(stage.clone()),
+            Some((
+                thread_id,
+                Stage {
+                    paths: vec!["a.rs".into()],
+                    staged: true
+                }
+            ))
+        );
+        model.click_git(GitChoice::Commit, "");
+        if let Some(thread) = model.threads.iter_mut().find(|row| row.id == thread_id) {
+            thread.status = oneiric_protocol::WireThreadStatus::Running;
+        }
+        assert_eq!(model.stage(stage), None, "a turn runs");
     }
 
     /// The sparkle button asks for a draft once, and the draft goes into

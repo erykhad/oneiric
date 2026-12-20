@@ -1,18 +1,20 @@
-//! The foot of the Changes tab (ADR 0017), as the design canvas's board 0
-//! ("Changes and commit panel") and Zed's git panel draw it: under the
-//! files, the branch row, whose button syncs the branch with its remote
-//! (↑2 Push, ↓1 Pull); then the commit box, whose button commits every
-//! change with the message typed (or a drafted one); then the commit
-//! checked out.
+//! The foot of the Changes tab (ADR 0017), as Zed's git panel draws it:
+//! under the files, the branch row with Zed's remote button (Fetch, ↑2
+//! Push, ↓1 Pull, Publish; Fetch, Pull and Push in its menu); then the
+//! commit editor, whose split button commits what is staged ("Commit"),
+//! or every tracked change when nothing is ("Commit Tracked"), with the
+//! message typed or a drafted one; then the commit checked out, which can
+//! be undone (Uncommit).
 //!
 //! The daemon says how the thread's folder stands (its git status) and
 //! what git action the thread runs or ran last (its row); this lays the
-//! foot out: what each button says and whether it can run, what each menu
-//! offers, what a running action has done, and why the last one stopped.
+//! foot out: what the button says and whether it can run, and what its
+//! menu offers. How an action went is the conversation's to show.
 
 use oneiric_protocol::WireThreadStatus;
 use oneiric_protocol::git::{
-    WireGitAction, WireGitRun, WireGitRunState, WireGitStatus, WireGitStep, WireRepoStatus,
+    WireChangeKind, WireGitAction, WireGitRun, WireGitRunState, WireGitStatus, WireGitStep,
+    WireRepoStatus, WireStaging,
 };
 
 use super::changes::DETACHED_LABEL;
@@ -24,6 +26,8 @@ pub enum GitChoice {
     CommitAndPush,
     Push,
     Pull,
+    Fetch,
+    Uncommit,
 }
 
 impl GitChoice {
@@ -33,6 +37,8 @@ impl GitChoice {
             Self::CommitAndPush => "Commit & push",
             Self::Push => "Push",
             Self::Pull => "Pull",
+            Self::Fetch => "Fetch",
+            Self::Uncommit => "Uncommit",
         }
     }
 
@@ -48,6 +54,8 @@ impl GitChoice {
             Self::CommitAndPush => WireGitAction::CommitAndPush,
             Self::Push => WireGitAction::Push,
             Self::Pull => WireGitAction::Pull,
+            Self::Fetch => WireGitAction::Fetch,
+            Self::Uncommit => WireGitAction::Uncommit,
         }
     }
 }
@@ -59,32 +67,34 @@ pub enum SyncArrow {
     Down,
 }
 
-/// The icon a sync button leads with, in place of counts.
+/// The icon Zed's remote button leads with, in place of counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyncIcon {
-    /// Publishing a branch the remote does not have.
+pub enum RemoteIcon {
+    Fetch,
+    /// Publishing a branch the remote does not have (or no longer has).
     Publish,
-    /// A push or pull running.
+    /// A fetch, push or pull running.
     Busy,
 }
 
-/// The branch row's button, as Zed's remote button: "↑2 Push", "↓1 ↑2
-/// Pull", "Publish", "Pushing…" or "Up to date".
+/// Zed's remote button: "Fetch", "↑2 Push", "↓1 ↑2 Pull", "Publish",
+/// "Republish", or what it is doing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SyncButton {
+pub struct RemoteButton {
     pub label: String,
     /// The commits behind and ahead, each an arrow and a count, before
     /// the label.
     pub counts: Vec<(SyncArrow, u32)>,
-    pub icon: Option<SyncIcon>,
+    pub icon: Option<RemoteIcon>,
     /// What a click runs; `None` dims it.
     pub next: Option<GitChoice>,
 }
 
-/// The commit box's button.
+/// The commit button, as Zed's `render_commit_button`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitButton {
-    /// "Commit", or "Committing…" while a commit runs.
+    /// "Commit" with something staged, "Commit Tracked" with nothing
+    /// staged, "Committing…" while a commit runs.
     pub label: String,
     pub enabled: bool,
     /// What it does, or why it cannot now.
@@ -97,6 +107,8 @@ pub struct LastCommit {
     pub subject: String,
     /// Its abbreviated hash, for the row's tooltip.
     pub sha: String,
+    /// Whether Uncommit is shown (it has a parent) and can run now.
+    pub undo: Option<bool>,
 }
 
 /// The foot of the Changes tab.
@@ -105,29 +117,31 @@ pub struct GitBar {
     pub branch: String,
     /// What the branch tracks, for its tooltip ("Tracking origin/main").
     pub upstream: Option<String>,
-    pub sync: SyncButton,
-    /// The sync button's menu: each step, with whether it can run now.
-    pub sync_menu: Vec<(GitChoice, bool)>,
+    /// Zed's remote button, while there is a remote to sync with.
+    pub remote: Option<RemoteButton>,
+    /// Its menu, as Zed's: Fetch, Pull, Push, each with whether it can
+    /// run now.
+    pub remote_menu: Vec<(GitChoice, bool)>,
     pub commit: CommitButton,
-    /// The commit button's menu.
-    pub commit_menu: Vec<(GitChoice, bool)>,
-    /// Why nothing can run now (a turn or a git action runs).
+    /// The commit button's menu: Commit, Commit & push.
+    pub menu: Vec<(GitChoice, bool)>,
+    /// Why nothing can run now (a turn or a git action runs): staging
+    /// waits too.
     pub busy: Option<String>,
-    /// While an action runs: what it has done.
-    pub progress: Vec<String>,
-    /// Why the last action stopped, if it did.
-    pub failure: Option<String>,
     pub last_commit: Option<LastCommit>,
 }
 
-/// The sync button with nothing to do.
-pub const UP_TO_DATE_LABEL: &str = "Up to date";
 /// Why git waits while a turn runs.
 pub const TURN_RUNNING_LABEL: &str = "Git waits until the turn ends";
-/// What the commit button does.
-pub const COMMIT_TOOLTIP: &str =
-    "Commit every change, new files too. With no message, one is drafted.";
-/// Why the commit button is dimmed in a clean folder.
+/// The commit button with something staged, and with nothing staged.
+pub const COMMIT_LABEL: &str = "Commit";
+pub const COMMIT_TRACKED_LABEL: &str = "Commit Tracked";
+/// What the commit button does, with something staged or not.
+pub const COMMIT_STAGED_TOOLTIP: &str =
+    "Commit the staged changes. With no message, one is drafted.";
+pub const COMMIT_TRACKED_TOOLTIP: &str =
+    "Commit every change to a tracked file. With no message, one is drafted.";
+/// Why the commit button is dimmed with nothing to commit (Zed's words).
 pub const NOTHING_TO_COMMIT_LABEL: &str = "No changes to commit";
 
 /// The foot for a thread whose folder stands as `status` says, in the
@@ -141,7 +155,14 @@ pub fn git_bar(
     let Some(WireGitStatus::Repository(repo)) = status else {
         return None;
     };
-    let changed = repo.files.len() + usize::try_from(repo.omitted).unwrap_or(usize::MAX);
+    let staged = repo
+        .files
+        .iter()
+        .any(|file| file.staging != WireStaging::Unstaged);
+    let tracked = repo
+        .files
+        .iter()
+        .any(|file| file.kind != WireChangeKind::Untracked);
     let upstream = repo.upstream.as_ref().filter(|upstream| !upstream.gone);
     let ahead = upstream.map_or(0, |upstream| upstream.ahead);
     let behind = upstream.map_or(0, |upstream| upstream.behind);
@@ -162,7 +183,7 @@ pub fn git_bar(
         Some(TURN_RUNNING_LABEL.to_owned())
     };
     let free = busy.is_none();
-    let can_commit = free && changed > 0;
+    let can_commit = free && (staged || tracked);
     Some(GitBar {
         branch: repo
             .branch
@@ -175,86 +196,109 @@ pub fn git_bar(
                 format!("Tracking {}", upstream.name)
             }
         }),
-        sync: sync_button(running, free, behind, ahead, can_push),
-        sync_menu: vec![
-            (GitChoice::Pull, free && upstream.is_some()),
-            (GitChoice::Push, free && can_push),
-        ],
         commit: CommitButton {
             label: match running {
                 Some(run) if committing(run) => "Committing…".to_owned(),
-                _ => GitChoice::Commit.label().to_owned(),
+                _ if staged => COMMIT_LABEL.to_owned(),
+                _ => COMMIT_TRACKED_LABEL.to_owned(),
             },
             enabled: can_commit,
             tooltip: match &busy {
                 Some(busy) => busy.clone(),
-                None if changed == 0 => NOTHING_TO_COMMIT_LABEL.to_owned(),
-                None => COMMIT_TOOLTIP.to_owned(),
+                None if !staged && !tracked => NOTHING_TO_COMMIT_LABEL.to_owned(),
+                None if staged => COMMIT_STAGED_TOOLTIP.to_owned(),
+                None => COMMIT_TRACKED_TOOLTIP.to_owned(),
             },
         },
-        commit_menu: vec![
+        remote: remote_button(repo, running, free, ahead, behind, can_push),
+        remote_menu: vec![
+            (GitChoice::Fetch, free && repo.has_remote),
+            (GitChoice::Pull, free && upstream.is_some()),
+            (GitChoice::Push, free && can_push),
+        ],
+        menu: vec![
             (GitChoice::Commit, can_commit),
             (GitChoice::CommitAndPush, can_commit && repo.has_remote),
         ],
-        busy,
-        progress: running.map(progress).unwrap_or_default(),
-        failure: run.and_then(|run| match &run.outcome {
-            WireGitRunState::Failed { message } => Some(message.clone()),
-            _ => None,
-        }),
         last_commit: repo.last_commit.as_ref().map(|commit| LastCommit {
             subject: commit.subject.clone(),
             sha: commit.sha.clone(),
+            undo: commit.has_parent.then_some(free),
         }),
+        busy,
     })
 }
 
-/// The branch row's button: what a running push or pull is doing, else
-/// the step that brings the branch level with its remote.
-fn sync_button(
+/// Zed's remote button for `repo`: what a running fetch, push or pull is
+/// doing, else the step to its remote (Fetch while level with it). `None`
+/// with no remote, or no branch to sync.
+fn remote_button(
+    repo: &WireRepoStatus,
     running: Option<&WireGitRun>,
     free: bool,
-    behind: u32,
     ahead: u32,
+    behind: u32,
     can_push: bool,
-) -> SyncButton {
-    let button = |label: &str, counts, icon, next| SyncButton {
+) -> Option<RemoteButton> {
+    if !repo.has_remote || repo.branch.is_none() {
+        return None;
+    }
+    let button = |label: &str, counts, icon, next| RemoteButton {
         label: label.to_owned(),
         counts,
         icon,
         next,
     };
-    if let Some(run) = running.filter(|run| !committing(run)) {
-        let label = match run.action {
-            WireGitAction::Pull => "Pulling…",
-            _ => "Pushing…",
-        };
-        return button(label, Vec::new(), Some(SyncIcon::Busy), None);
+    let busy = |label| Some(button(label, Vec::new(), Some(RemoteIcon::Busy), None));
+    match running.map(|run| (run.action, committing(run))) {
+        Some((WireGitAction::Fetch, _)) => return busy("Fetching…"),
+        Some((WireGitAction::Pull, _)) => return busy("Pulling…"),
+        Some((WireGitAction::Push, _)) | Some((WireGitAction::CommitAndPush, false)) => {
+            return busy("Pushing…");
+        }
+        _ => {}
     }
     let next = |choice| free.then_some(choice);
-    if behind > 0 {
-        let mut counts = vec![(SyncArrow::Down, behind)];
-        if ahead > 0 {
-            counts.push((SyncArrow::Up, ahead));
+    let gone = repo.upstream.as_ref().is_some_and(|upstream| upstream.gone);
+    Some(match &repo.upstream {
+        Some(_) if gone => button(
+            "Republish",
+            Vec::new(),
+            Some(RemoteIcon::Publish),
+            next(GitChoice::Push),
+        ),
+        Some(_) if behind > 0 => {
+            let mut counts = vec![(SyncArrow::Down, behind)];
+            if ahead > 0 {
+                counts.push((SyncArrow::Up, ahead));
+            }
+            button("Pull", counts, None, next(GitChoice::Pull))
         }
-        button("Pull", counts, None, next(GitChoice::Pull))
-    } else if can_push && ahead > 0 {
-        button(
+        Some(_) if ahead > 0 => button(
             "Push",
             vec![(SyncArrow::Up, ahead)],
             None,
             next(GitChoice::Push),
-        )
-    } else if can_push {
-        button(
+        ),
+        Some(_) => button(
+            "Fetch",
+            Vec::new(),
+            Some(RemoteIcon::Fetch),
+            next(GitChoice::Fetch),
+        ),
+        None if can_push => button(
             "Publish",
             Vec::new(),
-            Some(SyncIcon::Publish),
+            Some(RemoteIcon::Publish),
             next(GitChoice::Push),
-        )
-    } else {
-        button(UP_TO_DATE_LABEL, Vec::new(), None, None)
-    }
+        ),
+        None => button(
+            "Fetch",
+            Vec::new(),
+            Some(RemoteIcon::Fetch),
+            next(GitChoice::Fetch),
+        ),
+    })
 }
 
 /// Whether committing as `choice` asks first ("Commit straight to
@@ -285,39 +329,62 @@ fn committing(run: &WireGitRun) -> bool {
             .steps
             .iter()
             .any(|step| matches!(step, WireGitStep::Committed { .. })),
-        WireGitAction::Push | WireGitAction::Pull => false,
+        WireGitAction::Push
+        | WireGitAction::Pull
+        | WireGitAction::Fetch
+        | WireGitAction::Uncommit => false,
     }
 }
 
-/// What the busy buttons say while `run` runs.
+/// What the busy button says, as its tooltip, while `run` runs.
 fn running_label(run: &WireGitRun) -> &'static str {
     match run.action {
         _ if committing(run) => "Committing…",
         WireGitAction::Pull => "Pulling…",
+        WireGitAction::Fetch => "Fetching…",
+        WireGitAction::Uncommit => "Uncommitting…",
         WireGitAction::Push | WireGitAction::Commit | WireGitAction::CommitAndPush => "Pushing…",
     }
 }
 
-/// What a running action has done, one line a step.
-fn progress(run: &WireGitRun) -> Vec<String> {
-    run.steps
-        .iter()
-        .map(|step| match step {
-            WireGitStep::BranchCreated { branch } => format!("Moved to {branch}"),
-            WireGitStep::Committed { sha, subject } => format!("Committed {sha} · {subject}"),
-            WireGitStep::Pushed { remote, branch } => format!("Pushed to {remote}/{branch}"),
-            WireGitStep::Pulled { commits } => format!("Pulled {commits} commits"),
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
-    use oneiric_protocol::git::{WireChangeKind, WireChangedFile, WireCommit, WireUpstream};
+    use oneiric_protocol::git::{WireChangedFile, WireCommit, WireUpstream};
 
     use super::*;
 
+    fn file(path: &str, kind: WireChangeKind, staging: WireStaging) -> WireChangedFile {
+        WireChangedFile {
+            path: path.into(),
+            from: None,
+            kind,
+            added: None,
+            removed: None,
+            staging,
+        }
+    }
+
     fn repo(files: usize, upstream: Option<(u32, u32)>, has_remote: bool) -> WireGitStatus {
+        with_files(
+            (0..files)
+                .map(|i| {
+                    file(
+                        &format!("f{i}"),
+                        WireChangeKind::Modified,
+                        WireStaging::Unstaged,
+                    )
+                })
+                .collect(),
+            upstream,
+            has_remote,
+        )
+    }
+
+    fn with_files(
+        files: Vec<WireChangedFile>,
+        upstream: Option<(u32, u32)>,
+        has_remote: bool,
+    ) -> WireGitStatus {
         WireGitStatus::Repository(WireRepoStatus {
             branch: Some("eng-412".into()),
             upstream: upstream.map(|(ahead, behind)| WireUpstream {
@@ -326,21 +393,14 @@ mod tests {
                 behind,
                 gone: false,
             }),
-            files: (0..files)
-                .map(|i| WireChangedFile {
-                    path: format!("f{i}"),
-                    from: None,
-                    kind: WireChangeKind::Modified,
-                    added: None,
-                    removed: None,
-                })
-                .collect(),
+            files,
             omitted: 0,
             default_branch: Some("main".into()),
             has_remote,
             last_commit: Some(WireCommit {
                 sha: "9f3c2d1".into(),
                 subject: "Add tests".into(),
+                has_parent: true,
             }),
         })
     }
@@ -349,67 +409,165 @@ mod tests {
         git_bar(Some(&status), &WireThreadStatus::Idle, None).unwrap()
     }
 
-    fn sync(status: WireGitStatus) -> (String, Vec<(SyncArrow, u32)>, Option<GitChoice>) {
-        let SyncButton {
-            label,
-            counts,
-            next,
-            ..
-        } = bar(status).sync;
-        (label, counts, next)
+    fn can(bar: &GitBar, choice: GitChoice) -> bool {
+        bar.menu
+            .iter()
+            .chain(&bar.remote_menu)
+            .find(|(item, _)| *item == choice)
+            .is_some_and(|(_, can)| *can)
     }
 
-    /// Board 0: the branch row's button brings the branch level with its
-    /// remote, whatever the files are doing.
+    /// Zed's commit button: "Commit" commits what is staged, "Commit
+    /// Tracked" every tracked change while nothing is.
     #[test]
-    fn the_sync_button_is_the_step_to_the_remote() {
+    fn the_commit_button_says_what_it_commits() {
+        let tracked = bar(repo(4, Some((0, 0)), true));
+        assert_eq!(tracked.commit.label, COMMIT_TRACKED_LABEL);
+        assert!(tracked.commit.enabled);
+        assert_eq!(tracked.commit.tooltip, COMMIT_TRACKED_TOOLTIP);
+
+        let staged = bar(with_files(
+            vec![
+                file("a", WireChangeKind::Modified, WireStaging::Partial),
+                file("b", WireChangeKind::Untracked, WireStaging::Unstaged),
+            ],
+            None,
+            true,
+        ));
+        assert_eq!(staged.commit.label, COMMIT_LABEL);
+        assert_eq!(staged.commit.tooltip, COMMIT_STAGED_TOOLTIP);
+
+        let new_only = bar(with_files(
+            vec![file("b", WireChangeKind::Untracked, WireStaging::Unstaged)],
+            None,
+            true,
+        ));
+        assert!(!new_only.commit.enabled, "a new file must be staged first");
+        assert_eq!(new_only.commit.tooltip, NOTHING_TO_COMMIT_LABEL);
+        assert!(!bar(repo(0, Some((0, 0)), true)).commit.enabled);
+    }
+
+    /// A remote button's label, counts and step.
+    type Remote = (String, Vec<(SyncArrow, u32)>, Option<GitChoice>);
+
+    fn remote(status: WireGitStatus) -> Option<Remote> {
+        bar(status)
+            .remote
+            .map(|button| (button.label, button.counts, button.next))
+    }
+
+    /// Zed's remote button: the step to the remote, Fetch when level.
+    #[test]
+    fn the_remote_button_is_the_step_to_the_remote() {
         use SyncArrow::{Down, Up};
         assert_eq!(
-            sync(repo(4, Some((2, 0)), true)),
-            ("Push".into(), vec![(Up, 2)], Some(GitChoice::Push))
+            remote(repo(4, Some((2, 0)), true)),
+            Some(("Push".into(), vec![(Up, 2)], Some(GitChoice::Push)))
         );
         assert_eq!(
-            sync(repo(0, Some((2, 1)), true)),
-            (
+            remote(repo(0, Some((2, 1)), true)),
+            Some((
                 "Pull".into(),
                 vec![(Down, 1), (Up, 2)],
                 Some(GitChoice::Pull)
-            ),
-            "pull first: a push would be refused"
+            ))
         );
         assert_eq!(
-            sync(repo(0, None, true)),
-            ("Publish".into(), Vec::new(), Some(GitChoice::Push))
-        );
-        assert_eq!(bar(repo(0, None, true)).sync.icon, Some(SyncIcon::Publish));
-        assert_eq!(
-            sync(repo(0, Some((0, 0)), true)),
-            (UP_TO_DATE_LABEL.into(), Vec::new(), None)
+            remote(repo(0, Some((0, 0)), true)),
+            Some(("Fetch".into(), Vec::new(), Some(GitChoice::Fetch)))
         );
         assert_eq!(
-            sync(repo(0, None, false)),
-            (UP_TO_DATE_LABEL.into(), Vec::new(), None),
-            "no remote to push to"
+            remote(repo(0, None, true)),
+            Some(("Publish".into(), Vec::new(), Some(GitChoice::Push)))
+        );
+        assert_eq!(remote(repo(0, None, false)), None, "no remote");
+        let mut gone = repo(0, Some((3, 0)), true);
+        if let WireGitStatus::Repository(repo) = &mut gone
+            && let Some(upstream) = &mut repo.upstream
+        {
+            upstream.gone = true;
+        }
+        assert_eq!(
+            remote(gone),
+            Some(("Republish".into(), Vec::new(), Some(GitChoice::Push)))
+        );
+        let ahead = bar(repo(1, Some((2, 0)), true));
+        assert_eq!(
+            ahead.remote_menu,
+            [
+                (GitChoice::Fetch, true),
+                (GitChoice::Pull, true),
+                (GitChoice::Push, true),
+            ]
+        );
+        assert_eq!(
+            ahead.menu,
+            [(GitChoice::Commit, true), (GitChoice::CommitAndPush, true)]
         );
     }
 
     #[test]
-    fn the_commit_button_commits_whatever_changed() {
-        let changed = bar(repo(4, Some((0, 0)), true));
-        assert_eq!(changed.commit.label, "Commit");
-        assert!(changed.commit.enabled);
-        assert_eq!(changed.commit.tooltip, COMMIT_TOOLTIP);
+    fn a_running_sync_says_what_it_is_doing() {
+        let status = repo(0, Some((1, 0)), true);
+        let run = |action| WireGitRun {
+            action,
+            started_at_ms: 0,
+            steps: Vec::new(),
+            outcome: WireGitRunState::Running,
+        };
+        for (action, label) in [
+            (WireGitAction::Fetch, "Fetching…"),
+            (WireGitAction::Pull, "Pulling…"),
+            (WireGitAction::Push, "Pushing…"),
+        ] {
+            let bar = git_bar(Some(&status), &WireThreadStatus::Idle, Some(&run(action))).unwrap();
+            let button = bar.remote.unwrap();
+            assert_eq!(button.label, label);
+            assert_eq!(button.icon, Some(RemoteIcon::Busy));
+            assert_eq!(button.next, None);
+        }
+        let committing = git_bar(
+            Some(&status),
+            &WireThreadStatus::Idle,
+            Some(&run(WireGitAction::CommitAndPush)),
+        )
+        .unwrap();
+        assert_eq!(committing.remote.unwrap().label, "Push", "not pushing yet");
+    }
+
+    #[test]
+    fn the_last_commit_can_be_undone_unless_it_is_the_first() {
+        let bar_with = |has_parent, thread| {
+            let mut status = repo(0, Some((0, 0)), true);
+            if let WireGitStatus::Repository(repo) = &mut status
+                && let Some(commit) = &mut repo.last_commit
+            {
+                commit.has_parent = has_parent;
+            }
+            git_bar(Some(&status), &thread, None).unwrap()
+        };
         assert_eq!(
-            changed.commit_menu,
-            [(GitChoice::Commit, true), (GitChoice::CommitAndPush, true)]
+            bar_with(true, WireThreadStatus::Idle)
+                .last_commit
+                .unwrap()
+                .undo,
+            Some(true)
         );
-        let clean = bar(repo(0, Some((0, 0)), true));
-        assert!(!clean.commit.enabled);
-        assert_eq!(clean.commit.tooltip, NOTHING_TO_COMMIT_LABEL);
         assert_eq!(
-            bar(repo(1, None, false)).commit_menu,
-            [(GitChoice::Commit, true), (GitChoice::CommitAndPush, false)],
-            "nowhere to push"
+            bar_with(true, WireThreadStatus::Running)
+                .last_commit
+                .unwrap()
+                .undo,
+            Some(false),
+            "shown, waiting"
+        );
+        assert_eq!(
+            bar_with(false, WireThreadStatus::Idle)
+                .last_commit
+                .unwrap()
+                .undo,
+            None,
+            "the first commit"
         );
     }
 
@@ -423,6 +581,7 @@ mod tests {
             Some(LastCommit {
                 subject: "Add tests".into(),
                 sha: "9f3c2d1".into(),
+                undo: Some(true),
             })
         );
         let mut gone = repo(0, Some((0, 0)), true);
@@ -436,14 +595,14 @@ mod tests {
             detached.branch = None;
         }
         assert_eq!(
-            super::git_bar(Some(&gone), &WireThreadStatus::Idle, None)
+            git_bar(Some(&gone), &WireThreadStatus::Idle, None)
                 .unwrap()
                 .upstream
                 .as_deref(),
             Some("origin/eng-412 is gone")
         );
         assert_eq!(
-            super::git_bar(Some(&detached), &WireThreadStatus::Idle, None)
+            git_bar(Some(&detached), &WireThreadStatus::Idle, None)
                 .unwrap()
                 .branch,
             DETACHED_LABEL
@@ -451,20 +610,13 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_or_an_action_running_keeps_both_buttons_waiting() {
+    fn a_turn_or_an_action_running_keeps_git_waiting() {
         let status = repo(4, Some((1, 0)), true);
         let in_turn = git_bar(Some(&status), &WireThreadStatus::Running, None).unwrap();
         assert_eq!(in_turn.busy.as_deref(), Some(TURN_RUNNING_LABEL));
-        assert_eq!(in_turn.sync.next, None);
         assert!(!in_turn.commit.enabled);
         assert_eq!(in_turn.commit.tooltip, TURN_RUNNING_LABEL);
-        assert!(
-            in_turn
-                .sync_menu
-                .iter()
-                .chain(&in_turn.commit_menu)
-                .all(|(_, can)| !can)
-        );
+        assert!(in_turn.menu.iter().all(|(_, can)| !can));
 
         let mut run = WireGitRun {
             action: WireGitAction::CommitAndPush,
@@ -474,19 +626,16 @@ mod tests {
         };
         let committing = git_bar(Some(&status), &WireThreadStatus::Idle, Some(&run)).unwrap();
         assert_eq!(committing.commit.label, "Committing…");
-        assert_eq!(committing.sync.label, "Push", "not pushing yet");
-        assert_eq!(committing.sync.next, None);
+        assert_eq!(committing.busy.as_deref(), Some("Committing…"));
 
         run.steps.push(WireGitStep::Committed {
             sha: "abc1234".into(),
             subject: "Add x".into(),
         });
         let pushing = git_bar(Some(&status), &WireThreadStatus::Idle, Some(&run)).unwrap();
-        assert_eq!(pushing.commit.label, "Commit");
-        assert_eq!(pushing.sync.label, "Pushing…");
-        assert_eq!(pushing.sync.icon, Some(SyncIcon::Busy));
-        assert_eq!(pushing.progress, ["Committed abc1234 · Add x"]);
+        assert_eq!(pushing.commit.label, COMMIT_TRACKED_LABEL);
         assert_eq!(pushing.busy.as_deref(), Some("Pushing…"));
+        assert!(!pushing.commit.enabled);
     }
 
     #[test]
@@ -504,47 +653,10 @@ mod tests {
         let bar = git_bar(Some(&status), &WireThreadStatus::Idle, Some(&run)).unwrap();
         assert_eq!(bar.commit.label, "Committing…");
         assert_eq!(bar.busy.as_deref(), Some("Committing…"));
-        assert_eq!(bar.sync.label, "Push");
-        assert_eq!(bar.sync.icon, None);
-        assert_eq!(bar.sync.next, None, "waits for the commit");
     }
 
     #[test]
-    fn a_branch_with_nowhere_to_push_is_up_to_date() {
-        let mut detached = repo(0, None, true);
-        let mut default = repo(0, None, true);
-        let mut gone = repo(0, Some((3, 0)), true);
-        if let (
-            WireGitStatus::Repository(detached),
-            WireGitStatus::Repository(default),
-            WireGitStatus::Repository(gone),
-        ) = (&mut detached, &mut default, &mut gone)
-        {
-            detached.branch = None;
-            default.branch = Some("main".into());
-            if let Some(upstream) = &mut gone.upstream {
-                upstream.gone = true;
-            }
-        }
-        assert_eq!(
-            sync(detached),
-            (UP_TO_DATE_LABEL.into(), Vec::new(), None),
-            "a detached head"
-        );
-        assert_eq!(
-            sync(default),
-            (UP_TO_DATE_LABEL.into(), Vec::new(), None),
-            "the default branch, tracked nowhere"
-        );
-        assert_eq!(
-            sync(gone),
-            ("Publish".into(), Vec::new(), Some(GitChoice::Push)),
-            "its upstream was deleted: publish it again"
-        );
-    }
-
-    #[test]
-    fn the_last_failure_is_shown_until_the_next_action() {
+    fn after_a_failure_git_is_ready_again() {
         let run = WireGitRun {
             action: WireGitAction::Push,
             started_at_ms: 0,
@@ -555,8 +667,8 @@ mod tests {
         };
         let status = repo(0, Some((1, 0)), true);
         let bar = git_bar(Some(&status), &WireThreadStatus::Idle, Some(&run)).unwrap();
-        assert_eq!(bar.failure.as_deref(), Some("rejected"));
-        assert_eq!(bar.sync.next, Some(GitChoice::Push), "ready again");
+        assert_eq!(bar.busy, None);
+        assert!(can(&bar, GitChoice::Push));
     }
 
     #[test]

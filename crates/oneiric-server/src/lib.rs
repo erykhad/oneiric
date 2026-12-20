@@ -576,6 +576,20 @@ impl Connection {
                 self.read_git_status();
                 Ok(())
             }
+            Ok(ClientMessage::StageFiles {
+                thread_id,
+                paths,
+                staged,
+            }) => {
+                let thread_id = wire::thread_from_wire(thread_id);
+                if let Err(reason) = git_status::stage(&self.engine, thread_id, paths, staged).await
+                {
+                    tracing::info!(%thread_id, %reason, "staging was refused");
+                }
+                // Refused or not, the client sees how the index stands.
+                self.read_git_status();
+                Ok(())
+            }
             Ok(ClientMessage::ReadTranscript { thread_id, before }) => {
                 let page = self
                     .engine

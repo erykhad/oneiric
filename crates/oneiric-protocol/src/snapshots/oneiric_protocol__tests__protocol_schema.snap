@@ -577,12 +577,12 @@ expression: json_schema()
         "oneOf": [
           {
             "const": "commit",
-            "description": "Commit every change (new files too, ignored ones not).",
+            "description": "Commit what is staged, or every tracked change when nothing is\n(a new file only once staged).",
             "type": "string"
           },
           {
             "const": "commit_and_push",
-            "description": "Commit every change, then push the branch.",
+            "description": "Commit as `commit` does, then push the branch.",
             "type": "string"
           },
           {
@@ -593,6 +593,16 @@ expression: json_schema()
           {
             "const": "pull",
             "description": "Fast-forward the branch to its upstream.",
+            "type": "string"
+          },
+          {
+            "const": "fetch",
+            "description": "Fetch from the branch's remote.",
+            "type": "string"
+          },
+          {
+            "const": "uncommit",
+            "description": "Undo the last commit, keeping its changes.",
             "type": "string"
           }
         ]
@@ -762,6 +772,34 @@ expression: json_schema()
         },
         "required": [
           "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Stage (`staged: true`) or unstage the files `paths` of thread\n`thread_id`'s working folder (paths as the status names them), as\nZed's git panel's checkboxes do, then send its status\n(`git_status`). Refused, with the status sent all the same, for a\nthread whose folder git may not change now: in no repository,\narchived, or while a turn or a git action runs (ADR 0017).",
+        "properties": {
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "staged": {
+            "type": "boolean"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "stage_files",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "paths",
+          "staged"
         ],
         "type": "object"
       },
@@ -1374,6 +1412,10 @@ expression: json_schema()
               "integer",
               "null"
             ]
+          },
+          "staging": {
+            "$ref": "#/$defs/WireStaging",
+            "description": "How much of its change is staged; left out while none is."
           }
         },
         "required": [
@@ -1385,6 +1427,10 @@ expression: json_schema()
       "WireCommit": {
         "description": "A commit, as the Changes panel names it.",
         "properties": {
+          "has_parent": {
+            "description": "Whether it has a parent, so it can be undone. Left out while not.",
+            "type": "boolean"
+          },
           "sha": {
             "description": "Its abbreviated hash.",
             "type": "string"
@@ -1671,12 +1717,12 @@ expression: json_schema()
         "oneOf": [
           {
             "const": "commit",
-            "description": "Commit every change (new files too, ignored ones not).",
+            "description": "Commit what is staged, or every tracked change when nothing is\n(a new file only once staged).",
             "type": "string"
           },
           {
             "const": "commit_and_push",
-            "description": "Commit every change, then push the branch.",
+            "description": "Commit as `commit` does, then push the branch.",
             "type": "string"
           },
           {
@@ -1687,6 +1733,16 @@ expression: json_schema()
           {
             "const": "pull",
             "description": "Fast-forward the branch to its upstream.",
+            "type": "string"
+          },
+          {
+            "const": "fetch",
+            "description": "Fetch from the branch's remote.",
+            "type": "string"
+          },
+          {
+            "const": "uncommit",
+            "description": "Undo the last commit, keeping its changes.",
             "type": "string"
           }
         ]
@@ -1906,6 +1962,44 @@ expression: json_schema()
             "required": [
               "step",
               "commits"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The remote was fetched.",
+            "properties": {
+              "remote": {
+                "type": "string"
+              },
+              "step": {
+                "const": "fetched",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "remote"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A commit was undone: its abbreviated hash and its subject.",
+            "properties": {
+              "sha": {
+                "type": "string"
+              },
+              "step": {
+                "const": "uncommitted",
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "sha",
+              "subject"
             ],
             "type": "object"
           }
@@ -2426,6 +2520,27 @@ expression: json_schema()
               "reason"
             ],
             "type": "object"
+          }
+        ]
+      },
+      "WireStaging": {
+        "description": "How much of a file's change is staged (in git's index), to be\ncommitted.",
+        "oneOf": [
+          {
+            "enum": [
+              "staged"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "unstaged",
+            "description": "None of it (an untracked file too).",
+            "type": "string"
+          },
+          {
+            "const": "partial",
+            "description": "Some of it: the index and the working tree both differ.",
+            "type": "string"
           }
         ]
       },

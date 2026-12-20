@@ -11,12 +11,10 @@
 //! [`crate::view_model::git_bar`]'s.
 
 use oneiric_protocol::ThreadId;
-use oneiric_protocol::git::{WireChangeKind, WireChangedFile, WireGitStatus};
+use oneiric_protocol::git::{WireChangeKind, WireChangedFile, WireGitStatus, WireStaging};
 
 use super::Tone;
 
-/// The Changes header's refresh button.
-pub const REFRESH_LABEL: &str = "Refresh changes";
 /// What the tab says once the thread's folder is clean.
 pub const CLEAN_LABEL: &str = "No changes";
 /// What it says until the status comes.
@@ -37,13 +35,58 @@ pub enum ChangesBody {
     Files,
 }
 
+/// A section of the list, which folds, as Zed's do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Section {
+    Tracked,
+    Untracked,
+}
+
+impl Section {
+    pub fn title(self) -> &'static str {
+        match self {
+            Section::Tracked => "Tracked",
+            Section::Untracked => "Untracked",
+        }
+    }
+}
+
+/// A checkbox: a file staged or not, or a section with all, none or some
+/// of its files staged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckState {
+    Unchecked,
+    Checked,
+    /// Some, but not all.
+    Indeterminate,
+}
+
+/// Staging or unstaging these paths: what a checkbox or Stage All asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stage {
+    pub paths: Vec<String>,
+    /// Stage them; else unstage.
+    pub staged: bool,
+}
+
+/// The header's mode menu, as Zed's: the uncommitted changes (Zed's
+/// other mode, the branch against its base, is not here yet).
+pub const UNCOMMITTED_LABEL: &str = "Uncommitted";
+
+/// The header's Stage All or Unstage All.
+pub const STAGE_ALL_LABEL: &str = "Stage All";
+pub const UNSTAGE_ALL_LABEL: &str = "Unstage All";
+
 /// One row of the list, top to bottom.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeRow {
-    /// A section's title and how many files it holds: "Tracked 2".
+    /// A section's title, how many files it holds and how many of them are
+    /// staged, and whether it is folded: "Tracked 2".
     Section {
-        title: &'static str,
+        section: Section,
         count: usize,
+        checked: CheckState,
+        collapsed: bool,
     },
     File(FileRow),
     /// A folder in the tree view, its single-folder chain joined
@@ -59,6 +102,8 @@ pub enum ChangeRow {
 /// What a file's row shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRow {
+    /// Its path, as the status names it: what staging it sends.
+    pub path: String,
     /// The file's name.
     pub name: String,
     /// The folder it is in, relative to the repository's root; empty at
@@ -71,6 +116,8 @@ pub struct FileRow {
     pub badge: Badge,
     /// Lines added and removed ("+6", "−2"), when the daemon counted them.
     pub lines: Option<(String, String)>,
+    /// Staged, unstaged, or partly staged.
+    pub checked: CheckState,
 }
 
 /// The mark before a file's name: its kind, in its tone.
@@ -177,6 +224,8 @@ pub struct ChangesModel {
     thread_id: Option<ThreadId>,
     status: Option<WireGitStatus>,
     options: ViewOptions,
+    /// The sections folded; they stay folded for every thread shown.
+    collapsed: std::collections::HashSet<Section>,
 }
 
 impl ChangesModel {
@@ -288,26 +337,22 @@ impl ChangesModel {
         let Some(WireGitStatus::Repository(repo)) = &self.status else {
             return Vec::new();
         };
-        let groups: Vec<(Option<&'static str>, Vec<&WireChangedFile>)> = match self.options.group {
-            GroupBy::None => vec![(None, repo.files.iter().collect())],
-            GroupBy::Status => {
-                let (untracked, tracked): (Vec<_>, Vec<_>) = repo
-                    .files
-                    .iter()
-                    .partition(|file| file.kind == WireChangeKind::Untracked);
-                vec![(Some("Tracked"), tracked), (Some("Untracked"), untracked)]
-            }
-        };
         let mut rows = Vec::new();
-        for (title, mut files) in groups {
+        for (section, mut files) in self.groups(&repo.files) {
             if files.is_empty() {
                 continue;
             }
-            if let Some(title) = title {
+            if let Some(section) = section {
+                let collapsed = self.collapsed.contains(&section);
                 rows.push(ChangeRow::Section {
-                    title,
+                    section,
                     count: files.len(),
+                    checked: check_state(&files),
+                    collapsed,
                 });
+                if collapsed {
+                    continue;
+                }
             }
             if self.options.tree {
                 tree_rows(&files, &mut rows);
@@ -332,6 +377,151 @@ impl ChangesModel {
             more => rows.push(ChangeRow::Omitted(format!("{more} more files"))),
         }
         rows
+    }
+}
+
+impl ChangesModel {
+    /// The files in each section, as the view options group them; one
+    /// group with no section when they are not grouped.
+    fn groups<'a>(
+        &self,
+        files: &'a [WireChangedFile],
+    ) -> Vec<(Option<Section>, Vec<&'a WireChangedFile>)> {
+        match self.options.group {
+            GroupBy::None => vec![(None, files.iter().collect())],
+            GroupBy::Status => {
+                let (untracked, tracked): (Vec<_>, Vec<_>) = files
+                    .iter()
+                    .partition(|file| file.kind == WireChangeKind::Untracked);
+                vec![
+                    (Some(Section::Tracked), tracked),
+                    (Some(Section::Untracked), untracked),
+                ]
+            }
+        }
+    }
+
+    fn files(&self) -> &[WireChangedFile] {
+        match &self.status {
+            Some(WireGitStatus::Repository(repo)) => &repo.files,
+            _ => &[],
+        }
+    }
+
+    /// Fold `section`, or unfold it.
+    pub fn toggle_collapsed(&mut self, section: Section) {
+        if !self.collapsed.remove(&section) {
+            self.collapsed.insert(section);
+        }
+    }
+
+    /// What a click on `path`'s checkbox asks: unstage it if it is all
+    /// staged, else stage it (all of it), as Zed's do.
+    pub fn toggle_file(&self, path: &str) -> Option<Stage> {
+        let file = self.files().iter().find(|file| file.path == path)?;
+        Some(Stage {
+            paths: vec![file.path.clone()],
+            staged: file.staging != WireStaging::Staged,
+        })
+    }
+
+    /// What a click on `section`'s checkbox asks: unstage its files if
+    /// all are staged, else stage them all.
+    pub fn toggle_section(&self, section: Section) -> Option<Stage> {
+        let files = self
+            .groups(self.files())
+            .into_iter()
+            .find(|(group, _)| *group == Some(section))?
+            .1;
+        stage_all_of(&files)
+    }
+
+    /// The header's button: Stage All, or Unstage All once every file is
+    /// staged; `None` with no files.
+    pub fn stage_all(&self) -> Option<(&'static str, Stage)> {
+        let files: Vec<&WireChangedFile> = self.files().iter().collect();
+        let stage = stage_all_of(&files)?;
+        let label = if stage.staged {
+            STAGE_ALL_LABEL
+        } else {
+            UNSTAGE_ALL_LABEL
+        };
+        Some((label, stage))
+    }
+}
+
+impl ChangesModel {
+    /// The lines every counted file adds and removes, as Zed's header's
+    /// diff stat ("+89", "−5"); `None` with nothing counted.
+    pub fn diff_stat(&self) -> Option<(String, String)> {
+        let counted: Vec<(u32, u32)> = self
+            .files()
+            .iter()
+            .filter_map(|file| Some((file.added?, file.removed?)))
+            .collect();
+        if counted.is_empty() {
+            return None;
+        }
+        let (added, removed) = counted.iter().fold((0u64, 0u64), |(a, r), (x, y)| {
+            (a + u64::from(*x), r + u64::from(*y))
+        });
+        Some((format!("+{added}"), format!("−{removed}")))
+    }
+
+    /// Stage All's menu: Stage All (what is not all staged) and Unstage
+    /// All (what is staged at all), each `None` with nothing to do.
+    pub fn stage_menu(&self) -> [(&'static str, Option<Stage>); 2] {
+        let paths = |keep: fn(WireStaging) -> bool| -> Option<Vec<String>> {
+            let paths: Vec<String> = self
+                .files()
+                .iter()
+                .filter(|file| keep(file.staging))
+                .map(|file| file.path.clone())
+                .collect();
+            (!paths.is_empty()).then_some(paths)
+        };
+        [
+            (
+                STAGE_ALL_LABEL,
+                paths(|staging| staging != WireStaging::Staged).map(|paths| Stage {
+                    paths,
+                    staged: true,
+                }),
+            ),
+            (
+                UNSTAGE_ALL_LABEL,
+                paths(|staging| staging != WireStaging::Unstaged).map(|paths| Stage {
+                    paths,
+                    staged: false,
+                }),
+            ),
+        ]
+    }
+}
+
+/// Unstage `files` if all are staged, else stage them all.
+fn stage_all_of(files: &[&WireChangedFile]) -> Option<Stage> {
+    if files.is_empty() {
+        return None;
+    }
+    Some(Stage {
+        paths: files.iter().map(|file| file.path.clone()).collect(),
+        staged: check_state(files) != CheckState::Checked,
+    })
+}
+
+/// A section's checkbox: checked with every file staged, unchecked with
+/// none staged at all, else some.
+fn check_state(files: &[&WireChangedFile]) -> CheckState {
+    if files.iter().all(|file| file.staging == WireStaging::Staged) {
+        CheckState::Checked
+    } else if files
+        .iter()
+        .all(|file| file.staging == WireStaging::Unstaged)
+    {
+        CheckState::Unchecked
+    } else {
+        CheckState::Indeterminate
     }
 }
 
@@ -407,12 +597,18 @@ fn file_row(file: &WireChangedFile, depth: usize) -> FileRow {
         _ => None,
     };
     FileRow {
+        path: file.path.clone(),
         name,
         folder,
         depth,
         title,
         badge,
         lines,
+        checked: match file.staging {
+            WireStaging::Unstaged => CheckState::Unchecked,
+            WireStaging::Staged => CheckState::Checked,
+            WireStaging::Partial => CheckState::Indeterminate,
+        },
     }
 }
 
@@ -427,6 +623,7 @@ pub fn fixture_status() -> WireGitStatus {
         kind,
         added: lines.map(|(added, _)| added),
         removed: lines.map(|(_, removed)| removed),
+        staging: WireStaging::Unstaged,
     };
     WireGitStatus::Repository(WireRepoStatus {
         branch: Some("oneiric/thread-12".into()),
@@ -469,6 +666,7 @@ pub fn fixture_status() -> WireGitStatus {
         last_commit: Some(oneiric_protocol::git::WireCommit {
             sha: "9f3c2d1".into(),
             subject: "Add tests for 429 and Retry-After".into(),
+            has_parent: true,
         }),
     })
 }
@@ -525,30 +723,36 @@ mod tests {
         assert_eq!(
             rows[0],
             ChangeRow::Section {
-                title: "Tracked",
-                count: 4
+                section: Section::Tracked,
+                count: 4,
+                checked: CheckState::Unchecked,
+                collapsed: false,
             }
         );
         assert_eq!(
             rows[1],
             ChangeRow::File(FileRow {
+                path: "assets/logo.png".into(),
                 name: "logo.png".into(),
                 folder: "assets".into(),
                 depth: 0,
                 title: "Deleted: assets/logo.png".into(),
                 badge: Badge::Deleted,
                 lines: None,
+                checked: CheckState::Unchecked,
             })
         );
         assert_eq!(
             rows[2],
             ChangeRow::File(FileRow {
+                path: "package.json".into(),
                 name: "package.json".into(),
                 folder: String::new(),
                 depth: 0,
                 title: "Modified: package.json".into(),
                 badge: Badge::Modified,
                 lines: Some(("+1".into(), "−0".into())),
+                checked: CheckState::Unchecked,
             })
         );
         let ChangeRow::File(renamed) = &rows[3] else {
@@ -558,13 +762,14 @@ mod tests {
             renamed.title,
             "Renamed: src/server/limits.ts → src/server/middleware/limits.ts"
         );
-        assert_eq!(
+        assert!(matches!(
             rows[5],
             ChangeRow::Section {
-                title: "Untracked",
-                count: 2
+                section: Section::Untracked,
+                count: 2,
+                ..
             }
-        );
+        ));
         let ChangeRow::File(untracked) = &rows[6] else {
             panic!("{:?}", rows[6]);
         };
@@ -576,7 +781,9 @@ mod tests {
     fn outline(rows: &[ChangeRow]) -> Vec<String> {
         rows.iter()
             .map(|row| match row {
-                ChangeRow::Section { title, count } => format!("# {title} {count}"),
+                ChangeRow::Section { section, count, .. } => {
+                    format!("# {} {count}", section.title())
+                }
                 ChangeRow::Folder { name, depth } => format!("{}{name}/", "  ".repeat(*depth)),
                 ChangeRow::File(file) if file.folder.is_empty() => {
                     format!("{}{}", "  ".repeat(file.depth), file.name)
@@ -658,6 +865,129 @@ mod tests {
                 "    export.test.ts",
             ]
         );
+    }
+
+    /// The fixture with `staged` files staged in full and `partial` in
+    /// part.
+    fn staged(staged: &[&str], partial: &[&str]) -> ChangesModel {
+        let WireGitStatus::Repository(mut repo) = fixture_status() else {
+            unreachable!()
+        };
+        for file in &mut repo.files {
+            if staged.contains(&file.path.as_str()) {
+                file.staging = WireStaging::Staged;
+            } else if partial.contains(&file.path.as_str()) {
+                file.staging = WireStaging::Partial;
+            }
+        }
+        showing(WireGitStatus::Repository(repo))
+    }
+
+    fn section_check(model: &ChangesModel, wanted: Section) -> CheckState {
+        model
+            .rows()
+            .into_iter()
+            .find_map(|row| match row {
+                ChangeRow::Section {
+                    section, checked, ..
+                } if section == wanted => Some(checked),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    /// Zed's checkboxes: a section is checked when all its files are
+    /// staged, a dash when some are, and a click stages what is not.
+    #[test]
+    fn checkboxes_say_and_change_what_is_staged() {
+        let model = staged(&["package.json"], &["src/server/routes/export.ts"]);
+        assert_eq!(
+            section_check(&model, Section::Tracked),
+            CheckState::Indeterminate
+        );
+        assert_eq!(
+            section_check(&model, Section::Untracked),
+            CheckState::Unchecked
+        );
+        assert_eq!(
+            model.toggle_file("package.json"),
+            Some(Stage {
+                paths: vec!["package.json".into()],
+                staged: false
+            })
+        );
+        assert_eq!(
+            model.toggle_file("src/server/routes/export.ts"),
+            Some(Stage {
+                paths: vec!["src/server/routes/export.ts".into()],
+                staged: true
+            }),
+            "partly staged: stage the rest"
+        );
+        assert_eq!(
+            model.toggle_section(Section::Untracked),
+            Some(Stage {
+                paths: vec![
+                    "src/server/middleware/rateLimit.ts".into(),
+                    "src/server/routes/export.test.ts".into()
+                ],
+                staged: true
+            })
+        );
+        assert_eq!(model.stage_all().unwrap().0, STAGE_ALL_LABEL);
+
+        let all = staged(
+            &[
+                "assets/logo.png",
+                "package.json",
+                "src/server/middleware/limits.ts",
+                "src/server/routes/export.ts",
+                "src/server/middleware/rateLimit.ts",
+                "src/server/routes/export.test.ts",
+            ],
+            &[],
+        );
+        assert_eq!(section_check(&all, Section::Tracked), CheckState::Checked);
+        let (label, stage) = all.stage_all().unwrap();
+        assert_eq!(label, UNSTAGE_ALL_LABEL);
+        assert!(!stage.staged);
+        assert_eq!(stage.paths.len(), 6);
+    }
+
+    #[test]
+    fn the_header_sums_the_lines_and_offers_stage_and_unstage_all() {
+        let model = staged(&["package.json"], &["src/server/routes/export.ts"]);
+        assert_eq!(model.diff_stat(), Some(("+89".into(), "−5".into())));
+        let [(stage_label, stage), (unstage_label, unstage)] = model.stage_menu();
+        assert_eq!(stage_label, STAGE_ALL_LABEL);
+        assert_eq!(stage.unwrap().paths.len(), 5, "all but the staged one");
+        assert_eq!(unstage_label, UNSTAGE_ALL_LABEL);
+        assert_eq!(
+            unstage.unwrap().paths,
+            ["package.json", "src/server/routes/export.ts"]
+        );
+        let [_, (_, nothing)] = showing(fixture_status()).stage_menu();
+        assert_eq!(nothing, None, "nothing staged to unstage");
+    }
+
+    #[test]
+    fn a_folded_section_keeps_its_title_and_hides_its_files() {
+        let mut model = showing(fixture_status());
+        model.toggle_collapsed(Section::Tracked);
+        assert_eq!(
+            outline(&model.rows()),
+            [
+                "# Tracked 4",
+                "# Untracked 2",
+                "rateLimit.ts src/server/middleware",
+                "export.test.ts src/server/routes",
+            ]
+        );
+        model.show(Some(ThreadId::new(99)));
+        model.set(ThreadId::new(99), fixture_status());
+        assert_eq!(model.rows().len(), 4, "still folded for another thread");
+        model.toggle_collapsed(Section::Tracked);
+        assert_eq!(model.rows().len(), 8);
     }
 
     #[test]

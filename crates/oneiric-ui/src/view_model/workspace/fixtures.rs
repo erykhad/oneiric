@@ -1427,9 +1427,28 @@ impl WorkspaceModel {
                         },
                         added: Some(n % 40 + 1),
                         removed: Some(n % 7),
+                        staging: oneiric_protocol::git::WireStaging::Unstaged,
                     })
                     .collect();
                 repo.omitted = 25;
+                WireGitStatus::Repository(repo)
+            }
+            "changes-list" => {
+                // Two files staged and one in part, as Zed draws checks.
+                let WireGitStatus::Repository(mut repo) = fixture_status() else {
+                    return None;
+                };
+                for file in &mut repo.files {
+                    file.staging = match file.path.as_str() {
+                        "package.json" | "src/server/middleware/rateLimit.ts" => {
+                            oneiric_protocol::git::WireStaging::Staged
+                        }
+                        "src/server/routes/export.ts" => {
+                            oneiric_protocol::git::WireStaging::Partial
+                        }
+                        _ => oneiric_protocol::git::WireStaging::Unstaged,
+                    };
+                }
                 WireGitStatus::Repository(repo)
             }
             _ => fixture_status(),

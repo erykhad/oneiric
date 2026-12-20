@@ -133,9 +133,13 @@ pub enum WorkspaceEvent {
     /// `before`: the conversation is scrolled to its earliest row. It
     /// arrives through [`WorkspaceView::transcript_page`].
     ReadTranscript { thread_id: ThreadId, before: u64 },
-    /// Ask the daemon to read the followed thread's git status again. It
-    /// arrives through [`WorkspaceView::git_status`].
-    RefreshGitStatus,
+    /// Stage (or, with `staged` false, unstage) `paths` in `thread_id`'s
+    /// working folder (a checkbox or Stage All); its status follows.
+    StageFiles {
+        thread_id: ThreadId,
+        paths: Vec<String>,
+        staged: bool,
+    },
     /// Ask the daemon to draft a commit message for `thread_id`'s changes,
     /// for the commit message editor. It arrives through
     /// [`WorkspaceView::commit_draft`].

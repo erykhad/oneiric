@@ -63,20 +63,28 @@ pub struct WireCommit {
     pub sha: String,
     /// Its first line.
     pub subject: String,
+    /// Whether it has a parent, so it can be undone. Left out while not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_parent: bool,
 }
 
 /// What the git button runs in a thread's working folder (ADR 0017).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WireGitAction {
-    /// Commit every change (new files too, ignored ones not).
+    /// Commit what is staged, or every tracked change when nothing is
+    /// (a new file only once staged).
     Commit,
-    /// Commit every change, then push the branch.
+    /// Commit as `commit` does, then push the branch.
     CommitAndPush,
     /// Push the branch, setting its upstream on the first push.
     Push,
     /// Fast-forward the branch to its upstream.
     Pull,
+    /// Fetch from the branch's remote.
+    Fetch,
+    /// Undo the last commit, keeping its changes.
+    Uncommit,
 }
 
 /// A step of a git action that is done.
@@ -91,6 +99,10 @@ pub enum WireGitStep {
     Pushed { remote: String, branch: String },
     /// The branch was fast-forwarded by `commits` commits.
     Pulled { commits: u64 },
+    /// The remote was fetched.
+    Fetched { remote: String },
+    /// A commit was undone: its abbreviated hash and its subject.
+    Uncommitted { sha: String, subject: String },
 }
 
 /// How a git action stands.
@@ -148,6 +160,28 @@ pub struct WireChangedFile {
     /// Lines it removes against the last commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removed: Option<u32>,
+    /// How much of its change is staged; left out while none is.
+    #[serde(default, skip_serializing_if = "WireStaging::is_unstaged")]
+    pub staging: WireStaging,
+}
+
+/// How much of a file's change is staged (in git's index), to be
+/// committed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireStaging {
+    /// None of it (an untracked file too).
+    #[default]
+    Unstaged,
+    Staged,
+    /// Some of it: the index and the working tree both differ.
+    Partial,
+}
+
+impl WireStaging {
+    fn is_unstaged(&self) -> bool {
+        *self == Self::Unstaged
+    }
 }
 
 /// How a file differs from the last commit.

@@ -13,6 +13,8 @@ pub struct Commit {
     pub sha: String,
     /// Its first line.
     pub subject: String,
+    /// Whether it has a parent commit (it is not the first).
+    pub has_parent: bool,
 }
 
 /// Where a branch was pushed.
@@ -29,28 +31,67 @@ impl Git {
         self.run(dir, ["switch", "-c", branch]).map(drop)
     }
 
-    /// Stage every change in `dir`'s working tree, new files included and
-    /// ignored ones left out (`git add -A`), and commit it with `message`.
-    /// The user's hooks run as for any commit. Nothing to commit is an
-    /// error.
-    pub fn commit_all(&self, dir: &Path, message: &str) -> Result<Commit, GitError> {
-        self.run(dir, ["add", "-A"])?;
-        // `--quiet` exits 1 when something is staged, 0 when nothing is.
-        if self.run(dir, ["diff", "--cached", "--quiet"]).is_ok() {
+    /// Commit what is staged in `dir`'s repository with `message`, or,
+    /// with nothing staged, every change to a tracked file (Zed's "Commit
+    /// Tracked": `git add -u`, new files left out). The user's hooks run
+    /// as for any commit. Nothing to commit is an error.
+    pub fn commit(&self, dir: &Path, message: &str) -> Result<Commit, GitError> {
+        if !self.has_staged(dir) {
+            self.run(dir, ["add", "-u", "--", ":/"])?;
+        }
+        if !self.has_staged(dir) {
             return Err(GitError::Failed("There is nothing to commit.".into()));
         }
         self.run(dir, ["commit", "--quiet", "--cleanup=strip", "-m", message])?;
         self.head_commit(dir)
     }
 
+    /// Whether anything is staged (`--quiet` exits 1 when something is).
+    fn has_staged(&self, dir: &Path) -> bool {
+        self.run(dir, ["diff", "--cached", "--quiet"]).is_err()
+    }
+
+    /// Stage `paths` (relative to the repository's root, as the status
+    /// names them): their whole change, a deletion or a new file too.
+    pub fn stage(&self, dir: &Path, paths: &[String]) -> Result<(), GitError> {
+        let mut args = vec!["add".to_owned(), "-A".to_owned(), "--".to_owned()];
+        args.extend(paths.iter().map(|path| top_level(path)));
+        self.run(dir, args).map(drop)
+    }
+
+    /// Take `paths` out of the index, leaving their change in the working
+    /// tree (`git restore --staged`; before the first commit, `git rm
+    /// --cached`).
+    pub fn unstage(&self, dir: &Path, paths: &[String]) -> Result<(), GitError> {
+        let mut args: Vec<String> = if self.head(dir).is_ok() {
+            vec!["restore".into(), "--staged".into(), "--".into()]
+        } else {
+            vec![
+                "rm".into(),
+                "--cached".into(),
+                "-r".into(),
+                "--quiet".into(),
+                "--".into(),
+            ]
+        };
+        args.extend(paths.iter().map(|path| top_level(path)));
+        self.run(dir, args).map(drop)
+    }
+
     /// The commit checked out in `dir`: its abbreviated hash and subject.
     pub(crate) fn head_commit(&self, dir: &Path) -> Result<Commit, GitError> {
-        let out = self.run(dir, ["log", "-1", "--format=%h%x00%s"])?;
+        let out = self.run(dir, ["log", "-1", "--format=%h%x00%s%x00%p"])?;
         let out = String::from_utf8_lossy(&out);
-        let (sha, subject) = out.trim_end().split_once('\0').unwrap_or((out.trim(), ""));
+        let mut fields = out.trim_end_matches(['\r', '\n']).split('\0');
+        let sha = fields.next().unwrap_or_default().to_owned();
+        let subject = fields.next().unwrap_or_default().to_owned();
+        let has_parent = fields
+            .next()
+            .is_some_and(|parents| !parents.trim().is_empty());
         Ok(Commit {
-            sha: sha.to_owned(),
-            subject: subject.to_owned(),
+            sha,
+            subject,
+            has_parent,
         })
     }
 
@@ -86,6 +127,52 @@ impl Git {
         Ok(String::from_utf8_lossy(&out).trim().parse().unwrap_or(0))
     }
 
+    /// Fetch the checked-out branch's remote (else `origin`, or the only
+    /// remote), returning its name.
+    pub fn fetch(&self, dir: &Path) -> Result<String, GitError> {
+        let upstream_remote = self
+            .current_branch(dir)
+            .ok()
+            .and_then(|branch| {
+                self.run(dir, ["config", "--get", &format!("branch.{branch}.remote")])
+                    .ok()
+            })
+            .map(|out| String::from_utf8_lossy(&out).trim().to_owned())
+            .filter(|remote| !remote.is_empty());
+        let remote = match upstream_remote {
+            Some(remote) => remote,
+            None => self.default_remote(dir)?.ok_or_else(|| {
+                GitError::Failed("This repository has no remote to fetch from.".into())
+            })?,
+        };
+        self.run(dir, ["fetch", "--quiet", &remote])?;
+        Ok(remote)
+    }
+
+    /// Undo the last commit, keeping its changes, as Zed's Uncommit does:
+    /// `git reset --soft HEAD^` while the working tree has unstaged
+    /// changes (so they stay apart from the commit's, which stay staged),
+    /// else `git reset HEAD^`. Returns the commit undone. A first commit
+    /// cannot be undone.
+    pub fn uncommit(&self, dir: &Path) -> Result<Commit, GitError> {
+        let commit = self.head_commit(dir)?;
+        if self
+            .run(dir, ["rev-parse", "--verify", "--quiet", "HEAD^"])
+            .is_err()
+        {
+            return Err(GitError::Failed(
+                "The first commit has nothing before it to go back to.".into(),
+            ));
+        }
+        let unstaged = self.run(dir, ["diff", "--quiet"]).is_err();
+        if unstaged {
+            self.run(dir, ["reset", "--quiet", "--soft", "HEAD^"])?;
+        } else {
+            self.run(dir, ["reset", "--quiet", "HEAD^"])?;
+        }
+        Ok(commit)
+    }
+
     /// The checked-out branch's name; a detached HEAD is an error.
     fn current_branch(&self, dir: &Path) -> Result<String, GitError> {
         self.run(dir, ["symbolic-ref", "--quiet", "--short", "HEAD"])
@@ -117,6 +204,12 @@ impl Git {
             None
         })
     }
+}
+
+/// `path`, relative to the repository's root, as a pathspec that means
+/// just that path wherever git runs in the repository.
+fn top_level(path: &str) -> String {
+    format!(":(top,literal){path}")
 }
 
 #[cfg(test)]
@@ -161,26 +254,112 @@ mod tests {
     }
 
     #[test]
-    fn every_change_is_committed_with_the_message() {
+    fn with_nothing_staged_every_tracked_change_is_committed() {
         let (dir, git) = repo_with_origin();
         let work = dir.path().join("work");
         fs::write(work.join("README.md"), "changed").unwrap();
         fs::write(work.join("new.txt"), "new").unwrap();
         let commit = git
-            .commit_all(&work, "Change the readme\n\nAnd add a file.")
+            .commit(&work, "Change the readme\n\nAnd say why.")
             .unwrap();
         assert_eq!(commit.subject, "Change the readme");
         assert!(commit.sha.len() >= 7, "{}", commit.sha);
         let status = git.run(&work, ["status", "--porcelain"]).unwrap();
-        assert!(status.is_empty(), "everything was committed");
+        assert_eq!(
+            String::from_utf8(status).unwrap(),
+            "?? new.txt\n",
+            "a new file waits to be staged"
+        );
         let body = git.run(&work, ["log", "-1", "--format=%b"]).unwrap();
-        assert_eq!(String::from_utf8(body).unwrap().trim(), "And add a file.");
+        assert_eq!(String::from_utf8(body).unwrap().trim(), "And say why.");
+    }
+
+    #[test]
+    fn what_is_staged_is_committed_and_nothing_else() {
+        let (dir, git) = repo_with_origin();
+        let work = dir.path().join("work");
+        fs::create_dir(work.join("sub")).unwrap();
+        fs::write(work.join("README.md"), "changed").unwrap();
+        fs::write(work.join("sub").join("new.txt"), "new").unwrap();
+        // Run from a folder inside the repository: paths are the root's.
+        git.stage(&work.join("sub"), &["sub/new.txt".into()])
+            .unwrap();
+        git.commit(&work, "Add the new file").unwrap();
+        let status = git.run(&work, ["status", "--porcelain"]).unwrap();
+        assert_eq!(String::from_utf8(status).unwrap(), " M README.md\n");
+    }
+
+    #[test]
+    fn unstaging_keeps_the_change_in_the_working_tree() {
+        let (dir, git) = repo_with_origin();
+        let work = dir.path().join("work");
+        fs::write(work.join("README.md"), "changed").unwrap();
+        git.stage(&work, &["README.md".into()]).unwrap();
+        git.unstage(&work, &["README.md".into()]).unwrap();
+        let status = git.run(&work, ["status", "--porcelain"]).unwrap();
+        assert_eq!(String::from_utf8(status).unwrap(), " M README.md\n");
+
+        let empty = tempfile::tempdir().unwrap();
+        init(empty.path(), &git);
+        fs::write(empty.path().join("a"), "a").unwrap();
+        git.stage(empty.path(), &["a".into()]).unwrap();
+        git.unstage(empty.path(), &["a".into()]).unwrap();
+        let status = git.run(empty.path(), ["status", "--porcelain"]).unwrap();
+        assert_eq!(
+            String::from_utf8(status).unwrap(),
+            "?? a\n",
+            "before the first commit"
+        );
+    }
+
+    #[test]
+    fn uncommit_undoes_the_last_commit_and_keeps_its_change() {
+        let (dir, git) = repo_with_origin();
+        let work = dir.path().join("work");
+        fs::write(work.join("README.md"), "changed").unwrap();
+        git.commit(&work, "Change the readme").unwrap();
+        let undone = git.uncommit(&work).unwrap();
+        assert_eq!(undone.subject, "Change the readme");
+        assert_eq!(log(&git, &work, "-1").trim(), "first");
+        let status = git.run(&work, ["status", "--porcelain"]).unwrap();
+        assert_eq!(String::from_utf8(status).unwrap(), " M README.md\n");
+
+        // With unstaged changes, the commit's stay staged, apart.
+        git.commit(&work, "Again").unwrap();
+        fs::write(work.join("other.txt"), "x").unwrap();
+        git.stage(&work, &["other.txt".into()]).unwrap();
+        git.commit(&work, "Add other").unwrap();
+        fs::write(work.join("README.md"), "changed again").unwrap();
+        git.uncommit(&work).unwrap();
+        let status = git.run(&work, ["status", "--porcelain"]).unwrap();
+        assert_eq!(
+            String::from_utf8(status).unwrap(),
+            " M README.md\nA  other.txt\n"
+        );
+    }
+
+    #[test]
+    fn the_first_commit_cannot_be_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::find().unwrap();
+        init(dir.path(), &git);
+        fs::write(dir.path().join("a"), "a").unwrap();
+        git.stage(dir.path(), &["a".into()]).unwrap();
+        let first = git.commit(dir.path(), "first").unwrap();
+        assert!(!first.has_parent);
+        assert!(git.uncommit(dir.path()).is_err());
+    }
+
+    #[test]
+    fn fetch_reads_the_remote() {
+        let (dir, git) = repo_with_origin();
+        assert_eq!(git.fetch(&dir.path().join("work")).unwrap(), "origin");
     }
 
     #[test]
     fn nothing_to_commit_is_refused() {
         let (dir, git) = repo_with_origin();
-        let err = git.commit_all(&dir.path().join("work"), "x").unwrap_err();
+        let err = git.commit(&dir.path().join("work"), "x").unwrap_err();
         assert_eq!(err.to_string(), "There is nothing to commit.");
     }
 
@@ -196,7 +375,7 @@ mod tests {
             fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
         }
         fs::write(work.join("README.md"), "changed").unwrap();
-        let err = git.commit_all(&work, "x").unwrap_err();
+        let err = git.commit(&work, "x").unwrap_err();
         assert!(err.to_string().contains("lint failed"), "{err}");
     }
 
@@ -206,7 +385,7 @@ mod tests {
         let work = dir.path().join("work");
         git.create_branch(&work, "oneiric/thread-2").unwrap();
         fs::write(work.join("README.md"), "changed").unwrap();
-        git.commit_all(&work, "On the branch").unwrap();
+        git.commit(&work, "On the branch").unwrap();
         assert_eq!(
             git.push(&work).unwrap(),
             Pushed {
@@ -221,7 +400,7 @@ mod tests {
         );
         // Its upstream is set: the next push goes there too.
         fs::write(work.join("README.md"), "again").unwrap();
-        git.commit_all(&work, "Again").unwrap();
+        git.commit(&work, "Again").unwrap();
         git.push(&work).unwrap();
         assert_eq!(
             log(&git, &origin, "oneiric/thread-2").lines().next(),
@@ -235,7 +414,8 @@ mod tests {
         let git = Git::find().unwrap();
         init(dir.path(), &git);
         fs::write(dir.path().join("a"), "a").unwrap();
-        git.commit_all(dir.path(), "first").unwrap();
+        git.stage(dir.path(), &["a".into()]).unwrap();
+        git.commit(dir.path(), "first").unwrap();
         let err = git.push(dir.path()).unwrap_err();
         assert_eq!(err.to_string(), "This repository has no remote to push to.");
     }

@@ -8,14 +8,21 @@ use crate::Timestamp;
 /// What the user asked git to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitAction {
-    /// Commit every change (`git add -A`, then `git commit`).
+    /// Commit what is staged, or every tracked change when nothing is
+    /// (`git add -u`, then `git commit`).
     Commit,
-    /// Commit every change, then push the branch.
+    /// Commit as [`GitAction::Commit`] does, then push the branch.
     CommitAndPush,
     /// Push the branch, setting its upstream if it has none.
     Push,
     /// Fast-forward the branch to its upstream.
     Pull,
+    /// Fetch from the branch's remote (`git fetch`), so ahead and behind
+    /// are known.
+    Fetch,
+    /// Undo the last commit, keeping its changes (Zed's Uncommit: `git
+    /// reset HEAD^`, or `--soft` while there are unstaged changes).
+    Uncommit,
 }
 
 impl GitAction {
@@ -37,6 +44,10 @@ pub enum GitStep {
     Pushed { remote: String, branch: String },
     /// The branch was fast-forwarded by `commits` commits.
     Pulled { commits: u64 },
+    /// The remote `remote` was fetched.
+    Fetched { remote: String },
+    /// Commit `sha` (abbreviated), with subject `subject`, was undone.
+    Uncommitted { sha: String, subject: String },
 }
 
 /// How a git action stands.

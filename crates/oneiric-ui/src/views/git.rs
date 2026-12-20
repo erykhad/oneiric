@@ -29,21 +29,24 @@ use crate::components::{IconButton, MenuTrigger, SplitButton, TriggerFace};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{ActiveColors as _, Color, IconSize, StyledTypography as _, TextSize};
 use crate::view_model::Tone;
-use crate::view_model::git_bar::{CommitButton, GitChoice, SyncArrow, SyncIcon};
+use crate::view_model::git_bar::{CommitButton, GitChoice, RemoteIcon, SyncArrow};
 use crate::view_model::{GitClick, GuardAnswer};
 
 const GIT_BRANCH_ICON: &str = "icons/git-branch.svg";
-const LOADER_ICON: &str = "icons/loader-circle.svg";
+const SPARKLES_ICON: &str = "icons/sparkles.svg";
 const ARROW_UP_ICON: &str = "icons/arrow-up.svg";
 const ARROW_DOWN_ICON: &str = "icons/arrow-down.svg";
-const SPARKLES_ICON: &str = "icons/sparkles.svg";
+const FETCH_ICON: &str = "icons/refresh-cw.svg";
+const LOADER_ICON: &str = "icons/loader-circle.svg";
+const UNDO_ICON: &str = "icons/undo-2.svg";
+const REMOTE_MENU_LABEL: &str = "More remote actions";
+const UNCOMMIT_LABEL: &str = "Uncommit";
 const MAXIMIZE_ICON: &str = "icons/maximize-2.svg";
 const MINIMIZE_ICON: &str = "icons/minimize-2.svg";
 /// The commit editor: six lines of 12px code type, Zed's panel editor's
 /// (`MAX_PANEL_EDITOR_LINES`), and the field's own padding.
 const FIELD_HEIGHT: Pixels = px(6. * 18. + 8.);
 const DIALOG_WIDTH: Pixels = px(420.);
-const SYNC_MENU_LABEL: &str = "More sync actions";
 const COMMIT_MENU_LABEL: &str = "More commit actions";
 const COMMIT_PLACEHOLDER: &str = "Enter commit message";
 const DRAFTING_PLACEHOLDER: &str = "Drafting a message…";
@@ -89,38 +92,6 @@ impl WorkspaceView {
         let bar = self.model.git_bar()?;
         let colors = cx.colors().clone();
 
-        let sync = bar.sync.clone();
-        let counts = sync
-            .counts
-            .iter()
-            .map(|(arrow, count)| (arrow_icon(*arrow), count.to_string().into()))
-            .collect();
-        let mut sync_button = SplitButton::new(
-            Tag::new(selector::GIT_SYNC, Role::Button, sync.label.clone()),
-            self.git_menu(
-                selector::GIT_SYNC_MENU,
-                SYNC_MENU_LABEL,
-                bar.sync_menu.clone(),
-                cx,
-            ),
-        )
-        .counts(counts)
-        .disabled(sync.next.is_none());
-        if let Some(icon) = sync.icon {
-            sync_button = sync_button.icon(Icon::empty().path(match icon {
-                SyncIcon::Publish => ARROW_UP_ICON,
-                SyncIcon::Busy => LOADER_ICON,
-            }));
-        }
-        if let Some(busy) = bar.busy.clone() {
-            sync_button = sync_button.tooltip(busy);
-        }
-        let next = sync.next;
-        let sync_button = sync_button.on_click(cx.listener(move |this, _, window, cx| {
-            if let Some(choice) = next {
-                this.click_git(choice, window, cx);
-            }
-        }));
         let branch = div()
             .id("git-branch")
             .min_w_0()
@@ -132,8 +103,49 @@ impl WorkspaceView {
                 .into_any_element(),
             None => branch.into_any_element(),
         };
-        // Zed's `PanelRepoFooter`: px_2, py_1p5, the branch at 12px after
-        // its icon, the remote button at the end.
+        let remote = bar.remote.clone().map(|button| {
+            let counts = button
+                .counts
+                .iter()
+                .map(|(arrow, count)| {
+                    let path = match arrow {
+                        SyncArrow::Up => ARROW_UP_ICON,
+                        SyncArrow::Down => ARROW_DOWN_ICON,
+                    };
+                    (Icon::empty().path(path), count.to_string().into())
+                })
+                .collect();
+            let mut split = SplitButton::new(
+                Tag::new(selector::GIT_REMOTE, Role::Button, button.label.clone()),
+                self.git_menu(
+                    selector::GIT_REMOTE_MENU,
+                    REMOTE_MENU_LABEL,
+                    bar.remote_menu.clone(),
+                    cx,
+                ),
+            )
+            .counts(counts)
+            .disabled(button.next.is_none());
+            if let Some(icon) = button.icon {
+                split = split.icon(Icon::empty().path(match icon {
+                    RemoteIcon::Fetch => FETCH_ICON,
+                    RemoteIcon::Publish => ARROW_UP_ICON,
+                    RemoteIcon::Busy => LOADER_ICON,
+                }));
+            }
+            if let Some(busy) = bar.busy.clone() {
+                split = split.tooltip(busy);
+            }
+            let next = button.next;
+            split.on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(choice) = next {
+                    this.click_git(choice, window, cx);
+                }
+            }))
+        });
+        // Zed's `PanelRepoFooter`: px_2, py_1p5, the branch at 12px a pixel
+        // or two after its icon (dimmed, as with one repository), the
+        // remote button at the end.
         let branch_row = div()
             .flex_none()
             .flex()
@@ -142,8 +154,6 @@ impl WorkspaceView {
             .gap_1()
             .px_2()
             .py_1p5()
-            .border_t_1()
-            .border_color(colors.border)
             .typography(TextSize::Meta, cx)
             .text_color(colors.text)
             .child(
@@ -151,49 +161,40 @@ impl WorkspaceView {
                     .flex_1()
                     .min_w_0()
                     .flex()
+                    .h(px(16.))
                     .items_center()
-                    .gap_1()
+                    .gap_0p5()
                     .child(
                         svg()
                             .flex_none()
                             .path(GIT_BRANCH_ICON)
                             .size(IconSize::Small.px())
-                            .text_color(colors.color(Color::Muted)),
+                            .text_color(colors.color(Color::Disabled)),
                     )
                     .child(branch),
             )
-            .child(sync_button);
+            .children(remote);
 
-        let commit_box = self.render_commit_box(&bar.commit, bar.commit_menu.clone(), cx);
-        let lines = bar.progress.iter().map(|line| {
-            div()
-                .px_2()
-                .pb_1()
-                .truncate()
-                .typography(TextSize::Meta, cx)
-                .text_color(colors.color(Color::Muted))
-                .child(line.clone())
-        });
-        let failure = bar.failure.clone().map(|message| {
-            let first = message.lines().next().unwrap_or_default().to_owned();
-            div()
-                .id("git-failure")
-                .px_2()
-                .pb_1p5()
-                .truncate()
-                .typography(TextSize::Meta, cx)
-                .text_color(colors.color(Color::Tone(Tone::Error)))
-                .child(first)
-                .tooltip(move |window, cx| Tooltip::new(message.clone()).build(window, cx))
-                .tagged(Tag::new(selector::GIT_FAILURE, Role::Status, "Git failed"))
-        });
+        let commit_box = self.render_commit_box(&bar.commit, bar.menu.clone(), cx);
         // Zed's previous commit row: p_1p5, its subject at 12px in px_1.
         let last_commit = bar.last_commit.clone().map(|commit| {
             let sha = commit.sha.clone();
+            let uncommit = commit.undo.map(|can| {
+                IconButton::new(
+                    Tag::new(selector::UNCOMMIT, Role::Button, UNCOMMIT_LABEL),
+                    Icon::empty().path(UNDO_ICON),
+                )
+                .disabled(!can)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.click_git(GitChoice::Uncommit, window, cx);
+                }))
+            });
             div()
                 .flex_none()
                 .flex()
                 .items_center()
+                .justify_between()
+                .gap_1p5()
                 .p_1p5()
                 .border_t_1()
                 .border_color(colors.border)
@@ -209,6 +210,7 @@ impl WorkspaceView {
                         .child(commit.subject.clone())
                         .tooltip(move |window, cx| Tooltip::new(sha.clone()).build(window, cx)),
                 )
+                .children(uncommit)
                 .tagged(Tag::new(
                     selector::LAST_COMMIT,
                     Role::Status,
@@ -221,8 +223,6 @@ impl WorkspaceView {
             .flex()
             .flex_col()
             .child(branch_row)
-            .children(lines)
-            .children(failure)
             .child(commit_box)
             .children(last_commit);
         // Expanded, the editor shares the tab with the files, as Zed's
@@ -346,15 +346,13 @@ impl WorkspaceView {
             .child(editor)
             .children(problem)
             .child(
-                // Zed's commit footer: p_1p5 over a border_variant line.
+                // Zed's commit footer: p_1p5.
                 div()
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_between()
                     .p_1p5()
-                    .border_t_1()
-                    .border_color(colors.border_variant)
                     .child(generate)
                     .child(commit_button),
             )
@@ -518,12 +516,4 @@ impl WorkspaceView {
         }
         cx.notify();
     }
-}
-
-/// The arrow before a sync count.
-fn arrow_icon(arrow: SyncArrow) -> Icon {
-    Icon::empty().path(match arrow {
-        SyncArrow::Up => ARROW_UP_ICON,
-        SyncArrow::Down => ARROW_DOWN_ICON,
-    })
 }

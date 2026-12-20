@@ -93,11 +93,11 @@ pub mod selector {
     pub const ACCOUNT_BUTTON: &str = "account-button";
     /// The wait notice's button that opens the thread's auto-resume menu.
     pub const AUTO_RESUME_BUTTON: &str = "auto-resume-button";
-    /// The Changes tab's branch row: its Push or Pull button, that
-    /// button's menu, and why the last git action stopped.
-    pub const GIT_SYNC: &str = "git-sync";
-    pub const GIT_SYNC_MENU: &str = "git-sync-menu";
-    pub const GIT_FAILURE: &str = "git-failure";
+    /// The branch row's remote button (Fetch, Push, Pull) and its menu,
+    /// and the last commit's Uncommit.
+    pub const GIT_REMOTE: &str = "git-remote";
+    pub const GIT_REMOTE_MENU: &str = "git-remote-menu";
+    pub const UNCOMMIT: &str = "uncommit";
     /// The commit box's Commit button and its menu.
     pub const GIT_COMMIT: &str = "git-commit";
     pub const GIT_COMMIT_MENU: &str = "git-commit-menu";
@@ -226,16 +226,34 @@ pub mod selector {
     pub const SUBAGENT_BACK: &str = "subagent-back";
     pub const SUBAGENT_CONVERSATION: &str = "subagent-conversation";
 
-    /// The Changes tab's list of files, a virtualized list, and its
-    /// refresh button.
+    /// The Changes tab's list of files, a virtualized list.
     pub const CHANGES: &str = "changes";
-    pub const CHANGES_REFRESH: &str = "changes-refresh";
-    /// The Changes header's view options menu (Zed's).
+    /// The Changes header's view options menu (Zed's), and its Stage All
+    /// (or Unstage All).
     pub const VIEW_OPTIONS: &str = "view-options";
+    pub const STAGE_ALL: &str = "stage-all";
+    pub const STAGE_ALL_MENU: &str = "stage-all-menu";
+    /// The Changes header's mode menu ("Uncommitted").
+    pub const CHANGES_MODE: &str = "changes-mode";
 
     /// A file's row in the Changes tab, by its index in the list.
     pub fn change_file(index: usize) -> String {
         format!("change-file-{index}")
+    }
+
+    /// The checkbox of the file in row `index` of the Changes list.
+    pub fn change_file_checkbox(index: usize) -> String {
+        format!("change-file-checkbox-{index}")
+    }
+
+    /// The header of the Changes list's section `title` ("Tracked"), and
+    /// its checkbox.
+    pub fn change_section(title: &str) -> String {
+        format!("change-section-{}", title.to_lowercase())
+    }
+
+    pub fn change_section_checkbox(title: &str) -> String {
+        format!("change-section-checkbox-{}", title.to_lowercase())
     }
 
     /// A task's row in the subagents pane, by its id.

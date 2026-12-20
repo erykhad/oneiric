@@ -48,7 +48,7 @@ pub use approval::{
     PermissionMode, Question, QuestionOption, RequestKind,
 };
 pub use command::Command;
-pub use decide::{DecideContext, DecideError, Decision, RESUME_WITHIN_MS, decide};
+pub use decide::{DecideContext, DecideError, Decision, RESUME_WITHIN_MS, decide, git_folder};
 pub use effect::Effect;
 pub use event::{Event, Subject};
 pub use git::{GitAction, GitRun, GitRunState, GitStep, thread_branch};

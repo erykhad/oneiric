@@ -163,9 +163,13 @@ enum Submission {
     Setting(SubmissionId, SettingWrite),
     /// Check the providers again; nothing replies but their statuses.
     CheckProviders,
-    /// Read the followed thread's git status again; nothing replies but
-    /// the status.
-    RefreshGitStatus,
+    /// Stage or unstage these paths of this thread's folder; nothing
+    /// replies but the status.
+    StageFiles {
+        thread_id: ThreadId,
+        paths: Vec<String>,
+        staged: bool,
+    },
     /// Follow this thread's transcript (or none); kept across reconnects.
     Follow(Option<ThreadId>),
     /// Follow this subagent (thread and task), or none; kept across
@@ -198,7 +202,7 @@ impl Submission {
             Submission::Setting(id, _) => Some(Origin::Setting(*id)),
             Submission::DraftCommitMessage(thread_id) => Some(Origin::Draft(*thread_id)),
             Submission::CheckProviders
-            | Submission::RefreshGitStatus
+            | Submission::StageFiles { .. }
             | Submission::Follow(_)
             | Submission::FollowSubagent(_)
             | Submission::ReadTranscript { .. } => None,
@@ -256,10 +260,14 @@ impl CommandSender {
         self.submit(Submission::CheckProviders)
     }
 
-    /// Ask the daemon to read the followed thread's git status again; it
+    /// Stage (or unstage) `paths` in `thread_id`'s folder; its status
     /// arrives as [`Update::GitStatus`]. Dropped while not connected.
-    pub fn refresh_git_status(&self) {
-        let _ = self.submit(Submission::RefreshGitStatus);
+    pub fn stage_files(&self, thread_id: ThreadId, paths: Vec<String>, staged: bool) {
+        let _ = self.submit(Submission::StageFiles {
+            thread_id,
+            paths,
+            staged,
+        });
     }
 
     /// Follow `thread_id`'s transcript (`None`: stop): its pages and
@@ -565,7 +573,11 @@ async fn serve(
                         }
                     }
                     Submission::CheckProviders => client.check_providers().await,
-                    Submission::RefreshGitStatus => client.refresh_git_status().await,
+                    Submission::StageFiles {
+                        thread_id,
+                        paths,
+                        staged,
+                    } => client.stage_files(thread_id, paths, staged).await,
                 };
                 if let Err(err) = sent {
                     // The frame may have gone out before the send failed:

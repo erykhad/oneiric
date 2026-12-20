@@ -1808,6 +1808,24 @@ mod tests {
                 r#"{"type":"git_action_started","thread_id":3,"turn":2,"action":"commit_and_push","started_at":1700000000000}"#,
             ),
             (
+                Event::GitActionStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    action: GitAction::Uncommit,
+                    started_at: Timestamp::from_millis(1_700_000_000_000),
+                },
+                r#"{"type":"git_action_started","thread_id":3,"turn":2,"action":"uncommit","started_at":1700000000000}"#,
+            ),
+            (
+                Event::GitActionStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    action: GitAction::Fetch,
+                    started_at: Timestamp::from_millis(1_700_000_000_000),
+                },
+                r#"{"type":"git_action_started","thread_id":3,"turn":2,"action":"fetch","started_at":1700000000000}"#,
+            ),
+            (
                 Event::GitStepDone {
                     thread_id: ThreadId::new(3),
                     turn: 2,
@@ -1846,6 +1864,27 @@ mod tests {
                     step: GitStep::Pulled { commits: 4 },
                 },
                 r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"pulled","commits":4}}"#,
+            ),
+            (
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    step: GitStep::Fetched {
+                        remote: "origin".into(),
+                    },
+                },
+                r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"fetched","remote":"origin"}}"#,
+            ),
+            (
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    step: GitStep::Uncommitted {
+                        sha: "e52aa13".into(),
+                        subject: "Add x".into(),
+                    },
+                },
+                r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"uncommitted","sha":"e52aa13","subject":"Add x"}}"#,
             ),
             (
                 Event::GitActionEnded {
@@ -1917,7 +1956,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 66);
+        assert_eq!(pinned().len(), 70);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as

@@ -69,8 +69,9 @@
 //! subagents and background commands), then each change to one
 //! ([`ServerMessage::TaskChanged`]), and the git status of its working
 //! folder ([`ServerMessage::GitStatus`]), again after each turn ends, when
-//! its worktree becomes ready, and when the client sends
-//! [`ClientMessage::RefreshGitStatus`]. A client that sends
+//! its worktree becomes ready, when the client sends
+//! [`ClientMessage::RefreshGitStatus`], and after
+//! [`ClientMessage::StageFiles`]. A client that sends
 //! [`ClientMessage::WatchSubagent`] gets that task's subagent's
 //! conversation ([`ServerMessage::SubagentTranscript`]), then each change
 //! to it ([`ServerMessage::SubagentChanged`]), until it watches another or
@@ -146,6 +147,17 @@ pub enum ClientMessage {
     /// send it (`git_status`), as after a turn. Nothing else replies;
     /// with no thread followed it does nothing.
     RefreshGitStatus,
+    /// Stage (`staged: true`) or unstage the files `paths` of thread
+    /// `thread_id`'s working folder (paths as the status names them), as
+    /// Zed's git panel's checkboxes do, then send its status
+    /// (`git_status`). Refused, with the status sent all the same, for a
+    /// thread whose folder git may not change now: in no repository,
+    /// archived, or while a turn or a git action runs (ADR 0017).
+    StageFiles {
+        thread_id: ThreadId,
+        paths: Vec<String>,
+        staged: bool,
+    },
     /// Send the page of thread `thread_id`'s turns that ends before
     /// `before` (a page's `earlier`).
     ReadTranscript { thread_id: ThreadId, before: u64 },
@@ -1521,6 +1533,7 @@ mod tests {
                         kind: WireChangeKind::Untracked,
                         added: Some(12),
                         removed: Some(0),
+                        staging: git::WireStaging::Staged,
                     },
                     WireChangedFile {
                         path: "logo.png".into(),
@@ -1528,6 +1541,7 @@ mod tests {
                         kind: WireChangeKind::Renamed,
                         added: None,
                         removed: None,
+                        staging: git::WireStaging::Unstaged,
                     },
                 ],
                 omitted: 0,
@@ -1536,10 +1550,11 @@ mod tests {
                 last_commit: Some(git::WireCommit {
                     sha: "e52aa13".into(),
                     subject: "Rate-limit /api/export".into(),
+                    has_parent: true,
                 }),
             }),
         };
-        let json = r#"{"type":"git_status","thread_id":3,"status":{"state":"repository","branch":"oneiric/thread-3","upstream":{"name":"origin/main","ahead":2,"behind":0},"files":[{"path":"src/new.rs","kind":"untracked","added":12,"removed":0},{"path":"logo.png","from":"old.png","kind":"renamed"}],"last_commit":{"sha":"e52aa13","subject":"Rate-limit /api/export"}}}"#;
+        let json = r#"{"type":"git_status","thread_id":3,"status":{"state":"repository","branch":"oneiric/thread-3","upstream":{"name":"origin/main","ahead":2,"behind":0},"files":[{"path":"src/new.rs","kind":"untracked","added":12,"removed":0,"staging":"staged"},{"path":"logo.png","from":"old.png","kind":"renamed"}],"last_commit":{"sha":"e52aa13","subject":"Rate-limit /api/export","has_parent":true}}}"#;
         assert_eq!(serde_json::to_string(&status).unwrap(), json);
         assert_eq!(serde_json::from_str::<ServerMessage>(json).unwrap(), status);
         assert_eq!(
@@ -1549,6 +1564,15 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ClientMessage::RefreshGitStatus).unwrap(),
             r#"{"type":"refresh_git_status"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::StageFiles {
+                thread_id: ThreadId::new(3),
+                paths: vec!["src/new.rs".into()],
+                staged: true,
+            })
+            .unwrap(),
+            r#"{"type":"stage_files","thread_id":3,"paths":["src/new.rs"],"staged":true}"#
         );
     }
 }

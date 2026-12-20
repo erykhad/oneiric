@@ -101,7 +101,8 @@ pub enum Effect {
         branch: String,
     },
     /// Run git action `action` in `folder` (ADR 0017): move the changes to
-    /// the new branch `new_branch` first, if given; commit every change
+    /// the new branch `new_branch` first, if given; commit what is staged
+    /// (every tracked change when nothing is)
     /// with `message`, or one a small model drafts; push; or pull. The
     /// executor reports each step done with [`Command::RecordGitStep`]
     /// and the end with [`Command::EndGitAction`].

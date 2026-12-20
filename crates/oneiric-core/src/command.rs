@@ -48,7 +48,8 @@ pub enum Command {
         title: String,
     },
     /// Run `action` with git in the thread's working folder (ADR 0017):
-    /// committing every change, with `message` or one a small model
+    /// committing what is staged (every tracked change when nothing is),
+    /// with `message` or one a small model
     /// drafts, after moving the changes to a branch of the thread's own
     /// when `new_branch` (for a commit made from the default branch);
     /// pushing; or pulling. One at a time, and only while no turn runs;

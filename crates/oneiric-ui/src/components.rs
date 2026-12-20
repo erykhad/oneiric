@@ -63,6 +63,7 @@ use crate::theme::{
     ActiveColors as _, BarHeight, Color, ControlSize, HEADING_WEIGHT, IconSize, Radius, RowHeight,
     StyledTypography as _, TextSize,
 };
+use crate::view_model::changes::CheckState;
 use crate::view_model::{AgentKind, Tone};
 
 pub mod approval;
@@ -1754,6 +1755,97 @@ impl RenderOnce for ActionButton {
     }
 }
 
+/// Zed's checkbox (`ui::Checkbox`, filled): a 16px box with a 1px
+/// edge in a 20px square that takes the click, a check when checked and a
+/// dash when partly. A click on it does not reach the row under it.
+#[derive(IntoElement)]
+pub struct Checkbox {
+    tag: Tag,
+    state: CheckState,
+    disabled: bool,
+    on_click: Option<ClickHandler>,
+}
+
+/// The square a [`Checkbox`] takes, and its box.
+const CHECKBOX_AREA: Pixels = px(20.);
+const CHECKBOX_BOX: Pixels = px(16.);
+const CHECK_ICON: &str = "icons/check.svg";
+const DASH_ICON: &str = "icons/minus.svg";
+
+impl Checkbox {
+    pub fn new(tag: Tag, state: CheckState) -> Self {
+        Self {
+            tag,
+            state,
+            disabled: false,
+            on_click: None,
+        }
+    }
+
+    /// Dimmed, taking no clicks.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for Checkbox {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.colors();
+        let disabled = self.disabled;
+        let mark = match self.state {
+            CheckState::Checked => Some(CHECK_ICON),
+            CheckState::Indeterminate => Some(DASH_ICON),
+            CheckState::Unchecked => None,
+        };
+        let handler = self.on_click.filter(|_| !disabled);
+        div()
+            .id(ElementId::Name(self.tag.selector.clone()))
+            .flex_none()
+            .size(CHECKBOX_AREA)
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(!disabled, |area| area.cursor_pointer())
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                if let Some(handler) = &handler {
+                    handler(event, window, cx);
+                }
+            })
+            .child(
+                div()
+                    .size(CHECKBOX_BOX)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(2.))
+                    .border_1()
+                    .border_color(if disabled {
+                        colors.border_variant
+                    } else {
+                        colors.border_strong
+                    })
+                    .bg(colors.element_background)
+                    .text_color(if disabled {
+                        colors.color(Color::Disabled)
+                    } else {
+                        colors.text
+                    })
+                    .children(mark.map(|path| Icon::empty().path(path).size(IconSize::Small.px()))),
+            )
+            .tagged(self.tag)
+    }
+}
+
 /// Zed's split button, as its git panel draws Push and Commit: one filled,
 /// outlined 20px shape whose start (Zed's `ButtonSize::Compact`) runs the
 /// main step (counts with their arrows, or an icon, then a 12px label)
@@ -1794,15 +1886,15 @@ impl SplitButton {
         self
     }
 
-    /// Counts before the label, each after its icon ("↑2"), as Zed's
-    /// remote button shows commits ahead and behind.
-    pub fn counts(mut self, counts: Vec<(Icon, SharedString)>) -> Self {
-        self.counts = counts;
+    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
         self
     }
 
-    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
-        self.tooltip = Some(tooltip.into());
+    /// Counts before the label, each after its arrow ("↑2"), as Zed's
+    /// remote button shows commits ahead and behind.
+    pub fn counts(mut self, counts: Vec<(Icon, SharedString)>) -> Self {
+        self.counts = counts;
         self
     }
 

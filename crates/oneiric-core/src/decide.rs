@@ -852,18 +852,12 @@ fn git_running(thread: &Thread) -> bool {
     thread.git.as_ref().is_some_and(GitRun::running)
 }
 
-/// Run git action `action` in `thread_id`'s working folder (ADR 0017),
-/// which must be a repository's (its project's, or its ready worktree),
-/// while neither a turn nor another git action runs. Only a commit takes
-/// a message or moves the changes to the thread's own branch.
-fn run_git_action(
-    state: &State,
-    thread_id: ThreadId,
-    action: GitAction,
-    message: Option<&str>,
-    new_branch: bool,
-    ctx: DecideContext,
-) -> Result<Decision, DecideError> {
+/// The folder git may change for `thread_id` now (ADR 0017): its working
+/// folder, which must be a repository's (its project's, or its ready
+/// worktree), while it is not archived and neither a turn nor a git
+/// action runs. A git action and staging (which the daemon runs without
+/// a decision, as the index is observed, not recorded) both ask this.
+pub fn git_folder(state: &State, thread_id: ThreadId) -> Result<WorkingFolder, DecideError> {
     let thread = existing_thread(state, thread_id)?;
     if hidden(state, thread) {
         return Err(DecideError::Archived(thread_id));
@@ -889,6 +883,23 @@ fn run_git_action(
     if git_running(thread) {
         return Err(DecideError::GitActionRunning(thread_id));
     }
+    Ok(folder)
+}
+
+/// Run git action `action` in `thread_id`'s working folder (ADR 0017),
+/// which must be a repository's (its project's, or its ready worktree),
+/// while neither a turn nor another git action runs. Only a commit takes
+/// a message or moves the changes to the thread's own branch.
+fn run_git_action(
+    state: &State,
+    thread_id: ThreadId,
+    action: GitAction,
+    message: Option<&str>,
+    new_branch: bool,
+    ctx: DecideContext,
+) -> Result<Decision, DecideError> {
+    let folder = git_folder(state, thread_id)?;
+    let thread = existing_thread(state, thread_id)?;
     let message = message.filter(|_| action.commits());
     if message.is_some_and(|message| message.trim().is_empty()) {
         return Err(DecideError::EmptyMessage);

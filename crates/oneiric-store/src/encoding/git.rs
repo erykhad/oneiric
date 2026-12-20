@@ -12,6 +12,8 @@ pub(super) enum StoredGitAction {
     CommitAndPush,
     Push,
     Pull,
+    Fetch,
+    Uncommit,
 }
 
 impl From<GitAction> for StoredGitAction {
@@ -21,6 +23,8 @@ impl From<GitAction> for StoredGitAction {
             GitAction::CommitAndPush => Self::CommitAndPush,
             GitAction::Push => Self::Push,
             GitAction::Pull => Self::Pull,
+            GitAction::Fetch => Self::Fetch,
+            GitAction::Uncommit => Self::Uncommit,
         }
     }
 }
@@ -32,6 +36,8 @@ impl From<StoredGitAction> for GitAction {
             StoredGitAction::CommitAndPush => Self::CommitAndPush,
             StoredGitAction::Push => Self::Push,
             StoredGitAction::Pull => Self::Pull,
+            StoredGitAction::Fetch => Self::Fetch,
+            StoredGitAction::Uncommit => Self::Uncommit,
         }
     }
 }
@@ -43,6 +49,8 @@ pub(super) enum StoredGitStep {
     Committed { sha: String, subject: String },
     Pushed { remote: String, branch: String },
     Pulled { commits: u64 },
+    Fetched { remote: String },
+    Uncommitted { sha: String, subject: String },
 }
 
 impl From<&GitStep> for StoredGitStep {
@@ -60,6 +68,13 @@ impl From<&GitStep> for StoredGitStep {
                 branch: branch.clone(),
             },
             GitStep::Pulled { commits } => Self::Pulled { commits: *commits },
+            GitStep::Fetched { remote } => Self::Fetched {
+                remote: remote.clone(),
+            },
+            GitStep::Uncommitted { sha, subject } => Self::Uncommitted {
+                sha: sha.clone(),
+                subject: subject.clone(),
+            },
         }
     }
 }
@@ -71,6 +86,8 @@ impl From<StoredGitStep> for GitStep {
             StoredGitStep::Committed { sha, subject } => Self::Committed { sha, subject },
             StoredGitStep::Pushed { remote, branch } => Self::Pushed { remote, branch },
             StoredGitStep::Pulled { commits } => Self::Pulled { commits },
+            StoredGitStep::Fetched { remote } => Self::Fetched { remote },
+            StoredGitStep::Uncommitted { sha, subject } => Self::Uncommitted { sha, subject },
         }
     }
 }
