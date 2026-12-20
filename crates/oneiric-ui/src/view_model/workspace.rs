@@ -561,13 +561,15 @@ impl WorkspaceModel {
         &mut self.changes
     }
 
-    /// What the History tab shows: the commits on the selected thread's
-    /// branch that are not on its base (ADR 0018), or why there are none.
+    /// What the History tab shows: the commits the selected thread's
+    /// `HEAD` reaches, local apart from remote (ADR 0018), or why there
+    /// are none.
     pub fn commits_body(&self) -> commits::CommitsBody {
         commits::body(self.changes.status())
     }
 
-    /// The History tab's rows, by local day, ages as of [`Self::now_ms`].
+    /// The History tab's rows, local commits then remote ones, ages as
+    /// of [`Self::now_ms`].
     pub fn commit_rows(&self) -> Vec<commits::CommitRow> {
         commits::rows(self.changes.status(), self.now_ms, self.utc_offset_ms)
     }
@@ -3599,25 +3601,30 @@ mod tests {
         assert!(!other.shows_rename_key() && !other.shows_delete_key());
     }
 
-    /// The History tab lists the shown thread's commits under their days.
+    /// The History tab lists the shown thread's commits, local ones
+    /// first.
     #[test]
-    fn the_history_tab_lists_the_threads_commits_by_day() {
-        use crate::view_model::commits::{CommitRow, CommitsBody};
+    fn the_history_tab_lists_the_threads_commits_local_first() {
+        use crate::view_model::commits::{CommitRow, CommitsBody, LOCAL_TITLE};
         let model = WorkspaceModel::fixture_history("history-commits").unwrap();
         assert_eq!(model.right_tab(), RightTab::History);
         assert_eq!(model.commits_body(), CommitsBody::Commits);
-        let commits = |model: &WorkspaceModel| {
-            model
-                .commit_rows()
-                .into_iter()
-                .filter_map(|row| match row {
-                    CommitRow::Commit(line) => Some(line.who),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(commits(&model), ["Claude", "you", "you", "ada lovelace"]);
-        assert!(matches!(model.commit_rows()[0], CommitRow::Day(_)));
+        let who: Vec<String> = model
+            .commit_rows()
+            .into_iter()
+            .filter_map(|row| match row {
+                CommitRow::Commit(line) => Some(line.who),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(who, ["Claude", "You", "You", "ada lovelace"]);
+        assert_eq!(
+            model.commit_rows()[0],
+            CommitRow::Group {
+                title: LOCAL_TITLE,
+                count: 2
+            }
+        );
     }
 
     /// The right pane starts on Changes and keeps the tab picked.

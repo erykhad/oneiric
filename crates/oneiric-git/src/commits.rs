@@ -1,40 +1,36 @@
-//! The commits on a folder's branch that are not on its base (ADR 0018):
-//! newest first, each with its subject, who made it, when, its hash and
-//! the lines it adds and removes. Read with the status (ADR 0015).
-//!
-//! The base is the repository's default branch, as both the local branch
-//! and its remote one know it, so a commit on either is left out; on the
-//! default branch itself it is the branch's upstream, so what is listed
-//! is what is not pushed yet.
+//! A folder's commit history (ADR 0018): the commits `HEAD` reaches,
+//! newest first, in two groups. **Local** ones no remote-tracking branch
+//! has, so they were never pushed anywhere. **Remote** ones a remote has,
+//! whichever branch it is on. Each commit has its subject, who made it,
+//! when, and its hash. Read with the status (ADR 0015).
 
 use std::path::Path;
 
-use crate::status::{LineCounts, RepoStatus};
 use crate::{Git, GitError};
 
-/// The most commits listed; the rest are only counted
-/// ([`BranchCommits::omitted`]), so a branch that forked long ago cannot
-/// make the status huge.
-pub const MAX_COMMITS: usize = 200;
+/// The most commits listed, local and remote together; past it the
+/// history is only said to go on ([`BranchCommits::more`]), so a long
+/// history cannot make the status huge.
+pub const MAX_COMMITS: usize = 500;
 
 /// The email Claude Code signs its `Co-Authored-By` trailer with.
 const CLAUDE_EMAIL: &str = "noreply@anthropic.com";
 
-/// The commits on a branch that are not on its base.
+/// The commits `HEAD` reaches, local ones apart from remote ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchCommits {
-    /// What they are compared with, as the user knows it (`main`, or the
-    /// upstream's name, `origin/main`).
-    pub base: String,
-    /// Newest first, at most [`MAX_COMMITS`].
-    pub commits: Vec<BranchCommit>,
-    /// How many more there are than `commits` lists.
-    pub omitted: usize,
-    /// The repository's `user.name`, for the user's own commits' mark.
+    /// The commits on no remote-tracking branch (`HEAD --not --remotes`),
+    /// newest first. With no remote at all, every commit.
+    pub local: Vec<BranchCommit>,
+    /// The commits a remote-tracking branch has, newest first.
+    pub remote: Vec<BranchCommit>,
+    /// Whether the history goes on past [`MAX_COMMITS`].
+    pub more: bool,
+    /// The repository's `user.name`, for the user's own commits.
     pub user_name: Option<String>,
 }
 
-/// One commit on a branch.
+/// One commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchCommit {
     /// Its full hash.
@@ -46,9 +42,6 @@ pub struct BranchCommit {
     pub author: Author,
     /// When it was committed, in milliseconds since the Unix epoch.
     pub committed_at_ms: u64,
-    /// The lines it adds and removes against its first parent; a binary
-    /// file counts none.
-    pub lines: LineCounts,
 }
 
 /// Who made a commit.
@@ -71,118 +64,99 @@ struct Me {
     name: Option<String>,
 }
 
+/// What `git log` prints for a commit: a record separator, then its
+/// fields split by unit separators.
+const LOG_FORMAT: &str = "--format=%x1e%H%x1f%h%x1f%ct%x1f%an%x1f%ae%x1f%s%x1f\
+                          %(trailers:key=Co-authored-by,valueonly,separator=%x1d)";
+
 impl Git {
-    /// The commits on `status`'s branch (checked out in `dir`, whose
-    /// default remote is `remote`) that are not on its base; `None` when
-    /// there is no base to compare with (no default branch known, or on it
-    /// with no upstream).
-    pub(crate) fn branch_commits(
-        &self,
-        dir: &Path,
-        status: &RepoStatus,
-        remote: Option<&str>,
-    ) -> Result<Option<BranchCommits>, GitError> {
-        self.commits_up_to(dir, status, remote, MAX_COMMITS)
+    /// The commits `HEAD` reaches in `dir`, which has at least one.
+    pub(crate) fn branch_commits(&self, dir: &Path) -> Result<BranchCommits, GitError> {
+        self.commits_up_to(dir, MAX_COMMITS)
     }
 
     /// [`Git::branch_commits`], listing at most `limit`.
-    fn commits_up_to(
+    fn commits_up_to(&self, dir: &Path, limit: usize) -> Result<BranchCommits, GitError> {
+        let email = self.config(dir, "user.email");
+        let user_name = self.config(dir, "user.name");
+        // The name tells the user's commits only with no email set.
+        let name = email.is_none().then(|| user_name.clone()).flatten();
+        let me = Me { email, name };
+        let local_range = ["HEAD", "--not", "--remotes"].map(str::to_owned);
+
+        let mut local = self.log(dir, limit + 1, &local_range, &me)?;
+        if local.len() > limit {
+            local.truncate(limit);
+            return Ok(BranchCommits {
+                local,
+                remote: Vec::new(),
+                more: true,
+                user_name,
+            });
+        }
+        // Where the remote part starts: `HEAD` itself when nothing is
+        // local, else the pushed commits the local ones grow from. Every
+        // pushed commit `HEAD` reaches is one of those or behind one.
+        let starts: Vec<String> = if local.is_empty() {
+            vec!["HEAD".to_owned()]
+        } else {
+            let out = self.run(
+                dir,
+                ["--no-optional-locks", "rev-list", "--boundary"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .chain(local_range.iter().cloned())
+                    .chain(["--".to_owned()]),
+            )?;
+            String::from_utf8_lossy(&out)
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix('-'))
+                .map(str::to_owned)
+                .collect()
+        };
+        let room = limit - local.len();
+        let (remote, more) = if starts.is_empty() {
+            (Vec::new(), false)
+        } else if room == 0 {
+            (Vec::new(), true)
+        } else {
+            let mut remote = self.log(dir, room + 1, &starts, &me)?;
+            let more = remote.len() > room;
+            remote.truncate(room);
+            (remote, more)
+        };
+        Ok(BranchCommits {
+            local,
+            remote,
+            more,
+            user_name,
+        })
+    }
+
+    /// At most `limit` commits of `revisions`, newest first.
+    fn log(
         &self,
         dir: &Path,
-        status: &RepoStatus,
-        remote: Option<&str>,
         limit: usize,
-    ) -> Result<Option<BranchCommits>, GitError> {
-        let Some((base, refs)) = self.base(dir, status, remote)? else {
-            return Ok(None);
-        };
-        let mut range = vec!["HEAD".to_owned(), "--not".to_owned()];
-        range.extend(refs);
-        range.push("--".to_owned());
-        let total = self.run(
-            dir,
-            ["--no-optional-locks", "rev-list", "--count"]
-                .into_iter()
-                .map(str::to_owned)
-                .chain(range.iter().cloned()),
-        )?;
-        let total: usize = String::from_utf8_lossy(&total).trim().parse().unwrap_or(0);
-        let log = self.run(
+        revisions: &[String],
+        me: &Me,
+    ) -> Result<Vec<BranchCommit>, GitError> {
+        let out = self.run(
             dir,
             [
                 "--no-optional-locks",
                 "log",
                 "--no-color",
                 "--no-show-signature",
-                "--no-ext-diff",
-                "--numstat",
                 &format!("--max-count={limit}"),
-                "--format=%x1e%H%x1f%h%x1f%ct%x1f%an%x1f%ae%x1f%s%x1f\
-                 %(trailers:key=Co-authored-by,valueonly,separator=%x1d)",
+                LOG_FORMAT,
             ]
             .into_iter()
             .map(str::to_owned)
-            .chain(range),
+            .chain(revisions.iter().cloned())
+            .chain(["--".to_owned()]),
         )?;
-        let email = self.config(dir, "user.email");
-        let user_name = self.config(dir, "user.name");
-        // The name tells the user's commits only with no email set.
-        let name = email.is_none().then(|| user_name.clone()).flatten();
-        let me = Me { email, name };
-        let commits = parse_log(&String::from_utf8_lossy(&log), &me);
-        Ok(Some(BranchCommits {
-            base,
-            omitted: total.saturating_sub(commits.len()),
-            commits,
-            user_name,
-        }))
-    }
-
-    /// The base's name and the refs a commit on it may be on.
-    fn base(
-        &self,
-        dir: &Path,
-        status: &RepoStatus,
-        remote: Option<&str>,
-    ) -> Result<Option<(String, Vec<String>)>, GitError> {
-        if let Some(default) = &status.default_branch
-            && status.branch.as_ref() != Some(default)
-        {
-            let mut candidates = vec![format!("refs/heads/{default}")];
-            if let Some(remote) = remote {
-                candidates.push(format!("refs/remotes/{remote}/{default}"));
-            }
-            // Only the refs that exist, so a base never makes git fail.
-            let out = self.run(
-                dir,
-                ["for-each-ref", "--format=%(refname)"]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .chain(candidates),
-            )?;
-            let refs: Vec<String> = String::from_utf8_lossy(&out)
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_owned)
-                .collect();
-            return Ok((!refs.is_empty()).then(|| (default.clone(), refs)));
-        }
-        let Some(upstream) = status.upstream.as_ref().filter(|upstream| !upstream.gone) else {
-            return Ok(None);
-        };
-        let exists = self
-            .run(
-                dir,
-                [
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("{}^{{commit}}", upstream.name),
-                ],
-            )
-            .is_ok();
-        Ok(exists.then(|| (upstream.name.clone(), vec![upstream.name.clone()])))
+        Ok(parse_log(&String::from_utf8_lossy(&out), me))
     }
 
     /// A configuration value, if set.
@@ -194,26 +168,17 @@ impl Git {
 }
 
 /// Read the log's records: each starts with `\x1e`, then the fields split
-/// by `\x1f`, then (on lines after) its `--numstat` lines.
+/// by `\x1f`.
 fn parse_log(out: &str, me: &Me) -> Vec<BranchCommit> {
     out.split('\x1e')
         .filter_map(|record| {
-            let (header, numstat) = record.split_once('\n').unwrap_or((record, ""));
-            let fields: Vec<&str> = header.split('\x1f').collect();
+            let fields: Vec<&str> = record
+                .trim_end_matches(['\r', '\n'])
+                .split('\x1f')
+                .collect();
             let [sha, short_sha, time, name, email, subject, trailers] = fields[..] else {
                 return None;
             };
-            let mut lines = LineCounts::default();
-            for line in numstat.lines() {
-                let mut parts = line.splitn(3, '\t');
-                if let (Some(added), Some(removed), Some(_)) =
-                    (parts.next(), parts.next(), parts.next())
-                {
-                    // A binary file says `-`, and counts none.
-                    lines.added = lines.added.saturating_add(added.parse().unwrap_or(0));
-                    lines.removed = lines.removed.saturating_add(removed.parse().unwrap_or(0));
-                }
-            }
             Some(BranchCommit {
                 sha: sha.to_owned(),
                 short_sha: short_sha.to_owned(),
@@ -224,7 +189,6 @@ fn parse_log(out: &str, me: &Me) -> Vec<BranchCommit> {
                     .parse::<u64>()
                     .unwrap_or(0)
                     .saturating_mul(1_000),
-                lines,
             })
         })
         .collect()
@@ -269,6 +233,7 @@ fn is_claude(name: &str, email: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use std::fs;
 
     use super::*;
@@ -284,11 +249,34 @@ mod tests {
         let git = git();
         let root = dir.path();
         git.run(root, ["init", "-q", "-b", "main"]).unwrap();
+        configure(root);
+        commit(root, "README.md", "one\n", "first", &[]);
+        dir
+    }
+
+    fn configure(root: &Path) {
+        let git = git();
         git.run(root, ["config", "user.email", "test@example.com"])
             .unwrap();
         git.run(root, ["config", "user.name", "Test"]).unwrap();
         git.run(root, ["config", "core.autocrlf", "false"]).unwrap();
-        commit(root, "README.md", "one\n", "first", &[]);
+    }
+
+    /// A clone of `origin`, its user set.
+    fn clone(origin: &Path) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        git()
+            .run(
+                dir.path(),
+                [
+                    OsStr::new("clone"),
+                    OsStr::new("-q"),
+                    origin.as_os_str(),
+                    OsStr::new("."),
+                ],
+            )
+            .unwrap();
+        configure(dir.path());
         dir
     }
 
@@ -305,50 +293,76 @@ mod tests {
 
     fn commits(dir: &Path) -> Option<BranchCommits> {
         match git().status(dir).unwrap() {
-            Status::Repository(status) => status.commits,
+            Status::Repository(status) => status.commits.map(|commits| *commits),
             Status::NotARepository => panic!("not a repository"),
         }
     }
 
+    fn subjects(commits: &[BranchCommit]) -> Vec<&str> {
+        commits.iter().map(|c| c.subject.as_str()).collect()
+    }
+
     #[test]
-    fn a_branch_lists_its_own_commits_newest_first_with_their_lines() {
+    fn with_no_remote_every_commit_is_local_newest_first() {
         let repo = repo();
         let root = repo.path();
         git().run(root, ["switch", "-q", "-c", "feature"]).unwrap();
-        commit(root, "a.txt", "1\n2\n3\n", "Add a", &[]);
-        commit(root, "a.txt", "1\nchanged\n", "Change a", &[]);
+        commit(root, "a.txt", "a\n", "Add a", &[]);
+        commit(root, "a.txt", "b\n", "Change a", &[]);
 
         let commits = commits(root).unwrap();
-        assert_eq!(commits.base, "main");
-        assert_eq!(commits.omitted, 0);
-        let subjects: Vec<&str> = commits.commits.iter().map(|c| c.subject.as_str()).collect();
-        assert_eq!(subjects, ["Change a", "Add a"]);
-        assert_eq!(
-            commits.commits[0].lines,
-            LineCounts {
-                added: 1,
-                removed: 2
-            }
-        );
-        assert_eq!(
-            commits.commits[1].lines,
-            LineCounts {
-                added: 3,
-                removed: 0
-            }
-        );
-        let newest = &commits.commits[0];
+        assert_eq!(subjects(&commits.local), ["Change a", "Add a", "first"]);
+        assert_eq!(commits.remote, []);
+        assert!(!commits.more);
+        assert_eq!(commits.user_name.as_deref(), Some("Test"));
+        let newest = &commits.local[0];
         assert_eq!(newest.sha.len(), 40);
         assert!(newest.sha.starts_with(&newest.short_sha));
         assert!(newest.committed_at_ms > 1_600_000_000_000);
     }
 
     #[test]
+    fn pushed_commits_are_remote_and_the_rest_local() {
+        let origin = repo();
+        commit(origin.path(), "b.txt", "b\n", "second", &[]);
+        let clone = clone(origin.path());
+        let root = clone.path();
+        git().run(root, ["switch", "-q", "-c", "feature"]).unwrap();
+        commit(root, "a.txt", "a\n", "Not pushed", &[]);
+
+        let commits = commits(root).unwrap();
+        assert_eq!(subjects(&commits.local), ["Not pushed"]);
+        assert_eq!(subjects(&commits.remote), ["second", "first"]);
+        assert!(!commits.more);
+    }
+
+    #[test]
+    fn what_a_merge_brings_from_the_remote_stays_remote() {
+        let origin = repo();
+        let clone = clone(origin.path());
+        let root = clone.path();
+        let git = git();
+        git.run(root, ["switch", "-q", "-c", "feature"]).unwrap();
+        commit(root, "a.txt", "a\n", "On feature", &[]);
+        commit(origin.path(), "m.txt", "m\n", "On main", &[]);
+        git.run(root, ["fetch", "-q"]).unwrap();
+        git.run(root, ["merge", "-q", "--no-edit", "origin/main"])
+            .unwrap();
+
+        let commits = commits(root).unwrap();
+        let local = subjects(&commits.local);
+        assert_eq!(local.len(), 2, "{local:?}");
+        assert!(local.contains(&"On feature"));
+        assert!(local[0].starts_with("Merge"), "{local:?}");
+        let remote = subjects(&commits.remote);
+        assert_eq!(remote.len(), 2, "{remote:?}");
+        assert!(remote.contains(&"On main") && remote.contains(&"first"));
+    }
+
+    #[test]
     fn who_made_each_commit_is_told_by_its_trailer_and_author() {
         let repo = repo();
         let root = repo.path();
-        git().run(root, ["switch", "-q", "-c", "feature"]).unwrap();
-        commit(root, "a.txt", "a\n", "Mine", &[]);
         commit(
             root,
             "b.txt",
@@ -369,7 +383,7 @@ mod tests {
 
         let authors: Vec<Author> = commits(root)
             .unwrap()
-            .commits
+            .local
             .into_iter()
             .map(|commit| commit.author)
             .collect();
@@ -384,75 +398,15 @@ mod tests {
     }
 
     #[test]
-    fn commits_on_the_default_branch_after_the_fork_are_left_out() {
-        let repo = repo();
-        let root = repo.path();
-        let git = git();
-        git.run(root, ["switch", "-q", "-c", "feature"]).unwrap();
-        commit(root, "a.txt", "a\n", "On feature", &[]);
-        git.run(root, ["switch", "-q", "main"]).unwrap();
-        commit(root, "m.txt", "m\n", "On main", &[]);
-        git.run(root, ["switch", "-q", "feature"]).unwrap();
-        git.run(root, ["merge", "-q", "--no-edit", "main"]).unwrap();
-
-        let subjects: Vec<String> = commits(root)
-            .unwrap()
-            .commits
-            .into_iter()
-            .map(|commit| commit.subject)
-            .collect();
-        assert_eq!(subjects.len(), 2, "{subjects:?}");
-        assert!(subjects.contains(&"On feature".to_owned()));
-        assert!(!subjects.contains(&"On main".to_owned()));
-    }
-
-    #[test]
-    fn on_the_default_branch_the_commits_not_pushed_are_listed() {
-        let remote = repo();
-        let clone = tempfile::tempdir().unwrap();
-        let git = git();
-        git.run(
-            clone.path(),
-            [
-                std::ffi::OsStr::new("clone"),
-                std::ffi::OsStr::new("-q"),
-                remote.path().as_os_str(),
-                std::ffi::OsStr::new("."),
-            ],
-        )
-        .unwrap();
-        let root = clone.path();
-        git.run(root, ["config", "user.email", "test@example.com"])
-            .unwrap();
-        git.run(root, ["config", "user.name", "Test"]).unwrap();
-        commit(root, "a.txt", "a\n", "Not pushed", &[]);
-
-        let commits = commits(root).unwrap();
-        assert_eq!(commits.base, "origin/main");
-        let subjects: Vec<&str> = commits.commits.iter().map(|c| c.subject.as_str()).collect();
-        assert_eq!(subjects, ["Not pushed"]);
-    }
-
-    #[test]
-    fn with_no_base_there_is_no_list() {
-        let repo = repo();
-        // On the default branch, with no upstream to compare with.
-        assert_eq!(commits(repo.path()), None);
-        let root = repo.path();
-        git().run(root, ["branch", "-q", "-m", "trunk"]).unwrap();
-        // No default branch known at all.
-        assert_eq!(commits(root), None);
-    }
-
-    #[test]
-    fn a_detached_head_is_compared_with_the_default_branch() {
+    fn a_detached_head_lists_its_history() {
         let repo = repo();
         let root = repo.path();
         git().run(root, ["switch", "-q", "--detach"]).unwrap();
         commit(root, "a.txt", "a\n", "Detached", &[]);
-        let commits = commits(root).unwrap();
-        assert_eq!(commits.base, "main");
-        assert_eq!(commits.commits.len(), 1);
+        assert_eq!(
+            subjects(&commits(root).unwrap().local),
+            ["Detached", "first"]
+        );
     }
 
     #[test]
@@ -465,23 +419,41 @@ mod tests {
     }
 
     #[test]
-    fn commits_past_the_cap_are_only_counted() {
-        let repo = repo();
-        let root = repo.path();
-        git().run(root, ["switch", "-q", "-c", "feature"]).unwrap();
-        for n in 0..4 {
-            commit(root, "a.txt", &format!("{n}\n"), &format!("c{n}"), &[]);
+    fn past_the_cap_the_history_is_said_to_go_on() {
+        let origin = repo();
+        for n in 0..3 {
+            commit(
+                origin.path(),
+                "o.txt",
+                &format!("{n}\n"),
+                &format!("o{n}"),
+                &[],
+            );
         }
-        let Status::Repository(status) = git().status(root).unwrap() else {
-            panic!("not a repository");
-        };
-        let commits = git()
-            .commits_up_to(root, &status, None, 3)
-            .unwrap()
-            .unwrap();
-        let subjects: Vec<&str> = commits.commits.iter().map(|c| c.subject.as_str()).collect();
-        assert_eq!(subjects, ["c3", "c2", "c1"]);
-        assert_eq!(commits.omitted, 1);
+        let clone = clone(origin.path());
+        let root = clone.path();
+        for n in 0..2 {
+            commit(root, "l.txt", &format!("{n}\n"), &format!("l{n}"), &[]);
+        }
+        let git = git();
+
+        // Room for the local ones and some remote ones.
+        let some = git.commits_up_to(root, 4).unwrap();
+        assert_eq!(subjects(&some.local), ["l1", "l0"]);
+        assert_eq!(subjects(&some.remote), ["o2", "o1"]);
+        assert!(some.more);
+        // Room for the local ones only.
+        let local = git.commits_up_to(root, 2).unwrap();
+        assert_eq!((local.local.len(), local.remote.len()), (2, 0));
+        assert!(local.more);
+        // Not even for those.
+        let fewer = git.commits_up_to(root, 1).unwrap();
+        assert_eq!(subjects(&fewer.local), ["l1"]);
+        assert!(fewer.more);
+        // Room for all of it.
+        let all = git.commits_up_to(root, 6).unwrap();
+        assert_eq!(all.local.len() + all.remote.len(), 6);
+        assert!(!all.more);
     }
 
     #[test]
@@ -490,23 +462,15 @@ mod tests {
             email: Some("Me@Example.com".into()),
             name: None,
         };
-        let out = "\x1eaaaa\x1fa\x1f1700000000\x1fMe\x1fme@example.com\x1fSubject\x1f\n\n\
-                   2\t1\tsrc/a.rs\n-\t-\tlogo.png\n3\t0\t{old => new}.rs\n\
+        let out = "\x1eaaaa\x1fa\x1f1700000000\x1fMe\x1fme@example.com\x1fSubject\x1f\n\
                    \x1ebbbb\x1fb\x1f1700000001\x1fX\x1fx@example.com\x1fMerge\x1f\
                    Someone <s@example.com>\x1dclaude <noreply@anthropic.com>\n";
         let commits = parse_log(out, &me);
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].author, Author::You);
         assert_eq!(commits[0].committed_at_ms, 1_700_000_000_000);
-        assert_eq!(
-            commits[0].lines,
-            LineCounts {
-                added: 5,
-                removed: 1
-            }
-        );
+        assert_eq!(commits[0].subject, "Subject");
         assert_eq!(commits[1].author, Author::Claude);
-        assert_eq!(commits[1].lines, LineCounts::default());
     }
 
     #[test]

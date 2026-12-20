@@ -1,4 +1,4 @@
-# 0018: A thread's commits are read with its git status, and who made each is told from its trailer and author
+# 0018: A thread's commit history is read with its git status, local commits apart from remote ones, and who made each is told from its trailer and author
 
 Status: accepted (2026-12-20)
 
@@ -11,7 +11,9 @@ newest first, under a divider for each day: each with its maker's mark
 long ago, its short hash, its checks and the lines it adds and removes.
 It is a tab of the pull request's panel, which needs GitHub; the
 commits themselves are local, and so is who made them. Their checks are
-not.
+not. Zed's git panel has a History tab of its own: every commit of the
+branch, newest first, each as its subject over its author, relative
+time and short hash, with an arrow on the ones not pushed.
 
 ADR 0015 made git status observed data: read per connection for the
 thread it follows, at set moments, never logged. ADR 0017 made the git
@@ -20,33 +22,35 @@ button's commits logged actions of the thread.
 ## Decision
 
 - **Read with the status, as part of it.** `oneiric-git`'s status read
-  also lists the commits on the checked-out branch that are not on its
-  base, and `WireRepoStatus` carries them (`commits`), so they come at
+  also lists the commits `HEAD` reaches, and `WireRepoStatus` carries
+  them (`commits`), so they come at
   exactly ADR 0015's moments (following the thread, a turn or a git
   action ending, the worktree becoming ready, refresh) and cost nothing
   for a thread nobody looks at. A separate message would be read at the
   same moments from the same folder anyway.
-- **The base.** On any branch but the default one (detached HEAD
-  included), the default branch (ADR 0017's `default_branch`) as both
-  the local branch and the remote's know it: `git log HEAD --not
-  refs/heads/<default> refs/remotes/<remote>/<default>`, whichever
-  exist, so a commit on either (pushed, or not yet) is left out, and so
-  is what a merge of the default branch brought in. On the default
-  branch itself, its upstream: the list is then what is not pushed. With
-  no default branch known, or on it with no upstream, or no commit yet,
-  there is no list (`commits` left out), and the client says so.
-  Stacked branches (a pull request based on another) need GitHub to know
-  their base; they come with it.
-- **How it is read.** `git rev-list --count` for how many there are, and
-  one `git log --numstat --max-count=200` with a format of unit- and
-  record-separated fields (full and short hash, committer time, author
-  name and email, subject, the `Co-Authored-By` trailers' values), with
-  `--no-optional-locks`, `--no-show-signature` and `--no-ext-diff` so no
-  configuration can change what is printed. At most 200 commits are
-  listed, newest first; the rest are only counted (`omitted`). A
-  commit's lines are summed from `--numstat` against its first parent; a
-  binary file counts none, a merge commit shows none. The time is the
-  committer's: when it landed on this branch, which a rebase updates.
+- **Every commit, local apart from remote.** The list is the history
+  `HEAD` reaches, as Zed's git panel's History tab lists it, in two
+  groups. **Local**: `git log HEAD --not --remotes`, the commits no
+  remote-tracking branch has, so never pushed anywhere (with no remote
+  at all, every commit). **Remote**: the rest, read from where the
+  local ones grow from (`git rev-list --boundary`'s boundary commits),
+  or from `HEAD` when nothing is local, since every pushed commit
+  `HEAD` reaches is one of those or behind one. A commit on another
+  remote branch (a colleague's, or `main` merged in) is remote too: it
+  is pushed. With no commit yet there is no list (`commits` left out).
+  The upstream's ahead count, which Zed's arrow follows, would call a
+  new branch's commits pushed until it has an upstream; `--remotes`
+  does not.
+- **How it is read.** One `git log` per group, with a format of unit-
+  and record-separated fields (full and short hash, committer time,
+  author name and email, subject, the `Co-Authored-By` trailers'
+  values), with `--no-optional-locks` and `--no-show-signature` so no
+  configuration can change what is printed. At most 500 commits are
+  listed, local and remote together, newest first; past that the
+  history is only said to go on (`more`), not counted, since counting
+  a long history walks all of it. The time is the committer's: when it
+  landed on this branch, which a rebase updates. No line counts: Zed's
+  rows show none, and `--numstat` would diff every commit on every read.
 - **Who made it, decided by the daemon.** Claude, when a
   `Co-Authored-By` trailer names Claude (Claude Code signs the commits
   it makes with `Co-Authored-By: Claude … <noreply@anthropic.com>` by
@@ -58,12 +62,15 @@ button's commits logged actions of the thread.
   A commit the git button makes is the user's: the user asked for it,
   even when a small model drafted its message (ADR 0016), and it carries
   no trailer.
-- **Shown in the History tab, for now.** The board's spot is the pull
-  request panel's Commits tab, which needs GitHub; until it exists the
-  right pane's History tab lists them, grouped by the viewer's local
-  day (the view gives the model the time and the zone, as the
-  conversation's day dividers have it), in a virtualized list. The row
-  keeps the board's slot for a commit's checks empty.
+- **Shown as Zed's History tab.** The right pane's History tab lists
+  them as Zed's git panel does: a virtualized list of two-line rows
+  (the subject, with Zed's arrow on a local commit when there is a
+  remote to push to; under it the maker's mark, who, Zed's relative
+  time and the short hash), under a "Local" and a "Remote" header drawn
+  as the Changes tab's sections, an empty group left out. Zed's avatar
+  is Claude's spark or the person's initial. The design canvas's board
+  14 (day dividers, line counts, checks) is set aside for Zed's look;
+  checks come with GitHub.
 
 ## Alternatives rejected
 
@@ -73,21 +80,23 @@ button's commits logged actions of the thread.
   trailer and author are on every commit, however it was made.
 - **The commit's author alone**: Claude Code commits in the user's name;
   only the trailer tells them apart.
-- **A day grouping by the daemon**: the day depends on the viewer's time
-  zone, and on what "today" is where the viewer is; the client already
-  groups the conversation by local day the same way.
-- **The merge base with the default branch (`main...HEAD`)**: the same
-  commits, but it needs one ref, and misses that the local default
-  branch may be ahead of the remote's or behind it.
+- **Only the commits not on the default branch**: hides the history a
+  thread grows from, and on the default branch shows only what is not
+  pushed. Zed lists the whole history; the groups still say what is
+  the thread's own and not pushed.
+- **Grouping by local day**: Zed's History tab has no day dividers;
+  its relative time already says when.
+- **One list with the arrow alone**: what is local is easier to see as
+  a group, and a long pushed history no longer buries it.
 
 ## Consequences
 
 - No schema change: nothing new is stored.
 - Protocol 1 gains `WireRepoStatus::commits` (`WireBranchCommits`,
   `WireCommit`, `WireCommitAuthor`), additively.
-- A status read runs two or three more git processes (`for-each-ref`,
-  `rev-list --count`, `log`); with ADR 0015's moments that is a few per
-  turn.
+- A status read runs three to five more git processes (`config` twice,
+  `log` once or twice, `rev-list --boundary` when something is local);
+  with ADR 0015's moments that is a few per turn.
 - `%(trailers:key=…,valueonly,separator=…)` needs git 2.22 or later
   (2019).
 - Next: a commit's checks, and the Commits tab in the pull request's

@@ -108,12 +108,12 @@
   differs from the last commit (modified, added, deleted, renamed,
   untracked, conflicted) with its line counts. Observed by the daemon and
   sent to the client following the thread, never logged (ADR 0015).
-- **Thread's commits**: the commits on a thread's branch that are not on
-  its **base** (the repository's default branch, local or remote; on the
-  default branch, its upstream), newest first, each with who made it:
-  Claude (a `Co-Authored-By` trailer names Claude), the user (their
+- **Thread's commits**: the commits a thread's `HEAD` reaches, newest
+  first, in two groups: **local** ones no remote-tracking branch has
+  (never pushed) and **remote** ones a remote has. Each says who made
+  it: Claude (a `Co-Authored-By` trailer names Claude), the user (their
   `user.email`), or someone else. Read with the git status (ADR 0018);
-  the desktop app's History tab lists them.
+  the desktop app's History tab lists them as Zed's does.
 - **`.worktreeinclude`**: a file at a repository's root naming, in
   `.gitignore` syntax, the untracked files a new worktree gets a copy of.
 - **Commit message draft**: a subject and body a small model writes,

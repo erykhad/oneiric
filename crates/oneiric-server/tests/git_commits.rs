@@ -1,7 +1,8 @@
 //! A thread's commits end to end (ADR 0018): a real daemon in-process, a
 //! client speaking the protocol, the user's real `git` in a repository in
-//! a temporary folder, and the thread in a worktree of its own. The
-//! commits come with the git status (ADR 0015), at the same moments.
+//! a temporary folder with a bare remote, and the thread in a worktree of
+//! its own. The commits come with the git status (ADR 0015), at the same
+//! moments, local apart from remote.
 
 // Integration tests may start a real daemon (clippy.toml, disallowed-types).
 #![allow(clippy::disallowed_types)]
@@ -13,7 +14,9 @@ use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_process::{Spawn, resolve_program};
-use oneiric_protocol::git::{WireBranchCommits, WireCommitAuthor, WireGitAction, WireGitStatus};
+use oneiric_protocol::git::{
+    WireBranchCommits, WireCommit, WireCommitAuthor, WireGitAction, WireGitStatus,
+};
 use oneiric_protocol::{ProjectId, ServerMessage, ThreadId, WireCommand};
 use oneiric_server::test_support::TestDaemon;
 
@@ -48,7 +51,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(finished.stdout).unwrap()
 }
 
-/// A repository with one commit on `main`, at `<folder>/app`.
+/// A repository with one commit on `main`, pushed to a bare `origin` at
+/// `<folder>/origin.git`, at `<folder>/app`.
 fn repository(folder: &Path) -> PathBuf {
     let root = folder.join("app");
     std::fs::create_dir_all(&root).unwrap();
@@ -59,6 +63,13 @@ fn repository(folder: &Path) -> PathBuf {
     std::fs::write(root.join("README.md"), "hello\n").unwrap();
     git(&root, &["add", "."]);
     git(&root, &["commit", "-q", "-m", "first"]);
+    let origin = folder.join("origin.git");
+    git(folder, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+    git(
+        &root,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&root, &["push", "-q", "-u", "origin", "main"]);
     root
 }
 
@@ -102,10 +113,10 @@ fn worktree_on(root: &Path, branch: &str) -> PathBuf {
     panic!("no worktree on {branch} in {list}");
 }
 
-/// A thread in its own worktree lists the commits on its branch that are
-/// not on `main`, newest first, each with who made it: Claude's (signed
-/// with Claude Code's trailer) and the user's, made by the git button,
-/// which is read again once the button is done.
+/// A thread in its own worktree lists its commits, newest first, the ones
+/// not pushed apart from the remote's, each with who made it: Claude's
+/// (signed with Claude Code's trailer) and the user's, made by the git
+/// button, which is read again once the button is done.
 #[tokio::test]
 async fn a_threads_commits_say_who_made_each_and_follow_the_git_button() {
     let folder = tempfile::tempdir().unwrap();
@@ -125,9 +136,9 @@ async fn a_threads_commits_say_who_made_each_and_follow_the_git_button() {
         panic!("expected the created thread");
     };
     client.watch_transcript(Some(id)).await.unwrap();
-    let empty = until_commits(&mut client, id, |_| true).await;
-    assert_eq!(empty.base, "main");
-    assert_eq!(empty.commits, []);
+    let start = until_commits(&mut client, id, |_| true).await;
+    assert_eq!(start.local, []);
+    assert_eq!(subjects(&start.remote), ["first"]);
 
     // What the agent commits in a turn carries Claude Code's trailer.
     let worktree = worktree_on(&root, &format!("oneiric/thread-{}", id.get()));
@@ -154,27 +165,30 @@ async fn a_threads_commits_say_who_made_each_and_follow_the_git_button() {
     };
     assert_eq!(send(&mut client, commit).await, Reply::Accepted);
 
-    let commits = until_commits(&mut client, id, |commits| commits.commits.len() == 2).await;
-    let listed: Vec<(&str, &WireCommitAuthor, u32, u32)> = commits
-        .commits
+    let commits = until_commits(&mut client, id, |commits| commits.local.len() == 2).await;
+    let listed: Vec<(&str, &WireCommitAuthor)> = commits
+        .local
         .iter()
-        .map(|commit| {
-            (
-                commit.subject.as_str(),
-                &commit.author,
-                commit.added,
-                commit.removed,
-            )
-        })
+        .map(|commit| (commit.subject.as_str(), &commit.author))
         .collect();
     assert_eq!(
         listed,
         [
-            ("Greet the world", &WireCommitAuthor::You, 1, 0),
-            ("Add a limiter", &WireCommitAuthor::Claude, 3, 0),
+            ("Greet the world", &WireCommitAuthor::You),
+            ("Add a limiter", &WireCommitAuthor::Claude),
         ]
     );
+    assert_eq!(subjects(&commits.remote), ["first"]);
+    assert!(!commits.more);
+    assert_eq!(commits.user_name.as_deref(), Some("Test"));
     let head = git(&worktree, &["rev-parse", "HEAD"]);
-    assert_eq!(commits.commits[0].sha, head.trim());
-    assert!(head.starts_with(&commits.commits[0].short_sha));
+    assert_eq!(commits.local[0].sha, head.trim());
+    assert!(head.starts_with(&commits.local[0].short_sha));
+}
+
+fn subjects(commits: &[WireCommit]) -> Vec<&str> {
+    commits
+        .iter()
+        .map(|commit| commit.subject.as_str())
+        .collect()
 }

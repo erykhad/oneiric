@@ -1463,9 +1463,9 @@ impl WorkspaceModel {
         Some(model)
     }
 
-    /// The History tab in each of [`HISTORY_FIXTURES`]' states: the
-    /// thread's commits over two days, a branch with none yet, and a list
-    /// long enough to scroll, past the daemon's cap.
+    /// The History tab in each of [`HISTORY_FIXTURES`]' states: local
+    /// commits over remote ones, a repository with no commit yet, and a
+    /// history long enough to scroll, past the daemon's cap.
     pub fn fixture_history(name: &str) -> Option<Self> {
         use oneiric_protocol::git::{WireCommit, WireCommitAuthor, WireGitStatus};
 
@@ -1480,30 +1480,31 @@ impl WorkspaceModel {
         let WireGitStatus::Repository(mut repo) = fixture_status() else {
             return None;
         };
-        let mut commits = fixture_commits(now);
+        repo.has_remote = true;
+        let mut commits = Some(fixture_commits(now));
         match name {
-            "history-empty" => commits.commits.clear(),
+            "history-empty" => commits = None,
             "history-many" => {
-                commits.commits = (0..200_u64)
-                    .map(|n| WireCommit {
-                        sha: format!("{n:07x}{}", "0".repeat(33)),
-                        short_sha: format!("{n:07x}"),
-                        subject: format!("Regenerate module {n:03}"),
-                        author: if n % 4 == 0 {
-                            WireCommitAuthor::You
-                        } else {
-                            WireCommitAuthor::Claude
-                        },
-                        committed_at_ms: now.saturating_sub(n * 3 * 3_600_000),
-                        added: u32::try_from(n % 40 + 1).unwrap_or(0),
-                        removed: u32::try_from(n % 7).unwrap_or(0),
-                    })
-                    .collect();
-                commits.omitted = 42;
+                let commit = |n: u64| WireCommit {
+                    sha: format!("{n:07x}{}", "0".repeat(33)),
+                    short_sha: format!("{n:07x}"),
+                    subject: format!("Regenerate module {n:03}"),
+                    author: if n.is_multiple_of(4) {
+                        WireCommitAuthor::You
+                    } else {
+                        WireCommitAuthor::Claude
+                    },
+                    committed_at_ms: now.saturating_sub(n * 3 * 3_600_000),
+                };
+                if let Some(commits) = &mut commits {
+                    commits.local = (0..3).map(commit).collect();
+                    commits.remote = (3..500).map(commit).collect();
+                    commits.more = true;
+                }
             }
             _ => {}
         }
-        repo.commits = Some(commits);
+        repo.commits = commits;
         model
             .changes_mut()
             .set(ThreadId::new(4), WireGitStatus::Repository(repo));

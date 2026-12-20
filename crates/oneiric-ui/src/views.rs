@@ -47,7 +47,8 @@
 //!   Zed's dock shows them. The review: Changes and History tabs
 //!   ([`crate::view_model::RightTab`]): Changes lists the selected
 //!   thread's changed files under its branch (`changes`), History the
-//!   commits on its branch that are not on its base (`commits`); after them, a button that lets the pane fill
+//!   commits its `HEAD` reaches, local ones apart from remote ones, as
+//!   Zed's History tab lists them (`commits`); after them, a button that lets the pane fill
 //!   the window and a "More" menu. Or the subagents (`subagents`): the
 //!   selected thread's subagents and background commands, a subagent
 //!   opening to its conversation.
@@ -1758,8 +1759,8 @@ impl WorkspaceView {
     }
 
     /// The right pane: its tabs, Changes and History. Changes shows the
-    /// selected thread's git status (`changes`), History the commits on
-    /// its branch (`commits`); with no thread selected they say they have
+    /// selected thread's git status (`changes`), History its commits
+    /// (`commits`); with no thread selected they say they have
     /// nothing yet, as Zed's empty panels do.
     fn render_right(&mut self, cx: &mut Context<Self>) -> Pane {
         if self.model.right_panel() == RightPanel::Subagents {

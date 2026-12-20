@@ -1,7 +1,7 @@
 //! Git, through the user's own `git` binary (ADR 0014): making a thread's
 //! worktree and copying into it the untracked files its repository's
 //! `.worktreeinclude` names, removing it and its branch again, reading a
-//! folder's status (ADR 0015) and the commits on its branch (ADR 0018),
+//! folder's status (ADR 0015) and its commit history (ADR 0018),
 //! and reading what a commit of a working folder would hold, to describe
 //! it (ADR 0016); and what the git button
 //! runs: committing every change, pushing and pulling (ADR 0017).

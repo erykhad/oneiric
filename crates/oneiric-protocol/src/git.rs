@@ -51,31 +51,34 @@ pub struct WireRepoStatus {
     /// Whether there is a remote to push to. Left out while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_remote: bool,
-    /// The commits on the branch that are not on its base (ADR 0018); left
-    /// out when there is no base to compare with (no default branch known,
-    /// or on it with no upstream) or no commit yet.
+    /// The commits `HEAD` reaches, local apart from remote (ADR 0018);
+    /// left out with no commit yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commits: Option<WireBranchCommits>,
 }
 
-/// The commits on a thread's branch that are not on its base (ADR 0018).
+/// The commits a thread's `HEAD` reaches, newest first, at most 500 in
+/// all (ADR 0018).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireBranchCommits {
-    /// What they are compared with: the default branch (`main`), or on it
-    /// the upstream (`origin/main`), so the list is what is not pushed.
-    pub base: String,
-    /// Newest first; at most 200.
-    pub commits: Vec<WireCommit>,
-    /// How many more there are than `commits` lists; left out when none.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub omitted: u32,
-    /// The repository's `user.name`, for the mark on the user's own
-    /// commits; left out when it has none.
+    /// The commits on no remote-tracking branch: never pushed anywhere.
+    /// With no remote at all, every commit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local: Vec<WireCommit>,
+    /// The commits a remote-tracking branch has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote: Vec<WireCommit>,
+    /// Whether the history goes on past what is listed. Left out while
+    /// false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
+    /// The repository's `user.name`, for the user's own commits; left
+    /// out when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_name: Option<String>,
 }
 
-/// One commit on a thread's branch.
+/// One commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireCommit {
     /// Its full hash.
@@ -86,10 +89,6 @@ pub struct WireCommit {
     pub subject: String,
     pub author: WireCommitAuthor,
     pub committed_at_ms: u64,
-    /// Lines it adds against its first parent (a binary file counts none).
-    pub added: u32,
-    /// Lines it removes against its first parent.
-    pub removed: u32,
 }
 
 /// Who made a commit, as the daemon tells it (ADR 0018).

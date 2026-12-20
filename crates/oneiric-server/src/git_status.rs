@@ -8,14 +8,16 @@
 //! when the thread's row changes while no turn runs (a turn ended, its
 //! worktree became ready), when its worktree becomes ready mid-turn, and
 //! when the client sends `refresh_git_status`; never on a timer. The
-//! commits on the thread's branch that are not on its base come with it
+//! commits its `HEAD` reaches, local apart from remote, come with it
 //! (ADR 0018).
 
 use std::path::PathBuf;
 
 use oneiric_core::{ThreadId, WorkingFolder};
 use oneiric_engine::{EngineError, EngineHandle};
-use oneiric_git::{Author, BranchCommits, ChangeKind, Git, GitError, RepoStatus, Status};
+use oneiric_git::{
+    Author, BranchCommit, BranchCommits, ChangeKind, Git, GitError, RepoStatus, Status,
+};
 use oneiric_protocol::git::{
     WireBranchCommits, WireChangeKind, WireChangedFile, WireCommit, WireCommitAuthor,
     WireGitStatus, WireRepoStatus, WireUpstream,
@@ -114,33 +116,31 @@ fn repo_status(status: RepoStatus) -> WireRepoStatus {
         omitted: u32::try_from(status.omitted).unwrap_or(u32::MAX),
         default_branch: status.default_branch,
         has_remote: status.has_remote,
-        commits: status.commits.map(branch_commits),
+        commits: status.commits.map(|commits| branch_commits(*commits)),
     }
 }
 
-/// The commits on the branch that are not on its base (ADR 0018).
+/// The commits `HEAD` reaches, local apart from remote (ADR 0018).
 fn branch_commits(commits: BranchCommits) -> WireBranchCommits {
     WireBranchCommits {
-        base: commits.base,
-        commits: commits
-            .commits
-            .into_iter()
-            .map(|commit| WireCommit {
-                sha: commit.sha,
-                short_sha: commit.short_sha,
-                subject: commit.subject,
-                author: match commit.author {
-                    Author::You => WireCommitAuthor::You,
-                    Author::Claude => WireCommitAuthor::Claude,
-                    Author::Other(name) => WireCommitAuthor::Other { name },
-                },
-                committed_at_ms: commit.committed_at_ms,
-                added: commit.lines.added,
-                removed: commit.lines.removed,
-            })
-            .collect(),
-        omitted: u32::try_from(commits.omitted).unwrap_or(u32::MAX),
+        local: commits.local.into_iter().map(commit).collect(),
+        remote: commits.remote.into_iter().map(commit).collect(),
+        more: commits.more,
         user_name: commits.user_name,
+    }
+}
+
+fn commit(commit: BranchCommit) -> WireCommit {
+    WireCommit {
+        sha: commit.sha,
+        short_sha: commit.short_sha,
+        subject: commit.subject,
+        author: match commit.author {
+            Author::You => WireCommitAuthor::You,
+            Author::Claude => WireCommitAuthor::Claude,
+            Author::Other(name) => WireCommitAuthor::Other { name },
+        },
+        committed_at_ms: commit.committed_at_ms,
     }
 }
 
@@ -163,7 +163,7 @@ pub(crate) fn needs_read(thread: &oneiric_core::Thread, last: Option<&WorkingFol
 
 #[cfg(test)]
 mod tests {
-    use oneiric_git::{BranchCommit, ChangedFile, LineCounts, Upstream};
+    use oneiric_git::{ChangedFile, LineCounts, Upstream};
 
     use super::*;
 
@@ -189,32 +189,24 @@ mod tests {
             omitted: 7,
             default_branch: None,
             has_remote: false,
-            commits: Some(BranchCommits {
-                base: "main".into(),
-                commits: vec![
-                    BranchCommit {
-                        sha: "abcdef1234".into(),
-                        short_sha: "abcdef1".into(),
-                        subject: "Add a limiter".into(),
-                        author: Author::Claude,
-                        committed_at_ms: 9,
-                        lines: LineCounts {
-                            added: 5,
-                            removed: 6,
-                        },
-                    },
-                    BranchCommit {
-                        sha: "1234".into(),
-                        short_sha: "123".into(),
-                        subject: "Theirs".into(),
-                        author: Author::Other("Ada".into()),
-                        committed_at_ms: 8,
-                        lines: LineCounts::default(),
-                    },
-                ],
-                omitted: 3,
+            commits: Some(Box::new(BranchCommits {
+                local: vec![BranchCommit {
+                    sha: "abcdef1234".into(),
+                    short_sha: "abcdef1".into(),
+                    subject: "Add a limiter".into(),
+                    author: Author::Claude,
+                    committed_at_ms: 9,
+                }],
+                remote: vec![BranchCommit {
+                    sha: "1234".into(),
+                    short_sha: "123".into(),
+                    subject: "Theirs".into(),
+                    author: Author::Other("Ada".into()),
+                    committed_at_ms: 8,
+                }],
+                more: true,
                 user_name: None,
-            }),
+            })),
         })));
         assert_eq!(
             wire,
@@ -237,28 +229,21 @@ mod tests {
                 default_branch: None,
                 has_remote: false,
                 commits: Some(WireBranchCommits {
-                    base: "main".into(),
-                    commits: vec![
-                        WireCommit {
-                            sha: "abcdef1234".into(),
-                            short_sha: "abcdef1".into(),
-                            subject: "Add a limiter".into(),
-                            author: WireCommitAuthor::Claude,
-                            committed_at_ms: 9,
-                            added: 5,
-                            removed: 6,
-                        },
-                        WireCommit {
-                            sha: "1234".into(),
-                            short_sha: "123".into(),
-                            subject: "Theirs".into(),
-                            author: WireCommitAuthor::Other { name: "Ada".into() },
-                            committed_at_ms: 8,
-                            added: 0,
-                            removed: 0,
-                        },
-                    ],
-                    omitted: 3,
+                    local: vec![WireCommit {
+                        sha: "abcdef1234".into(),
+                        short_sha: "abcdef1".into(),
+                        subject: "Add a limiter".into(),
+                        author: WireCommitAuthor::Claude,
+                        committed_at_ms: 9,
+                    }],
+                    remote: vec![WireCommit {
+                        sha: "1234".into(),
+                        short_sha: "123".into(),
+                        subject: "Theirs".into(),
+                        author: WireCommitAuthor::Other { name: "Ada".into() },
+                        committed_at_ms: 8,
+                    }],
+                    more: true,
                     user_name: None,
                 }),
             })

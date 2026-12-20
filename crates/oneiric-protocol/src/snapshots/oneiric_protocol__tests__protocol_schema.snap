@@ -1313,30 +1313,34 @@ expression: json_schema()
         ]
       },
       "WireBranchCommits": {
-        "description": "The commits on a thread's branch that are not on its base (ADR 0018).",
+        "description": "The commits a thread's `HEAD` reaches, newest first, at most 500 in\nall (ADR 0018).",
         "properties": {
-          "base": {
-            "description": "What they are compared with: the default branch (`main`), or on it\nthe upstream (`origin/main`), so the list is what is not pushed.",
-            "type": "string"
-          },
-          "commits": {
-            "description": "Newest first; at most 200.",
+          "local": {
+            "description": "The commits on no remote-tracking branch: never pushed anywhere.\nWith no remote at all, every commit.",
             "items": {
               "$ref": "#/$defs/WireCommit"
             },
             "type": "array"
           },
-          "omitted": {
-            "description": "How many more there are than `commits` lists; left out when none.",
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
+          "more": {
+            "description": "Whether the history goes on past what is listed. Left out while\nfalse.",
+            "type": "boolean"
+          },
+          "remote": {
+            "description": "The commits a remote-tracking branch has.",
+            "items": {
+              "$ref": "#/$defs/WireCommit"
+            },
+            "type": "array"
+          },
+          "user_name": {
+            "description": "The repository's `user.name`, for the user's own commits; left\nout when it has none.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "required": [
-          "base",
-          "commits"
-        ],
         "type": "object"
       },
       "WireChangeKind": {
@@ -1410,25 +1414,13 @@ expression: json_schema()
         "type": "object"
       },
       "WireCommit": {
-        "description": "One commit on a thread's branch.",
+        "description": "One commit.",
         "properties": {
-          "added": {
-            "description": "Lines it adds against its first parent (a binary file counts none).",
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
           "author": {
             "$ref": "#/$defs/WireCommitAuthor"
           },
           "committed_at_ms": {
             "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "removed": {
-            "description": "Lines it removes against its first parent.",
-            "format": "uint32",
             "minimum": 0,
             "type": "integer"
           },
@@ -1450,9 +1442,7 @@ expression: json_schema()
           "short_sha",
           "subject",
           "author",
-          "committed_at_ms",
-          "added",
-          "removed"
+          "committed_at_ms"
         ],
         "type": "object"
       },
@@ -2349,7 +2339,7 @@ expression: json_schema()
                 "type": "null"
               }
             ],
-            "description": "The commits on the branch that are not on its base (ADR 0018); left\nout when there is no base to compare with (no default branch known,\nor on it with no upstream) or no commit yet."
+            "description": "The commits `HEAD` reaches, local apart from remote (ADR 0018);\nleft out with no commit yet."
           },
           "default_branch": {
             "description": "The repository's default branch (`origin/HEAD`'s, else `main` or\n`master`), if known: committing on it in the project's own folder\nis worth a second thought.",

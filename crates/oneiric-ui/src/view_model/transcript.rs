@@ -932,7 +932,7 @@ pub fn day_label(day: i64, today: i64) -> String {
 
 /// The calendar date (year, month from 1, day from 1) of a day counted
 /// from the Unix epoch (Howard Hinnant's `civil_from_days`).
-fn civil(day: i64) -> (i64, i64, i64) {
+pub(crate) fn civil(day: i64) -> (i64, i64, i64) {
     let z = day + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);

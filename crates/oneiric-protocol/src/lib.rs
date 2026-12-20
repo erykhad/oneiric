@@ -1553,35 +1553,37 @@ mod tests {
     fn branch_commits_say_who_made_each_and_leave_out_what_is_empty() {
         use git::{WireBranchCommits, WireCommit, WireCommitAuthor};
         let commits = WireBranchCommits {
-            base: "main".into(),
-            commits: vec![
-                WireCommit {
-                    sha: "e7f0c21aa".into(),
-                    short_sha: "e7f0c21".into(),
-                    subject: "Remove unused import".into(),
-                    author: WireCommitAuthor::Claude,
-                    committed_at_ms: 5,
-                    added: 0,
-                    removed: 1,
-                },
-                WireCommit {
-                    sha: "8d2b771bb".into(),
-                    short_sha: "8d2b771".into(),
-                    subject: "Wire limiter".into(),
-                    author: WireCommitAuthor::Other { name: "Ada".into() },
-                    committed_at_ms: 4,
-                    added: 6,
-                    removed: 2,
-                },
-            ],
-            omitted: 0,
+            local: vec![WireCommit {
+                sha: "e7f0c21aa".into(),
+                short_sha: "e7f0c21".into(),
+                subject: "Remove unused import".into(),
+                author: WireCommitAuthor::Claude,
+                committed_at_ms: 5,
+            }],
+            remote: vec![WireCommit {
+                sha: "8d2b771bb".into(),
+                short_sha: "8d2b771".into(),
+                subject: "Wire limiter".into(),
+                author: WireCommitAuthor::Other { name: "Ada".into() },
+                committed_at_ms: 4,
+            }],
+            more: false,
             user_name: None,
         };
-        let json = r#"{"base":"main","commits":[{"sha":"e7f0c21aa","short_sha":"e7f0c21","subject":"Remove unused import","author":{"kind":"claude"},"committed_at_ms":5,"added":0,"removed":1},{"sha":"8d2b771bb","short_sha":"8d2b771","subject":"Wire limiter","author":{"kind":"other","name":"Ada"},"committed_at_ms":4,"added":6,"removed":2}]}"#;
+        let json = r#"{"local":[{"sha":"e7f0c21aa","short_sha":"e7f0c21","subject":"Remove unused import","author":{"kind":"claude"},"committed_at_ms":5}],"remote":[{"sha":"8d2b771bb","short_sha":"8d2b771","subject":"Wire limiter","author":{"kind":"other","name":"Ada"},"committed_at_ms":4}]}"#;
         assert_eq!(serde_json::to_string(&commits).unwrap(), json);
         assert_eq!(
             serde_json::from_str::<WireBranchCommits>(json).unwrap(),
             commits
+        );
+        assert_eq!(
+            serde_json::from_str::<WireBranchCommits>("{}").unwrap(),
+            WireBranchCommits {
+                local: Vec::new(),
+                remote: Vec::new(),
+                more: false,
+                user_name: None,
+            }
         );
     }
 }
