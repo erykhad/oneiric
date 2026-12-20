@@ -140,6 +140,17 @@ pub enum WorkspaceEvent {
         paths: Vec<String>,
         staged: bool,
     },
+    /// Read `thread_id`'s changes from `source` (a branch against its
+    /// base, a commit, a turn); they arrive through
+    /// [`WorkspaceView::changes_read`].
+    ReadChanges {
+        request_id: u64,
+        thread_id: ThreadId,
+        source: oneiric_protocol::git::WireChangesSource,
+    },
+    /// Read what `thread_id`'s Changes mode menu offers; it arrives
+    /// through [`WorkspaceView::change_sources`].
+    ReadChangeSources { thread_id: ThreadId },
     /// Ask the daemon to draft a commit message for `thread_id`'s changes,
     /// for the commit message editor. It arrives through
     /// [`WorkspaceView::commit_draft`].
@@ -473,6 +484,8 @@ pub struct WorkspaceView {
     message: Entity<InputState>,
     /// The Changes tab's commit box (board 0).
     commit_box: git::CommitBox,
+    /// The Changes tab's mode menu, while it is open.
+    mode_menu: Option<gpui::WeakEntity<gpui_component::menu::PopupMenu>>,
     /// The placeholder it was last given ([`Self::sync_message_placeholder`]).
     message_placeholder: &'static str,
     /// The field in the row being renamed; one rename at a time.
@@ -575,6 +588,7 @@ impl WorkspaceView {
             composer,
             message,
             commit_box: git::CommitBox::new(window, cx),
+            mode_menu: None,
             message_placeholder: MESSAGE_PLACEHOLDER,
             rename,
             focus: cx.focus_handle(),
@@ -725,6 +739,48 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.model.changes_mut().set(thread_id, status);
+        if self.model.changes().thread_id() == Some(thread_id) {
+            for request in self.model.changes_mut().after_status() {
+                self.request_changes(request, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The daemon read `thread_id`'s changes from `source`.
+    pub fn changes_read(
+        &mut self,
+        request_id: u64,
+        thread_id: ThreadId,
+        source: oneiric_protocol::git::WireChangesSource,
+        changes: oneiric_protocol::git::WireSourceChanges,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .changes_mut()
+            .changes_read(request_id, thread_id, &source, changes);
+        cx.notify();
+    }
+
+    /// The daemon read what `thread_id`'s Changes mode menu offers.
+    pub fn change_sources(
+        &mut self,
+        thread_id: ThreadId,
+        sources: oneiric_protocol::git::WireChangeSources,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.changes_mut().sources_read(thread_id, sources);
+        // The mode menu, if open, offers what just came.
+        if let Some(menu) = self.mode_menu.as_ref().and_then(gpui::WeakEntity::upgrade) {
+            let items = self.model.changes().mode_menu();
+            let view = cx.entity().downgrade();
+            menu.update(cx, |menu, cx| {
+                menu.rebuild(window, cx, move |popup, window, cx| {
+                    changes::fill_mode_menu(popup, items, view, window, cx)
+                });
+            });
+        }
         cx.notify();
     }
 

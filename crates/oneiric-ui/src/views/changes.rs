@@ -23,6 +23,7 @@ use gpui::{
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, v_virtual_list};
+use oneiric_protocol::git::WireChangesSource;
 
 use super::{WorkspaceEvent, WorkspaceView};
 use crate::components::{Checkbox, EmptyState, MenuTrigger, SplitButton, TriggerFace};
@@ -31,8 +32,8 @@ use crate::theme::{
     ActiveColors as _, BarHeight, Color, IconSize, StyledTypography as _, TextSize,
 };
 use crate::view_model::changes::{
-    Badge, ChangeRow, ChangesBody, CheckState, FileRow, Section, Stage, UNCOMMITTED_LABEL,
-    VIEW_OPTIONS_LABEL,
+    Badge, COMMIT_SOURCE_LABEL, COMPARE_LABEL, ChangeRow, ChangesBody, ChangesRequest, CheckState,
+    FileRow, ModeChoice, ModeMenu, Section, Stage, TURN_SOURCE_LABEL, VIEW_OPTIONS_LABEL,
 };
 
 const PLUS_ICON: &str = "icons/plus.svg";
@@ -94,13 +95,7 @@ impl WorkspaceView {
         let colors = cx.colors().clone();
         let busy = self.git_busy();
         let changes = self.model.changes();
-        let mode = MenuTrigger::new(
-            Tag::new(selector::CHANGES_MODE, Role::Button, UNCOMMITTED_LABEL),
-            TriggerFace::Picker,
-        )
-        .dropdown_menu_with_anchor(Anchor::TopLeft, |menu, _, _| {
-            menu.item(PopupMenuItem::new(UNCOMMITTED_LABEL).checked(true))
-        });
+        let mode = self.render_mode_menu(cx);
         let diff_stat = changes.diff_stat().map(|(added, removed)| {
             div()
                 .flex_none()
@@ -201,6 +196,59 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    /// Zed's mode menu (`render_changes_mode_menu`): a 12px label and a
+    /// muted chevron; in it "Uncommitted" with its check at the end, then
+    /// "Compare Against Base" opening the branches, and the branch's
+    /// commits and the thread's turns, each opening its own list.
+    fn render_mode_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let changes = self.model.changes();
+        let view = cx.entity().downgrade();
+        MenuTrigger::new(
+            Tag::new(selector::CHANGES_MODE, Role::Button, changes.mode_label()),
+            TriggerFace::Picker,
+        )
+        .dropdown_menu_with_anchor(Anchor::TopLeft, move |popup, window, cx| {
+            let Some(this) = view.upgrade() else {
+                return popup;
+            };
+            // Kept while it is open, so it is filled again when the sources
+            // come: a turn's end snapshot may land after the status that
+            // asked for them.
+            let menu = cx.entity().downgrade();
+            let items = this.update(cx, |this, cx| {
+                this.mode_menu = Some(menu);
+                this.request_changes(ChangesRequest::Sources, cx);
+                this.model.changes().mode_menu()
+            });
+            fill_mode_menu(popup, items, view.clone(), window, cx)
+        })
+        .into_any_element()
+    }
+
+    /// Show `source`'s changes, asking the daemon for them if they are
+    /// another source's.
+    fn choose_source(&mut self, source: WireChangesSource, cx: &mut Context<Self>) {
+        if let Some(request) = self.model.changes_mut().choose_source(source) {
+            self.request_changes(request, cx);
+        }
+        cx.notify();
+    }
+
+    /// Ask the daemon for what `request` names, for the thread shown.
+    pub(super) fn request_changes(&self, request: ChangesRequest, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.model.changes().thread_id() else {
+            return;
+        };
+        cx.emit(match request {
+            ChangesRequest::Sources => WorkspaceEvent::ReadChangeSources { thread_id },
+            ChangesRequest::Changes { request_id, source } => WorkspaceEvent::ReadChanges {
+                request_id,
+                thread_id,
+                source,
+            },
+        });
+    }
+
     /// Stage or unstage as a checkbox or Stage All asks, unless git waits.
     fn stage_files(&mut self, stage: Option<Stage>, cx: &mut Context<Self>) {
         if let Some((thread_id, Stage { paths, staged })) = self.model.stage(stage) {
@@ -263,25 +311,27 @@ impl WorkspaceView {
 fn section(
     key: Section,
     count: usize,
-    checked: CheckState,
+    checked: Option<CheckState>,
     collapsed: bool,
     busy: bool,
     cx: &mut Context<WorkspaceView>,
 ) -> AnyElement {
     let colors = cx.colors().clone();
-    let checkbox = Checkbox::new(
-        Tag::new(
-            selector::change_section_checkbox(key.title()),
-            Role::CheckBox,
-            format!("{} {}", stage_verb(checked), key.title()),
-        ),
-        checked,
-    )
-    .disabled(busy)
-    .on_click(cx.listener(move |this, _, _window, cx| {
-        let stage = this.model.changes().toggle_section(key);
-        this.stage_files(stage, cx);
-    }));
+    let checkbox = checked.map(|checked| {
+        Checkbox::new(
+            Tag::new(
+                selector::change_section_checkbox(key.title()),
+                Role::CheckBox,
+                format!("{} {}", stage_verb(checked), key.title()),
+            ),
+            checked,
+        )
+        .disabled(busy)
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            let stage = this.model.changes().toggle_section(key);
+            this.stage_files(stage, cx);
+        }))
+    });
     div()
         .id(ElementId::Name(
             selector::change_section(key.title()).into(),
@@ -337,7 +387,7 @@ fn section(
                 .text_color(colors.color(Color::Muted))
                 .child(count.to_string()),
         )
-        .child(checkbox)
+        .children(checkbox)
         .tagged(Tag::new(
             selector::change_section(key.title()),
             Role::Button,
@@ -433,19 +483,21 @@ fn file_row(
             )
     });
     let path = file.path.clone();
-    let checkbox = Checkbox::new(
-        Tag::new(
-            selector::change_file_checkbox(index),
-            Role::CheckBox,
-            format!("{} {}", stage_verb(file.checked), file.path),
-        ),
-        file.checked,
-    )
-    .disabled(busy)
-    .on_click(cx.listener(move |this, _, _window, cx| {
-        let stage = this.model.changes().toggle_file(&path);
-        this.stage_files(stage, cx);
-    }));
+    let checkbox = file.checked.map(|checked| {
+        Checkbox::new(
+            Tag::new(
+                selector::change_file_checkbox(index),
+                Role::CheckBox,
+                format!("{} {}", stage_verb(checked), file.path),
+            ),
+            checked,
+        )
+        .disabled(busy)
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            let stage = this.model.changes().toggle_file(&path);
+            this.stage_files(stage, cx);
+        }))
+    });
     let title = file.title.clone();
     let name = div().flex_none().child(file.name.clone());
     let name = if deleted { name.line_through() } else { name };
@@ -483,7 +535,7 @@ fn file_row(
                 .child(folder),
         )
         .children(lines)
-        .child(checkbox)
+        .children(checkbox)
         .tagged(Tag::new(
             selector::change_file(index),
             Role::ListItem,
@@ -512,4 +564,67 @@ fn stage_verb(state: CheckState) -> &'static str {
         CheckState::Checked => "Unstage",
         CheckState::Unchecked | CheckState::Indeterminate => "Stage",
     }
+}
+
+/// A scrollable submenu of `items` (a label, whether it is the one shown,
+/// what choosing it does), checks at the end, as Zed's lists are.
+fn choose_list<F>(
+    window: &mut Window,
+    cx: &mut App,
+    items: impl Iterator<Item = (String, bool, F)>,
+) -> gpui::Entity<gpui_component::menu::PopupMenu>
+where
+    F: Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+{
+    let items: Vec<(String, bool, F)> = items.collect();
+    gpui_component::menu::PopupMenu::build(window, cx, move |mut menu, _, _| {
+        menu = menu
+            .check_side(gpui_component::Side::Right)
+            .scrollable(true)
+            .max_h(px(360.));
+        for (label, chosen, on_click) in items {
+            menu = menu.item(PopupMenuItem::new(label).checked(chosen).on_click(on_click));
+        }
+        menu
+    })
+}
+
+/// Zed's mode menu's items from `menu`: "Uncommitted" with its check at
+/// the end, then each non-empty list as a submenu.
+pub(super) fn fill_mode_menu(
+    popup: gpui_component::menu::PopupMenu,
+    menu: ModeMenu,
+    view: gpui::WeakEntity<WorkspaceView>,
+    window: &mut Window,
+    cx: &mut Context<gpui_component::menu::PopupMenu>,
+) -> gpui_component::menu::PopupMenu {
+    let choose = |choice: &ModeChoice| {
+        let view = view.clone();
+        let source = choice.source.clone();
+        move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+            let source = source.clone();
+            let _ = view.update(cx, |this, cx| this.choose_source(source, cx));
+        }
+    };
+    let mut popup = popup.check_side(gpui_component::Side::Right).item(
+        PopupMenuItem::new(menu.uncommitted.label.clone())
+            .checked(menu.uncommitted.chosen)
+            .on_click(choose(&menu.uncommitted)),
+    );
+    for (label, choices) in [
+        (COMPARE_LABEL, &menu.branches),
+        (COMMIT_SOURCE_LABEL, &menu.commits),
+        (TURN_SOURCE_LABEL, &menu.turns),
+    ] {
+        if choices.is_empty() {
+            continue;
+        }
+        let items: Vec<_> = choices
+            .iter()
+            .map(|choice| (choice.label.clone(), choice.chosen, choose(choice)))
+            .collect();
+        let list = choose_list(window, cx, items.into_iter());
+        popup = popup.item(PopupMenuItem::submenu(label, list));
+    }
+    popup
 }

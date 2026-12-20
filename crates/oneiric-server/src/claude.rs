@@ -262,7 +262,9 @@ impl Executor for ClaudeExecutor {
             // Not a turn: the daemon's executor runs it.
             Effect::CreateWorktree { .. }
             | Effect::RemoveWorktree { .. }
-            | Effect::RunGitAction { .. } => NoExecutor.run(effect, ctx),
+            | Effect::RunGitAction { .. }
+            | Effect::SnapshotTurn { .. }
+            | Effect::DropSnapshots { .. } => NoExecutor.run(effect, ctx),
         }
     }
 }

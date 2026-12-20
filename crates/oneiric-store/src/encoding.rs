@@ -15,7 +15,7 @@
 
 use oneiric_core::{
     AlwaysAllow, ApprovalRequest, Effect, Event, PermissionMode, ProjectId, ProjectRoot, ThreadId,
-    Timestamp, TurnOutcome, TurnUsage, WorkingFolder,
+    Timestamp, TurnOutcome, TurnPoint, TurnUsage, WorkingFolder,
 };
 use serde::{Deserialize, Serialize};
 
@@ -919,6 +919,28 @@ enum StoredEffect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         new_branch: Option<String>,
     },
+    /// Schema 16.
+    SnapshotTurn {
+        thread_id: u64,
+        turn: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_root: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
+        point: StoredTurnPoint,
+    },
+    /// Schema 16.
+    DropSnapshots {
+        thread_id: u64,
+        repo: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredTurnPoint {
+    Start,
+    End,
 }
 
 pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error> {
@@ -1015,6 +1037,25 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             action: (*action).into(),
             message: message.clone(),
             new_branch: new_branch.clone(),
+        },
+        Effect::SnapshotTurn {
+            thread_id,
+            turn,
+            folder,
+            point,
+        } => StoredEffect::SnapshotTurn {
+            thread_id: thread_id.get(),
+            turn: *turn,
+            project_root: stored_root(folder),
+            worktree: stored_worktree(folder),
+            point: match point {
+                TurnPoint::Start => StoredTurnPoint::Start,
+                TurnPoint::End => StoredTurnPoint::End,
+            },
+        },
+        Effect::DropSnapshots { thread_id, repo } => StoredEffect::DropSnapshots {
+            thread_id: thread_id.get(),
+            repo: repo.as_str().to_owned(),
         },
     };
     serde_json::to_string(&stored)
@@ -1114,6 +1155,25 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             action: action.into(),
             message,
             new_branch,
+        },
+        StoredEffect::SnapshotTurn {
+            thread_id,
+            turn,
+            project_root,
+            worktree,
+            point,
+        } => Effect::SnapshotTurn {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+            folder: folder_of(project_root, worktree),
+            point: match point {
+                StoredTurnPoint::Start => TurnPoint::Start,
+                StoredTurnPoint::End => TurnPoint::End,
+            },
+        },
+        StoredEffect::DropSnapshots { thread_id, repo } => Effect::DropSnapshots {
+            thread_id: ThreadId::new(thread_id),
+            repo: ProjectRoot::from_stored(repo),
         },
     })
 }
@@ -2211,6 +2271,33 @@ mod tests {
                 },
                 r#"{"type":"run_git_action","thread_id":3,"worktree":"C:\\wt\\app\\thread-3","action":"pull"}"#,
             ),
+            (
+                Effect::SnapshotTurn {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    folder: WorkingFolder::Project(ProjectRoot::from_stored(
+                        "C:\\work\\app".into(),
+                    )),
+                    point: TurnPoint::Start,
+                },
+                r#"{"type":"snapshot_turn","thread_id":3,"turn":2,"project_root":"C:\\work\\app","point":"start"}"#,
+            ),
+            (
+                Effect::SnapshotTurn {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    folder: WorkingFolder::Worktree("C:\\wt\\app\\thread-3".into()),
+                    point: TurnPoint::End,
+                },
+                r#"{"type":"snapshot_turn","thread_id":3,"turn":2,"worktree":"C:\\wt\\app\\thread-3","point":"end"}"#,
+            ),
+            (
+                Effect::DropSnapshots {
+                    thread_id: ThreadId::new(3),
+                    repo: ProjectRoot::from_stored("C:\\work\\app".into()),
+                },
+                r#"{"type":"drop_snapshots","thread_id":3,"repo":"C:\\work\\app"}"#,
+            ),
         ];
         for (effect, json) in pinned {
             // A new variant fails to compile here: pin its format, and bump
@@ -2224,7 +2311,9 @@ mod tests {
                 | Effect::EndRun { .. }
                 | Effect::CreateWorktree { .. }
                 | Effect::RemoveWorktree { .. }
-                | Effect::RunGitAction { .. } => {}
+                | Effect::RunGitAction { .. }
+                | Effect::SnapshotTurn { .. }
+                | Effect::DropSnapshots { .. } => {}
             }
             assert_eq!(encode_effect(&effect).unwrap(), json);
             assert_eq!(decode_effect(json).unwrap(), effect);

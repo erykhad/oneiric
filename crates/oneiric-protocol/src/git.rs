@@ -68,6 +68,54 @@ pub struct WireCommit {
     pub has_parent: bool,
 }
 
+/// Whose changes the Changes tab lists (ADR 0018), as Zed's mode menu
+/// chooses them, with commits and turns besides.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireChangesSource {
+    /// The working tree against the last commit: the git status.
+    #[default]
+    Uncommitted,
+    /// What differs from where the checked-out branch left `branch`
+    /// (their merge base) up to the working tree, untracked files too.
+    Base { branch: String },
+    /// What commit `sha` changed against its parent (a merge, against its
+    /// first parent: what it brought in).
+    Commit { sha: String },
+    /// What the thread's turn `turn` changed: its snapshots at its start
+    /// and end.
+    Turn { turn: u64 },
+}
+
+/// The files of a source other than the working tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WireSourceChanges {
+    /// The files, sorted by path, at most 2,000, none staged.
+    Files {
+        files: Vec<WireChangedFile>,
+        /// How many more files changed; left out when none.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        omitted: u32,
+    },
+    /// Git could not say (no such branch or commit, a turn with no
+    /// snapshots, not a repository): why.
+    Unavailable { message: String },
+}
+
+/// What the Changes tab's mode menu offers for a thread's repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireChangeSources {
+    /// Its branches, the default first, then the most recently committed
+    /// to, at most 100; not the one checked out.
+    pub branches: Vec<String>,
+    /// The checked-out branch's own commits (not on the default branch),
+    /// or, on the default branch, its latest: newest first, at most 50.
+    pub commits: Vec<WireCommit>,
+    /// The thread's turns with snapshots at both ends, oldest first.
+    pub turns: Vec<u64>,
+}
+
 /// What the git button runs in a thread's working folder (ADR 0017).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

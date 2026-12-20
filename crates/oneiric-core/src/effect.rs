@@ -4,7 +4,8 @@
 //! [`Command`], decided like any other.
 
 use crate::{
-    ApprovalDecision, Command, GitAction, PermissionMode, ProjectRoot, ThreadId, WorkingFolder,
+    ApprovalDecision, Command, GitAction, PermissionMode, ProjectRoot, ThreadId, TurnPoint,
+    WorkingFolder,
 };
 
 /// A side effect a decision asks for, committed with its events so it
@@ -113,6 +114,21 @@ pub enum Effect {
         message: Option<String>,
         new_branch: Option<String>,
     },
+    /// Snapshot `folder`'s working tree as the thread's turn `turn` begins
+    /// or ends (ADR 0018), for what the turn changed. It reports nothing:
+    /// a snapshot that fails only leaves that turn without its changes.
+    SnapshotTurn {
+        thread_id: ThreadId,
+        turn: u64,
+        folder: WorkingFolder,
+        point: TurnPoint,
+    },
+    /// Delete a deleted thread's turn snapshots from the repository at
+    /// `repo` (ADR 0018). It reports nothing.
+    DropSnapshots {
+        thread_id: ThreadId,
+        repo: ProjectRoot,
+    },
 }
 
 impl Effect {
@@ -173,6 +189,14 @@ impl Effect {
                 thread_id: *thread_id,
                 failure: Some("The daemon stopped before the git action finished.".into()),
             },
+            // A missing snapshot only leaves a turn without its changes,
+            // and the refs of a deleted thread stay until deleted by hand:
+            // neither is worth running again, and nothing else changes.
+            Self::SnapshotTurn { thread_id, .. } | Self::DropSnapshots { thread_id, .. } => {
+                Command::NoteSnapshotMissed {
+                    thread_id: *thread_id,
+                }
+            }
         }
     }
 }
@@ -180,6 +204,24 @@ impl Effect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A snapshot the daemon stopped before is not taken again: its
+    /// interruption changes nothing.
+    #[test]
+    fn an_interrupted_snapshot_changes_nothing() {
+        let snapshot = Effect::SnapshotTurn {
+            thread_id: ThreadId::new(2),
+            turn: 1,
+            folder: WorkingFolder::Home,
+            point: TurnPoint::End,
+        };
+        assert_eq!(
+            snapshot.interrupted(),
+            Command::NoteSnapshotMissed {
+                thread_id: ThreadId::new(2)
+            }
+        );
+    }
 
     #[test]
     fn an_interrupted_turn_ends_the_threads_running_turn() {
