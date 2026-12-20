@@ -39,8 +39,8 @@ use oneiric_protocol::git::WireGitRun;
 use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
     ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireMachine,
-    WirePermissionMode, WireProject, WireQueuedMessage, WireThread, WireThreadStatus, WireWorktree,
-    WireWorktreeStatus,
+    WirePermissionMode, WireProject, WireQueuedMessage, WireSetupFailure, WireThread,
+    WireThreadStatus, WireWorktree, WireWorktreeStatus,
 };
 
 pub use self::git::{CommitEditor, GitClick, GitGuard, GuardAnswer};
@@ -128,7 +128,12 @@ pub struct WorktreeHint {
     pub tooltip: String,
     /// It could not be made: shown as an error.
     pub failed: bool,
+    /// Its setup script failed: shown as a warning.
+    pub warning: bool,
 }
+
+/// How many of a failed setup script's last lines its tooltip shows.
+const SETUP_OUTPUT_LINES: usize = 12;
 
 /// The chip on a thread's composer that says the permission mode it keeps
 /// as its own, with what that means.
@@ -441,6 +446,9 @@ pub struct WorkspaceModel {
     /// `providers.claude.autoResume` as the daemon last sent it, for what
     /// following the setting means.
     auto_resume_setting: Option<bool>,
+    /// The `git.confirmDefaultBranchCommit` setting: whether the git
+    /// button asks before committing on the default branch.
+    commit_guard_setting: bool,
     /// The time the sidebar's ages are worked out at, in milliseconds since
     /// the Unix epoch, as the view last said ([`Self::set_now`]).
     now_ms: u64,
@@ -483,6 +491,7 @@ impl Default for WorkspaceModel {
             machine: None,
             usage: None,
             auto_resume_setting: None,
+            commit_guard_setting: true,
             now_ms: 0,
             transcript: TranscriptModel::default(),
             subagents: SubagentsModel::default(),
@@ -1007,21 +1016,38 @@ impl WorkspaceModel {
     /// if it has none, or for a draft.
     pub fn worktree_hint(&self) -> Option<WorktreeHint> {
         let worktree = self.thread(self.selected_thread()?)?.worktree.as_ref()?;
-        Some(match &worktree.status {
-            WireWorktreeStatus::Creating => WorktreeHint {
+        Some(match (&worktree.status, &worktree.setup_failure) {
+            (WireWorktreeStatus::Creating, _) => WorktreeHint {
                 text: format!("{} · making worktree…", worktree.branch),
                 tooltip: "Messages wait until the worktree is ready.".into(),
                 failed: false,
+                warning: false,
             },
-            WireWorktreeStatus::Ready { path } => WorktreeHint {
+            (WireWorktreeStatus::SettingUp { script, .. }, _) => WorktreeHint {
+                text: format!("{} · running setup…", worktree.branch),
+                tooltip: format!(
+                    "Running the setup script: {script}\nMessages wait until it ends."
+                ),
+                failed: false,
+                warning: false,
+            },
+            (WireWorktreeStatus::Ready { .. }, Some(failure)) => WorktreeHint {
+                text: format!("{} · setup failed", worktree.branch),
+                tooltip: setup_tooltip(failure),
+                failed: false,
+                warning: true,
+            },
+            (WireWorktreeStatus::Ready { path }, None) => WorktreeHint {
                 text: format!("{} · worktree", worktree.branch),
                 tooltip: path.clone(),
                 failed: false,
+                warning: false,
             },
-            WireWorktreeStatus::Failed { message } => WorktreeHint {
+            (WireWorktreeStatus::Failed { message }, _) => WorktreeHint {
                 text: "Worktree failed".into(),
                 tooltip: message.clone(),
                 failed: true,
+                warning: false,
             },
         })
     }
@@ -1561,6 +1587,11 @@ impl WorkspaceModel {
 
     /// The setting a thread with no choice of its own follows
     /// (`providers.claude.autoResume`), as the daemon last sent it.
+    /// The `git.confirmDefaultBranchCommit` setting, as the daemon sent it.
+    pub fn set_commit_guard_setting(&mut self, on: bool) {
+        self.commit_guard_setting = on;
+    }
+
     pub fn set_auto_resume_setting(&mut self, on: Option<bool>) {
         self.auto_resume_setting = on;
     }
@@ -1873,6 +1904,20 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         worktree: thread.worktree.as_deref().cloned(),
         git: thread.git.as_deref().cloned(),
     }
+}
+
+/// What a failed setup script's hint shows on hover: why, the last lines
+/// it printed, and what sending a message does.
+fn setup_tooltip(failure: &WireSetupFailure) -> String {
+    let lines: Vec<&str> = failure.output.trim_end().lines().collect();
+    let tail = lines[lines.len().saturating_sub(SETUP_OUTPUT_LINES)..].join("\n");
+    let mut tooltip = failure.message.clone();
+    if !tail.is_empty() {
+        tooltip.push_str("\n\n");
+        tooltip.push_str(&tail);
+    }
+    tooltip.push_str("\n\nSending a message goes on without it.");
+    tooltip
 }
 
 /// Whether deleting `thread` removes a worktree of its own: one ready or
@@ -2254,6 +2299,7 @@ mod tests {
                 t.worktree = Some(Box::new(WireWorktree {
                     branch: "oneiric/thread-1".into(),
                     status,
+                    setup_failure: None,
                 }));
             })
         };
@@ -2264,6 +2310,7 @@ mod tests {
                 text: "oneiric/thread-1 · making worktree…".into(),
                 tooltip: "Messages wait until the worktree is ready.".into(),
                 failed: false,
+                warning: false,
             })
         );
         model.upsert_thread(&with(WireWorktreeStatus::Ready {
@@ -2275,6 +2322,7 @@ mod tests {
                 text: "oneiric/thread-1 · worktree".into(),
                 tooltip: "C:\\wt\\app\\thread-1".into(),
                 failed: false,
+                warning: false,
             })
         );
         model.upsert_thread(&with(WireWorktreeStatus::Failed {
@@ -2286,6 +2334,132 @@ mod tests {
                 text: "Worktree failed".into(),
                 tooltip: "fatal: not a git repository".into(),
                 failed: true,
+                warning: false,
+            })
+        );
+    }
+
+    /// While the setup script runs the composer says so, and a failed one
+    /// is a warning with its output, until the thread goes on.
+    #[test]
+    fn the_composer_says_the_setup_script_runs_or_failed() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.select_thread(ThreadId::new(1));
+        let with = |status, setup_failure| {
+            archived(thread(1, Some(1), "t"), |t| {
+                t.worktree = Some(Box::new(WireWorktree {
+                    branch: "oneiric/thread-1".into(),
+                    status,
+                    setup_failure,
+                }));
+            })
+        };
+        model.upsert_thread(&with(
+            WireWorktreeStatus::SettingUp {
+                path: "C:\\wt\\app\\thread-1".into(),
+                script: "pnpm i".into(),
+            },
+            None,
+        ));
+        assert_eq!(
+            model.worktree_hint(),
+            Some(WorktreeHint {
+                text: "oneiric/thread-1 · running setup…".into(),
+                tooltip: "Running the setup script: pnpm i\nMessages wait until it ends.".into(),
+                failed: false,
+                warning: false,
+            })
+        );
+        let output = (1..=30).map(|n| format!("line {n}")).collect::<Vec<_>>();
+        model.upsert_thread(&with(
+            WireWorktreeStatus::Ready {
+                path: "C:\\wt\\app\\thread-1".into(),
+            },
+            Some(WireSetupFailure {
+                message: "The setup script exited with code 1.".into(),
+                output: output.join("\n"),
+            }),
+        ));
+        let hint = model.worktree_hint().unwrap();
+        assert_eq!(hint.text, "oneiric/thread-1 · setup failed");
+        assert!(hint.warning && !hint.failed);
+        assert!(
+            hint.tooltip
+                .starts_with("The setup script exited with code 1.\n\n"),
+            "{}",
+            hint.tooltip
+        );
+        // Only the end of what it printed.
+        assert!(hint.tooltip.contains("line 30"), "{}", hint.tooltip);
+        assert!(!hint.tooltip.contains("line 2\n"), "{}", hint.tooltip);
+        assert!(
+            hint.tooltip
+                .ends_with("Sending a message goes on without it."),
+            "{}",
+            hint.tooltip
+        );
+    }
+
+    /// A thread's row says its worktree is being made or set up, or that
+    /// it or its setup failed, while no turn says more.
+    #[test]
+    fn a_thread_row_says_how_its_worktree_stands() {
+        let row_for = |status, setup_failure| {
+            let mut model = WorkspaceModel::fixture(0);
+            let mut row = thread(1, None, "t");
+            row.worktree = Some(Box::new(WireWorktree {
+                branch: "b".into(),
+                status,
+                setup_failure,
+            }));
+            model.show_snapshot(&[], &[row]);
+            row_status(&model)
+        };
+        let ready = || WireWorktreeStatus::Ready { path: "p".into() };
+        assert_eq!(row_for(ready(), None), None);
+        assert_eq!(
+            row_for(WireWorktreeStatus::Creating, None),
+            Some(RowStatus {
+                label: "Making worktree…".into(),
+                tone: Tone::Accent,
+            })
+        );
+        assert_eq!(
+            row_for(
+                WireWorktreeStatus::SettingUp {
+                    path: "p".into(),
+                    script: "s".into(),
+                },
+                None
+            ),
+            Some(RowStatus {
+                label: "Setting up…".into(),
+                tone: Tone::Accent,
+            })
+        );
+        assert_eq!(
+            row_for(
+                ready(),
+                Some(WireSetupFailure {
+                    message: "m".into(),
+                    output: String::new(),
+                })
+            ),
+            Some(RowStatus {
+                label: "Setup failed".into(),
+                tone: Tone::Warning,
+            })
+        );
+        assert_eq!(
+            row_for(
+                WireWorktreeStatus::Failed {
+                    message: "m".into()
+                },
+                None
+            ),
+            Some(RowStatus {
+                label: "Worktree failed".into(),
+                tone: Tone::Error,
             })
         );
     }
@@ -4266,6 +4440,7 @@ mod tests {
                 t.worktree = Some(Box::new(WireWorktree {
                     branch: format!("oneiric/thread-{id}"),
                     status,
+                    setup_failure: None,
                 }));
             })
         };
@@ -4321,6 +4496,7 @@ mod tests {
             t.worktree = Some(Box::new(WireWorktree {
                 branch: "oneiric/thread-2".into(),
                 status: WireWorktreeStatus::Creating,
+                setup_failure: None,
             }));
         }));
         assert!(

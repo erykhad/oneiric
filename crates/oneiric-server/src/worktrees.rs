@@ -1,7 +1,8 @@
 //! The daemon's executor: [`DaemonExecutor`] runs [`Effect::CreateWorktree`],
 //! [`Effect::RemoveWorktree`] and [`Effect::RunGitAction`] itself, through
 //! the user's `git` (`oneiric-git`), and hands every other effect, a
-//! thread's turns, to the Claude provider's executor.
+//! thread's turns, to the Claude provider's executor. A new worktree's
+//! setup script runs as part of making it ([`setup`], ADR 0018).
 //!
 //! A thread's worktree goes in the daemon's worktrees folder (the state
 //! directory's `worktrees`), outside every repository, at
@@ -12,6 +13,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -19,9 +21,10 @@ use oneiric_core::{Command, Effect, ProjectRoot, ThreadId};
 use oneiric_engine::{EffectContext, EffectFuture, Executor, NoExecutor};
 use oneiric_git::Git;
 use oneiric_provider_claude::CommitDrafter;
-use tokio::sync::OwnedMutexGuard;
+use oneiric_settings::Loaded;
+use tokio::sync::{OwnedMutexGuard, watch};
 
-use crate::ClaudeExecutor;
+use crate::{ClaudeExecutor, setup};
 
 /// Each thread's worktree lock, while one of its worktree effects runs.
 type Busy = Arc<Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>>;
@@ -38,15 +41,22 @@ pub struct DaemonExecutor {
     /// thread's worktree waits for making it to end (a thread deleted
     /// while its worktree is made).
     busy: Busy,
+    /// The settings as they change: where a new worktree's setup script
+    /// comes from (ADR 0018).
+    settings: watch::Receiver<Loaded>,
+    /// What stops a deleted thread's setup script.
+    cancels: setup::Cancels,
 }
 
 impl DaemonExecutor {
     /// An executor that puts threads' worktrees under `worktrees` (an
-    /// absolute path), runs turns on `claude` and drafts commit messages
-    /// with `drafter`.
+    /// absolute path), runs each new one's setup script as `settings`
+    /// give it at that moment, runs turns on `claude` and drafts commit
+    /// messages with `drafter`.
     pub fn new(
         claude: Option<ClaudeExecutor>,
         worktrees: PathBuf,
+        settings: watch::Receiver<Loaded>,
         drafter: Arc<dyn CommitDrafter>,
     ) -> Self {
         Self {
@@ -54,6 +64,8 @@ impl DaemonExecutor {
             worktrees,
             drafter,
             busy: Arc::default(),
+            settings,
+            cancels: setup::Cancels::default(),
         }
     }
 
@@ -105,24 +117,52 @@ impl Executor for DaemonExecutor {
                 let thread_id = *thread_id;
                 let held = self.hold(thread_id);
                 let busy = Arc::clone(&self.busy);
+                // Registered now, in commit order, so a removal that comes
+                // after it stops its setup script.
+                let cancelled = self.cancels.register(thread_id);
+                let cancels = self.cancels.clone();
+                let settings = self.settings.clone();
                 Box::pin(async move {
                     let held = held.await;
-                    let made = tokio::task::spawn_blocking(move || {
-                        create(&repo, &path, &branch).map(|()| path)
-                    })
-                    .await;
-                    release(&busy, thread_id, held);
-                    Some(match made {
-                        Ok(Ok(path)) => Command::RecordWorktree {
-                            thread_id,
-                            path: path.to_string_lossy().into_owned(),
+                    let made = {
+                        let repo = repo.clone();
+                        tokio::task::spawn_blocking(move || {
+                            create(&repo, &path, &branch).map(|()| path)
+                        })
+                        .await
+                    };
+                    let command = match made {
+                        // Its setup script, if the settings give one now,
+                        // runs while the lock is held, so a removal waits
+                        // for it to stop.
+                        Ok(Ok(path)) => match setup::script(&settings)
+                            .filter(|_| !cancelled.load(Ordering::SeqCst))
+                        {
+                            Some(script) => {
+                                setup::run(
+                                    thread_id,
+                                    script,
+                                    path,
+                                    repo,
+                                    Arc::clone(&cancelled),
+                                    &ctx,
+                                )
+                                .await
+                            }
+                            None => Some(Command::RecordWorktree {
+                                thread_id,
+                                path: path.to_string_lossy().into_owned(),
+                            }),
                         },
-                        Ok(Err(message)) => Command::FailWorktree { thread_id, message },
-                        Err(panicked) => Command::FailWorktree {
+                        Ok(Err(message)) => Some(Command::FailWorktree { thread_id, message }),
+                        Err(panicked) => Some(Command::FailWorktree {
                             thread_id,
                             message: format!("making the worktree failed: {panicked}"),
-                        },
-                    })
+                        }),
+                    };
+                    cancels.forget(thread_id, &cancelled);
+                    release(&busy, thread_id, held);
+                    command
                 })
             }
             (
@@ -142,6 +182,9 @@ impl Executor for DaemonExecutor {
                     branch: branch.clone(),
                 };
                 let thread_id = *thread_id;
+                // A setup script still running in it stops, so the lock
+                // it holds comes free.
+                self.cancels.cancel(thread_id);
                 let held = self.hold(thread_id);
                 let busy = Arc::clone(&self.busy);
                 Box::pin(async move {

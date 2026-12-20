@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use oneiric_protocol::{ThreadId, WireThreadStatus};
+use oneiric_protocol::{ThreadId, WireThreadStatus, WireWorktree, WireWorktreeStatus};
 
 use super::{Group, ProjectRow, Selection, Target, ThreadRow, group_name};
 use crate::view_model::usage::format_duration;
@@ -51,6 +51,22 @@ impl RowStatus {
             WireThreadStatus::NeedsApproval => ("Needs approval".to_owned(), Tone::Warning),
         };
         Some(Self { label, tone })
+    }
+
+    /// How `worktree` stands, for a thread no turn says more of: being
+    /// made or set up, or failed; nothing once it is ready.
+    pub fn of_worktree(worktree: &WireWorktree) -> Option<Self> {
+        let (label, tone) = match (&worktree.status, &worktree.setup_failure) {
+            (WireWorktreeStatus::Creating, _) => ("Making worktree…", Tone::Accent),
+            (WireWorktreeStatus::SettingUp { .. }, _) => ("Setting up…", Tone::Accent),
+            (WireWorktreeStatus::Ready { .. }, Some(_)) => ("Setup failed", Tone::Warning),
+            (WireWorktreeStatus::Ready { .. }, None) => return None,
+            (WireWorktreeStatus::Failed { .. }, _) => ("Worktree failed", Tone::Error),
+        };
+        Some(Self {
+            label: label.to_owned(),
+            tone,
+        })
     }
 
     /// "Needs answer" rather than "Needs approval" while the agent waits
@@ -283,6 +299,7 @@ fn thread_entry(
         } else {
             RowStatus::of(thread.status, shown.now_ms)
                 .map(|status| status.asking(&thread.approvals))
+                .or_else(|| thread.worktree.as_ref().and_then(RowStatus::of_worktree))
         },
         selected: shown.selection == Selection::Thread(thread.id),
         renaming: shown.renaming == Some(Target::Thread(thread.id)),

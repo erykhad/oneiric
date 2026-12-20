@@ -3,7 +3,7 @@
 
 use crate::{
     ApprovalOutcome, ApprovalRequest, GitAction, GitStep, PermissionMode, ProjectId, ProjectRoot,
-    ThreadId, Timestamp, TranscriptItem, TurnOutcome, TurnUsage,
+    SetupFailure, ThreadId, Timestamp, TranscriptItem, TurnOutcome, TurnUsage,
 };
 
 /// A fact that happened. Events are never rejected once committed.
@@ -188,6 +188,21 @@ pub enum Event {
         thread_id: ThreadId,
         path: String,
     },
+    /// The thread's worktree was made at `path`, and the user's setup
+    /// script, `script` as the settings gave it then, runs in it (ADR
+    /// 0018). Committed instead of [`Event::WorktreeCreated`] when there
+    /// is a script; messages wait until it ends.
+    WorktreeSetupStarted {
+        thread_id: ThreadId,
+        path: String,
+        script: String,
+    },
+    /// The thread's setup script ended: the worktree is ready, with why
+    /// the script failed if it did.
+    WorktreeSetupEnded {
+        thread_id: ThreadId,
+        failure: Option<SetupFailure>,
+    },
     /// The thread's worktree could not be made, for the reason `message`.
     WorktreeFailed {
         thread_id: ThreadId,
@@ -267,6 +282,8 @@ impl Event {
             | Self::TranscriptRecorded { thread_id, .. }
             | Self::WorktreeRequested { thread_id, .. }
             | Self::WorktreeCreated { thread_id, .. }
+            | Self::WorktreeSetupStarted { thread_id, .. }
+            | Self::WorktreeSetupEnded { thread_id, .. }
             | Self::WorktreeFailed { thread_id, .. }
             | Self::GitActionStarted { thread_id, .. }
             | Self::GitStepDone { thread_id, .. }

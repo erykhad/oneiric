@@ -750,6 +750,20 @@ pub struct WireWorktree {
     /// The branch it was made on.
     pub branch: String,
     pub status: WireWorktreeStatus,
+    /// Why its setup script failed, until the thread's next turn starts;
+    /// left out if it did not. The thread can still run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_failure: Option<WireSetupFailure>,
+}
+
+/// Why a worktree's setup script failed (the `git.setupScript` setting).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireSetupFailure {
+    /// What went wrong, for people: its exit code, a timeout, or why it
+    /// could not start.
+    pub message: String,
+    /// The end of what it printed, stdout and stderr together.
+    pub output: String,
 }
 
 /// Whether a thread's worktree is there.
@@ -758,6 +772,9 @@ pub struct WireWorktree {
 pub enum WireWorktreeStatus {
     /// Being made; messages wait in the thread's queue.
     Creating,
+    /// Made at `path`, where the user's setup script `script` runs now;
+    /// messages still wait in the thread's queue.
+    SettingUp { path: String, script: String },
     /// Ready at `path`, an absolute path on the daemon's machine, where the
     /// thread's agent works.
     Ready { path: String },

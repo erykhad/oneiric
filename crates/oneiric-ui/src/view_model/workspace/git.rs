@@ -81,7 +81,9 @@ impl WorkspaceModel {
         };
         let thread_id = thread.id;
         let in_worktree = thread.worktree.is_some();
-        if let Some(branch) = guards(choice, self.git_status(), in_worktree) {
+        if let Some(branch) =
+            guards(choice, self.git_status(), in_worktree).filter(|_| self.commit_guard_setting)
+        {
             self.git_guard = Some(GitGuard {
                 thread_id,
                 choice,
@@ -283,6 +285,25 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// With `git.confirmDefaultBranchCommit` off, a commit to the default
+    /// branch goes without asking.
+    #[test]
+    fn the_guard_can_be_turned_off_in_the_settings() {
+        let mut model = on_branch("main");
+        model.set_commit_guard_setting(false);
+        assert!(matches!(
+            sent(model.click_git(GitChoice::Commit)),
+            WireCommand::RunGitAction {
+                new_branch: false,
+                ..
+            }
+        ));
+        assert_eq!(model.git_guard(), None);
+        model.set_commit_guard_setting(true);
+        assert_eq!(model.click_git(GitChoice::Commit), GitClick::Nothing);
+        assert!(model.git_guard().is_some());
     }
 
     /// "Commit with message…" asks for a draft, lets the user edit it, and

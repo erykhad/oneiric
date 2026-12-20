@@ -87,6 +87,29 @@ expression: json_schema()
       },
       "type": "object"
     },
+    "GitSettings": {
+      "properties": {
+        "confirmDefaultBranchCommit": {
+          "default": true,
+          "description": "The git button asks before it commits on the repository's default\nbranch in a project's own folder, offering to move the changes to\na branch of the thread's own first.",
+          "title": "Confirm before committing to the default branch",
+          "type": "boolean",
+          "x-oneiric-scope": "user"
+        },
+        "setupScript": {
+          "default": null,
+          "description": "Runs in each new worktree, after the files listed in\n.worktreeinclude are copied in: a command such as pnpm install,\nrun by cmd on Windows and sh elsewhere, for at most 15 minutes.\nMessages wait until it ends. If it fails, the thread says so and\ncan still run. Unset, nothing runs.",
+          "title": "Setup script",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-oneiric-control": "command",
+          "x-oneiric-scope": "user"
+        }
+      },
+      "type": "object"
+    },
     "LogLevel": {
       "description": "How much the daemon logs, least to most.",
       "enum": [
@@ -129,6 +152,14 @@ expression: json_schema()
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "Every setting, as all layers add up to.",
   "properties": {
+    "git": {
+      "$ref": "#/$defs/GitSettings",
+      "default": {
+        "confirmDefaultBranchCommit": true,
+        "setupScript": null
+      },
+      "description": "Git: threads' worktrees and the git button."
+    },
     "log": {
       "$ref": "#/$defs/LogSettings",
       "default": {

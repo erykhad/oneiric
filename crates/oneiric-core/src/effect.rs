@@ -80,7 +80,10 @@ pub enum Effect {
     /// copy into it the files its `.worktreeinclude` names. The executor
     /// chooses where it goes (outside the repository) and reports it with
     /// [`Command::RecordWorktree`], or why it could not with
-    /// [`Command::FailWorktree`] (ADR 0014).
+    /// [`Command::FailWorktree`] (ADR 0014). When the user's settings give
+    /// a setup script, it reports [`Command::StartWorktreeSetup`] instead
+    /// of `RecordWorktree`, runs the script there, and reports
+    /// [`Command::EndWorktreeSetup`] (ADR 0018).
     CreateWorktree {
         thread_id: ThreadId,
         repo: ProjectRoot,
@@ -152,7 +155,9 @@ impl Effect {
                 thread_id: *thread_id,
             },
             // It may have been made in part; it is not made again blindly,
-            // and the thread says what happened.
+            // and the thread says what happened. Stopped while its setup
+            // script ran, the worktree is there and the setup failed
+            // (ADR 0018).
             Self::CreateWorktree { thread_id, .. } => Command::FailWorktree {
                 thread_id: *thread_id,
                 message: "The daemon stopped before the worktree was ready.".into(),

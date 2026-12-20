@@ -40,12 +40,28 @@ pub struct Worktree {
     /// The branch it was made on.
     pub branch: String,
     pub state: WorktreeState,
+    /// Why its setup script failed, until the thread's next turn starts
+    /// (ADR 0018): the thread may run, with this warning.
+    pub setup_failure: Option<SetupFailure>,
+}
+
+/// Why a worktree's setup script failed, and what it printed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupFailure {
+    /// What went wrong, for people (its exit code, a timeout, a script
+    /// that could not start).
+    pub message: String,
+    /// The end of what it printed, stdout and stderr together.
+    pub output: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreeState {
     /// Being made; messages wait in the thread's queue.
     Creating,
+    /// Made at this absolute path, where the user's setup script runs
+    /// now (ADR 0018); messages still wait.
+    SettingUp { path: String, script: String },
     /// Ready at this absolute path, where the thread's provider runs.
     Ready { path: String },
     /// It could not be made, for this reason.
@@ -208,6 +224,7 @@ impl State {
                     thread.worktree = Some(Worktree {
                         branch: branch.clone(),
                         state: WorktreeState::Creating,
+                        setup_failure: None,
                     });
                     if let Some(project) =
                         thread.project_id.and_then(|id| self.projects.get_mut(&id))
@@ -219,6 +236,32 @@ impl State {
             Event::WorktreeCreated { thread_id, path } => {
                 if let Some(worktree) = self.worktree_mut(*thread_id) {
                     worktree.state = WorktreeState::Ready { path: path.clone() };
+                }
+            }
+            Event::WorktreeSetupStarted {
+                thread_id,
+                path,
+                script,
+            } => {
+                if let Some(worktree) = self.worktree_mut(*thread_id) {
+                    worktree.state = WorktreeState::SettingUp {
+                        path: path.clone(),
+                        script: script.clone(),
+                    };
+                }
+            }
+            Event::WorktreeSetupEnded { thread_id, failure } => {
+                if let Some(thread) = self.threads.get_mut(thread_id)
+                    && let Some(worktree) = thread.worktree.as_mut()
+                    && let WorktreeState::SettingUp { path, .. } = &worktree.state
+                {
+                    worktree.state = WorktreeState::Ready { path: path.clone() };
+                    worktree.setup_failure.clone_from(failure);
+                    // The user decides whether what waited goes on without
+                    // the setup: sending a message resumes the queue.
+                    if failure.is_some() {
+                        thread.queue_paused = true;
+                    }
                 }
             }
             Event::WorktreeFailed { thread_id, message } => {
@@ -311,6 +354,10 @@ impl State {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.turns = thread.turns.max(*turn);
                     thread.last_outcome = None;
+                    // The thread went on after its setup failed.
+                    if let Some(worktree) = thread.worktree.as_mut() {
+                        worktree.setup_failure = None;
+                    }
                     // A message the user sent resumes the queue.
                     if text.is_some() {
                         thread.queue_paused = false;

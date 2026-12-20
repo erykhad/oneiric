@@ -33,6 +33,10 @@
 //!   current directory decide, and refuses `.cmd` and `.bat` files, which
 //!   Windows runs through `cmd.exe` with its metacharacters live inside
 //!   arguments (CVE-2024-27980). Arguments are never passed through a shell.
+//!
+//! - The one exception is [`Script`]: a command line the user wrote
+//!   themselves (a worktree's setup script), which the platform's shell
+//!   runs on purpose, in a [`ProcessTree`], with a time limit.
 
 use std::ffi::OsString;
 use std::fs::OpenOptions;
@@ -42,9 +46,11 @@ use std::process::Stdio;
 use std::time::Duration;
 
 mod resolve;
+mod script;
 mod tree;
 
 pub use resolve::{ResolveError, resolve_program, resolve_program_in};
+pub use script::{Script, ScriptEnd, ScriptRun};
 pub use tree::{ProcessTree, Stopped};
 
 /// Where a background process's stdout and stderr go.
@@ -69,6 +75,9 @@ enum Kind {
 pub struct Spawn {
     program: PathBuf,
     args: Vec<OsString>,
+    /// Passed after `args` exactly as written, unquoted (Windows only;
+    /// for [`Script`]'s `cmd.exe`, which does not follow Rust's quoting).
+    raw: Option<OsString>,
     output: Output,
     current_dir: Option<PathBuf>,
     /// Environment changes: a value to set, or `None` to remove.
@@ -114,6 +123,7 @@ impl Spawn {
         Self {
             program: program.into(),
             args: Vec::new(),
+            raw: None,
             output: Output::Null,
             current_dir: None,
             env: Vec::new(),
@@ -132,6 +142,14 @@ impl Spawn {
         A: Into<OsString>,
     {
         self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    /// Pass `raw` after the arguments as it is, with no quoting. Only
+    /// [`Script`] needs it, for `cmd.exe`.
+    #[cfg(windows)]
+    pub(crate) fn raw_arg(mut self, raw: OsString) -> Self {
+        self.raw = Some(raw);
         self
     }
 
@@ -281,6 +299,11 @@ impl Spawn {
         }
         let mut command = std::process::Command::new(&self.program);
         command.args(&self.args);
+        #[cfg(windows)]
+        if let Some(raw) = &self.raw {
+            use std::os::windows::process::CommandExt;
+            command.raw_arg(raw);
+        }
         if let Some(dir) = &self.current_dir {
             command.current_dir(dir);
         }

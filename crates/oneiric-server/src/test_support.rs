@@ -272,6 +272,7 @@ impl TestDaemon {
             crate::DaemonExecutor::new(
                 None,
                 daemon.worktrees.path().to_owned(),
+                daemon.settings.subscribe(),
                 daemon.drafter.clone(),
             ),
         );
@@ -332,6 +333,22 @@ impl TestDaemon {
             .expect("the settings are followed");
     }
 
+    /// Wait (up to 10 s) until the settings the daemon follows satisfy
+    /// `done`: a change to the settings file has reached it.
+    pub async fn until_settings(
+        &self,
+        done: impl Fn(&oneiric_protocol::settings::Settings) -> bool,
+    ) {
+        let mut settings = self.settings.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            settings.wait_for(|loaded| done(&loaded.settings)),
+        )
+        .await
+        .expect("the settings never changed so")
+        .expect("the settings are followed");
+    }
+
     pub fn url(&self) -> String {
         format!("ws://{}/ws", self.addr)
     }
@@ -389,6 +406,7 @@ impl TestDaemon {
             crate::DaemonExecutor::new(
                 self.executor.clone(),
                 self.worktrees.path().to_owned(),
+                self.settings.subscribe(),
                 self.drafter.clone(),
             ),
         );

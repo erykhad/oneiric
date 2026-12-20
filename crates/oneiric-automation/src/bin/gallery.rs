@@ -86,6 +86,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           settings, settings-modified, settings-overridden, settings-problems, \
                           settings-disconnected, settings-search, settings-appearance, \
                           settings-auto-resume, settings-auto-resume-off, auto-resume-menu, \
+                          settings-git, settings-git-set, thread-setting-up, thread-setup-failed, \
                           settings-providers, settings-providers-path, settings-providers-newer, \
                           settings-providers-too-old, settings-providers-not-found, \
                           settings-providers-launcher, settings-providers-no-plan, \
@@ -150,6 +151,21 @@ fn component(name: &str) -> Option<Component> {
                 Box::new(SettingsModel::fixture_with_claude(claude, None)),
                 "resume",
                 None,
+            ))
+        }
+        "settings-git" | "settings-git-set" => {
+            let git = if name == "settings-git-set" {
+                oneiric_protocol::settings::GitSettings {
+                    setup_script: Some("pnpm install && cp ../shared/.env.local .".into()),
+                    confirm_default_branch_commit: false,
+                }
+            } else {
+                oneiric_protocol::settings::GitSettings::default()
+            };
+            Some(Component::Settings(
+                Box::new(SettingsModel::fixture_with_git(git)),
+                "",
+                Some(SectionId::Git),
             ))
         }
         "settings-appearance" => Some(Component::Settings(
@@ -484,6 +500,27 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
                 message: "fatal: not a git repository (or any of the parent directories): .git"
                     .into(),
             }),
+            "",
+        )),
+        "thread-setting-up" => Some((
+            WorkspaceModel::fixture_with_worktree(WireWorktreeStatus::SettingUp {
+                path: "C:\\Users\\you\\AppData\\Local\\Oneiric\\worktrees\\oneiric\\thread-4"
+                    .into(),
+                script: "pnpm install".into(),
+            }),
+            "",
+        )),
+        "thread-setup-failed" => Some((
+            WorkspaceModel::fixture_with_setup(
+                WireWorktreeStatus::Ready {
+                    path: "C:\\Users\\you\\AppData\\Local\\Oneiric\\worktrees\\oneiric\\thread-4"
+                        .into(),
+                },
+                Some(oneiric_protocol::WireSetupFailure {
+                    message: "The setup script exited with code 1.".into(),
+                    output: "ERR_PNPM_NO_LOCKFILE  Cannot install with \"frozen-lockfile\"".into(),
+                }),
+            ),
             "",
         )),
         "thread-running" => Some((WorkspaceModel::fixture_with_turns(), "")),
