@@ -276,15 +276,17 @@ pub fn guards(
     (choice.commits() && !in_worktree && branch == default).then(|| branch.clone())
 }
 
-/// Whether `run` is still making its commit (it commits and has not yet).
+/// Whether `run` is in its commit part: a commit until it ends, a commit
+/// and push until its commit is made.
 fn committing(run: &WireGitRun) -> bool {
-    matches!(
-        run.action,
-        WireGitAction::Commit | WireGitAction::CommitAndPush
-    ) && !run
-        .steps
-        .iter()
-        .any(|step| matches!(step, WireGitStep::Committed { .. }))
+    match run.action {
+        WireGitAction::Commit => true,
+        WireGitAction::CommitAndPush => !run
+            .steps
+            .iter()
+            .any(|step| matches!(step, WireGitStep::Committed { .. })),
+        WireGitAction::Push | WireGitAction::Pull => false,
+    }
 }
 
 /// What the busy buttons say while `run` runs.
@@ -485,6 +487,60 @@ mod tests {
         assert_eq!(pushing.sync.icon, Some(SyncIcon::Busy));
         assert_eq!(pushing.progress, ["Committed abc1234 · Add x"]);
         assert_eq!(pushing.busy.as_deref(), Some("Pushing…"));
+    }
+
+    #[test]
+    fn a_plain_commit_never_says_it_pushes() {
+        let status = repo(4, Some((1, 0)), true);
+        let run = WireGitRun {
+            action: WireGitAction::Commit,
+            started_at_ms: 0,
+            steps: vec![WireGitStep::Committed {
+                sha: "abc1234".into(),
+                subject: "Add x".into(),
+            }],
+            outcome: WireGitRunState::Running,
+        };
+        let bar = git_bar(Some(&status), &WireThreadStatus::Idle, Some(&run)).unwrap();
+        assert_eq!(bar.commit.label, "Committing…");
+        assert_eq!(bar.busy.as_deref(), Some("Committing…"));
+        assert_eq!(bar.sync.label, "Push");
+        assert_eq!(bar.sync.icon, None);
+        assert_eq!(bar.sync.next, None, "waits for the commit");
+    }
+
+    #[test]
+    fn a_branch_with_nowhere_to_push_is_up_to_date() {
+        let mut detached = repo(0, None, true);
+        let mut default = repo(0, None, true);
+        let mut gone = repo(0, Some((3, 0)), true);
+        if let (
+            WireGitStatus::Repository(detached),
+            WireGitStatus::Repository(default),
+            WireGitStatus::Repository(gone),
+        ) = (&mut detached, &mut default, &mut gone)
+        {
+            detached.branch = None;
+            default.branch = Some("main".into());
+            if let Some(upstream) = &mut gone.upstream {
+                upstream.gone = true;
+            }
+        }
+        assert_eq!(
+            sync(detached),
+            (UP_TO_DATE_LABEL.into(), Vec::new(), None),
+            "a detached head"
+        );
+        assert_eq!(
+            sync(default),
+            (UP_TO_DATE_LABEL.into(), Vec::new(), None),
+            "the default branch, tracked nowhere"
+        );
+        assert_eq!(
+            sync(gone),
+            ("Publish".into(), Vec::new(), Some(GitChoice::Push)),
+            "its upstream was deleted: publish it again"
+        );
     }
 
     #[test]

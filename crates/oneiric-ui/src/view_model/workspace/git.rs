@@ -43,6 +43,18 @@ pub enum GuardAnswer {
     CommitHere,
 }
 
+/// What the commit box's field holds a message for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommitBoxState {
+    /// The thread whose message it holds: another thread starts empty.
+    thread_id: Option<ThreadId>,
+    /// A commit was sent with the field's message, for this thread, over
+    /// this commit (`None` before the first): once the last commit is
+    /// another, it landed and the field empties. A refused or failed
+    /// commit leaves the last commit as it was, and the message with it.
+    sent: Option<(ThreadId, Option<String>)>,
+}
+
 /// A commit message the daemon was asked to draft for the commit box.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitDraft {
@@ -118,6 +130,7 @@ impl WorkspaceModel {
         message: Option<String>,
         new_branch: bool,
     ) -> GitClick {
+        let with_message = message.is_some();
         let command = WireCommand::RunGitAction {
             thread_id,
             action: choice.action(),
@@ -125,9 +138,49 @@ impl WorkspaceModel {
             new_branch,
         };
         match self.submit(Pending::Git, command) {
-            Some((id, command)) => GitClick::Send(id, command),
+            Some((id, command)) => {
+                if with_message {
+                    self.commit_box.sent = Some((thread_id, self.last_commit_sha()));
+                }
+                GitClick::Send(id, command)
+            }
             None => GitClick::Nothing,
         }
+    }
+
+    fn last_commit_sha(&self) -> Option<String> {
+        match self.git_status()? {
+            WireGitStatus::Repository(repo) => {
+                repo.last_commit.as_ref().map(|commit| commit.sha.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the commit box's field should empty now: another thread is
+    /// selected, or the commit sent with its message landed.
+    pub fn commit_box_clears(&mut self) -> bool {
+        let selected = self.selected_thread();
+        if self.commit_box.thread_id != selected {
+            self.commit_box = CommitBoxState {
+                thread_id: selected,
+                sent: None,
+            };
+            return true;
+        }
+        let landed = match &self.commit_box.sent {
+            Some((thread_id, before)) => {
+                Some(*thread_id) == selected && {
+                    let now = self.last_commit_sha();
+                    now.is_some() && now != *before
+                }
+            }
+            None => false,
+        };
+        if landed {
+            self.commit_box.sent = None;
+        }
+        landed
     }
 
     /// The user asked for a drafted message (the box's sparkle button):
@@ -313,6 +366,65 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn land_commit(model: &mut WorkspaceModel, sha: &str) {
+        let thread = model.selected_thread().unwrap();
+        let mut status = model.changes().status().unwrap().clone();
+        if let WireGitStatus::Repository(repo) = &mut status {
+            repo.last_commit = Some(oneiric_protocol::git::WireCommit {
+                sha: sha.into(),
+                subject: "Add x".into(),
+            });
+        }
+        model.changes_mut().set(thread, status);
+    }
+
+    /// The field empties once the commit sent with its message is the
+    /// last commit, and not before: a failed one keeps the message.
+    #[test]
+    fn the_commit_box_empties_once_its_commit_lands() {
+        let mut model = on_branch("eng-412");
+        assert!(model.commit_box_clears(), "first shown");
+        assert!(!model.commit_box_clears());
+        land_commit(&mut model, "1111111");
+        model.click_git(GitChoice::Commit, "Add x");
+        assert!(!model.commit_box_clears(), "not landed yet");
+        land_commit(&mut model, "1111111");
+        assert!(!model.commit_box_clears(), "refused or failed: kept");
+        land_commit(&mut model, "2222222");
+        assert!(model.commit_box_clears(), "landed");
+        land_commit(&mut model, "3333333");
+        assert!(!model.commit_box_clears(), "a commit made elsewhere");
+    }
+
+    #[test]
+    fn a_blank_commit_leaves_the_box_alone() {
+        let mut model = on_branch("eng-412");
+        model.commit_box_clears();
+        model.click_git(GitChoice::Commit, "  ");
+        land_commit(&mut model, "2222222");
+        assert!(!model.commit_box_clears());
+    }
+
+    #[test]
+    fn another_thread_starts_with_an_empty_box() {
+        let mut model = on_branch("eng-412");
+        model.commit_box_clears();
+        model.select_thread(ThreadId::new(1));
+        assert!(model.commit_box_clears());
+        assert!(!model.commit_box_clears());
+    }
+
+    #[test]
+    fn a_draft_for_a_thread_no_longer_selected_is_dropped() {
+        let mut model = on_branch("eng-412");
+        let thread_id = model.selected_thread().unwrap();
+        model.generate_commit_message();
+        model.select_thread(ThreadId::new(1));
+        assert_eq!(model.commit_drafted(thread_id, "Add x", ""), None);
+        model.select_thread(thread_id);
+        assert!(!model.commit_drafting(), "it came and went");
     }
 
     /// The sparkle button asks for a draft once, and the draft goes into

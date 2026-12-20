@@ -43,7 +43,7 @@ use oneiric_protocol::{
     WireWorktreeStatus,
 };
 
-pub use self::git::{CommitDraft, GitClick, GitGuard, GuardAnswer};
+pub use self::git::{CommitBoxState, CommitDraft, GitClick, GitGuard, GuardAnswer};
 use self::submissions::{Pending, Submissions};
 use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
 use super::cards::PendingAsk;
@@ -455,6 +455,9 @@ pub struct WorkspaceModel {
     /// The commit message the daemon is asked to draft, or why it could
     /// not.
     commit_draft: Option<CommitDraft>,
+    /// The commit box: whose message it holds, and the commit a message
+    /// was sent over.
+    commit_box: CommitBoxState,
     /// The subagent the daemon was last asked to follow.
     subagent_followed: Option<(ThreadId, String)>,
 }
@@ -490,6 +493,7 @@ impl Default for WorkspaceModel {
             changes: ChangesModel::default(),
             git_guard: None,
             commit_draft: None,
+            commit_box: CommitBoxState::default(),
             subagent_followed: None,
         }
     }

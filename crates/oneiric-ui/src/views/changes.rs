@@ -59,6 +59,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.follow_commit_box(window, cx);
         let changes = self.model.changes();
         let header = changes.count().map(|_| self.render_changes_header(cx));
         let body = match changes.body() {
@@ -72,7 +73,7 @@ impl WorkspaceView {
             .flex_col()
             .children(header)
             .child(body)
-            .children(self.render_git_foot(window, cx))
+            .children(self.render_git_foot(cx))
             .into_any_element()
     }
 

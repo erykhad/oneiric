@@ -15,7 +15,7 @@ use oneiric_protocol::git::{WireChangeKind, WireChangedFile, WireGitStatus};
 
 use super::Tone;
 
-/// The branch row's refresh button.
+/// The Changes header's refresh button.
 pub const REFRESH_LABEL: &str = "Refresh changes";
 /// What the tab says once the thread's folder is clean.
 pub const CLEAN_LABEL: &str = "No changes";

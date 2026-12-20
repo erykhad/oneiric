@@ -160,8 +160,10 @@ impl Git {
         }
         status.default_branch = self.default_branch(dir);
         status.has_remote = self.default_remote(dir)?.is_some();
+        // Only the panel's last row needs it: a failure loses that row,
+        // not the status.
         if !parsed.initial {
-            status.last_commit = Some(self.head_commit(dir)?);
+            status.last_commit = self.head_commit(dir).ok();
         }
         Ok(Status::Repository(status))
     }

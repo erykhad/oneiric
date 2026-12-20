@@ -14,8 +14,9 @@ origin/…").
 
 Decided with the user before this slice (2026-12-20):
 
-- one click commits with a message a small model drafts (ADR 0016); the
-  menu's "Commit with message…" opens the draft to edit first;
+- one click commits with a message a small model drafts (ADR 0016); a
+  message can be edited first (board 2's "Commit with message…", now
+  the commit box);
 - a commit holds every change (`git add -A`, ignored files left out):
   there is no staging yet;
 - what the button does is recorded in the thread's history, not shown

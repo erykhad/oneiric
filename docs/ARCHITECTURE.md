@@ -584,12 +584,15 @@ The right pane shows one panel at a time, as Zed's dock does
 with a button at the status bar's end that shows it, or hides the pane
 while it shows it; the subagents' says how many run. The Changes tab
 (`view_model::changes::ChangesModel`, `views::changes`) shows the selected
-thread's `git_status`: a row with its branch, how far it is from its
-upstream (↑ ahead, ↓ behind), how many files differ and a refresh button
-(`refresh_git_status`), then the tracked and the untracked files under
-their titles and counts, each with its kind's mark, its name, its folder
-and its line counts, in a virtualized list; "No changes" when clean, and a
-line saying why when there is no repository. The subagents pane
+thread's `git_status` as Zed's git panel does: a header with a refresh
+button (`refresh_git_status`) and Zed's view options menu (list or tree,
+by path or name, grouped as tracked and untracked or not); the files
+under their titles and counts, each with its kind's mark, its name, its
+folder and its line counts, or under their folders in the tree, in a
+virtualized list, none of them folding; then the git foot
+(`view_model::git_bar`, `views::git`): the branch row with its Push or
+Pull button, the commit box, and the last commit. "No changes" when
+clean, and a line saying why when there is no repository. The subagents pane
 (`view_model::subagents::SubagentsModel`, `views::subagents`) lists the
 selected thread's tasks as the daemon sends them with its transcript:
 running first, in the order they started (a subagent with its type, what

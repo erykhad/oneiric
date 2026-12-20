@@ -2059,8 +2059,9 @@ pub enum TriggerFace {
     /// a 26px subtle button with a 12px label (the wait notice's
     /// "Auto-resume").
     Picker,
-    /// A chevron, as the end of a [`SplitButton`]: 22px wide, as tall as
-    /// the button, after a crust line.
+    /// A chevron, as the end of a [`SplitButton`]: 20px wide, as tall as
+    /// the button, after a line in the border colour (Zed's chevron
+    /// trigger and divider).
     SplitEnd,
 }
 

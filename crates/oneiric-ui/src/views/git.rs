@@ -22,7 +22,7 @@ use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, Sizable as _};
-use oneiric_protocol::{ThreadId, WireCommand};
+use oneiric_protocol::ThreadId;
 
 use super::{WorkspaceEvent, WorkspaceView};
 use crate::components::{IconButton, MenuTrigger, SplitButton, TriggerFace};
@@ -54,13 +54,8 @@ const COLLAPSE_LABEL: &str = "Collapse commit editor";
 /// The commit box's field, and what it is showing.
 pub(super) struct CommitBox {
     input: Entity<TextareaState>,
-    /// The thread whose message it holds: switching threads empties it.
-    thread: Option<ThreadId>,
     placeholder: &'static str,
     expanded: bool,
-    /// A commit was sent with the field's message: once it lands as the
-    /// last commit, the field empties.
-    sent: bool,
 }
 
 impl CommitBox {
@@ -71,10 +66,8 @@ impl CommitBox {
                     .rows(6)
                     .placeholder(COMMIT_PLACEHOLDER)
             }),
-            thread: None,
             placeholder: COMMIT_PLACEHOLDER,
             expanded: false,
-            sent: false,
         }
     }
 
@@ -92,17 +85,8 @@ impl WorkspaceView {
     /// The foot of the Changes tab, while the selected thread's folder is
     /// in a repository: Zed's `PanelRepoFooter`, then its commit editor and
     /// footer, then its previous commit.
-    pub(super) fn render_git_foot(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    pub(super) fn render_git_foot(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let bar = self.model.git_bar()?;
-        self.follow_commit_box(
-            bar.last_commit.as_ref().map(|c| c.subject.as_str()),
-            window,
-            cx,
-        );
         let colors = cx.colors().clone();
 
         let sync = bar.sync.clone();
@@ -403,23 +387,13 @@ impl WorkspaceView {
         })
     }
 
-    /// Keep the commit box on the selected thread: another thread starts
-    /// it empty, a sent message goes once it is the last commit
-    /// (`landed`), and its placeholder says while a draft is on its way.
-    fn follow_commit_box(&mut self, landed: Option<&str>, window: &mut Window, cx: &mut App) {
-        let selected = self.model.selected_thread();
-        if self.commit_box.thread != selected {
-            self.commit_box.thread = selected;
-            self.commit_box.sent = false;
+    /// Keep the commit box as the model says
+    /// ([`crate::view_model::WorkspaceModel::commit_box_clears`]): empty
+    /// for another thread or once its commit landed; its placeholder says
+    /// while a draft is on its way.
+    pub(super) fn follow_commit_box(&mut self, window: &mut Window, cx: &mut App) {
+        if self.model.commit_box_clears() {
             self.commit_box.set_text("", window, cx);
-        }
-        if self.commit_box.sent {
-            let text = self.commit_box.text(cx);
-            let subject = text.lines().next().unwrap_or_default().trim();
-            if landed.is_some_and(|landed| landed == subject) {
-                self.commit_box.sent = false;
-                self.commit_box.set_text("", window, cx);
-            }
         }
         let placeholder = if self.model.commit_drafting() {
             DRAFTING_PLACEHOLDER
@@ -447,15 +421,7 @@ impl WorkspaceView {
 
     fn git_clicked(&mut self, click: GitClick, cx: &mut Context<Self>) {
         match click {
-            GitClick::Send(id, command) => {
-                if let WireCommand::RunGitAction {
-                    message: Some(_), ..
-                } = &command
-                {
-                    self.commit_box.sent = true;
-                }
-                cx.emit(WorkspaceEvent::Submit { id, command });
-            }
+            GitClick::Send(id, command) => cx.emit(WorkspaceEvent::Submit { id, command }),
             GitClick::Draft(thread_id) => {
                 cx.emit(WorkspaceEvent::DraftCommitMessage { thread_id });
             }
@@ -551,22 +517,6 @@ impl WorkspaceView {
             Err(reason) => self.model.commit_draft_failed(thread_id, reason),
         }
         cx.notify();
-    }
-
-    /// What the commit box holds (for tests and the gallery).
-    pub fn commit_message_text(&self, cx: &App) -> String {
-        self.commit_box.text(cx)
-    }
-
-    /// Put text in the commit box, as if typed (for gallery fixtures).
-    pub fn set_commit_message_text(
-        &mut self,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.commit_box.thread = self.model.selected_thread();
-        self.commit_box.set_text(text, window, cx);
     }
 }
 
