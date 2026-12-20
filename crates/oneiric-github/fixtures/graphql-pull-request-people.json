@@ -1,0 +1,169 @@
+{
+ "data": {
+  "repository": {
+   "pullRequest": {
+    "number": 131,
+    "title": "Rate-limit /api/export",
+    "url": "https://github.com/octo/app/pull/131",
+    "state": "OPEN",
+    "isDraft": false,
+    "createdAt": "2026-12-20T00:28:16Z",
+    "author": {
+     "login": "octocat"
+    },
+    "body": "Closes #12",
+    "additions": 137,
+    "deletions": 2,
+    "changedFiles": 5,
+    "baseRefName": "eng-410",
+    "headRefName": "eng-412",
+    "mergeable": "CONFLICTING",
+    "reviewDecision": "CHANGES_REQUESTED",
+    "reviewRequests": {
+     "nodes": [
+      {
+       "requestedReviewer": {
+        "__typename": "User",
+        "login": "mo-k"
+       }
+      },
+      {
+       "requestedReviewer": {
+        "__typename": "Team",
+        "name": "backend"
+       }
+      }
+     ]
+    },
+    "latestOpinionatedReviews": {
+     "nodes": [
+      {
+       "author": {
+        "login": "ana-r"
+       },
+       "state": "APPROVED"
+      },
+      {
+       "author": {
+        "login": "mo-k"
+       },
+       "state": "CHANGES_REQUESTED"
+      }
+     ]
+    },
+    "assignees": {
+     "nodes": [
+      {
+       "login": "octocat"
+      }
+     ]
+    },
+    "labels": {
+     "nodes": [
+      {
+       "name": "backend",
+       "color": "1d76db"
+      }
+     ]
+    },
+    "milestone": {
+     "title": "Q1 hardening"
+    },
+    "closingIssuesReferences": {
+     "nodes": [
+      {
+       "number": 12,
+       "title": "Limit exports",
+       "url": "https://github.com/octo/app/issues/12"
+      }
+     ]
+    },
+    "commits": {
+     "totalCount": 3,
+     "nodes": [
+      {
+       "commit": {
+        "statusCheckRollup": {
+         "state": "FAILURE",
+         "contexts": {
+          "nodes": [
+           {
+            "__typename": "CheckRun",
+            "name": "lint",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "detailsUrl": "https://ci/lint",
+            "checkSuite": null
+           },
+           {
+            "__typename": "CheckRun",
+            "name": "test",
+            "status": "IN_PROGRESS",
+            "conclusion": null,
+            "detailsUrl": null,
+            "checkSuite": {
+             "workflowRun": null,
+             "app": {
+              "name": "Buildkite"
+             }
+            }
+           },
+           {
+            "__typename": "StatusContext",
+            "context": "vercel",
+            "state": "SUCCESS",
+            "targetUrl": "https://vercel/preview"
+           }
+          ]
+         }
+        }
+       }
+      }
+     ]
+    },
+    "timelineItems": {
+     "pageInfo": {"hasPreviousPage": true},
+     "nodes": [
+      {
+       "__typename": "IssueComment",
+       "author": {
+        "login": "ana-r"
+       },
+       "createdAt": "2026-12-20T01:00:00Z",
+       "body": "Looks good",
+       "url": "https://github.com/octo/app/pull/131#issuecomment-1"
+      },
+      {
+       "__typename": "PullRequestReview",
+       "author": {
+        "login": "mo-k"
+       },
+       "state": "PENDING",
+       "submittedAt": null,
+       "createdAt": "2026-12-20T01:01:00Z",
+       "body": "",
+       "url": "u",
+       "comments": {
+        "totalCount": 1
+       }
+      },
+      {
+       "__typename": "ReviewRequestedEvent",
+       "actor": {
+        "login": "octocat"
+       },
+       "createdAt": "2026-12-20T01:02:00Z",
+       "requestedReviewer": {
+        "__typename": "Team",
+        "name": "backend"
+       }
+      },
+      {
+       "__typename": "SomethingNew"
+      }
+     ]
+    }
+   }
+  }
+ }
+}

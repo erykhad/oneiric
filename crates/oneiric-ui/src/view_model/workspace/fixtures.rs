@@ -1623,6 +1623,53 @@ impl WorkspaceModel {
     /// Pull requests where they show (ADR 0020), in each of
     /// [`GITHUB_FIXTURES`]' states, for the gallery and tests; `None` for
     /// a name that is not one.
+    /// The Pull requests panel in each of [`PULL_REQUESTS_FIXTURES`]'
+    /// states, over a conversation (boards 5 and 6), for the gallery and
+    /// tests; `None` for a name that is not one.
+    pub fn fixture_pull_requests(name: &str) -> Option<Self> {
+        use crate::view_model::pull_request_panel::{fixture, fixture_merged, fixture_open};
+        if !PULL_REQUESTS_FIXTURES.contains(&name) {
+            return None;
+        }
+        let mut model = Self::fixture_conversation("conversation-tools")?;
+        let thread = ThreadId::new(4);
+        // Another thread of the fixture works on the branch it builds on.
+        let base = model
+            .threads()
+            .iter()
+            .map(|row| row.id)
+            .find(|id| *id != thread)
+            .unwrap_or(thread);
+        let now = model.now_ms();
+        let panel = match name {
+            "pull-request-open" => fixture_open(thread, base, now),
+            "pull-request-merged" => fixture_merged(thread, base, now),
+            "pull-requests-not-on-github" => {
+                let mut panel = fixture(thread, base, now);
+                panel.set_list(
+                    thread,
+                    oneiric_protocol::pull_requests::WirePullRequestList {
+                        branch: None,
+                        stack: Vec::new(),
+                        earlier: Vec::new(),
+                        read_at_ms: Some(now),
+                        problem: None,
+                    },
+                );
+                panel
+            }
+            "pull-requests-loading" => {
+                let mut panel = crate::view_model::pull_request_panel::PullRequestPanel::default();
+                panel.show(Some(thread));
+                panel
+            }
+            _ => fixture(thread, base, now),
+        };
+        *model.pull_request_panel_mut() = panel;
+        model.toggle_panel(RightPanel::PullRequests);
+        Some(model)
+    }
+
     pub fn fixture_github(name: &str) -> Option<Self> {
         use oneiric_protocol::github::{
             WireChecks, WireGhCli, WireGhSignIn, WireGithub, WirePullRequest,
@@ -1696,6 +1743,15 @@ pub const CHANGES_FIXTURES: [&str; 8] = [
 
 /// The subagents pane's states the gallery renders: its list, a finished
 /// subagent open, a running one open, and a thread with none.
+/// The Pull requests panel's gallery scenes.
+pub const PULL_REQUESTS_FIXTURES: [&str; 5] = [
+    "pull-requests-list",
+    "pull-request-open",
+    "pull-request-merged",
+    "pull-requests-not-on-github",
+    "pull-requests-loading",
+];
+
 pub const SUBAGENTS_FIXTURES: [&str; 4] = [
     "subagents-list",
     "subagent-open",

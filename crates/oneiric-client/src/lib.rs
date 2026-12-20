@@ -282,6 +282,20 @@ impl<K> Client<K> {
         self.send(&ClientMessage::RefreshPullRequests).await
     }
 
+    /// Follow thread `thread_id`'s pull requests (`None`: stop), and pull
+    /// request `number` of its branch's repository: they arrive as
+    /// [`ServerMessage::PullRequests`] and [`ServerMessage::PullRequest`]
+    /// at once, every minute and after
+    /// [`Client::refresh_pull_requests`].
+    pub async fn watch_pull_requests(
+        &mut self,
+        thread_id: Option<ThreadId>,
+        number: Option<u64>,
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::WatchPullRequests { thread_id, number })
+            .await
+    }
+
     /// Ask the daemon to read the followed thread's git status again; it
     /// arrives as [`ServerMessage::GitStatus`].
     pub async fn refresh_git_status(&mut self) -> Result<(), ClientError> {

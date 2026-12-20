@@ -31,6 +31,14 @@ struct State {
     /// By owner, name and branch.
     pulls: HashMap<(String, String, String), PullRequest>,
     queries: usize,
+    /// What a branch's panel query answers, by owner, name and branch.
+    branches: HashMap<(String, String, String), String>,
+    /// What a pull request's overview query answers, by owner, name and
+    /// number.
+    overviews: HashMap<(String, String, u64), String>,
+    /// How many panel and overview queries it got, of `queries`.
+    panel_queries: usize,
+    overview_queries: usize,
     /// What a failing `api graphql` prints on stderr.
     failing: Option<String>,
 }
@@ -50,6 +58,10 @@ impl FakeGh {
                 login: Some(login.to_owned()),
                 pulls: HashMap::new(),
                 queries: 0,
+                branches: HashMap::new(),
+                overviews: HashMap::new(),
+                panel_queries: 0,
+                overview_queries: 0,
                 failing: None,
             })),
         }
@@ -88,6 +100,29 @@ impl FakeGh {
             Some(pull) => state.pulls.insert(key, pull),
             None => state.pulls.remove(&key),
         };
+    }
+
+    /// From now on, the Pull requests panel's query for `branch` of
+    /// `owner/name` answers `json`, as GitHub's GraphQL API would (one of
+    /// [`recorded`]'s, say). A branch with no answer set gets one with no
+    /// pull requests.
+    pub fn set_branch_answer(&self, owner: &str, name: &str, branch: &str, json: &str) {
+        let key = (owner.to_owned(), name.to_owned(), branch.to_owned());
+        self.lock().branches.insert(key, json.to_owned());
+    }
+
+    /// From now on, the overview query for pull request `number` of
+    /// `owner/name` answers `json`. One with no answer set is not found.
+    pub fn set_overview_answer(&self, owner: &str, name: &str, number: u64, json: &str) {
+        let key = (owner.to_owned(), name.to_owned(), number);
+        self.lock().overviews.insert(key, json.to_owned());
+    }
+
+    /// How many of its queries were the Pull requests panel's (a branch's
+    /// pull requests) and how many a pull request's overview.
+    pub fn panel_queries(&self) -> (usize, usize) {
+        let state = self.lock();
+        (state.panel_queries, state.overview_queries)
     }
 
     /// From now on, sign in as `login`, or with no account.
@@ -145,6 +180,31 @@ impl FakeGh {
                         false,
                     );
                 }
+                let fields = fields(args);
+                if let (Some(owner), Some(name)) = (fields.get("o"), fields.get("n")) {
+                    let (owner, name) = ((*owner).to_owned(), (*name).to_owned());
+                    if let Some(branch) = fields.get("h") {
+                        state.panel_queries += 1;
+                        let key = (owner, name, (*branch).to_owned());
+                        let answer = state.branches.get(&key).cloned().unwrap_or_else(|| {
+                            r#"{"data":{"repository":{"defaultBranchRef":{"name":"main"},"own":{"nodes":[]},"open":{"nodes":[]}}}}"#.to_owned()
+                        });
+                        return ran(&answer, "", true);
+                    }
+                    if let Some(number) = fields.get("number").and_then(|n| n.parse().ok()) {
+                        state.overview_queries += 1;
+                        return match state.overviews.get(&(owner, name, number)) {
+                            Some(answer) => ran(answer, "", true),
+                            None => ran(
+                                &format!(
+                                    r#"{{"data":{{"repository":{{"pullRequest":null}}}},"errors":[{{"type":"NOT_FOUND","message":"Could not resolve to a PullRequest with the number of {number}."}}]}}"#
+                                ),
+                                "gh: Could not resolve to a PullRequest",
+                                false,
+                            ),
+                        };
+                    }
+                }
                 ran(&graphql(&state.pulls, args).to_string(), "", true)
             }
             _ => ran("", "unknown command", false),
@@ -166,11 +226,7 @@ fn graphql(
     pulls: &HashMap<(String, String, String), PullRequest>,
     args: &[String],
 ) -> serde_json::Value {
-    let fields: HashMap<&str, &str> = args
-        .windows(2)
-        .filter(|pair| pair[0] == "-f")
-        .filter_map(|pair| pair[1].split_once('='))
-        .collect();
+    let fields = fields(args);
     let mut data = BTreeMap::new();
     for r in 0.. {
         let (Some(owner), Some(name)) = (
@@ -195,6 +251,29 @@ fn graphql(
         data.insert(format!("r{r}"), serde_json::json!(repo));
     }
     serde_json::json!({ "data": data })
+}
+
+/// The query's variables, `-f` and `-F` alike, by name.
+fn fields(args: &[String]) -> HashMap<&str, &str> {
+    args.windows(2)
+        .filter(|pair| pair[0] == "-f" || pair[0] == "-F")
+        .filter_map(|pair| pair[1].split_once('='))
+        .filter(|(name, _)| *name != "query")
+        .collect()
+}
+
+/// Answers recorded from GitHub through gh 2.106.0 (2026-12-20), for
+/// [`FakeGh::set_branch_answer`] and [`FakeGh::set_overview_answer`].
+pub mod recorded {
+    /// The panel's query for branch `t3/github-foundation` of
+    /// erykhad/oneiric: its open #73 is built on #68 (branch
+    /// `t3/git-button`), as #69 to #72 are.
+    pub const BRANCH_GITHUB_FOUNDATION: &str =
+        include_str!("../fixtures/graphql-branch-pull-requests.json");
+    /// The overview of erykhad/oneiric#68: open, three passing checks.
+    pub const OVERVIEW_68: &str = include_str!("../fixtures/graphql-pull-request-checks.json");
+    /// The overview of erykhad/oneiric#11: merged, reviewed.
+    pub const OVERVIEW_11: &str = include_str!("../fixtures/graphql-pull-request-reviewed.json");
 }
 
 /// `pull` as GitHub's GraphQL API sends it.
@@ -301,5 +380,33 @@ mod tests {
             check(&FakeGh::not_installed()).await,
             GhCheck::Missing { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn the_fake_answers_the_panels_queries_with_what_it_was_given() {
+        let gh = FakeGh::signed_in("erykhad");
+        let repo = Repo::new("erykhad", "oneiric");
+        gh.set_branch_answer(
+            "erykhad",
+            "oneiric",
+            "t3/github-foundation",
+            recorded::BRANCH_GITHUB_FOUNDATION,
+        );
+        gh.set_overview_answer("erykhad", "oneiric", 68, recorded::OVERVIEW_68);
+        let pulls = crate::branch_pull_requests(&gh, &repo, "t3/github-foundation")
+            .await
+            .unwrap();
+        assert_eq!(pulls.stack.len(), 2);
+        let none = crate::branch_pull_requests(&gh, &repo, "other")
+            .await
+            .unwrap();
+        assert!(none.stack.is_empty() && none.earlier.is_empty());
+        let overview = crate::pull_request_overview(&gh, &repo, 68).await.unwrap();
+        assert_eq!(overview.map(|pull| pull.number), Some(68));
+        assert_eq!(
+            crate::pull_request_overview(&gh, &repo, 9).await.unwrap(),
+            None
+        );
+        assert_eq!(gh.panel_queries(), (2, 2));
     }
 }

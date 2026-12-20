@@ -27,7 +27,11 @@
 //! whether the user's `gh` is installed and signed in and every thread's
 //! pull request, at once and after every change ([`github`]: one query
 //! for every thread, every minute while anyone watches, and when a client
-//! asks; ADR 0020). The connection only translates frames; [`wire`] maps
+//! asks; ADR 0020). One that follows a thread's pull requests gets them,
+//! with the stack they sit in, and the one it opens in full, read for it
+//! alone ([`pull_requests`]: at once, every minute while it follows them,
+//! and when it refreshes; ADR 0022). The connection only translates
+//! frames; [`wire`] maps
 //! domain types to wire types.
 //!
 //! Effects run on [`DaemonExecutor`]: a thread's worktree through the
@@ -65,6 +69,7 @@ mod commit;
 mod git_actions;
 mod git_status;
 mod github;
+mod pull_requests;
 mod setup;
 #[cfg(feature = "test-support")]
 pub mod test_support;
@@ -298,6 +303,11 @@ struct Connection {
     github_feed: github::GithubFeed,
     /// GitHub as the daemon reads it, once the client asked for it.
     github: Option<watch::Receiver<github::GithubReport>>,
+    /// The pull requests the client follows (`watch_pull_requests`).
+    pull_requests: Option<pull_requests::Following>,
+    /// What the follower reads, to send on.
+    pull_requests_read: mpsc::UnboundedSender<ServerMessage>,
+    pull_requests_reads: mpsc::UnboundedReceiver<ServerMessage>,
     streaming_feed: StreamingFeed,
     /// The thread whose transcript the client follows, if any.
     transcript: Option<Following>,
@@ -369,6 +379,7 @@ struct FollowingSubagent {
 
 impl Connection {
     fn new(socket: WebSocket, shared: Shared) -> Self {
+        let (pull_requests_read, pull_requests_reads) = mpsc::unbounded_channel();
         Self {
             socket,
             engine: shared.engine,
@@ -382,6 +393,9 @@ impl Connection {
             providers: None,
             github_feed: shared.github,
             github: None,
+            pull_requests: None,
+            pull_requests_read,
+            pull_requests_reads,
             streaming_feed: shared.streaming,
             transcript: None,
             subagent: None,
@@ -476,6 +490,15 @@ impl Connection {
                 }
                 Some(read) = self.git.finished.recv() => {
                     self.git_status_read(read).await?;
+                }
+                Some(read) = self.pull_requests_reads.recv() => {
+                    if self
+                        .pull_requests
+                        .as_ref()
+                        .is_some_and(|following| following.current(&read))
+                    {
+                        self.send(&read).await?;
+                    }
                 }
             }
         }
@@ -594,6 +617,30 @@ impl Connection {
             }
             Ok(ClientMessage::RefreshPullRequests) => {
                 self.github_feed.refresh();
+                if let Some(following) = &self.pull_requests {
+                    following.refresh();
+                }
+                Ok(())
+            }
+            Ok(ClientMessage::WatchPullRequests { thread_id, number }) => {
+                let thread_id = thread_id.map(wire::thread_from_wire);
+                match (&self.pull_requests, thread_id) {
+                    (_, None) => self.pull_requests = None,
+                    (Some(following), Some(thread_id)) if following.thread_id == thread_id => {
+                        following.open(number);
+                    }
+                    (_, Some(thread_id)) => {
+                        // The last follower stops before this one starts.
+                        self.pull_requests = None;
+                        self.pull_requests = Some(pull_requests::follow(
+                            self.github_feed.clone(),
+                            self.engine.clone(),
+                            thread_id,
+                            number,
+                            self.pull_requests_read.clone(),
+                        ));
+                    }
+                }
                 Ok(())
             }
             Ok(ClientMessage::WatchTranscript { thread_id }) => match thread_id {

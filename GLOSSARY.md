@@ -158,6 +158,14 @@
   closed), review decision, checks rollup, base branch. Read for every
   shown thread in one batched query by one daemon-wide monitor while
   clients watch, never logged (ADR 0020).
+- **Stack**: pull requests based on one another, each merging into the
+  branch of the one under it, down to the repository's default branch.
+  The Pull requests panel shows a thread's as a tree: the open ones under
+  its branch's own and those built on it (ADR 0022).
+- **Pull requests panel**: the right pane's panel listing the selected
+  thread's pull requests (its stack, then its closed ones) and opening
+  one as GitHub's page shows it; read on demand for the connection that
+  shows it (ADR 0022).
 - **Pending request**: something a provider asked during a turn that waits
   for the user's answer: an approval, a question, or a plan to accept. It
   ends when answered, withdrawn by the provider, or when its turn ends

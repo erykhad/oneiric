@@ -237,6 +237,21 @@ pub mod selector {
     pub const SUBAGENT_BACK: &str = "subagent-back";
     pub const SUBAGENT_CONVERSATION: &str = "subagent-conversation";
 
+    /// The status bar's button that shows the Pull requests panel; the
+    /// panel's list (virtualized), its refresh button; the open pull
+    /// request's back button, its link to GitHub and its overview.
+    pub const PULL_REQUESTS_TOGGLE: &str = "pull-requests-toggle";
+    pub const PULL_REQUESTS: &str = "pull-requests";
+    pub const PULL_REQUESTS_REFRESH: &str = "pull-requests-refresh";
+    pub const PULL_REQUEST_BACK: &str = "pull-request-back";
+    pub const PULL_REQUEST_ON_GITHUB: &str = "pull-request-on-github";
+    pub const PULL_REQUEST_OVERVIEW: &str = "pull-request-overview";
+
+    /// A pull request's row in the Pull requests panel, by its number.
+    pub fn pull_request(number: u64) -> String {
+        format!("pull-request-{number}")
+    }
+
     /// The Changes tab's list of files, a virtualized list.
     pub const CHANGES: &str = "changes";
     /// The Changes header's view options menu (Zed's), and its Stage All

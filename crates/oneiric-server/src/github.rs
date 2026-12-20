@@ -130,6 +130,7 @@ async fn check_git() -> GitProgram {
 #[derive(Clone)]
 pub(crate) struct GithubFeed {
     shared: Arc<Shared>,
+    services: GithubServices,
     _task: Arc<AbortOnDrop>,
 }
 
@@ -159,6 +160,26 @@ impl GithubFeed {
         receiver
     }
 
+    /// What the monitor runs, for the Pull requests panel's reads (ADR
+    /// 0019), which go through the same `gh` at the same cadence.
+    pub(crate) fn services(&self) -> &GithubServices {
+        &self.services
+    }
+
+    /// The thread whose branch is `head`, as the monitor last read the
+    /// threads' pull requests (so only one whose branch has a pull
+    /// request, and only while some client watches GitHub); the lowest
+    /// id if threads share the branch.
+    pub(crate) fn thread_on(&self, head: &Head) -> Option<ThreadId> {
+        self.shared
+            .latest
+            .borrow()
+            .pull_requests
+            .iter()
+            .find(|(_, (on, _))| on == head)
+            .map(|(thread_id, _)| *thread_id)
+    }
+
     /// Check `gh` and read the pull requests again now (once the round
     /// running, if any, ends), if anyone watches.
     pub(crate) fn refresh(&self) {
@@ -175,9 +196,10 @@ pub(crate) fn monitor(services: GithubServices, engine: EngineHandle) -> GithubF
         wake: Notify::new(),
         asked: AtomicBool::new(false),
     });
-    let task = tokio::spawn(run(services, engine, Arc::clone(&shared)));
+    let task = tokio::spawn(run(services.clone(), engine, Arc::clone(&shared)));
     GithubFeed {
         shared,
+        services,
         _task: Arc::new(AbortOnDrop(task)),
     }
 }
@@ -310,10 +332,8 @@ fn heads(folders: &[(ThreadId, WorkingFolder)]) -> BTreeMap<ThreadId, Head> {
     let mut by_folder: BTreeMap<PathBuf, Option<Head>> = BTreeMap::new();
     let mut heads = BTreeMap::new();
     for (thread_id, folder) in folders {
-        let dir = match folder {
-            WorkingFolder::Home => continue,
-            WorkingFolder::Project(root) => PathBuf::from(root.as_str()),
-            WorkingFolder::Worktree(path) => PathBuf::from(path),
+        let Some(dir) = folder_dir(folder) else {
+            continue;
         };
         let head = by_folder
             .entry(dir)
@@ -326,7 +346,18 @@ fn heads(folders: &[(ThreadId, WorkingFolder)]) -> BTreeMap<ThreadId, Head> {
     heads
 }
 
-fn head_of(git: &Git, dir: &std::path::Path) -> Option<Head> {
+/// Where a working folder is on disk; `None` for a thread in no project.
+pub(crate) fn folder_dir(folder: &WorkingFolder) -> Option<PathBuf> {
+    match folder {
+        WorkingFolder::Home => None,
+        WorkingFolder::Project(root) => Some(PathBuf::from(root.as_str())),
+        WorkingFolder::Worktree(path) => Some(PathBuf::from(path)),
+    }
+}
+
+/// The GitHub branch the branch checked out in `dir` is pushed to, if it
+/// is on GitHub.
+pub(crate) fn head_of(git: &Git, dir: &std::path::Path) -> Option<Head> {
     let target = match git.push_target(dir) {
         Ok(target) => target?,
         Err(err) => {
@@ -394,27 +425,39 @@ fn wire(report: &GithubReport) -> WireGithub {
     }
 }
 
+pub(crate) fn pr_state(state: PrState) -> WirePullRequestState {
+    match state {
+        PrState::Open => WirePullRequestState::Open,
+        PrState::Draft => WirePullRequestState::Draft,
+        PrState::Merged => WirePullRequestState::Merged,
+        PrState::Closed => WirePullRequestState::Closed,
+    }
+}
+
+pub(crate) fn review(review: Review) -> WireReviewDecision {
+    match review {
+        Review::Approved => WireReviewDecision::Approved,
+        Review::ChangesRequested => WireReviewDecision::ChangesRequested,
+        Review::ReviewRequired => WireReviewDecision::ReviewRequired,
+    }
+}
+
+pub(crate) fn checks(checks: Checks) -> WireChecks {
+    match checks {
+        Checks::Passing => WireChecks::Passing,
+        Checks::Failing => WireChecks::Failing,
+        Checks::Pending => WireChecks::Pending,
+    }
+}
+
 fn pull_request(head: &Head, pull: &PullRequest) -> WirePullRequest {
     WirePullRequest {
         number: pull.number,
         title: pull.title.clone(),
         url: pull.url.clone(),
-        state: match pull.state {
-            PrState::Open => WirePullRequestState::Open,
-            PrState::Draft => WirePullRequestState::Draft,
-            PrState::Merged => WirePullRequestState::Merged,
-            PrState::Closed => WirePullRequestState::Closed,
-        },
-        review: pull.review.map(|review| match review {
-            Review::Approved => WireReviewDecision::Approved,
-            Review::ChangesRequested => WireReviewDecision::ChangesRequested,
-            Review::ReviewRequired => WireReviewDecision::ReviewRequired,
-        }),
-        checks: pull.checks.map(|checks| match checks {
-            Checks::Passing => WireChecks::Passing,
-            Checks::Failing => WireChecks::Failing,
-            Checks::Pending => WireChecks::Pending,
-        }),
+        state: pr_state(pull.state),
+        review: pull.review.map(review),
+        checks: pull.checks.map(checks),
         base_branch: pull.base_branch.clone(),
         head_branch: head.branch.clone(),
     }

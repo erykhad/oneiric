@@ -50,6 +50,7 @@ use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
 use super::cards::PendingAsk;
 use super::changes::{ChangesModel, ChangesRequest};
 use super::commits;
+use super::pull_request_panel::PullRequestPanel;
 use super::subagents::SubagentsModel;
 use super::transcript::{Actions, Row as TranscriptRow, TranscriptModel};
 use super::usage::UsageMeter;
@@ -62,7 +63,8 @@ mod approvals;
 mod fixtures;
 mod git;
 pub use self::fixtures::{
-    CHANGES_FIXTURES, CONVERSATION_FIXTURES, GITHUB_FIXTURES, HISTORY_FIXTURES, SUBAGENTS_FIXTURES,
+    CHANGES_FIXTURES, CONVERSATION_FIXTURES, GITHUB_FIXTURES, HISTORY_FIXTURES,
+    PULL_REQUESTS_FIXTURES, SUBAGENTS_FIXTURES,
 };
 mod queue;
 mod setup;
@@ -242,13 +244,14 @@ pub enum Center {
 }
 
 /// What the right pane shows, as Zed's dock shows one panel at a time:
-/// the review (Changes and History) or the subagents. Each has a button
-/// at the status bar's end that shows it, or hides the pane while it is
-/// shown.
+/// the review (Changes and History), the subagents, or the pull requests.
+/// Each has a button at the status bar's end that shows it, or hides the
+/// pane while it is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RightPanel {
     Review,
     Subagents,
+    PullRequests,
 }
 
 /// The right pane's tabs: a thread's changes, and its history.
@@ -476,6 +479,11 @@ pub struct WorkspaceModel {
     commit_box: CommitBoxState,
     /// The subagent the daemon was last asked to follow.
     subagent_followed: Option<(ThreadId, String)>,
+    /// That thread's pull requests, for the Pull requests panel.
+    pull_request_panel: PullRequestPanel,
+    /// The thread and pull request the daemon was last asked to follow
+    /// for the panel.
+    pull_requests_followed: (Option<ThreadId>, Option<u64>),
 }
 
 impl Default for WorkspaceModel {
@@ -514,6 +522,8 @@ impl Default for WorkspaceModel {
             commit_draft: None,
             commit_box: CommitBoxState::default(),
             subagent_followed: None,
+            pull_request_panel: PullRequestPanel::default(),
+            pull_requests_followed: (None, None),
         }
     }
 }
@@ -566,6 +576,7 @@ impl WorkspaceModel {
         self.transcript.show(selected);
         self.subagents.show(selected);
         self.changes.show(selected);
+        self.pull_request_panel.show(selected);
         Some(selected)
     }
 
@@ -621,6 +632,33 @@ impl WorkspaceModel {
         }
         self.subagent_followed.clone_from(&open);
         Some(open)
+    }
+
+    /// The selected thread's pull requests, for the Pull requests panel.
+    pub fn pull_request_panel(&self) -> &PullRequestPanel {
+        &self.pull_request_panel
+    }
+
+    pub fn pull_request_panel_mut(&mut self) -> &mut PullRequestPanel {
+        &mut self.pull_request_panel
+    }
+
+    /// What the daemon should follow for the Pull requests panel, if that
+    /// changed since it was last asked: the selected thread and the pull
+    /// request open while the panel shows, nothing while it does not (so
+    /// GitHub is asked nothing for a panel nobody sees). `None` when
+    /// nothing changed.
+    pub fn follow_pull_requests(&mut self) -> Option<(Option<ThreadId>, Option<u64>)> {
+        let wanted = if self.shows_panel(RightPanel::PullRequests) {
+            self.pull_request_panel.follow()
+        } else {
+            (None, None)
+        };
+        if wanted == self.pull_requests_followed {
+            return None;
+        }
+        self.pull_requests_followed = wanted;
+        Some(wanted)
     }
 
     /// The selected thread's conversation, as rows, as of the time the
@@ -1628,6 +1666,14 @@ impl WorkspaceModel {
     /// GitHub as the daemon last read it: each thread's pull request, for
     /// its sidebar row.
     pub fn set_github(&mut self, github: &WireGithub) {
+        let login = match &github.cli {
+            oneiric_protocol::github::WireGhCli::Found {
+                sign_in: oneiric_protocol::github::WireGhSignIn::SignedIn { login },
+                ..
+            } => Some(login.clone()),
+            _ => None,
+        };
+        self.pull_request_panel.set_login(login);
         self.pull_requests = github
             .pull_requests
             .iter()
@@ -3912,6 +3958,23 @@ mod tests {
         model.select_right_tab(RightTab::History);
         assert_eq!(model.open_commit("e7f0c21"), None);
         assert_eq!(model.right_tab(), RightTab::Changes);
+    }
+
+    /// GitHub is asked for a thread's pull requests only while the panel
+    /// that shows them does.
+    #[test]
+    fn the_pull_requests_are_followed_only_while_their_panel_shows() {
+        let mut model = WorkspaceModel::default();
+        let thread = ThreadId::new(1);
+        model.pull_request_panel_mut().show(Some(thread));
+        assert_eq!(model.follow_pull_requests(), None, "the review shows");
+        model.toggle_panel(RightPanel::PullRequests);
+        assert_eq!(model.follow_pull_requests(), Some((Some(thread), None)));
+        assert_eq!(model.follow_pull_requests(), None, "asked already");
+        model.pull_request_panel_mut().open(31);
+        assert_eq!(model.follow_pull_requests(), Some((Some(thread), Some(31))));
+        model.toggle_panel(RightPanel::PullRequests);
+        assert_eq!(model.follow_pull_requests(), Some((None, None)));
     }
 
     /// The right pane starts on Changes and keeps the tab picked.

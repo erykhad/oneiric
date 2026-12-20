@@ -97,6 +97,13 @@
 //! sends [`ClientMessage::RefreshPullRequests`] or
 //! [`ClientMessage::CheckProviders`].
 //!
+//! A client that sends [`ClientMessage::WatchPullRequests`] for a thread
+//! gets that thread's pull requests, its branch's own and the stack its
+//! open one sits in ([`ServerMessage::PullRequests`]), and, for the number
+//! it names, that pull request in full ([`ServerMessage::PullRequest`]):
+//! read for it alone through the user's `gh`, at once, every minute while
+//! it follows them, and at once on [`ClientMessage::RefreshPullRequests`].
+//!
 //! Changes are additive within a [`PROTOCOL_VERSION`]; anything else bumps it.
 //! Version 1 is unreleased and may still change incompatibly.
 //! The JSON Schema from [`json_schema`] is the contract for non-Rust clients
@@ -108,6 +115,7 @@ use serde::{Deserialize, Serialize};
 pub mod git;
 pub mod github;
 pub mod providers;
+pub mod pull_requests;
 pub mod settings;
 pub mod transcript;
 pub mod usage;
@@ -158,8 +166,22 @@ pub enum ClientMessage {
     WatchGithub,
     /// Check `gh` and `git` and read every thread's pull request again
     /// now, for a client's refresh. Watching clients get the result as it
-    /// changes (first with `checking: true`). Nothing else replies.
+    /// changes (first with `checking: true`). The pull requests this
+    /// client follows (`watch_pull_requests`) are read again too. Nothing
+    /// else replies.
     RefreshPullRequests,
+    /// Follow thread `thread_id`'s Pull requests panel: its branch's pull
+    /// requests and the stack its open one sits in (`pull_requests`), and,
+    /// with `number`, that pull request in full (`pull_request`). Read
+    /// through the user's `gh` at once, then every minute while followed,
+    /// and at once on `refresh_pull_requests`. One thread at a time:
+    /// another replaces it, and a new `number` (or none) with the same
+    /// thread changes only the pull request followed; `null` stops.
+    WatchPullRequests {
+        thread_id: Option<ThreadId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        number: Option<u64>,
+    },
     /// Follow thread `thread_id`'s transcript: its newest page now, then
     /// each change and what its agent is writing. One thread at a time:
     /// another stops the last; `null` stops following.
@@ -332,6 +354,21 @@ pub enum ServerMessage {
     /// client watching it: it replaces what the client knew. Observed, not
     /// logged, so it carries no `seq`.
     Github(github::WireGithub),
+    /// The pull requests of the thread a client follows with
+    /// `watch_pull_requests`, as just read: they replace what it had.
+    /// Observed, not logged, so it carries no `seq`.
+    PullRequests {
+        thread_id: ThreadId,
+        list: pull_requests::WirePullRequestList,
+    },
+    /// The pull request a client follows with `watch_pull_requests`, as
+    /// just read: it replaces what it had.
+    PullRequest {
+        thread_id: ThreadId,
+        number: u64,
+        // Boxed: far larger than most messages.
+        view: Box<pull_requests::WirePullRequestView>,
+    },
     /// Some of a thread's turns, oldest first, as of the event at `seq`:
     /// the newest (`before` left out), or those before `before`. `earlier`
     /// is where the page before this one ends, left out when this one
@@ -1403,6 +1440,93 @@ mod tests {
             panic!("not github");
         };
         assert_eq!(github.git, git::WireGitProgram::Unchecked);
+    }
+
+    /// A thread's pull requests are followed with its id and the number
+    /// open, if any; they arrive under the thread, one pull request under
+    /// its number too.
+    #[test]
+    fn pull_requests_wire_format_is_stable() {
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::WatchPullRequests {
+                thread_id: Some(ThreadId::new(7)),
+                number: Some(131),
+            })
+            .unwrap(),
+            r#"{"type":"watch_pull_requests","thread_id":7,"number":131}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ClientMessage>(
+                r#"{"type":"watch_pull_requests","thread_id":null}"#
+            )
+            .unwrap(),
+            ClientMessage::WatchPullRequests {
+                thread_id: None,
+                number: None
+            }
+        );
+        let summary = pull_requests::WirePullRequestSummary {
+            number: 131,
+            title: "Rate-limit /api/export".into(),
+            url: "https://github.com/o/n/pull/131".into(),
+            state: github::WirePullRequestState::Open,
+            author: Some("octocat".into()),
+            created_at_ms: Some(1_000),
+            review: Some(github::WireReviewDecision::Approved),
+            checks: Some(github::WireChecks::Failing),
+            failing_checks: 1,
+            comments: 2,
+            base_branch: "eng-410".into(),
+            head_branch: "eng-412".into(),
+        };
+        let message = ServerMessage::PullRequests {
+            thread_id: ThreadId::new(7),
+            list: pull_requests::WirePullRequestList {
+                branch: Some(pull_requests::WireGithubBranch {
+                    owner: "o".into(),
+                    name: "n".into(),
+                    branch: "eng-412".into(),
+                }),
+                stack: vec![pull_requests::WireStackedPullRequest {
+                    depth: 1,
+                    own: true,
+                    thread_id: None,
+                    pull_request: summary,
+                }],
+                earlier: Vec::new(),
+                read_at_ms: Some(2_000),
+                problem: None,
+            },
+        };
+        let json = r#"{"type":"pull_requests","thread_id":7,"list":{"branch":{"owner":"o","name":"n","branch":"eng-412"},"stack":[{"depth":1,"own":true,"pull_request":{"number":131,"title":"Rate-limit /api/export","url":"https://github.com/o/n/pull/131","state":"open","author":"octocat","created_at_ms":1000,"review":"approved","checks":"failing","failing_checks":1,"comments":2,"base_branch":"eng-410","head_branch":"eng-412"}}],"earlier":[],"read_at_ms":2000}}"#;
+        assert_eq!(serde_json::to_string(&message).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(json).unwrap(),
+            message
+        );
+        let missing = ServerMessage::PullRequest {
+            thread_id: ThreadId::new(7),
+            number: 999,
+            view: Box::new(pull_requests::WirePullRequestView {
+                pull_request: None,
+                read_at_ms: Some(2_000),
+                problem: Some("No pull request #999".into()),
+            }),
+        };
+        let json = r#"{"type":"pull_request","thread_id":7,"number":999,"view":{"read_at_ms":2000,"problem":"No pull request #999"}}"#;
+        assert_eq!(serde_json::to_string(&missing).unwrap(), json);
+        let activity = pull_requests::WireActivity::Review {
+            author: Some("ana-r".into()),
+            at_ms: None,
+            verdict: pull_requests::WireVerdict::ChangesRequested,
+            body: String::new(),
+            comments: 2,
+            url: "u".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&activity).unwrap(),
+            r#"{"kind":"review","author":"ana-r","verdict":"changes_requested","body":"","comments":2,"url":"u"}"#
+        );
     }
 
     /// Usage is watched with a bare message, and arrives as the usage's

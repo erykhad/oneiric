@@ -858,10 +858,41 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Check `gh` and `git` and read every thread's pull request again\nnow, for a client's refresh. Watching clients get the result as it\nchanges (first with `checking: true`). Nothing else replies.",
+        "description": "Check `gh` and `git` and read every thread's pull request again\nnow, for a client's refresh. Watching clients get the result as it\nchanges (first with `checking: true`). The pull requests this\nclient follows (`watch_pull_requests`) are read again too. Nothing\nelse replies.",
         "properties": {
           "type": {
             "const": "refresh_pull_requests",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Follow thread `thread_id`'s Pull requests panel: its branch's pull\nrequests and the stack its open one sits in (`pull_requests`), and,\nwith `number`, that pull request in full (`pull_request`). Read\nthrough the user's `gh` at once, then every minute while followed,\nand at once on `refresh_pull_requests`. One thread at a time:\nanother replaces it, and a new `number` (or none) with the same\nthread changes only the pull request followed; `null` stops.",
+        "properties": {
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "thread_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": {
+            "const": "watch_pull_requests",
             "type": "string"
           }
         },
@@ -1357,6 +1388,273 @@ expression: json_schema()
         "minimum": 0,
         "type": "integer"
       },
+      "WireActivity": {
+        "description": "One item of a pull request's timeline. Each carries who and when, if\nGitHub says (`at_ms` in milliseconds since the Unix epoch).",
+        "oneOf": [
+          {
+            "properties": {
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "author": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "body": {
+                "description": "In GitHub's Markdown.",
+                "type": "string"
+              },
+              "kind": {
+                "const": "comment",
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "body",
+              "url"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "author": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "body": {
+                "description": "In GitHub's Markdown; empty when it says nothing beyond its\nverdict.",
+                "type": "string"
+              },
+              "comments": {
+                "description": "How many inline comments it has.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "review",
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              },
+              "verdict": {
+                "$ref": "#/$defs/WireVerdict"
+              }
+            },
+            "required": [
+              "kind",
+              "verdict",
+              "body",
+              "comments",
+              "url"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "author": {
+                "description": "The author's login, else the name in the commit.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "headline": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "commit",
+                "type": "string"
+              },
+              "oid": {
+                "type": "string"
+              },
+              "short_oid": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "oid",
+              "short_oid",
+              "headline"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "review_requested",
+                "type": "string"
+              },
+              "reviewer": {
+                "description": "A login or a team's name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "ready_for_review",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "into": {
+                "description": "The branch it merged into.",
+                "type": "string"
+              },
+              "kind": {
+                "const": "merged",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "into"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "closed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "actor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "reopened",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WireAlwaysAllow": {
         "description": "What \"always allow\" grants for a request, as the agent suggests it.",
         "oneOf": [
@@ -1763,6 +2061,55 @@ expression: json_schema()
               "turn"
             ],
             "type": "object"
+          }
+        ]
+      },
+      "WireCheck": {
+        "description": "One check of the head commit: a check run or a commit status.",
+        "properties": {
+          "group": {
+            "description": "The workflow or app it belongs to, if known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/$defs/WireCheckState"
+          },
+          "url": {
+            "description": "Where its details are.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "state"
+        ],
+        "type": "object"
+      },
+      "WireCheckState": {
+        "oneOf": [
+          {
+            "enum": [
+              "passed",
+              "failed",
+              "skipped",
+              "neutral",
+              "cancelled"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "pending",
+            "description": "Queued, running or expected.",
+            "type": "string"
           }
         ]
       },
@@ -2640,6 +2987,26 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireGithubBranch": {
+        "description": "A branch on GitHub.",
+        "properties": {
+          "branch": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner",
+          "name",
+          "branch"
+        ],
+        "type": "object"
+      },
       "WireHistoryCommit": {
         "description": "One commit of the history.",
         "properties": {
@@ -2670,6 +3037,43 @@ expression: json_schema()
           "subject",
           "author",
           "committed_at_ms"
+        ],
+        "type": "object"
+      },
+      "WireIssueRef": {
+        "properties": {
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "title",
+          "url"
+        ],
+        "type": "object"
+      },
+      "WireLabel": {
+        "properties": {
+          "color": {
+            "description": "Its colour: six hex digits, no `#`.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "color"
         ],
         "type": "object"
       },
@@ -2979,6 +3383,218 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WirePullRequestList": {
+        "description": "A thread's pull requests, as the panel lists them.",
+        "properties": {
+          "branch": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireGithubBranch"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the thread's branch is pushed on GitHub; left out when it is\nnot (no project, no git, no upstream on github.com, a detached\nhead), and then the lists are empty."
+          },
+          "earlier": {
+            "description": "The branch's other pull requests, merged or closed, newest first.",
+            "items": {
+              "$ref": "#/$defs/WirePullRequestSummary"
+            },
+            "type": "array"
+          },
+          "problem": {
+            "description": "The last read failed, and why, for people; the lists are as read at\n`read_at_ms`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "read_at_ms": {
+            "description": "When they were last read, in milliseconds since the Unix epoch;\n`null` before they have been.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stack": {
+            "description": "The branch's open pull request with those under it (each merging\ninto the branch of the one before, down to the default branch) and\nthose built on it, as a tree in depth-first order: a pull request's\nchildren follow it, one `depth` deeper. Empty when the branch has\nno open pull request.",
+            "items": {
+              "$ref": "#/$defs/WireStackedPullRequest"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "stack",
+          "earlier"
+        ],
+        "type": "object"
+      },
+      "WirePullRequestOverview": {
+        "description": "A pull request in full.",
+        "properties": {
+          "activity": {
+            "description": "Its timeline, oldest first: the newest hundred items.",
+            "items": {
+              "$ref": "#/$defs/WireActivity"
+            },
+            "type": "array"
+          },
+          "additions": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "assignees": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_branch": {
+            "type": "string"
+          },
+          "body": {
+            "description": "Its description, in GitHub's Markdown.",
+            "type": "string"
+          },
+          "changed_files": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "check_runs": {
+            "items": {
+              "$ref": "#/$defs/WireCheck"
+            },
+            "type": "array"
+          },
+          "checks": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireChecks"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its head commit's checks, rolled up; left out with no checks."
+          },
+          "closing_issues": {
+            "description": "The issues it closes when it merges.",
+            "items": {
+              "$ref": "#/$defs/WireIssueRef"
+            },
+            "type": "array"
+          },
+          "commits": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "deletions": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "earlier_activity": {
+            "description": "Older timeline items were left out (GitHub's page shows them).",
+            "type": "boolean"
+          },
+          "head_branch": {
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "$ref": "#/$defs/WireLabel"
+            },
+            "type": "array"
+          },
+          "mergeable": {
+            "description": "Whether it merges into its base cleanly; left out while GitHub\nworks it out, and once it is merged or closed.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "milestone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireReviewDecision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reviewers": {
+            "description": "Who reviewed it (each one's latest verdict), then who is asked to.",
+            "items": {
+              "$ref": "#/$defs/WireReviewer"
+            },
+            "type": "array"
+          },
+          "state": {
+            "$ref": "#/$defs/WirePullRequestState"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "title",
+          "url",
+          "state",
+          "additions",
+          "deletions",
+          "changed_files",
+          "commits",
+          "base_branch",
+          "head_branch",
+          "reviewers",
+          "assignees",
+          "labels",
+          "closing_issues",
+          "body",
+          "check_runs",
+          "activity",
+          "earlier_activity"
+        ],
+        "type": "object"
+      },
       "WirePullRequestState": {
         "oneOf": [
           {
@@ -2995,6 +3611,124 @@ expression: json_schema()
             "type": "string"
           }
         ]
+      },
+      "WirePullRequestSummary": {
+        "description": "A pull request as a list row shows it.",
+        "properties": {
+          "author": {
+            "description": "Its author's login; left out for a deleted account.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_branch": {
+            "type": "string"
+          },
+          "checks": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireChecks"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "comments": {
+            "description": "How many comments its conversation has.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at_ms": {
+            "description": "When it was opened, in milliseconds since the Unix epoch.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failing_checks": {
+            "description": "How many of its head commit's checks failed.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "head_branch": {
+            "type": "string"
+          },
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireReviewDecision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/$defs/WirePullRequestState"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "description": "Its page on GitHub.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "title",
+          "url",
+          "state",
+          "failing_checks",
+          "comments",
+          "base_branch",
+          "head_branch"
+        ],
+        "type": "object"
+      },
+      "WirePullRequestView": {
+        "description": "One pull request as the panel shows it open.",
+        "properties": {
+          "problem": {
+            "description": "The last read failed (or found no such pull request), and why, for\npeople.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pull_request": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WirePullRequestOverview"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "It, as last read; left out before it has been, or when GitHub has\nno pull request by that number."
+          },
+          "read_at_ms": {
+            "description": "When it was last read, in milliseconds since the Unix epoch;\n`null` before it has been.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
       },
       "WireQuestion": {
         "description": "A question the agent asks, with the options it offers; the user may\nalso answer in words of their own.",
@@ -3207,6 +3941,22 @@ expression: json_schema()
         ],
         "type": "string"
       },
+      "WireReviewer": {
+        "properties": {
+          "name": {
+            "description": "A login, or a team's name.",
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/$defs/WireVerdict"
+          }
+        },
+        "required": [
+          "name",
+          "verdict"
+        ],
+        "type": "object"
+      },
       "WireSetupFailure": {
         "description": "Why a worktree's setup script failed (the `git.setupScript` setting).",
         "properties": {
@@ -3415,6 +4165,41 @@ expression: json_schema()
             "type": "object"
           }
         ]
+      },
+      "WireStackedPullRequest": {
+        "description": "A pull request in a stack.",
+        "properties": {
+          "depth": {
+            "description": "0 for one merging into the repository's default branch (or the\nlowest one found), one more for each pull request under it.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "own": {
+            "description": "It is the thread's own branch's.",
+            "type": "boolean"
+          },
+          "pull_request": {
+            "$ref": "#/$defs/WirePullRequestSummary"
+          },
+          "thread_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The thread whose branch it is, if another thread the daemon knows\nhas it."
+          }
+        },
+        "required": [
+          "depth",
+          "own",
+          "pull_request"
+        ],
+        "type": "object"
       },
       "WireStaging": {
         "description": "How much of a file's change is staged (in git's index), to be\ncommitted.",
@@ -4312,6 +5097,17 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireVerdict": {
+        "description": "A reviewer's latest verdict, or that one is asked for.",
+        "enum": [
+          "requested",
+          "approved",
+          "changes_requested",
+          "commented",
+          "dismissed"
+        ],
+        "type": "string"
+      },
       "WireVersion": {
         "description": "The program's version against the range the adapter was tested with.",
         "oneOf": [
@@ -4889,6 +5685,54 @@ expression: json_schema()
         },
         "required": [
           "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The pull requests of the thread a client follows with\n`watch_pull_requests`, as just read: they replace what it had.\nObserved, not logged, so it carries no `seq`.",
+        "properties": {
+          "list": {
+            "$ref": "#/$defs/WirePullRequestList"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "pull_requests",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "list"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The pull request a client follows with `watch_pull_requests`, as\njust read: it replaces what it had.",
+        "properties": {
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "pull_request",
+            "type": "string"
+          },
+          "view": {
+            "$ref": "#/$defs/WirePullRequestView"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "number",
+          "view"
         ],
         "type": "object"
       },

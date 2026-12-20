@@ -32,6 +32,7 @@ use oneiric_protocol::git::{
     WireChangeSources, WireChangesSource, WireGitStatus, WireSourceChanges,
 };
 use oneiric_protocol::providers::WireProviderStatus;
+use oneiric_protocol::pull_requests::{WirePullRequestList, WirePullRequestView};
 use oneiric_protocol::settings::{SettingStatus, Settings};
 use oneiric_protocol::transcript::{
     TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
@@ -171,6 +172,18 @@ pub enum Update {
         seq: u64,
         entry: WireEntryAt,
     },
+    /// The pull requests of the thread the Pull requests panel follows
+    /// ([`CommandSender::watch_pull_requests`]), as just read.
+    PullRequests {
+        thread_id: ThreadId,
+        list: WirePullRequestList,
+    },
+    /// The pull request the panel has open, as just read.
+    PullRequest {
+        thread_id: ThreadId,
+        number: u64,
+        view: Box<WirePullRequestView>,
+    },
 }
 
 /// What the UI hands to the connection thread.
@@ -180,6 +193,8 @@ enum Submission {
     Setting(SubmissionId, SettingWrite),
     /// Check the providers again; nothing replies but their statuses.
     CheckProviders,
+    /// Read the pull requests again; nothing replies but them.
+    RefreshPullRequests,
     /// Stage or unstage these paths of this thread's folder; nothing
     /// replies but the status.
     StageFiles {
@@ -202,6 +217,9 @@ enum Submission {
     /// Follow this subagent (thread and task), or none; kept across
     /// reconnects.
     FollowSubagent(Option<(ThreadId, String)>),
+    /// Follow this thread's pull requests and this one of them (or none);
+    /// kept across reconnects.
+    FollowPullRequests(Option<ThreadId>, Option<u64>),
     /// Read the page of a thread's turns before `before`.
     ReadTranscript {
         thread_id: ThreadId,
@@ -229,11 +247,13 @@ impl Submission {
             Submission::Setting(id, _) => Some(Origin::Setting(*id)),
             Submission::DraftCommitMessage(thread_id) => Some(Origin::Draft(*thread_id)),
             Submission::CheckProviders
+            | Submission::RefreshPullRequests
             | Submission::StageFiles { .. }
             | Submission::ReadChanges { .. }
             | Submission::ReadChangeSources(_)
             | Submission::Follow(_)
             | Submission::FollowSubagent(_)
+            | Submission::FollowPullRequests(..)
             | Submission::ReadTranscript { .. } => None,
         }
     }
@@ -289,6 +309,13 @@ impl CommandSender {
         self.submit(Submission::CheckProviders)
     }
 
+    /// Read every thread's pull request, and the followed panel's, again
+    /// now; they arrive as [`Update::Github`], [`Update::PullRequests`] and
+    /// [`Update::PullRequest`]. Dropped while not connected.
+    pub fn refresh_pull_requests(&self) {
+        let _ = self.submit(Submission::RefreshPullRequests);
+    }
+
     /// Read `thread_id`'s changes from `source`; they arrive as
     /// [`Update::Changes`]. Dropped while not connected.
     pub fn read_changes(&self, request_id: u64, thread_id: ThreadId, source: WireChangesSource) {
@@ -327,6 +354,14 @@ impl CommandSender {
     /// and [`Update::SubagentChanged`], now and after every reconnect.
     pub fn watch_subagent(&self, subagent: Option<(ThreadId, String)>) {
         let _ = self.submit(Submission::FollowSubagent(subagent));
+    }
+
+    /// Follow `thread_id`'s pull requests (`None`: stop) and pull request
+    /// `number` of them: they arrive as [`Update::PullRequests`] and
+    /// [`Update::PullRequest`], now, every minute and after every
+    /// reconnect.
+    pub fn watch_pull_requests(&self, thread_id: Option<ThreadId>, number: Option<u64>) {
+        let _ = self.submit(Submission::FollowPullRequests(thread_id, number));
     }
 
     /// Ask for the page of `thread_id`'s turns before `before`; it arrives
@@ -376,11 +411,13 @@ pub fn start(url: String) -> std::io::Result<Connection> {
 }
 
 /// What the UI follows, followed again on every connection: a thread's
-/// transcript (with its tasks), and a subagent.
+/// transcript (with its tasks), a subagent, and the Pull requests
+/// panel's thread and pull request.
 #[derive(Debug, Default)]
 struct Following {
     thread: Option<ThreadId>,
     subagent: Option<(ThreadId, String)>,
+    pull_requests: (Option<ThreadId>, Option<u64>),
 }
 
 /// Why the loop stopped serving a connection.
@@ -484,6 +521,11 @@ async fn serve(
     {
         return Stop::Lost(err.to_string());
     }
+    if let (Some(thread_id), number) = following.pull_requests
+        && let Err(err) = client.watch_pull_requests(Some(thread_id), number).await
+    {
+        return Stop::Lost(err.to_string());
+    }
     let stop = loop {
         // Both branches are cancel-safe: `next_message` loses nothing when
         // dropped before a frame arrives, and `recv` never loses a command.
@@ -572,6 +614,12 @@ async fn serve(
                         seq,
                         entry,
                     })) => Update::SubagentChanged { thread_id, task_id, seq, entry },
+                    Ok(Incoming::Message(ServerMessage::PullRequests { thread_id, list })) => {
+                        Update::PullRequests { thread_id, list }
+                    }
+                    Ok(Incoming::Message(ServerMessage::PullRequest { thread_id, number, view })) => {
+                        Update::PullRequest { thread_id, number, view }
+                    }
                     // The daemon is about to close the connection.
                     Ok(Incoming::Message(ServerMessage::Error { message })) => break Stop::Lost(message),
                     // Nothing else is sent once connected.
@@ -609,6 +657,10 @@ async fn serve(
                             },
                         }
                     }
+                    Submission::FollowPullRequests(thread_id, number) => {
+                        following.pull_requests = (thread_id, number);
+                        client.watch_pull_requests(thread_id, number).await
+                    }
                     Submission::ReadTranscript { thread_id, before } => {
                         client.read_transcript(thread_id, before).await
                     }
@@ -636,6 +688,7 @@ async fn serve(
                         }
                     }
                     Submission::CheckProviders => client.check_providers().await,
+                    Submission::RefreshPullRequests => client.refresh_pull_requests().await,
                     Submission::StageFiles {
                         thread_id,
                         paths,
@@ -720,6 +773,9 @@ async fn refusing_commands<T>(
             command = commands.recv() => match command? {
                 Submission::Follow(thread_id) => following.thread = thread_id,
                 Submission::FollowSubagent(subagent) => following.subagent = subagent,
+                Submission::FollowPullRequests(thread_id, number) => {
+                    following.pull_requests = (thread_id, number);
+                }
                 // An earlier page, a check of the providers and a git
                 // status refresh are dropped: the next connection sends the
                 // newest page and the git status as it follows the thread,
