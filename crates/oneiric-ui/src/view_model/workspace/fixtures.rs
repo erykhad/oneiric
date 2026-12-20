@@ -1608,7 +1608,7 @@ impl WorkspaceModel {
     pub fn fixture_github(name: &str) -> Option<Self> {
         use oneiric_protocol::github::{
             WireChecks, WireGhCli, WireGhSignIn, WireGithub, WirePullRequest,
-            WirePullRequestState as State, WireReviewDecision, WireThreadPullRequest,
+            WirePullRequestState as State, WireThreadPullRequest,
         };
 
         let pull = |thread: u64, number: u64, state, checks, review| WireThreadPullRequest {
@@ -1634,13 +1634,14 @@ impl WorkspaceModel {
                     login: "octocat".into(),
                 },
             },
+            git: Default::default(),
             pull_requests,
             read_at_ms: Some(minutes_ago(1)),
             stale: false,
             problem: None,
         };
         match name {
-            // The canvas's sidebar: the number, "CI failing", "Merged" and the number.
+            // The canvas's sidebar: the number, "CI failing", a merged one's number.
             "sidebar-pull-requests" => {
                 let mut model = Self::fixture_with_projects();
                 model.set_github(&github(vec![
@@ -1650,26 +1651,14 @@ impl WorkspaceModel {
                 ]));
                 Some(model)
             }
-            // Board 2: changes on a branch whose pull request is ready.
-            "changes-pull-request" => {
-                let mut model = Self::fixture_changes("changes-list")?;
-                model.set_github(&github(vec![pull(
-                    4,
-                    131,
-                    State::Open,
-                    Some(WireChecks::Passing),
-                    Some(WireReviewDecision::Approved),
-                )]));
-                Some(model)
-            }
             _ => None,
         }
     }
 }
 
 /// Where pull requests show, as the gallery renders it: the sidebar's
-/// rows, and the Changes tab's branch row.
-pub const GITHUB_FIXTURES: [&str; 2] = ["sidebar-pull-requests", "changes-pull-request"];
+/// rows.
+pub const GITHUB_FIXTURES: [&str; 1] = ["sidebar-pull-requests"];
 
 /// The Changes tab's states the gallery renders: files changed, a clean
 /// worktree behind its upstream, a folder in no repository, a list

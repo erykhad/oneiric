@@ -129,8 +129,9 @@ pub enum SidebarEntry {
     ///
     /// Every thread runs on Claude, so every row shows its mark. `age` is
     /// how long ago it was created, and `status` what it is doing, or,
-    /// while it is idle, its pull request (its number, "CI failing",
-    /// "Merged" and its number; nothing without one), both as of
+    /// while it is idle, its pull request (its number, "CI failing", a
+    /// merged one's number in the merged tone; nothing without one), both
+    /// as of
     /// [`WorkspaceModel::set_now`](super::WorkspaceModel::set_now).
     Thread {
         id: ThreadId,

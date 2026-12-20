@@ -798,7 +798,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Check every provider's setup again: find its program, read its\nversion and ask it about its sign-in. Watching clients get the\nresult as it changes (first with `checking: true`). Nothing else\nreplies.",
+        "description": "Check every provider's setup again: find its program, read its\nversion and ask it about its sign-in; `gh` and `git` too, as\n`refresh_pull_requests` does. Watching clients get the result as it\nchanges (first with `checking: true`). Nothing else replies.",
         "properties": {
           "type": {
             "const": "check_providers",
@@ -811,7 +811,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Send GitHub as the daemon sees it through the user's `gh` (whether\nit is installed and signed in, and every thread's pull request) now\nand whenever it changes (`github`). The daemon reads the pull\nrequests, in one query for every thread, only while some client\nwatches: when the first does, then every minute. Sending it again\nsends it again.",
+        "description": "Send GitHub as the daemon sees it through the user's `gh` (whether\nit is installed and signed in, and every thread's pull request; the\nuser's `git` too) now and whenever it changes (`github`). The\ndaemon reads the pull requests, in one query for every thread, only\nwhile some client watches: when the first does, then every minute.\nSending it again sends it again.",
         "properties": {
           "type": {
             "const": "watch_github",
@@ -824,7 +824,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Check `gh` and read every thread's pull request again now, as the\nChanges panel's refresh does. Watching clients get the result as it\nchanges (first with `checking: true`). Nothing else replies.",
+        "description": "Check `gh` and `git` and read every thread's pull request again\nnow, as the Changes panel's refresh does. Watching clients get the\nresult as it changes (first with `checking: true`). Nothing else\nreplies.",
         "properties": {
           "type": {
             "const": "refresh_pull_requests",
@@ -2227,6 +2227,65 @@ expression: json_schema()
           }
         ]
       },
+      "WireGitProgram": {
+        "description": "The user's `git`, as the daemon last checked it: found on its `PATH`\nand its version, for the settings window's Source Control section. The\ndaemon checks it with `gh` (sent in [`crate::github::WireGithub`]).",
+        "oneOf": [
+          {
+            "description": "Not checked yet.",
+            "properties": {
+              "state": {
+                "const": "unchecked",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No `git` on the daemon's `PATH`, and why, for people.",
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "state": {
+                "const": "missing",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Found, at this absolute path.",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "state": {
+                "const": "found",
+                "type": "string"
+              },
+              "version": {
+                "description": "As `git --version` says it after \"git version\"\n(`2.47.1.windows.1`); `null` if it could not be read.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "state",
+              "path"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WireGitRun": {
         "description": "A git action a thread runs, or ran last.",
         "properties": {
@@ -2503,6 +2562,13 @@ expression: json_schema()
           },
           "cli": {
             "$ref": "#/$defs/WireGhCli"
+          },
+          "git": {
+            "$ref": "#/$defs/WireGitProgram",
+            "default": {
+              "state": "unchecked"
+            },
+            "description": "The user's `git`, checked whenever `gh` is; `unchecked` from a\ndaemon that does not send it."
           },
           "problem": {
             "description": "Why the last read of the pull requests failed, for people.",

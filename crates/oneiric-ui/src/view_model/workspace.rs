@@ -1617,7 +1617,7 @@ impl WorkspaceModel {
     }
 
     /// GitHub as the daemon last read it: each thread's pull request, for
-    /// its sidebar row and its branch row.
+    /// its sidebar row.
     pub fn set_github(&mut self, github: &WireGithub) {
         self.pull_requests = github
             .pull_requests
@@ -1625,11 +1625,6 @@ impl WorkspaceModel {
             .map(|pull| (pull.thread_id, pull.pull_request.clone()))
             .collect();
         self.rebuild();
-    }
-
-    /// Thread `id`'s pull request, as the daemon last read it.
-    pub fn pull_request(&self, id: ThreadId) -> Option<&WirePullRequest> {
-        self.pull_requests.get(&id)
     }
 
     pub fn usage(&self) -> Option<&WireUsage> {
@@ -3216,6 +3211,7 @@ mod tests {
             checking: false,
             checked_at_ms: Some(0),
             cli: oneiric_protocol::github::WireGhCli::Unchecked,
+            git: Default::default(),
             pull_requests: vec![oneiric_protocol::github::WireThreadPullRequest {
                 thread_id: ThreadId::new(1),
                 pull_request: pull,
@@ -3245,7 +3241,6 @@ mod tests {
                 tone: Tone::Error,
             })
         );
-        assert_eq!(model.pull_request(ThreadId::new(1)), Some(&pull));
         // What the thread is doing comes first.
         let mut running = selected_thread_with(WireThreadStatus::Running);
         running.set_github(&github_with(pull));

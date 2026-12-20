@@ -14,7 +14,9 @@
 //!
 //! The Providers section also shows each provider's setup as the daemon
 //! checked it ([`providers`]), above the provider's settings, and asks the
-//! daemon to check again.
+//! daemon to check again. Providers are the coding agents only; the Source
+//! Control section shows the user's `git` and GitHub's `gh` as the daemon
+//! checked them ([`source_control`]), under the git settings.
 //!
 //! The window also shows this app's client preferences, which are not
 //! settings (ADR 0006: appearance belongs to the client): today the theme.
@@ -34,8 +36,10 @@ use oneiric_protocol::usage::WireProvider;
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, ThemeId, Tone};
 
 pub mod providers;
+pub mod source_control;
 
 use providers::ProviderList;
+use source_control::SourceControl;
 
 pub use oneiric_protocol::settings::Scope;
 
@@ -81,7 +85,7 @@ pub enum SectionId {
     /// The window opens on it.
     #[default]
     Providers,
-    Git,
+    SourceControl,
     Logging,
     Appearance,
 }
@@ -91,7 +95,7 @@ impl SectionId {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Providers => "providers",
-            Self::Git => "git",
+            Self::SourceControl => "source-control",
             Self::Logging => "logging",
             Self::Appearance => "appearance",
         }
@@ -126,9 +130,10 @@ pub const SECTIONS: &[SectionDef] = &[
         ],
     },
     SectionDef {
-        id: SectionId::Git,
-        label: "Git",
-        intro: "Threads’ own worktrees and the git button.",
+        id: SectionId::SourceControl,
+        label: "Source Control",
+        intro: "The repositories threads work in, the version control oneiricd drives, and \
+                where it reads pull requests from.",
         keys: &["git.setupScript", "git.confirmDefaultBranchCommit"],
     },
     SectionDef {
@@ -366,6 +371,9 @@ pub struct Page {
     /// The providers the daemon has, with their setup, or why there is no
     /// list, above the rows; `None` on every page but Providers.
     pub providers: Option<ProviderList>,
+    /// The version control and source control providers the daemon
+    /// found, under the rows; `None` on every page but Source Control.
+    pub source_control: Option<SourceControl>,
     pub rows: Vec<Row>,
 }
 
@@ -397,7 +405,8 @@ pub struct SettingsModel {
     /// Each provider's setup, as the daemon last sent it on this
     /// connection.
     providers: Option<Vec<WireProviderStatus>>,
-    /// GitHub as the daemon last sent it on this connection, for its card.
+    /// GitHub (and the user's `git`) as the daemon last sent it on this
+    /// connection, for the Source Control section.
     github: Option<WireGithub>,
     next_submission: u64,
 }
@@ -459,9 +468,20 @@ impl SettingsModel {
         self.providers = Some(providers);
     }
 
-    /// GitHub as the daemon sent it: its card follows the providers'.
+    /// GitHub (and the user's `git`) as the daemon sent it, for the
+    /// Source Control section.
     pub fn show_github(&mut self, github: WireGithub) {
         self.github = Some(github);
+    }
+
+    /// The change that asks the daemon to check `git` and `gh` again (with
+    /// the providers: `check_providers` checks every program); `None`
+    /// while it cannot be asked: not connected, nothing heard yet, or a
+    /// check runs.
+    pub fn refresh_source_control(&self) -> Option<SettingsChange> {
+        source_control::source_control(self.github.as_ref(), &self.status)
+            .can_refresh
+            .then_some(SettingsChange::CheckProviders)
     }
 
     /// The change that asks the daemon to check the providers again;
@@ -573,12 +593,17 @@ impl SettingsModel {
                 .filter_map(|key| self.row(key, None, current))
                 .collect();
             let mut page = self.page_of(section.label.to_owned(), section.intro.to_owned(), rows);
-            if section.id == SectionId::Providers {
-                let mut list = providers::list(self.providers.as_deref(), &self.status);
-                if let (ProviderList::Cards(cards), Some(github)) = (&mut list, &self.github) {
-                    cards.push(providers::github_card(github));
+            match section.id {
+                SectionId::Providers => {
+                    page.providers = Some(providers::list(self.providers.as_deref(), &self.status));
                 }
-                page.providers = Some(list);
+                SectionId::SourceControl => {
+                    page.source_control = Some(source_control::source_control(
+                        self.github.as_ref(),
+                        &self.status,
+                    ));
+                }
+                SectionId::Logging | SectionId::Appearance => {}
             }
             return page;
         }
@@ -638,6 +663,7 @@ impl SettingsModel {
             problems,
             notice: (!notices.is_empty()).then(|| notices.join("\n")),
             providers: None,
+            source_control: None,
             rows,
         }
     }
@@ -1145,16 +1171,16 @@ mod tests {
     }
 
     fn git_rows(model: &SettingsModel) -> Vec<Row> {
-        page(model, SectionId::Git, "").rows
+        page(model, SectionId::SourceControl, "").rows
     }
 
-    /// The Git section: the setup script, typed as a command, and the
-    /// default-branch guard's switch, on by default.
+    /// The Source Control section's settings: the setup script, typed as
+    /// a command, and the default-branch guard's switch, on by default.
     #[test]
     fn the_git_section_has_the_setup_script_and_the_guard() {
         let model = SettingsModel::fixture_with_git(GitSettings::default());
-        let page = page(&model, SectionId::Git, "");
-        assert_eq!(page.title, "Git");
+        let page = page(&model, SectionId::SourceControl, "");
+        assert_eq!(page.title, "Source Control");
         let rows = page.rows;
         assert_eq!(
             rows.iter().map(|row| row.key.as_str()).collect::<Vec<_>>(),
@@ -1179,7 +1205,7 @@ mod tests {
         assert_eq!(rows[1].control, RowControl::Switch(Some(false)));
         assert!(
             SettingsModel::default()
-                .page(SectionId::Git, "", ClientPreferences::default())
+                .page(SectionId::SourceControl, "", ClientPreferences::default())
                 .rows
                 .iter()
                 .any(|row| row.control == RowControl::Command(PathValue::Unknown))
@@ -1666,6 +1692,61 @@ mod tests {
                 "Asking oneiricd for its providers…"
             ))
         );
+    }
+
+    fn github_sent(checking: bool) -> WireGithub {
+        use oneiric_protocol::git::WireGitProgram;
+        use oneiric_protocol::github::{WireGhCli, WireGhSignIn};
+        WireGithub {
+            checking,
+            checked_at_ms: Some(1),
+            cli: WireGhCli::Found {
+                path: "gh".into(),
+                version: Some("2.106.0".into()),
+                sign_in: WireGhSignIn::SignedIn {
+                    login: "octocat".into(),
+                },
+            },
+            git: WireGitProgram::Found {
+                path: "git".into(),
+                version: Some("2.47.1".into()),
+            },
+            pull_requests: Vec::new(),
+            read_at_ms: None,
+            stale: false,
+            problem: None,
+        }
+    }
+
+    /// Providers are the coding agents only: GitHub and git show under
+    /// Source Control, whose refresh checks them again.
+    #[test]
+    fn git_and_github_show_under_source_control_not_providers() {
+        use source_control::ToolList;
+        let mut model =
+            SettingsModel::fixture_with_provider(None, Some(claude(false, "Claude Pro")));
+        model.show_github(github_sent(false));
+        let providers = page(&model, SectionId::Providers, "");
+        assert_eq!(headlines(&providers), ["Ready · Claude Pro"]);
+        assert_eq!(providers.source_control, None);
+
+        let page = page(&model, SectionId::SourceControl, "");
+        let shown = page.source_control.expect("the source control lists");
+        let names = |list: &ToolList| match list {
+            ToolList::Rows(rows) => rows.iter().map(|row| row.name).collect::<Vec<_>>(),
+            ToolList::Placeholder(why) => panic!("{why}"),
+        };
+        assert_eq!(names(&shown.version_control), ["Git"]);
+        assert_eq!(names(&shown.providers), ["GitHub"]);
+        assert_eq!(page.providers, None);
+        assert_eq!(
+            model.refresh_source_control(),
+            Some(SettingsChange::CheckProviders)
+        );
+        model.show_github(github_sent(true));
+        assert_eq!(model.refresh_source_control(), None, "a check runs");
+        model.set_status(ConnectionStatus::Disconnected("gone".into()));
+        assert_eq!(model.refresh_source_control(), None);
     }
 
     #[test]

@@ -12,6 +12,26 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// The user's `git`, as the daemon last checked it: found on its `PATH`
+/// and its version, for the settings window's Source Control section. The
+/// daemon checks it with `gh` (sent in [`crate::github::WireGithub`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WireGitProgram {
+    /// Not checked yet.
+    #[default]
+    Unchecked,
+    /// No `git` on the daemon's `PATH`, and why, for people.
+    Missing { reason: String },
+    /// Found, at this absolute path.
+    Found {
+        path: String,
+        /// As `git --version` says it after "git version"
+        /// (`2.47.1.windows.1`); `null` if it could not be read.
+        version: Option<String>,
+    },
+}
+
 /// What git says of a thread's working folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]

@@ -12,19 +12,20 @@
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
     KeyBinding, ParentElement, PathPromptOptions, Pixels, Render, Role, SharedString, Size, Styled,
-    Subscription, Window, WindowControlArea, actions, div, prelude::*, px, svg,
+    Subscription, Window, WindowControlArea, actions, div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::switch::Switch;
 use gpui_component::{Disableable as _, Icon, Sizable as _};
 
-use crate::components::{AgentMark, TRAFFIC_LIGHTS, WindowCaptions};
+use crate::components::{AgentMark, IconButton, TRAFFIC_LIGHTS, WindowCaptions};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
     ActiveColors as _, BarHeight, ControlSize, HEADING_WEIGHT, IconSize, OneiricColors, Radius,
     RowHeight, StyledTypography as _, TextSize, active_theme, colors_of,
 };
-use crate::view_model::settings::providers::{CardMark, ProviderCard, ProviderList};
+use crate::view_model::settings::providers::{ProviderCard, ProviderList};
+use crate::view_model::settings::source_control::{SourceControl, ToolList, ToolRow};
 use crate::view_model::settings::{
     ChoiceOption, ClientPreferences, Page, PathValue, Row, RowControl, SectionId, SectionItem,
     SettingsChange, SettingsModel, ThemeOption,
@@ -45,8 +46,9 @@ pub enum SettingsEvent {
 
 pub const TITLE: &str = "Settings";
 
-/// GitHub's card's mark (ADR 0020).
-const PULL_REQUEST_ICON: &str = "icons/git-pull-request.svg";
+/// The Source Control section's refresh button.
+const REFRESH_ICON: &str = "icons/refresh-cw.svg";
+const REFRESH_LABEL: &str = "Check git and GitHub again";
 
 actions!(settings, [CloseSettings, FocusSearch]);
 
@@ -274,6 +276,12 @@ impl SettingsView {
         .detach();
     }
 
+    fn refresh_source_control(&mut self, cx: &mut Context<Self>) {
+        if let Some(change) = self.model.read(cx).refresh_source_control() {
+            cx.emit(SettingsEvent::Change(change));
+        }
+    }
+
     fn check_providers(&mut self, cx: &mut Context<Self>) {
         if let Some(change) = self.model.read(cx).check_providers() {
             cx.emit(SettingsEvent::Change(change));
@@ -433,6 +441,7 @@ impl SettingsView {
             problems,
             notice,
             providers,
+            source_control,
             rows,
         } = model.page(self.section, query, client_preferences(cx));
         let header = div()
@@ -464,6 +473,14 @@ impl SettingsView {
                 .collect(),
             Some(ProviderList::Placeholder(why)) => vec![providers_placeholder(why, colors, cx)],
         };
+        // Source Control: its settings under "Repositories", then what
+        // the daemon found.
+        let repositories = source_control
+            .as_ref()
+            .map(|_| group_heading("Repositories", colors, cx).into_any_element());
+        let found = source_control
+            .map(|found| self.source_control(found, colors, cx))
+            .unwrap_or_default();
         div()
             .id("settings-content")
             .flex_1()
@@ -492,7 +509,9 @@ impl SettingsView {
                         )
                     })
                     .children(providers)
-                    .children(rows),
+                    .children(repositories)
+                    .children(rows)
+                    .children(found),
             )
             .into_any_element()
     }
@@ -513,16 +532,8 @@ impl SettingsView {
             colors,
             cx,
         );
-        let mark = match card.mark {
-            CardMark::Provider(WireProvider::Claude) => {
-                AgentMark::new(AgentKind::ClaudeCode).into_any_element()
-            }
-            CardMark::Github => svg()
-                .flex_none()
-                .path(PULL_REQUEST_ICON)
-                .size(IconSize::Small.px())
-                .text_color(colors.text)
-                .into_any_element(),
+        let mark = match card.provider {
+            WireProvider::Claude => AgentMark::new(AgentKind::ClaudeCode),
         };
         let header = div()
             .flex()
@@ -564,6 +575,37 @@ impl SettingsView {
             .child(header)
             .children(lines)
             .into_any_element()
+    }
+
+    /// The Source Control section's lists: version control, with the
+    /// refresh button, and source control providers.
+    fn source_control(
+        &self,
+        found: SourceControl,
+        colors: &OneiricColors,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let refresh = IconButton::new(
+            Tag::new(
+                selector::SETTINGS_SOURCE_CONTROL_REFRESH,
+                Role::Button,
+                REFRESH_LABEL,
+            ),
+            Icon::empty().path(REFRESH_ICON),
+        )
+        .icon_size(IconSize::XSmall)
+        .disabled(!found.can_refresh)
+        .on_click(cx.listener(|this, _, _, cx| this.refresh_source_control(cx)));
+        let mut elements = vec![
+            group_heading("Version control", colors, cx)
+                .child(div().flex_1())
+                .child(refresh)
+                .into_any_element(),
+        ];
+        elements.extend(tool_list(found.version_control, colors, cx));
+        elements.push(group_heading("Source control providers", colors, cx).into_any_element());
+        elements.extend(tool_list(found.providers, colors, cx));
+        elements
     }
 
     /// A row: its text and Reset, and its control: a choice beside them,
@@ -1098,6 +1140,106 @@ fn providers_placeholder(why: &'static str, colors: &OneiricColors, cx: &App) ->
         .text_color(colors.text_muted)
         .child(why)
         .tagged(Tag::new(selector::SETTINGS_PROVIDERS, Role::Status, why))
+        .into_any_element()
+}
+
+/// A group's heading within a section, as Zed's settings head theirs:
+/// small, muted, above its rows.
+fn group_heading(label: &'static str, colors: &OneiricColors, cx: &App) -> gpui::Div {
+    div()
+        .h(ControlSize::Field.height())
+        .mt_5()
+        .mb_1()
+        .flex()
+        .items_center()
+        .typography(TextSize::Meta, cx)
+        .font_weight(HEADING_WEIGHT)
+        .text_color(colors.text_muted)
+        .child(label)
+}
+
+/// A Source Control list: a row per program, or why there is none.
+fn tool_list(list: ToolList, colors: &OneiricColors, cx: &App) -> Vec<AnyElement> {
+    match list {
+        ToolList::Rows(rows) => rows
+            .into_iter()
+            .map(|row| tool_row(row, colors, cx))
+            .collect(),
+        ToolList::Placeholder(why) => vec![
+            div()
+                .flex()
+                .justify_center()
+                .py_6()
+                .border_t_1()
+                .border_color(colors.border)
+                .typography(TextSize::Ui, cx)
+                .text_color(colors.text_muted)
+                .child(why)
+                .into_any_element(),
+        ],
+    }
+}
+
+/// A program: its status dot, its name and version (in the code font) and,
+/// under them, where it stands.
+fn tool_row(row: ToolRow, colors: &OneiricColors, cx: &App) -> AnyElement {
+    let tone = |tone: Option<crate::view_model::Tone>| {
+        tone.map_or(colors.text_muted, |tone| colors.tone(tone))
+    };
+    let title = div()
+        .flex()
+        .items_baseline()
+        .gap_2()
+        .child(
+            div()
+                .typography(TextSize::Ui, cx)
+                .text_color(colors.text)
+                .child(row.name),
+        )
+        .when_some(row.version, |title, version| {
+            title.child(
+                div()
+                    .typography(TextSize::CodeSmall, cx)
+                    .text_color(colors.text_muted)
+                    .child(version),
+            )
+        });
+    let label = format!("{}: {}", row.name, row.status);
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .py_3()
+        .border_t_1()
+        .border_color(colors.border)
+        .child(dot(tone(row.dot)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .min_w_0()
+                .child(title)
+                .child(
+                    div()
+                        .typography(TextSize::Meta, cx)
+                        .text_color(tone(row.status_tone))
+                        .child(row.status),
+                )
+                .when_some(row.warning, |column, warning| {
+                    column.child(
+                        div()
+                            .typography(TextSize::Meta, cx)
+                            .text_color(colors.tone(crate::view_model::Tone::Warning))
+                            .child(warning),
+                    )
+                }),
+        )
+        .tagged(Tag::new(
+            selector::settings_source_control(row.id),
+            Role::Status,
+            label,
+        ))
         .into_any_element()
 }
 

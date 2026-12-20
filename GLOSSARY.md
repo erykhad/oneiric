@@ -205,7 +205,17 @@
 - **Providers section**: the settings window's first section: a card per
   provider the daemon says it has, with its setup and Check again (or,
   without the daemon's list, why there is none), then that provider's
-  settings (`providers.<id>.*`).
+  settings (`providers.<id>.*`). Coding agents only: GitHub is a source
+  control provider, shown under Source Control.
+- **Source control provider**: a service that hosts repositories and
+  their pull requests, reached through the user's own program for it:
+  today GitHub, through `gh` (ADR 0020). Not a provider: a provider runs
+  agents' turns.
+- **Source Control section**: the settings window's section for the
+  repositories threads work in (the `git.*` settings), the version control
+  the daemon drives (the user's `git`, found and its version) and the
+  source control providers (GitHub: `gh` found, its version, signed in as
+  whom), each as the daemon last checked it.
 - **Command**: a request to change state; may be rejected.
 - **Query (request)**: a request a connection answers without changing
   state (reading a transcript page, drafting a commit message); no event,

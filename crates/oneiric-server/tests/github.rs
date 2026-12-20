@@ -329,3 +329,26 @@ async fn without_gh_the_daemon_says_it_is_missing() {
         "{github:?}"
     );
 }
+
+/// The user's `git` is checked with `gh`, for the settings window's
+/// Source Control section; the tests' machine has one on `PATH`.
+#[tokio::test]
+async fn the_users_git_is_checked_with_gh() {
+    let daemon = TestDaemon::start().await;
+    let mut client = connect(&daemon).await;
+    client.watch_github().await.unwrap();
+    let github = until_github(&mut client, |github| github.checked_at_ms.is_some()).await;
+    match &github.git {
+        oneiric_protocol::git::WireGitProgram::Found {
+            path,
+            version: Some(version),
+        } => {
+            assert!(std::path::Path::new(path).is_absolute(), "{path}");
+            assert!(
+                version.starts_with(|c: char| c.is_ascii_digit()),
+                "{version}"
+            );
+        }
+        other => panic!("git not found: {other:?}"),
+    }
+}

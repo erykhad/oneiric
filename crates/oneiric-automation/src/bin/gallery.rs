@@ -88,7 +88,9 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           settings, settings-modified, settings-overridden, settings-problems, \
                           settings-disconnected, settings-search, settings-appearance, \
                           settings-auto-resume, settings-auto-resume-off, auto-resume-menu, \
-                          settings-git, settings-git-set, thread-setting-up, thread-setup-failed, \
+                          settings-source-control, settings-source-control-set, \
+                          settings-source-control-signed-out, settings-source-control-missing, \
+                          thread-setting-up, thread-setup-failed, sidebar-pull-requests, \
                           settings-providers, settings-providers-path, settings-providers-newer, \
                           settings-providers-too-old, settings-providers-not-found, \
                           settings-providers-launcher, settings-providers-no-plan, \
@@ -109,6 +111,64 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           changes-list, changes-tree, changes-base, changes-clean, changes-not-a-repository, changes-many, \
                           changes-git-running, changes-git-failed, \
                           history-commits, history-empty, history-many";
+
+/// The Source Control section (its settings, git and GitHub as the daemon
+/// found them) in `component`'s state.
+fn source_control_fixture(component: &str) -> SettingsModel {
+    use oneiric_protocol::git::WireGitProgram;
+    use oneiric_protocol::github::{WireGhCli, WireGhSignIn, WireGithub};
+    use oneiric_protocol::settings::GitSettings;
+
+    let git_settings = if component == "settings-source-control-set" {
+        GitSettings {
+            setup_script: Some("pnpm install && cp ../shared/.env.local .".into()),
+            confirm_default_branch_commit: false,
+        }
+    } else {
+        GitSettings::default()
+    };
+    let mut model = SettingsModel::fixture_with_git(git_settings);
+    let (git, cli) = if component == "settings-source-control-missing" {
+        (
+            WireGitProgram::Missing {
+                reason: "git was not found on PATH".into(),
+            },
+            WireGhCli::Missing {
+                reason: "gh was not found on PATH".into(),
+            },
+        )
+    } else {
+        let sign_in = if component == "settings-source-control-signed-out" {
+            WireGhSignIn::SignedOut
+        } else {
+            WireGhSignIn::SignedIn {
+                login: "octocat".into(),
+            }
+        };
+        (
+            WireGitProgram::Found {
+                path: r"C:\Program Files\Git\cmd\git.exe".into(),
+                version: Some("2.47.1.windows.1".into()),
+            },
+            WireGhCli::Found {
+                path: r"C:\Program Files\GitHub CLI\gh.exe".into(),
+                version: Some("2.106.0".into()),
+                sign_in,
+            },
+        )
+    };
+    model.show_github(WireGithub {
+        checking: false,
+        checked_at_ms: Some(1),
+        cli,
+        git,
+        pull_requests: Vec::new(),
+        read_at_ms: None,
+        stale: false,
+        problem: None,
+    });
+    model
+}
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
@@ -156,21 +216,14 @@ fn component(name: &str) -> Option<Component> {
                 None,
             ))
         }
-        "settings-git" | "settings-git-set" => {
-            let git = if name == "settings-git-set" {
-                oneiric_protocol::settings::GitSettings {
-                    setup_script: Some("pnpm install && cp ../shared/.env.local .".into()),
-                    confirm_default_branch_commit: false,
-                }
-            } else {
-                oneiric_protocol::settings::GitSettings::default()
-            };
-            Some(Component::Settings(
-                Box::new(SettingsModel::fixture_with_git(git)),
-                "",
-                Some(SectionId::Git),
-            ))
-        }
+        "settings-source-control"
+        | "settings-source-control-set"
+        | "settings-source-control-signed-out"
+        | "settings-source-control-missing" => Some(Component::Settings(
+            Box::new(source_control_fixture(name)),
+            "",
+            Some(SectionId::SourceControl),
+        )),
         "settings-appearance" => Some(Component::Settings(
             Box::new(SettingsModel::fixture(LogLevel::Info)),
             "",
@@ -442,38 +495,6 @@ fn providers_fixture(component: &str) -> Option<SettingsModel> {
                 )),
             ))
         }
-        // GitHub's card under Claude's (ADR 0020).
-        "settings-providers-github" | "settings-providers-github-signed-out" => {
-            use oneiric_protocol::github::{WireGhCli, WireGhSignIn, WireGithub};
-            let mut model = model(
-                None,
-                status(
-                    found(installed, WireFoundBy::InstallFolder, tested()),
-                    pro(),
-                ),
-            );
-            let sign_in = if component == "settings-providers-github" {
-                WireGhSignIn::SignedIn {
-                    login: "octocat".into(),
-                }
-            } else {
-                WireGhSignIn::SignedOut
-            };
-            model.show_github(WireGithub {
-                checking: false,
-                checked_at_ms: Some(1),
-                cli: WireGhCli::Found {
-                    path: r"C:\Program Files\GitHub CLI\gh.exe".into(),
-                    version: Some("2.106.0".into()),
-                    sign_in,
-                },
-                pull_requests: Vec::new(),
-                read_at_ms: None,
-                stale: false,
-                problem: None,
-            });
-            Some(model)
-        }
         "settings-providers-disconnected" => {
             let mut model = SettingsModel::default();
             model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
@@ -658,6 +679,10 @@ fn main() {
                 | Component::Deleting(..)
                 | Component::Palette(..)
                 | Component::ScrolledUp(..) => size(px(1200.0), px(720.0)),
+                // Tall enough for its settings and both lists.
+                Component::Settings(_, _, Some(SectionId::SourceControl)) => {
+                    size(SETTINGS_WINDOW.width, px(1000.0))
+                }
                 Component::Settings(..) => SETTINGS_WINDOW,
                 Component::Preview(_) => size(px(1280.0), px(980.0)),
             };

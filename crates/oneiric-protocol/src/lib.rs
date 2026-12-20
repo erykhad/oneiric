@@ -91,7 +91,8 @@
 //! A client that sends [`ClientMessage::WatchGithub`] gets GitHub as the
 //! daemon sees it through the user's `gh` ([`ServerMessage::Github`]:
 //! whether `gh` is installed and signed in, and every thread's pull
-//! request) at once and again whenever it changes. The daemon reads it in
+//! request; the user's `git` too, checked with `gh`) at once and again
+//! whenever it changes. The daemon reads it in
 //! one query for every thread, every minute while some client watches,
 //! and at once when one sends [`ClientMessage::RefreshPullRequests`] or
 //! [`ClientMessage::CheckProviders`].
@@ -144,20 +145,21 @@ pub enum ClientMessage {
     /// Sending it again sends them again.
     WatchProviders,
     /// Check every provider's setup again: find its program, read its
-    /// version and ask it about its sign-in. Watching clients get the
-    /// result as it changes (first with `checking: true`). Nothing else
-    /// replies.
+    /// version and ask it about its sign-in; `gh` and `git` too, as
+    /// `refresh_pull_requests` does. Watching clients get the result as it
+    /// changes (first with `checking: true`). Nothing else replies.
     CheckProviders,
     /// Send GitHub as the daemon sees it through the user's `gh` (whether
-    /// it is installed and signed in, and every thread's pull request) now
-    /// and whenever it changes (`github`). The daemon reads the pull
-    /// requests, in one query for every thread, only while some client
-    /// watches: when the first does, then every minute. Sending it again
-    /// sends it again.
+    /// it is installed and signed in, and every thread's pull request; the
+    /// user's `git` too) now and whenever it changes (`github`). The
+    /// daemon reads the pull requests, in one query for every thread, only
+    /// while some client watches: when the first does, then every minute.
+    /// Sending it again sends it again.
     WatchGithub,
-    /// Check `gh` and read every thread's pull request again now, as the
-    /// Changes panel's refresh does. Watching clients get the result as it
-    /// changes (first with `checking: true`). Nothing else replies.
+    /// Check `gh` and `git` and read every thread's pull request again
+    /// now, as the Changes panel's refresh does. Watching clients get the
+    /// result as it changes (first with `checking: true`). Nothing else
+    /// replies.
     RefreshPullRequests,
     /// Follow thread `thread_id`'s transcript: its newest page now, then
     /// each change and what its agent is writing. One thread at a time:
@@ -1294,6 +1296,10 @@ mod tests {
                     login: "octocat".into(),
                 },
             },
+            git: git::WireGitProgram::Found {
+                path: "/usr/bin/git".into(),
+                version: Some("2.47.1".into()),
+            },
             pull_requests: vec![github::WireThreadPullRequest {
                 thread_id: ThreadId::new(7),
                 pull_request: github::WirePullRequest {
@@ -1311,12 +1317,22 @@ mod tests {
             stale: false,
             problem: None,
         });
-        let json = r#"{"type":"github","checking":false,"checked_at_ms":1000,"cli":{"state":"found","path":"/usr/bin/gh","version":"2.106.0","sign_in":{"state":"signed_in","login":"octocat"}},"pull_requests":[{"thread_id":7,"pull_request":{"number":131,"title":"Rate-limit /api/export","url":"https://github.com/o/n/pull/131","state":"open","checks":"failing","base_branch":"main","head_branch":"eng-412"}}],"read_at_ms":1000,"stale":false}"#;
+        let json = r#"{"type":"github","checking":false,"checked_at_ms":1000,"cli":{"state":"found","path":"/usr/bin/gh","version":"2.106.0","sign_in":{"state":"signed_in","login":"octocat"}},"git":{"state":"found","path":"/usr/bin/git","version":"2.47.1"},"pull_requests":[{"thread_id":7,"pull_request":{"number":131,"title":"Rate-limit /api/export","url":"https://github.com/o/n/pull/131","state":"open","checks":"failing","base_branch":"main","head_branch":"eng-412"}}],"read_at_ms":1000,"stale":false}"#;
         assert_eq!(serde_json::to_string(&message).unwrap(), json);
         assert_eq!(
             serde_json::from_str::<ServerMessage>(json).unwrap(),
             message
         );
+        // A daemon from before `git` was sent: not checked.
+        let older = json.replace(
+            r#""git":{"state":"found","path":"/usr/bin/git","version":"2.47.1"},"#,
+            "",
+        );
+        let ServerMessage::Github(github) = serde_json::from_str::<ServerMessage>(&older).unwrap()
+        else {
+            panic!("not github");
+        };
+        assert_eq!(github.git, git::WireGitProgram::Unchecked);
     }
 
     /// Usage is watched with a bare message, and arrives as the usage's

@@ -78,6 +78,20 @@ impl Git {
         }
     }
 
+    /// Where this git is: an absolute path.
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    /// Its version, as `git --version` says it after "git version"
+    /// (`2.47.1.windows.1`), for the settings window.
+    pub fn version(&self) -> Result<String, GitError> {
+        let stdout = self.run(&std::env::temp_dir(), ["--version"])?;
+        let said = String::from_utf8_lossy(&stdout);
+        parse_version(&said)
+            .ok_or_else(|| GitError::Failed(format!("unexpected git --version: {}", said.trim())))
+    }
+
     /// Run git in `dir` with `args`, and return what it printed on stdout.
     fn run<I, A>(&self, dir: &Path, args: I) -> Result<Vec<u8>, GitError>
     where
@@ -395,6 +409,13 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), GitError> {
     Ok(())
 }
 
+/// The version in `git --version`'s first line (`git version 2.47.1`).
+fn parse_version(stdout: &str) -> Option<String> {
+    let version = stdout.lines().next()?.trim().strip_prefix("git version ")?;
+    let version = version.trim();
+    (!version.is_empty()).then(|| version.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,6 +439,31 @@ mod tests {
     fn branch_of(git: &Git, dir: &Path) -> String {
         let out = git.run(dir, ["rev-parse", "--abbrev-ref", "HEAD"]).unwrap();
         String::from_utf8(out).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn the_version_is_what_git_version_says_after_its_name() {
+        assert_eq!(
+            parse_version("git version 2.47.1.windows.1\n").as_deref(),
+            Some("2.47.1.windows.1")
+        );
+        assert_eq!(
+            parse_version("git version 2.39.5 (Apple Git-154)\n").as_deref(),
+            Some("2.39.5 (Apple Git-154)")
+        );
+        assert_eq!(parse_version("something else"), None);
+        assert_eq!(parse_version(""), None);
+    }
+
+    #[test]
+    fn the_users_git_says_its_version() {
+        let git = Git::find().unwrap();
+        let version = git.version().unwrap();
+        assert!(
+            version.starts_with(|c: char| c.is_ascii_digit()),
+            "{version}"
+        );
+        assert!(git.program().is_absolute());
     }
 
     #[test]

@@ -5,13 +5,7 @@
 //!
 //! oneiric never signs anyone in to a provider (ADR 0008): a provider
 //! that reports no plan is signed in to in its own program, in a terminal.
-//!
-//! GitHub's card follows the providers' ([`github_card`]): whether the
-//! user's `gh` is installed and signed in, which the daemon checks for
-//! the threads' pull requests (ADR 0020). It is not a provider, but it is
-//! set up the same way, in its own program.
 
-use oneiric_protocol::github::{WireGhCli, WireGhSignIn, WireGithub};
 use oneiric_protocol::providers::{
     WireFoundBy, WireMissing, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
 };
@@ -52,19 +46,10 @@ pub fn list(
     }
 }
 
-/// What a card's header starts with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CardMark {
-    /// The provider's agent mark.
-    Provider(WireProvider),
-    /// GitHub, for `gh`.
-    Github,
-}
-
-/// A provider (or GitHub) as the section shows it.
+/// A provider as the section shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderCard {
-    pub mark: CardMark,
+    pub provider: WireProvider,
     /// As selectors name it (`claude`).
     pub id: &'static str,
     /// What people call it (`Claude`).
@@ -120,7 +105,7 @@ pub fn card(status: &WireProviderStatus) -> ProviderCard {
     let (name, id) = names(status.provider);
     let (headline, tone, details) = worded(status);
     ProviderCard {
-        mark: CardMark::Provider(status.provider),
+        provider: status.provider,
         id,
         name,
         headline,
@@ -275,87 +260,6 @@ fn found(
     (headline, tone, details)
 }
 
-/// GitHub's card: the user's `gh` as the daemon last checked it, and why
-/// the threads' pull requests could not be read last, if they could not.
-pub fn github_card(github: &WireGithub) -> ProviderCard {
-    let (headline, tone, mut details) = match &github.cli {
-        WireGhCli::Unchecked => {
-            let headline = if github.checking {
-                "Checking…"
-            } else {
-                "Not checked yet"
-            };
-            (headline.to_owned(), Tone::Accent, Vec::new())
-        }
-        WireGhCli::Missing { .. } => (
-            "Not found".to_owned(),
-            Tone::Warning,
-            vec![CardLine::toned(
-                "No gh on PATH. Install the GitHub CLI and run gh auth login in a terminal to \
-                 see threads’ pull requests.",
-                Tone::Warning,
-            )],
-        ),
-        WireGhCli::Found {
-            path,
-            version,
-            sign_in,
-        } => {
-            let (headline, tone, hint) = match sign_in {
-                WireGhSignIn::SignedIn { login } => {
-                    (format!("Signed in · {login}"), Tone::Success, None)
-                }
-                WireGhSignIn::SignedOut => (
-                    "Not signed in".to_owned(),
-                    Tone::Warning,
-                    Some(CardLine::toned(
-                        "gh isn’t signed in to github.com. Run gh auth login in a terminal.",
-                        Tone::Warning,
-                    )),
-                ),
-                WireGhSignIn::Failed { reason } => (
-                    "Couldn’t ask gh".to_owned(),
-                    Tone::Warning,
-                    Some(CardLine::toned(
-                        format!("Asking it about its sign-in failed: {reason}"),
-                        Tone::Warning,
-                    )),
-                ),
-            };
-            let mut details: Vec<CardLine> = hint.into_iter().collect();
-            details.push(CardLine::muted(match version {
-                Some(version) => format!("gh {version} · {path}"),
-                None => path.clone(),
-            }));
-            (headline, tone, details)
-        }
-    };
-    if let Some(problem) = &github.problem {
-        details.insert(
-            0,
-            CardLine::toned(
-                format!("Reading pull requests failed: {problem}"),
-                Tone::Warning,
-            ),
-        );
-    }
-    ProviderCard {
-        mark: CardMark::Github,
-        id: "github",
-        name: "GitHub",
-        headline,
-        tone,
-        details,
-        checking: github.checking,
-        check_label: if github.checking {
-            "Checking…"
-        } else {
-            "Check again"
-        },
-        can_check: !github.checking,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,71 +291,6 @@ mod tests {
 
     fn texts(card: &ProviderCard) -> Vec<&str> {
         card.details.iter().map(|line| line.text.as_str()).collect()
-    }
-
-    fn github(cli: WireGhCli) -> WireGithub {
-        WireGithub {
-            checking: false,
-            checked_at_ms: Some(1),
-            cli,
-            pull_requests: Vec::new(),
-            read_at_ms: None,
-            stale: false,
-            problem: None,
-        }
-    }
-
-    fn gh_found(sign_in: WireGhSignIn) -> WireGhCli {
-        WireGhCli::Found {
-            path: "C:/Program Files/GitHub CLI/gh.exe".into(),
-            version: Some("2.106.0".into()),
-            sign_in,
-        }
-    }
-
-    #[test]
-    fn githubs_card_says_whether_gh_is_signed_in() {
-        let signed_in = github_card(&github(gh_found(WireGhSignIn::SignedIn {
-            login: "octocat".into(),
-        })));
-        assert_eq!(
-            (signed_in.mark, signed_in.id, signed_in.name),
-            (CardMark::Github, "github", "GitHub")
-        );
-        assert_eq!(signed_in.headline, "Signed in · octocat");
-        assert_eq!(signed_in.tone, Tone::Success);
-        assert_eq!(
-            texts(&signed_in),
-            ["gh 2.106.0 · C:/Program Files/GitHub CLI/gh.exe"]
-        );
-        let signed_out = github_card(&github(gh_found(WireGhSignIn::SignedOut)));
-        assert_eq!(signed_out.headline, "Not signed in");
-        assert_eq!(
-            texts(&signed_out)[0],
-            "gh isn’t signed in to github.com. Run gh auth login in a terminal."
-        );
-        let missing = github_card(&github(WireGhCli::Missing {
-            reason: "gh was not found on PATH".into(),
-        }));
-        assert_eq!(
-            (missing.headline.as_str(), missing.tone),
-            ("Not found", Tone::Warning)
-        );
-    }
-
-    #[test]
-    fn a_failed_read_of_the_pull_requests_is_said_first() {
-        let mut sent = github(gh_found(WireGhSignIn::SignedIn {
-            login: "octocat".into(),
-        }));
-        sent.problem = Some("error connecting to api.github.com".into());
-        sent.checking = true;
-        let card = github_card(&sent);
-        assert_eq!(
-            texts(&card)[0],
-            "Reading pull requests failed: error connecting to api.github.com"
-        );
-        assert_eq!((card.check_label, card.can_check), ("Checking…", false));
     }
 
     #[test]

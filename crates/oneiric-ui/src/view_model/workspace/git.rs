@@ -401,7 +401,10 @@ mod tests {
         ));
         assert_eq!(model.git_guard(), None);
         model.set_commit_guard_setting(true);
-        assert_eq!(model.click_git(GitChoice::Commit, "Add x"), GitClick::Nothing);
+        assert_eq!(
+            model.click_git(GitChoice::Commit, "Add x"),
+            GitClick::Nothing
+        );
         assert!(model.git_guard().is_some());
     }
 

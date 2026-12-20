@@ -1,6 +1,7 @@
 //! GitHub as the daemon sees it through the user's own `gh` (ADR 0020):
 //! whether `gh` is installed and signed in, and the pull request of every
-//! thread whose branch has one.
+//! thread whose branch has one. The user's `git` is checked with `gh`, and
+//! sent with it, for the settings window's Source Control section.
 //!
 //! The daemon reads all of it with one batched GraphQL query for every
 //! thread, on a slow cadence while some client watches and when one asks;
@@ -22,6 +23,10 @@ pub struct WireGithub {
     /// `null` before the first check has ended.
     pub checked_at_ms: Option<u64>,
     pub cli: WireGhCli,
+    /// The user's `git`, checked whenever `gh` is; `unchecked` from a
+    /// daemon that does not send it.
+    #[serde(default)]
+    pub git: crate::git::WireGitProgram,
     /// The pull request of each thread whose branch has one, by thread;
     /// a thread left out has none (or its branch is not on GitHub).
     pub pull_requests: Vec<WireThreadPullRequest>,

@@ -86,7 +86,8 @@ turn installing dependencies, or fails on their absence.
 - Protocol 1 gains, additively, the worktree's `setting_up` state and
   its `setup_failure`, and the `git` settings group (`setupScript`,
   `confirmDefaultBranchCommit`).
-- The settings window has a Git section: the setup script, and whether
+- The settings window's Source Control section lists, under
+  "Repositories", the setup script, and whether
   the git button asks before committing on the default branch (board 15's
   Safety switch; the guard is ADR 0017's). Board 15's other settings
   (branch from, branch names, pull requests, what happens on GitHub) wait
