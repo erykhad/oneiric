@@ -149,8 +149,8 @@ pub enum ClientMessage {
     RefreshGitStatus,
     /// Stage (`staged: true`) or unstage the files `paths` of thread
     /// `thread_id`'s working folder (paths as the status names them), as
-    /// Zed's git panel's checkboxes do, then send its status
-    /// (`git_status`). Refused, with the status sent all the same, for a
+    /// Zed's git panel's checkboxes do, then send the followed thread's
+    /// status (`git_status`). Refused, with the status sent all the same, for a
     /// thread whose folder git may not change now: in no repository,
     /// archived, or while a turn or a git action runs (ADR 0017).
     StageFiles {
@@ -409,10 +409,12 @@ pub enum WireCommand {
         title: String,
     },
     /// Run `action` with git in the thread's working folder (ADR 0017):
-    /// committing every change with `message`, or one a small model drafts
-    /// when it is left out, after moving the changes to a new branch of the
-    /// thread's own when `new_branch` (offered when committing on the
-    /// default branch in the project's own folder); pushing; or pulling.
+    /// committing what is staged (every tracked change when nothing is)
+    /// with `message`, or one a small model drafts when it is left out,
+    /// after moving the changes to a new branch of the thread's own when
+    /// `new_branch` (offered when committing on the default branch in the
+    /// project's own folder); pushing; pulling; fetching; or undoing the
+    /// last commit.
     /// Refused while a turn or another git action runs, or for a thread in
     /// no project. The row's `git` shows it running; each step and the
     /// outcome also show in the transcript's last turn.

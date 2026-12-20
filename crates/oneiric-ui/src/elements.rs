@@ -98,14 +98,14 @@ pub mod selector {
     pub const GIT_REMOTE: &str = "git-remote";
     pub const GIT_REMOTE_MENU: &str = "git-remote-menu";
     pub const UNCOMMIT: &str = "uncommit";
-    /// The commit box's Commit button and its menu.
+    /// The commit editor's Commit button and its menu.
     pub const GIT_COMMIT: &str = "git-commit";
     pub const GIT_COMMIT_MENU: &str = "git-commit-menu";
     /// "Commit straight to main?"'s buttons.
     pub const GIT_GUARD_NEW_BRANCH: &str = "git-guard-new-branch";
     pub const GIT_GUARD_CANCEL: &str = "git-guard-cancel";
     pub const GIT_GUARD_COMMIT: &str = "git-guard-commit";
-    /// The commit box's field, its expand button and the button that
+    /// The commit editor's field, its expand button and the button that
     /// asks for a drafted message.
     pub const COMMIT_MESSAGE_INPUT: &str = "commit-message-input";
     pub const COMMIT_EXPAND: &str = "commit-expand";

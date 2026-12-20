@@ -1,6 +1,6 @@
 //! The review pane's Changes tab, as Zed's git panel draws it (and the
-//! design canvas's board 0): a header with the refresh and view options
-//! buttons; the files, each section under its title and count, each file
+//! design canvas's board 0): a header with the mode menu, the lines
+//! changed, view options and Stage All; the files, each section under its title and count, each file
 //! as a 28px row (its kind's mark, its name, its folder muted, the lines
 //! it adds and removes) or, in the tree view, under its folder's row, in
 //! a virtualized list; or one line saying why there is nothing to list,
@@ -87,8 +87,9 @@ impl WorkspaceView {
         self.model.git_bar().is_none_or(|bar| bar.busy.is_some())
     }
 
-    /// Zed's changes header: its buttons at the end, refresh, the view
-    /// options menu and Stage All (Unstage All once all is staged).
+    /// Zed's changes header: its mode menu and the lines changed, then
+    /// the view options menu and Stage All (Unstage All once all is
+    /// staged).
     fn render_changes_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
         let busy = self.git_busy();
@@ -272,7 +273,7 @@ fn section(
         Tag::new(
             selector::change_section_checkbox(key.title()),
             Role::CheckBox,
-            format!("Stage {}", key.title()),
+            format!("{} {}", stage_verb(checked), key.title()),
         ),
         checked,
     )
@@ -337,6 +338,17 @@ fn section(
                 .child(count.to_string()),
         )
         .child(checkbox)
+        .tagged(Tag::new(
+            selector::change_section(key.title()),
+            Role::Button,
+            if collapsed {
+                format!("Unfold {}", key.title())
+            } else {
+                format!("Fold {}", key.title())
+            },
+        ))
+        // The tag's wrapper is what the list lays out.
+        .w_full()
         .into_any_element()
 }
 
@@ -425,7 +437,7 @@ fn file_row(
         Tag::new(
             selector::change_file_checkbox(index),
             Role::CheckBox,
-            format!("Stage {}", file.path),
+            format!("{} {}", stage_verb(file.checked), file.path),
         ),
         file.checked,
     )
@@ -492,4 +504,12 @@ fn omitted(text: String, cx: &App) -> AnyElement {
         .text_color(cx.colors().color(Color::Placeholder))
         .child(text)
         .into_any_element()
+}
+
+/// What a checkbox in `state` does when clicked, for its label.
+fn stage_verb(state: CheckState) -> &'static str {
+    match state {
+        CheckState::Checked => "Unstage",
+        CheckState::Unchecked | CheckState::Indeterminate => "Stage",
+    }
 }

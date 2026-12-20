@@ -259,6 +259,35 @@ async fn a_staged_file_is_committed_alone() {
     .await;
 }
 
+/// Zed's Uncommit: the last commit is undone, its changes left staged,
+/// and the conversation's row says which commit it was.
+#[tokio::test]
+async fn uncommit_undoes_the_last_commit_and_keeps_its_changes_staged() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = repository_with_origin(folder.path());
+    std::fs::write(root.join("README.md"), "hello\nworld\n").unwrap();
+    let daemon = TestDaemon::start_on_disk_with_claude(claude("Greet the world")).await;
+    let mut client = connect(&daemon).await;
+    let thread = thread_in(&mut client, &root).await;
+    let reply = send(&mut client, run_git(thread, WireGitAction::Commit, false)).await;
+    assert_eq!(reply, Reply::Accepted);
+    assert_eq!(
+        ended(&mut client, thread).await.outcome,
+        WireGitRunState::Succeeded
+    );
+
+    let reply = send(&mut client, run_git(thread, WireGitAction::Uncommit, false)).await;
+    assert_eq!(reply, Reply::Accepted);
+    let run = ended(&mut client, thread).await;
+    assert_eq!(run.outcome, WireGitRunState::Succeeded, "{run:?}");
+    assert!(matches!(
+        &run.steps[..],
+        [WireGitStep::Uncommitted { subject, .. }] if subject == "Greet the world"
+    ));
+    assert_eq!(git(&root, &["log", "-1", "--format=%s"]).trim(), "first");
+    assert_eq!(git(&root, &["status", "--porcelain"]), "M  README.md\n");
+}
+
 /// From the default branch, the changes can go to a branch of the
 /// thread's own, which is pushed as a new branch; `main` stays put.
 #[tokio::test]

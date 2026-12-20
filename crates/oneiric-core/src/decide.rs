@@ -4626,6 +4626,31 @@ mod tests {
         );
     }
 
+    /// The rule staging asks too: the folder while git may change it, or
+    /// why not, as a git action is refused.
+    #[test]
+    fn git_folder_says_where_git_may_run_now() {
+        let quiet = thread_in_checkout();
+        assert_eq!(
+            git_folder(&quiet, ThreadId::new(2)).ok(),
+            quiet.working_folder(ThreadId::new(2))
+        );
+        let in_turn = applied(thread_in_checkout(), &send(2, "hi"), 3);
+        assert_eq!(
+            git_folder(&in_turn, ThreadId::new(2)),
+            Err(DecideError::TurnRunning(ThreadId::new(2)))
+        );
+        let running = applied(thread_in_checkout(), &run_git(2, GitAction::Fetch), 3);
+        assert_eq!(
+            git_folder(&running, ThreadId::new(2)),
+            Err(DecideError::GitActionRunning(ThreadId::new(2)))
+        );
+        assert_eq!(
+            git_folder(&thread_in_new_worktree(), ThreadId::new(2)),
+            Err(DecideError::WorktreeNotReady(ThreadId::new(2)))
+        );
+    }
+
     #[test]
     fn a_git_action_records_its_steps_and_how_it_ended() {
         let state = applied(

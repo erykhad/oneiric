@@ -235,7 +235,7 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Run `action` with git in the thread's working folder (ADR 0017):\ncommitting every change with `message`, or one a small model drafts\nwhen it is left out, after moving the changes to a new branch of the\nthread's own when `new_branch` (offered when committing on the\ndefault branch in the project's own folder); pushing; or pulling.\nRefused while a turn or another git action runs, or for a thread in\nno project. The row's `git` shows it running; each step and the\noutcome also show in the transcript's last turn.",
+            "description": "Run `action` with git in the thread's working folder (ADR 0017):\ncommitting what is staged (every tracked change when nothing is)\nwith `message`, or one a small model drafts when it is left out,\nafter moving the changes to a new branch of the thread's own when\n`new_branch` (offered when committing on the default branch in the\nproject's own folder); pushing; pulling; fetching; or undoing the\nlast commit.\nRefused while a turn or another git action runs, or for a thread in\nno project. The row's `git` shows it running; each step and the\noutcome also show in the transcript's last turn.",
             "properties": {
               "action": {
                 "$ref": "#/$defs/WireGitAction"
@@ -776,7 +776,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Stage (`staged: true`) or unstage the files `paths` of thread\n`thread_id`'s working folder (paths as the status names them), as\nZed's git panel's checkboxes do, then send its status\n(`git_status`). Refused, with the status sent all the same, for a\nthread whose folder git may not change now: in no repository,\narchived, or while a turn or a git action runs (ADR 0017).",
+        "description": "Stage (`staged: true`) or unstage the files `paths` of thread\n`thread_id`'s working folder (paths as the status names them), as\nZed's git panel's checkboxes do, then send the followed thread's\nstatus (`git_status`). Refused, with the status sent all the same, for a\nthread whose folder git may not change now: in no repository,\narchived, or while a turn or a git action runs (ADR 0017).",
         "properties": {
           "paths": {
             "items": {

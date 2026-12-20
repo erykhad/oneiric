@@ -261,7 +261,7 @@ fn remote_button(
     let next = |choice| free.then_some(choice);
     let gone = repo.upstream.as_ref().is_some_and(|upstream| upstream.gone);
     Some(match &repo.upstream {
-        Some(_) if gone => button(
+        Some(_) if gone && can_push => button(
             "Republish",
             Vec::new(),
             Some(RemoteIcon::Publish),

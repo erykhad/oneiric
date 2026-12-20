@@ -420,7 +420,7 @@ impl ChangesModel {
     pub fn toggle_file(&self, path: &str) -> Option<Stage> {
         let file = self.files().iter().find(|file| file.path == path)?;
         Some(Stage {
-            paths: vec![file.path.clone()],
+            paths: paths_of(file).collect(),
             staged: file.staging != WireStaging::Staged,
         })
     }
@@ -476,7 +476,7 @@ impl ChangesModel {
                 .files()
                 .iter()
                 .filter(|file| keep(file.staging))
-                .map(|file| file.path.clone())
+                .flat_map(paths_of)
                 .collect();
             (!paths.is_empty()).then_some(paths)
         };
@@ -505,9 +505,15 @@ fn stage_all_of(files: &[&WireChangedFile]) -> Option<Stage> {
         return None;
     }
     Some(Stage {
-        paths: files.iter().map(|file| file.path.clone()).collect(),
+        paths: files.iter().copied().flat_map(paths_of).collect(),
         staged: check_state(files) != CheckState::Checked,
     })
+}
+
+/// The paths staging `file` touches: its own, and for a rename where it
+/// came from, so the rename stays whole (git keeps its two halves apart).
+fn paths_of(file: &WireChangedFile) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(file.path.clone()).chain(file.from.clone())
 }
 
 /// A section's checkbox: checked with every file staged, unchecked with
@@ -951,7 +957,7 @@ mod tests {
         let (label, stage) = all.stage_all().unwrap();
         assert_eq!(label, UNSTAGE_ALL_LABEL);
         assert!(!stage.staged);
-        assert_eq!(stage.paths.len(), 6);
+        assert_eq!(stage.paths.len(), 7, "six files and the rename's origin");
     }
 
     #[test]
@@ -960,7 +966,11 @@ mod tests {
         assert_eq!(model.diff_stat(), Some(("+89".into(), "−5".into())));
         let [(stage_label, stage), (unstage_label, unstage)] = model.stage_menu();
         assert_eq!(stage_label, STAGE_ALL_LABEL);
-        assert_eq!(stage.unwrap().paths.len(), 5, "all but the staged one");
+        assert_eq!(
+            stage.unwrap().paths.len(),
+            6,
+            "all but the staged one, and the rename's origin"
+        );
         assert_eq!(unstage_label, UNSTAGE_ALL_LABEL);
         assert_eq!(
             unstage.unwrap().paths,
@@ -968,6 +978,21 @@ mod tests {
         );
         let [_, (_, nothing)] = showing(fixture_status()).stage_menu();
         assert_eq!(nothing, None, "nothing staged to unstage");
+    }
+
+    #[test]
+    fn a_rename_is_staged_and_unstaged_whole() {
+        let model = staged(&["src/server/middleware/limits.ts"], &[]);
+        assert_eq!(
+            model.toggle_file("src/server/middleware/limits.ts"),
+            Some(Stage {
+                paths: vec![
+                    "src/server/middleware/limits.ts".into(),
+                    "src/server/limits.ts".into()
+                ],
+                staged: false
+            })
+        );
     }
 
     #[test]

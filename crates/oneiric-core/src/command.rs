@@ -52,7 +52,8 @@ pub enum Command {
     /// with `message` or one a small model
     /// drafts, after moving the changes to a branch of the thread's own
     /// when `new_branch` (for a commit made from the default branch);
-    /// pushing; or pulling. One at a time, and only while no turn runs;
+    /// pushing; pulling; fetching; or undoing the last commit. One at a
+    /// time, and only while no turn runs;
     /// messages sent meanwhile wait in the queue.
     RunGitAction {
         thread_id: ThreadId,

@@ -3,7 +3,8 @@
 //! `.worktreeinclude` names, removing it and its branch again, reading a
 //! folder's status (ADR 0015), and reading what a commit of a working
 //! folder would hold, to describe it (ADR 0016); and what the git button
-//! runs: committing every change, pushing and pulling (ADR 0017).
+//! runs: staging, committing what is staged, pushing, pulling, fetching
+//! and undoing the last commit (ADR 0017).
 //!
 //! The CLI, not a library: it is what the user's other tools run, it reads
 //! their configuration and hooks, and it refuses to clobber uncommitted

@@ -16,7 +16,7 @@ Decided with the user before this slice (2026-12-20):
 
 - one click commits with a message a small model drafts (ADR 0016); a
   message can be edited first (board 2's "Commit with message…", now
-  the commit box);
+  the commit editor);
 - a commit held every change (`git add -A`) while there was no staging;
   with staging (revised 2026-12-20, below) it holds what is staged, or
   every tracked change when nothing is, as Zed's does;
@@ -74,8 +74,8 @@ Decided with the user before this slice (2026-12-20):
   message (blank: drafted, as ADR 0016), whose sparkle button fills it
   with a draft to edit, and whose split button is Commit (or Commit
   Tracked with nothing staged), with Commit & push in its menu; then the
-  commit checked out, with Zed's Uncommit (`git reset HEAD^`, `--soft`
-  while there are unstaged changes; not for a first commit). Fetch and
+  commit checked out, with Zed's Uncommit (`git reset --soft HEAD^`,
+  its changes left staged; not for a first commit). Fetch and
   Uncommit are git actions like the others. How an action went is shown
   in the conversation, not the panel. Board 2's single "next step"
   button and its "Commit with message…" dialog are gone. Sizes and
@@ -108,11 +108,13 @@ Decided with the user before this slice (2026-12-20):
   `git` entry, the status's `default_branch`, `has_remote`,
   `last_commit` and each file's `staging`, and `stage_files`,
   additively.
-- The desktop app sends `draft_commit_message` for the commit box's
+- The desktop app sends `draft_commit_message` for the commit editor's
   sparkle button.
 - Not yet: staging part of a file (hunks), Zed's "Staged & Unstaged"
-  grouping, its branch mode ("Branch" against the base), View Diff, keeping the view options and folded sections across
-  restarts, a drafted message that sees only what is staged, its "All changes" menu and filter, undoing the
-  last commit and opening it, choosing the model that drafts, the
+  grouping, its branch mode ("Branch" against the base), View Diff,
+  keeping the view options and folded sections across restarts, a
+  drafted message that sees only what is staged, Zed's warning before
+  uncommitting a pushed commit and its putting the undone message back
+  in the editor, opening a commit, choosing the model that drafts, the
   canvas's GitHub states (pull requests, "Update branch", merging), a
   branch name drafted from the thread, and listing a thread's commits.

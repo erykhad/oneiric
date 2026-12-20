@@ -1,5 +1,7 @@
 //! What the git button runs (ADR 0017): moving the changes to a new
-//! branch, committing every change, pushing the branch and pulling it.
+//! branch, staging and unstaging files, committing what is staged (or
+//! every tracked change), pushing, pulling, fetching and undoing the last
+//! commit.
 //! Each refuses with git's own words, as [`Git::run`] reports them.
 
 use std::path::Path;
@@ -54,16 +56,19 @@ impl Git {
     /// Stage `paths` (relative to the repository's root, as the status
     /// names them): their whole change, a deletion or a new file too.
     pub fn stage(&self, dir: &Path, paths: &[String]) -> Result<(), GitError> {
-        let mut args = vec!["add".to_owned(), "-A".to_owned(), "--".to_owned()];
-        args.extend(paths.iter().map(|path| top_level(path)));
-        self.run(dir, args).map(drop)
+        for batch in paths.chunks(PATHS_PER_RUN) {
+            let mut args = vec!["add".to_owned(), "-A".to_owned(), "--".to_owned()];
+            args.extend(batch.iter().map(|path| top_level(path)));
+            self.run(dir, args)?;
+        }
+        Ok(())
     }
 
     /// Take `paths` out of the index, leaving their change in the working
     /// tree (`git restore --staged`; before the first commit, `git rm
     /// --cached`).
     pub fn unstage(&self, dir: &Path, paths: &[String]) -> Result<(), GitError> {
-        let mut args: Vec<String> = if self.head(dir).is_ok() {
+        let command: Vec<String> = if self.head(dir).is_ok() {
             vec!["restore".into(), "--staged".into(), "--".into()]
         } else {
             vec![
@@ -74,8 +79,12 @@ impl Git {
                 "--".into(),
             ]
         };
-        args.extend(paths.iter().map(|path| top_level(path)));
-        self.run(dir, args).map(drop)
+        for batch in paths.chunks(PATHS_PER_RUN) {
+            let mut args = command.clone();
+            args.extend(batch.iter().map(|path| top_level(path)));
+            self.run(dir, args)?;
+        }
+        Ok(())
     }
 
     /// The commit checked out in `dir`: its abbreviated hash and subject.
@@ -149,11 +158,10 @@ impl Git {
         Ok(remote)
     }
 
-    /// Undo the last commit, keeping its changes, as Zed's Uncommit does:
-    /// `git reset --soft HEAD^` while the working tree has unstaged
-    /// changes (so they stay apart from the commit's, which stay staged),
-    /// else `git reset HEAD^`. Returns the commit undone. A first commit
-    /// cannot be undone.
+    /// Undo the last commit, keeping its changes staged, as Zed's
+    /// Uncommit does (`git reset --soft HEAD^`): committing again makes
+    /// the same commit, new files too. Returns the commit undone. A first
+    /// commit cannot be undone.
     pub fn uncommit(&self, dir: &Path) -> Result<Commit, GitError> {
         let commit = self.head_commit(dir)?;
         if self
@@ -164,12 +172,7 @@ impl Git {
                 "The first commit has nothing before it to go back to.".into(),
             ));
         }
-        let unstaged = self.run(dir, ["diff", "--quiet"]).is_err();
-        if unstaged {
-            self.run(dir, ["reset", "--quiet", "--soft", "HEAD^"])?;
-        } else {
-            self.run(dir, ["reset", "--quiet", "HEAD^"])?;
-        }
+        self.run(dir, ["reset", "--quiet", "--soft", "HEAD^"])?;
         Ok(commit)
     }
 
@@ -208,6 +211,11 @@ impl Git {
 
 /// `path`, relative to the repository's root, as a pathspec that means
 /// just that path wherever git runs in the repository.
+/// The most paths one git command is given, so a long list (Stage All
+/// over hundreds of files) stays under Windows' 32,767-character command
+/// line.
+const PATHS_PER_RUN: usize = 100;
+
 fn top_level(path: &str) -> String {
     format!(":(top,literal){path}")
 }
@@ -318,24 +326,46 @@ mod tests {
         let work = dir.path().join("work");
         fs::write(work.join("README.md"), "changed").unwrap();
         git.commit(&work, "Change the readme").unwrap();
-        let undone = git.uncommit(&work).unwrap();
-        assert_eq!(undone.subject, "Change the readme");
-        assert_eq!(log(&git, &work, "-1").trim(), "first");
-        let status = git.run(&work, ["status", "--porcelain"]).unwrap();
-        assert_eq!(String::from_utf8(status).unwrap(), " M README.md\n");
-
-        // With unstaged changes, the commit's stay staged, apart.
-        git.commit(&work, "Again").unwrap();
         fs::write(work.join("other.txt"), "x").unwrap();
         git.stage(&work, &["other.txt".into()]).unwrap();
         git.commit(&work, "Add other").unwrap();
+        let undone = git.uncommit(&work).unwrap();
+        assert_eq!(undone.subject, "Add other");
+        assert_eq!(log(&git, &work, "-1").trim(), "Change the readme");
+        // Its changes stay staged, a new file too, apart from what is not.
         fs::write(work.join("README.md"), "changed again").unwrap();
-        git.uncommit(&work).unwrap();
         let status = git.run(&work, ["status", "--porcelain"]).unwrap();
         assert_eq!(
             String::from_utf8(status).unwrap(),
             " M README.md\nA  other.txt\n"
         );
+    }
+
+    #[test]
+    fn a_long_list_of_paths_is_staged_in_batches() {
+        let (dir, git) = repo_with_origin();
+        let work = dir.path().join("work");
+        let paths: Vec<String> = (0..250).map(|n| format!("file-{n:03}.txt")).collect();
+        for path in &paths {
+            fs::write(work.join(path), "x").unwrap();
+        }
+        git.stage(&work, &paths).unwrap();
+        let staged = git.run(&work, ["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(String::from_utf8(staged).unwrap().lines().count(), 250);
+        git.unstage(&work, &paths).unwrap();
+        let staged = git.run(&work, ["diff", "--cached", "--name-only"]).unwrap();
+        assert!(staged.is_empty());
+    }
+
+    #[test]
+    fn a_rename_unstaged_whole_leaves_no_half_staged() {
+        let (dir, git) = repo_with_origin();
+        let work = dir.path().join("work");
+        git.run(&work, ["mv", "README.md", "READ.md"]).unwrap();
+        git.unstage(&work, &["READ.md".into(), "README.md".into()])
+            .unwrap();
+        let staged = git.run(&work, ["diff", "--cached", "--name-only"]).unwrap();
+        assert!(staged.is_empty(), "{}", String::from_utf8_lossy(&staged));
     }
 
     #[test]

@@ -127,8 +127,8 @@ project's root) as `git_status`, read by `oneiric-server`'s
 `git_status` through `oneiric-git` (`git status --porcelain=v2`, line
 counts from `git diff --numstat HEAD`). It is read when the thread is
 followed, when its row changes while no turn runs (a turn ended, its
-worktree became ready), as soon as its worktree is ready mid-turn, and on
-`refresh_git_status`; never on a timer. A thread in no project, a folder
+worktree became ready), as soon as its worktree is ready mid-turn, on
+`refresh_git_status`, and after `stage_files`; never on a timer. A thread in no project, a folder
 in no repository and git failing each say so instead of listing files.
 
 ## Commit message drafts
