@@ -243,6 +243,7 @@ mod tests {
             default_branch: Some("main".into()),
             has_remote,
             commits: None,
+            commits_unavailable: None,
         })
     }
 

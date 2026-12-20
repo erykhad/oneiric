@@ -163,7 +163,7 @@ impl WorkspaceView {
 }
 
 /// A section's title and count, under an open chevron: "Tracked 2".
-pub(super) fn section(title: &'static str, count: usize, cx: &App) -> AnyElement {
+fn section(title: &'static str, count: usize, cx: &App) -> AnyElement {
     let colors = cx.colors();
     div()
         .h(ROW_HEIGHT)

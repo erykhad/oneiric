@@ -315,6 +315,7 @@ pub fn fixture_status() -> WireGitStatus {
         default_branch: Some("main".into()),
         has_remote: true,
         commits: None,
+        commits_unavailable: None,
     })
 }
 
@@ -342,6 +343,7 @@ mod tests {
             default_branch: None,
             has_remote: false,
             commits: None,
+            commits_unavailable: None,
         })
     }
 

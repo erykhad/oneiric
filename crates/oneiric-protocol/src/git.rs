@@ -55,6 +55,10 @@ pub struct WireRepoStatus {
     /// left out with no commit yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commits: Option<WireBranchCommits>,
+    /// Why the commits could not be read, as git said it, when the rest
+    /// of the status could; `commits` is then left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commits_unavailable: Option<String>,
 }
 
 /// The commits a thread's `HEAD` reaches, newest first, at most 500 in

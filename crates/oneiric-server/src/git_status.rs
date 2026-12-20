@@ -87,6 +87,11 @@ fn status(read: Result<Status, GitError>) -> WireGitStatus {
 }
 
 fn repo_status(status: RepoStatus) -> WireRepoStatus {
+    let (commits, commits_unavailable) = match status.commits {
+        Some(Ok(commits)) => (Some(branch_commits(*commits)), None),
+        Some(Err(message)) => (None, Some(message)),
+        None => (None, None),
+    };
     WireRepoStatus {
         branch: status.branch,
         upstream: status.upstream.map(|upstream| WireUpstream {
@@ -116,7 +121,8 @@ fn repo_status(status: RepoStatus) -> WireRepoStatus {
         omitted: u32::try_from(status.omitted).unwrap_or(u32::MAX),
         default_branch: status.default_branch,
         has_remote: status.has_remote,
-        commits: status.commits.map(|commits| branch_commits(*commits)),
+        commits,
+        commits_unavailable,
     }
 }
 
@@ -189,7 +195,7 @@ mod tests {
             omitted: 7,
             default_branch: None,
             has_remote: false,
-            commits: Some(Box::new(BranchCommits {
+            commits: Some(Ok(Box::new(BranchCommits {
                 local: vec![BranchCommit {
                     sha: "abcdef1234".into(),
                     short_sha: "abcdef1".into(),
@@ -206,7 +212,7 @@ mod tests {
                 }],
                 more: true,
                 user_name: None,
-            })),
+            }))),
         })));
         assert_eq!(
             wire,
@@ -246,7 +252,25 @@ mod tests {
                     more: true,
                     user_name: None,
                 }),
+                commits_unavailable: None,
             })
+        );
+    }
+
+    /// The status stands when only its commits could not be read.
+    #[test]
+    fn commits_git_could_not_read_say_why_and_leave_the_rest() {
+        let status = RepoStatus {
+            branch: Some("main".into()),
+            commits: Some(Err("fatal: bad object HEAD".into())),
+            ..RepoStatus::default()
+        };
+        let wire = repo_status(status);
+        assert_eq!(wire.branch.as_deref(), Some("main"));
+        assert_eq!(wire.commits, None);
+        assert_eq!(
+            wire.commits_unavailable.as_deref(),
+            Some("fatal: bad object HEAD")
         );
     }
 

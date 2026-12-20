@@ -1,7 +1,7 @@
 //! The review pane's History tab (ADR 0018), as Zed's git panel draws its
 //! History tab: the commits the thread's `HEAD` reaches in a virtualized
-//! list, the local ones under a "Local" header and the ones a remote has
-//! under a "Remote" one (the Changes tab's section headers). Each commit
+//! list, the local ones under a plain "Local" title and the ones a remote
+//! has under "Remote" (no chevron, no count: they do not fold). Each commit
 //! is Zed's two-line row: its subject, with an arrow when it is not
 //! pushed; under it its maker's mark (Claude's spark, or a person's
 //! initial for Zed's avatar), who made it, how long ago and its short
@@ -19,7 +19,6 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::v_virtual_list;
 
 use super::WorkspaceView;
-use super::changes::section;
 use crate::components::{AgentMark, EmptyState};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
@@ -29,12 +28,12 @@ use crate::view_model::AgentKind;
 use crate::view_model::commits::{AuthorMark, CommitLine, CommitRow, CommitsBody};
 
 const ARROW_UP_ICON: &str = "icons/arrow-up.svg";
-/// A group's header: the Changes tab's section row.
+/// A group's header: Zed's list header height.
 const GROUP_HEIGHT: Pixels = px(28.);
 /// A commit's row, as Zed's: 4 + 20 (subject) + 2 + 18 (who, when,
 /// hash) + 4.
 const COMMIT_HEIGHT: Pixels = px(48.);
-/// What "Showing the newest 500 commits" takes.
+/// What "Showing 500 commits" takes.
 const MORE_HEIGHT: Pixels = px(28.);
 /// The maker's mark: Zed's commit avatar, 14px.
 const AVATAR: Pixels = px(14.);
@@ -59,13 +58,13 @@ impl WorkspaceView {
 
     /// The commits under their groups' headers, in a virtualized list.
     fn render_commit_rows(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let sizes = self
-            .model
-            .commit_rows()
+        // Built once a render, for the sizes and the rows drawn.
+        let rows = std::rc::Rc::new(self.model.commit_rows());
+        let sizes = rows
             .iter()
             .map(|row| {
                 let height = match row {
-                    CommitRow::Group { .. } => GROUP_HEIGHT,
+                    CommitRow::Group(_) => GROUP_HEIGHT,
                     CommitRow::Commit(_) => COMMIT_HEIGHT,
                     CommitRow::More(_) => MORE_HEIGHT,
                 };
@@ -82,12 +81,11 @@ impl WorkspaceView {
                     cx.entity(),
                     "commit-rows",
                     std::rc::Rc::new(sizes),
-                    move |this, range: std::ops::Range<usize>, _window, cx| {
-                        let rows = this.model.commit_rows();
+                    move |_, range: std::ops::Range<usize>, _window, cx| {
                         range
                             .filter_map(|index| {
                                 Some(match rows.get(index)?.clone() {
-                                    CommitRow::Group { title, count } => section(title, count, cx),
+                                    CommitRow::Group(title) => group(title, cx),
                                     CommitRow::Commit(line) => commit_row(index, line, cx),
                                     CommitRow::More(text) => more(text, cx),
                                 })
@@ -222,6 +220,20 @@ fn commit_tooltip(title: &str, detail: &str, cx: &App) -> gpui::Div {
                 .text_color(colors.color(Color::Muted))
                 .child(detail.to_owned()),
         )
+}
+
+/// A group's title, muted: "Local", "Remote".
+fn group(title: &'static str, cx: &App) -> AnyElement {
+    div()
+        .h(GROUP_HEIGHT)
+        .px_2()
+        .flex()
+        .items_end()
+        .pb_1()
+        .typography(TextSize::Meta, cx)
+        .text_color(cx.colors().color(Color::Muted))
+        .child(title)
+        .into_any_element()
 }
 
 /// That the history goes on past what the daemon sent.

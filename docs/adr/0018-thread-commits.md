@@ -32,30 +32,38 @@ button's commits logged actions of the thread.
   `HEAD` reaches, as Zed's git panel's History tab lists it, in two
   groups. **Local**: `git log HEAD --not --remotes`, the commits no
   remote-tracking branch has, so never pushed anywhere (with no remote
-  at all, every commit). **Remote**: the rest, read from where the
-  local ones grow from (`git rev-list --boundary`'s boundary commits),
-  or from `HEAD` when nothing is local, since every pushed commit
-  `HEAD` reaches is one of those or behind one. A commit on another
-  remote branch (a colleague's, or `main` merged in) is remote too: it
-  is pushed. With no commit yet there is no list (`commits` left out).
-  The upstream's ahead count, which Zed's arrow follows, would call a
-  new branch's commits pushed until it has an upstream; `--remotes`
-  does not.
-- **How it is read.** One `git log` per group, with a format of unit-
+  at all, every commit). **Remote**: the rest of the history. A commit
+  on another remote branch (a colleague's, or `main` merged in) is
+  remote too: it is pushed. With no commit yet there is no list
+  (`commits` left out). The upstream's ahead count, which Zed's arrow
+  follows, would call a new branch's commits pushed until it has an
+  upstream; `--remotes` does not.
+- **How it is read.** Three git processes: one `git config
+  --get-regexp` for `user.name` and `user.email`; one `git log HEAD
+  --not --remotes` for the local commits; one `git log HEAD` for the
+  newest of the whole history, less the local ones, for the remote
+  ones (the newest 501 hold every local one at most, so what is left
+  still says whether more remote ones follow). Each log prints unit-
   and record-separated fields (full and short hash, committer time,
   author name and email, subject, the `Co-Authored-By` trailers'
-  values), with `--no-optional-locks` and `--no-show-signature` so no
-  configuration can change what is printed. At most 500 commits are
-  listed, local and remote together, newest first; past that the
-  history is only said to go on (`more`), not counted, since counting
-  a long history walks all of it. The time is the committer's: when it
-  landed on this branch, which a rebase updates. No line counts: Zed's
-  rows show none, and `--numstat` would diff every commit on every read.
+  values) in a `--format` of its own, with `--no-color` and
+  `--no-show-signature`, so configuration cannot change what is
+  printed, and `--no-optional-locks`, so reading takes no lock. At
+  most 500 commits are listed, local and remote together, newest
+  first; past that the history is only said to go on (`more`), not
+  counted, since counting a long history walks all of it. The time is
+  the committer's: when the commit was last made or rewritten (a
+  rebase updates it; a fast-forward or a merge does not). No line
+  counts: Zed's rows show none, and `--numstat` would diff every commit
+  on every read. If git fails to read them, the status still comes,
+  with git's message (`commits_unavailable`) in place of the commits:
+  the history must not cost the Changes tab and the git button.
 - **Who made it, decided by the daemon.** Claude, when a
   `Co-Authored-By` trailer names Claude (Claude Code signs the commits
   it makes with `Co-Authored-By: Claude … <noreply@anthropic.com>` by
-  default), or the author is Claude (that address, or a name that is
-  "Claude" or starts with "Claude "). Otherwise the user, when the
+  default), or the author is Claude (that address, or "Claude" and a
+  model's family: "Claude Opus 4.5"; a person called Claude is not
+  taken for it). Otherwise the user, when the
   author's email is the repository's `user.email` (or, with none set,
   its name is `user.name`). Otherwise someone else, by name. Claude wins
   over the user, since Claude's commits carry the user's name as author.
@@ -66,11 +74,14 @@ button's commits logged actions of the thread.
   them as Zed's git panel does: a virtualized list of two-line rows
   (the subject, with Zed's arrow on a local commit when there is a
   remote to push to; under it the maker's mark, who, Zed's relative
-  time and the short hash), under a "Local" and a "Remote" header drawn
-  as the Changes tab's sections, an empty group left out. Zed's avatar
+  time and the short hash), under a plain, muted "Local" and "Remote"
+  title (no chevron or count: the groups do not fold), an empty group
+  left out. Zed's avatar
   is Claude's spark or the person's initial. The design canvas's board
   14 (day dividers, line counts, checks) is set aside for Zed's look;
-  checks come with GitHub.
+  checks come with GitHub. Zed's rows open the commit's diff on a click
+  and carry its tags; neither is read yet, so the tooltip shows the
+  subject and hash, and a click does nothing.
 
 ## Alternatives rejected
 
@@ -93,10 +104,11 @@ button's commits logged actions of the thread.
 
 - No schema change: nothing new is stored.
 - Protocol 1 gains `WireRepoStatus::commits` (`WireBranchCommits`,
-  `WireCommit`, `WireCommitAuthor`), additively.
-- A status read runs three to five more git processes (`config` twice,
-  `log` once or twice, `rev-list --boundary` when something is local);
-  with ADR 0015's moments that is a few per turn.
+  `WireCommit`, `WireCommitAuthor`) and `commits_unavailable`,
+  additively.
+- A status read runs three more git processes (`config`, and `log`
+  twice, the second skipped when the local commits alone pass the
+  cap); with ADR 0015's moments that is a few per turn.
 - `%(trailers:key=…,valueonly,separator=…)` needs git 2.22 or later
   (2019).
 - Next: a commit's checks, and the Commits tab in the pull request's

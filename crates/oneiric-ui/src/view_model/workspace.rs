@@ -444,8 +444,9 @@ pub struct WorkspaceModel {
     /// `providers.claude.autoResume` as the daemon last sent it, for what
     /// following the setting means.
     auto_resume_setting: Option<bool>,
-    /// The time the sidebar's ages are worked out at, in milliseconds since
-    /// the Unix epoch, as the view last said ([`Self::set_now`]).
+    /// The time the sidebar's and the History tab's ages are worked out
+    /// at, in milliseconds since the Unix epoch, as the view last said
+    /// ([`Self::set_now`]).
     now_ms: u64,
     /// How far local time is ahead of UTC, in milliseconds, as the view
     /// last said ([`Self::set_utc_offset`]).
@@ -896,8 +897,8 @@ impl WorkspaceModel {
     }
 
     /// How far local time is ahead of UTC, in milliseconds: the view reads
-    /// the time zone, so the conversation's day dividers fall at local
-    /// midnight.
+    /// the time zone, so the conversation's day dividers, and the History
+    /// tab's "Yesterday", fall at local midnight.
     pub fn set_utc_offset(&mut self, offset_ms: i64) {
         self.utc_offset_ms = offset_ms;
         self.transcript.set_utc_offset(offset_ms);
@@ -3618,13 +3619,7 @@ mod tests {
             })
             .collect();
         assert_eq!(who, ["Claude", "You", "You", "ada lovelace"]);
-        assert_eq!(
-            model.commit_rows()[0],
-            CommitRow::Group {
-                title: LOCAL_TITLE,
-                count: 2
-            }
-        );
+        assert_eq!(model.commit_rows()[0], CommitRow::Group(LOCAL_TITLE));
     }
 
     /// The right pane starts on Changes and keeps the tab picked.

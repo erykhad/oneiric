@@ -116,7 +116,8 @@ fn worktree_on(root: &Path, branch: &str) -> PathBuf {
 /// A thread in its own worktree lists its commits, newest first, the ones
 /// not pushed apart from the remote's, each with who made it: Claude's
 /// (signed with Claude Code's trailer) and the user's, made by the git
-/// button, which is read again once the button is done.
+/// button, which is read again once the button is done; once pushed,
+/// they are the remote's.
 #[tokio::test]
 async fn a_threads_commits_say_who_made_each_and_follow_the_git_button() {
     let folder = tempfile::tempdir().unwrap();
@@ -184,6 +185,20 @@ async fn a_threads_commits_say_who_made_each_and_follow_the_git_button() {
     let head = git(&worktree, &["rev-parse", "HEAD"]);
     assert_eq!(commits.local[0].sha, head.trim());
     assert!(head.starts_with(&commits.local[0].short_sha));
+
+    // Pushed with the git button, they move to the remote's.
+    let push = WireCommand::RunGitAction {
+        thread_id: id,
+        action: WireGitAction::Push,
+        message: None,
+        new_branch: false,
+    };
+    assert_eq!(send(&mut client, push).await, Reply::Accepted);
+    let pushed = until_commits(&mut client, id, |commits| commits.local.is_empty()).await;
+    assert_eq!(
+        subjects(&pushed.remote),
+        ["Greet the world", "Add a limiter", "first"]
+    );
 }
 
 fn subjects(commits: &[WireCommit]) -> Vec<&str> {

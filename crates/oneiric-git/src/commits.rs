@@ -4,6 +4,7 @@
 //! whichever branch it is on. Each commit has its subject, who made it,
 //! when, and its hash. Read with the status (ADR 0015).
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use crate::{Git, GitError};
@@ -75,15 +76,12 @@ impl Git {
         self.commits_up_to(dir, MAX_COMMITS)
     }
 
-    /// [`Git::branch_commits`], listing at most `limit`.
+    /// [`Git::branch_commits`], listing at most `limit`: the local
+    /// commits from one `git log`, then the remote ones from the newest
+    /// of the whole history, less the local ones.
     fn commits_up_to(&self, dir: &Path, limit: usize) -> Result<BranchCommits, GitError> {
-        let email = self.config(dir, "user.email");
-        let user_name = self.config(dir, "user.name");
-        // The name tells the user's commits only with no email set.
-        let name = email.is_none().then(|| user_name.clone()).flatten();
-        let me = Me { email, name };
+        let (me, user_name) = self.me(dir);
         let local_range = ["HEAD", "--not", "--remotes"].map(str::to_owned);
-
         let mut local = self.log(dir, limit + 1, &local_range, &me)?;
         if local.len() > limit {
             local.truncate(limit);
@@ -94,43 +92,50 @@ impl Git {
                 user_name,
             });
         }
-        // Where the remote part starts: `HEAD` itself when nothing is
-        // local, else the pushed commits the local ones grow from. Every
-        // pushed commit `HEAD` reaches is one of those or behind one.
-        let starts: Vec<String> = if local.is_empty() {
-            vec!["HEAD".to_owned()]
-        } else {
-            let out = self.run(
-                dir,
-                ["--no-optional-locks", "rev-list", "--boundary"]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .chain(local_range.iter().cloned())
-                    .chain(["--".to_owned()]),
-            )?;
-            String::from_utf8_lossy(&out)
-                .lines()
-                .filter_map(|line| line.trim().strip_prefix('-'))
-                .map(str::to_owned)
-                .collect()
-        };
+        // The newest `limit + 1` of the history hold every local commit
+        // at most, so past them there are still `room + 1` others if the
+        // history has that many.
         let room = limit - local.len();
-        let (remote, more) = if starts.is_empty() {
-            (Vec::new(), false)
-        } else if room == 0 {
-            (Vec::new(), true)
-        } else {
-            let mut remote = self.log(dir, room + 1, &starts, &me)?;
-            let more = remote.len() > room;
-            remote.truncate(room);
-            (remote, more)
-        };
+        let local_shas: HashSet<&str> = local.iter().map(|commit| commit.sha.as_str()).collect();
+        let mut remote: Vec<BranchCommit> = self
+            .log(dir, limit + 1, &["HEAD".to_owned()], &me)?
+            .into_iter()
+            .filter(|commit| !local_shas.contains(commit.sha.as_str()))
+            .collect();
+        let more = remote.len() > room;
+        remote.truncate(room);
         Ok(BranchCommits {
             local,
             remote,
             more,
             user_name,
         })
+    }
+
+    /// Who the user is, to tell their commits, and their `user.name`, in
+    /// one `git config` read.
+    fn me(&self, dir: &Path) -> (Me, Option<String>) {
+        // Git exits 1 when neither is set.
+        let out = self
+            .run(dir, ["config", "--get-regexp", r"^user\.(name|email)$"])
+            .unwrap_or_default();
+        let (mut email, mut user_name) = (None, None);
+        for line in String::from_utf8_lossy(&out).lines() {
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            // The last of several wins, as with `git config --get`.
+            match key {
+                "user.email" => email = Some(value.to_owned()),
+                "user.name" => user_name = Some(value.to_owned()),
+                _ => {}
+            }
+        }
+        // The name tells the user's commits only with no email set.
+        let name = email.is_none().then(|| user_name.clone()).flatten();
+        (Me { email, name }, user_name)
     }
 
     /// At most `limit` commits of `revisions`, newest first.
@@ -157,13 +162,6 @@ impl Git {
             .chain(["--".to_owned()]),
         )?;
         Ok(parse_log(&String::from_utf8_lossy(&out), me))
-    }
-
-    /// A configuration value, if set.
-    fn config(&self, dir: &Path, key: &str) -> Option<String> {
-        let out = self.run(dir, ["config", "--get", key]).ok()?;
-        let value = String::from_utf8_lossy(&out).trim().to_owned();
-        (!value.is_empty()).then_some(value)
     }
 }
 
@@ -223,12 +221,17 @@ fn author(name: &str, email: &str, trailers: &str, me: &Me) -> Author {
 }
 
 /// Whether `name` <`email`> is Claude: Claude Code's address, or a name
-/// that is "Claude" or starts with "Claude " ("Claude Opus 4.5").
+/// that is "Claude" and a model's family ("Claude Opus 4.5"), so a person
+/// called Claude is not taken for it.
 fn is_claude(name: &str, email: &str) -> bool {
+    const FAMILIES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
     let name = name.trim().to_ascii_lowercase();
+    let mut words = name.split_whitespace();
     email.trim().eq_ignore_ascii_case(CLAUDE_EMAIL)
-        || name == "claude"
-        || name.starts_with("claude ")
+        || (words.next() == Some("claude")
+            && words
+                .next()
+                .is_some_and(|family| FAMILIES.contains(&family)))
 }
 
 #[cfg(test)]
@@ -293,7 +296,7 @@ mod tests {
 
     fn commits(dir: &Path) -> Option<BranchCommits> {
         match git().status(dir).unwrap() {
-            Status::Repository(status) => status.commits.map(|commits| *commits),
+            Status::Repository(status) => status.commits.map(|commits| *commits.unwrap()),
             Status::NotARepository => panic!("not a repository"),
         }
     }
@@ -334,6 +337,27 @@ mod tests {
         assert_eq!(subjects(&commits.local), ["Not pushed"]);
         assert_eq!(subjects(&commits.remote), ["second", "first"]);
         assert!(!commits.more);
+    }
+
+    #[test]
+    fn with_nothing_local_the_whole_history_is_remote() {
+        let origin = repo();
+        commit(origin.path(), "b.txt", "b\n", "second", &[]);
+        let clone = clone(origin.path());
+        let commits = commits(clone.path()).unwrap();
+        assert_eq!(commits.local, []);
+        assert_eq!(subjects(&commits.remote), ["second", "first"]);
+    }
+
+    #[test]
+    fn the_users_name_is_read_whole() {
+        let repo = repo();
+        git()
+            .run(repo.path(), ["config", "user.name", "Ada Lovelace"])
+            .unwrap();
+        let commits = commits(repo.path()).unwrap();
+        assert_eq!(commits.user_name.as_deref(), Some("Ada Lovelace"));
+        assert_eq!(commits.local[0].author, Author::You);
     }
 
     #[test]
@@ -475,9 +499,11 @@ mod tests {
 
     #[test]
     fn only_claude_is_claude() {
-        assert!(is_claude("Claude", "x@example.com"));
+        assert!(is_claude("Claude", "noreply@anthropic.com"));
         assert!(is_claude("Claude Sonnet 4", ""));
         assert!(is_claude("Bot", "NOREPLY@anthropic.com"));
+        assert!(!is_claude("Claude", "claude@corp.fr"));
+        assert!(!is_claude("Claude Dupont", "claude@corp.fr"));
         assert!(!is_claude("Claudette", "c@example.com"));
         assert!(!is_claude("Jean-Claude", "j@example.com"));
     }

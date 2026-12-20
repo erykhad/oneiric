@@ -1534,6 +1534,7 @@ mod tests {
                 default_branch: None,
                 has_remote: false,
                 commits: None,
+                commits_unavailable: None,
             }),
         };
         let json = r#"{"type":"git_status","thread_id":3,"status":{"state":"repository","branch":"oneiric/thread-3","upstream":{"name":"origin/main","ahead":2,"behind":0},"files":[{"path":"src/new.rs","kind":"untracked","added":12,"removed":0},{"path":"logo.png","from":"old.png","kind":"renamed"}]}}"#;

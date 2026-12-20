@@ -52,8 +52,9 @@ pub struct RepoStatus {
     /// Whether it has a remote a branch can be pushed to (ADR 0017).
     pub has_remote: bool,
     /// The commits `HEAD` reaches, local apart from remote (ADR 0018);
-    /// `None` with no commit yet.
-    pub commits: Option<Box<BranchCommits>>,
+    /// `None` with no commit yet, git's message if reading them failed
+    /// (the rest of the status stands).
+    pub commits: Option<Result<Box<BranchCommits>, String>>,
 }
 
 /// The branch a branch tracks, and how far apart they are.
@@ -163,7 +164,11 @@ impl Git {
         status.default_branch = self.default_branch(dir);
         status.has_remote = self.default_remote(dir)?.is_some();
         if !parsed.initial {
-            status.commits = Some(Box::new(self.branch_commits(dir)?));
+            status.commits = Some(
+                self.branch_commits(dir)
+                    .map(Box::new)
+                    .map_err(|err| err.to_string()),
+            );
         }
         Ok(Status::Repository(status))
     }

@@ -2341,6 +2341,13 @@ expression: json_schema()
             ],
             "description": "The commits `HEAD` reaches, local apart from remote (ADR 0018);\nleft out with no commit yet."
           },
+          "commits_unavailable": {
+            "description": "Why the commits could not be read, as git said it, when the rest\nof the status could; `commits` is then left out.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "default_branch": {
             "description": "The repository's default branch (`origin/HEAD`'s, else `main` or\n`master`), if known: committing on it in the project's own folder\nis worth a second thought.",
             "type": [

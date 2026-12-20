@@ -1,8 +1,8 @@
 //! The review pane's History tab (ADR 0018), as Zed's git panel draws its
 //! History tab: the commits the selected thread's `HEAD` reaches, as the
 //! daemon reads them with its git status ([`WireBranchCommits`]), the
-//! ones never pushed under a "Local" header and the ones a remote has
-//! under a "Remote" one, each header as the Changes tab's sections are.
+//! ones never pushed under a "Local" title and the ones a remote has
+//! under a "Remote" one.
 //!
 //! The daemon says which commits, which group each is in and who made
 //! each; this model lays them out, newest first, each as its subject
@@ -39,15 +39,11 @@ pub enum CommitsBody {
 /// One row of the list, top to bottom.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitRow {
-    /// A group's header: its title ([`LOCAL_TITLE`], [`REMOTE_TITLE`])
-    /// and how many commits it lists.
-    Group {
-        title: &'static str,
-        count: usize,
-    },
+    /// A group's title: [`LOCAL_TITLE`] or [`REMOTE_TITLE`].
+    Group(&'static str),
     Commit(CommitLine),
-    /// The history goes on past what the daemon sent: "Showing the newest
-    /// 500 commits".
+    /// The history goes on past what the daemon sent: "Showing 500
+    /// commits".
     More(String),
 }
 
@@ -89,16 +85,19 @@ pub fn body(status: Option<&WireGitStatus>) -> CommitsBody {
         Some(WireGitStatus::Unavailable { message }) => {
             CommitsBody::Empty(format!("Failed to load commit history: {message}"))
         }
-        Some(WireGitStatus::Repository(repo)) => match &repo.commits {
-            Some(commits) if !commits.local.is_empty() || !commits.remote.is_empty() => {
+        Some(WireGitStatus::Repository(repo)) => match (&repo.commits, &repo.commits_unavailable) {
+            (Some(commits), _) if !commits.local.is_empty() || !commits.remote.is_empty() => {
                 CommitsBody::Commits
+            }
+            (_, Some(message)) => {
+                CommitsBody::Empty(format!("Failed to load commit history: {message}"))
             }
             _ => CommitsBody::Empty(NO_COMMITS_LABEL.to_owned()),
         },
     }
 }
 
-/// The list's rows for `status`: the local commits under their header,
+/// The list's rows for `status`: the local commits under their title,
 /// then the remote ones under theirs (a group with none left out), each
 /// in the daemon's order (newest first), then whether the history goes
 /// on. Ages are as of `now_ms`, days falling at local midnight, local
@@ -120,19 +119,14 @@ pub fn rows(status: Option<&WireGitStatus>, now_ms: u64, utc_offset_ms: i64) -> 
         if group.is_empty() {
             continue;
         }
-        rows.push(CommitRow::Group {
-            title,
-            count: group.len(),
-        });
+        rows.push(CommitRow::Group(title));
         rows.extend(group.iter().map(|commit| {
             CommitRow::Commit(line(commit, user_name, unpushed, now_ms, utc_offset_ms))
         }));
     }
     if commits.more {
         let shown = commits.local.len() + commits.remote.len();
-        rows.push(CommitRow::More(format!(
-            "Showing the newest {shown} commits"
-        )));
+        rows.push(CommitRow::More(format!("Showing {shown} commits")));
     }
     rows
 }
@@ -291,13 +285,14 @@ mod tests {
             default_branch: Some("main".into()),
             has_remote: true,
             commits,
+            commits_unavailable: None,
         })
     }
 
     fn shape(rows: &[CommitRow]) -> Vec<String> {
         rows.iter()
             .map(|row| match row {
-                CommitRow::Group { title, count } => format!("# {title} {count}"),
+                CommitRow::Group(title) => format!("# {title}"),
                 CommitRow::Commit(line) => line.short_sha.clone(),
                 CommitRow::More(text) => text.clone(),
             })
@@ -319,12 +314,7 @@ mod tests {
         assert_eq!(
             shape(&rows(Some(&status), NOON, 0)),
             [
-                "# Local 2",
-                "e7f0c21",
-                "8d2b771",
-                "# Remote 2",
-                "c19e0a4",
-                "a03b9f2"
+                "# Local", "e7f0c21", "8d2b771", "# Remote", "c19e0a4", "a03b9f2"
             ]
         );
     }
@@ -336,7 +326,7 @@ mod tests {
         let status = repo(Some(commits));
         assert_eq!(
             shape(&rows(Some(&status), NOON, 0)),
-            ["# Remote 2", "c19e0a4", "a03b9f2"]
+            ["# Remote", "c19e0a4", "a03b9f2"]
         );
     }
 
@@ -404,7 +394,7 @@ mod tests {
         let status = repo(Some(commits));
         assert_eq!(
             rows(Some(&status), NOON, 0).last(),
-            Some(&CommitRow::More("Showing the newest 4 commits".into()))
+            Some(&CommitRow::More("Showing 4 commits".into()))
         );
     }
 
@@ -453,6 +443,14 @@ mod tests {
             NOT_A_REPOSITORY_LABEL
         );
         assert_eq!(empty(Some(&repo(None))), NO_COMMITS_LABEL);
+        let WireGitStatus::Repository(mut failed) = repo(None) else {
+            unreachable!()
+        };
+        failed.commits_unavailable = Some("fatal: bad object HEAD".into());
+        assert_eq!(
+            empty(Some(&WireGitStatus::Repository(failed))),
+            "Failed to load commit history: fatal: bad object HEAD"
+        );
         assert_eq!(
             body(Some(&repo(Some(fixture_commits(NOON))))),
             CommitsBody::Commits
