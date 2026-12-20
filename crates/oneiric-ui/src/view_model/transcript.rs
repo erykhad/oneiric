@@ -899,7 +899,7 @@ pub const STDERR_LABEL: &str = "Last lines claude wrote to stderr";
 
 /// The local day `ms` falls on, counted from the Unix epoch, local time
 /// being `offset_ms` ahead of UTC.
-fn local_day(ms: u64, offset_ms: i64) -> i64 {
+pub(crate) fn local_day(ms: u64, offset_ms: i64) -> i64 {
     let local = i64::try_from(ms)
         .unwrap_or(i64::MAX)
         .saturating_add(offset_ms);

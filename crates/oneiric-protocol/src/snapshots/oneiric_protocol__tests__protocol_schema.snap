@@ -1312,6 +1312,33 @@ expression: json_schema()
           }
         ]
       },
+      "WireBranchCommits": {
+        "description": "The commits on a thread's branch that are not on its base (ADR 0018).",
+        "properties": {
+          "base": {
+            "description": "What they are compared with: the default branch (`main`), or on it\nthe upstream (`origin/main`), so the list is what is not pushed.",
+            "type": "string"
+          },
+          "commits": {
+            "description": "Newest first; at most 200.",
+            "items": {
+              "$ref": "#/$defs/WireCommit"
+            },
+            "type": "array"
+          },
+          "omitted": {
+            "description": "How many more there are than `commits` lists; left out when none.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "base",
+          "commits"
+        ],
+        "type": "object"
+      },
       "WireChangeKind": {
         "description": "How a file differs from the last commit.",
         "oneOf": [
@@ -1381,6 +1408,101 @@ expression: json_schema()
           "kind"
         ],
         "type": "object"
+      },
+      "WireCommit": {
+        "description": "One commit on a thread's branch.",
+        "properties": {
+          "added": {
+            "description": "Lines it adds against its first parent (a binary file counts none).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "author": {
+            "$ref": "#/$defs/WireCommitAuthor"
+          },
+          "committed_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "removed": {
+            "description": "Lines it removes against its first parent.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sha": {
+            "description": "Its full hash.",
+            "type": "string"
+          },
+          "short_sha": {
+            "description": "Its hash as git abbreviates it.",
+            "type": "string"
+          },
+          "subject": {
+            "description": "Its first line.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sha",
+          "short_sha",
+          "subject",
+          "author",
+          "committed_at_ms",
+          "added",
+          "removed"
+        ],
+        "type": "object"
+      },
+      "WireCommitAuthor": {
+        "description": "Who made a commit, as the daemon tells it (ADR 0018).",
+        "oneOf": [
+          {
+            "description": "The user: its author is the repository's `user.email`.",
+            "properties": {
+              "kind": {
+                "const": "you",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Claude: a `Co-Authored-By` trailer names Claude (as Claude Code\nsigns its commits), or Claude is its author.",
+            "properties": {
+              "kind": {
+                "const": "claude",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Someone else, by name.",
+            "properties": {
+              "kind": {
+                "const": "other",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "WireEntry": {
         "description": "One thing a turn shows.",
@@ -2217,6 +2339,17 @@ expression: json_schema()
               "string",
               "null"
             ]
+          },
+          "commits": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireBranchCommits"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The commits on the branch that are not on its base (ADR 0018); left\nout when there is no base to compare with (no default branch known,\nor on it with no upstream) or no commit yet."
           },
           "default_branch": {
             "description": "The repository's default branch (`origin/HEAD`'s, else `main` or\n`master`), if known: committing on it in the project's own folder\nis worth a second thought.",

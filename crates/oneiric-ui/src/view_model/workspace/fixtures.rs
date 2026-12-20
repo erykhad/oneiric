@@ -1462,7 +1462,58 @@ impl WorkspaceModel {
         }
         Some(model)
     }
+
+    /// The History tab in each of [`HISTORY_FIXTURES`]' states: the
+    /// thread's commits over two days, a branch with none yet, and a list
+    /// long enough to scroll, past the daemon's cap.
+    pub fn fixture_history(name: &str) -> Option<Self> {
+        use oneiric_protocol::git::{WireCommit, WireCommitAuthor, WireGitStatus};
+
+        use super::RightTab;
+        use crate::view_model::changes::fixture_status;
+        use crate::view_model::commits::fixture_commits;
+        if !HISTORY_FIXTURES.contains(&name) {
+            return None;
+        }
+        let mut model = Self::fixture_conversation("conversation-tools")?;
+        let now = model.now_ms();
+        let WireGitStatus::Repository(mut repo) = fixture_status() else {
+            return None;
+        };
+        let mut commits = fixture_commits(now);
+        match name {
+            "history-empty" => commits.commits.clear(),
+            "history-many" => {
+                commits.commits = (0..200_u64)
+                    .map(|n| WireCommit {
+                        sha: format!("{n:07x}{}", "0".repeat(33)),
+                        short_sha: format!("{n:07x}"),
+                        subject: format!("Regenerate module {n:03}"),
+                        author: if n % 4 == 0 {
+                            WireCommitAuthor::You
+                        } else {
+                            WireCommitAuthor::Claude
+                        },
+                        committed_at_ms: now.saturating_sub(n * 3 * 3_600_000),
+                        added: u32::try_from(n % 40 + 1).unwrap_or(0),
+                        removed: u32::try_from(n % 7).unwrap_or(0),
+                    })
+                    .collect();
+                commits.omitted = 42;
+            }
+            _ => {}
+        }
+        repo.commits = Some(commits);
+        model
+            .changes_mut()
+            .set(ThreadId::new(4), WireGitStatus::Repository(repo));
+        model.select_right_tab(RightTab::History);
+        Some(model)
+    }
 }
+
+/// The History tab's states the gallery renders.
+pub const HISTORY_FIXTURES: [&str; 3] = ["history-commits", "history-empty", "history-many"];
 
 /// The Changes tab's states the gallery renders: files changed, a clean
 /// worktree behind its upstream, a folder in no repository, a list

@@ -1,8 +1,9 @@
 //! Git, through the user's own `git` binary (ADR 0014): making a thread's
 //! worktree and copying into it the untracked files its repository's
 //! `.worktreeinclude` names, removing it and its branch again, reading a
-//! folder's status (ADR 0015), and reading what a commit of a working
-//! folder would hold, to describe it (ADR 0016); and what the git button
+//! folder's status (ADR 0015) and the commits on its branch (ADR 0018),
+//! and reading what a commit of a working folder would hold, to describe
+//! it (ADR 0016); and what the git button
 //! runs: committing every change, pushing and pulling (ADR 0017).
 //!
 //! The CLI, not a library: it is what the user's other tools run, it reads
@@ -19,9 +20,11 @@ use std::path::{Path, PathBuf};
 use oneiric_process::{ResolveError, Spawn};
 
 mod actions;
+mod commits;
 mod status;
 
 pub use actions::{Commit, Pushed};
+pub use commits::{Author, BranchCommit, BranchCommits, MAX_COMMITS};
 pub use status::{ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Status, Upstream};
 
 /// The file at a repository's root that names, in `.gitignore` syntax, the

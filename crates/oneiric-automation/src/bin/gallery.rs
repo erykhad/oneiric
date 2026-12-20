@@ -31,7 +31,8 @@
 //!             conversation-always-allowed, conversation-jump,
 //!             subagents-list, subagent-open, subagent-running, subagents-empty,
 //!             changes-list, changes-clean, changes-not-a-repository, changes-many,
-//!             changes-git-running, changes-git-failed
+//!             changes-git-running, changes-git-failed,
+//!             history-commits, history-empty, history-many
 //! ```
 //!
 //! The `conversation-*` components are the selected thread's conversation
@@ -41,7 +42,8 @@
 //! `subagent-*` components are its subagents pane, as boards 22 to 24
 //! draw it (`WorkspaceModel::fixture_subagents`); the `changes-*` ones its
 //! review pane's Changes tab over a git status
-//! (`WorkspaceModel::fixture_changes`).
+//! (`WorkspaceModel::fixture_changes`); the `history-*` ones its History
+//! tab over the thread's commits (`WorkspaceModel::fixture_history`).
 //!
 //! `tokens` is the theme's token sheet (`oneiric_ui::theme::preview`);
 //! `usage-meter` is the status bar's usage meter in every state, each
@@ -104,7 +106,8 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           conversation-always-edit, conversation-always-allowed, conversation-jump, \
                           subagents-list, subagent-open, subagent-running, subagents-empty, \
                           changes-list, changes-clean, changes-not-a-repository, changes-many, \
-                          changes-git-running, changes-git-failed";
+                          changes-git-running, changes-git-failed, \
+                          history-commits, history-empty, history-many";
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;
@@ -551,6 +554,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
         _ => WorkspaceModel::fixture_conversation(component)
             .or_else(|| WorkspaceModel::fixture_subagents(component))
             .or_else(|| WorkspaceModel::fixture_changes(component))
+            .or_else(|| WorkspaceModel::fixture_history(component))
             .map(|model| (model, WorkspaceModel::fixture_typed(component))),
     }
 }

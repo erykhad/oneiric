@@ -1533,6 +1533,7 @@ mod tests {
                 omitted: 0,
                 default_branch: None,
                 has_remote: false,
+                commits: None,
             }),
         };
         let json = r#"{"type":"git_status","thread_id":3,"status":{"state":"repository","branch":"oneiric/thread-3","upstream":{"name":"origin/main","ahead":2,"behind":0},"files":[{"path":"src/new.rs","kind":"untracked","added":12,"removed":0},{"path":"logo.png","from":"old.png","kind":"renamed"}]}}"#;
@@ -1545,6 +1546,41 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ClientMessage::RefreshGitStatus).unwrap(),
             r#"{"type":"refresh_git_status"}"#
+        );
+    }
+
+    #[test]
+    fn branch_commits_say_who_made_each_and_leave_out_what_is_empty() {
+        use git::{WireBranchCommits, WireCommit, WireCommitAuthor};
+        let commits = WireBranchCommits {
+            base: "main".into(),
+            commits: vec![
+                WireCommit {
+                    sha: "e7f0c21aa".into(),
+                    short_sha: "e7f0c21".into(),
+                    subject: "Remove unused import".into(),
+                    author: WireCommitAuthor::Claude,
+                    committed_at_ms: 5,
+                    added: 0,
+                    removed: 1,
+                },
+                WireCommit {
+                    sha: "8d2b771bb".into(),
+                    short_sha: "8d2b771".into(),
+                    subject: "Wire limiter".into(),
+                    author: WireCommitAuthor::Other { name: "Ada".into() },
+                    committed_at_ms: 4,
+                    added: 6,
+                    removed: 2,
+                },
+            ],
+            omitted: 0,
+        };
+        let json = r#"{"base":"main","commits":[{"sha":"e7f0c21aa","short_sha":"e7f0c21","subject":"Remove unused import","author":{"kind":"claude"},"committed_at_ms":5,"added":0,"removed":1},{"sha":"8d2b771bb","short_sha":"8d2b771","subject":"Wire limiter","author":{"kind":"other","name":"Ada"},"committed_at_ms":4,"added":6,"removed":2}]}"#;
+        assert_eq!(serde_json::to_string(&commits).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<WireBranchCommits>(json).unwrap(),
+            commits
         );
     }
 }

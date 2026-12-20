@@ -48,6 +48,7 @@ use self::submissions::{Pending, Submissions};
 use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
 use super::cards::PendingAsk;
 use super::changes::ChangesModel;
+use super::commits;
 use super::subagents::SubagentsModel;
 use super::transcript::{Actions, Row as TranscriptRow, TranscriptModel};
 use super::usage::UsageMeter;
@@ -59,7 +60,9 @@ pub const MESSAGE_PLACEHOLDER: &str = "Message";
 mod approvals;
 mod fixtures;
 mod git;
-pub use self::fixtures::{CHANGES_FIXTURES, CONVERSATION_FIXTURES, SUBAGENTS_FIXTURES};
+pub use self::fixtures::{
+    CHANGES_FIXTURES, CONVERSATION_FIXTURES, HISTORY_FIXTURES, SUBAGENTS_FIXTURES,
+};
 mod queue;
 mod sidebar;
 mod status;
@@ -444,6 +447,9 @@ pub struct WorkspaceModel {
     /// The time the sidebar's ages are worked out at, in milliseconds since
     /// the Unix epoch, as the view last said ([`Self::set_now`]).
     now_ms: u64,
+    /// How far local time is ahead of UTC, in milliseconds, as the view
+    /// last said ([`Self::set_utc_offset`]).
+    utc_offset_ms: i64,
     /// The conversation of the thread the daemon is asked to follow.
     transcript: TranscriptModel,
     /// That thread's subagents and background commands.
@@ -484,6 +490,7 @@ impl Default for WorkspaceModel {
             usage: None,
             auto_resume_setting: None,
             now_ms: 0,
+            utc_offset_ms: 0,
             transcript: TranscriptModel::default(),
             subagents: SubagentsModel::default(),
             changes: ChangesModel::default(),
@@ -552,6 +559,17 @@ impl WorkspaceModel {
 
     pub fn changes_mut(&mut self) -> &mut ChangesModel {
         &mut self.changes
+    }
+
+    /// What the History tab shows: the commits on the selected thread's
+    /// branch that are not on its base (ADR 0018), or why there are none.
+    pub fn commits_body(&self) -> commits::CommitsBody {
+        commits::body(self.changes.status())
+    }
+
+    /// The History tab's rows, by local day, ages as of [`Self::now_ms`].
+    pub fn commit_rows(&self) -> Vec<commits::CommitRow> {
+        commits::rows(self.changes.status(), self.now_ms, self.utc_offset_ms)
     }
 
     /// The selected thread's subagents and background commands.
@@ -879,6 +897,7 @@ impl WorkspaceModel {
     /// the time zone, so the conversation's day dividers fall at local
     /// midnight.
     pub fn set_utc_offset(&mut self, offset_ms: i64) {
+        self.utc_offset_ms = offset_ms;
         self.transcript.set_utc_offset(offset_ms);
     }
 
@@ -3578,6 +3597,27 @@ mod tests {
             ..thread
         };
         assert!(!other.shows_rename_key() && !other.shows_delete_key());
+    }
+
+    /// The History tab lists the shown thread's commits under their days.
+    #[test]
+    fn the_history_tab_lists_the_threads_commits_by_day() {
+        use crate::view_model::commits::{CommitRow, CommitsBody};
+        let model = WorkspaceModel::fixture_history("history-commits").unwrap();
+        assert_eq!(model.right_tab(), RightTab::History);
+        assert_eq!(model.commits_body(), CommitsBody::Commits);
+        let commits = |model: &WorkspaceModel| {
+            model
+                .commit_rows()
+                .into_iter()
+                .filter_map(|row| match row {
+                    CommitRow::Commit(line) => Some(line.who),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(commits(&model), ["Claude", "you", "you", "ada lovelace"]);
+        assert!(matches!(model.commit_rows()[0], CommitRow::Day(_)));
     }
 
     /// The right pane starts on Changes and keeps the tab picked.

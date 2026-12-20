@@ -51,6 +51,54 @@ pub struct WireRepoStatus {
     /// Whether there is a remote to push to. Left out while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_remote: bool,
+    /// The commits on the branch that are not on its base (ADR 0018); left
+    /// out when there is no base to compare with (no default branch known,
+    /// or on it with no upstream) or no commit yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commits: Option<WireBranchCommits>,
+}
+
+/// The commits on a thread's branch that are not on its base (ADR 0018).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireBranchCommits {
+    /// What they are compared with: the default branch (`main`), or on it
+    /// the upstream (`origin/main`), so the list is what is not pushed.
+    pub base: String,
+    /// Newest first; at most 200.
+    pub commits: Vec<WireCommit>,
+    /// How many more there are than `commits` lists; left out when none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted: u32,
+}
+
+/// One commit on a thread's branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireCommit {
+    /// Its full hash.
+    pub sha: String,
+    /// Its hash as git abbreviates it.
+    pub short_sha: String,
+    /// Its first line.
+    pub subject: String,
+    pub author: WireCommitAuthor,
+    pub committed_at_ms: u64,
+    /// Lines it adds against its first parent (a binary file counts none).
+    pub added: u32,
+    /// Lines it removes against its first parent.
+    pub removed: u32,
+}
+
+/// Who made a commit, as the daemon tells it (ADR 0018).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireCommitAuthor {
+    /// The user: its author is the repository's `user.email`.
+    You,
+    /// Claude: a `Co-Authored-By` trailer names Claude (as Claude Code
+    /// signs its commits), or Claude is its author.
+    Claude,
+    /// Someone else, by name.
+    Other { name: String },
 }
 
 /// What the git button runs in a thread's working folder (ADR 0017).
