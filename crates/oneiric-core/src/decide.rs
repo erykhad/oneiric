@@ -5,8 +5,9 @@
 
 use crate::{
     AlwaysAllow, ApprovalDecision, ApprovalOutcome, ApprovalRequest, Command, CurrentTurn, Effect,
-    Event, GitAction, GitRun, PermissionMode, ProjectId, ProjectRoot, QueuedMessage, RequestKind,
-    State, Thread, ThreadId, Timestamp, TurnOutcome, WorkingFolder, Worktree, WorktreeState,
+    Event, GitAction, GitRun, GitStep, PermissionMode, ProjectId, ProjectRoot, QueuedMessage,
+    RequestKind, State, Thread, ThreadId, Timestamp, TurnOutcome, WorkingFolder, Worktree,
+    WorktreeState,
 };
 
 /// How long after a usage limit's reset a turn that was waiting for it
@@ -383,12 +384,19 @@ pub fn decide(
         ),
         Command::RecordGitStep { thread_id, step } => {
             let thread = existing_thread(state, *thread_id)?;
-            Ok(unless(!git_running(thread), || Event::GitStepDone {
+            let mut events = unless(!git_running(thread), || Event::GitStepDone {
                 thread_id: *thread_id,
                 turn: thread.turns,
                 step: step.clone(),
-            })
-            .into())
+            });
+            // With its worktree gone the thread runs nothing more, so what
+            // it had queued could never be sent.
+            if !events.is_empty() && *step == GitStep::WorktreeRemoved && !thread.queue.is_empty() {
+                events.push(Event::QueueCleared {
+                    thread_id: *thread_id,
+                });
+            }
+            Ok(events.into())
         }
         Command::EndGitAction { thread_id, failure } => {
             end_git_action(state, *thread_id, failure.as_deref(), ctx)
@@ -4897,8 +4905,8 @@ mod tests {
     }
 
     /// Once its worktree is removed the thread has nowhere to run: it takes
-    /// no message and no git action, and what was queued stays; deleting
-    /// it later still deletes its branch.
+    /// no message and no git action, and what was queued is cleared, since
+    /// it could never be sent; deleting it later still deletes its branch.
     #[test]
     fn a_removed_worktree_leaves_the_thread_nowhere_to_run() {
         let path = abs("state/worktrees/app/thread-2");
@@ -4910,7 +4918,23 @@ mod tests {
             commits: 1,
         };
         let state = applied(state, &git_step(2, merged), 8);
+        assert_eq!(
+            decide(&state, &git_step(2, GitStep::WorktreeRemoved), ctx(9))
+                .unwrap()
+                .events,
+            [
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(2),
+                    turn: 1,
+                    step: GitStep::WorktreeRemoved,
+                },
+                Event::QueueCleared {
+                    thread_id: ThreadId::new(2)
+                },
+            ]
+        );
         let state = applied(state, &git_step(2, GitStep::WorktreeRemoved), 9);
+        assert!(state.threads[&ThreadId::new(2)].queue.is_empty());
         assert_eq!(
             state.threads[&ThreadId::new(2)].worktree,
             Some(Worktree {
@@ -4925,19 +4949,11 @@ mod tests {
                 turn: 1,
                 failure: None,
             }],
-            "the queued message is not sent"
+            "nothing is left to send"
         );
         let state = applied(state, &end_git(2, None), 10);
         assert_eq!(
             decide(&state, &send(2, "more"), ctx(11)),
-            Err(DecideError::WorktreeRemoved(ThreadId::new(2)))
-        );
-        let send_now = Command::SendQueuedMessageNow {
-            thread_id: ThreadId::new(2),
-            message_id: 1,
-        };
-        assert_eq!(
-            decide(&state, &send_now, ctx(11)),
             Err(DecideError::WorktreeRemoved(ThreadId::new(2)))
         );
         assert_eq!(

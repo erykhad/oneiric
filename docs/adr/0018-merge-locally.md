@@ -68,7 +68,8 @@ merge cannot happen by switching the worktree to the default branch.
   thread's provider process first (`Effect::EndRun`, asked with the
   action), as it holds the folder open. The worktree's state becomes
   `Removed { path }`: the thread takes no message (`WorktreeRemoved`),
-  messages queued meanwhile stay unsent, it has no git button, and its
+  messages queued meanwhile are cleared (`QueueCleared`, with the
+  step), since they could never be sent, it has no git button, and its
   composer says "<branch> · merged, worktree removed". Deleting the
   thread later still deletes the branch.
 - **In a dialog, not the panel.** The board draws it in a right-hand
