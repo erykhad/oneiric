@@ -19,6 +19,7 @@ use oneiric_server::test_support::{
     ClaudeStatus, FakeStatus, FakeUsage, FoundBy, PlanUsage, Program, SignIn, TestDaemon, Version,
     VersionStatus,
 };
+use oneiric_ui::view_model::changes::DiffRequest;
 use oneiric_ui::view_model::settings::SettingWrite;
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -141,6 +142,50 @@ async fn commands_reach_the_daemon_and_its_replies_come_back() {
             ),
         ]
     );
+}
+
+/// A file's diff comes back under the thread and path it was asked for,
+/// as the diff or as why there is none.
+#[tokio::test]
+async fn a_diff_asked_for_comes_back_under_its_thread_and_path() {
+    let daemon = TestDaemon::start().await;
+    let mut connection = connection::start(daemon.url()).unwrap();
+    loop {
+        if let Update::Connected { .. } = next(&mut connection.updates).await {
+            break;
+        }
+    }
+    connection
+        .commands
+        .send(SubmissionId(1), create("No project"))
+        .unwrap();
+    loop {
+        if let Update::Outcome(_, outcome) = next(&mut connection.updates).await {
+            assert_eq!(outcome, CommandOutcome::Created(ThreadId::new(1)));
+            break;
+        }
+    }
+
+    connection.commands.read_file_diff(DiffRequest {
+        thread_id: ThreadId::new(1),
+        path: "README.md".into(),
+        from: None,
+    });
+    loop {
+        if let Update::FileDiff {
+            thread_id,
+            path,
+            diff,
+        } = next(&mut connection.updates).await
+        {
+            assert_eq!((thread_id, path.as_str()), (ThreadId::new(1), "README.md"));
+            assert!(
+                matches!(&diff, Err(reason) if reason.contains("no project")),
+                "{diff:?}"
+            );
+            break;
+        }
+    }
 }
 
 /// A daemon that welcomes one client, reads one command and then drops the

@@ -87,6 +87,8 @@ pub enum Reply {
     /// The commit message drafted for a `draft_commit_message`: its first
     /// line and its body (empty if it has none). Nothing was committed.
     CommitMessageDraft { subject: String, body: String },
+    /// The diff read for a `read_file_diff`. Nothing changed.
+    FileDiff(Box<oneiric_protocol::git::WireFileDiff>),
 }
 
 /// What arrives on a connection.
@@ -227,6 +229,27 @@ impl<K> Client<K> {
         self.request(key, |request_id| ClientMessage::DraftCommitMessage {
             request_id,
             thread_id,
+        })
+        .await
+    }
+
+    /// Ask for the diff against the last commit of the file at `path` in
+    /// thread `thread_id`'s working folder (`from`: where the status says
+    /// it was renamed from). Its reply arrives as [`Incoming::Reply`] with
+    /// `key`: [`Reply::FileDiff`], or why there is none
+    /// ([`Reply::Rejected`], [`Reply::Failed`]).
+    pub async fn read_file_diff(
+        &mut self,
+        thread_id: ThreadId,
+        path: String,
+        from: Option<String>,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::ReadFileDiff {
+            request_id,
+            thread_id,
+            path,
+            from,
         })
         .await
     }
@@ -379,6 +402,10 @@ impl<K> Client<K> {
                     body: body.clone(),
                 },
             ),
+            ServerMessage::FileDiff {
+                request_id,
+                ref diff,
+            } => (request_id, Reply::FileDiff(Box::new(diff.clone()))),
             other => return Incoming::Message(other),
         };
         match self.awaiting.iter().position(|(id, _)| *id == request_id) {

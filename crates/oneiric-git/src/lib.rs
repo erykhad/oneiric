@@ -2,8 +2,9 @@
 //! worktree and copying into it the untracked files its repository's
 //! `.worktreeinclude` names, removing it and its branch again, reading a
 //! folder's status (ADR 0015), and reading what a commit of a working
-//! folder would hold, to describe it (ADR 0016); and what the git button
-//! runs: committing every change, pushing and pulling (ADR 0017).
+//! folder would hold, to describe it (ADR 0016); what the git button
+//! runs: committing every change, pushing and pulling (ADR 0017); and one
+//! changed file's diff, parsed into hunks and lines (ADR 0018).
 //!
 //! The CLI, not a library: it is what the user's other tools run, it reads
 //! their configuration and hooks, and it refuses to clobber uncommitted
@@ -19,9 +20,14 @@ use std::path::{Path, PathBuf};
 use oneiric_process::{ResolveError, Spawn};
 
 mod actions;
+mod diff;
 mod status;
 
 pub use actions::{Commit, Pushed};
+pub use diff::{
+    DiffContent, DiffKind, DiffLine, FileDiff, Hunk, LineKind, MAX_DIFF_BYTES, MAX_DIFF_LINES,
+    MAX_LINE_BYTES, is_repo_relative,
+};
 pub use status::{ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Status, Upstream};
 
 /// The file at a repository's root that names, in `.gitignore` syntax, the

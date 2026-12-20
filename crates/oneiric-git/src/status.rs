@@ -193,7 +193,7 @@ impl Git {
     }
 
     /// The root of the repository `dir` is in.
-    fn root(&self, dir: &Path) -> Result<std::path::PathBuf, GitError> {
+    pub(crate) fn root(&self, dir: &Path) -> Result<std::path::PathBuf, GitError> {
         let out = self.run(dir, ["rev-parse", "--show-toplevel"])?;
         Ok(String::from_utf8_lossy(&out).trim().into())
     }

@@ -1394,7 +1394,7 @@ impl WorkspaceModel {
             WireGitStatus, WireGitStep,
         };
 
-        use crate::view_model::changes::fixture_status;
+        use crate::view_model::changes::{fixture_diff, fixture_status};
         if !CHANGES_FIXTURES.contains(&name) {
             return None;
         }
@@ -1435,6 +1435,29 @@ impl WorkspaceModel {
             _ => fixture_status(),
         };
         model.changes_mut().set(thread_id, status);
+        if name == "changes-diff" {
+            // As the GitReviewChanges board: a file open with three added
+            // lines selected, a binary one open, and one still read.
+            let changes = model.changes_mut();
+            let export = "src/server/routes/export.ts";
+            changes.toggle_file(export);
+            changes.diff_read(thread_id, export, Ok(fixture_diff()));
+            changes.click_line(export, 4, false);
+            changes.click_line(export, 6, true);
+            let logo = "assets/logo.png";
+            changes.toggle_file(logo);
+            changes.diff_read(
+                thread_id,
+                logo,
+                Ok(oneiric_protocol::git::WireFileDiff {
+                    path: logo.into(),
+                    from: None,
+                    kind: WireChangeKind::Deleted,
+                    content: oneiric_protocol::git::WireDiffContent::Binary,
+                }),
+            );
+            changes.toggle_file("src/server/routes/export.test.ts");
+        }
         let run = match name {
             "changes-git-running" => Some(WireGitRun {
                 action: WireGitAction::CommitAndPush,
@@ -1466,14 +1489,16 @@ impl WorkspaceModel {
 
 /// The Changes tab's states the gallery renders: files changed, a clean
 /// worktree behind its upstream, a folder in no repository, a list
-/// long enough to scroll, and the git button running and after a failure.
-pub const CHANGES_FIXTURES: [&str; 6] = [
+/// long enough to scroll, the git button running and after a failure, and
+/// files open with their diffs and lines selected.
+pub const CHANGES_FIXTURES: [&str; 7] = [
     "changes-list",
     "changes-clean",
     "changes-not-a-repository",
     "changes-many",
     "changes-git-running",
     "changes-git-failed",
+    "changes-diff",
 ];
 
 /// The subagents pane's states the gallery renders: its list, a finished

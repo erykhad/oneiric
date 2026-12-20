@@ -23,7 +23,8 @@
 //! conversation, then each change. One that asks for a commit message for
 //! a thread gets it (or why there is none) when the user's `claude` has
 //! drafted it ([`oneiric_provider_claude::CommitDrafter`], ADR 0016), while
-//! everything else keeps arriving. The connection only translates frames; [`wire`] maps
+//! everything else keeps arriving; one that asks for a changed file's diff
+//! gets it the same way ([`file_diff`], ADR 0018). The connection only translates frames; [`wire`] maps
 //! domain types to wire types.
 //!
 //! Effects run on [`DaemonExecutor`]: a thread's worktree through the
@@ -58,6 +59,7 @@ use tokio::task::JoinSet;
 
 mod claude;
 mod commit;
+mod file_diff;
 mod git_actions;
 mod git_status;
 #[cfg(feature = "test-support")]
@@ -289,12 +291,14 @@ struct Connection {
     /// Reading the followed thread's git status.
     git: GitReads,
     drafter: std::sync::Arc<dyn CommitDrafter>,
-    /// Commit messages being drafted for this client, each ending in its
-    /// reply; dropped (and their `claude` killed) with the connection.
-    drafts: JoinSet<ServerMessage>,
-    /// The request each draft in `drafts` answers, so one whose task
-    /// panicked still gets a reply.
-    draft_requests: std::collections::HashMap<tokio::task::Id, u64>,
+    /// Queries answered for this client off the connection's loop
+    /// (commit messages being drafted, files' diffs being read), each
+    /// ending in its reply; dropped (and a draft's `claude` killed) with
+    /// the connection.
+    queries: JoinSet<ServerMessage>,
+    /// The request each task in `queries` answers and what it does, so
+    /// one whose task panicked still gets a reply saying so.
+    query_requests: std::collections::HashMap<tokio::task::Id, (u64, &'static str)>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -365,8 +369,8 @@ impl Connection {
             subagent: None,
             git: GitReads::new(),
             drafter: shared.claude.drafter,
-            drafts: JoinSet::new(),
-            draft_requests: std::collections::HashMap::new(),
+            queries: JoinSet::new(),
+            query_requests: std::collections::HashMap::new(),
             shutdown: shared.shutdown,
         }
     }
@@ -426,8 +430,8 @@ impl Connection {
                 change = subagent_changed(&mut self.subagent) => {
                     self.subagent_changed(change).await?;
                 }
-                Some(done) = self.drafts.join_next_with_id(), if !self.drafts.is_empty() => {
-                    self.drafted(done).await?;
+                Some(done) = self.queries.join_next_with_id(), if !self.queries.is_empty() => {
+                    self.answered(done).await?;
                 }
                 change = stream.next() => {
                     match change.map_err(ConnectionError::Engine)? {
@@ -595,10 +599,29 @@ impl Connection {
                     .await
                     .map_err(ConnectionError::Engine)?;
                 let drafter = self.drafter.clone();
-                let task = self.drafts.spawn(async move {
+                let task = self.queries.spawn(async move {
                     commit::reply(request_id, commit::draft(drafter.as_ref(), folder).await)
                 });
-                self.draft_requests.insert(task.id(), request_id);
+                self.query_requests
+                    .insert(task.id(), (request_id, "drafting the commit message"));
+                Ok(())
+            }
+            Ok(ClientMessage::ReadFileDiff {
+                request_id,
+                thread_id,
+                path,
+                from,
+            }) => {
+                let folder = self
+                    .engine
+                    .working_folder(wire::thread_from_wire(thread_id))
+                    .await
+                    .map_err(ConnectionError::Engine)?;
+                let task = self.queries.spawn(async move {
+                    file_diff::reply(request_id, file_diff::read(folder, path, from).await)
+                });
+                self.query_requests
+                    .insert(task.id(), (request_id, "reading the diff"));
                 Ok(())
             }
             Ok(ClientMessage::Hello { .. }) => {
@@ -616,25 +639,25 @@ impl Connection {
         }
     }
 
-    /// Send a finished draft's reply, or, if its task panicked, say it
+    /// Send a finished query's reply, or, if its task panicked, say it
     /// failed.
-    async fn drafted(
+    async fn answered(
         &mut self,
         done: Result<(tokio::task::Id, ServerMessage), tokio::task::JoinError>,
     ) -> Result<(), ConnectionError> {
         let (id, reply) = match done {
             Ok((id, reply)) => (id, Some(reply)),
             Err(err) => {
-                tracing::error!(%err, "drafting a commit message did not finish");
+                tracing::error!(%err, "a query did not finish");
                 (err.id(), None)
             }
         };
-        let Some(request_id) = self.draft_requests.remove(&id) else {
+        let Some((request_id, doing)) = self.query_requests.remove(&id) else {
             return Ok(());
         };
         let reply = reply.unwrap_or_else(|| ServerMessage::Failed {
             request_id,
-            reason: "drafting the commit message did not finish".into(),
+            reason: format!("{doing} did not finish"),
         });
         self.send(&reply).await
     }

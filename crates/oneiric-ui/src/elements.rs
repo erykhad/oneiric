@@ -230,6 +230,12 @@ pub mod selector {
         format!("change-file-{index}")
     }
 
+    /// A line of an open file's diff in the Changes tab, by its index in
+    /// the list.
+    pub fn diff_line(index: usize) -> String {
+        format!("diff-line-{index}")
+    }
+
     /// A task's row in the subagents pane, by its id.
     pub fn subagent(task_id: &str) -> String {
         format!("subagent-{task_id}")

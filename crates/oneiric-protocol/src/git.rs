@@ -156,3 +156,79 @@ pub enum WireChangeKind {
 fn is_zero(value: &u32) -> bool {
     *value == 0
 }
+
+/// One changed file's diff against the last commit, in answer to
+/// `read_file_diff` (ADR 0018): its hunks, each line with its old and new
+/// numbers, as the daemon read and parsed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireFileDiff {
+    /// Relative to the repository's root, with `/`.
+    pub path: String,
+    /// Where it was renamed from, when git found the rename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// How it differs, as the diff says: `modified`, `added`, `deleted`,
+    /// `renamed` or `untracked` (read from disk, every line added).
+    pub kind: WireChangeKind,
+    pub content: WireDiffContent,
+}
+
+/// What a file's diff shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireDiffContent {
+    /// Its changed lines, in hunks; none when nothing differs any more (or
+    /// only the file's mode does).
+    Text {
+        hunks: Vec<WireHunk>,
+        /// The diff was cut (at 10,000 lines or 1 MiB of text) and lines
+        /// after the last one sent are left out. Left out while false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+    },
+    /// Git calls it binary: there are no lines to show.
+    Binary,
+}
+
+/// A run of changed lines with the unchanged lines around them, as
+/// `@@ -old_start,old_lines +new_start,new_lines @@ section` heads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireHunk {
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    /// What git puts after the second `@@` (the enclosing function, if it
+    /// found one); left out when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub section: String,
+    pub lines: Vec<WireDiffLine>,
+}
+
+/// One line of a hunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireDiffLine {
+    pub kind: WireLineKind,
+    /// Its number in the last commit's file; left out for an added line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old: Option<u32>,
+    /// Its number in the file as it is now; left out for a removed line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new: Option<u32>,
+    /// The line without its line ending; one over 2,000 bytes is cut and
+    /// ends in `…`.
+    pub text: String,
+    /// It is the file's last line and has no line ending. Left out while
+    /// false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_newline: bool,
+}
+
+/// Whether a diff's line was kept, added or removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireLineKind {
+    Context,
+    Added,
+    Removed,
+}

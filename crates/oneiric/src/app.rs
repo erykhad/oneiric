@@ -366,6 +366,13 @@ impl AppView {
             Update::GitStatus { thread_id, status } => self
                 .workspace
                 .update(cx, |view, cx| view.git_status(thread_id, status, cx)),
+            Update::FileDiff {
+                thread_id,
+                path,
+                diff,
+            } => self
+                .workspace
+                .update(cx, |view, cx| view.file_diff(thread_id, &path, diff, cx)),
             Update::TaskChanged {
                 thread_id,
                 seq,
@@ -428,6 +435,7 @@ impl AppView {
                 self.commands.read_transcript(*thread_id, *before);
             }
             WorkspaceEvent::RefreshGitStatus => self.commands.refresh_git_status(),
+            WorkspaceEvent::ReadFileDiff(request) => self.commands.read_file_diff(request.clone()),
         }
     }
 

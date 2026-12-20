@@ -108,6 +108,12 @@
   differs from the last commit (modified, added, deleted, renamed,
   untracked, conflicted) with its line counts. Observed by the daemon and
   sent to the client following the thread, never logged (ADR 0015).
+- **File diff**: one changed file's lines against the last commit, in
+  hunks, each line with its old and new number (`read_file_diff`, ADR
+  0018). A query the daemon answers by running and parsing `git diff`
+  (or reading an untracked file); capped, never logged.
+- **Hunk**: a run of changed lines with the unchanged lines around them,
+  headed `@@ -old_start,old_lines +new_start,new_lines @@`.
 - **`.worktreeinclude`**: a file at a repository's root naming, in
   `.gitignore` syntax, the untracked files a new worktree gets a copy of.
 - **Commit message draft**: a subject and body a small model writes,

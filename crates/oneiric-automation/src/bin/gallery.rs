@@ -31,7 +31,7 @@
 //!             conversation-always-allowed, conversation-jump,
 //!             subagents-list, subagent-open, subagent-running, subagents-empty,
 //!             changes-list, changes-clean, changes-not-a-repository, changes-many,
-//!             changes-git-running, changes-git-failed
+//!             changes-git-running, changes-git-failed, changes-diff
 //! ```
 //!
 //! The `conversation-*` components are the selected thread's conversation
@@ -104,7 +104,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           conversation-always-edit, conversation-always-allowed, conversation-jump, \
                           subagents-list, subagent-open, subagent-running, subagents-empty, \
                           changes-list, changes-clean, changes-not-a-repository, changes-many, \
-                          changes-git-running, changes-git-failed";
+                          changes-git-running, changes-git-failed, changes-diff";
 
 /// A stateless preview function (`preview` in a component's module).
 type PreviewFn = fn(&mut Window, &mut App) -> AnyElement;

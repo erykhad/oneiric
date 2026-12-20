@@ -70,7 +70,9 @@
 //! ([`ServerMessage::TaskChanged`]), and the git status of its working
 //! folder ([`ServerMessage::GitStatus`]), again after each turn ends, when
 //! its worktree becomes ready, and when the client sends
-//! [`ClientMessage::RefreshGitStatus`]. A client that sends
+//! [`ClientMessage::RefreshGitStatus`]. One changed file's diff comes
+//! with [`ClientMessage::ReadFileDiff`] ([`ServerMessage::FileDiff`]). A
+//! client that sends
 //! [`ClientMessage::WatchSubagent`] gets that task's subagent's
 //! conversation ([`ServerMessage::SubagentTranscript`]), then each change
 //! to it ([`ServerMessage::SubagentChanged`]), until it watches another or
@@ -192,6 +194,21 @@ pub enum ClientMessage {
     DraftCommitMessage {
         request_id: u64,
         thread_id: ThreadId,
+    },
+    /// Read the diff against the last commit of the file at `path`
+    /// (relative to the repository's root, as `git_status` lists it) in
+    /// thread `thread_id`'s working folder: its hunks and lines, or the
+    /// file itself, every line added, for an untracked one. `from` is
+    /// where the status says it was renamed from, so the diff shows the
+    /// rename. Nothing changes. The reply is `file_diff`, `rejected` (no
+    /// such thread, a thread in no project, a path outside the
+    /// repository) or `failed` (git could not read it, in `reason`).
+    ReadFileDiff {
+        request_id: u64,
+        thread_id: ThreadId,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
 }
 
@@ -358,6 +375,12 @@ pub enum ServerMessage {
         request_id: u64,
         subject: String,
         body: String,
+    },
+    /// A file's diff, for a `read_file_diff`, as git shows it now. It is
+    /// read when asked for and never sent again on its own.
+    FileDiff {
+        request_id: u64,
+        diff: git::WireFileDiff,
     },
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },
@@ -1545,6 +1568,62 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ClientMessage::RefreshGitStatus).unwrap(),
             r#"{"type":"refresh_git_status"}"#
+        );
+    }
+
+    #[test]
+    fn a_file_diff_is_asked_for_by_path_and_leaves_out_what_is_empty() {
+        use git::{
+            WireChangeKind, WireDiffContent, WireDiffLine, WireFileDiff, WireHunk, WireLineKind,
+        };
+        let ask = ClientMessage::ReadFileDiff {
+            request_id: 4,
+            thread_id: ThreadId::new(3),
+            path: "src/a.rs".into(),
+            from: None,
+        };
+        let json = r#"{"type":"read_file_diff","request_id":4,"thread_id":3,"path":"src/a.rs"}"#;
+        assert_eq!(serde_json::to_string(&ask).unwrap(), json);
+        assert_eq!(serde_json::from_str::<ClientMessage>(json).unwrap(), ask);
+        let line = |kind, old, new, text: &str| WireDiffLine {
+            kind,
+            old,
+            new,
+            text: text.into(),
+            no_newline: false,
+        };
+        let diff = ServerMessage::FileDiff {
+            request_id: 4,
+            diff: WireFileDiff {
+                path: "src/a.rs".into(),
+                from: None,
+                kind: WireChangeKind::Modified,
+                content: WireDiffContent::Text {
+                    hunks: vec![WireHunk {
+                        old_start: 1,
+                        old_lines: 2,
+                        new_start: 1,
+                        new_lines: 2,
+                        section: String::new(),
+                        lines: vec![
+                            line(WireLineKind::Context, Some(1), Some(1), "a"),
+                            line(WireLineKind::Removed, Some(2), None, "b"),
+                            WireDiffLine {
+                                no_newline: true,
+                                ..line(WireLineKind::Added, None, Some(2), "c")
+                            },
+                        ],
+                    }],
+                    truncated: false,
+                },
+            },
+        };
+        let json = r#"{"type":"file_diff","request_id":4,"diff":{"path":"src/a.rs","kind":"modified","content":{"type":"text","hunks":[{"old_start":1,"old_lines":2,"new_start":1,"new_lines":2,"lines":[{"kind":"context","old":1,"new":1,"text":"a"},{"kind":"removed","old":2,"text":"b"},{"kind":"added","new":2,"text":"c","no_newline":true}]}]}}}"#;
+        assert_eq!(serde_json::to_string(&diff).unwrap(), json);
+        assert_eq!(serde_json::from_str::<ServerMessage>(json).unwrap(), diff);
+        assert_eq!(
+            serde_json::to_string(&WireDiffContent::Binary).unwrap(),
+            r#"{"type":"binary"}"#
         );
     }
 }

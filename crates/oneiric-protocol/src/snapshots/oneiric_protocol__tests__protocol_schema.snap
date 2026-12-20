@@ -893,6 +893,39 @@ expression: json_schema()
           "thread_id"
         ],
         "type": "object"
+      },
+      {
+        "description": "Read the diff against the last commit of the file at `path`\n(relative to the repository's root, as `git_status` lists it) in\nthread `thread_id`'s working folder: its hunks and lines, or the\nfile itself, every line added, for an untracked one. `from` is\nwhere the status says it was renamed from, so the diff shows the\nrename. Nothing changes. The reply is `file_diff`, `rejected` (no\nsuch thread, a thread in no project, a path outside the\nrepository) or `failed` (git could not read it, in `reason`).",
+        "properties": {
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "read_file_diff",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "thread_id",
+          "path"
+        ],
+        "type": "object"
       }
     ],
     "title": "ClientMessage"
@@ -1382,6 +1415,87 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireDiffContent": {
+        "description": "What a file's diff shows.",
+        "oneOf": [
+          {
+            "description": "Its changed lines, in hunks; none when nothing differs any more (or\nonly the file's mode does).",
+            "properties": {
+              "hunks": {
+                "items": {
+                  "$ref": "#/$defs/WireHunk"
+                },
+                "type": "array"
+              },
+              "truncated": {
+                "description": "The diff was cut (at 10,000 lines or 1 MiB of text) and lines\nafter the last one sent are left out. Left out while false.",
+                "type": "boolean"
+              },
+              "type": {
+                "const": "text",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "hunks"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Git calls it binary: there are no lines to show.",
+            "properties": {
+              "type": {
+                "const": "binary",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireDiffLine": {
+        "description": "One line of a hunk.",
+        "properties": {
+          "kind": {
+            "$ref": "#/$defs/WireLineKind"
+          },
+          "new": {
+            "description": "Its number in the file as it is now; left out for a removed line.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "no_newline": {
+            "description": "It is the file's last line and has no line ending. Left out while\nfalse.",
+            "type": "boolean"
+          },
+          "old": {
+            "description": "Its number in the last commit's file; left out for an added line.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "The line without its line ending; one over 2,000 bytes is cut and\nends in `…`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "text"
+        ],
+        "type": "object"
+      },
       "WireEntry": {
         "description": "One thing a turn shows.",
         "oneOf": [
@@ -1625,6 +1739,35 @@ expression: json_schema()
           "added",
           "lines_removed",
           "lines_added"
+        ],
+        "type": "object"
+      },
+      "WireFileDiff": {
+        "description": "One changed file's diff against the last commit, in answer to\n`read_file_diff` (ADR 0018): its hunks, each line with its old and new\nnumbers, as the daemon read and parsed it.",
+        "properties": {
+          "content": {
+            "$ref": "#/$defs/WireDiffContent"
+          },
+          "from": {
+            "description": "Where it was renamed from, when git found the rename.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/$defs/WireChangeKind",
+            "description": "How it differs, as the diff says: `modified`, `added`, `deleted`,\n`renamed` or `untracked` (read from disk, every line added)."
+          },
+          "path": {
+            "description": "Relative to the repository's root, with `/`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "kind",
+          "content"
         ],
         "type": "object"
       },
@@ -1892,6 +2035,58 @@ expression: json_schema()
             "type": "object"
           }
         ]
+      },
+      "WireHunk": {
+        "description": "A run of changed lines with the unchanged lines around them, as\n`@@ -old_start,old_lines +new_start,new_lines @@ section` heads it.",
+        "properties": {
+          "lines": {
+            "items": {
+              "$ref": "#/$defs/WireDiffLine"
+            },
+            "type": "array"
+          },
+          "new_lines": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "new_start": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "old_lines": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "old_start": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "section": {
+            "description": "What git puts after the second `@@` (the enclosing function, if it\nfound one); left out when empty.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "old_start",
+          "old_lines",
+          "new_start",
+          "new_lines",
+          "lines"
+        ],
+        "type": "object"
+      },
+      "WireLineKind": {
+        "description": "Whether a diff's line was kept, added or removed.",
+        "enum": [
+          "context",
+          "added",
+          "removed"
+        ],
+        "type": "string"
       },
       "WireMachine": {
         "description": "The machine a daemon runs on and the user it runs as. Not an account:\nit names the daemon, for people.",
@@ -4032,6 +4227,29 @@ expression: json_schema()
           "request_id",
           "subject",
           "body"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "A file's diff, for a `read_file_diff`, as git shows it now. It is\nread when asked for and never sent again on its own.",
+        "properties": {
+          "diff": {
+            "$ref": "#/$defs/WireFileDiff"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "file_diff",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "diff"
         ],
         "type": "object"
       },

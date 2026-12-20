@@ -140,6 +140,9 @@ pub enum WorkspaceEvent {
     /// for the commit message editor. It arrives through
     /// [`WorkspaceView::commit_draft`].
     DraftCommitMessage { thread_id: ThreadId },
+    /// Ask the daemon for the diff of a changed file of a thread, opened
+    /// in the Changes tab. It arrives through [`WorkspaceView::file_diff`].
+    ReadFileDiff(crate::view_model::changes::DiffRequest),
 }
 
 actions!(
@@ -720,7 +723,22 @@ impl WorkspaceView {
         status: oneiric_protocol::git::WireGitStatus,
         cx: &mut Context<Self>,
     ) {
-        self.model.changes_mut().set(thread_id, status);
+        for request in self.model.changes_mut().set(thread_id, status) {
+            cx.emit(WorkspaceEvent::ReadFileDiff(request));
+        }
+        cx.notify();
+    }
+
+    /// The daemon answered for a changed file's diff: the diff, or why
+    /// there is none.
+    pub fn file_diff(
+        &mut self,
+        thread_id: ThreadId,
+        path: &str,
+        diff: Result<oneiric_protocol::git::WireFileDiff, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.changes_mut().diff_read(thread_id, path, diff);
         cx.notify();
     }
 

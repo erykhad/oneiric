@@ -28,7 +28,7 @@
 use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
-use oneiric_protocol::git::WireGitStatus;
+use oneiric_protocol::git::{WireFileDiff, WireGitStatus};
 use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{SettingStatus, Settings};
 use oneiric_protocol::transcript::{
@@ -38,6 +38,7 @@ use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
     ProjectId, ServerMessage, ThreadId, WireCommand, WireMachine, WireProject, WireThread,
 };
+use oneiric_ui::view_model::changes::DiffRequest;
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingWrite};
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -133,6 +134,13 @@ pub enum Update {
         thread_id: ThreadId,
         status: WireGitStatus,
     },
+    /// The diff of a thread's changed file, asked for with
+    /// [`CommandSender::read_file_diff`], or why there is none.
+    FileDiff {
+        thread_id: ThreadId,
+        path: String,
+        diff: Result<WireFileDiff, String>,
+    },
     /// The event at `seq` changed a task of the followed thread.
     TaskChanged {
         thread_id: ThreadId,
@@ -178,16 +186,20 @@ enum Submission {
     },
     /// Ask for a commit message drafted for this thread's changes.
     DraftCommitMessage(ThreadId),
+    /// Ask for a changed file's diff.
+    ReadFileDiff(DiffRequest),
 }
 
 /// Whose request a reply answers: the workspace and the settings window
 /// number their submissions each on their own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Origin {
     Command(SubmissionId),
     Setting(SubmissionId),
     /// A commit message drafted for this thread.
     Draft(ThreadId),
+    /// The diff of this thread's file at this path.
+    Diff(ThreadId, String),
 }
 
 impl Submission {
@@ -197,6 +209,9 @@ impl Submission {
             Submission::Command(id, _) => Some(Origin::Command(*id)),
             Submission::Setting(id, _) => Some(Origin::Setting(*id)),
             Submission::DraftCommitMessage(thread_id) => Some(Origin::Draft(*thread_id)),
+            Submission::ReadFileDiff(request) => {
+                Some(Origin::Diff(request.thread_id, request.path.clone()))
+            }
             Submission::CheckProviders
             | Submission::RefreshGitStatus
             | Submission::Follow(_)
@@ -216,6 +231,11 @@ impl Origin {
                 thread_id,
                 draft: Err(problem(&outcome)),
             },
+            Origin::Diff(thread_id, path) => Update::FileDiff {
+                thread_id,
+                path,
+                diff: Err(problem(&outcome)),
+            },
         }
     }
 
@@ -228,6 +248,11 @@ impl Origin {
                     draft: Ok((subject, body)),
                 }
             }
+            (Origin::Diff(thread_id, path), Reply::FileDiff(diff)) => Update::FileDiff {
+                thread_id,
+                path,
+                diff: Ok(*diff),
+            },
             (origin, reply) => origin.outcome(outcome(reply)),
         }
     }
@@ -286,6 +311,12 @@ impl CommandSender {
     /// as [`Update::CommitDraft`], or why there is none.
     pub fn draft_commit_message(&self, thread_id: ThreadId) {
         let _ = self.submit(Submission::DraftCommitMessage(thread_id));
+    }
+
+    /// Ask for a changed file's diff; it arrives as [`Update::FileDiff`],
+    /// or why there is none (also while not connected).
+    pub fn read_file_diff(&self, request: DiffRequest) {
+        let _ = self.submit(Submission::ReadFileDiff(request));
     }
 
     fn submit(&self, submission: Submission) -> Result<(), String> {
@@ -546,6 +577,12 @@ async fn serve(
                             .draft_commit_message(thread_id, Origin::Draft(thread_id))
                             .await
                     }
+                    Submission::ReadFileDiff(request) => {
+                        let origin = Origin::Diff(request.thread_id, request.path.clone());
+                        client
+                            .read_file_diff(request.thread_id, request.path, request.from, origin)
+                            .await
+                    }
                     Submission::Command(id, command) => {
                         client.send_command(command, Origin::Command(id)).await
                     }
@@ -614,9 +651,9 @@ fn outcome(reply: Reply) -> CommandOutcome {
         // Only a settings write gets this, and the settings as the file now
         // is arrived before it.
         Reply::Conflict => CommandOutcome::Rejected(SETTINGS_CHANGED.to_owned()),
-        // Only a draft request gets this, and it is read as a draft
-        // ([`Origin::reply`]) before it gets here.
-        Reply::CommitMessageDraft { .. } => CommandOutcome::Accepted,
+        // Only a draft or diff request gets these, and they are read as
+        // such ([`Origin::reply`]) before they get here.
+        Reply::CommitMessageDraft { .. } | Reply::FileDiff(_) => CommandOutcome::Accepted,
     }
 }
 
