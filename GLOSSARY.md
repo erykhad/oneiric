@@ -96,13 +96,20 @@
   one provider session at a time; it is not the thread.
 - **Working folder**: the folder a thread's provider runs in: its project's
   root, its own worktree, or the user's home folder for a thread in no project.
-- **Worktree (thread's)**: a git worktree of a thread's project on a
-  branch of its own (`oneiric/thread-<id>`), made by the daemon outside
-  the repository when the thread asks for one (ADR 0014). Being made,
+- **Worktree (thread's)**: a git worktree of a thread's project, made by
+  the daemon outside the repository when the thread asks for one (ADR
+  0014), on a branch of its own (`oneiric/thread-<id>`, or named after an
+  issue) or on an existing branch it checks out (ADR 0019). Being made,
   ready (its working folder from then on) or failed. Opt-in per thread;
   the project remembers its last thread's choice. Deleting the thread
-  removes it and its branch, uncommitted changes included; archiving
-  keeps it.
+  removes it, uncommitted changes included, and the branch if the thread
+  made it; archiving keeps it.
+- **Start point**: what a thread's worktree starts from (ADR 0019): the
+  current commit, the default branch's latest (fetched from `origin`), an
+  existing branch, an open pull request's head, or an issue.
+- **Seed (thread's)**: what goes before the first message the user sends
+  a thread: the issue its worktree started from, read through `gh`
+  (ADR 0019).
 - **Git status (thread's)**: what git says of a thread's working folder
   now: its branch, how far it is from its upstream, and each file that
   differs from the last commit (modified, added, deleted, renamed,

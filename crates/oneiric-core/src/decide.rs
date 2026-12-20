@@ -80,6 +80,8 @@ pub enum DecideError {
     GitActionRunning(ThreadId),
     #[error("{0} is archived; unarchive it to run git in it")]
     Archived(ThreadId),
+    #[error("the branch to check out must be named")]
+    EmptyBranch,
 }
 
 /// What a command commits: its events, and the effects to run once they
@@ -150,11 +152,18 @@ pub fn decide(
             }]
             .into())
         }
-        Command::CreateThreadInWorktree { title, project_id } => {
+        Command::CreateThreadInWorktree {
+            title,
+            project_id,
+            start,
+        } => {
             let project = open_project(state, *project_id)?;
             let title = validated_title(title)?;
             let thread_id = ctx.next_thread_id;
-            let branch = crate::thread_branch(thread_id);
+            let branch = start.branch(thread_id);
+            if branch.is_empty() {
+                return Err(DecideError::EmptyBranch);
+            }
             Ok(Decision {
                 events: vec![
                     Event::ThreadCreated {
@@ -166,18 +175,22 @@ pub fn decide(
                     Event::WorktreeRequested {
                         thread_id,
                         branch: branch.clone(),
+                        start: start.clone(),
                     },
                 ],
                 effects: vec![Effect::CreateWorktree {
                     thread_id,
                     repo: project.root.clone(),
                     branch,
+                    start: start.clone(),
                 }],
             })
         }
-        Command::RecordWorktree { thread_id, path } => {
-            record_worktree(state, *thread_id, path, ctx)
-        }
+        Command::RecordWorktree {
+            thread_id,
+            path,
+            seed,
+        } => record_worktree(state, *thread_id, path, seed.as_deref(), ctx),
         Command::FailWorktree { thread_id, message } => {
             let thread = existing_thread(state, *thread_id)?;
             Ok(unless(!creating(thread), || Event::WorktreeFailed {
@@ -969,12 +982,15 @@ fn open_project(state: &State, project_id: ProjectId) -> Result<&crate::Project,
 
 /// `thread_id`'s worktree is ready at `path`: record it, and send the
 /// first queued message there, unless the queue is paused or the thread is
-/// hidden. A report for a worktree not being made (twice, or after it
-/// failed) changes nothing.
+/// hidden. What the worktree drafted for the first message, `seed` (an
+/// issue), goes before that message in its turn, or else is kept as the
+/// thread's seed, to go before the first message the user sends. A report for a worktree not being made (twice, or after
+/// it failed) changes nothing.
 fn record_worktree(
     state: &State,
     thread_id: ThreadId,
     path: &str,
+    seed: Option<&str>,
     ctx: DecideContext,
 ) -> Result<Decision, DecideError> {
     let thread = existing_thread(state, thread_id)?;
@@ -986,19 +1002,27 @@ fn record_worktree(
         path: path.to_owned(),
     }]);
     let next = thread.queue.first().filter(|_| !thread.queue_paused);
-    if let Some(message) = next.filter(|_| thread.turn.is_none() && !hidden(state, thread)) {
-        decision.events.push(Event::QueuedMessageSent {
-            thread_id,
-            message_id: message.id,
-        });
-        let started = start_turn_in(
-            thread,
-            &message.text,
-            WorkingFolder::Worktree(path.to_owned()),
-            ctx,
-        );
-        decision.events.extend(started.events);
-        decision.effects.extend(started.effects);
+    match next.filter(|_| thread.turn.is_none() && !hidden(state, thread)) {
+        Some(message) => {
+            decision.events.push(Event::QueuedMessageSent {
+                thread_id,
+                message_id: message.id,
+            });
+            let text = match seed {
+                Some(seed) => format!("{seed}\n\n{}", message.text),
+                None => message.text.clone(),
+            };
+            let started =
+                start_turn_in(thread, &text, WorkingFolder::Worktree(path.to_owned()), ctx);
+            decision.events.extend(started.events);
+            decision.effects.extend(started.effects);
+        }
+        None => decision
+            .events
+            .extend(seed.map(|text| Event::FirstMessageSeeded {
+                thread_id,
+                text: text.to_owned(),
+            })),
     }
     Ok(decision)
 }
@@ -1010,7 +1034,8 @@ fn start_turn(state: &State, thread: &Thread, text: &str, ctx: DecideContext) ->
     start_turn_in(thread, text, working_folder(state, thread), ctx)
 }
 
-/// [`start_turn`] in `folder`.
+/// [`start_turn`] in `folder`. The thread's first turn carries its seed
+/// (the issue it started from) before `text` (ADR 0019).
 fn start_turn_in(
     thread: &Thread,
     text: &str,
@@ -1019,6 +1044,14 @@ fn start_turn_in(
 ) -> Decision {
     let thread_id = thread.id;
     let turn = thread.turns + 1;
+    let seeded;
+    let text = match thread.seed.as_deref().filter(|_| thread.turns == 0) {
+        Some(seed) => {
+            seeded = format!("{seed}\n\n{text}");
+            seeded.as_str()
+        }
+        None => text,
+    };
     Decision {
         events: vec![Event::TurnStarted {
             thread_id,
@@ -1224,7 +1257,10 @@ fn remove_worktree(state: &State, thread: &Thread) -> Option<Effect> {
         thread_id: thread.id,
         repo: project.root.clone(),
         path,
-        branch: worktree.branch.clone(),
+        branch: worktree
+            .start
+            .makes_branch()
+            .then(|| worktree.branch.clone()),
     })
 }
 
@@ -1382,7 +1418,7 @@ fn non_empty(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::root::abs;
-    use crate::{Entry, GitRunState, GitStep, Subject, TranscriptItem, fold_turns};
+    use crate::{Entry, GitRunState, GitStep, StartFrom, Subject, TranscriptItem, fold_turns};
 
     /// What `decide` commits for `command`: its events. None of the
     /// commands these tests send asks for an effect.
@@ -4073,9 +4109,14 @@ mod tests {
     }
 
     fn in_worktree(project: u64) -> Command {
+        starting_from(project, StartFrom::CurrentCommit)
+    }
+
+    fn starting_from(project: u64, start: StartFrom) -> Command {
         Command::CreateThreadInWorktree {
             title: "t".into(),
             project_id: ProjectId::new(project),
+            start,
         }
     }
 
@@ -4083,6 +4124,7 @@ mod tests {
         Command::RecordWorktree {
             thread_id: ThreadId::new(thread),
             path: path.into(),
+            seed: None,
         }
     }
 
@@ -4113,12 +4155,14 @@ mod tests {
                     Event::WorktreeRequested {
                         thread_id: ThreadId::new(2),
                         branch: "oneiric/thread-2".into(),
+                        start: StartFrom::CurrentCommit,
                     },
                 ],
                 effects: vec![Effect::CreateWorktree {
                     thread_id: ThreadId::new(2),
                     repo: ProjectRoot::from_stored(abs("work/app")),
                     branch: "oneiric/thread-2".into(),
+                    start: StartFrom::CurrentCommit,
                 }],
             }
         );
@@ -4127,6 +4171,7 @@ mod tests {
             state.threads[&ThreadId::new(2)].worktree,
             Some(Worktree {
                 branch: "oneiric/thread-2".into(),
+                start: StartFrom::CurrentCommit,
                 state: WorktreeState::Creating,
             })
         );
@@ -4292,6 +4337,7 @@ mod tests {
             state.threads[&ThreadId::new(2)].worktree,
             Some(Worktree {
                 branch: "oneiric/thread-2".into(),
+                start: StartFrom::CurrentCommit,
                 state: WorktreeState::Failed {
                     message: "fatal: not a git repository".into(),
                 },
@@ -4309,6 +4355,7 @@ mod tests {
             thread_id: ThreadId::new(2),
             repo: ProjectRoot::from_stored(abs("work/app")),
             branch: "oneiric/thread-2".into(),
+            start: StartFrom::CurrentCommit,
         };
         let state = applied(thread_in_new_worktree(), &effect.interrupted(), 3);
         assert!(matches!(
@@ -4416,7 +4463,7 @@ mod tests {
             thread_id: ThreadId::new(thread),
             repo: ProjectRoot::from_stored(abs("work/app")),
             path: path.map(str::to_owned),
-            branch: format!("oneiric/thread-{thread}"),
+            branch: Some(format!("oneiric/thread-{thread}")),
         }
     }
 
@@ -4807,6 +4854,198 @@ mod tests {
                 steps: vec![committed()],
                 state: GitRunState::Succeeded,
             }))
+        );
+    }
+
+    /// Starting from the default branch, an issue, a pull request or a
+    /// branch: the worktree's branch is named for it, and what it started
+    /// from is recorded and goes to the executor (ADR 0019).
+    #[test]
+    fn a_worktree_starts_from_what_the_user_picked() {
+        let state = after(&[create_project(&abs("work/app"))]);
+        let issue = StartFrom::Issue {
+            number: 418,
+            title: "CSV export breaks on emoji".into(),
+            seed: true,
+        };
+        let pull = StartFrom::PullRequest {
+            number: 131,
+            branch: "eng-412-rate-limit".into(),
+        };
+        let branch = StartFrom::Branch {
+            name: "feature/x".into(),
+        };
+        for (start, named) in [
+            (StartFrom::DefaultBranch, "oneiric/thread-2"),
+            (issue, "418-csv-export-breaks-on-emoji"),
+            (pull, "eng-412-rate-limit"),
+            (branch, "feature/x"),
+        ] {
+            let decision = decide(&state, &starting_from(1, start.clone()), ctx(2)).unwrap();
+            assert_eq!(
+                decision.events[1],
+                Event::WorktreeRequested {
+                    thread_id: ThreadId::new(2),
+                    branch: named.into(),
+                    start: start.clone(),
+                }
+            );
+            assert_eq!(
+                decision.effects,
+                [Effect::CreateWorktree {
+                    thread_id: ThreadId::new(2),
+                    repo: ProjectRoot::from_stored(abs("work/app")),
+                    branch: named.into(),
+                    start: start.clone(),
+                }]
+            );
+            let state = applied(state.clone(), &starting_from(1, start.clone()), 2);
+            let worktree = state.threads[&ThreadId::new(2)].worktree.clone().unwrap();
+            assert_eq!((worktree.branch.as_str(), worktree.start), (named, start));
+        }
+    }
+
+    #[test]
+    fn a_branch_to_check_out_must_be_named() {
+        let state = after(&[create_project(&abs("work/app"))]);
+        for start in [
+            StartFrom::Branch { name: " ".into() },
+            StartFrom::PullRequest {
+                number: 3,
+                branch: String::new(),
+            },
+        ] {
+            assert_eq!(
+                decide(&state, &starting_from(1, start), ctx(2)),
+                Err(DecideError::EmptyBranch)
+            );
+        }
+    }
+
+    /// A branch the thread checked out was there before it: deleting the
+    /// thread removes its worktree and leaves the branch.
+    #[test]
+    fn deleting_a_thread_keeps_a_branch_it_checked_out() {
+        let pull = StartFrom::PullRequest {
+            number: 131,
+            branch: "eng-412-rate-limit".into(),
+        };
+        let state = applied(
+            after(&[create_project(&abs("work/app"))]),
+            &starting_from(1, pull),
+            2,
+        );
+        let path = abs("state/worktrees/app/thread-2");
+        let ready = applied(state, &record_worktree(2, &path), 3);
+        assert_eq!(
+            decide(&ready, &delete_thread(2), ctx(4)).unwrap().effects,
+            [Effect::RemoveWorktree {
+                thread_id: ThreadId::new(2),
+                repo: ProjectRoot::from_stored(abs("work/app")),
+                path: Some(path),
+                branch: None,
+            }]
+        );
+    }
+
+    fn issue_thread() -> State {
+        let issue = StartFrom::Issue {
+            number: 418,
+            title: "CSV export breaks on emoji".into(),
+            seed: true,
+        };
+        applied(
+            after(&[create_project(&abs("work/app"))]),
+            &starting_from(1, issue),
+            2,
+        )
+    }
+
+    fn record_seeded(path: &str, seed: &str) -> Command {
+        Command::RecordWorktree {
+            thread_id: ThreadId::new(2),
+            path: path.into(),
+            seed: Some(seed.into()),
+        }
+    }
+
+    /// The issue the worktree fetched is the thread's first message,
+    /// drafted for the user, until a turn starts.
+    #[test]
+    fn an_issue_seeds_the_first_message_until_a_turn_starts() {
+        let path = abs("wt/app/thread-2");
+        let recorded = record_seeded(&path, "Issue #418");
+        assert_eq!(
+            events_of(&issue_thread(), &recorded, ctx(3)),
+            Ok(vec![
+                Event::WorktreeCreated {
+                    thread_id: ThreadId::new(2),
+                    path,
+                },
+                Event::FirstMessageSeeded {
+                    thread_id: ThreadId::new(2),
+                    text: "Issue #418".into(),
+                },
+            ])
+        );
+        let state = applied(issue_thread(), &recorded, 3);
+        assert_eq!(
+            state.threads[&ThreadId::new(2)].seed.as_deref(),
+            Some("Issue #418")
+        );
+        // The user's first message goes after it, in the same turn.
+        let decision = decide(&state, &send(2, "fix it"), ctx_at(4)).unwrap();
+        assert!(
+            matches!(&decision.effects[..], [Effect::RunTurn { text, .. }] if text == "Issue #418\n\nfix it"),
+            "{decision:?}"
+        );
+        let state = applied(state, &send(2, "fix it"), 4);
+        assert_eq!(state.threads[&ThreadId::new(2)].seed, None);
+        // Later messages go as they are.
+        let state = applied(
+            state,
+            &Command::EndTurn {
+                thread_id: ThreadId::new(2),
+                turn: 1,
+                outcome: TurnOutcome::Completed,
+                reply: None,
+                usage: None,
+            },
+            5,
+        );
+        let decision = decide(&state, &send(2, "more"), ctx_at(6)).unwrap();
+        assert!(
+            matches!(&decision.effects[..], [Effect::RunTurn { text, .. }] if text == "more"),
+            "{decision:?}"
+        );
+    }
+
+    /// A message the user queued while the worktree was made is its first
+    /// turn: the issue goes in it, before what they wrote.
+    #[test]
+    fn a_message_queued_before_the_worktree_goes_after_the_issue() {
+        let state = applied(issue_thread(), &send(2, "fix it"), 3);
+        let path = abs("wt/app/thread-2");
+        let decision = decide(&state, &record_seeded(&path, "Issue #418"), ctx_at(9)).unwrap();
+        assert!(
+            !decision
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::FirstMessageSeeded { .. })),
+            "{decision:?}"
+        );
+        assert!(
+            decision.events.contains(&Event::TurnStarted {
+                thread_id: ThreadId::new(2),
+                turn: 1,
+                text: Some("Issue #418\n\nfix it".into()),
+                started_at: Timestamp::from_millis(9),
+            }),
+            "{decision:?}"
+        );
+        assert!(
+            matches!(&decision.effects[..], [Effect::RunTurn { text, .. }] if text == "Issue #418\n\nfix it"),
+            "{decision:?}"
         );
     }
 }

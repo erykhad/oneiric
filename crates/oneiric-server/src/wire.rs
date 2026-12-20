@@ -7,8 +7,8 @@
 
 use oneiric_core::{
     AlwaysAllow, Answer, ApprovalDecision, Command, Event, GitAction, GitRun, GitRunState, GitStep,
-    PermissionMode, Project, ProjectId, RequestKind, Thread, ThreadId, ThreadStatus, Worktree,
-    WorktreeState,
+    PermissionMode, Project, ProjectId, RequestKind, StartFrom, Thread, ThreadId, ThreadStatus,
+    Worktree, WorktreeState,
 };
 use oneiric_engine::{Change, CommittedEvent};
 use oneiric_protocol::git::{WireGitAction, WireGitRun, WireGitRunState, WireGitStep};
@@ -16,6 +16,7 @@ use oneiric_protocol::providers::{
     WireFoundBy, WireMissing, WireModel, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
 };
 use oneiric_protocol::settings::{SettingOverride, SettingStatus};
+use oneiric_protocol::start::WireStartFrom;
 use oneiric_protocol::usage::{WireProvider, WireUsage, WireUsageStatus, WireUsageWindow};
 use oneiric_protocol::{
     self as protocol, ServerMessage, WireAlwaysAllow, WireAnswer, WireApproval,
@@ -42,12 +43,15 @@ pub(crate) fn command(command: WireCommand) -> Command {
             title,
             project_id: project_id.map(project_id_from_wire),
         },
-        WireCommand::CreateThreadInWorktree { title, project_id } => {
-            Command::CreateThreadInWorktree {
-                title,
-                project_id: project_id_from_wire(project_id),
-            }
-        }
+        WireCommand::CreateThreadInWorktree {
+            title,
+            project_id,
+            start,
+        } => Command::CreateThreadInWorktree {
+            title,
+            project_id: project_id_from_wire(project_id),
+            start: start.map_or(StartFrom::CurrentCommit, start_from_wire),
+        },
         WireCommand::RenameThread { thread_id, title } => Command::RenameThread {
             thread_id: thread_id_from_wire(thread_id),
             title,
@@ -144,7 +148,7 @@ pub(crate) fn command(command: WireCommand) -> Command {
 // The core's ids and the protocol's carry the same number. Both types are
 // foreign here, so these are functions, not `From` impls.
 
-fn project_id_from_wire(id: protocol::ProjectId) -> ProjectId {
+pub(crate) fn project_id_from_wire(id: protocol::ProjectId) -> ProjectId {
     ProjectId::new(id.get())
 }
 
@@ -226,6 +230,7 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
         permission_mode: thread.permission_mode.map(wire_permission_mode),
         worktree: thread.worktree.as_ref().map(|w| Box::new(worktree(w))),
         git: thread.git.as_ref().map(|run| Box::new(git_run(run))),
+        seed: thread.seed.clone(),
     }
 }
 
@@ -273,6 +278,25 @@ pub(crate) fn git_run(run: &GitRun) -> WireGitRun {
             GitRunState::Failed { message } => WireGitRunState::Failed {
                 message: message.clone(),
             },
+        },
+    }
+}
+
+/// What a worktree starts from, as a client asked for it.
+fn start_from_wire(start: WireStartFrom) -> StartFrom {
+    match start {
+        WireStartFrom::CurrentCommit => StartFrom::CurrentCommit,
+        WireStartFrom::DefaultBranch => StartFrom::DefaultBranch,
+        WireStartFrom::Branch { name } => StartFrom::Branch { name },
+        WireStartFrom::PullRequest { number, branch } => StartFrom::PullRequest { number, branch },
+        WireStartFrom::Issue {
+            number,
+            title,
+            seed,
+        } => StartFrom::Issue {
+            number,
+            title,
+            seed,
         },
     }
 }
@@ -672,6 +696,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         };
         assert_eq!(
             change(&Change::ThreadUpserted {
@@ -695,6 +720,7 @@ mod tests {
                     permission_mode: None,
                     worktree: None,
                     git: None,
+                    seed: None,
                 },
             }
         );
@@ -727,6 +753,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         };
         assert_eq!(
             thread(&waiting).status,

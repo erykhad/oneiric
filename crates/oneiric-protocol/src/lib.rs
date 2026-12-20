@@ -95,6 +95,11 @@
 //! and at once when one sends [`ClientMessage::RefreshPullRequests`] or
 //! [`ClientMessage::CheckProviders`].
 //!
+//! A client starting a thread in its own worktree can ask what it may
+//! start from with [`ClientMessage::FindStartPoints`]: the project's
+//! branches, or its open pull requests or issues on GitHub, searched as
+//! the user types ([`ServerMessage::StartPoints`]).
+//!
 //! Changes are additive within a [`PROTOCOL_VERSION`]; anything else bumps it.
 //! Version 1 is unreleased and may still change incompatibly.
 //! The JSON Schema from [`json_schema`] is the contract for non-Rust clients
@@ -107,6 +112,7 @@ pub mod git;
 pub mod github;
 pub mod providers;
 pub mod settings;
+pub mod start;
 pub mod transcript;
 pub mod usage;
 
@@ -212,6 +218,21 @@ pub enum ClientMessage {
     DraftCommitMessage {
         request_id: u64,
         thread_id: ThreadId,
+    },
+    /// List what a thread in project `project_id` can start its worktree
+    /// from (ADR 0019): its branches, or its open pull requests or issues
+    /// on GitHub (through the user's `gh`), whose names or titles match
+    /// `query` (all, when empty), at most 20. The reply is
+    /// `start_points`, `rejected` (no such project) or `failed` (git or
+    /// `gh` could not list them: not a repository, not on GitHub, not
+    /// signed in, …, in `reason`). Each reply answers its own request; a
+    /// client typing a search keeps only the latest's.
+    FindStartPoints {
+        request_id: u64,
+        project_id: ProjectId,
+        kind: start::WireStartKind,
+        #[serde(default)]
+        query: String,
     },
 }
 
@@ -383,6 +404,15 @@ pub enum ServerMessage {
         subject: String,
         body: String,
     },
+    /// What a `find_start_points` found, best match first. `base` is
+    /// where a new branch starts (`origin/main`), when the project knows
+    /// `origin`'s default branch without asking it.
+    StartPoints {
+        request_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+        points: Vec<start::WireStartPoint>,
+    },
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },
 }
@@ -409,12 +439,15 @@ pub enum WireCommand {
         project_id: Option<ProjectId>,
     },
     /// Start a thread in the project `project_id` that works in a git
-    /// worktree of its own, on a new branch, outside the project's folder.
+    /// worktree of its own, outside the project's folder, starting from
+    /// `start` (left out: the folder's current commit, on a new branch).
     /// The thread's row shows the worktree being made, then ready or
     /// failed; messages sent before it is ready wait in the queue.
     CreateThreadInWorktree {
         title: String,
         project_id: ProjectId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<start::WireStartFrom>,
     },
     RenameThread {
         thread_id: ThreadId,
@@ -766,12 +799,17 @@ pub struct WireThread {
     // Boxed, as `worktree`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<Box<git::WireGitRun>>,
+    /// What goes before the first message the user sends it, in its
+    /// first turn: the issue its worktree started from (ADR 0019). Left
+    /// out once that turn has started, or if it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
 }
 
 /// A thread's own git worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireWorktree {
-    /// The branch it was made on.
+    /// The branch it works on.
     pub branch: String,
     pub status: WireWorktreeStatus,
 }
@@ -943,6 +981,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         };
         let running = thread(WireThreadStatus::Running);
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"}}"#;
@@ -1005,6 +1044,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"needs_approval"},"approvals":[{"request_id":"r1","tool":"Bash","subject":"cargo test","requested_at_ms":5}]}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
@@ -1099,6 +1139,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"},"queue":[{"message_id":1,"text":"a","sending":true},{"message_id":2,"text":"b"}],"queue_paused":true}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
@@ -1165,6 +1206,75 @@ mod tests {
         assert_eq!(serde_json::from_str::<ServerMessage>(json).unwrap(), draft);
     }
 
+    /// A worktree without `start` starts from the current commit, as
+    /// before ADR 0019; with it, from what the user picked.
+    #[test]
+    fn create_thread_in_worktree_wire_format() {
+        let old = r#"{"type":"create_thread_in_worktree","title":"t","project_id":1}"#;
+        assert_eq!(
+            serde_json::from_str::<WireCommand>(old).unwrap(),
+            WireCommand::CreateThreadInWorktree {
+                title: "t".into(),
+                project_id: ProjectId::new(1),
+                start: None,
+            }
+        );
+        let command = WireCommand::CreateThreadInWorktree {
+            title: "t".into(),
+            project_id: ProjectId::new(1),
+            start: Some(start::WireStartFrom::Issue {
+                number: 418,
+                title: "CSV export breaks on emoji".into(),
+                seed: true,
+            }),
+        };
+        let json = r#"{"type":"create_thread_in_worktree","title":"t","project_id":1,"start":{"from":"issue","number":418,"title":"CSV export breaks on emoji","seed":true}}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+        let pull = r#"{"from":"pull_request","number":131,"branch":"eng-412"}"#;
+        assert_eq!(
+            serde_json::from_str::<start::WireStartFrom>(pull).unwrap(),
+            start::WireStartFrom::PullRequest {
+                number: 131,
+                branch: "eng-412".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn find_start_points_wire_format() {
+        let request = ClientMessage::FindStartPoints {
+            request_id: 5,
+            project_id: ProjectId::new(1),
+            kind: start::WireStartKind::Issue,
+            query: "csv".into(),
+        };
+        let json = r#"{"type":"find_start_points","request_id":5,"project_id":1,"kind":"issue","query":"csv"}"#;
+        assert_eq!(serde_json::to_string(&request).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<ClientMessage>(json).unwrap(),
+            request
+        );
+        let found = ServerMessage::StartPoints {
+            request_id: 5,
+            base: Some("origin/main".into()),
+            points: vec![
+                start::WireStartPoint::Issue {
+                    number: 418,
+                    title: "CSV export breaks on emoji".into(),
+                    branch: "418-csv-export-breaks-on-emoji".into(),
+                },
+                start::WireStartPoint::Branch {
+                    name: "main".into(),
+                    local: true,
+                },
+            ],
+        };
+        let json = r#"{"type":"start_points","request_id":5,"base":"origin/main","points":[{"kind":"issue","number":418,"title":"CSV export breaks on emoji","branch":"418-csv-export-breaks-on-emoji"},{"kind":"branch","name":"main","local":true}]}"#;
+        assert_eq!(serde_json::to_string(&found).unwrap(), json);
+        assert_eq!(serde_json::from_str::<ServerMessage>(json).unwrap(), found);
+    }
+
     #[test]
     fn stop_turn_wire_format() {
         let command = WireCommand::StopTurn {
@@ -1206,6 +1316,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         };
         let json =
             r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;
@@ -1566,6 +1677,7 @@ mod tests {
             permission_mode: Some(WirePermissionMode::AcceptEdits),
             worktree: None,
             git: None,
+            seed: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"permission_mode":"accept_edits"}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);

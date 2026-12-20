@@ -326,6 +326,9 @@ impl AppView {
             Update::CommitDraft { thread_id, draft } => self.workspace.update(cx, |view, cx| {
                 view.commit_draft(thread_id, draft, window, cx);
             }),
+            Update::StartPoints { search, found } => self
+                .workspace
+                .update(cx, |view, cx| view.start_points(search, found, cx)),
             Update::Usage(usage) => self
                 .workspace
                 .update(cx, |view, cx| view.set_usage(usage, cx)),
@@ -431,6 +434,15 @@ impl AppView {
             }
             WorkspaceEvent::DraftCommitMessage { thread_id } => {
                 self.commands.draft_commit_message(*thread_id);
+            }
+            WorkspaceEvent::FindStartPoints {
+                search,
+                project_id,
+                kind,
+                query,
+            } => {
+                self.commands
+                    .find_start_points(*search, *project_id, *kind, query.clone());
             }
             WorkspaceEvent::ReadTranscript { thread_id, before } => {
                 self.commands.read_transcript(*thread_id, *before);

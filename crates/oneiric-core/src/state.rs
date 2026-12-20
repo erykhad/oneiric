@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     CurrentTurn, Event, GitRun, PendingApproval, PermissionMode, ProjectId, ProjectRoot,
-    QueuedMessage, ThreadId, ThreadStatus, Timestamp, TurnOutcome,
+    QueuedMessage, StartFrom, ThreadId, ThreadStatus, Timestamp, TurnOutcome,
 };
 
 /// Projection of all projects and threads, rebuilt by folding events.
@@ -37,8 +37,10 @@ pub struct Project {
 /// A thread's own git worktree (ADR 0014).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Worktree {
-    /// The branch it was made on.
+    /// The branch it works on.
     pub branch: String,
+    /// What it started from (ADR 0019).
+    pub start: StartFrom,
     pub state: WorktreeState,
 }
 
@@ -96,6 +98,9 @@ pub struct Thread {
     pub worktree: Option<Worktree>,
     /// The git action it runs, or the last one it ran (ADR 0017).
     pub git: Option<GitRun>,
+    /// What goes before the first message the user sends (the issue its
+    /// worktree started from), until its first turn starts (ADR 0019).
+    pub seed: Option<String>,
 }
 
 impl Thread {
@@ -216,16 +221,22 @@ impl State {
                         retryable: BTreeMap::new(),
                         worktree: None,
                         git: None,
+                        seed: None,
                     },
                 );
                 if let Some(project) = project_id.and_then(|id| self.projects.get_mut(&id)) {
                     project.new_threads_in_worktree = false;
                 }
             }
-            Event::WorktreeRequested { thread_id, branch } => {
+            Event::WorktreeRequested {
+                thread_id,
+                branch,
+                start,
+            } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.worktree = Some(Worktree {
                         branch: branch.clone(),
+                        start: start.clone(),
                         state: WorktreeState::Creating,
                     });
                     if let Some(project) =
@@ -238,6 +249,11 @@ impl State {
             Event::WorktreeCreated { thread_id, path } => {
                 if let Some(worktree) = self.worktree_mut(*thread_id) {
                     worktree.state = WorktreeState::Ready { path: path.clone() };
+                }
+            }
+            Event::FirstMessageSeeded { thread_id, text } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.seed = Some(text.clone());
                 }
             }
             Event::WorktreeFailed { thread_id, message } => {
@@ -330,6 +346,8 @@ impl State {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.turns = thread.turns.max(*turn);
                     thread.last_outcome = None;
+                    // The first message is sent: the seed was for it.
+                    thread.seed = None;
                     // A message the user sent resumes the queue.
                     if text.is_some() {
                         thread.queue_paused = false;

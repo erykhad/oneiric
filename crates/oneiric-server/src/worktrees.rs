@@ -1,6 +1,7 @@
 //! The daemon's executor: [`DaemonExecutor`] runs [`Effect::CreateWorktree`],
 //! [`Effect::RemoveWorktree`] and [`Effect::RunGitAction`] itself, through
-//! the user's `git` (`oneiric-git`), and hands every other effect, a
+//! the user's `git` (`oneiric-git`) and, for an issue a worktree starts
+//! from, their `gh` (`oneiric-github`), and hands every other effect, a
 //! thread's turns, to the Claude provider's executor.
 //!
 //! A thread's worktree goes in the daemon's worktrees folder (the state
@@ -34,6 +35,8 @@ pub struct DaemonExecutor {
     worktrees: PathBuf,
     /// What drafts a commit's message when the git button gives none.
     drafter: Arc<dyn CommitDrafter>,
+    /// The user's `gh`, which reads the issue a worktree starts from.
+    gh: Arc<dyn oneiric_github::Gh>,
     /// One lock per thread with a worktree effect running, so removing a
     /// thread's worktree waits for making it to end (a thread deleted
     /// while its worktree is made).
@@ -42,17 +45,19 @@ pub struct DaemonExecutor {
 
 impl DaemonExecutor {
     /// An executor that puts threads' worktrees under `worktrees` (an
-    /// absolute path), runs turns on `claude` and drafts commit messages
-    /// with `drafter`.
+    /// absolute path), reading issues they start from through `gh`, runs
+    /// turns on `claude` and drafts commit messages with `drafter`.
     pub fn new(
         claude: Option<ClaudeExecutor>,
         worktrees: PathBuf,
         drafter: Arc<dyn CommitDrafter>,
+        gh: Arc<dyn oneiric_github::Gh>,
     ) -> Self {
         Self {
             claude,
             worktrees,
             drafter,
+            gh,
             busy: Arc::default(),
         }
     }
@@ -96,32 +101,28 @@ impl Executor for DaemonExecutor {
                     thread_id,
                     repo,
                     branch,
+                    start,
                 },
                 _,
             ) => {
                 let path = worktree_path(&self.worktrees, repo, *thread_id);
                 let repo = PathBuf::from(repo.as_str());
-                let branch = branch.clone();
+                let (branch, start) = (branch.clone(), start.clone());
                 let thread_id = *thread_id;
                 let held = self.hold(thread_id);
                 let busy = Arc::clone(&self.busy);
+                let gh = Arc::clone(&self.gh);
                 Box::pin(async move {
                     let held = held.await;
-                    let made = tokio::task::spawn_blocking(move || {
-                        create(&repo, &path, &branch).map(|()| path)
-                    })
-                    .await;
+                    let made = crate::start_from::make(repo, path.clone(), branch, start, gh).await;
                     release(&busy, thread_id, held);
                     Some(match made {
-                        Ok(Ok(path)) => Command::RecordWorktree {
+                        Ok(seed) => Command::RecordWorktree {
                             thread_id,
                             path: path.to_string_lossy().into_owned(),
+                            seed,
                         },
-                        Ok(Err(message)) => Command::FailWorktree { thread_id, message },
-                        Err(panicked) => Command::FailWorktree {
-                            thread_id,
-                            message: format!("making the worktree failed: {panicked}"),
-                        },
+                        Err(message) => Command::FailWorktree { thread_id, message },
                     })
                 })
             }
@@ -204,15 +205,6 @@ fn worktree_path(worktrees: &Path, repo: &ProjectRoot, thread_id: ThreadId) -> P
         .join(format!("thread-{}", thread_id.get()))
 }
 
-/// Make the worktree, or say why it could not be made, for the thread.
-fn create(repo: &Path, path: &Path, branch: &str) -> Result<(), String> {
-    let git = Git::find().map_err(|err| err.to_string())?;
-    git.add_worktree(repo, path, branch).map_err(|err| {
-        tracing::warn!(repo = %repo.display(), %err, "could not make a worktree");
-        err.to_string()
-    })
-}
-
 /// Removing a deleted thread's worktree and branch.
 struct Removal {
     /// The daemon's worktrees folder: nothing outside it is removed.
@@ -222,7 +214,8 @@ struct Removal {
     recorded: Option<PathBuf>,
     /// Where this executor makes it, for one never recorded.
     path: PathBuf,
-    branch: String,
+    /// The branch to delete; `None` for one the thread checked out.
+    branch: Option<String>,
 }
 
 /// How often, and how far apart, a removal is tried: on Windows the
@@ -232,10 +225,11 @@ const ATTEMPTS: u32 = 10;
 const BETWEEN_ATTEMPTS: Duration = Duration::from_millis(300);
 
 impl Removal {
-    /// Remove the worktree, then delete the branch if the worktree was
-    /// made (recorded, or its folder is there): a worktree that failed
-    /// before git made anything may have failed because the branch was
-    /// someone else's. Says what failed, if anything did.
+    /// Remove the worktree, then delete the branch if the thread made it
+    /// and the worktree was made (recorded, or its folder is there): a
+    /// worktree that failed before git made anything may have failed
+    /// because the branch was someone else's. Says what failed, if
+    /// anything did.
     fn run(self) -> Result<(), String> {
         let made = self.recorded.is_some() || self.path.exists();
         let path = self.recorded.unwrap_or(self.path);
@@ -251,8 +245,10 @@ impl Removal {
         if let Err(message) = remove_folder(&git, &self.repo, &path) {
             failed.push(message);
         }
-        if made && let Err(err) = git.delete_branch(&self.repo, &self.branch) {
-            failed.push(format!("branch {}: {err}", self.branch));
+        if let Some(branch) = self.branch.filter(|_| made)
+            && let Err(err) = git.delete_branch(&self.repo, &branch)
+        {
+            failed.push(format!("branch {branch}: {err}"));
         }
         if failed.is_empty() {
             Ok(())
@@ -349,7 +345,7 @@ mod tests {
             repo: outside.path().to_owned(),
             recorded: Some(outside.path().to_owned()),
             path: folder.path().join("app").join("thread-2"),
-            branch: "main".into(),
+            branch: Some("main".into()),
         };
         let err = removal.run().unwrap_err();
         assert!(err.contains("not in the worktrees folder"), "{err}");

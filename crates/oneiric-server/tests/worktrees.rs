@@ -79,6 +79,7 @@ async fn thread_in_worktree(client: &mut Client<()>, root: &Path) -> ThreadId {
     let thread = WireCommand::CreateThreadInWorktree {
         title: "t".into(),
         project_id: ProjectId::new(1),
+        start: None,
     };
     match send(client, thread).await {
         Reply::Created(id) => id,

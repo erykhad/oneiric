@@ -21,12 +21,14 @@ use serde::{Deserialize, Serialize};
 
 mod approval;
 mod git;
+mod start;
 mod transcript;
 
 use approval::{
     StoredAlways, StoredApprovalOutcome, StoredDecision, StoredPermissionMode, StoredRequestKind,
 };
 use git::{StoredGitAction, StoredGitStep};
+use start::{StoredStart, start_of, stored_start};
 use transcript::StoredItem;
 
 /// An event as stored in the `payload` column.
@@ -190,6 +192,15 @@ enum Stored {
     WorktreeRequested {
         thread_id: u64,
         branch: String,
+        /// What it starts from; absent: the current commit (and in every
+        /// row written before schema 16).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<StoredStart>,
+    },
+    /// Schema 16.
+    FirstMessageSeeded {
+        thread_id: u64,
+        text: String,
     },
     WorktreeCreated {
         thread_id: u64,
@@ -510,9 +521,18 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             turn: *turn,
             item: item.into(),
         },
-        Event::WorktreeRequested { thread_id, branch } => Stored::WorktreeRequested {
+        Event::WorktreeRequested {
+            thread_id,
+            branch,
+            start,
+        } => Stored::WorktreeRequested {
             thread_id: thread_id.get(),
             branch: branch.clone(),
+            start: stored_start(start),
+        },
+        Event::FirstMessageSeeded { thread_id, text } => Stored::FirstMessageSeeded {
+            thread_id: thread_id.get(),
+            text: text.clone(),
         },
         Event::WorktreeCreated { thread_id, path } => Stored::WorktreeCreated {
             thread_id: thread_id.get(),
@@ -776,9 +796,18 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             turn,
             item: item.into(),
         },
-        Stored::WorktreeRequested { thread_id, branch } => Event::WorktreeRequested {
+        Stored::WorktreeRequested {
+            thread_id,
+            branch,
+            start,
+        } => Event::WorktreeRequested {
             thread_id: ThreadId::new(thread_id),
             branch,
+            start: start_of(start),
+        },
+        Stored::FirstMessageSeeded { thread_id, text } => Event::FirstMessageSeeded {
+            thread_id: ThreadId::new(thread_id),
+            text,
         },
         Stored::WorktreeCreated { thread_id, path } => Event::WorktreeCreated {
             thread_id: ThreadId::new(thread_id),
@@ -896,6 +925,10 @@ enum StoredEffect {
         thread_id: u64,
         repo: String,
         branch: String,
+        /// What it starts from; absent: the current commit (and in every
+        /// row written before schema 16).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<StoredStart>,
     },
     /// Schema 14.
     RemoveWorktree {
@@ -904,7 +937,10 @@ enum StoredEffect {
         /// Where it was recorded; absent if it never was.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
-        branch: String,
+        /// The branch to delete; absent: the thread checked out a branch
+        /// that was there before it, which stays (schema 16).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
     },
     /// Schema 15.
     RunGitAction {
@@ -986,10 +1022,12 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             thread_id,
             repo,
             branch,
+            start,
         } => StoredEffect::CreateWorktree {
             thread_id: thread_id.get(),
             repo: repo.as_str().to_owned(),
             branch: branch.clone(),
+            start: stored_start(start),
         },
         Effect::RemoveWorktree {
             thread_id,
@@ -1085,10 +1123,12 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             thread_id,
             repo,
             branch,
+            start,
         } => Effect::CreateWorktree {
             thread_id: ThreadId::new(thread_id),
             repo: ProjectRoot::from_stored(repo),
             branch,
+            start: start_of(start),
         },
         StoredEffect::RemoveWorktree {
             thread_id,
@@ -1148,8 +1188,8 @@ mod tests {
     use super::*;
     use oneiric_core::{
         AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, FileChange, GitAction, GitStep,
-        ItemKind, PermissionMode, Question, QuestionOption, RequestKind, TaskEnded, TaskStarted,
-        TaskStatus, ToolCall, ToolKind, ToolStatus, TranscriptItem,
+        ItemKind, PermissionMode, Question, QuestionOption, RequestKind, StartFrom, TaskEnded,
+        TaskStarted, TaskStatus, ToolCall, ToolKind, ToolStatus, TranscriptItem,
     };
 
     /// Every event variant and exactly the JSON it is stored as. A failure
@@ -1781,8 +1821,57 @@ mod tests {
                 Event::WorktreeRequested {
                     thread_id: ThreadId::new(3),
                     branch: "oneiric/thread-3".into(),
+                    start: StartFrom::CurrentCommit,
                 },
                 r#"{"type":"worktree_requested","thread_id":3,"branch":"oneiric/thread-3"}"#,
+            ),
+            (
+                Event::WorktreeRequested {
+                    thread_id: ThreadId::new(3),
+                    branch: "oneiric/thread-3".into(),
+                    start: StartFrom::DefaultBranch,
+                },
+                r#"{"type":"worktree_requested","thread_id":3,"branch":"oneiric/thread-3","start":{"from":"default_branch"}}"#,
+            ),
+            (
+                Event::WorktreeRequested {
+                    thread_id: ThreadId::new(3),
+                    branch: "feature/x".into(),
+                    start: StartFrom::Branch {
+                        name: "feature/x".into(),
+                    },
+                },
+                r#"{"type":"worktree_requested","thread_id":3,"branch":"feature/x","start":{"from":"branch","name":"feature/x"}}"#,
+            ),
+            (
+                Event::WorktreeRequested {
+                    thread_id: ThreadId::new(3),
+                    branch: "fix-csv".into(),
+                    start: StartFrom::PullRequest {
+                        number: 131,
+                        branch: "fix-csv".into(),
+                    },
+                },
+                r#"{"type":"worktree_requested","thread_id":3,"branch":"fix-csv","start":{"from":"pull_request","number":131,"branch":"fix-csv"}}"#,
+            ),
+            (
+                Event::WorktreeRequested {
+                    thread_id: ThreadId::new(3),
+                    branch: "418-csv-emoji".into(),
+                    start: StartFrom::Issue {
+                        number: 418,
+                        title: "CSV emoji".into(),
+                        seed: true,
+                    },
+                },
+                r#"{"type":"worktree_requested","thread_id":3,"branch":"418-csv-emoji","start":{"from":"issue","number":418,"title":"CSV emoji","seed":true}}"#,
+            ),
+            (
+                Event::FirstMessageSeeded {
+                    thread_id: ThreadId::new(3),
+                    text: "Issue #418".into(),
+                },
+                r#"{"type":"first_message_seeded","thread_id":3,"text":"Issue #418"}"#,
             ),
             (
                 Event::WorktreeCreated {
@@ -1910,6 +1999,7 @@ mod tests {
                 | Event::TranscriptRecorded { .. }
                 | Event::WorktreeRequested { .. }
                 | Event::WorktreeCreated { .. }
+                | Event::FirstMessageSeeded { .. }
                 | Event::WorktreeFailed { .. }
                 | Event::GitActionStarted { .. }
                 | Event::GitStepDone { .. }
@@ -1917,7 +2007,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 66);
+        assert_eq!(pinned().len(), 71);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as
@@ -2129,15 +2219,28 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     repo: ProjectRoot::from_stored("C:\\work\\app".into()),
                     branch: "oneiric/thread-3".into(),
+                    start: StartFrom::CurrentCommit,
                 },
                 r#"{"type":"create_worktree","thread_id":3,"repo":"C:\\work\\app","branch":"oneiric/thread-3"}"#,
+            ),
+            (
+                Effect::CreateWorktree {
+                    thread_id: ThreadId::new(3),
+                    repo: ProjectRoot::from_stored("C:\\work\\app".into()),
+                    branch: "fix-csv".into(),
+                    start: StartFrom::PullRequest {
+                        number: 131,
+                        branch: "fix-csv".into(),
+                    },
+                },
+                r#"{"type":"create_worktree","thread_id":3,"repo":"C:\\work\\app","branch":"fix-csv","start":{"from":"pull_request","number":131,"branch":"fix-csv"}}"#,
             ),
             (
                 Effect::RemoveWorktree {
                     thread_id: ThreadId::new(3),
                     repo: ProjectRoot::from_stored("C:\\work\\app".into()),
                     path: Some("C:\\wt\\app\\thread-3".into()),
-                    branch: "oneiric/thread-3".into(),
+                    branch: Some("oneiric/thread-3".into()),
                 },
                 r#"{"type":"remove_worktree","thread_id":3,"repo":"C:\\work\\app","path":"C:\\wt\\app\\thread-3","branch":"oneiric/thread-3"}"#,
             ),
@@ -2146,9 +2249,18 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     repo: ProjectRoot::from_stored("C:\\work\\app".into()),
                     path: None,
-                    branch: "oneiric/thread-3".into(),
+                    branch: Some("oneiric/thread-3".into()),
                 },
                 r#"{"type":"remove_worktree","thread_id":3,"repo":"C:\\work\\app","branch":"oneiric/thread-3"}"#,
+            ),
+            (
+                Effect::RemoveWorktree {
+                    thread_id: ThreadId::new(3),
+                    repo: ProjectRoot::from_stored("C:\\work\\app".into()),
+                    path: Some("C:\\wt\\app\\thread-3".into()),
+                    branch: None,
+                },
+                r#"{"type":"remove_worktree","thread_id":3,"repo":"C:\\work\\app","path":"C:\\wt\\app\\thread-3"}"#,
             ),
             (
                 Effect::RunGitAction {

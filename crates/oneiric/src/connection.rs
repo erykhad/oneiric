@@ -31,6 +31,7 @@ use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_protocol::git::WireGitStatus;
 use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{SettingStatus, Settings};
+use oneiric_protocol::start::{WireStartKind, WireStartPoint};
 use oneiric_protocol::transcript::{
     TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
 };
@@ -83,6 +84,13 @@ pub enum Update {
     CommitDraft {
         thread_id: ThreadId,
         draft: Result<(String, String), String>,
+    },
+    /// What the daemon found for start picker search `search`
+    /// ([`CommandSender::find_start_points`]): where a new branch starts,
+    /// if known, and what was found; or why nothing was.
+    StartPoints {
+        search: u64,
+        found: Result<(Option<String>, Vec<WireStartPoint>), String>,
     },
     /// The daemon's settings, as they now are.
     Settings {
@@ -181,6 +189,13 @@ enum Submission {
     },
     /// Ask for a commit message drafted for this thread's changes.
     DraftCommitMessage(ThreadId),
+    /// Ask what a worktree in a project can start from.
+    FindStartPoints {
+        search: u64,
+        project_id: ProjectId,
+        kind: WireStartKind,
+        query: String,
+    },
 }
 
 /// Whose request a reply answers: the workspace and the settings window
@@ -191,6 +206,8 @@ enum Origin {
     Setting(SubmissionId),
     /// A commit message drafted for this thread.
     Draft(ThreadId),
+    /// The start picker's search with this id.
+    Search(u64),
 }
 
 impl Submission {
@@ -200,6 +217,7 @@ impl Submission {
             Submission::Command(id, _) => Some(Origin::Command(*id)),
             Submission::Setting(id, _) => Some(Origin::Setting(*id)),
             Submission::DraftCommitMessage(thread_id) => Some(Origin::Draft(*thread_id)),
+            Submission::FindStartPoints { search, .. } => Some(Origin::Search(*search)),
             Submission::CheckProviders
             | Submission::RefreshGitStatus
             | Submission::Follow(_)
@@ -219,6 +237,10 @@ impl Origin {
                 thread_id,
                 draft: Err(problem(&outcome)),
             },
+            Origin::Search(search) => Update::StartPoints {
+                search,
+                found: Err(problem(&outcome)),
+            },
         }
     }
 
@@ -231,6 +253,10 @@ impl Origin {
                     draft: Ok((subject, body)),
                 }
             }
+            (Origin::Search(search), Reply::StartPoints { base, points }) => Update::StartPoints {
+                search,
+                found: Ok((base, points)),
+            },
             (origin, reply) => origin.outcome(outcome(reply)),
         }
     }
@@ -290,6 +316,24 @@ impl CommandSender {
     /// as [`Update::CommitDraft`], or why there is none.
     pub fn draft_commit_message(&self, thread_id: ThreadId) {
         let _ = self.submit(Submission::DraftCommitMessage(thread_id));
+    }
+
+    /// Ask what a worktree in `project_id` can start from: `kind` matching
+    /// `query`. It arrives as [`Update::StartPoints`] under `search`, or
+    /// why nothing was found.
+    pub fn find_start_points(
+        &self,
+        search: u64,
+        project_id: ProjectId,
+        kind: WireStartKind,
+        query: String,
+    ) {
+        let _ = self.submit(Submission::FindStartPoints {
+            search,
+            project_id,
+            kind,
+            query,
+        });
     }
 
     fn submit(&self, submission: Submission) -> Result<(), String> {
@@ -554,6 +598,16 @@ async fn serve(
                             .draft_commit_message(thread_id, Origin::Draft(thread_id))
                             .await
                     }
+                    Submission::FindStartPoints {
+                        search,
+                        project_id,
+                        kind,
+                        query,
+                    } => {
+                        client
+                            .find_start_points(project_id, kind, &query, Origin::Search(search))
+                            .await
+                    }
                     Submission::Command(id, command) => {
                         client.send_command(command, Origin::Command(id)).await
                     }
@@ -628,6 +682,8 @@ fn outcome(reply: Reply) -> CommandOutcome {
         // Only a draft request gets this, and it is read as a draft
         // ([`Origin::reply`]) before it gets here.
         Reply::CommitMessageDraft { .. } => CommandOutcome::Accepted,
+        // Only a start picker's search gets this, read as such first.
+        Reply::StartPoints { .. } => CommandOutcome::Accepted,
     }
 }
 

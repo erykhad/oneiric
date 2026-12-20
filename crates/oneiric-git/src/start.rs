@@ -1,0 +1,444 @@
+//! What a thread's worktree starts from (ADR 0019): fetching `origin` and
+//! finding its default branch, finding a branch to check out, and the
+//! branches a user picks from.
+
+use std::path::Path;
+
+use crate::{Git, GitError};
+
+/// The remote a worktree's default branch, branches and pull requests
+/// come from.
+pub const ORIGIN: &str = "origin";
+
+/// What a new worktree checks out ([`Git::add_worktree`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Checkout<'a> {
+    /// A new branch `branch` from the commit `from` (`HEAD`, or
+    /// `origin/main`), tracking nothing: its first push sets where it
+    /// goes, under its own name.
+    NewBranch { branch: &'a str, from: &'a str },
+    /// The branch `branch` as it is: the local one, else `origin`'s,
+    /// checked out as a local branch of the same name that tracks it, so
+    /// a push goes back there.
+    Existing { branch: &'a str },
+}
+
+/// A branch a worktree can check out ([`Git::branches`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchRef {
+    /// Its name, without `origin/` for one only `origin` has.
+    pub name: String,
+    /// Whether there is a local branch of that name; else only `origin`
+    /// has it.
+    pub local: bool,
+}
+
+impl Git {
+    /// Whether the repository at `repo` has a remote named [`ORIGIN`].
+    pub fn has_origin(&self, repo: &Path) -> Result<bool, GitError> {
+        self.has_remote(repo, ORIGIN)
+    }
+
+    /// The URL of `repo`'s remote `remote`, as configured (not rewritten
+    /// by `url.<base>.insteadOf`, as `git remote get-url` would); `None` if
+    /// it has no such remote.
+    pub fn remote_url(&self, repo: &Path, remote: &str) -> Result<Option<String>, GitError> {
+        if !self.has_remote(repo, remote)? {
+            return Ok(None);
+        }
+        let out = self.run(repo, ["config", "--get", &format!("remote.{remote}.url")])?;
+        Ok(Some(String::from_utf8_lossy(&out).trim().to_owned()))
+    }
+
+    fn has_remote(&self, repo: &Path, remote: &str) -> Result<bool, GitError> {
+        let out = self.run(repo, ["remote"])?;
+        Ok(String::from_utf8_lossy(&out)
+            .lines()
+            .any(|name| name.trim() == remote))
+    }
+
+    /// Fetch every branch of [`ORIGIN`], with git's own words if it
+    /// cannot (offline, or signed out).
+    pub fn fetch_origin(&self, repo: &Path) -> Result<(), GitError> {
+        self.run(repo, ["fetch", "--quiet", ORIGIN])?;
+        Ok(())
+    }
+
+    /// Fetch [`ORIGIN`]'s branch `branch` (a pull request's head) into
+    /// `origin/<branch>`.
+    pub fn fetch_origin_branch(&self, repo: &Path, branch: &str) -> Result<(), GitError> {
+        refuse_option(branch)?;
+        let refspec = format!("+refs/heads/{branch}:refs/remotes/{ORIGIN}/{branch}");
+        self.run(repo, ["fetch", "--quiet", ORIGIN, &refspec])?;
+        Ok(())
+    }
+
+    /// [`ORIGIN`]'s default branch as the repository last saw it
+    /// (`origin/main`), without the network; `None` if it is not known
+    /// (no `origin`, or it was added without a clone or `remote set-head`).
+    pub fn origin_default(&self, repo: &Path) -> Result<Option<String>, GitError> {
+        Ok(self
+            .run(
+                repo,
+                [
+                    "symbolic-ref",
+                    "--quiet",
+                    "--short",
+                    &format!("refs/remotes/{ORIGIN}/HEAD"),
+                ],
+            )
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out).trim().to_owned())
+            .filter(|name| !name.is_empty()))
+    }
+
+    /// [`ORIGIN`]'s default branch (`origin/main`): as last seen, else
+    /// asked of `origin` itself (`git remote set-head --auto`, which
+    /// remembers it).
+    pub fn find_origin_default(&self, repo: &Path) -> Result<String, GitError> {
+        if let Some(known) = self.origin_default(repo)? {
+            return Ok(known);
+        }
+        self.run(repo, ["remote", "set-head", ORIGIN, "--auto"])?;
+        self.origin_default(repo)?
+            .ok_or_else(|| GitError::Failed(format!("{ORIGIN} has no default branch.")))
+    }
+
+    /// Make a worktree of the repository at `repo` at `path` that checks
+    /// out `checkout`, then copy in the files [`crate::WORKTREE_INCLUDE`]
+    /// names ([`Git::copy_included`]). `path`'s parent folders are made as
+    /// needed; `path` itself must not exist, a new branch must be new, and
+    /// an existing one must not be checked out elsewhere, or git refuses.
+    pub fn add_worktree(
+        &self,
+        repo: &Path,
+        path: &Path,
+        checkout: Checkout<'_>,
+    ) -> Result<(), GitError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| GitError::Copy {
+                path: parent.to_owned(),
+                source,
+            })?;
+        }
+        let path = path.to_string_lossy();
+        match checkout {
+            Checkout::NewBranch { branch, from } => {
+                refuse_option(branch)?;
+                refuse_option(from)?;
+                self.run(
+                    repo,
+                    ["worktree", "add", "--no-track", "-b", branch, &path, from],
+                )?;
+            }
+            Checkout::Existing { branch } => {
+                refuse_option(branch)?;
+                if self.is_ref(repo, &format!("refs/heads/{branch}"))? {
+                    self.run(repo, ["worktree", "add", &path, branch])?;
+                } else if self.is_ref(repo, &format!("refs/remotes/{ORIGIN}/{branch}"))? {
+                    let upstream = format!("{ORIGIN}/{branch}");
+                    self.run(
+                        repo,
+                        ["worktree", "add", "--track", "-b", branch, &path, &upstream],
+                    )?;
+                } else {
+                    return Err(GitError::Failed(format!(
+                        "There is no branch {branch} here or on {ORIGIN}."
+                    )));
+                }
+            }
+        }
+        self.copy_included(repo, Path::new(path.as_ref()))?;
+        Ok(())
+    }
+
+    fn is_ref(&self, repo: &Path, name: &str) -> Result<bool, GitError> {
+        Ok(self
+            .run(repo, ["show-ref", "--verify", "--quiet", name])
+            .is_ok())
+    }
+
+    /// The branches of `repo` a worktree can check out whose names hold
+    /// `query` (in any case), most recently committed to first, at most
+    /// `limit`: local ones, and [`ORIGIN`]'s that have no local branch of
+    /// their name. No network: `origin`'s are as last fetched.
+    pub fn branches(
+        &self,
+        repo: &Path,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<BranchRef>, GitError> {
+        let out = self.run(
+            repo,
+            [
+                "for-each-ref",
+                "--sort=-committerdate",
+                "--format=%(refname)",
+                "refs/heads",
+                &format!("refs/remotes/{ORIGIN}"),
+            ],
+        )?;
+        let out = String::from_utf8_lossy(&out);
+        let remote_prefix = format!("refs/remotes/{ORIGIN}/");
+        let local: Vec<&str> = out
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("refs/heads/"))
+            .collect();
+        let query = query.trim().to_lowercase();
+        // In date order, local or not; a remote branch with a local one
+        // of its name is that one.
+        let mut found: Vec<BranchRef> = Vec::new();
+        for line in out.lines().map(str::trim) {
+            let (name, is_local) = if let Some(name) = line.strip_prefix("refs/heads/") {
+                (name, true)
+            } else if let Some(name) = line.strip_prefix(&remote_prefix) {
+                if name == "HEAD" || local.contains(&name) {
+                    continue;
+                }
+                (name, false)
+            } else {
+                continue;
+            };
+            if !name.to_lowercase().contains(&query) || found.iter().any(|b| b.name == name) {
+                continue;
+            }
+            found.push(BranchRef {
+                name: name.to_owned(),
+                local: is_local,
+            });
+            if found.len() == limit {
+                break;
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// A name git would take for an option is refused before git sees it.
+fn refuse_option(name: &str) -> Result<(), GitError> {
+    if name.starts_with('-') || name.trim().is_empty() {
+        return Err(GitError::Failed(format!("{name:?} is not a branch name.")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn run(git: &Git, dir: &Path, args: &[&str]) -> String {
+        String::from_utf8(git.run(dir, args).unwrap())
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    fn commit(git: &Git, dir: &Path, file: &str, message: &str) {
+        fs::write(dir.join(file), message).unwrap();
+        run(git, dir, &["add", "."]);
+        run(git, dir, &["commit", "-q", "-m", message]);
+    }
+
+    /// A bare `origin` with `main` and `feature`, a clone of it at
+    /// `work` (on `main`, knowing `origin/HEAD`), and a commit pushed to
+    /// `origin/main` by someone else after the clone.
+    struct Repos {
+        _dir: tempfile::TempDir,
+        git: Git,
+        work: PathBuf,
+        elsewhere: PathBuf,
+    }
+
+    fn repos() -> Repos {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::find().unwrap();
+        let root = dir.path();
+        run(
+            &git,
+            root,
+            &["init", "-q", "--bare", "-b", "main", "origin.git"],
+        );
+        let seed = root.join("seed");
+        fs::create_dir_all(&seed).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "test@example.com"],
+            &["config", "user.name", "Test"],
+        ] {
+            run(&git, &seed, args);
+        }
+        commit(&git, &seed, "README.md", "first");
+        let origin = root.join("origin.git");
+        run(
+            &git,
+            &seed,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        run(&git, &seed, &["push", "-q", "origin", "main"]);
+        run(&git, &seed, &["switch", "-q", "-c", "feature"]);
+        commit(&git, &seed, "feature.txt", "feature work");
+        run(&git, &seed, &["push", "-q", "origin", "feature"]);
+        run(&git, &seed, &["switch", "-q", "main"]);
+        run(
+            &git,
+            root,
+            &["clone", "-q", origin.to_str().unwrap(), "work"],
+        );
+        let work = root.join("work");
+        run(&git, &work, &["config", "user.email", "test@example.com"]);
+        run(&git, &work, &["config", "user.name", "Test"]);
+        // Someone else moves origin's main on after the clone.
+        commit(&git, &seed, "later.txt", "later on main");
+        run(&git, &seed, &["push", "-q", "origin", "main"]);
+        Repos {
+            git,
+            work,
+            elsewhere: root.join("worktrees"),
+            _dir: dir,
+        }
+    }
+
+    fn subject(git: &Git, dir: &Path) -> String {
+        run(git, dir, &["log", "-1", "--format=%s"])
+    }
+
+    #[test]
+    fn a_new_branch_starts_from_origins_latest_default_after_a_fetch() {
+        let Repos {
+            git,
+            work,
+            elsewhere,
+            _dir,
+        } = repos();
+        assert!(git.has_origin(&work).unwrap());
+        git.fetch_origin(&work).unwrap();
+        let from = git.find_origin_default(&work).unwrap();
+        assert_eq!(from, "origin/main");
+        let path = elsewhere.join("thread-2");
+        git.add_worktree(
+            &work,
+            &path,
+            Checkout::NewBranch {
+                branch: "418-csv-emoji",
+                from: &from,
+            },
+        )
+        .unwrap();
+        assert_eq!(subject(&git, &path), "later on main");
+        assert_eq!(
+            run(&git, &path, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "418-csv-emoji"
+        );
+        // It tracks nothing, so its first push goes under its own name.
+        assert!(
+            git.run(&path, ["config", "--get", "branch.418-csv-emoji.remote"])
+                .is_err()
+        );
+        assert_eq!(subject(&git, &work), "first", "the checkout is untouched");
+    }
+
+    #[test]
+    fn origins_default_is_asked_of_origin_when_it_is_not_known() {
+        let Repos {
+            git, work, _dir, ..
+        } = repos();
+        run(&git, &work, &["remote", "set-head", "origin", "--delete"]);
+        assert_eq!(git.origin_default(&work).unwrap(), None);
+        assert_eq!(git.find_origin_default(&work).unwrap(), "origin/main");
+        assert_eq!(
+            git.origin_default(&work).unwrap().as_deref(),
+            Some("origin/main")
+        );
+    }
+
+    #[test]
+    fn an_existing_branch_only_origin_has_is_checked_out_tracking_it() {
+        let Repos {
+            git,
+            work,
+            elsewhere,
+            _dir,
+        } = repos();
+        git.fetch_origin_branch(&work, "feature").unwrap();
+        let path = elsewhere.join("thread-3");
+        git.add_worktree(&work, &path, Checkout::Existing { branch: "feature" })
+            .unwrap();
+        assert_eq!(subject(&git, &path), "feature work");
+        assert_eq!(
+            run(&git, &path, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+            "origin/feature",
+            "a push updates origin's branch, and its pull request"
+        );
+    }
+
+    #[test]
+    fn a_local_branch_is_checked_out_as_it_is() {
+        let Repos {
+            git,
+            work,
+            elsewhere,
+            _dir,
+        } = repos();
+        run(&git, &work, &["switch", "-q", "-c", "mine"]);
+        commit(&git, &work, "mine.txt", "my work");
+        run(&git, &work, &["switch", "-q", "main"]);
+        let path = elsewhere.join("thread-4");
+        git.add_worktree(&work, &path, Checkout::Existing { branch: "mine" })
+            .unwrap();
+        assert_eq!(subject(&git, &path), "my work");
+        let missing = git
+            .add_worktree(
+                &work,
+                &elsewhere.join("thread-5"),
+                Checkout::Existing { branch: "nope" },
+            )
+            .unwrap_err();
+        assert_eq!(
+            missing.to_string(),
+            "There is no branch nope here or on origin."
+        );
+        let option = git
+            .add_worktree(
+                &work,
+                &elsewhere.join("thread-6"),
+                Checkout::Existing { branch: "--force" },
+            )
+            .unwrap_err();
+        assert!(option.to_string().contains("not a branch name"), "{option}");
+    }
+
+    #[test]
+    fn branches_are_local_ones_then_origins_others_matching_the_query() {
+        let Repos {
+            git, work, _dir, ..
+        } = repos();
+        run(&git, &work, &["switch", "-q", "-c", "Fix-CSV"]);
+        commit(&git, &work, "fix.txt", "fix");
+        run(&git, &work, &["switch", "-q", "main"]);
+        let names = |query: &str, limit: usize| -> Vec<(String, bool)> {
+            git.branches(&work, query, limit)
+                .unwrap()
+                .into_iter()
+                .map(|branch| (branch.name, branch.local))
+                .collect()
+        };
+        let all = names("", 10);
+        assert_eq!(all[0], ("Fix-CSV".to_owned(), true), "newest first");
+        assert!(all.contains(&("main".to_owned(), true)));
+        assert!(all.contains(&("feature".to_owned(), false)));
+        assert!(!all.iter().any(|(name, _)| name == "HEAD"));
+        assert_eq!(all.iter().filter(|(name, _)| name == "main").count(), 1);
+        assert_eq!(names("csv", 10), [("Fix-CSV".to_owned(), true)]);
+        assert_eq!(names("", 1).len(), 1);
+        assert!(
+            git.remote_url(&work, "origin")
+                .unwrap()
+                .unwrap()
+                .ends_with("origin.git")
+        );
+        assert_eq!(git.remote_url(&work, "upstream").unwrap(), None);
+    }
+}

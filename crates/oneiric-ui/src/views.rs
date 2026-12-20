@@ -62,6 +62,7 @@ mod changes;
 mod conversation;
 mod git;
 pub mod settings;
+mod start_from;
 use crate::view_model::auto_resume::{
     self, AUTO_RESUME_HEADING, AUTO_RESUME_LABEL, AutoResumeChoice, AutoResumeOption,
 };
@@ -140,6 +141,15 @@ pub enum WorkspaceEvent {
     /// for the commit message editor. It arrives through
     /// [`WorkspaceView::commit_draft`].
     DraftCommitMessage { thread_id: ThreadId },
+    /// Ask the daemon what a draft's worktree in `project_id` can start
+    /// from (ADR 0019). What it finds arrives through
+    /// [`WorkspaceView::start_points`] under `search`.
+    FindStartPoints {
+        search: u64,
+        project_id: ProjectId,
+        kind: oneiric_protocol::start::WireStartKind,
+        query: String,
+    },
 }
 
 actions!(
@@ -473,6 +483,14 @@ pub struct WorkspaceView {
     message_placeholder: &'static str,
     /// The field in the row being renamed; one rename at a time.
     rename: Entity<InputState>,
+    /// The draft's start picker's search field (ADR 0019).
+    start_search: Entity<InputState>,
+    /// Where its list is scrolled to.
+    start_scroll: VirtualListScrollHandle,
+    /// The search waiting for typing to pause; replaced on every change.
+    _start_search_timer: Task<()>,
+    /// The placeholder its field was last given.
+    start_placeholder: &'static str,
     /// Focused when a sidebar row is clicked, so F2 reaches the workspace.
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -533,7 +551,18 @@ impl WorkspaceView {
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder(COMPOSER_PLACEHOLDER));
         let message = cx.new(|cx| InputState::new(window, cx).placeholder(MESSAGE_PLACEHOLDER));
         let rename = cx.new(|cx| InputState::new(window, cx));
+        let start_search = cx.new(|cx| InputState::new(window, cx));
         let subscriptions = vec![
+            cx.subscribe_in(
+                &start_search,
+                window,
+                |this, _, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => this.start_query_changed(cx),
+                    InputEvent::PressEnter { .. } | InputEvent::Focus | InputEvent::Blur => {
+                        cx.notify()
+                    }
+                },
+            ),
             cx.subscribe_in(
                 &message,
                 window,
@@ -573,6 +602,10 @@ impl WorkspaceView {
             commit_input: None,
             message_placeholder: MESSAGE_PLACEHOLDER,
             rename,
+            start_search,
+            start_scroll: VirtualListScrollHandle::new(),
+            _start_search_timer: Task::ready(()),
+            start_placeholder: "",
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
             sidebar_scroll: VirtualListScrollHandle::new(),
@@ -821,6 +854,18 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.model.set_github(github);
+        cx.notify();
+    }
+
+    /// What the daemon found for the draft's start picker's search
+    /// `search`, or why it found nothing.
+    pub fn start_points(
+        &mut self,
+        search: u64,
+        found: Result<(Option<String>, Vec<oneiric_protocol::start::WireStartPoint>), String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.start_points(search, found);
         cx.notify();
     }
 
@@ -1581,7 +1626,7 @@ impl WorkspaceView {
         )
     }
 
-    fn render_center(&mut self, window: &Window, cx: &mut Context<Self>) -> Pane {
+    fn render_center(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Pane {
         let notice = self.model.banner().map(|banner| {
             div().flex_none().px_5().pt_3().child(Notice::new(
                 Tag::new(
@@ -1594,6 +1639,7 @@ impl WorkspaceView {
                 banner.detail,
             ))
         });
+        self.sync_start_placeholder(window, cx);
         // No header: the title bar names what is shown.
         match self.model.center() {
             Center::Thread { .. } => Pane::new()
@@ -1618,6 +1664,16 @@ impl WorkspaceView {
                                 .flex_col()
                                 .gap_2()
                                 .children(self.render_approvals(cx))
+                                // The issue the thread started from goes
+                                // with its first message (ADR 0019).
+                                .children(self.model.seed_note().map(|note| {
+                                    div()
+                                        .px_1()
+                                        .truncate()
+                                        .typography(TextSize::Meta, cx)
+                                        .text_color(cx.colors().color(Color::Muted))
+                                        .child(note)
+                                }))
                                 .child(self.render_composer(ComposerKind::Message, window, cx)),
                         ),
                 ),
@@ -1658,7 +1714,7 @@ impl WorkspaceView {
     /// and where the thread will be, then the composer, together a little
     /// above the middle of the pane.
     fn render_draft(
-        &self,
+        &mut self,
         project: String,
         root: Option<String>,
         worktree: Option<bool>,
@@ -1666,6 +1722,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let work_in = worktree.map(|worktree| self.render_work_in(worktree, cx));
+        let start_from = (worktree == Some(true)).then(|| self.render_start_from(cx));
         let colors = cx.colors();
         let place = div()
             .flex()
@@ -1715,6 +1772,7 @@ impl WorkspaceView {
                                 .child(place)
                                 .children(work_in),
                         )
+                        .children(start_from.map(|picker| div().mb_4().child(picker)))
                         .child(self.render_composer(ComposerKind::Draft, window, cx)),
                 ),
             )
@@ -2008,7 +2066,10 @@ impl WorkspaceView {
             ),
         };
         let composer = input.read(cx);
-        let ready = composer_ready(&composer.value());
+        let ready = match kind {
+            ComposerKind::Draft => self.model.draft_ready(&composer.value()),
+            ComposerKind::Message => composer_ready(&composer.value()),
+        };
         let focused = composer.focus_handle(cx).is_focused(window);
         // While the thread runs a turn, Stop takes Send's place (Enter
         // still sends what is typed).

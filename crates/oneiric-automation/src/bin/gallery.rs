@@ -465,6 +465,64 @@ fn providers_fixture(component: &str) -> Option<SettingsModel> {
 }
 
 /// A model and the text already typed into the composer.
+/// A draft in its own worktree with the start picker on board 1's tabs:
+/// a new branch, an issue picked, or a pull request picked.
+fn start_from(component: &str) -> WorkspaceModel {
+    use oneiric_protocol::start::WireStartPoint;
+    use oneiric_ui::view_model::start_from::StartTab;
+    let mut model = WorkspaceModel::fixture_with_projects();
+    model.start_draft(Group::Project(ProjectId::new(1)));
+    model.set_draft_worktree(true);
+    if let Some((_, first)) = model.first_start_search() {
+        model.start_points(first.id, Ok((Some("origin/main".into()), Vec::new())));
+    }
+    let (tab, points) = match component {
+        "start-from-issue" => (
+            StartTab::Issue,
+            vec![
+                WireStartPoint::Issue {
+                    number: 418,
+                    title: "CSV export breaks on emoji".into(),
+                    branch: "418-csv-export-breaks-on-emoji".into(),
+                },
+                WireStartPoint::Issue {
+                    number: 421,
+                    title: "Retry failed exports with backoff".into(),
+                    branch: "421-retry-failed-exports-with".into(),
+                },
+                WireStartPoint::Issue {
+                    number: 140,
+                    title: "Docs: rate limits for /api/export".into(),
+                    branch: "140-docs-rate-limits-for-api-export".into(),
+                },
+            ],
+        ),
+        "start-from-pull-request" => (
+            StartTab::PullRequest,
+            vec![
+                WireStartPoint::PullRequest {
+                    number: 131,
+                    title: "Rate-limit /api/export".into(),
+                    branch: "eng-412-rate-limit".into(),
+                    from_fork: false,
+                },
+                WireStartPoint::PullRequest {
+                    number: 128,
+                    title: "Fix CSV encoding".into(),
+                    branch: "patch-1".into(),
+                    from_fork: true,
+                },
+            ],
+        ),
+        _ => return model,
+    };
+    if let Some((_, search)) = model.select_start_tab(tab) {
+        model.start_points(search.id, Ok((None, points)));
+    }
+    model.select_start(0);
+    model
+}
+
 fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
     let disconnected = || {
         let mut model = WorkspaceModel::default();
@@ -540,6 +598,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
                 permission_mode: None,
                 worktree: None,
                 git: None,
+                seed: None,
             });
             Some((model, ""))
         }
@@ -563,6 +622,41 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
             model.start_draft(Group::Project(ProjectId::new(2)));
             model.set_draft_worktree(true);
             Some((model, "Port the sidebar's project groups"))
+        }
+        "start-from-new-branch" | "start-from-issue" | "start-from-pull-request" => {
+            Some((start_from(component), ""))
+        }
+        "thread-seeded" => {
+            let mut model = WorkspaceModel::fixture_with_projects();
+            model.upsert_thread(&WireThread {
+                thread_id: ThreadId::new(40),
+                project_id: Some(ProjectId::new(1)),
+                title: "CSV export breaks on emoji".into(),
+                created_at_ms: unix_now_ms() - 60_000,
+                archived_at_ms: None,
+                status: WireThreadStatus::Idle,
+                queue: Vec::new(),
+                queue_paused: false,
+                retry_turns: Vec::new(),
+                approvals: Vec::new(),
+                auto_resume: None,
+                permission_mode: None,
+                worktree: Some(Box::new(oneiric_protocol::WireWorktree {
+                    branch: "418-csv-export-breaks-on-emoji".into(),
+                    status: WireWorktreeStatus::Ready {
+                        path: "C:\\oneiric\\worktrees\\app\\thread-40".into(),
+                    },
+                })),
+                git: None,
+                seed: Some(
+                    "Issue #418: CSV export breaks on emoji\n\
+                     https://github.com/acme/web/issues/418\n\n\
+                     Exporting a name with an emoji in it fails with a 500."
+                        .into(),
+                ),
+            });
+            model.select_thread(ThreadId::new(40));
+            Some((model, ""))
         }
         "composer-typed" => Some((WorkspaceModel::fixture(3), "Fix the login redirect")),
         "composer-rejected" => {

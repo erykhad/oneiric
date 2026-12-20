@@ -77,6 +77,7 @@ async fn thread_in(client: &mut Client<()>, root: &Path, worktree: bool) -> Thre
         WireCommand::CreateThreadInWorktree {
             title: "t".into(),
             project_id: ProjectId::new(1),
+            start: None,
         }
     } else {
         WireCommand::CreateThread {

@@ -551,7 +551,7 @@ fn chip(text: String, cx: &App) -> impl IntoElement {
 }
 
 /// A tick box, filled in the accent when ticked.
-fn checkbox(ticked: bool, cx: &App) -> impl IntoElement {
+pub(super) fn checkbox(ticked: bool, cx: &App) -> gpui::Div {
     let colors = cx.colors();
     div()
         .mt(px(3.))

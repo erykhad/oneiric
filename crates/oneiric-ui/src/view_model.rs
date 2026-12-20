@@ -28,6 +28,7 @@ pub mod changes;
 pub mod git_bar;
 pub mod pull_request;
 pub mod settings;
+pub mod start_from;
 pub mod subagents;
 pub mod transcript;
 pub mod usage;

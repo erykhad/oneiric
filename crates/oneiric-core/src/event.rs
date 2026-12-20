@@ -3,7 +3,7 @@
 
 use crate::{
     ApprovalOutcome, ApprovalRequest, GitAction, GitStep, PermissionMode, ProjectId, ProjectRoot,
-    ThreadId, Timestamp, TranscriptItem, TurnOutcome, TurnUsage,
+    StartFrom, ThreadId, Timestamp, TranscriptItem, TurnOutcome, TurnUsage,
 };
 
 /// A fact that happened. Events are never rejected once committed.
@@ -176,12 +176,20 @@ pub enum Event {
         turn: u64,
         item: TranscriptItem,
     },
-    /// The thread asked for a git worktree of its project, on a new
-    /// branch `branch`, to run in (ADR 0014). It is committed with the
-    /// thread's [`Event::ThreadCreated`].
+    /// The thread asked for a git worktree of its project, on the branch
+    /// `branch`, to run in (ADR 0014), starting from `start` (ADR 0019).
+    /// It is committed with the thread's [`Event::ThreadCreated`].
     WorktreeRequested {
         thread_id: ThreadId,
         branch: String,
+        start: StartFrom,
+    },
+    /// The thread's worktree drafted its first message, `text` (an issue
+    /// it started from): it goes before what the user sends first, in the
+    /// thread's first turn (ADR 0019).
+    FirstMessageSeeded {
+        thread_id: ThreadId,
+        text: String,
     },
     /// The thread's worktree is ready, at `path`.
     WorktreeCreated {
@@ -267,6 +275,7 @@ impl Event {
             | Self::TranscriptRecorded { thread_id, .. }
             | Self::WorktreeRequested { thread_id, .. }
             | Self::WorktreeCreated { thread_id, .. }
+            | Self::FirstMessageSeeded { thread_id, .. }
             | Self::WorktreeFailed { thread_id, .. }
             | Self::GitActionStarted { thread_id, .. }
             | Self::GitStepDone { thread_id, .. }

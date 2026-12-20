@@ -4,7 +4,9 @@
 //! folder's status (ADR 0015), and reading what a commit of a working
 //! folder would hold, to describe it (ADR 0016); and what the git button
 //! runs: committing every change, pushing and pulling (ADR 0017); and
-//! where a folder's branch is pushed, for its pull request (ADR 0018).
+//! where a folder's branch is pushed, for its pull request (ADR 0018);
+//! and what a worktree starts from: `origin`'s default branch after a
+//! fetch, an existing branch or a pull request's head (ADR 0019).
 //!
 //! The CLI, not a library: it is what the user's other tools run, it reads
 //! their configuration and hooks, and it refuses to clobber uncommitted
@@ -21,10 +23,12 @@ use oneiric_process::{ResolveError, Spawn};
 
 mod actions;
 mod push_target;
+mod start;
 mod status;
 
 pub use actions::{Commit, Pushed};
 pub use push_target::PushTarget;
+pub use start::{BranchRef, Checkout, ORIGIN};
 pub use status::{ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Status, Upstream};
 
 /// The file at a repository's root that names, in `.gitignore` syntax, the
@@ -98,33 +102,6 @@ impl Git {
         } else {
             message
         }))
-    }
-
-    /// Make a worktree of the repository at `repo` at `path`, on a new
-    /// branch `branch` from the repository's current commit, then copy in
-    /// the files [`WORKTREE_INCLUDE`] names ([`Git::copy_included`]).
-    /// `path`'s parent folders are made as needed; `path` itself must not
-    /// exist, and `branch` must be new, or git refuses.
-    pub fn add_worktree(&self, repo: &Path, path: &Path, branch: &str) -> Result<(), GitError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|source| GitError::Copy {
-                path: parent.to_owned(),
-                source,
-            })?;
-        }
-        self.run(
-            repo,
-            [
-                OsStr::new("worktree"),
-                OsStr::new("add"),
-                OsStr::new("-b"),
-                OsStr::new(branch),
-                path.as_os_str(),
-                OsStr::new("HEAD"),
-            ],
-        )?;
-        self.copy_included(repo, path)?;
-        Ok(())
     }
 
     /// Remove the worktree of the repository at `repo` that is at `path`,
@@ -370,6 +347,14 @@ mod tests {
         (dir, git)
     }
 
+    /// A new branch `branch` from the current commit.
+    fn new_branch(branch: &str) -> Checkout<'_> {
+        Checkout::NewBranch {
+            branch,
+            from: "HEAD",
+        }
+    }
+
     fn branch_of(git: &Git, dir: &Path) -> String {
         let out = git.run(dir, ["rev-parse", "--abbrev-ref", "HEAD"]).unwrap();
         String::from_utf8(out).unwrap().trim().to_owned()
@@ -380,8 +365,15 @@ mod tests {
         let (repo, git) = repo();
         let elsewhere = tempfile::tempdir().unwrap();
         let path = elsewhere.path().join("app").join("thread-2");
-        git.add_worktree(repo.path(), &path, "oneiric/thread-2")
-            .unwrap();
+        git.add_worktree(
+            repo.path(),
+            &path,
+            Checkout::NewBranch {
+                branch: "oneiric/thread-2",
+                from: "HEAD",
+            },
+        )
+        .unwrap();
         assert_eq!(fs::read_to_string(path.join("README.md")).unwrap(), "hello");
         assert_eq!(branch_of(&git, &path), "oneiric/thread-2");
         assert_eq!(
@@ -402,7 +394,8 @@ mod tests {
         fs::write(root.join(WORKTREE_INCLUDE), ".env\nnode_modules/\n").unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let path = elsewhere.path().join("wt");
-        git.add_worktree(root, &path, "oneiric/thread-3").unwrap();
+        git.add_worktree(root, &path, new_branch("oneiric/thread-3"))
+            .unwrap();
         assert_eq!(fs::read_to_string(path.join(".env")).unwrap(), "KEY=1\n");
         assert_eq!(
             fs::read_to_string(path.join("node_modules").join("pkg").join("index.js")).unwrap(),
@@ -417,7 +410,8 @@ mod tests {
         fs::write(repo.path().join(".env"), "KEY=1\n").unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let path = elsewhere.path().join("wt");
-        git.add_worktree(repo.path(), &path, "b").unwrap();
+        git.add_worktree(repo.path(), &path, new_branch("b"))
+            .unwrap();
         assert!(!path.join(".env").exists());
     }
 
@@ -426,7 +420,7 @@ mod tests {
         let plain = tempfile::tempdir().unwrap();
         let git = Git::find().unwrap();
         let err = git
-            .add_worktree(plain.path(), &plain.path().join("wt"), "b")
+            .add_worktree(plain.path(), &plain.path().join("wt"), new_branch("b"))
             .unwrap_err();
         assert!(
             matches!(&err, GitError::Failed(message) if message.contains("not a git repository")),
@@ -531,7 +525,11 @@ mod tests {
         let (repo, git) = repo();
         let elsewhere = tempfile::tempdir().unwrap();
         let err = git
-            .add_worktree(repo.path(), &elsewhere.path().join("wt"), "main")
+            .add_worktree(
+                repo.path(),
+                &elsewhere.path().join("wt"),
+                new_branch("main"),
+            )
             .unwrap_err();
         assert!(matches!(err, GitError::Failed(_)), "{err}");
     }
@@ -548,7 +546,7 @@ mod tests {
         let (repo, git) = repo();
         let elsewhere = tempfile::tempdir().unwrap();
         let path = elsewhere.path().join("app").join("thread-4");
-        git.add_worktree(repo.path(), &path, "oneiric/thread-4")
+        git.add_worktree(repo.path(), &path, new_branch("oneiric/thread-4"))
             .unwrap();
         fs::write(path.join("README.md"), "changed").unwrap();
         fs::write(path.join("new.txt"), "untracked").unwrap();
@@ -571,7 +569,7 @@ mod tests {
         let (repo, git) = repo();
         let elsewhere = tempfile::tempdir().unwrap();
         let path = elsewhere.path().join("wt");
-        git.add_worktree(repo.path(), &path, "oneiric/thread-5")
+        git.add_worktree(repo.path(), &path, new_branch("oneiric/thread-5"))
             .unwrap();
         fs::remove_dir_all(&path).unwrap();
         git.remove_worktree(repo.path(), &path).unwrap();

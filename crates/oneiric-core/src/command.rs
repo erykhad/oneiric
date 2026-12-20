@@ -2,8 +2,8 @@
 //! [`crate::decide`] accepts or rejects.
 
 use crate::{
-    ApprovalDecision, ApprovalRequest, GitAction, GitStep, ProjectId, ThreadId, Timestamp,
-    TranscriptItem, TurnOutcome, TurnUsage,
+    ApprovalDecision, ApprovalRequest, GitAction, GitStep, ProjectId, StartFrom, ThreadId,
+    Timestamp, TranscriptItem, TurnOutcome, TurnUsage,
 };
 
 /// A request to change state. Commands may be rejected.
@@ -25,18 +25,22 @@ pub enum Command {
         project_id: Option<ProjectId>,
     },
     /// Start a thread in project `project_id` that runs in a git worktree
-    /// of its own, on a new branch (ADR 0014). Messages sent before the
-    /// worktree is ready wait in the thread's queue.
+    /// of its own (ADR 0014), starting from `start` (ADR 0019). Messages
+    /// sent before the worktree is ready wait in the thread's queue.
     CreateThreadInWorktree {
         title: String,
         project_id: ProjectId,
+        start: StartFrom,
     },
     /// The thread's worktree is ready at `path` (an absolute path): what
-    /// [`crate::Effect::CreateWorktree`] reports. The first queued message,
-    /// if any, is sent.
+    /// [`crate::Effect::CreateWorktree`] reports, with what it drafted for
+    /// the thread's first message (`seed`: an issue, when asked for),
+    /// which goes before what the user sends first. The first queued
+    /// message, if any, is sent.
     RecordWorktree {
         thread_id: ThreadId,
         path: String,
+        seed: Option<String>,
     },
     /// The thread's worktree could not be made, for the reason `message`.
     FailWorktree {

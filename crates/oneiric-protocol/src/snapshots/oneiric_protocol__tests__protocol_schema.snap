@@ -194,10 +194,20 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Start a thread in the project `project_id` that works in a git\nworktree of its own, on a new branch, outside the project's folder.\nThe thread's row shows the worktree being made, then ready or\nfailed; messages sent before it is ready wait in the queue.",
+            "description": "Start a thread in the project `project_id` that works in a git\nworktree of its own, outside the project's folder, starting from\n`start` (left out: the folder's current commit, on a new branch).\nThe thread's row shows the worktree being made, then ready or\nfailed; messages sent before it is ready wait in the queue.",
             "properties": {
               "project_id": {
                 "$ref": "#/$defs/ProjectId"
+              },
+              "start": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WireStartFrom"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "title": {
                 "type": "string"
@@ -611,6 +621,113 @@ expression: json_schema()
             "type": "string"
           }
         ]
+      },
+      "WireStartFrom": {
+        "description": "What a thread's worktree starts from (`create_thread_in_worktree`'s\n`start`).",
+        "oneOf": [
+          {
+            "description": "The project folder's current commit, on a new branch.",
+            "properties": {
+              "from": {
+                "const": "current_commit",
+                "type": "string"
+              }
+            },
+            "required": [
+              "from"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The default branch's latest commit, fetched from `origin` first,\non a new branch (the current commit when there is no `origin`).",
+            "properties": {
+              "from": {
+                "const": "default_branch",
+                "type": "string"
+              }
+            },
+            "required": [
+              "from"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The existing branch `name`, checked out as it is: the local one,\nelse `origin`'s, which it then tracks.",
+            "properties": {
+              "from": {
+                "const": "branch",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Open pull request `number`, whose head is `origin`'s branch\n`branch`: fetched and checked out tracking it, so a push updates\nthe pull request.",
+            "properties": {
+              "branch": {
+                "type": "string"
+              },
+              "from": {
+                "const": "pull_request",
+                "type": "string"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "from",
+              "number",
+              "branch"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Issue `number`, titled `title`: as `default_branch`, on a new\nbranch named after it. With `seed`, the issue (read through `gh`)\ngoes before the first message the user sends (the row's `seed`\nuntil then).",
+            "properties": {
+              "from": {
+                "const": "issue",
+                "type": "string"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "seed": {
+                "default": false,
+                "type": "boolean"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "number",
+              "title"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireStartKind": {
+        "description": "What a `find_start_points` lists.",
+        "enum": [
+          "branch",
+          "pull_request",
+          "issue"
+        ],
+        "type": "string"
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -917,6 +1034,37 @@ expression: json_schema()
           "type",
           "request_id",
           "thread_id"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "List what a thread in project `project_id` can start its worktree\nfrom (ADR 0019): its branches, or its open pull requests or issues\non GitHub (through the user's `gh`), whose names or titles match\n`query` (all, when empty), at most 20. The reply is\n`start_points`, `rejected` (no such project) or `failed` (git or\n`gh` could not list them: not a repository, not on GitHub, not\nsigned in, …, in `reason`). Each reply answers its own request; a\nclient typing a search keeps only the latest's.",
+        "properties": {
+          "kind": {
+            "$ref": "#/$defs/WireStartKind"
+          },
+          "project_id": {
+            "$ref": "#/$defs/ProjectId"
+          },
+          "query": {
+            "default": "",
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "find_start_points",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "project_id",
+          "kind"
         ],
         "type": "object"
       }
@@ -2689,6 +2837,90 @@ expression: json_schema()
           }
         ]
       },
+      "WireStartPoint": {
+        "description": "Something a thread's worktree can start from, found by a\n`find_start_points`.",
+        "oneOf": [
+          {
+            "description": "A branch to check out: local, or only `origin`'s.",
+            "properties": {
+              "kind": {
+                "const": "branch",
+                "type": "string"
+              },
+              "local": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name",
+              "local"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An open pull request; its head branch `branch` is checked out.\nOne `from_fork` has its head in a fork, which cannot be checked\nout yet.",
+            "properties": {
+              "branch": {
+                "type": "string"
+              },
+              "from_fork": {
+                "type": "boolean"
+              },
+              "kind": {
+                "const": "pull_request",
+                "type": "string"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "number",
+              "title",
+              "branch",
+              "from_fork"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An open issue, and the new branch a thread started from it works\non.",
+            "properties": {
+              "branch": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "issue",
+                "type": "string"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "number",
+              "title",
+              "branch"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WireStreaming": {
         "description": "What the agent is writing now, as far as it has got.",
         "properties": {
@@ -2939,6 +3171,13 @@ expression: json_schema()
               "type": "integer"
             },
             "type": "array"
+          },
+          "seed": {
+            "description": "What goes before the first message the user sends it, in its\nfirst turn: the issue its worktree started from (ADR 0019). Left\nout once that turn has started, or if it has none.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "status": {
             "$ref": "#/$defs/WireThreadStatus",
@@ -3649,7 +3888,7 @@ expression: json_schema()
         "description": "A thread's own git worktree.",
         "properties": {
           "branch": {
-            "description": "The branch it was made on.",
+            "description": "The branch it works on.",
             "type": "string"
           },
           "status": {
@@ -4351,6 +4590,38 @@ expression: json_schema()
           "request_id",
           "subject",
           "body"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "What a `find_start_points` found, best match first. `base` is\nwhere a new branch starts (`origin/main`), when the project knows\n`origin`'s default branch without asking it.",
+        "properties": {
+          "base": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "points": {
+            "items": {
+              "$ref": "#/$defs/WireStartPoint"
+            },
+            "type": "array"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "start_points",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "points"
         ],
         "type": "object"
       },

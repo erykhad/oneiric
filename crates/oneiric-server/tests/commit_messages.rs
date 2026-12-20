@@ -157,6 +157,7 @@ async fn a_thread_in_a_worktree_drafts_from_its_worktree() {
     let thread = WireCommand::CreateThreadInWorktree {
         title: "t".into(),
         project_id: ProjectId::new(1),
+        start: None,
     };
     let id = created(&mut client, thread).await;
     let path = tokio::time::timeout(Duration::from_secs(30), async {

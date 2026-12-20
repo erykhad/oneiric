@@ -38,6 +38,7 @@ mod event;
 mod git;
 mod ids;
 mod root;
+mod start;
 mod state;
 mod tasks;
 mod transcript;
@@ -54,6 +55,7 @@ pub use event::{Event, Subject};
 pub use git::{GitAction, GitRun, GitRunState, GitStep, thread_branch};
 pub use ids::{ProjectId, ThreadId, Timestamp};
 pub use root::ProjectRoot;
+pub use start::{StartFrom, issue_branch};
 pub use state::{Project, State, Thread, Worktree, WorktreeState};
 pub use tasks::{Task, TaskState, ThreadTasks, ToolUse};
 pub use transcript::{

@@ -197,6 +197,17 @@ impl EngineHandle {
         self.call(Request::ProjectFolders { reply }, rx).await
     }
 
+    /// The folder of project `project_id`, archived or not, as the
+    /// projection now says; `None` for a project that does not exist.
+    pub async fn project_root(
+        &self,
+        project_id: oneiric_core::ProjectId,
+    ) -> Result<Option<oneiric_core::ProjectRoot>, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(Request::ProjectRoot { project_id, reply }, rx)
+            .await
+    }
+
     pub(crate) async fn latest_seq(&self) -> Result<u64, EngineError> {
         let (reply, rx) = oneshot::channel();
         self.call(Request::LatestSeq { reply }, rx).await?
@@ -397,6 +408,27 @@ mod tests {
             matches!(&folders[..], [(id, WorkingFolder::Project(_))] if *id == ThreadId::new(1)),
             "{folders:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_projects_folder_comes_from_the_projection() {
+        let engine = engine();
+        let root = std::env::temp_dir().to_string_lossy().into_owned();
+        engine
+            .execute(Command::CreateProject {
+                root: root.clone(),
+                name: None,
+            })
+            .await
+            .unwrap();
+        let project = oneiric_core::ProjectId::new(1);
+        let found = engine.project_root(project).await.unwrap().unwrap();
+        assert_eq!(
+            std::path::Path::new(found.as_str()),
+            std::path::Path::new(&root).components().as_path()
+        );
+        let missing = oneiric_core::ProjectId::new(2);
+        assert_eq!(engine.project_root(missing).await.unwrap(), None);
     }
 
     #[tokio::test]

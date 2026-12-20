@@ -49,6 +49,7 @@ use self::submissions::{Pending, Submissions};
 use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
 use super::cards::PendingAsk;
 use super::changes::ChangesModel;
+use super::start_from::{StartPicker, StartSearch, StartTab};
 use super::subagents::SubagentsModel;
 use super::transcript::{Actions, Row as TranscriptRow, TranscriptModel};
 use super::usage::UsageMeter;
@@ -120,6 +121,9 @@ pub struct ThreadRow {
     pub worktree: Option<WireWorktree>,
     /// The git action it runs, or ran last.
     pub git: Option<WireGitRun>,
+    /// What goes before the first message sent to it (an issue it
+    /// started from), until its first turn.
+    pub seed: Option<String>,
 }
 
 /// What a thread's composer says about its worktree, at the end of its
@@ -413,6 +417,8 @@ pub struct WorkspaceModel {
     /// The draft's choice of a worktree, once the user made one; until
     /// then it is its project's last choice.
     draft_worktree: Option<bool>,
+    /// What the draft's worktree starts from (ADR 0019).
+    start: StartPicker,
     /// The row whose name is being edited, if any: one at a time.
     renaming: Option<Target>,
     /// A thread this window created, to select when its row arrives (the
@@ -473,6 +479,7 @@ impl Default for WorkspaceModel {
             archived_open: false,
             selection: Selection::Draft(Group::NoProject),
             draft_worktree: None,
+            start: StartPicker::default(),
             renaming: None,
             opening: None,
             opened: None,
@@ -900,6 +907,7 @@ impl WorkspaceModel {
     pub fn start_draft(&mut self, group: Group) {
         self.selection = Selection::Draft(group);
         self.draft_worktree = None;
+        self.start = StartPicker::default();
         self.archived_open = false;
         self.rebuild();
     }
@@ -908,6 +916,90 @@ impl WorkspaceModel {
     /// (a draft in no project has none to choose).
     pub fn set_draft_worktree(&mut self, worktree: bool) {
         self.draft_worktree = Some(worktree);
+    }
+
+    /// What the draft's worktree starts from, and what is offered.
+    pub fn start_picker(&self) -> &StartPicker {
+        &self.start
+    }
+
+    /// The project a draft's worktree would be made of: the draft's, when
+    /// it is to work in its own worktree.
+    fn draft_worktree_project(&self) -> Option<ProjectId> {
+        let Selection::Draft(group) = self.selection else {
+            return None;
+        };
+        match self.center() {
+            Center::Draft {
+                worktree: Some(true),
+                ..
+            } => group.project_id(),
+            _ => None,
+        }
+    }
+
+    /// The search for where the draft's new branch starts, the first time
+    /// its worktree's picker shows (`find_start_points` for its project).
+    pub fn first_start_search(&mut self) -> Option<(ProjectId, StartSearch)> {
+        let project = self.draft_worktree_project()?;
+        Some((project, self.start.first_search()?))
+    }
+
+    /// Show the picker's `tab`; returns the search to send at once.
+    pub fn select_start_tab(&mut self, tab: StartTab) -> Option<(ProjectId, StartSearch)> {
+        let project = self.draft_worktree_project()?;
+        Some((project, self.start.select_tab(tab)))
+    }
+
+    /// The picker's search is now `query`: returns its generation, to
+    /// send with [`Self::start_search_for`] once typing pauses.
+    pub fn set_start_query(&mut self, query: &str) -> u64 {
+        self.start.set_query(query)
+    }
+
+    /// The search to send for generation `search`, unless typing has gone
+    /// on since.
+    pub fn start_search_for(&mut self, search: u64) -> Option<(ProjectId, StartSearch)> {
+        let project = self.draft_worktree_project()?;
+        Some((project, self.start.search_for(search)?))
+    }
+
+    /// What the daemon found for the picker's search `search`.
+    pub fn start_points(
+        &mut self,
+        search: u64,
+        found: Result<(Option<String>, Vec<oneiric_protocol::start::WireStartPoint>), String>,
+    ) {
+        self.start.found(search, found);
+    }
+
+    /// Pick the picker's row `index`.
+    pub fn select_start(&mut self, index: usize) {
+        self.start.select(index);
+    }
+
+    /// Whether the picked issue goes in the first message.
+    pub fn set_start_seed(&mut self, seed: bool) {
+        self.start.set_seed(seed);
+    }
+
+    /// Whether the draft's composer can send `text`: something typed, or
+    /// a picked issue or pull request to name the thread after; and, in a
+    /// worktree, something picked to start from when its tab needs it.
+    pub fn draft_ready(&self, text: &str) -> bool {
+        if self.draft_worktree_project().is_none() {
+            return composer_ready(text);
+        }
+        self.start.start().is_some() && (composer_ready(text) || self.start.title().is_some())
+    }
+
+    /// What the selected thread's composer says goes with the first
+    /// message: the first line of its seed (the issue it started from),
+    /// until its first turn.
+    pub fn seed_note(&self) -> Option<String> {
+        let seed = self.thread(self.selected_thread()?)?.seed.as_deref()?;
+        let first = seed.lines().next().unwrap_or_default().trim();
+        Some(format!("Sent with your first message: {first}"))
     }
 
     /// Hide or show `group`'s threads.
@@ -934,20 +1026,23 @@ impl WorkspaceModel {
         let Selection::Draft(group) = self.selection else {
             return None;
         };
-        let command = match (group.project_id(), self.center()) {
-            (
-                Some(project_id),
-                Center::Draft {
-                    worktree: Some(true),
-                    ..
-                },
-            ) => WireCommand::CreateThreadInWorktree {
+        let command = match self.draft_worktree_project() {
+            Some(project_id) => {
+                // A thread from an issue or pull request is named after it
+                // unless the user typed a title.
+                let title = match self.start.title() {
+                    Some(picked) if !composer_ready(title) => picked,
+                    _ => title.to_owned(),
+                };
+                WireCommand::CreateThreadInWorktree {
+                    title,
+                    project_id,
+                    start: Some(self.start.start()?),
+                }
+            }
+            None => WireCommand::CreateThread {
                 title: title.to_owned(),
-                project_id,
-            },
-            (project_id, _) => WireCommand::CreateThread {
-                title: title.to_owned(),
-                project_id,
+                project_id: group.project_id(),
             },
         };
         let pending = Pending::Thread {
@@ -1901,6 +1996,7 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         permission_mode: thread.permission_mode,
         worktree: thread.worktree.as_deref().cloned(),
         git: thread.git.as_deref().cloned(),
+        seed: thread.seed.clone(),
     }
 }
 
@@ -1916,6 +2012,7 @@ fn has_worktree(thread: &ThreadRow) -> bool {
 mod tests {
     use super::*;
     use crate::view_model::Tone;
+    use oneiric_protocol::start::{WireStartFrom, WireStartKind, WireStartPoint};
 
     #[test]
     fn the_account_is_the_daemons_user_and_machine() {
@@ -1978,6 +2075,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         }
     }
 
@@ -2252,6 +2350,7 @@ mod tests {
             WireCommand::CreateThreadInWorktree {
                 title: "Fix login".into(),
                 project_id: ProjectId::new(2),
+                start: Some(WireStartFrom::DefaultBranch),
             }
         );
         // A new draft starts from the project's choice again.
@@ -2269,6 +2368,73 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A draft's worktree starts from what its picker picked: searches
+    /// go for its project, a picked issue names the thread when nothing
+    /// is typed, and a tab that needs a pick sends nothing until one is
+    /// made (ADR 0019).
+    #[test]
+    fn a_drafts_worktree_starts_from_what_was_picked() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.start_draft(Group::Project(ProjectId::new(1)));
+        model.set_draft_worktree(true);
+        let (project, first) = model.first_start_search().unwrap();
+        assert_eq!(project, ProjectId::new(1));
+        assert_eq!(model.first_start_search(), None, "once");
+        model.start_points(first.id, Ok((Some("origin/main".into()), Vec::new())));
+        let (_, search) = model.select_start_tab(StartTab::Issue).unwrap();
+        assert_eq!(search.kind, WireStartKind::Issue);
+        assert!(!model.draft_ready(""), "nothing picked");
+        assert_eq!(model.submit_create_thread("Fix it"), None);
+        model.start_points(
+            search.id,
+            Ok((
+                None,
+                vec![WireStartPoint::Issue {
+                    number: 12345,
+                    title: "CSV export breaks on emoji".into(),
+                    branch: "12345-csv-export-breaks-on-emoji".into(),
+                }],
+            )),
+        );
+        model.select_start(0);
+        assert!(model.draft_ready(""));
+        let (_, command) = model.submit_create_thread("").unwrap();
+        assert_eq!(
+            command,
+            WireCommand::CreateThreadInWorktree {
+                title: "CSV export breaks on emoji".into(),
+                project_id: ProjectId::new(1),
+                start: Some(WireStartFrom::Issue {
+                    number: 12345,
+                    title: "CSV export breaks on emoji".into(),
+                    seed: true,
+                }),
+            }
+        );
+        // Working in the local checkout, the picker plays no part.
+        model.set_draft_worktree(false);
+        assert_eq!(model.select_start_tab(StartTab::Branch), None);
+        assert!(!model.draft_ready(""));
+    }
+
+    /// A thread's seed (an issue it started from) goes with its first
+    /// message: its composer says so, by the issue's first line.
+    #[test]
+    fn a_threads_seed_is_named_on_its_composer() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        let mut row = thread(9, Some(1), "CSV export breaks on emoji");
+        row.seed = Some("Issue #12345: CSV export breaks on emoji\nhttps://x\n\nBody".into());
+        model.upsert_thread(&row);
+        model.select_thread(ThreadId::new(9));
+        assert_eq!(
+            model.seed_note().as_deref(),
+            Some("Sent with your first message: Issue #12345: CSV export breaks on emoji")
+        );
+        row.seed = None;
+        model.upsert_thread(&row);
+        assert_eq!(model.seed_note(), None);
     }
 
     /// The selected thread's composer says where it works: its branch in

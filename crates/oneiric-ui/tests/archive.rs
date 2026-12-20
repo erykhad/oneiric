@@ -91,6 +91,7 @@ fn the_clock_shows_the_archive_and_its_rows_unarchive(cx: &mut TestAppContext) {
         permission_mode: None,
         worktree: None,
         git: None,
+        seed: None,
     };
     cx.update(|window, cx| view.update(cx, |view, cx| view.upsert_thread(&archived, window, cx)));
     cx.run_until_parked();
@@ -184,6 +185,7 @@ fn with_everything_archived_the_placeholder_shows(cx: &mut TestAppContext) {
         permission_mode: None,
         worktree: None,
         git: None,
+        seed: None,
     };
     cx.update(|window, cx| view.update(cx, |view, cx| view.upsert_thread(&archived, window, cx)));
     cx.run_until_parked();
@@ -221,6 +223,7 @@ fn clicking_an_archived_thread_opens_it_in_the_projects(cx: &mut TestAppContext)
         permission_mode: None,
         worktree: None,
         git: None,
+        seed: None,
     };
     cx.update(|window, cx| view.update(cx, |view, cx| view.upsert_thread(&archived, window, cx)));
     cx.run_until_parked();

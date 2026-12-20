@@ -4,7 +4,8 @@
 //! [`Command`], decided like any other.
 
 use crate::{
-    ApprovalDecision, Command, GitAction, PermissionMode, ProjectRoot, ThreadId, WorkingFolder,
+    ApprovalDecision, Command, GitAction, PermissionMode, ProjectRoot, StartFrom, ThreadId,
+    WorkingFolder,
 };
 
 /// A side effect a decision asks for, committed with its events so it
@@ -75,19 +76,26 @@ pub enum Effect {
     /// anything more: the thread was deleted. The executor hands it to
     /// the effect that owns the process, which closes it.
     EndRun { thread_id: ThreadId },
-    /// Make a git worktree of the repository at `repo` for the thread, on
-    /// a new branch `branch` from the repository's current commit, and
-    /// copy into it the files its `.worktreeinclude` names. The executor
-    /// chooses where it goes (outside the repository) and reports it with
-    /// [`Command::RecordWorktree`], or why it could not with
+    /// Make a git worktree of the repository at `repo` for the thread on
+    /// the branch `branch`, starting from `start` (ADR 0019): a new
+    /// branch from the current commit, or from the default branch fetched
+    /// from `origin`; or the existing branch, or a pull request's head
+    /// fetched from `origin`, checked out. Then copy into it the files its
+    /// `.worktreeinclude` names. The executor chooses where it goes
+    /// (outside the repository) and reports it with
+    /// [`Command::RecordWorktree`], with the issue as a first message when
+    /// `start` asks for one, or why it could not with
     /// [`Command::FailWorktree`] (ADR 0014).
     CreateWorktree {
         thread_id: ThreadId,
         repo: ProjectRoot,
         branch: String,
+        start: StartFrom,
     },
     /// Remove the deleted thread's worktree of the repository at `repo`,
-    /// uncommitted changes and all, and its branch `branch`: at `path`,
+    /// uncommitted changes and all, and its branch `branch` if the thread
+    /// made it (`None`: it checked out one that was there before it,
+    /// which stays): at `path`,
     /// where it was recorded, or, when it never was (still being made, or
     /// failed, perhaps half made), where the executor made it, once making
     /// it has ended. The executor removes nothing outside its worktrees
@@ -98,7 +106,7 @@ pub enum Effect {
         thread_id: ThreadId,
         repo: ProjectRoot,
         path: Option<String>,
-        branch: String,
+        branch: Option<String>,
     },
     /// Run git action `action` in `folder` (ADR 0017): move the changes to
     /// the new branch `new_branch` first, if given; commit every change
