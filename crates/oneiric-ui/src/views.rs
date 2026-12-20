@@ -813,6 +813,17 @@ impl WorkspaceView {
     }
 
     /// The plan usage the daemon sent, for the status bar's meter.
+    /// GitHub as the daemon last read it: each thread's pull request, for
+    /// the sidebar and the branch row.
+    pub fn set_github(
+        &mut self,
+        github: &oneiric_protocol::github::WireGithub,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.set_github(github);
+        cx.notify();
+    }
+
     pub fn set_usage(&mut self, usage: WireUsage, cx: &mut Context<Self>) {
         self.model.set_usage(Some(usage));
         cx.notify();

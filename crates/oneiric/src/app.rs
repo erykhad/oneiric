@@ -333,6 +333,14 @@ impl AppView {
                 model.show_providers(providers);
                 cx.notify();
             }),
+            Update::Github(github) => {
+                self.workspace
+                    .update(cx, |view, cx| view.set_github(&github, cx));
+                self.settings.update(cx, |model, cx| {
+                    model.show_github(github);
+                    cx.notify();
+                });
+            }
             Update::TranscriptPage {
                 thread_id,
                 before,

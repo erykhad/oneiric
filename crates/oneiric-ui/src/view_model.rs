@@ -17,8 +17,8 @@ pub use workspace::{
     Selection, SidebarBody, SidebarEntry, Target, ThreadRow, WorkspaceModel,
 };
 pub use workspace::{
-    CHANGES_FIXTURES, CONVERSATION_FIXTURES, MESSAGE_PLACEHOLDER, QUEUE_PLACEHOLDER, QueueEntry,
-    QueueList, SUBAGENTS_FIXTURES,
+    CHANGES_FIXTURES, CONVERSATION_FIXTURES, GITHUB_FIXTURES, MESSAGE_PLACEHOLDER,
+    QUEUE_PLACEHOLDER, QueueEntry, QueueList, SUBAGENTS_FIXTURES,
 };
 pub use workspace::{CommitEditor, GitClick, GitGuard, GuardAnswer};
 
@@ -26,6 +26,7 @@ pub mod auto_resume;
 pub mod cards;
 pub mod changes;
 pub mod git_bar;
+pub mod pull_request;
 pub mod settings;
 pub mod subagents;
 pub mod transcript;

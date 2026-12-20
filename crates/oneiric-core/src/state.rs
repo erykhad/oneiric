@@ -134,6 +134,25 @@ impl State {
         Some(crate::decide::working_folder(self, thread))
     }
 
+    /// The working folder of each thread the sidebar shows (neither it
+    /// nor its project archived) that works in a project's folder or its
+    /// own worktree, by thread: the folders whose branches' pull requests
+    /// are looked up (ADR 0018). A thread in no project works in the home
+    /// folder, which is no repository of its own.
+    pub fn project_folders(&self) -> Vec<(ThreadId, crate::WorkingFolder)> {
+        self.threads
+            .values()
+            .filter(|thread| thread.archived_at.is_none())
+            .filter(|thread| {
+                thread
+                    .project_id
+                    .and_then(|id| self.projects.get(&id))
+                    .is_some_and(|project| project.archived_at.is_none())
+            })
+            .map(|thread| (thread.id, crate::decide::working_folder(self, thread)))
+            .collect()
+    }
+
     fn git_mut(&mut self, thread_id: ThreadId) -> Option<&mut GitRun> {
         self.threads.get_mut(&thread_id)?.git.as_mut()
     }

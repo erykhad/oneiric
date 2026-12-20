@@ -101,6 +101,9 @@ pub enum Update {
     /// The providers the daemon has, each with its setup as it last
     /// checked it: the whole list.
     Providers(Vec<WireProviderStatus>),
+    /// GitHub as the daemon last read it through the user's `gh`: whether
+    /// it is signed in, and every thread's pull request.
+    Github(oneiric_protocol::github::WireGithub),
     /// A page of the followed thread's turns: the newest (`before` is
     /// `None`) or one asked for with [`CommandSender::read_transcript`].
     TranscriptPage {
@@ -163,8 +166,8 @@ enum Submission {
     Setting(SubmissionId, SettingWrite),
     /// Check the providers again; nothing replies but their statuses.
     CheckProviders,
-    /// Read the followed thread's git status again; nothing replies but
-    /// the status.
+    /// Read the followed thread's git status and every thread's pull
+    /// request again; nothing replies but the status and GitHub.
     RefreshGitStatus,
     /// Follow this thread's transcript (or none); kept across reconnects.
     Follow(Option<ThreadId>),
@@ -256,8 +259,9 @@ impl CommandSender {
         self.submit(Submission::CheckProviders)
     }
 
-    /// Ask the daemon to read the followed thread's git status again; it
-    /// arrives as [`Update::GitStatus`]. Dropped while not connected.
+    /// Ask the daemon to read the followed thread's git status and the
+    /// threads' pull requests again; they arrive as [`Update::GitStatus`]
+    /// and [`Update::Github`]. Dropped while not connected.
     pub fn refresh_git_status(&self) {
         let _ = self.submit(Submission::RefreshGitStatus);
     }
@@ -418,6 +422,9 @@ async fn serve(
     if let Err(err) = client.watch_providers().await {
         return Stop::Lost(err.to_string());
     }
+    if let Err(err) = client.watch_github().await {
+        return Stop::Lost(err.to_string());
+    }
     if following.thread.is_some()
         && let Err(err) = client.watch_transcript(following.thread).await
     {
@@ -462,6 +469,7 @@ async fn serve(
                     Ok(Incoming::Message(ServerMessage::Providers { providers })) => {
                         Update::Providers(providers)
                     }
+                    Ok(Incoming::Message(ServerMessage::Github(github))) => Update::Github(github),
                     Ok(Incoming::Message(ServerMessage::TranscriptPage {
                         thread_id,
                         before,
@@ -565,7 +573,10 @@ async fn serve(
                         }
                     }
                     Submission::CheckProviders => client.check_providers().await,
-                    Submission::RefreshGitStatus => client.refresh_git_status().await,
+                    Submission::RefreshGitStatus => match client.refresh_git_status().await {
+                        Ok(()) => client.refresh_pull_requests().await,
+                        Err(err) => Err(err),
+                    },
                 };
                 if let Err(err) = sent {
                     // The frame may have gone out before the send failed:

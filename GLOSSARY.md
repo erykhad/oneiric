@@ -121,6 +121,12 @@
   commit (every change), commit and push, push, or pull. Logged as
   events, one at a time and never during a turn; shown on the thread's
   row and as one entry in its last turn.
+- **Pull request (thread's)**: the open (else newest) pull request of
+  the branch a thread's working folder pushes to, as GitHub says through
+  the user's own `gh`: number, title, state (open, draft, merged,
+  closed), review decision, checks rollup, base branch. Read for every
+  shown thread in one batched query by one daemon-wide monitor while
+  clients watch, never logged (ADR 0018).
 - **Pending request**: something a provider asked during a turn that waits
   for the user's answer: an approval, a question, or a plan to accept. It
   ends when answered, withdrawn by the provider, or when its turn ends

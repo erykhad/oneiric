@@ -50,6 +50,9 @@ pub(crate) enum Request {
         thread_id: ThreadId,
         reply: oneshot::Sender<Option<WorkingFolder>>,
     },
+    ProjectFolders {
+        reply: oneshot::Sender<Vec<(ThreadId, WorkingFolder)>>,
+    },
     /// Stop the engine (see [`crate::EngineHandle::shutdown`]); `reply`
     /// is answered once it has stopped and closed the store.
     Shutdown { reply: oneshot::Sender<()> },
@@ -198,6 +201,9 @@ impl<C: Clock> Actor<C> {
             }
             Request::WorkingFolder { thread_id, reply } => {
                 let _ = reply.send(self.state.working_folder(thread_id));
+            }
+            Request::ProjectFolders { reply } => {
+                let _ = reply.send(self.state.project_folders());
             }
             // `run` stops on it before handing requests here.
             Request::Shutdown { .. } => {}

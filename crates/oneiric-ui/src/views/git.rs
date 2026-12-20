@@ -104,6 +104,17 @@ impl WorkspaceView {
                     .text_color(colors.color(Color::Muted))
                     .child(summary)
             }))
+            .children(bar.pull_request.clone().map(|(label, about)| {
+                let tip = about.clone();
+                div()
+                    .id("git-pull-request")
+                    .flex_none()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.color(Color::Tone(label.tone)))
+                    .child(label.label)
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .tagged(Tag::new(selector::GIT_PULL_REQUEST, Role::Status, about))
+            }))
             .child(div().flex_1())
             .child(button)
             .child(menu);

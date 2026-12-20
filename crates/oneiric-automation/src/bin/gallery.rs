@@ -423,6 +423,38 @@ fn providers_fixture(component: &str) -> Option<SettingsModel> {
                 )),
             ))
         }
+        // GitHub's card under Claude's (ADR 0018).
+        "settings-providers-github" | "settings-providers-github-signed-out" => {
+            use oneiric_protocol::github::{WireGhCli, WireGhSignIn, WireGithub};
+            let mut model = model(
+                None,
+                status(
+                    found(installed, WireFoundBy::InstallFolder, tested()),
+                    pro(),
+                ),
+            );
+            let sign_in = if component == "settings-providers-github" {
+                WireGhSignIn::SignedIn {
+                    login: "octocat".into(),
+                }
+            } else {
+                WireGhSignIn::SignedOut
+            };
+            model.show_github(WireGithub {
+                checking: false,
+                checked_at_ms: Some(1),
+                cli: WireGhCli::Found {
+                    path: r"C:\Program Files\GitHub CLI\gh.exe".into(),
+                    version: Some("2.106.0".into()),
+                    sign_in,
+                },
+                pull_requests: Vec::new(),
+                read_at_ms: None,
+                stale: false,
+                problem: None,
+            });
+            Some(model)
+        }
         "settings-providers-disconnected" => {
             let mut model = SettingsModel::default();
             model.set_status(ConnectionStatus::Disconnected("connection refused".into()));
@@ -551,6 +583,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
         _ => WorkspaceModel::fixture_conversation(component)
             .or_else(|| WorkspaceModel::fixture_subagents(component))
             .or_else(|| WorkspaceModel::fixture_changes(component))
+            .or_else(|| WorkspaceModel::fixture_github(component))
             .map(|model| (model, WorkspaceModel::fixture_typed(component))),
     }
 }

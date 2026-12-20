@@ -2,15 +2,27 @@
 //! button"): the branch row at the bottom of the Changes tab, with one
 //! button whose label is the next useful step and a menu with every step.
 //!
-//! The daemon says how the thread's folder stands (its git status) and
-//! what git action the thread runs or ran last (its row); this lays the
-//! row out: which step comes next, which steps the menu offers, what a
-//! running action has done, and why the last one stopped, if it did.
+//! The daemon says how the thread's folder stands (its git status), what
+//! git action the thread runs or ran last (its row) and its branch's pull
+//! request (ADR 0018); this lays the row out: which step comes next, which
+//! steps the menu offers, the pull request's number beside the branch,
+//! what a running action has done, and why the last one stopped, if it
+//! did.
+//!
+//! Board 2's labels that only need data follow the pull request: with one
+//! open, changes are "Commit & push" (the pull request updates) and
+//! commits are "Push". Those that open, update or merge one ("Commit, push
+//! & open PR", "Update branch", "Squash and merge") come with the slices
+//! that add those actions; until then a branch with no pull request reads
+//! the same as one with.
 
 use oneiric_protocol::WireThreadStatus;
 use oneiric_protocol::git::{
     WireGitAction, WireGitRun, WireGitRunState, WireGitStatus, WireGitStep, WireRepoStatus,
 };
+use oneiric_protocol::github::WirePullRequest;
+
+use crate::view_model::pull_request::{self, PullRequestLabel};
 
 /// What the user can ask the git button for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +72,9 @@ pub struct GitBar {
     pub branch: String,
     /// What the branch has: "4 changed", "↑2", "↓1".
     pub summary: Option<String>,
+    /// The branch's pull request beside it ("#31 ✓"), and what its
+    /// tooltip says.
+    pub pull_request: Option<(PullRequestLabel, String)>,
     /// The button: the next step, or "Up to date" (dimmed, no step).
     pub label: String,
     pub next: Option<GitChoice>,
@@ -79,12 +94,14 @@ pub const UP_TO_DATE_LABEL: &str = "Up to date";
 pub const TURN_RUNNING_LABEL: &str = "Git waits until the turn ends";
 
 /// The branch row for a thread whose folder stands as `status` says, in
-/// the state `thread_status` says, running or having run `run`. `None`
-/// unless the folder is in a repository.
+/// the state `thread_status` says, running or having run `run`, whose
+/// branch has `pull` as its pull request. `None` unless the folder is in a
+/// repository.
 pub fn git_bar(
     status: Option<&WireGitStatus>,
     thread_status: &WireThreadStatus,
     run: Option<&WireGitRun>,
+    pull: Option<&WirePullRequest>,
 ) -> Option<GitBar> {
     let Some(WireGitStatus::Repository(repo)) = status else {
         return None;
@@ -139,6 +156,12 @@ pub fn git_bar(
             .clone()
             .unwrap_or_else(|| "Detached HEAD".to_owned()),
         summary: summary(changed, ahead, behind),
+        pull_request: pull.map(|pull| {
+            (
+                pull_request::branch_label(pull),
+                pull_request::describe(pull),
+            )
+        }),
         label: match (running, next) {
             (Some(run), _) => running_label(run).to_owned(),
             (None, Some(next)) => next.label().to_owned(),
@@ -246,7 +269,7 @@ mod tests {
     }
 
     fn bar(status: WireGitStatus) -> GitBar {
-        git_bar(Some(&status), &WireThreadStatus::Idle, None).unwrap()
+        git_bar(Some(&status), &WireThreadStatus::Idle, None, None).unwrap()
     }
 
     /// Board 2: one button, always the next step.
@@ -284,6 +307,38 @@ mod tests {
         assert_eq!(bar(repo(0, Some((0, 0)), true)).next, None);
     }
 
+    /// Board 2's rows with a pull request open: changes are committed and
+    /// pushed to it, commits pushed; its number shows beside the branch.
+    #[test]
+    fn with_a_pull_request_open_the_button_updates_it() {
+        use oneiric_protocol::github::{WireChecks, WirePullRequestState, WireReviewDecision};
+        let open = pull_request::fixture(31, WirePullRequestState::Open, None, None);
+        let with_pull = |status: WireGitStatus, pull: &WirePullRequest| {
+            git_bar(Some(&status), &WireThreadStatus::Idle, None, Some(pull)).unwrap()
+        };
+        let changes = with_pull(repo(4, Some((0, 0)), true), &open);
+        assert_eq!(changes.label, "Commit & push");
+        assert_eq!(
+            changes.pull_request.map(|(label, tip)| (label.label, tip)),
+            Some((
+                "#31".into(),
+                "Pull request #31 (open) into main: PR 31".into()
+            ))
+        );
+        assert_eq!(with_pull(repo(0, Some((2, 0)), true), &open).label, "Push");
+        // Ready to merge: the number gets its check.
+        let ready = pull_request::fixture(
+            31,
+            WirePullRequestState::Open,
+            Some(WireChecks::Passing),
+            Some(WireReviewDecision::Approved),
+        );
+        let up_to_date = with_pull(repo(0, Some((0, 0)), true), &ready);
+        assert_eq!(up_to_date.label, UP_TO_DATE_LABEL);
+        assert_eq!(up_to_date.pull_request.unwrap().0.label, "#31 ✓");
+        assert_eq!(bar(repo(0, Some((0, 0)), true)).pull_request, None);
+    }
+
     #[test]
     fn the_menu_offers_what_can_run() {
         let menu = bar(repo(0, Some((2, 0)), true)).menu;
@@ -302,7 +357,7 @@ mod tests {
     #[test]
     fn a_turn_or_an_action_running_keeps_the_button_waiting() {
         let status = repo(4, Some((0, 0)), true);
-        let in_turn = git_bar(Some(&status), &WireThreadStatus::Running, None).unwrap();
+        let in_turn = git_bar(Some(&status), &WireThreadStatus::Running, None, None).unwrap();
         assert_eq!(in_turn.busy.as_deref(), Some(TURN_RUNNING_LABEL));
         assert!(in_turn.menu.iter().all(|(_, can)| !can));
         let run = WireGitRun {
@@ -314,7 +369,7 @@ mod tests {
             }],
             outcome: WireGitRunState::Running,
         };
-        let running = git_bar(Some(&status), &WireThreadStatus::Idle, Some(&run)).unwrap();
+        let running = git_bar(Some(&status), &WireThreadStatus::Idle, Some(&run), None).unwrap();
         assert_eq!(running.label, "Pushing…");
         assert_eq!(running.progress, ["Committed abc1234 · Add x"]);
         assert!(running.busy.is_some());
@@ -331,7 +386,7 @@ mod tests {
             },
         };
         let status = repo(0, Some((1, 0)), true);
-        let bar = git_bar(Some(&status), &WireThreadStatus::Idle, Some(&run)).unwrap();
+        let bar = git_bar(Some(&status), &WireThreadStatus::Idle, Some(&run), None).unwrap();
         assert_eq!(bar.failure.as_deref(), Some("rejected"));
         assert_eq!(bar.label, "Push", "the button is ready again");
     }
@@ -364,10 +419,11 @@ mod tests {
             git_bar(
                 Some(&WireGitStatus::NotARepository),
                 &WireThreadStatus::Idle,
+                None,
                 None
             ),
             None
         );
-        assert_eq!(git_bar(None, &WireThreadStatus::Idle, None), None);
+        assert_eq!(git_bar(None, &WireThreadStatus::Idle, None, None), None);
     }
 }

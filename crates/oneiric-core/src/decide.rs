@@ -4350,6 +4350,67 @@ mod tests {
         assert_eq!(projectless.working_folder(ThreadId::new(99)), None);
     }
 
+    #[test]
+    fn the_folders_whose_pull_requests_are_looked_up_are_shown_threads_in_projects() {
+        let ready = applied(
+            thread_in_new_worktree(),
+            &record_worktree(2, &abs("wt/thread-2")),
+            3,
+        );
+        let projectless = applied(
+            ready,
+            &Command::CreateThread {
+                title: "t".into(),
+                project_id: None,
+            },
+            4,
+        );
+        let second = applied(
+            projectless,
+            &Command::CreateThread {
+                title: "t".into(),
+                project_id: Some(ProjectId::new(1)),
+            },
+            5,
+        );
+        assert_eq!(
+            second.project_folders(),
+            [
+                (
+                    ThreadId::new(2),
+                    WorkingFolder::Worktree(abs("wt/thread-2"))
+                ),
+                (
+                    ThreadId::new(5),
+                    WorkingFolder::Project(ProjectRoot::from_stored(abs("work/app")))
+                ),
+            ],
+            "the thread in no project works in the home folder"
+        );
+        let archived = applied(
+            second,
+            &Command::ArchiveThread {
+                thread_id: ThreadId::new(5),
+            },
+            6,
+        );
+        assert_eq!(
+            archived.project_folders(),
+            [(
+                ThreadId::new(2),
+                WorkingFolder::Worktree(abs("wt/thread-2"))
+            )]
+        );
+        let project_archived = applied(
+            archived,
+            &Command::ArchiveProject {
+                project_id: ProjectId::new(1),
+            },
+            7,
+        );
+        assert_eq!(project_archived.project_folders(), []);
+    }
+
     fn remove_worktree(thread: u64, path: Option<&str>) -> Effect {
         Effect::RemoveWorktree {
             thread_id: ThreadId::new(thread),

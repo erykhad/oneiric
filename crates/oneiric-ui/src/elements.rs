@@ -98,6 +98,8 @@ pub mod selector {
     pub const GIT_BUTTON: &str = "git-button";
     pub const GIT_MENU: &str = "git-menu";
     pub const GIT_FAILURE: &str = "git-failure";
+    /// The branch row's pull request number (ADR 0018).
+    pub const GIT_PULL_REQUEST: &str = "git-pull-request";
     /// "Commit straight to main?"'s buttons.
     pub const GIT_GUARD_NEW_BRANCH: &str = "git-guard-new-branch";
     pub const GIT_GUARD_CANCEL: &str = "git-guard-cancel";

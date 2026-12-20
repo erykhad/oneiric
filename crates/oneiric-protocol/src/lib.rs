@@ -87,6 +87,14 @@
 //! again whenever any of it changes. The daemon checks when first asked, when a provider's settings
 //! change, and when a client sends [`ClientMessage::CheckProviders`].
 //!
+//! A client that sends [`ClientMessage::WatchGithub`] gets GitHub as the
+//! daemon sees it through the user's `gh` ([`ServerMessage::Github`]:
+//! whether `gh` is installed and signed in, and every thread's pull
+//! request) at once and again whenever it changes. The daemon reads it in
+//! one query for every thread, every minute while some client watches,
+//! and at once when one sends [`ClientMessage::RefreshPullRequests`] or
+//! [`ClientMessage::CheckProviders`].
+//!
 //! Changes are additive within a [`PROTOCOL_VERSION`]; anything else bumps it.
 //! Version 1 is unreleased and may still change incompatibly.
 //! The JSON Schema from [`json_schema`] is the contract for non-Rust clients
@@ -96,6 +104,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub mod git;
+pub mod github;
 pub mod providers;
 pub mod settings;
 pub mod transcript;
@@ -138,6 +147,17 @@ pub enum ClientMessage {
     /// result as it changes (first with `checking: true`). Nothing else
     /// replies.
     CheckProviders,
+    /// Send GitHub as the daemon sees it through the user's `gh` (whether
+    /// it is installed and signed in, and every thread's pull request) now
+    /// and whenever it changes (`github`). The daemon reads the pull
+    /// requests, in one query for every thread, only while some client
+    /// watches: when the first does, then every minute. Sending it again
+    /// sends it again.
+    WatchGithub,
+    /// Check `gh` and read every thread's pull request again now, as the
+    /// Changes panel's refresh does. Watching clients get the result as it
+    /// changes (first with `checking: true`). Nothing else replies.
+    RefreshPullRequests,
     /// Follow thread `thread_id`'s transcript: its newest page now, then
     /// each change and what its agent is writing. One thread at a time:
     /// another stops the last; `null` stops following.
@@ -279,6 +299,10 @@ pub enum ServerMessage {
     Providers {
         providers: Vec<providers::WireProviderStatus>,
     },
+    /// GitHub as the daemon last read it through the user's `gh`, to a
+    /// client watching it: it replaces what the client knew. Observed, not
+    /// logged, so it carries no `seq`.
+    Github(github::WireGithub),
     /// Some of a thread's turns, oldest first, as of the event at `seq`:
     /// the newest (`before` left out), or those before `before`. `earlier`
     /// is where the page before this one ends, left out when this one
@@ -1187,6 +1211,53 @@ mod tests {
             r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
         assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
+    }
+
+    /// GitHub is watched and refreshed with bare messages, and arrives as
+    /// its own fields beside the tag.
+    #[test]
+    fn github_wire_format_is_stable() {
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::WatchGithub).unwrap(),
+            r#"{"type":"watch_github"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::RefreshPullRequests).unwrap(),
+            r#"{"type":"refresh_pull_requests"}"#
+        );
+        let message = ServerMessage::Github(github::WireGithub {
+            checking: false,
+            checked_at_ms: Some(1_000),
+            cli: github::WireGhCli::Found {
+                path: "/usr/bin/gh".into(),
+                version: Some("2.106.0".into()),
+                sign_in: github::WireGhSignIn::SignedIn {
+                    login: "octocat".into(),
+                },
+            },
+            pull_requests: vec![github::WireThreadPullRequest {
+                thread_id: ThreadId::new(7),
+                pull_request: github::WirePullRequest {
+                    number: 131,
+                    title: "Rate-limit /api/export".into(),
+                    url: "https://github.com/o/n/pull/131".into(),
+                    state: github::WirePullRequestState::Open,
+                    review: None,
+                    checks: Some(github::WireChecks::Failing),
+                    base_branch: "main".into(),
+                    head_branch: "eng-412".into(),
+                },
+            }],
+            read_at_ms: Some(1_000),
+            stale: false,
+            problem: None,
+        });
+        let json = r#"{"type":"github","checking":false,"checked_at_ms":1000,"cli":{"state":"found","path":"/usr/bin/gh","version":"2.106.0","sign_in":{"state":"signed_in","login":"octocat"}},"pull_requests":[{"thread_id":7,"pull_request":{"number":131,"title":"Rate-limit /api/export","url":"https://github.com/o/n/pull/131","state":"open","checks":"failing","base_branch":"main","head_branch":"eng-412"}}],"read_at_ms":1000,"stale":false}"#;
+        assert_eq!(serde_json::to_string(&message).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(json).unwrap(),
+            message
+        );
     }
 
     /// Usage is watched with a bare message, and arrives as the usage's

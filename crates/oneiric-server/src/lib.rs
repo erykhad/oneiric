@@ -23,7 +23,11 @@
 //! conversation, then each change. One that asks for a commit message for
 //! a thread gets it (or why there is none) when the user's `claude` has
 //! drafted it ([`oneiric_provider_claude::CommitDrafter`], ADR 0016), while
-//! everything else keeps arriving. The connection only translates frames; [`wire`] maps
+//! everything else keeps arriving. One that asks to watch GitHub gets
+//! whether the user's `gh` is installed and signed in and every thread's
+//! pull request, at once and after every change ([`github`]: one query
+//! for every thread, every minute while anyone watches, and when a client
+//! asks; ADR 0018). The connection only translates frames; [`wire`] maps
 //! domain types to wire types.
 //!
 //! Effects run on [`DaemonExecutor`]: a thread's worktree through the
@@ -60,6 +64,7 @@ mod claude;
 mod commit;
 mod git_actions;
 mod git_status;
+mod github;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 mod transcript;
@@ -67,6 +72,7 @@ mod wire;
 mod worktrees;
 
 pub use claude::{ClaudeExecutor, IDLE_STOP_AFTER};
+pub use github::{GithubServices, PULL_REQUESTS_INTERVAL};
 pub use transcript::{LiveStreaming, StreamingFeed};
 pub use worktrees::DaemonExecutor;
 
@@ -77,6 +83,7 @@ struct Shared {
     engine: EngineHandle,
     settings: DaemonSettings,
     claude: ClaudeServices,
+    github: github::GithubFeed,
     streaming: StreamingFeed,
     /// Becomes `true` when the server shuts down.
     shutdown: watch::Receiver<bool>,
@@ -179,12 +186,14 @@ fn claude_config(mut changes: watch::Receiver<Loaded>) -> ConfigFeed {
 }
 
 /// Serve until the listener fails. `streaming` is what the executor's
-/// turns stream ([`ClaudeExecutor::streaming`]).
+/// turns stream ([`ClaudeExecutor::streaming`]); `github` is what reads
+/// the threads' pull requests while clients watch them.
 pub async fn serve(
     listener: TcpListener,
     engine: EngineHandle,
     settings: DaemonSettings,
     claude: ClaudeServices,
+    github: GithubServices,
     streaming: StreamingFeed,
 ) -> std::io::Result<()> {
     serve_until(
@@ -192,6 +201,7 @@ pub async fn serve(
         engine,
         settings,
         claude,
+        github,
         streaming,
         std::future::pending(),
     )
@@ -206,14 +216,17 @@ pub async fn serve_until(
     engine: EngineHandle,
     settings: DaemonSettings,
     claude: ClaudeServices,
+    github: GithubServices,
     streaming: StreamingFeed,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let (closing, closed) = watch::channel(false);
+    let github = github::monitor(github, engine.clone());
     let app = Router::new().route("/ws", get(upgrade)).with_state(Shared {
         engine,
         settings,
         claude,
+        github,
         streaming,
         shutdown: closed,
     });
@@ -281,6 +294,9 @@ struct Connection {
     providers_feed: StatusFeed,
     /// Claude's setup and its changes, once the client asked for them.
     providers: Option<watch::Receiver<StatusReport>>,
+    github_feed: github::GithubFeed,
+    /// GitHub as the daemon reads it, once the client asked for it.
+    github: Option<watch::Receiver<github::GithubReport>>,
     streaming_feed: StreamingFeed,
     /// The thread whose transcript the client follows, if any.
     transcript: Option<Following>,
@@ -360,6 +376,8 @@ impl Connection {
             usage: None,
             providers_feed: shared.claude.providers,
             providers: None,
+            github_feed: shared.github,
+            github: None,
             streaming_feed: shared.streaming,
             transcript: None,
             subagent: None,
@@ -418,6 +436,13 @@ impl Connection {
                         Ok(()) => self.send_providers().await?,
                         // The monitor stopped.
                         Err(_) => self.providers = None,
+                    }
+                }
+                changed = changed(&mut self.github) => {
+                    match changed {
+                        Ok(()) => self.send_github().await?,
+                        // The monitor stopped.
+                        Err(_) => self.github = None,
                     }
                 }
                 followed = transcript_changed(&mut self.transcript) => {
@@ -548,6 +573,15 @@ impl Connection {
             }
             Ok(ClientMessage::CheckProviders) => {
                 self.providers_feed.check_again();
+                self.github_feed.refresh();
+                Ok(())
+            }
+            Ok(ClientMessage::WatchGithub) => {
+                self.github = Some(self.github_feed.watch());
+                self.send_github().await
+            }
+            Ok(ClientMessage::RefreshPullRequests) => {
+                self.github_feed.refresh();
                 Ok(())
             }
             Ok(ClientMessage::WatchTranscript { thread_id }) => match thread_id {
@@ -679,6 +713,19 @@ impl Connection {
             .providers
             .as_mut()
             .map(|providers| wire::providers(&providers.borrow_and_update()));
+        match message {
+            Some(message) => self.send(&message).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Send GitHub as the monitor last read it; a change before this is
+    /// covered.
+    async fn send_github(&mut self) -> Result<(), ConnectionError> {
+        let message = self
+            .github
+            .as_mut()
+            .map(|github| github::message(&github.borrow_and_update()));
         match message {
             Some(message) => self.send(&message).await,
             None => Ok(()),

@@ -69,7 +69,12 @@ impl WorkspaceModel {
     /// in a repository.
     pub fn git_bar(&self) -> Option<GitBar> {
         let thread = self.selected_row()?;
-        git_bar(self.git_status(), &thread.status, thread.git.as_ref())
+        git_bar(
+            self.git_status(),
+            &thread.status,
+            thread.git.as_ref(),
+            self.pull_request(thread.id),
+        )
     }
 
     /// The user clicked `choice` (the button or the menu). Committing on

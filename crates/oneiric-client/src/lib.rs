@@ -269,6 +269,19 @@ impl<K> Client<K> {
         self.send(&ClientMessage::CheckProviders).await
     }
 
+    /// Ask for GitHub as the daemon sees it through the user's `gh`
+    /// (whether it is signed in, and every thread's pull request), now and
+    /// whenever it changes ([`ServerMessage::Github`]).
+    pub async fn watch_github(&mut self) -> Result<(), ClientError> {
+        self.send(&ClientMessage::WatchGithub).await
+    }
+
+    /// Ask the daemon to check `gh` and read every thread's pull request
+    /// again now; watching clients get the result as it changes.
+    pub async fn refresh_pull_requests(&mut self) -> Result<(), ClientError> {
+        self.send(&ClientMessage::RefreshPullRequests).await
+    }
+
     /// Ask the daemon to read the followed thread's git status again; it
     /// arrives as [`ServerMessage::GitStatus`].
     pub async fn refresh_git_status(&mut self) -> Result<(), ClientError> {
