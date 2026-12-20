@@ -118,6 +118,12 @@
   the remote button by the branch (Fetch, ↑N Push, ↓N Pull, Publish),
   and Commit ("Commit Tracked" with nothing staged) with Commit & push
   in its menu; and Uncommit on the last commit.
+- **Change source**: whose changes the Changes tab lists, from its mode
+  menu (ADR 0018): uncommitted (the working tree), a branch since its
+  base ("Since main"), one commit, or one turn.
+- **Turn snapshot**: the thread's working tree as a git tree, taken at a
+  turn's start and end and kept under the thread's own ref; a turn's
+  changes are the difference between them.
 - **Staging**: what the Changes tab's checkboxes do, as Zed's: put a
   file's change in git's index, or take it out, for the next commit.
   Observed, not recorded; refused while a turn or git action runs.

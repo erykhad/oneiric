@@ -205,6 +205,20 @@ pub enum ClientMessage {
         request_id: u64,
         thread_id: ThreadId,
     },
+    /// Read thread `thread_id`'s changes from `source` (ADR 0018): a
+    /// branch against its base, a commit, or a turn. The reply is
+    /// `changes`, naming the same thread and source; other messages keep
+    /// arriving meanwhile. `uncommitted` is the git status's, which this
+    /// does not read.
+    ReadChanges {
+        thread_id: ThreadId,
+        source: git::WireChangesSource,
+    },
+    /// Read what the Changes tab's mode menu offers for thread
+    /// `thread_id`: its repository's branches, the checked-out branch's
+    /// commits, and its turns with snapshots. The reply is
+    /// `change_sources`.
+    ReadChangeSources { thread_id: ThreadId },
 }
 
 /// Messages the daemon sends to a client.
@@ -362,6 +376,17 @@ pub enum ServerMessage {
     GitStatus {
         thread_id: ThreadId,
         status: git::WireGitStatus,
+    },
+    /// The changes a `read_changes` asked for.
+    Changes {
+        thread_id: ThreadId,
+        source: git::WireChangesSource,
+        changes: git::WireSourceChanges,
+    },
+    /// What a `read_change_sources` asked for.
+    ChangeSources {
+        thread_id: ThreadId,
+        sources: git::WireChangeSources,
     },
     /// A commit message drafted for a `draft_commit_message`: its first
     /// line, and what follows the blank line after it (empty if nothing

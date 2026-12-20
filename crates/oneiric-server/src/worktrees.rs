@@ -180,6 +180,67 @@ impl Executor for DaemonExecutor {
                 let drafter = Arc::clone(&self.drafter);
                 Box::pin(async move { Some(crate::git_actions::run(request, drafter, ctx).await) })
             }
+            (
+                Effect::SnapshotTurn {
+                    thread_id,
+                    turn,
+                    folder,
+                    point,
+                },
+                _,
+            ) => {
+                let (thread_id, turn, point) = (*thread_id, *turn, *point);
+                let dir = match folder {
+                    oneiric_core::WorkingFolder::Project(root) => PathBuf::from(root.as_str()),
+                    oneiric_core::WorkingFolder::Worktree(path) => PathBuf::from(path),
+                    oneiric_core::WorkingFolder::Home => return Box::pin(async { None }),
+                };
+                // One at a time per thread, in the order asked: a turn's
+                // end before the next one's start.
+                let held = self.hold(thread_id);
+                let busy = Arc::clone(&self.busy);
+                Box::pin(async move {
+                    let held = held.await;
+                    let point_ref = oneiric_git::turn_ref(
+                        thread_id.get(),
+                        turn,
+                        match point {
+                            oneiric_core::TurnPoint::Start => oneiric_git::TurnPoint::Start,
+                            oneiric_core::TurnPoint::End => oneiric_git::TurnPoint::End,
+                        },
+                    );
+                    let taken = tokio::task::spawn_blocking(move || {
+                        Git::find()?.snapshot(&dir, &point_ref)
+                    })
+                    .await;
+                    match taken {
+                        Ok(Ok(())) => {}
+                        // A folder in no repository has no snapshots.
+                        Ok(Err(err)) => {
+                            tracing::debug!(%thread_id, turn, %err, "no turn snapshot");
+                        }
+                        Err(panicked) => {
+                            tracing::warn!(%thread_id, turn, %panicked, "a turn snapshot failed");
+                        }
+                    }
+                    release(&busy, thread_id, held);
+                    None
+                })
+            }
+            (Effect::DropSnapshots { thread_id, repo }, _) => {
+                let thread_id = *thread_id;
+                let repo = PathBuf::from(repo.as_str());
+                Box::pin(async move {
+                    let dropped = tokio::task::spawn_blocking(move || {
+                        Git::find()?.drop_snapshots(&repo, thread_id.get())
+                    })
+                    .await;
+                    if let Ok(Err(err)) = dropped {
+                        tracing::debug!(%thread_id, %err, "could not drop a deleted thread's snapshots");
+                    }
+                    None
+                })
+            }
             (_, Some(claude)) => claude.run(effect, ctx),
             (_, None) => NoExecutor.run(effect, ctx),
         }

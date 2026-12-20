@@ -295,6 +295,9 @@ struct Connection {
     /// The request each draft in `drafts` answers, so one whose task
     /// panicked still gets a reply.
     draft_requests: std::collections::HashMap<tokio::task::Id, u64>,
+    /// Changes and change sources being read for this client, each ending
+    /// in its reply (ADR 0018).
+    reads: JoinSet<ServerMessage>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -367,6 +370,7 @@ impl Connection {
             drafter: shared.claude.drafter,
             drafts: JoinSet::new(),
             draft_requests: std::collections::HashMap::new(),
+            reads: JoinSet::new(),
             shutdown: shared.shutdown,
         }
     }
@@ -428,6 +432,12 @@ impl Connection {
                 }
                 Some(done) = self.drafts.join_next_with_id(), if !self.drafts.is_empty() => {
                     self.drafted(done).await?;
+                }
+                Some(done) = self.reads.join_next(), if !self.reads.is_empty() => {
+                    match done {
+                        Ok(reply) => self.send(&reply).await?,
+                        Err(err) => tracing::error!(%err, "reading changes did not finish"),
+                    }
                 }
                 change = stream.next() => {
                     match change.map_err(ConnectionError::Engine)? {
@@ -613,6 +623,20 @@ impl Connection {
                     commit::reply(request_id, commit::draft(drafter.as_ref(), folder).await)
                 });
                 self.draft_requests.insert(task.id(), request_id);
+                Ok(())
+            }
+            Ok(ClientMessage::ReadChanges { thread_id, source }) => {
+                let engine = self.engine.clone();
+                let thread_id = wire::thread_from_wire(thread_id);
+                self.reads
+                    .spawn(async move { git_status::changes(&engine, thread_id, source).await });
+                Ok(())
+            }
+            Ok(ClientMessage::ReadChangeSources { thread_id }) => {
+                let engine = self.engine.clone();
+                let thread_id = wire::thread_from_wire(thread_id);
+                self.reads
+                    .spawn(async move { git_status::sources(&engine, thread_id).await });
                 Ok(())
             }
             Ok(ClientMessage::Hello { .. }) => {

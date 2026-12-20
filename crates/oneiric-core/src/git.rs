@@ -95,6 +95,14 @@ impl GitRun {
     }
 }
 
+/// Which end of a turn a snapshot of the thread's working tree is taken
+/// at (ADR 0018).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnPoint {
+    Start,
+    End,
+}
+
 /// The branch a thread's changes move to when the user commits from the
 /// default branch and chooses a branch of its own.
 pub fn thread_branch(thread_id: crate::ThreadId) -> String {

@@ -292,6 +292,28 @@ impl<K> Client<K> {
         .await
     }
 
+    /// Read thread `thread_id`'s changes from `source` (a branch against
+    /// its base, a commit, a turn); they arrive as
+    /// [`ServerMessage::Changes`].
+    pub async fn read_changes(
+        &mut self,
+        thread_id: oneiric_protocol::ThreadId,
+        source: oneiric_protocol::git::WireChangesSource,
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::ReadChanges { thread_id, source })
+            .await
+    }
+
+    /// Read what the Changes tab's mode menu offers for thread
+    /// `thread_id`; it arrives as [`ServerMessage::ChangeSources`].
+    pub async fn read_change_sources(
+        &mut self,
+        thread_id: oneiric_protocol::ThreadId,
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::ReadChangeSources { thread_id })
+            .await
+    }
+
     /// Follow thread `thread_id`'s transcript (`None`: stop following):
     /// its newest page arrives as [`ServerMessage::TranscriptPage`], then
     /// [`ServerMessage::TranscriptChanged`] and

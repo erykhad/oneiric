@@ -174,6 +174,18 @@ The client works out the buttons and the "Commit straight to main?"
 guard from the git status, which names the default branch, whether there
 is a remote, and the last commit.
 
+## Turn snapshots and change sources
+
+At each turn's start and end the engine adds `Effect::SnapshotTurn`
+(`oneiric_core::snapshot_effects`, ADR 0018) before the decision's own
+effects; `DaemonExecutor` snapshots the working tree through a scratch
+index into a tree pinned under `refs/oneiric/threads/<id>/turns/<n>/`
+(`oneiric-git`'s `snapshots`), one at a time per thread, and drops a
+deleted thread's (`Effect::DropSnapshots`). A client reads a branch's
+changes since its base, a commit's or a turn's with `read_changes`, and
+what to offer with `read_change_sources`; the server reads both off the
+connection's loop (`git_status::changes`, `git_status::sources`).
+
 ## Turns
 
 A thread runs turns on its provider, Claude, one at a time (ADR 0008):
@@ -589,7 +601,8 @@ with a button at the status bar's end that shows it, or hides the pane
 while it shows it; the subagents' says how many run. The Changes tab
 (`view_model::changes::ChangesModel`, `views::changes`) shows the selected
 thread's `git_status` as Zed's git panel does: a header with Zed's mode
-menu ("Uncommitted"), the lines changed, its view options menu (list or
+menu ("Uncommitted", or a branch's, a commit's or a turn's changes read
+with `read_changes`, ADR 0018), the lines changed, its view options menu (list or
 tree, by path or name, grouped as tracked and untracked or not) and
 Stage All; the files
 under their titles and counts, each with its kind's mark, its name, its

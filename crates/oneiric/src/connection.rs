@@ -28,7 +28,9 @@
 use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
-use oneiric_protocol::git::WireGitStatus;
+use oneiric_protocol::git::{
+    WireChangeSources, WireChangesSource, WireGitStatus, WireSourceChanges,
+};
 use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{SettingStatus, Settings};
 use oneiric_protocol::transcript::{
@@ -133,6 +135,17 @@ pub enum Update {
         thread_id: ThreadId,
         status: WireGitStatus,
     },
+    /// A thread's changes from a source other than the working tree.
+    Changes {
+        thread_id: ThreadId,
+        source: WireChangesSource,
+        changes: WireSourceChanges,
+    },
+    /// What the Changes tab's mode menu offers for a thread.
+    ChangeSources {
+        thread_id: ThreadId,
+        sources: WireChangeSources,
+    },
     /// The event at `seq` changed a task of the followed thread.
     TaskChanged {
         thread_id: ThreadId,
@@ -170,6 +183,15 @@ enum Submission {
         paths: Vec<String>,
         staged: bool,
     },
+    /// Read this thread's changes from this source; nothing replies but
+    /// the changes.
+    ReadChanges {
+        thread_id: ThreadId,
+        source: WireChangesSource,
+    },
+    /// Read what this thread's mode menu offers; nothing replies but the
+    /// sources.
+    ReadChangeSources(ThreadId),
     /// Follow this thread's transcript (or none); kept across reconnects.
     Follow(Option<ThreadId>),
     /// Follow this subagent (thread and task), or none; kept across
@@ -203,6 +225,8 @@ impl Submission {
             Submission::DraftCommitMessage(thread_id) => Some(Origin::Draft(*thread_id)),
             Submission::CheckProviders
             | Submission::StageFiles { .. }
+            | Submission::ReadChanges { .. }
+            | Submission::ReadChangeSources(_)
             | Submission::Follow(_)
             | Submission::FollowSubagent(_)
             | Submission::ReadTranscript { .. } => None,
@@ -258,6 +282,18 @@ impl CommandSender {
     /// their statuses. Dropped while not connected.
     pub fn check_providers(&self) -> Result<(), String> {
         self.submit(Submission::CheckProviders)
+    }
+
+    /// Read `thread_id`'s changes from `source`; they arrive as
+    /// [`Update::Changes`]. Dropped while not connected.
+    pub fn read_changes(&self, thread_id: ThreadId, source: WireChangesSource) {
+        let _ = self.submit(Submission::ReadChanges { thread_id, source });
+    }
+
+    /// Read what `thread_id`'s mode menu offers; it arrives as
+    /// [`Update::ChangeSources`]. Dropped while not connected.
+    pub fn read_change_sources(&self, thread_id: ThreadId) {
+        let _ = self.submit(Submission::ReadChangeSources(thread_id));
     }
 
     /// Stage (or unstage) `paths` in `thread_id`'s folder; its status
@@ -493,6 +529,18 @@ async fn serve(
                     Ok(Incoming::Message(ServerMessage::GitStatus { thread_id, status })) => {
                         Update::GitStatus { thread_id, status }
                     }
+                    Ok(Incoming::Message(ServerMessage::Changes {
+                        thread_id,
+                        source,
+                        changes,
+                    })) => Update::Changes {
+                        thread_id,
+                        source,
+                        changes,
+                    },
+                    Ok(Incoming::Message(ServerMessage::ChangeSources { thread_id, sources })) => {
+                        Update::ChangeSources { thread_id, sources }
+                    }
                     Ok(Incoming::Message(ServerMessage::TaskChanged { thread_id, seq, task })) => {
                         Update::TaskChanged { thread_id, seq, task }
                     }
@@ -578,6 +626,12 @@ async fn serve(
                         paths,
                         staged,
                     } => client.stage_files(thread_id, paths, staged).await,
+                    Submission::ReadChanges { thread_id, source } => {
+                        client.read_changes(thread_id, source).await
+                    }
+                    Submission::ReadChangeSources(thread_id) => {
+                        client.read_change_sources(thread_id).await
+                    }
                 };
                 if let Err(err) = sent {
                     // The frame may have gone out before the send failed:

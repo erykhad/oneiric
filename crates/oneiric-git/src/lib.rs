@@ -20,9 +20,11 @@ use std::path::{Path, PathBuf};
 use oneiric_process::{ResolveError, Spawn};
 
 mod actions;
+mod snapshots;
 mod status;
 
 pub use actions::{Commit, Pushed};
+pub use snapshots::{FileChanges, MAX_COMMITS, Sources, TurnPoint, turn_ref};
 pub use status::{
     ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Staging, Status, Upstream,
 };
@@ -76,14 +78,30 @@ impl Git {
         I: IntoIterator<Item = A>,
         A: AsRef<OsStr>,
     {
-        let finished = Spawn::background(&self.program)
+        self.run_env(dir, args, &[])
+    }
+
+    /// [`Git::run`], with `env` set for git too (a scratch index).
+    fn run_env<I, A>(
+        &self,
+        dir: &Path,
+        args: I,
+        env: &[(&str, &OsStr)],
+    ) -> Result<Vec<u8>, GitError>
+    where
+        I: IntoIterator<Item = A>,
+        A: AsRef<OsStr>,
+    {
+        let mut spawn = Spawn::background(&self.program)
             .current_dir(dir)
             .args(args.into_iter().map(|arg| arg.as_ref().to_owned()))
             // Never wait for a password or an editor nobody can see.
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_EDITOR", "true")
-            .run()
-            .map_err(GitError::Spawn)?;
+            .env("GIT_EDITOR", "true");
+        for (key, value) in env {
+            spawn = spawn.env(*key, *value);
+        }
+        let finished = spawn.run().map_err(GitError::Spawn)?;
         if finished.success() {
             return Ok(finished.stdout);
         }

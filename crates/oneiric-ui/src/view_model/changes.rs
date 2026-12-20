@@ -11,7 +11,10 @@
 //! [`crate::view_model::git_bar`]'s.
 
 use oneiric_protocol::ThreadId;
-use oneiric_protocol::git::{WireChangeKind, WireChangedFile, WireGitStatus, WireStaging};
+use oneiric_protocol::git::{
+    WireChangeKind, WireChangeSources, WireChangedFile, WireChangesSource, WireCommit,
+    WireGitStatus, WireSourceChanges, WireStaging,
+};
 
 use super::Tone;
 
@@ -85,7 +88,8 @@ pub enum ChangeRow {
     Section {
         section: Section,
         count: usize,
-        checked: CheckState,
+        /// `None` where nothing can be staged (another source's files).
+        checked: Option<CheckState>,
         collapsed: bool,
     },
     File(FileRow),
@@ -116,8 +120,9 @@ pub struct FileRow {
     pub badge: Badge,
     /// Lines added and removed ("+6", "−2"), when the daemon counted them.
     pub lines: Option<(String, String)>,
-    /// Staged, unstaged, or partly staged.
-    pub checked: CheckState,
+    /// Staged, unstaged, or partly staged; `None` where nothing can be
+    /// staged (another source's files).
+    pub checked: Option<CheckState>,
 }
 
 /// The mark before a file's name: its kind, in its tone.
@@ -226,7 +231,51 @@ pub struct ChangesModel {
     options: ViewOptions,
     /// The sections folded; they stay folded for every thread shown.
     collapsed: std::collections::HashSet<Section>,
+    /// Whose changes are listed (ADR 0018): the working tree's, or a
+    /// branch's, a commit's or a turn's.
+    source: WireChangesSource,
+    /// Another source's files, once asked for.
+    read: Option<SourceRead>,
+    /// What the mode menu offers, as last read.
+    sources: WireChangeSources,
 }
+
+/// Another source's files: on their way, read, or why not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SourceRead {
+    Reading,
+    Files {
+        files: Vec<WireChangedFile>,
+        omitted: u32,
+    },
+    Unavailable(String),
+}
+
+/// What the model asks the daemon to read for the thread shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangesRequest {
+    /// What the mode menu offers.
+    Sources,
+    /// A source's files.
+    Changes(WireChangesSource),
+}
+
+/// The mode menu, as Zed's (Uncommitted, Compare Against Base), with a
+/// thread's commits and turns besides: each choice with whether it is the
+/// one shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeMenu {
+    pub uncommitted: bool,
+    pub branches: Vec<(String, bool)>,
+    /// Each commit: its hash and subject.
+    pub commits: Vec<(WireCommit, bool)>,
+    pub turns: Vec<(u64, bool)>,
+}
+
+/// The mode menu's labels.
+pub const COMPARE_LABEL: &str = "Compare Against Base";
+pub const COMMIT_SOURCE_LABEL: &str = "Commit";
+pub const TURN_SOURCE_LABEL: &str = "Turn";
 
 impl ChangesModel {
     /// Show `thread_id`'s status (or none): what was shown goes. Showing
@@ -235,6 +284,114 @@ impl ChangesModel {
         if self.thread_id != thread_id {
             self.thread_id = thread_id;
             self.status = None;
+            self.source = WireChangesSource::Uncommitted;
+            self.read = None;
+            self.sources = WireChangeSources::default();
+        }
+    }
+
+    /// Whose changes are listed.
+    pub fn source(&self) -> &WireChangesSource {
+        &self.source
+    }
+
+    /// Whether the files listed are the working tree's, which stage.
+    pub fn editable(&self) -> bool {
+        self.source == WireChangesSource::Uncommitted
+    }
+
+    /// What to read now that a new status came: the mode menu's sources
+    /// (a turn or a commit may have come), and a branch's files, which
+    /// reach up to the working tree.
+    pub fn after_status(&self) -> Vec<ChangesRequest> {
+        let mut requests = vec![ChangesRequest::Sources];
+        if matches!(self.source, WireChangesSource::Base { .. }) {
+            requests.push(ChangesRequest::Changes(self.source.clone()));
+        }
+        requests
+    }
+
+    /// Show `source`'s changes: what to read for it, if anything.
+    pub fn choose_source(&mut self, source: WireChangesSource) -> Option<ChangesRequest> {
+        if source == self.source {
+            return None;
+        }
+        self.source = source.clone();
+        if source == WireChangesSource::Uncommitted {
+            self.read = None;
+            return None;
+        }
+        self.read = Some(SourceRead::Reading);
+        Some(ChangesRequest::Changes(source))
+    }
+
+    /// The daemon read `thread_id`'s `source`: kept if they are what is
+    /// shown.
+    pub fn changes_read(
+        &mut self,
+        thread_id: ThreadId,
+        source: &WireChangesSource,
+        changes: WireSourceChanges,
+    ) {
+        if self.thread_id != Some(thread_id) || *source != self.source || self.editable() {
+            return;
+        }
+        self.read = Some(match changes {
+            WireSourceChanges::Files { files, omitted } => SourceRead::Files { files, omitted },
+            WireSourceChanges::Unavailable { message } => SourceRead::Unavailable(message),
+        });
+    }
+
+    /// The daemon read what `thread_id`'s mode menu offers.
+    pub fn sources_read(&mut self, thread_id: ThreadId, sources: WireChangeSources) {
+        if self.thread_id == Some(thread_id) {
+            self.sources = sources;
+        }
+    }
+
+    /// The mode menu's button, as Zed's: "Uncommitted", "Since main",
+    /// or the commit or turn shown.
+    pub fn mode_label(&self) -> String {
+        match &self.source {
+            WireChangesSource::Uncommitted => UNCOMMITTED_LABEL.to_owned(),
+            WireChangesSource::Base { branch } => format!("Since {branch}"),
+            WireChangesSource::Commit { sha } => format!("{COMMIT_SOURCE_LABEL} {sha}"),
+            WireChangesSource::Turn { turn } => format!("{TURN_SOURCE_LABEL} {turn}"),
+        }
+    }
+
+    /// The mode menu's choices.
+    pub fn mode_menu(&self) -> ModeMenu {
+        let source = &self.source;
+        ModeMenu {
+            uncommitted: *source == WireChangesSource::Uncommitted,
+            branches: self
+                .sources
+                .branches
+                .iter()
+                .map(|branch| {
+                    let chosen =
+                        matches!(source, WireChangesSource::Base { branch: b } if b == branch);
+                    (branch.clone(), chosen)
+                })
+                .collect(),
+            commits: self
+                .sources
+                .commits
+                .iter()
+                .map(|commit| {
+                    let chosen =
+                        matches!(source, WireChangesSource::Commit { sha } if *sha == commit.sha);
+                    (commit.clone(), chosen)
+                })
+                .collect(),
+            turns: self
+                .sources
+                .turns
+                .iter()
+                .rev()
+                .map(|turn| (*turn, *source == WireChangesSource::Turn { turn: *turn }))
+                .collect(),
         }
     }
 
@@ -267,6 +424,17 @@ impl ChangesModel {
 
     /// What the body shows: the files, or why there are none.
     pub fn body(&self) -> ChangesBody {
+        match &self.read {
+            Some(SourceRead::Reading) => return ChangesBody::Empty(READING_LABEL.to_owned()),
+            Some(SourceRead::Unavailable(message)) => {
+                return ChangesBody::Empty(message.clone());
+            }
+            Some(SourceRead::Files { files, .. }) if files.is_empty() => {
+                return ChangesBody::Empty(CLEAN_LABEL.to_owned());
+            }
+            Some(SourceRead::Files { .. }) => return ChangesBody::Files,
+            None => {}
+        }
         match &self.status {
             None => ChangesBody::Empty(READING_LABEL.to_owned()),
             Some(WireGitStatus::NoProject) => ChangesBody::Empty(NO_PROJECT_LABEL.to_owned()),
@@ -334,11 +502,15 @@ impl ChangesModel {
     /// files by path or name, or as a tree under their folders; then how
     /// many files the daemon left out.
     pub fn rows(&self) -> Vec<ChangeRow> {
-        let Some(WireGitStatus::Repository(repo)) = &self.status else {
-            return Vec::new();
+        let (all, omitted) = match (&self.read, &self.status) {
+            (Some(SourceRead::Files { files, omitted }), _) => (files.as_slice(), *omitted),
+            (Some(_), _) => return Vec::new(),
+            (None, Some(WireGitStatus::Repository(repo))) => (repo.files.as_slice(), repo.omitted),
+            (None, _) => return Vec::new(),
         };
+        let editable = self.editable();
         let mut rows = Vec::new();
-        for (section, mut files) in self.groups(&repo.files) {
+        for (section, mut files) in self.groups(all) {
             if files.is_empty() {
                 continue;
             }
@@ -347,7 +519,7 @@ impl ChangesModel {
                 rows.push(ChangeRow::Section {
                     section,
                     count: files.len(),
-                    checked: check_state(&files),
+                    checked: editable.then(|| check_state(&files)),
                     collapsed,
                 });
                 if collapsed {
@@ -355,7 +527,11 @@ impl ChangesModel {
                 }
             }
             if self.options.tree {
+                let start = rows.len();
                 tree_rows(&files, &mut rows);
+                if !editable {
+                    read_only(&mut rows[start..]);
+                }
                 continue;
             }
             if self.options.sort == SortBy::Name {
@@ -365,13 +541,15 @@ impl ChangesModel {
                         .then_with(|| a.path.cmp(&b.path))
                 });
             }
-            rows.extend(
-                files
-                    .into_iter()
-                    .map(|file| ChangeRow::File(file_row(file, 0))),
-            );
+            rows.extend(files.into_iter().map(|file| {
+                let mut row = file_row(file, 0);
+                if !editable {
+                    row.checked = None;
+                }
+                ChangeRow::File(row)
+            }));
         }
-        match repo.omitted {
+        match omitted {
             0 => {}
             1 => rows.push(ChangeRow::Omitted("1 more file".to_owned())),
             more => rows.push(ChangeRow::Omitted(format!("{more} more files"))),
@@ -387,7 +565,14 @@ impl ChangesModel {
         &self,
         files: &'a [WireChangedFile],
     ) -> Vec<(Option<Section>, Vec<&'a WireChangedFile>)> {
-        match self.options.group {
+        // Another source has no untracked files to set apart: one list,
+        // as Zed's branch mode.
+        let group = if self.editable() {
+            self.options.group
+        } else {
+            GroupBy::None
+        };
+        match group {
             GroupBy::None => vec![(None, files.iter().collect())],
             GroupBy::Status => {
                 let (untracked, tracked): (Vec<_>, Vec<_>) = files
@@ -401,9 +586,20 @@ impl ChangesModel {
         }
     }
 
+    /// The files listed: the working tree's, or another source's.
     fn files(&self) -> &[WireChangedFile] {
-        match &self.status {
-            Some(WireGitStatus::Repository(repo)) => &repo.files,
+        match (&self.read, &self.status) {
+            (Some(SourceRead::Files { files, .. }), _) => files,
+            (Some(_), _) => &[],
+            (None, Some(WireGitStatus::Repository(repo))) => &repo.files,
+            (None, _) => &[],
+        }
+    }
+
+    /// The working tree's files, which alone stage.
+    fn staged_files(&self) -> &[WireChangedFile] {
+        match (&self.read, &self.status) {
+            (None, Some(WireGitStatus::Repository(repo))) => &repo.files,
             _ => &[],
         }
     }
@@ -418,7 +614,7 @@ impl ChangesModel {
     /// What a click on `path`'s checkbox asks: unstage it if it is all
     /// staged, else stage it (all of it), as Zed's do.
     pub fn toggle_file(&self, path: &str) -> Option<Stage> {
-        let file = self.files().iter().find(|file| file.path == path)?;
+        let file = self.staged_files().iter().find(|file| file.path == path)?;
         Some(Stage {
             paths: paths_of(file).collect(),
             staged: file.staging != WireStaging::Staged,
@@ -429,7 +625,7 @@ impl ChangesModel {
     /// all are staged, else stage them all.
     pub fn toggle_section(&self, section: Section) -> Option<Stage> {
         let files = self
-            .groups(self.files())
+            .groups(self.staged_files())
             .into_iter()
             .find(|(group, _)| *group == Some(section))?
             .1;
@@ -439,7 +635,7 @@ impl ChangesModel {
     /// The header's button: Stage All, or Unstage All once every file is
     /// staged; `None` with no files.
     pub fn stage_all(&self) -> Option<(&'static str, Stage)> {
-        let files: Vec<&WireChangedFile> = self.files().iter().collect();
+        let files: Vec<&WireChangedFile> = self.staged_files().iter().collect();
         let stage = stage_all_of(&files)?;
         let label = if stage.staged {
             STAGE_ALL_LABEL
@@ -473,7 +669,7 @@ impl ChangesModel {
     pub fn stage_menu(&self) -> [(&'static str, Option<Stage>); 2] {
         let paths = |keep: fn(WireStaging) -> bool| -> Option<Vec<String>> {
             let paths: Vec<String> = self
-                .files()
+                .staged_files()
                 .iter()
                 .filter(|file| keep(file.staging))
                 .flat_map(paths_of)
@@ -528,6 +724,15 @@ fn check_state(files: &[&WireChangedFile]) -> CheckState {
         CheckState::Unchecked
     } else {
         CheckState::Indeterminate
+    }
+}
+
+/// `rows` without checkboxes: another source's, which do not stage.
+fn read_only(rows: &mut [ChangeRow]) {
+    for row in rows {
+        if let ChangeRow::File(file) = row {
+            file.checked = None;
+        }
     }
 }
 
@@ -610,11 +815,11 @@ fn file_row(file: &WireChangedFile, depth: usize) -> FileRow {
         title,
         badge,
         lines,
-        checked: match file.staging {
+        checked: Some(match file.staging {
             WireStaging::Unstaged => CheckState::Unchecked,
             WireStaging::Staged => CheckState::Checked,
             WireStaging::Partial => CheckState::Indeterminate,
-        },
+        }),
     }
 }
 
@@ -731,7 +936,7 @@ mod tests {
             ChangeRow::Section {
                 section: Section::Tracked,
                 count: 4,
-                checked: CheckState::Unchecked,
+                checked: Some(CheckState::Unchecked),
                 collapsed: false,
             }
         );
@@ -745,7 +950,7 @@ mod tests {
                 title: "Deleted: assets/logo.png".into(),
                 badge: Badge::Deleted,
                 lines: None,
-                checked: CheckState::Unchecked,
+                checked: Some(CheckState::Unchecked),
             })
         );
         assert_eq!(
@@ -758,7 +963,7 @@ mod tests {
                 title: "Modified: package.json".into(),
                 badge: Badge::Modified,
                 lines: Some(("+1".into(), "−0".into())),
-                checked: CheckState::Unchecked,
+                checked: Some(CheckState::Unchecked),
             })
         );
         let ChangeRow::File(renamed) = &rows[3] else {
@@ -896,7 +1101,7 @@ mod tests {
             .find_map(|row| match row {
                 ChangeRow::Section {
                     section, checked, ..
-                } if section == wanted => Some(checked),
+                } if section == wanted => checked,
                 _ => None,
             })
             .unwrap()
@@ -1013,6 +1218,109 @@ mod tests {
         assert_eq!(model.rows().len(), 4, "still folded for another thread");
         model.toggle_collapsed(Section::Tracked);
         assert_eq!(model.rows().len(), 8);
+    }
+
+    fn sources() -> WireChangeSources {
+        WireChangeSources {
+            branches: vec!["main".into(), "feature".into()],
+            commits: vec![WireCommit {
+                sha: "abc1234".into(),
+                subject: "Add x".into(),
+                has_parent: true,
+            }],
+            turns: vec![1, 2],
+        }
+    }
+
+    fn files_of(source_files: &[&str]) -> WireSourceChanges {
+        WireSourceChanges::Files {
+            files: source_files
+                .iter()
+                .map(|path| WireChangedFile {
+                    path: (*path).into(),
+                    from: None,
+                    kind: WireChangeKind::Added,
+                    added: Some(1),
+                    removed: Some(0),
+                    staging: WireStaging::Unstaged,
+                })
+                .collect(),
+            omitted: 0,
+        }
+    }
+
+    /// Zed's mode menu, with commits and turns: choosing another source
+    /// asks for its files, which list read-only, in one list.
+    #[test]
+    fn another_source_lists_its_own_files_read_only() {
+        let mut model = showing(fixture_status());
+        model.sources_read(THREAD, sources());
+        let menu = model.mode_menu();
+        assert!(menu.uncommitted);
+        assert_eq!(
+            menu.branches,
+            [("main".into(), false), ("feature".into(), false)]
+        );
+        assert_eq!(menu.turns, [(2, false), (1, false)], "newest first");
+
+        let base = WireChangesSource::Base {
+            branch: "main".into(),
+        };
+        assert_eq!(
+            model.choose_source(base.clone()),
+            Some(ChangesRequest::Changes(base.clone()))
+        );
+        assert_eq!(model.mode_label(), "Since main");
+        assert_eq!(model.body(), ChangesBody::Empty(READING_LABEL.into()));
+        assert_eq!(model.choose_source(base.clone()), None, "already shown");
+        model.changes_read(THREAD, &base, files_of(&["src/b.rs", "a.rs"]));
+        let rows = model.rows();
+        assert_eq!(rows.len(), 2, "no sections");
+        assert!(
+            rows.iter()
+                .all(|row| matches!(row, ChangeRow::File(FileRow { checked: None, .. })))
+        );
+        assert_eq!(model.stage_all(), None, "nothing stages");
+        assert_eq!(model.toggle_file("a.rs"), None);
+        assert_eq!(model.diff_stat(), Some(("+2".into(), "−0".into())));
+        assert_eq!(
+            model.after_status(),
+            [
+                ChangesRequest::Sources,
+                ChangesRequest::Changes(base.clone())
+            ],
+            "a branch reaches the working tree"
+        );
+
+        let turn = WireChangesSource::Turn { turn: 2 };
+        model.choose_source(turn.clone());
+        model.changes_read(THREAD, &base, files_of(&["late.rs"]));
+        assert_eq!(
+            model.body(),
+            ChangesBody::Empty(READING_LABEL.into()),
+            "stale"
+        );
+        model.changes_read(
+            THREAD,
+            &turn,
+            WireSourceChanges::Unavailable {
+                message: "no snapshots".into(),
+            },
+        );
+        assert_eq!(model.body(), ChangesBody::Empty("no snapshots".into()));
+        assert_eq!(model.after_status(), [ChangesRequest::Sources]);
+        assert_eq!(model.mode_menu().turns, [(2, true), (1, false)]);
+
+        assert_eq!(model.choose_source(WireChangesSource::Uncommitted), None);
+        assert_eq!(model.body(), ChangesBody::Files);
+        assert!(model.stage_all().is_some(), "the working tree stages again");
+        model.choose_source(turn);
+        model.show(Some(ThreadId::new(99)));
+        assert_eq!(model.source(), &WireChangesSource::Uncommitted);
+        assert!(
+            model.mode_menu().branches.is_empty(),
+            "another thread's sources come anew"
+        );
     }
 
     #[test]

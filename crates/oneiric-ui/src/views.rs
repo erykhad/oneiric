@@ -140,6 +140,16 @@ pub enum WorkspaceEvent {
         paths: Vec<String>,
         staged: bool,
     },
+    /// Read `thread_id`'s changes from `source` (a branch against its
+    /// base, a commit, a turn); they arrive through
+    /// [`WorkspaceView::changes_read`].
+    ReadChanges {
+        thread_id: ThreadId,
+        source: oneiric_protocol::git::WireChangesSource,
+    },
+    /// Read what `thread_id`'s Changes mode menu offers; it arrives
+    /// through [`WorkspaceView::change_sources`].
+    ReadChangeSources { thread_id: ThreadId },
     /// Ask the daemon to draft a commit message for `thread_id`'s changes,
     /// for the commit message editor. It arrives through
     /// [`WorkspaceView::commit_draft`].
@@ -725,6 +735,36 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.model.changes_mut().set(thread_id, status);
+        if self.model.changes().thread_id() == Some(thread_id) {
+            for request in self.model.changes().after_status() {
+                self.request_changes(request, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The daemon read `thread_id`'s changes from `source`.
+    pub fn changes_read(
+        &mut self,
+        thread_id: ThreadId,
+        source: oneiric_protocol::git::WireChangesSource,
+        changes: oneiric_protocol::git::WireSourceChanges,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .changes_mut()
+            .changes_read(thread_id, &source, changes);
+        cx.notify();
+    }
+
+    /// The daemon read what `thread_id`'s Changes mode menu offers.
+    pub fn change_sources(
+        &mut self,
+        thread_id: ThreadId,
+        sources: oneiric_protocol::git::WireChangeSources,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.changes_mut().sources_read(thread_id, sources);
         cx.notify();
     }
 

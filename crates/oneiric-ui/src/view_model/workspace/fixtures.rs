@@ -1454,6 +1454,52 @@ impl WorkspaceModel {
             _ => fixture_status(),
         };
         model.changes_mut().set(thread_id, status);
+        if name == "changes-base" {
+            use oneiric_protocol::git::{
+                WireChangeKind, WireChangedFile, WireChangesSource, WireSourceChanges, WireStaging,
+            };
+            let base = WireChangesSource::Base {
+                branch: "main".into(),
+            };
+            let file = |path: &str, kind, added, removed| WireChangedFile {
+                path: path.into(),
+                from: None,
+                kind,
+                added: Some(added),
+                removed: Some(removed),
+                staging: WireStaging::Unstaged,
+            };
+            let changes = model.changes_mut();
+            changes.choose_source(base.clone());
+            changes.changes_read(
+                thread_id,
+                &base,
+                WireSourceChanges::Files {
+                    files: vec![
+                        file("package.json", WireChangeKind::Modified, 1, 0),
+                        file(
+                            "src/server/middleware/rateLimit.ts",
+                            WireChangeKind::Added,
+                            48,
+                            0,
+                        ),
+                        file(
+                            "src/server/routes/export.ts",
+                            WireChangeKind::Modified,
+                            6,
+                            2,
+                        ),
+                        file(
+                            "src/server/routes/export.test.ts",
+                            WireChangeKind::Added,
+                            31,
+                            0,
+                        ),
+                    ],
+                    omitted: 0,
+                },
+            );
+        }
         if name == "changes-tree" {
             model
                 .changes_mut()
@@ -1490,11 +1536,13 @@ impl WorkspaceModel {
 
 /// The Changes tab's states the gallery renders: files changed, a clean
 /// worktree behind its upstream, a folder in no repository, a list
-/// long enough to scroll, the git button running and after a failure, and
-/// the files as a tree (the view options' Tree).
-pub const CHANGES_FIXTURES: [&str; 7] = [
+/// long enough to scroll, the git button running and after a failure, the
+/// files as a tree (the view options' Tree), and a branch's changes since
+/// its base (the mode menu's Compare Against Base).
+pub const CHANGES_FIXTURES: [&str; 8] = [
     "changes-list",
     "changes-tree",
+    "changes-base",
     "changes-clean",
     "changes-not-a-repository",
     "changes-many",

@@ -199,7 +199,7 @@ impl Git {
     }
 
     /// What `origin/HEAD` names, else `main` or `master` if there is one.
-    fn default_branch(&self, dir: &Path) -> Option<String> {
+    pub(crate) fn default_branch(&self, dir: &Path) -> Option<String> {
         if let Ok(out) = self.run(
             dir,
             [
@@ -348,7 +348,7 @@ fn kind_of(xy: &str) -> ChangeKind {
 
 /// Read `git diff --numstat -z` output: each path's counts, `None` for a
 /// binary file. A rename is keyed by its new path.
-fn parse_numstat(out: &[u8]) -> HashMap<String, Option<LineCounts>> {
+pub(crate) fn parse_numstat(out: &[u8]) -> HashMap<String, Option<LineCounts>> {
     let mut counts = HashMap::new();
     let mut fields = out.split(|byte| *byte == 0).map(String::from_utf8_lossy);
     while let Some(field) = fields.next() {

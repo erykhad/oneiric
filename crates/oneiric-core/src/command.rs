@@ -233,4 +233,10 @@ pub enum Command {
     EndInterruptedTurn {
         thread_id: ThreadId,
     },
+    /// A turn snapshot (or dropping a deleted thread's) did not run: the
+    /// daemon stopped first. It changes nothing (ADR 0018); what
+    /// [`crate::Effect::interrupted`] gives for those effects.
+    NoteSnapshotMissed {
+        thread_id: ThreadId,
+    },
 }

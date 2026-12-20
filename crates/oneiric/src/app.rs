@@ -366,6 +366,16 @@ impl AppView {
             Update::GitStatus { thread_id, status } => self
                 .workspace
                 .update(cx, |view, cx| view.git_status(thread_id, status, cx)),
+            Update::Changes {
+                thread_id,
+                source,
+                changes,
+            } => self.workspace.update(cx, |view, cx| {
+                view.changes_read(thread_id, source, changes, cx);
+            }),
+            Update::ChangeSources { thread_id, sources } => self
+                .workspace
+                .update(cx, |view, cx| view.change_sources(thread_id, sources, cx)),
             Update::TaskChanged {
                 thread_id,
                 seq,
@@ -426,6 +436,12 @@ impl AppView {
             }
             WorkspaceEvent::ReadTranscript { thread_id, before } => {
                 self.commands.read_transcript(*thread_id, *before);
+            }
+            WorkspaceEvent::ReadChanges { thread_id, source } => {
+                self.commands.read_changes(*thread_id, source.clone());
+            }
+            WorkspaceEvent::ReadChangeSources { thread_id } => {
+                self.commands.read_change_sources(*thread_id);
             }
             WorkspaceEvent::StageFiles {
                 thread_id,

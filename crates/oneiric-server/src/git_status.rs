@@ -15,8 +15,8 @@ use oneiric_core::{ThreadId, WorkingFolder};
 use oneiric_engine::{EngineError, EngineHandle};
 use oneiric_git::{ChangeKind, Git, GitError, RepoStatus, Staging, Status};
 use oneiric_protocol::git::{
-    WireChangeKind, WireChangedFile, WireCommit, WireGitStatus, WireRepoStatus, WireStaging,
-    WireUpstream,
+    WireChangeKind, WireChangeSources, WireChangedFile, WireChangesSource, WireCommit,
+    WireGitStatus, WireRepoStatus, WireSourceChanges, WireStaging, WireUpstream,
 };
 
 /// A status read for a thread.
@@ -128,29 +128,7 @@ fn repo_status(status: RepoStatus) -> WireRepoStatus {
             behind: upstream.behind,
             gone: upstream.gone,
         }),
-        files: status
-            .files
-            .into_iter()
-            .map(|file| WireChangedFile {
-                path: file.path,
-                from: file.from,
-                kind: match file.kind {
-                    ChangeKind::Modified => WireChangeKind::Modified,
-                    ChangeKind::Added => WireChangeKind::Added,
-                    ChangeKind::Deleted => WireChangeKind::Deleted,
-                    ChangeKind::Renamed => WireChangeKind::Renamed,
-                    ChangeKind::Untracked => WireChangeKind::Untracked,
-                    ChangeKind::Conflicted => WireChangeKind::Conflicted,
-                },
-                added: file.lines.map(|lines| lines.added),
-                removed: file.lines.map(|lines| lines.removed),
-                staging: match file.staging {
-                    Staging::Unstaged => WireStaging::Unstaged,
-                    Staging::Staged => WireStaging::Staged,
-                    Staging::Partial => WireStaging::Partial,
-                },
-            })
-            .collect(),
+        files: status.files.into_iter().map(wire_file).collect(),
         omitted: u32::try_from(status.omitted).unwrap_or(u32::MAX),
         default_branch: status.default_branch,
         has_remote: status.has_remote,
@@ -159,6 +137,124 @@ fn repo_status(status: RepoStatus) -> WireRepoStatus {
             subject: commit.subject,
             has_parent: commit.has_parent,
         }),
+    }
+}
+
+/// A changed file, for the wire.
+fn wire_file(file: oneiric_git::ChangedFile) -> WireChangedFile {
+    WireChangedFile {
+        path: file.path,
+        from: file.from,
+        kind: match file.kind {
+            ChangeKind::Modified => WireChangeKind::Modified,
+            ChangeKind::Added => WireChangeKind::Added,
+            ChangeKind::Deleted => WireChangeKind::Deleted,
+            ChangeKind::Renamed => WireChangeKind::Renamed,
+            ChangeKind::Untracked => WireChangeKind::Untracked,
+            ChangeKind::Conflicted => WireChangeKind::Conflicted,
+        },
+        added: file.lines.map(|lines| lines.added),
+        removed: file.lines.map(|lines| lines.removed),
+        staging: match file.staging {
+            Staging::Unstaged => WireStaging::Unstaged,
+            Staging::Staged => WireStaging::Staged,
+            Staging::Partial => WireStaging::Partial,
+        },
+    }
+}
+
+/// The folder git reads thread `thread_id`'s repository from: its working
+/// folder, unless it is in no project.
+async fn repo_dir(engine: &EngineHandle, thread_id: ThreadId) -> Result<PathBuf, String> {
+    match engine
+        .working_folder(thread_id)
+        .await
+        .map_err(|err| err.to_string())?
+    {
+        Some(WorkingFolder::Project(root)) => Ok(PathBuf::from(root.as_str())),
+        Some(WorkingFolder::Worktree(path)) => Ok(PathBuf::from(path)),
+        Some(WorkingFolder::Home) => Err("A thread in no project has no repository.".into()),
+        None => Err("There is no such thread.".into()),
+    }
+}
+
+/// Read thread `thread_id`'s changes from `source` (ADR 0018), as the
+/// reply to `read_changes`.
+pub(crate) async fn changes(
+    engine: &EngineHandle,
+    thread_id: ThreadId,
+    source: WireChangesSource,
+) -> oneiric_protocol::ServerMessage {
+    let read = async {
+        let dir = repo_dir(engine, thread_id).await?;
+        let wanted = source.clone();
+        tokio::task::spawn_blocking(move || {
+            let git = Git::find().map_err(|err| err.to_string())?;
+            let read = match wanted {
+                WireChangesSource::Uncommitted => {
+                    return Err("The uncommitted changes are the git status.".to_owned());
+                }
+                WireChangesSource::Base { branch } => git.base_changes(&dir, &branch),
+                WireChangesSource::Commit { sha } => git.commit_changes(&dir, &sha),
+                WireChangesSource::Turn { turn } => git.turn_changes(&dir, thread_id.get(), turn),
+            };
+            read.map_err(|err| err.to_string())
+        })
+        .await
+        .map_err(|err| format!("git did not finish: {err}"))?
+    };
+    let changes = match read.await {
+        Ok(changes) => WireSourceChanges::Files {
+            files: changes.files.into_iter().map(wire_file).collect(),
+            omitted: u32::try_from(changes.omitted).unwrap_or(u32::MAX),
+        },
+        Err(message) => WireSourceChanges::Unavailable { message },
+    };
+    oneiric_protocol::ServerMessage::Changes {
+        thread_id: oneiric_protocol::ThreadId::new(thread_id.get()),
+        source,
+        changes,
+    }
+}
+
+/// Read what the mode menu offers for thread `thread_id`, as the reply to
+/// `read_change_sources`: nothing to offer when git cannot say.
+pub(crate) async fn sources(
+    engine: &EngineHandle,
+    thread_id: ThreadId,
+) -> oneiric_protocol::ServerMessage {
+    let read = async {
+        let dir = repo_dir(engine, thread_id).await?;
+        tokio::task::spawn_blocking(move || {
+            let git = Git::find().map_err(|err| err.to_string())?;
+            let sources = git.sources(&dir).map_err(|err| err.to_string())?;
+            let turns = git
+                .snapshotted_turns(&dir, thread_id.get())
+                .unwrap_or_default();
+            Ok::<_, String>(WireChangeSources {
+                branches: sources.branches,
+                commits: sources
+                    .commits
+                    .into_iter()
+                    .map(|commit| WireCommit {
+                        sha: commit.sha,
+                        subject: commit.subject,
+                        has_parent: commit.has_parent,
+                    })
+                    .collect(),
+                turns,
+            })
+        })
+        .await
+        .map_err(|err| format!("git did not finish: {err}"))?
+    };
+    let sources = read.await.unwrap_or_else(|message| {
+        tracing::debug!(%thread_id, %message, "no change sources");
+        WireChangeSources::default()
+    });
+    oneiric_protocol::ServerMessage::ChangeSources {
+        thread_id: oneiric_protocol::ThreadId::new(thread_id.get()),
+        sources,
     }
 }
 

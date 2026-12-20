@@ -121,6 +121,77 @@ expression: json_schema()
           }
         ]
       },
+      "WireChangesSource": {
+        "description": "Whose changes the Changes tab lists (ADR 0018), as Zed's mode menu\nchooses them, with commits and turns besides.",
+        "oneOf": [
+          {
+            "description": "The working tree against the last commit: the git status.",
+            "properties": {
+              "kind": {
+                "const": "uncommitted",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "What differs from where the checked-out branch left `branch`\n(their merge base) up to the working tree, untracked files too.",
+            "properties": {
+              "branch": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "base",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "branch"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "What commit `sha` changed against its parent.",
+            "properties": {
+              "kind": {
+                "const": "commit",
+                "type": "string"
+              },
+              "sha": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "sha"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "What the thread's turn `turn` changed: its snapshots at its start\nand end.",
+            "properties": {
+              "kind": {
+                "const": "turn",
+                "type": "string"
+              },
+              "turn": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "turn"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WireCommand": {
         "oneOf": [
           {
@@ -931,6 +1002,44 @@ expression: json_schema()
           "thread_id"
         ],
         "type": "object"
+      },
+      {
+        "description": "Read thread `thread_id`'s changes from `source` (ADR 0018): a\nbranch against its base, a commit, or a turn. The reply is\n`changes`, naming the same thread and source; other messages keep\narriving meanwhile. `uncommitted` is the git status's, which this\ndoes not read.",
+        "properties": {
+          "source": {
+            "$ref": "#/$defs/WireChangesSource"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "read_changes",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "source"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Read what the Changes tab's mode menu offers for thread\n`thread_id`: its repository's branches, the checked-out branch's\ncommits, and its turns with snapshots. The reply is\n`change_sources`.",
+        "properties": {
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "read_change_sources",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id"
+        ],
+        "type": "object"
       }
     ],
     "title": "ClientMessage"
@@ -1378,6 +1487,40 @@ expression: json_schema()
           }
         ]
       },
+      "WireChangeSources": {
+        "description": "What the Changes tab's mode menu offers for a thread's repository.",
+        "properties": {
+          "branches": {
+            "description": "Its branches, local then remote, the default first.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "commits": {
+            "description": "The checked-out branch's own commits (not on the default branch),\nor, on the default branch, its latest: newest first, at most 50.",
+            "items": {
+              "$ref": "#/$defs/WireCommit"
+            },
+            "type": "array"
+          },
+          "turns": {
+            "description": "The thread's turns with snapshots at both ends, oldest first.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "branches",
+          "commits",
+          "turns"
+        ],
+        "type": "object"
+      },
       "WireChangedFile": {
         "description": "A file that differs from the last commit.",
         "properties": {
@@ -1423,6 +1566,77 @@ expression: json_schema()
           "kind"
         ],
         "type": "object"
+      },
+      "WireChangesSource": {
+        "description": "Whose changes the Changes tab lists (ADR 0018), as Zed's mode menu\nchooses them, with commits and turns besides.",
+        "oneOf": [
+          {
+            "description": "The working tree against the last commit: the git status.",
+            "properties": {
+              "kind": {
+                "const": "uncommitted",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "What differs from where the checked-out branch left `branch`\n(their merge base) up to the working tree, untracked files too.",
+            "properties": {
+              "branch": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "base",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "branch"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "What commit `sha` changed against its parent.",
+            "properties": {
+              "kind": {
+                "const": "commit",
+                "type": "string"
+              },
+              "sha": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "sha"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "What the thread's turn `turn` changed: its snapshots at its start\nand end.",
+            "properties": {
+              "kind": {
+                "const": "turn",
+                "type": "string"
+              },
+              "turn": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "turn"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "WireCommit": {
         "description": "A commit, as the Changes panel names it.",
@@ -2518,6 +2732,54 @@ expression: json_schema()
             "required": [
               "state",
               "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireSourceChanges": {
+        "description": "The files of a source other than the working tree.",
+        "oneOf": [
+          {
+            "description": "The files, sorted by path, at most 2,000, none staged.",
+            "properties": {
+              "files": {
+                "items": {
+                  "$ref": "#/$defs/WireChangedFile"
+                },
+                "type": "array"
+              },
+              "omitted": {
+                "description": "How many more files changed; left out when none.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "state": {
+                "const": "files",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "files"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Git could not say (no such branch or commit, a turn with no\nsnapshots, not a repository): why.",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "state": {
+                "const": "unavailable",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "message"
             ],
             "type": "object"
           }
@@ -4149,6 +4411,52 @@ expression: json_schema()
           "type",
           "thread_id",
           "status"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The changes a `read_changes` asked for.",
+        "properties": {
+          "changes": {
+            "$ref": "#/$defs/WireSourceChanges"
+          },
+          "source": {
+            "$ref": "#/$defs/WireChangesSource"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "changes",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "source",
+          "changes"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "What a `read_change_sources` asked for.",
+        "properties": {
+          "sources": {
+            "$ref": "#/$defs/WireChangeSources"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "change_sources",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "sources"
         ],
         "type": "object"
       },

@@ -6,7 +6,8 @@
 use crate::{
     AlwaysAllow, ApprovalDecision, ApprovalOutcome, ApprovalRequest, Command, CurrentTurn, Effect,
     Event, GitAction, GitRun, PermissionMode, ProjectId, ProjectRoot, QueuedMessage, RequestKind,
-    State, Thread, ThreadId, Timestamp, TurnOutcome, WorkingFolder, Worktree, WorktreeState,
+    State, Thread, ThreadId, Timestamp, TurnOutcome, TurnPoint, WorkingFolder, Worktree,
+    WorktreeState,
 };
 
 /// How long after a usage limit's reset a turn that was waiting for it
@@ -102,6 +103,86 @@ impl From<Vec<Event>> for Decision {
 
 /// Decide what a command commits against the current state.
 pub fn decide(
+    state: &State,
+    command: &Command,
+    ctx: DecideContext,
+) -> Result<Decision, DecideError> {
+    decide_command(state, command, ctx)
+}
+
+/// The turn snapshots `decision` (decided against `state`) calls for
+/// (ADR 0018), to run before its own effects, so a turn's start snapshot
+/// is asked for before its provider runs: one at each turn it starts or
+/// ends, wherever a turn starts (a message, the queue, the provider going
+/// on by itself), and dropping the snapshots of each thread it deletes.
+/// A thread in no project has nothing to snapshot. Kept apart from
+/// [`decide`] so a decision's own effects say only what it does; the
+/// engine adds these to every decision it commits.
+pub fn snapshot_effects(state: &State, decision: &Decision) -> Vec<Effect> {
+    let mut effects: Vec<Effect> = decision
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ThreadDeleted { thread_id } => {
+                let thread = state.threads.get(thread_id)?;
+                let project = state.projects.get(&thread.project_id?)?;
+                Some(Effect::DropSnapshots {
+                    thread_id: *thread_id,
+                    repo: project.root.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    let points: Vec<(ThreadId, u64, TurnPoint)> = decision
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::TurnStarted {
+                thread_id, turn, ..
+            } => Some((*thread_id, *turn, TurnPoint::Start)),
+            Event::TurnEnded {
+                thread_id, turn, ..
+            } => Some((*thread_id, *turn, TurnPoint::End)),
+            _ => None,
+        })
+        .collect();
+    if points.is_empty() {
+        return effects;
+    }
+    // A thread made by this decision is not in `state` yet.
+    let made;
+    let state = if points
+        .iter()
+        .all(|(thread_id, ..)| state.threads.contains_key(thread_id))
+    {
+        state
+    } else {
+        let mut next = state.clone();
+        for event in &decision.events {
+            next.apply(event);
+        }
+        made = next;
+        &made
+    };
+    let snapshots: Vec<Effect> = points
+        .into_iter()
+        .filter_map(|(thread_id, turn, point)| {
+            let folder = state.working_folder(thread_id)?;
+            (folder != WorkingFolder::Home).then_some(Effect::SnapshotTurn {
+                thread_id,
+                turn,
+                folder,
+                point,
+            })
+        })
+        .collect();
+    effects.splice(0..0, snapshots);
+    effects
+}
+
+/// What [`decide`] decides.
+fn decide_command(
     state: &State,
     command: &Command,
     ctx: DecideContext,
@@ -635,6 +716,7 @@ pub fn decide(
             });
             Ok(end_turn(state, thread, events, &outcome, ctx))
         }
+        Command::NoteSnapshotMissed { .. } => Ok(Decision::default()),
         Command::EndInterruptedTurn { thread_id } => {
             let thread = existing_thread(state, *thread_id)?;
             let Some(current) = &thread.turn else {
@@ -4624,6 +4706,60 @@ mod tests {
             decide(&thread_in_checkout(), &blank, ctx(3)),
             Err(DecideError::EmptyMessage)
         );
+    }
+
+    /// A snapshot at each turn's start and end, before the decision's own
+    /// effects; the deleted thread's dropped; none in no project.
+    #[test]
+    fn turns_are_snapshotted_at_both_ends() {
+        let state = thread_in_checkout();
+        let start = decide(&state, &send(2, "hi"), ctx(3)).unwrap();
+        let effects = snapshot_effects(&state, &start);
+        let folder = state.working_folder(ThreadId::new(2)).unwrap();
+        assert_eq!(
+            effects,
+            [Effect::SnapshotTurn {
+                thread_id: ThreadId::new(2),
+                turn: 1,
+                folder,
+                point: TurnPoint::Start,
+            }]
+        );
+        let running = applied(thread_in_checkout(), &send(2, "hi"), 3);
+        let end = decide(
+            &running,
+            &Command::EndInterruptedTurn {
+                thread_id: ThreadId::new(2),
+            },
+            ctx(4),
+        )
+        .unwrap();
+        assert!(matches!(
+            &snapshot_effects(&running, &end)[..],
+            [Effect::SnapshotTurn {
+                turn: 1,
+                point: TurnPoint::End,
+                ..
+            }]
+        ));
+        let deleted = decide(
+            &state,
+            &Command::DeleteThread {
+                thread_id: ThreadId::new(2),
+            },
+            ctx(5),
+        )
+        .unwrap();
+        assert!(matches!(
+            &snapshot_effects(&state, &deleted)[..],
+            [Effect::DropSnapshots { thread_id, .. }] if *thread_id == ThreadId::new(2)
+        ));
+        let projectless = after(&[Command::CreateThread {
+            title: "t".into(),
+            project_id: None,
+        }]);
+        let home = decide(&projectless, &send(1, "hi"), ctx(2)).unwrap();
+        assert!(snapshot_effects(&projectless, &home).is_empty());
     }
 
     /// The rule staging asks too: the folder while git may change it, or
