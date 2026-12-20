@@ -811,6 +811,32 @@ expression: json_schema()
         "type": "object"
       },
       {
+        "description": "Send GitHub as the daemon sees it through the user's `gh` (whether\nit is installed and signed in, and every thread's pull request) now\nand whenever it changes (`github`). The daemon reads the pull\nrequests, in one query for every thread, only while some client\nwatches: when the first does, then every minute. Sending it again\nsends it again.",
+        "properties": {
+          "type": {
+            "const": "watch_github",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Check `gh` and read every thread's pull request again now, as the\nChanges panel's refresh does. Watching clients get the result as it\nchanges (first with `checking: true`). Nothing else replies.",
+        "properties": {
+          "type": {
+            "const": "refresh_pull_requests",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
         "description": "Follow thread `thread_id`'s transcript: its newest page now, then\neach change and what its agent is writing. One thread at a time:\nanother stops the last; `null` stops following.",
         "properties": {
           "thread_id": {
@@ -1675,6 +1701,15 @@ expression: json_schema()
           }
         ]
       },
+      "WireChecks": {
+        "description": "The head commit's checks and statuses, rolled up.",
+        "enum": [
+          "passing",
+          "failing",
+          "pending"
+        ],
+        "type": "string"
+      },
       "WireCommit": {
         "description": "A commit, as the Changes panel names it.",
         "properties": {
@@ -2011,6 +2046,121 @@ expression: json_schema()
           }
         ]
       },
+      "WireGhCli": {
+        "description": "The user's `gh`, as last checked.",
+        "oneOf": [
+          {
+            "description": "Not checked yet.",
+            "properties": {
+              "state": {
+                "const": "unchecked",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No `gh` on the daemon's `PATH`, and why, for people.",
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "state": {
+                "const": "missing",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Found, at this absolute path.",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "sign_in": {
+                "$ref": "#/$defs/WireGhSignIn"
+              },
+              "state": {
+                "const": "found",
+                "type": "string"
+              },
+              "version": {
+                "description": "As `gh --version` says it; `null` if it could not be read.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "state",
+              "path",
+              "sign_in"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireGhSignIn": {
+        "description": "What `gh auth status` says about github.com. oneiric never signs in\nitself nor reads `gh`'s token: the user runs `gh auth login`.",
+        "oneOf": [
+          {
+            "description": "Signed in as this account.",
+            "properties": {
+              "login": {
+                "type": "string"
+              },
+              "state": {
+                "const": "signed_in",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "login"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No account for github.com, or its token no longer works.",
+            "properties": {
+              "state": {
+                "const": "signed_out",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Asking failed, and why, for people.",
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "state": {
+                "const": "failed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WireGitAction": {
         "description": "What the git button runs in a thread's working folder (ADR 0017).",
         "oneOf": [
@@ -2304,6 +2454,61 @@ expression: json_schema()
           }
         ]
       },
+      "WireGithub": {
+        "description": "GitHub as last read: `gh`'s setup and every thread's pull request.",
+        "properties": {
+          "checked_at_ms": {
+            "description": "When `gh` was last checked, in milliseconds since the Unix epoch;\n`null` before the first check has ended.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "checking": {
+            "description": "A read is running; the rest is what the last one found.",
+            "type": "boolean"
+          },
+          "cli": {
+            "$ref": "#/$defs/WireGhCli"
+          },
+          "problem": {
+            "description": "Why the last read of the pull requests failed, for people.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pull_requests": {
+            "description": "The pull request of each thread whose branch has one, by thread;\na thread left out has none (or its branch is not on GitHub).",
+            "items": {
+              "$ref": "#/$defs/WireThreadPullRequest"
+            },
+            "type": "array"
+          },
+          "read_at_ms": {
+            "description": "When the pull requests were last read, in milliseconds since the\nUnix epoch; `null` before they have been.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stale": {
+            "description": "The last read of the pull requests failed: they are as read at\n`read_at_ms`, and `problem` says why.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "checking",
+          "cli",
+          "pull_requests",
+          "stale"
+        ],
+        "type": "object"
+      },
       "WireHistoryCommit": {
         "description": "One commit of the history.",
         "properties": {
@@ -2584,6 +2789,82 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WirePullRequest": {
+        "description": "The pull request of a branch: its open one, else its latest.",
+        "properties": {
+          "base_branch": {
+            "description": "The branch it would merge into.",
+            "type": "string"
+          },
+          "checks": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireChecks"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What its head commit's checks add up to; left out with no checks."
+          },
+          "head_branch": {
+            "description": "Its branch, as named on GitHub.",
+            "type": "string"
+          },
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireReviewDecision"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What its reviews add up to; left out when its repository asks for\nnone."
+          },
+          "state": {
+            "$ref": "#/$defs/WirePullRequestState"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "description": "Its page on GitHub.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "title",
+          "url",
+          "state",
+          "base_branch",
+          "head_branch"
+        ],
+        "type": "object"
+      },
+      "WirePullRequestState": {
+        "oneOf": [
+          {
+            "enum": [
+              "open",
+              "merged",
+              "closed"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "draft",
+            "description": "Open, as a draft.",
+            "type": "string"
+          }
+        ]
+      },
       "WireQuestion": {
         "description": "A question the agent asks, with the options it offers; the user may\nalso answer in words of their own.",
         "properties": {
@@ -2786,6 +3067,14 @@ expression: json_schema()
             "type": "object"
           }
         ]
+      },
+      "WireReviewDecision": {
+        "enum": [
+          "approved",
+          "changes_requested",
+          "review_required"
+        ],
+        "type": "string"
       },
       "WireSignIn": {
         "description": "What the provider's program says about its sign-in.",
@@ -3219,6 +3508,22 @@ expression: json_schema()
           "thread_id",
           "title",
           "created_at_ms"
+        ],
+        "type": "object"
+      },
+      "WireThreadPullRequest": {
+        "description": "A thread's pull request.",
+        "properties": {
+          "pull_request": {
+            "$ref": "#/$defs/WirePullRequest"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          }
+        },
+        "required": [
+          "thread_id",
+          "pull_request"
         ],
         "type": "object"
       },
@@ -4282,6 +4587,20 @@ expression: json_schema()
         "required": [
           "type",
           "providers"
+        ],
+        "type": "object"
+      },
+      {
+        "$ref": "#/$defs/WireGithub",
+        "description": "GitHub as the daemon last read it through the user's `gh`, to a\nclient watching it: it replaces what the client knew. Observed, not\nlogged, so it carries no `seq`.",
+        "properties": {
+          "type": {
+            "const": "github",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
         ],
         "type": "object"
       },

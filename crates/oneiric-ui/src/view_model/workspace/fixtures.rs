@@ -1591,6 +1591,76 @@ impl WorkspaceModel {
 /// The History tab's states the gallery renders.
 pub const HISTORY_FIXTURES: [&str; 3] = ["history-commits", "history-empty", "history-many"];
 
+impl WorkspaceModel {
+    /// Pull requests where they show (ADR 0020), in each of
+    /// [`GITHUB_FIXTURES`]' states, for the gallery and tests; `None` for
+    /// a name that is not one.
+    pub fn fixture_github(name: &str) -> Option<Self> {
+        use oneiric_protocol::github::{
+            WireChecks, WireGhCli, WireGhSignIn, WireGithub, WirePullRequest,
+            WirePullRequestState as State, WireReviewDecision, WireThreadPullRequest,
+        };
+
+        let pull = |thread: u64, number: u64, state, checks, review| WireThreadPullRequest {
+            thread_id: ThreadId::new(thread),
+            pull_request: WirePullRequest {
+                number,
+                title: "Rate-limit /api/export".into(),
+                url: format!("https://github.com/octo/app/pull/{number}"),
+                state,
+                review,
+                checks,
+                base_branch: "main".into(),
+                head_branch: format!("oneiric/thread-{thread}"),
+            },
+        };
+        let github = |pull_requests| WireGithub {
+            checking: false,
+            checked_at_ms: Some(minutes_ago(1)),
+            cli: WireGhCli::Found {
+                path: r"C:\Program Files\GitHub CLI\gh.exe".into(),
+                version: Some("2.106.0".into()),
+                sign_in: WireGhSignIn::SignedIn {
+                    login: "octocat".into(),
+                },
+            },
+            pull_requests,
+            read_at_ms: Some(minutes_ago(1)),
+            stale: false,
+            problem: None,
+        };
+        match name {
+            // The canvas's sidebar: the number, "CI failing", "Merged" and the number.
+            "sidebar-pull-requests" => {
+                let mut model = Self::fixture_with_projects();
+                model.set_github(&github(vec![
+                    pull(4, 131, State::Open, Some(WireChecks::Pending), None),
+                    pull(2, 128, State::Open, Some(WireChecks::Failing), None),
+                    pull(1, 126, State::Merged, Some(WireChecks::Passing), None),
+                ]));
+                Some(model)
+            }
+            // Board 2: changes on a branch whose pull request is ready.
+            "changes-pull-request" => {
+                let mut model = Self::fixture_changes("changes-list")?;
+                model.set_github(&github(vec![pull(
+                    4,
+                    131,
+                    State::Open,
+                    Some(WireChecks::Passing),
+                    Some(WireReviewDecision::Approved),
+                )]));
+                Some(model)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Where pull requests show, as the gallery renders it: the sidebar's
+/// rows, and the Changes tab's branch row.
+pub const GITHUB_FIXTURES: [&str; 2] = ["sidebar-pull-requests", "changes-pull-request"];
+
 /// The Changes tab's states the gallery renders: files changed, a clean
 /// worktree behind its upstream, a folder in no repository, a list
 /// long enough to scroll, the git button running and after a failure, the

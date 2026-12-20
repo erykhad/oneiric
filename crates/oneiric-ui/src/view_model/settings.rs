@@ -23,6 +23,7 @@
 //! or changes them, so each lives in one place. Each one's row, choices and
 //! reset are its [`ClientPreference`] variant's.
 
+use oneiric_protocol::github::WireGithub;
 use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{
     ClaudeSettings, LogLevel, SettingControl, SettingDefinition, SettingOverride, SettingStatus,
@@ -386,6 +387,8 @@ pub struct SettingsModel {
     /// Each provider's setup, as the daemon last sent it on this
     /// connection.
     providers: Option<Vec<WireProviderStatus>>,
+    /// GitHub as the daemon last sent it on this connection, for its card.
+    github: Option<WireGithub>,
     next_submission: u64,
 }
 
@@ -399,6 +402,7 @@ impl Default for SettingsModel {
             notice: None,
             theme_notice: None,
             providers: None,
+            github: None,
             next_submission: 1,
         }
     }
@@ -415,6 +419,7 @@ impl SettingsModel {
             self.shown = None;
             self.pending = None;
             self.providers = None;
+            self.github = None;
         }
         self.status = status;
     }
@@ -442,6 +447,11 @@ impl SettingsModel {
     /// them: the whole list, which replaces the last.
     pub fn show_providers(&mut self, providers: Vec<WireProviderStatus>) {
         self.providers = Some(providers);
+    }
+
+    /// GitHub as the daemon sent it: its card follows the providers'.
+    pub fn show_github(&mut self, github: WireGithub) {
+        self.github = Some(github);
     }
 
     /// The change that asks the daemon to check the providers again;
@@ -554,7 +564,11 @@ impl SettingsModel {
                 .collect();
             let mut page = self.page_of(section.label.to_owned(), section.intro.to_owned(), rows);
             if section.id == SectionId::Providers {
-                page.providers = Some(providers::list(self.providers.as_deref(), &self.status));
+                let mut list = providers::list(self.providers.as_deref(), &self.status);
+                if let (ProviderList::Cards(cards), Some(github)) = (&mut list, &self.github) {
+                    cards.push(providers::github_card(github));
+                }
+                page.providers = Some(list);
             }
             return page;
         }

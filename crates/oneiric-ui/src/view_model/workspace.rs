@@ -33,9 +33,10 @@
 //! modules of their own. Fixtures for the gallery and tests are in
 //! `fixtures`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use oneiric_protocol::git::{WireChangesSource, WireGitRun};
+use oneiric_protocol::github::{WireGithub, WirePullRequest};
 use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
     ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireMachine,
@@ -61,7 +62,7 @@ mod approvals;
 mod fixtures;
 mod git;
 pub use self::fixtures::{
-    CHANGES_FIXTURES, CONVERSATION_FIXTURES, HISTORY_FIXTURES, SUBAGENTS_FIXTURES,
+    CHANGES_FIXTURES, CONVERSATION_FIXTURES, GITHUB_FIXTURES, HISTORY_FIXTURES, SUBAGENTS_FIXTURES,
 };
 mod queue;
 mod sidebar;
@@ -441,6 +442,9 @@ pub struct WorkspaceModel {
     machine: Option<WireMachine>,
     /// The plan usage the daemon last sent, for the usage meter.
     usage: Option<WireUsage>,
+    /// Each thread's pull request, as the daemon last read it through the
+    /// user's `gh` (ADR 0020).
+    pull_requests: HashMap<ThreadId, WirePullRequest>,
     /// `providers.claude.autoResume` as the daemon last sent it, for what
     /// following the setting means.
     auto_resume_setting: Option<bool>,
@@ -493,6 +497,7 @@ impl Default for WorkspaceModel {
             submissions: Submissions::default(),
             machine: None,
             usage: None,
+            pull_requests: HashMap::new(),
             auto_resume_setting: None,
             now_ms: 0,
             utc_offset_ms: 0,
@@ -661,6 +666,10 @@ impl WorkspaceModel {
     pub fn set_status(&mut self, status: ConnectionStatus) {
         if status != ConnectionStatus::Connected {
             self.usage = None;
+            if !self.pull_requests.is_empty() {
+                self.pull_requests.clear();
+                self.rebuild();
+            }
         }
         self.status = status;
     }
@@ -1581,6 +1590,22 @@ impl WorkspaceModel {
         self.usage = usage;
     }
 
+    /// GitHub as the daemon last read it: each thread's pull request, for
+    /// its sidebar row and its branch row.
+    pub fn set_github(&mut self, github: &WireGithub) {
+        self.pull_requests = github
+            .pull_requests
+            .iter()
+            .map(|pull| (pull.thread_id, pull.pull_request.clone()))
+            .collect();
+        self.rebuild();
+    }
+
+    /// Thread `id`'s pull request, as the daemon last read it.
+    pub fn pull_request(&self, id: ThreadId) -> Option<&WirePullRequest> {
+        self.pull_requests.get(&id)
+    }
+
     pub fn usage(&self) -> Option<&WireUsage> {
         self.usage.as_ref()
     }
@@ -1787,6 +1812,7 @@ impl WorkspaceModel {
                 collapsed: &collapsed,
                 selection: self.selection,
                 renaming: self.renaming,
+                pull_requests: &self.pull_requests,
             },
         )
     }
@@ -1851,6 +1877,7 @@ impl WorkspaceModel {
             collapsed: &self.collapsed,
             selection: self.selection,
             renaming: self.renaming,
+            pull_requests: &self.pull_requests,
         };
         self.entries = if self.archived_open {
             sidebar::archived_entries(&self.projects, &self.threads, &shown)
@@ -3008,6 +3035,50 @@ mod tests {
                 tone: Tone::Accent,
             })
         );
+    }
+
+    fn github_with(pull: oneiric_protocol::github::WirePullRequest) -> WireGithub {
+        WireGithub {
+            checking: false,
+            checked_at_ms: Some(0),
+            cli: oneiric_protocol::github::WireGhCli::Unchecked,
+            pull_requests: vec![oneiric_protocol::github::WireThreadPullRequest {
+                thread_id: ThreadId::new(1),
+                pull_request: pull,
+            }],
+            read_at_ms: Some(0),
+            stale: false,
+            problem: None,
+        }
+    }
+
+    /// The canvas's sidebar: an idle thread's meta is its pull request.
+    #[test]
+    fn an_idle_threads_row_shows_its_pull_request() {
+        use oneiric_protocol::github::{WireChecks, WirePullRequestState};
+        let pull = crate::view_model::pull_request::fixture(
+            131,
+            WirePullRequestState::Open,
+            Some(WireChecks::Failing),
+            None,
+        );
+        let mut model = selected_thread_with(WireThreadStatus::Idle);
+        model.set_github(&github_with(pull.clone()));
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "CI failing".into(),
+                tone: Tone::Error,
+            })
+        );
+        assert_eq!(model.pull_request(ThreadId::new(1)), Some(&pull));
+        // What the thread is doing comes first.
+        let mut running = selected_thread_with(WireThreadStatus::Running);
+        running.set_github(&github_with(pull));
+        assert_eq!(row_status(&running).unwrap().label, "Running");
+        // Losing the daemon loses what it read.
+        model.set_status(ConnectionStatus::Disconnected("lost".into()));
+        assert_eq!(row_status(&model), None);
     }
 
     #[test]

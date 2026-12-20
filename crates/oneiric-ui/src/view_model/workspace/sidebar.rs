@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use oneiric_protocol::github::WirePullRequest;
 use oneiric_protocol::{ThreadId, WireThreadStatus};
 
 use super::{Group, ProjectRow, Selection, Target, ThreadRow, group_name};
@@ -111,8 +112,9 @@ pub enum SidebarEntry {
     /// ([`age`](crate::view_model::age)).
     ///
     /// Every thread runs on Claude, so every row shows its mark. `age` is
-    /// how long ago it was created, and `status` what it is doing (nothing
-    /// while idle), both as of
+    /// how long ago it was created, and `status` what it is doing, or,
+    /// while it is idle, its pull request (its number, "CI failing",
+    /// "Merged" and its number; nothing without one), both as of
     /// [`WorkspaceModel::set_now`](super::WorkspaceModel::set_now).
     Thread {
         id: ThreadId,
@@ -145,6 +147,8 @@ pub(super) struct Shown<'a> {
     pub collapsed: &'a HashSet<Group>,
     pub selection: Selection,
     pub renaming: Option<Target>,
+    /// Each thread's pull request, as the daemon last read it.
+    pub pull_requests: &'a HashMap<ThreadId, WirePullRequest>,
 }
 
 /// The sidebar's rows, top to bottom:
@@ -283,6 +287,14 @@ fn thread_entry(
         } else {
             RowStatus::of(thread.status, shown.now_ms)
                 .map(|status| status.asking(&thread.approvals))
+                .or_else(|| {
+                    let pull = shown.pull_requests.get(&thread.id)?;
+                    let label = crate::view_model::pull_request::row_label(pull)?;
+                    Some(RowStatus {
+                        label: label.label,
+                        tone: label.tone,
+                    })
+                })
         },
         selected: shown.selection == Selection::Thread(thread.id),
         renaming: shown.renaming == Some(Target::Thread(thread.id)),

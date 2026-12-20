@@ -12,7 +12,7 @@
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
     KeyBinding, ParentElement, PathPromptOptions, Pixels, Render, Role, SharedString, Size, Styled,
-    Subscription, Window, WindowControlArea, actions, div, prelude::*, px,
+    Subscription, Window, WindowControlArea, actions, div, prelude::*, px, svg,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::switch::Switch;
@@ -24,7 +24,7 @@ use crate::theme::{
     ActiveColors as _, BarHeight, ControlSize, HEADING_WEIGHT, IconSize, OneiricColors, Radius,
     RowHeight, StyledTypography as _, TextSize, active_theme, colors_of,
 };
-use crate::view_model::settings::providers::{ProviderCard, ProviderList};
+use crate::view_model::settings::providers::{CardMark, ProviderCard, ProviderList};
 use crate::view_model::settings::{
     ChoiceOption, ClientPreferences, Page, PathValue, Row, RowControl, SectionId, SectionItem,
     SettingsChange, SettingsModel, ThemeOption,
@@ -43,6 +43,9 @@ pub enum SettingsEvent {
 }
 
 pub const TITLE: &str = "Settings";
+
+/// GitHub's card's mark (ADR 0020).
+const PULL_REQUEST_ICON: &str = "icons/git-pull-request.svg";
 
 actions!(settings, [CloseSettings, FocusSearch]);
 
@@ -435,8 +438,16 @@ impl SettingsView {
             colors,
             cx,
         );
-        let mark = match card.provider {
-            WireProvider::Claude => AgentMark::new(AgentKind::ClaudeCode),
+        let mark = match card.mark {
+            CardMark::Provider(WireProvider::Claude) => {
+                AgentMark::new(AgentKind::ClaudeCode).into_any_element()
+            }
+            CardMark::Github => svg()
+                .flex_none()
+                .path(PULL_REQUEST_ICON)
+                .size(IconSize::Small.px())
+                .text_color(colors.text)
+                .into_any_element(),
         };
         let header = div()
             .flex()

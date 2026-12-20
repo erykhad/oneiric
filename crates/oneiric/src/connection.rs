@@ -103,6 +103,9 @@ pub enum Update {
     /// The providers the daemon has, each with its setup as it last
     /// checked it: the whole list.
     Providers(Vec<WireProviderStatus>),
+    /// GitHub as the daemon last read it through the user's `gh`: whether
+    /// it is signed in, and every thread's pull request.
+    Github(oneiric_protocol::github::WireGithub),
     /// A page of the followed thread's turns: the newest (`before` is
     /// `None`) or one asked for with [`CommandSender::read_transcript`].
     TranscriptPage {
@@ -468,6 +471,9 @@ async fn serve(
     if let Err(err) = client.watch_providers().await {
         return Stop::Lost(err.to_string());
     }
+    if let Err(err) = client.watch_github().await {
+        return Stop::Lost(err.to_string());
+    }
     if following.thread.is_some()
         && let Err(err) = client.watch_transcript(following.thread).await
     {
@@ -512,6 +518,7 @@ async fn serve(
                     Ok(Incoming::Message(ServerMessage::Providers { providers })) => {
                         Update::Providers(providers)
                     }
+                    Ok(Incoming::Message(ServerMessage::Github(github))) => Update::Github(github),
                     Ok(Incoming::Message(ServerMessage::TranscriptPage {
                         thread_id,
                         before,

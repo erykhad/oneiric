@@ -199,6 +199,15 @@ impl EngineHandle {
         self.call(Request::GitFolder { thread_id, reply }, rx).await
     }
 
+    /// The working folder of each thread in a project that neither it
+    /// nor its project is archived ([`oneiric_core::State::project_folders`]),
+    /// as the projection now says: what the daemon looks up pull requests
+    /// for (ADR 0020).
+    pub async fn project_folders(&self) -> Result<Vec<(ThreadId, WorkingFolder)>, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(Request::ProjectFolders { reply }, rx).await
+    }
+
     pub(crate) async fn latest_seq(&self) -> Result<u64, EngineError> {
         let (reply, rx) = oneshot::channel();
         self.call(Request::LatestSeq { reply }, rx).await?
@@ -375,6 +384,30 @@ mod tests {
             Some(WorkingFolder::Home)
         );
         assert_eq!(engine.working_folder(ThreadId::new(2)).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn the_folders_of_threads_in_projects_come_from_the_projection() {
+        let engine = engine();
+        let root = std::env::temp_dir().to_string_lossy().into_owned();
+        engine
+            .execute(Command::CreateProject { root, name: None })
+            .await
+            .unwrap();
+        for project_id in [Some(oneiric_core::ProjectId::new(1)), None] {
+            engine
+                .execute(Command::CreateThread {
+                    title: "a".into(),
+                    project_id,
+                })
+                .await
+                .unwrap();
+        }
+        let folders = engine.project_folders().await.unwrap();
+        assert!(
+            matches!(&folders[..], [(id, WorkingFolder::Project(_))] if *id == ThreadId::new(1)),
+            "{folders:?}"
+        );
     }
 
     #[tokio::test]

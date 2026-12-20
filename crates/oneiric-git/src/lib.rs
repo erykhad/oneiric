@@ -5,7 +5,8 @@
 //! and reading what a commit of a working
 //! folder would hold, to describe it (ADR 0016); and what the git button
 //! runs: staging, committing what is staged, pushing, pulling, fetching
-//! and undoing the last commit (ADR 0017).
+//! and undoing the last commit (ADR 0017); and where a folder's branch is
+//! pushed, for its pull request (ADR 0018).
 //!
 //! The CLI, not a library: it is what the user's other tools run, it reads
 //! their configuration and hooks, and it refuses to clobber uncommitted
@@ -22,10 +23,12 @@ use oneiric_process::{ResolveError, Spawn};
 
 mod actions;
 mod commits;
+mod push_target;
 mod snapshots;
 mod status;
 
 pub use actions::{Commit, Pushed};
+pub use push_target::PushTarget;
 pub use commits::{Author, BranchCommit, BranchCommits, MAX_HISTORY};
 pub use snapshots::{FileChanges, MAX_BRANCHES, MAX_COMMITS, Sources, TurnPoint, turn_ref};
 pub use status::{

@@ -397,6 +397,9 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
             providers,
             drafter,
         },
+        // Reads every thread's pull request through the user's gh, in one
+        // query, while clients watch.
+        oneiric_server::GithubServices::users_gh(),
         streaming,
         stop_signal(),
     )

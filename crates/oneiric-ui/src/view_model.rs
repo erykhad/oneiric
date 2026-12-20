@@ -17,7 +17,7 @@ pub use workspace::{
     Selection, SidebarBody, SidebarEntry, Target, ThreadRow, WorkspaceModel,
 };
 pub use workspace::{
-    CHANGES_FIXTURES, CONVERSATION_FIXTURES, HISTORY_FIXTURES, MESSAGE_PLACEHOLDER,
+    CHANGES_FIXTURES, CONVERSATION_FIXTURES, GITHUB_FIXTURES, HISTORY_FIXTURES, MESSAGE_PLACEHOLDER,
     QUEUE_PLACEHOLDER, QueueEntry, QueueList, SUBAGENTS_FIXTURES,
 };
 pub use workspace::{CommitBoxState, CommitDraft, GitClick, GitGuard, GuardAnswer};
@@ -27,6 +27,7 @@ pub mod cards;
 pub mod changes;
 pub mod commits;
 pub mod git_bar;
+pub mod pull_request;
 pub mod settings;
 pub mod subagents;
 pub mod transcript;
