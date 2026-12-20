@@ -396,6 +396,22 @@ pub enum WireCommand {
         thread_id: ThreadId,
         title: String,
     },
+    /// Run `action` with git in the thread's working folder (ADR 0017):
+    /// committing every change with `message`, or one a small model drafts
+    /// when it is left out, after moving the changes to a new branch of the
+    /// thread's own when `new_branch` (offered when committing on the
+    /// default branch in the project's own folder); pushing; or pulling.
+    /// Refused while a turn or another git action runs, or for a thread in
+    /// no project. The row's `git` shows it running; each step and the
+    /// outcome also show in the transcript's last turn.
+    RunGitAction {
+        thread_id: ThreadId,
+        action: git::WireGitAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        new_branch: bool,
+    },
     /// Hide a project, and its threads with it, until it is unarchived. It
     /// takes no new threads meanwhile. Archiving what is archived (or
     /// unarchiving what is not) is accepted and changes nothing. Its
@@ -722,6 +738,10 @@ pub struct WireThread {
     // Boxed to keep the row, and every message holding one, small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<Box<WireWorktree>>,
+    /// The git action it runs, or the last one it ran (ADR 0017).
+    // Boxed, as `worktree`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<Box<git::WireGitRun>>,
 }
 
 /// A thread's own git worktree.
@@ -898,6 +918,7 @@ mod tests {
             approvals: Vec::new(),
             permission_mode: None,
             worktree: None,
+            git: None,
         };
         let running = thread(WireThreadStatus::Running);
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"}}"#;
@@ -959,6 +980,7 @@ mod tests {
             retry_turns: Vec::new(),
             permission_mode: None,
             worktree: None,
+            git: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"needs_approval"},"approvals":[{"request_id":"r1","tool":"Bash","subject":"cargo test","requested_at_ms":5}]}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
@@ -1052,6 +1074,7 @@ mod tests {
             approvals: Vec::new(),
             permission_mode: None,
             worktree: None,
+            git: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"},"queue":[{"message_id":1,"text":"a","sending":true},{"message_id":2,"text":"b"}],"queue_paused":true}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
@@ -1158,6 +1181,7 @@ mod tests {
             approvals: Vec::new(),
             permission_mode: None,
             worktree: None,
+            git: None,
         };
         let json =
             r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;
@@ -1470,6 +1494,7 @@ mod tests {
             retry_turns: Vec::new(),
             permission_mode: Some(WirePermissionMode::AcceptEdits),
             worktree: None,
+            git: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"permission_mode":"accept_edits"}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
@@ -1506,6 +1531,8 @@ mod tests {
                     },
                 ],
                 omitted: 0,
+                default_branch: None,
+                has_remote: false,
             }),
         };
         let json = r#"{"type":"git_status","thread_id":3,"status":{"state":"repository","branch":"oneiric/thread-3","upstream":{"name":"origin/main","ahead":2,"behind":0},"files":[{"path":"src/new.rs","kind":"untracked","added":12,"removed":0},{"path":"logo.png","from":"old.png","kind":"renamed"}]}}"#;

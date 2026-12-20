@@ -132,6 +132,11 @@ impl ChangesModel {
         self.thread_id
     }
 
+    /// The status last read for the thread shown.
+    pub fn status(&self) -> Option<&WireGitStatus> {
+        self.status.as_ref()
+    }
+
     /// The daemon read `thread_id`'s status: it replaces what is shown, if
     /// that thread is shown.
     pub fn set(&mut self, thread_id: ThreadId, status: WireGitStatus) {
@@ -307,6 +312,8 @@ pub fn fixture_status() -> WireGitStatus {
             ),
         ],
         omitted: 0,
+        default_branch: Some("main".into()),
+        has_remote: true,
     })
 }
 
@@ -331,6 +338,8 @@ mod tests {
             upstream,
             files: Vec::new(),
             omitted: 0,
+            default_branch: None,
+            has_remote: false,
         })
     }
 

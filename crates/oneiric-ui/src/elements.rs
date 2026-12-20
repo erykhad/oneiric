@@ -93,6 +93,19 @@ pub mod selector {
     pub const ACCOUNT_BUTTON: &str = "account-button";
     /// The wait notice's button that opens the thread's auto-resume menu.
     pub const AUTO_RESUME_BUTTON: &str = "auto-resume-button";
+    /// The git button (the Changes tab's branch row), its menu, and why
+    /// its last action stopped.
+    pub const GIT_BUTTON: &str = "git-button";
+    pub const GIT_MENU: &str = "git-menu";
+    pub const GIT_FAILURE: &str = "git-failure";
+    /// "Commit straight to main?"'s buttons.
+    pub const GIT_GUARD_NEW_BRANCH: &str = "git-guard-new-branch";
+    pub const GIT_GUARD_CANCEL: &str = "git-guard-cancel";
+    pub const GIT_GUARD_COMMIT: &str = "git-guard-commit";
+    /// The commit message editor's field and buttons.
+    pub const COMMIT_MESSAGE_INPUT: &str = "commit-message-input";
+    pub const COMMIT_MESSAGE_SUBMIT: &str = "commit-message-submit";
+    pub const COMMIT_MESSAGE_CANCEL: &str = "commit-message-cancel";
     /// The delete dialog's buttons.
     pub const DELETE_CANCEL: &str = "delete-cancel";
     pub const DELETE_CONFIRM: &str = "delete-confirm";

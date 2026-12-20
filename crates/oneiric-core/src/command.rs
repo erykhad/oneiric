@@ -2,8 +2,8 @@
 //! [`crate::decide`] accepts or rejects.
 
 use crate::{
-    ApprovalDecision, ApprovalRequest, ProjectId, ThreadId, Timestamp, TranscriptItem, TurnOutcome,
-    TurnUsage,
+    ApprovalDecision, ApprovalRequest, GitAction, GitStep, ProjectId, ThreadId, Timestamp,
+    TranscriptItem, TurnOutcome, TurnUsage,
 };
 
 /// A request to change state. Commands may be rejected.
@@ -46,6 +46,30 @@ pub enum Command {
     RenameThread {
         thread_id: ThreadId,
         title: String,
+    },
+    /// Run `action` with git in the thread's working folder (ADR 0017):
+    /// committing every change, with `message` or one a small model
+    /// drafts, after moving the changes to a branch of the thread's own
+    /// when `new_branch` (for a commit made from the default branch);
+    /// pushing; or pulling. One at a time, and only while no turn runs;
+    /// messages sent meanwhile wait in the queue.
+    RunGitAction {
+        thread_id: ThreadId,
+        action: GitAction,
+        message: Option<String>,
+        new_branch: bool,
+    },
+    /// A step of the thread's running git action is done: what
+    /// [`crate::Effect::RunGitAction`] reports as it goes.
+    RecordGitStep {
+        thread_id: ThreadId,
+        step: GitStep,
+    },
+    /// The thread's git action ended, having stopped for the reason
+    /// `failure` if it did. The first queued message, if any, is sent.
+    EndGitAction {
+        thread_id: ThreadId,
+        failure: Option<String>,
     },
     /// Hide a project, and its threads with it, until it is unarchived.
     ArchiveProject {

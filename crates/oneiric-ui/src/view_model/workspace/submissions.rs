@@ -28,6 +28,8 @@ pub(super) enum Pending {
     AutoResume,
     /// A change to the selected thread's queue: nothing to put back.
     Queue,
+    /// A git action from the git button: nothing to put back.
+    Git,
     /// A rename: the name goes back into its row if it fails.
     Rename { target: Target, name: String },
     /// An answer to a thread's approval: nothing to put back; its card's

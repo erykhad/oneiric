@@ -60,6 +60,7 @@
 mod cards;
 mod changes;
 mod conversation;
+mod git;
 pub mod settings;
 use crate::view_model::auto_resume::{
     self, AUTO_RESUME_HEADING, AUTO_RESUME_LABEL, AutoResumeChoice, AutoResumeOption,
@@ -135,6 +136,10 @@ pub enum WorkspaceEvent {
     /// Ask the daemon to read the followed thread's git status again. It
     /// arrives through [`WorkspaceView::git_status`].
     RefreshGitStatus,
+    /// Ask the daemon to draft a commit message for `thread_id`'s changes,
+    /// for the commit message editor. It arrives through
+    /// [`WorkspaceView::commit_draft`].
+    DraftCommitMessage { thread_id: ThreadId },
 }
 
 actions!(
@@ -462,6 +467,8 @@ pub struct WorkspaceView {
     composer: Entity<InputState>,
     /// The selected thread's composer: what is typed there is a message.
     message: Entity<InputState>,
+    /// The commit message editor's field, while it is open.
+    commit_input: git::CommitInput,
     /// The placeholder it was last given ([`Self::sync_message_placeholder`]).
     message_placeholder: &'static str,
     /// The field in the row being renamed; one rename at a time.
@@ -563,6 +570,7 @@ impl WorkspaceView {
             model,
             composer,
             message,
+            commit_input: None,
             message_placeholder: MESSAGE_PLACEHOLDER,
             rename,
             focus: cx.focus_handle(),

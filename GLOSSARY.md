@@ -114,6 +114,13 @@
   through the user's own `claude`, for everything a thread has changed in
   its working folder (`draft_commit_message`, ADR 0016). A query: it
   commits nothing, and the user edits it before committing.
+- **Git button**: the button at the bottom of a thread's Changes tab
+  whose label is the next git step (Commit & push, Push, Pull, Up to
+  date), with every step in its menu (ADR 0017).
+- **Git action**: what the git button runs in a thread's working folder:
+  commit (every change), commit and push, push, or pull. Logged as
+  events, one at a time and never during a turn; shown on the thread's
+  row and as one entry in its last turn.
 - **Pending request**: something a provider asked during a turn that waits
   for the user's answer: an approval, a question, or a plan to accept. It
   ends when answered, withdrawn by the provider, or when its turn ends

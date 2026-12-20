@@ -109,6 +109,8 @@ fn repo_status(status: RepoStatus) -> WireRepoStatus {
             })
             .collect(),
         omitted: u32::try_from(status.omitted).unwrap_or(u32::MAX),
+        default_branch: status.default_branch,
+        has_remote: status.has_remote,
     }
 }
 
@@ -155,6 +157,8 @@ mod tests {
                 }),
             }],
             omitted: 7,
+            default_branch: None,
+            has_remote: false,
         })));
         assert_eq!(
             wire,
@@ -174,6 +178,8 @@ mod tests {
                     removed: Some(4),
                 }],
                 omitted: 7,
+                default_branch: None,
+                has_remote: false,
             })
         );
     }

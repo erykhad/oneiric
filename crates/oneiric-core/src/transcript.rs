@@ -10,7 +10,7 @@
 //! or changed in place, so an entry's index in its turn never changes and
 //! a client can take a change to one entry on its own.
 
-use crate::{ApprovalOutcome, ApprovalRequest, Event, Timestamp, TurnOutcome, TurnUsage};
+use crate::{ApprovalOutcome, ApprovalRequest, Event, GitRun, Timestamp, TurnOutcome, TurnUsage};
 
 /// One finished piece of a turn, as the provider's adapter worked it out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,6 +212,9 @@ pub enum Entry {
         status: TaskStatus,
         summary: Option<String>,
     },
+    /// A git action the user ran from the git button after this turn
+    /// (ADR 0017): its steps so far, and how it ended.
+    Git(GitRun),
 }
 
 /// How a turn ended, as its transcript shows it.
@@ -319,6 +322,24 @@ impl TurnTranscript {
                     }
                     Changed::Entry(index)
                 }),
+            Event::GitActionStarted {
+                turn,
+                action,
+                started_at,
+                ..
+            } if *turn == self.turn => self.push(Entry::Git(GitRun::started(*action, *started_at))),
+            Event::GitStepDone { turn, step, .. } if *turn == self.turn => {
+                self.git_mut().map_or(Changed::Nothing, |(index, run)| {
+                    run.steps.push(step.clone());
+                    Changed::Entry(index)
+                })
+            }
+            Event::GitActionEnded { turn, failure, .. } if *turn == self.turn => {
+                self.git_mut().map_or(Changed::Nothing, |(index, run)| {
+                    run.end(failure.as_deref());
+                    Changed::Entry(index)
+                })
+            }
             Event::TurnStopRequested { turn, .. } if *turn == self.turn => {
                 self.stop_requested = true;
                 Changed::Turn
@@ -406,6 +427,15 @@ impl TurnTranscript {
 
     fn position(&self, wanted: impl Fn(&Entry) -> bool) -> Option<usize> {
         self.entries.iter().rposition(wanted)
+    }
+
+    /// The running git action's entry, with its index.
+    fn git_mut(&mut self) -> Option<(usize, &mut GitRun)> {
+        let index = self.position(|entry| matches!(entry, Entry::Git(run) if run.running()))?;
+        match &mut self.entries[index] {
+            Entry::Git(run) => Some((index, run)),
+            _ => None,
+        }
     }
 
     fn tool_mut(&mut self, id: &str) -> Option<(usize, &mut Entry)> {
@@ -570,6 +600,9 @@ pub fn turn_of(event: &Event) -> Option<u64> {
         | Event::UsageLimitWaitStarted { turn, .. }
         | Event::UsageLimitWaitEnded { turn, .. }
         | Event::TurnStopRequested { turn, .. }
+        | Event::GitActionStarted { turn, .. }
+        | Event::GitStepDone { turn, .. }
+        | Event::GitActionEnded { turn, .. }
         | Event::TurnEnded { turn, .. } => Some(*turn),
         _ => None,
     }

@@ -58,6 +58,7 @@ use tokio::task::JoinSet;
 
 mod claude;
 mod commit;
+mod git_actions;
 mod git_status;
 #[cfg(feature = "test-support")]
 pub mod test_support;

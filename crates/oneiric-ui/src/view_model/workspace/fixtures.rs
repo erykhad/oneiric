@@ -37,6 +37,7 @@ impl WorkspaceModel {
                 auto_resume: None,
                 permission_mode: None,
                 worktree: None,
+                git: None,
             })
             .collect();
         model.show_snapshot(&[], &threads);
@@ -71,6 +72,7 @@ impl WorkspaceModel {
             auto_resume: None,
             permission_mode: None,
             worktree: None,
+            git: None,
         };
         model.show_snapshot(
             &[
@@ -115,6 +117,7 @@ impl WorkspaceModel {
                 branch: "oneiric/thread-4".into(),
                 status,
             })),
+            git: None,
         });
         model.select_thread(ThreadId::new(4));
         model
@@ -147,6 +150,7 @@ impl WorkspaceModel {
             auto_resume: None,
             permission_mode: None,
             worktree: None,
+            git: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(3),
@@ -162,6 +166,7 @@ impl WorkspaceModel {
             auto_resume: None,
             permission_mode: None,
             worktree: None,
+            git: None,
         });
         model.toggle_archived();
         model
@@ -192,6 +197,7 @@ impl WorkspaceModel {
             auto_resume: None,
             permission_mode: None,
             worktree: None,
+            git: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(3),
@@ -209,6 +215,7 @@ impl WorkspaceModel {
             auto_resume: None,
             permission_mode: None,
             worktree: None,
+            git: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(1),
@@ -224,6 +231,7 @@ impl WorkspaceModel {
             auto_resume: None,
             permission_mode: None,
             worktree: None,
+            git: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(4),
@@ -239,6 +247,7 @@ impl WorkspaceModel {
             auto_resume: None,
             permission_mode: None,
             worktree: None,
+            git: None,
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -273,6 +282,7 @@ impl WorkspaceModel {
             retry_turns: Vec::new(),
             permission_mode: None,
             worktree: None,
+            git: None,
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -318,6 +328,7 @@ impl WorkspaceModel {
             auto_resume: None,
             permission_mode: None,
             worktree: None,
+            git: None,
         });
         model
     }
@@ -1299,6 +1310,7 @@ impl WorkspaceModel {
             retry_turns,
             permission_mode,
             worktree: None,
+            git: None,
         });
         model.set_now(now);
         model.select_thread(thread_id);
@@ -1377,7 +1389,10 @@ impl WorkspaceModel {
     /// conversation, for the gallery and tests; `None` for a name that is
     /// not one.
     pub fn fixture_changes(name: &str) -> Option<Self> {
-        use oneiric_protocol::git::{WireChangeKind, WireChangedFile, WireGitStatus};
+        use oneiric_protocol::git::{
+            WireChangeKind, WireChangedFile, WireGitAction, WireGitRun, WireGitRunState,
+            WireGitStatus, WireGitStep,
+        };
 
         use crate::view_model::changes::fixture_status;
         if !CHANGES_FIXTURES.contains(&name) {
@@ -1420,18 +1435,45 @@ impl WorkspaceModel {
             _ => fixture_status(),
         };
         model.changes_mut().set(thread_id, status);
+        let run = match name {
+            "changes-git-running" => Some(WireGitRun {
+                action: WireGitAction::CommitAndPush,
+                started_at_ms: minutes_ago(0),
+                steps: vec![WireGitStep::Committed {
+                    sha: "e52aa13".into(),
+                    subject: "Rate-limit /api/export".into(),
+                }],
+                outcome: WireGitRunState::Running,
+            }),
+            "changes-git-failed" => Some(WireGitRun {
+                action: WireGitAction::Push,
+                started_at_ms: minutes_ago(1),
+                steps: Vec::new(),
+                outcome: WireGitRunState::Failed {
+                    message: "! [rejected] main -> main (fetch first)\nhint: Updates were \
+                              rejected because the remote contains work that you do not have"
+                        .into(),
+                },
+            }),
+            _ => None,
+        };
+        if let Some(thread) = model.threads.iter_mut().find(|row| row.id == thread_id) {
+            thread.git = run;
+        }
         Some(model)
     }
 }
 
 /// The Changes tab's states the gallery renders: files changed, a clean
-/// worktree behind its upstream, a folder in no repository, and a list
-/// long enough to scroll.
-pub const CHANGES_FIXTURES: [&str; 4] = [
+/// worktree behind its upstream, a folder in no repository, a list
+/// long enough to scroll, and the git button running and after a failure.
+pub const CHANGES_FIXTURES: [&str; 6] = [
     "changes-list",
     "changes-clean",
     "changes-not-a-repository",
     "changes-many",
+    "changes-git-running",
+    "changes-git-failed",
 ];
 
 /// The subagents pane's states the gallery renders: its list, a finished

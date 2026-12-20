@@ -35,6 +35,7 @@
 
 use std::collections::HashSet;
 
+use oneiric_protocol::git::WireGitRun;
 use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
     ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireMachine,
@@ -42,6 +43,7 @@ use oneiric_protocol::{
     WireWorktreeStatus,
 };
 
+pub use self::git::{CommitEditor, GitClick, GitGuard, GuardAnswer};
 use self::submissions::{Pending, Submissions};
 use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
 use super::cards::PendingAsk;
@@ -56,6 +58,7 @@ pub const MESSAGE_PLACEHOLDER: &str = "Message";
 
 mod approvals;
 mod fixtures;
+mod git;
 pub use self::fixtures::{CHANGES_FIXTURES, CONVERSATION_FIXTURES, SUBAGENTS_FIXTURES};
 mod queue;
 mod sidebar;
@@ -112,6 +115,8 @@ pub struct ThreadRow {
     pub permission_mode: Option<WirePermissionMode>,
     /// Its own git worktree, if it was started in one.
     pub worktree: Option<WireWorktree>,
+    /// The git action it runs, or ran last.
+    pub git: Option<WireGitRun>,
 }
 
 /// What a thread's composer says about its worktree, at the end of its
@@ -445,6 +450,10 @@ pub struct WorkspaceModel {
     subagents: SubagentsModel,
     /// That thread's git status.
     changes: ChangesModel,
+    /// The git button's question, while it waits for an answer.
+    git_guard: Option<GitGuard>,
+    /// The commit message being written, while it is.
+    commit_editor: Option<CommitEditor>,
     /// The subagent the daemon was last asked to follow.
     subagent_followed: Option<(ThreadId, String)>,
 }
@@ -478,6 +487,8 @@ impl Default for WorkspaceModel {
             transcript: TranscriptModel::default(),
             subagents: SubagentsModel::default(),
             changes: ChangesModel::default(),
+            git_guard: None,
+            commit_editor: None,
             subagent_followed: None,
         }
     }
@@ -1860,6 +1871,7 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         retry_turns: thread.retry_turns.clone(),
         permission_mode: thread.permission_mode,
         worktree: thread.worktree.as_deref().cloned(),
+        git: thread.git.as_deref().cloned(),
     }
 }
 
@@ -1936,6 +1948,7 @@ mod tests {
             retry_turns: Vec::new(),
             permission_mode: None,
             worktree: None,
+            git: None,
         }
     }
 

@@ -20,11 +20,13 @@ use oneiric_core::{
 use serde::{Deserialize, Serialize};
 
 mod approval;
+mod git;
 mod transcript;
 
 use approval::{
     StoredAlways, StoredApprovalOutcome, StoredDecision, StoredPermissionMode, StoredRequestKind,
 };
+use git::{StoredGitAction, StoredGitStep};
 use transcript::StoredItem;
 
 /// An event as stored in the `payload` column.
@@ -196,6 +198,27 @@ enum Stored {
     WorktreeFailed {
         thread_id: u64,
         message: String,
+    },
+    /// Schema 15.
+    GitActionStarted {
+        thread_id: u64,
+        turn: u64,
+        action: StoredGitAction,
+        /// Milliseconds since the Unix epoch.
+        started_at: u64,
+    },
+    /// Schema 15.
+    GitStepDone {
+        thread_id: u64,
+        turn: u64,
+        step: StoredGitStep,
+    },
+    /// Schema 15.
+    GitActionEnded {
+        thread_id: u64,
+        turn: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<String>,
     },
     TurnEnded {
         thread_id: u64,
@@ -499,6 +522,35 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             thread_id: thread_id.get(),
             message: message.clone(),
         },
+        Event::GitActionStarted {
+            thread_id,
+            turn,
+            action,
+            started_at,
+        } => Stored::GitActionStarted {
+            thread_id: thread_id.get(),
+            turn: *turn,
+            action: (*action).into(),
+            started_at: started_at.as_millis(),
+        },
+        Event::GitStepDone {
+            thread_id,
+            turn,
+            step,
+        } => Stored::GitStepDone {
+            thread_id: thread_id.get(),
+            turn: *turn,
+            step: step.into(),
+        },
+        Event::GitActionEnded {
+            thread_id,
+            turn,
+            failure,
+        } => Stored::GitActionEnded {
+            thread_id: thread_id.get(),
+            turn: *turn,
+            failure: failure.clone(),
+        },
         Event::TurnEnded {
             thread_id,
             turn,
@@ -736,6 +788,35 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             thread_id: ThreadId::new(thread_id),
             message,
         },
+        Stored::GitActionStarted {
+            thread_id,
+            turn,
+            action,
+            started_at,
+        } => Event::GitActionStarted {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+            action: action.into(),
+            started_at: Timestamp::from_millis(started_at),
+        },
+        Stored::GitStepDone {
+            thread_id,
+            turn,
+            step,
+        } => Event::GitStepDone {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+            step: step.into(),
+        },
+        Stored::GitActionEnded {
+            thread_id,
+            turn,
+            failure,
+        } => Event::GitActionEnded {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+            failure,
+        },
         Stored::TurnEnded {
             thread_id,
             turn,
@@ -825,6 +906,19 @@ enum StoredEffect {
         path: Option<String>,
         branch: String,
     },
+    /// Schema 15.
+    RunGitAction {
+        thread_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_root: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
+        action: StoredGitAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_branch: Option<String>,
+    },
 }
 
 pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error> {
@@ -907,6 +1001,20 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             repo: repo.as_str().to_owned(),
             path: path.clone(),
             branch: branch.clone(),
+        },
+        Effect::RunGitAction {
+            thread_id,
+            folder,
+            action,
+            message,
+            new_branch,
+        } => StoredEffect::RunGitAction {
+            thread_id: thread_id.get(),
+            project_root: stored_root(folder),
+            worktree: stored_worktree(folder),
+            action: (*action).into(),
+            message: message.clone(),
+            new_branch: new_branch.clone(),
         },
     };
     serde_json::to_string(&stored)
@@ -993,6 +1101,20 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             path,
             branch,
         },
+        StoredEffect::RunGitAction {
+            thread_id,
+            project_root,
+            worktree,
+            action,
+            message,
+            new_branch,
+        } => Effect::RunGitAction {
+            thread_id: ThreadId::new(thread_id),
+            folder: folder_of(project_root, worktree),
+            action: action.into(),
+            message,
+            new_branch,
+        },
     })
 }
 
@@ -1025,9 +1147,9 @@ fn folder_of(project_root: Option<String>, worktree: Option<String>) -> WorkingF
 mod tests {
     use super::*;
     use oneiric_core::{
-        AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, FileChange, ItemKind,
-        PermissionMode, Question, QuestionOption, RequestKind, TaskEnded, TaskStarted, TaskStatus,
-        ToolCall, ToolKind, ToolStatus, TranscriptItem,
+        AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, FileChange, GitAction, GitStep,
+        ItemKind, PermissionMode, Question, QuestionOption, RequestKind, TaskEnded, TaskStarted,
+        TaskStatus, ToolCall, ToolKind, ToolStatus, TranscriptItem,
     };
 
     /// Every event variant and exactly the JSON it is stored as. A failure
@@ -1676,6 +1798,71 @@ mod tests {
                 },
                 r#"{"type":"worktree_failed","thread_id":3,"message":"not a git repository"}"#,
             ),
+            (
+                Event::GitActionStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    action: GitAction::CommitAndPush,
+                    started_at: Timestamp::from_millis(1_700_000_000_000),
+                },
+                r#"{"type":"git_action_started","thread_id":3,"turn":2,"action":"commit_and_push","started_at":1700000000000}"#,
+            ),
+            (
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    step: GitStep::BranchCreated {
+                        branch: "oneiric/thread-3".into(),
+                    },
+                },
+                r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"branch_created","branch":"oneiric/thread-3"}}"#,
+            ),
+            (
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    step: GitStep::Committed {
+                        sha: "abc1234".into(),
+                        subject: "Add x".into(),
+                    },
+                },
+                r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"committed","sha":"abc1234","subject":"Add x"}}"#,
+            ),
+            (
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    step: GitStep::Pushed {
+                        remote: "origin".into(),
+                        branch: "main".into(),
+                    },
+                },
+                r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"pushed","remote":"origin","branch":"main"}}"#,
+            ),
+            (
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    step: GitStep::Pulled { commits: 4 },
+                },
+                r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"pulled","commits":4}}"#,
+            ),
+            (
+                Event::GitActionEnded {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    failure: None,
+                },
+                r#"{"type":"git_action_ended","thread_id":3,"turn":2}"#,
+            ),
+            (
+                Event::GitActionEnded {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    failure: Some("rejected".into()),
+                },
+                r#"{"type":"git_action_ended","thread_id":3,"turn":2,"failure":"rejected"}"#,
+            ),
         ]
     }
 
@@ -1724,10 +1911,13 @@ mod tests {
                 | Event::WorktreeRequested { .. }
                 | Event::WorktreeCreated { .. }
                 | Event::WorktreeFailed { .. }
+                | Event::GitActionStarted { .. }
+                | Event::GitStepDone { .. }
+                | Event::GitActionEnded { .. }
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 59);
+        assert_eq!(pinned().len(), 66);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as
@@ -1960,6 +2150,28 @@ mod tests {
                 },
                 r#"{"type":"remove_worktree","thread_id":3,"repo":"C:\\work\\app","branch":"oneiric/thread-3"}"#,
             ),
+            (
+                Effect::RunGitAction {
+                    thread_id: ThreadId::new(3),
+                    folder: WorkingFolder::Project(ProjectRoot::from_stored(
+                        "C:\\work\\app".into(),
+                    )),
+                    action: GitAction::Commit,
+                    message: Some("Fix it".into()),
+                    new_branch: Some("oneiric/thread-3".into()),
+                },
+                r#"{"type":"run_git_action","thread_id":3,"project_root":"C:\\work\\app","action":"commit","message":"Fix it","new_branch":"oneiric/thread-3"}"#,
+            ),
+            (
+                Effect::RunGitAction {
+                    thread_id: ThreadId::new(3),
+                    folder: WorkingFolder::Worktree("C:\\wt\\app\\thread-3".into()),
+                    action: GitAction::Pull,
+                    message: None,
+                    new_branch: None,
+                },
+                r#"{"type":"run_git_action","thread_id":3,"worktree":"C:\\wt\\app\\thread-3","action":"pull"}"#,
+            ),
         ];
         for (effect, json) in pinned {
             // A new variant fails to compile here: pin its format, and bump
@@ -1972,7 +2184,8 @@ mod tests {
                 | Effect::StopTurn { .. }
                 | Effect::EndRun { .. }
                 | Effect::CreateWorktree { .. }
-                | Effect::RemoveWorktree { .. } => {}
+                | Effect::RemoveWorktree { .. }
+                | Effect::RunGitAction { .. } => {}
             }
             assert_eq!(encode_effect(&effect).unwrap(), json);
             assert_eq!(decode_effect(json).unwrap(), effect);

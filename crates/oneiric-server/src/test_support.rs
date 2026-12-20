@@ -269,7 +269,11 @@ impl TestDaemon {
             store,
             daemon.daemon_settings(),
             daemon.claude_services(),
-            crate::DaemonExecutor::new(None, daemon.worktrees.path().to_owned()),
+            crate::DaemonExecutor::new(
+                None,
+                daemon.worktrees.path().to_owned(),
+                daemon.drafter.clone(),
+            ),
         );
         daemon
     }
@@ -382,7 +386,11 @@ impl TestDaemon {
             store,
             self.daemon_settings(),
             self.claude_services(),
-            crate::DaemonExecutor::new(self.executor.clone(), self.worktrees.path().to_owned()),
+            crate::DaemonExecutor::new(
+                self.executor.clone(),
+                self.worktrees.path().to_owned(),
+                self.drafter.clone(),
+            ),
         );
     }
 }

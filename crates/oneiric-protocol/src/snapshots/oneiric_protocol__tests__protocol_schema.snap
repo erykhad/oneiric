@@ -235,6 +235,36 @@ expression: json_schema()
             "type": "object"
           },
           {
+            "description": "Run `action` with git in the thread's working folder (ADR 0017):\ncommitting every change with `message`, or one a small model drafts\nwhen it is left out, after moving the changes to a new branch of the\nthread's own when `new_branch` (offered when committing on the\ndefault branch in the project's own folder); pushing; or pulling.\nRefused while a turn or another git action runs, or for a thread in\nno project. The row's `git` shows it running; each step and the\noutcome also show in the transcript's last turn.",
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/WireGitAction"
+              },
+              "message": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "new_branch": {
+                "type": "boolean"
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "run_git_action",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id",
+              "action"
+            ],
+            "type": "object"
+          },
+          {
             "description": "Hide a project, and its threads with it, until it is unarchived. It\ntakes no new threads meanwhile. Archiving what is archived (or\nunarchiving what is not) is accepted and changes nothing. Its\nthreads' queues are cleared and their running turns go on, as for\n`archive_thread`.",
             "properties": {
               "project_id": {
@@ -539,6 +569,31 @@ expression: json_schema()
               "thread_id"
             ],
             "type": "object"
+          }
+        ]
+      },
+      "WireGitAction": {
+        "description": "What the git button runs in a thread's working folder (ADR 0017).",
+        "oneOf": [
+          {
+            "const": "commit",
+            "description": "Commit every change (new files too, ignored ones not).",
+            "type": "string"
+          },
+          {
+            "const": "commit_and_push",
+            "description": "Commit every change, then push the branch.",
+            "type": "string"
+          },
+          {
+            "const": "push",
+            "description": "Push the branch, setting its upstream on the first push.",
+            "type": "string"
+          },
+          {
+            "const": "pull",
+            "description": "Fast-forward the branch to its upstream.",
+            "type": "string"
           }
         ]
       },
@@ -1508,6 +1563,20 @@ expression: json_schema()
               "status"
             ],
             "type": "object"
+          },
+          {
+            "$ref": "#/$defs/WireGitRun",
+            "description": "A git action the user ran from the git button after the turn\n(ADR 0017): its steps so far and how it went.",
+            "properties": {
+              "kind": {
+                "const": "git",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -1579,6 +1648,106 @@ expression: json_schema()
           }
         ]
       },
+      "WireGitAction": {
+        "description": "What the git button runs in a thread's working folder (ADR 0017).",
+        "oneOf": [
+          {
+            "const": "commit",
+            "description": "Commit every change (new files too, ignored ones not).",
+            "type": "string"
+          },
+          {
+            "const": "commit_and_push",
+            "description": "Commit every change, then push the branch.",
+            "type": "string"
+          },
+          {
+            "const": "push",
+            "description": "Push the branch, setting its upstream on the first push.",
+            "type": "string"
+          },
+          {
+            "const": "pull",
+            "description": "Fast-forward the branch to its upstream.",
+            "type": "string"
+          }
+        ]
+      },
+      "WireGitRun": {
+        "description": "A git action a thread runs, or ran last.",
+        "properties": {
+          "action": {
+            "$ref": "#/$defs/WireGitAction"
+          },
+          "outcome": {
+            "$ref": "#/$defs/WireGitRunState"
+          },
+          "started_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "steps": {
+            "description": "The steps done so far, in order; left out when none.",
+            "items": {
+              "$ref": "#/$defs/WireGitStep"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "action",
+          "started_at_ms",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "WireGitRunState": {
+        "description": "How a git action stands.",
+        "oneOf": [
+          {
+            "properties": {
+              "state": {
+                "const": "running",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "succeeded",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It stopped, for this reason (git's own words, mostly).",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "state": {
+                "const": "failed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "message"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WireGitStatus": {
         "description": "What git says of a thread's working folder.",
         "oneOf": [
@@ -1636,6 +1805,89 @@ expression: json_schema()
             "required": [
               "state",
               "message"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireGitStep": {
+        "description": "A step of a git action that is done.",
+        "oneOf": [
+          {
+            "description": "The changes moved to a new branch of the thread's own.",
+            "properties": {
+              "branch": {
+                "type": "string"
+              },
+              "step": {
+                "const": "branch_created",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "branch"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A commit was made: its abbreviated hash and its subject.",
+            "properties": {
+              "sha": {
+                "type": "string"
+              },
+              "step": {
+                "const": "committed",
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "sha",
+              "subject"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The branch was pushed to the remote.",
+            "properties": {
+              "branch": {
+                "type": "string"
+              },
+              "remote": {
+                "type": "string"
+              },
+              "step": {
+                "const": "pushed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "remote",
+              "branch"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The branch was fast-forwarded by `commits` commits.",
+            "properties": {
+              "commits": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "step": {
+                "const": "pulled",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "commits"
             ],
             "type": "object"
           }
@@ -1966,12 +2218,23 @@ expression: json_schema()
               "null"
             ]
           },
+          "default_branch": {
+            "description": "The repository's default branch (`origin/HEAD`'s, else `main` or\n`master`), if known: committing on it in the project's own folder\nis worth a second thought.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "files": {
             "description": "Each file that differs from the last commit (staged or not), sorted\nby path; at most 2,000.",
             "items": {
               "$ref": "#/$defs/WireChangedFile"
             },
             "type": "array"
+          },
+          "has_remote": {
+            "description": "Whether there is a remote to push to. Left out while false.",
+            "type": "boolean"
           },
           "omitted": {
             "description": "How many more files differ than `files` lists; left out when none.",
@@ -2334,6 +2597,17 @@ expression: json_schema()
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "git": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireGitRun"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The git action it runs, or the last one it ran (ADR 0017)."
           },
           "permission_mode": {
             "anyOf": [

@@ -118,6 +118,7 @@ impl WorkspaceView {
             .flex_col()
             .children(toolbar)
             .child(body)
+            .children(self.render_git_bar(cx))
             .into_any_element()
     }
 

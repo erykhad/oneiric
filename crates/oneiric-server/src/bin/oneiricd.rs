@@ -352,12 +352,18 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
         claude_config.clone(),
     );
     let streaming = executor.streaming();
+    // Drafts commit messages with a small model through the user's own
+    // claude, when a client asks and for the git button (ADR 0016, 0017).
+    let drafter = std::sync::Arc::new(oneiric_provider_claude::UsersClaudeDrafter::new(
+        claude_config.clone(),
+    ));
     // Threads' worktrees go in the state directory, outside every project.
     let executor = DaemonExecutor::new(
         Some(executor),
         std::path::absolute(&state_dir)
             .context("finding the state directory")?
             .join("worktrees"),
+        drafter.clone(),
     );
     let engine = oneiric_engine::spawn(store, SystemClock, executor).context("starting engine")?;
     let listener = TcpListener::bind(args.listen)
@@ -382,11 +388,6 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
         claude_config.clone(),
         oneiric_provider_claude::StatusOptions::default(),
     );
-    // Drafts commit messages with a small model through the user's own
-    // claude, when a client asks (ADR 0016).
-    let drafter = std::sync::Arc::new(oneiric_provider_claude::UsersClaudeDrafter::new(
-        claude_config,
-    ));
     let served = oneiric_server::serve_until(
         listener,
         engine.clone(),

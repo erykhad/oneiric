@@ -2,8 +2,8 @@
 //! the [`Subject`] each one changes.
 
 use crate::{
-    ApprovalOutcome, ApprovalRequest, PermissionMode, ProjectId, ProjectRoot, ThreadId, Timestamp,
-    TranscriptItem, TurnOutcome, TurnUsage,
+    ApprovalOutcome, ApprovalRequest, GitAction, GitStep, PermissionMode, ProjectId, ProjectRoot,
+    ThreadId, Timestamp, TranscriptItem, TurnOutcome, TurnUsage,
 };
 
 /// A fact that happened. Events are never rejected once committed.
@@ -193,6 +193,27 @@ pub enum Event {
         thread_id: ThreadId,
         message: String,
     },
+    /// The user started git action `action` in the thread (ADR 0017),
+    /// shown in its last turn, `turn` (0 before its first).
+    GitActionStarted {
+        thread_id: ThreadId,
+        turn: u64,
+        action: GitAction,
+        started_at: Timestamp,
+    },
+    /// A step of the thread's running git action is done.
+    GitStepDone {
+        thread_id: ThreadId,
+        turn: u64,
+        step: GitStep,
+    },
+    /// The thread's git action ended, having stopped for the reason
+    /// `failure` if it did.
+    GitActionEnded {
+        thread_id: ThreadId,
+        turn: u64,
+        failure: Option<String>,
+    },
     /// The turn ended, with the provider's final reply and what it used
     /// when it said.
     TurnEnded {
@@ -247,6 +268,9 @@ impl Event {
             | Self::WorktreeRequested { thread_id, .. }
             | Self::WorktreeCreated { thread_id, .. }
             | Self::WorktreeFailed { thread_id, .. }
+            | Self::GitActionStarted { thread_id, .. }
+            | Self::GitStepDone { thread_id, .. }
+            | Self::GitActionEnded { thread_id, .. }
             | Self::TurnEnded { thread_id, .. } => Subject::Thread(*thread_id),
         }
     }

@@ -45,6 +45,11 @@ pub struct RepoStatus {
     pub files: Vec<ChangedFile>,
     /// How many more files differ than `files` lists.
     pub omitted: usize,
+    /// The repository's default branch: what `origin/HEAD` names, else
+    /// `main` or `master` if there is one, else `None`.
+    pub default_branch: Option<String>,
+    /// Whether it has a remote a branch can be pushed to (ADR 0017).
+    pub has_remote: bool,
 }
 
 /// The branch a branch tracks, and how far apart they are.
@@ -151,7 +156,40 @@ impl Git {
                 _ => counts.get(&file.path).copied().flatten(),
             };
         }
+        status.default_branch = self.default_branch(dir);
+        status.has_remote = self.default_remote(dir)?.is_some();
         Ok(Status::Repository(status))
+    }
+
+    /// What `origin/HEAD` names, else `main` or `master` if there is one.
+    fn default_branch(&self, dir: &Path) -> Option<String> {
+        if let Ok(out) = self.run(
+            dir,
+            [
+                "symbolic-ref",
+                "--quiet",
+                "--short",
+                "refs/remotes/origin/HEAD",
+            ],
+        ) {
+            let name = String::from_utf8_lossy(&out).trim().to_owned();
+            if let Some(branch) = name.strip_prefix("origin/") {
+                return Some(branch.to_owned());
+            }
+        }
+        ["main", "master"].into_iter().find_map(|branch| {
+            self.run(
+                dir,
+                [
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
+                ],
+            )
+            .ok()
+            .map(|_| branch.to_owned())
+        })
     }
 
     /// The root of the repository `dir` is in.
@@ -489,6 +527,40 @@ mod tests {
                 gone: false,
             })
         );
+    }
+
+    /// The git button guards a commit to the default branch and offers a
+    /// push only with somewhere to push to.
+    #[test]
+    fn the_default_branch_and_a_remote_are_known() {
+        let alone = repo();
+        let status = repo_status(alone.path());
+        assert_eq!(status.default_branch.as_deref(), Some("main"));
+        assert!(!status.has_remote);
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        let clone = elsewhere.path().join("clone");
+        git()
+            .run(
+                elsewhere.path(),
+                [
+                    OsStr::new("clone"),
+                    OsStr::new("-q"),
+                    alone.path().as_os_str(),
+                    clone.as_os_str(),
+                ],
+            )
+            .unwrap();
+        git()
+            .run(&clone, ["checkout", "-q", "-b", "feature"])
+            .unwrap();
+        let status = repo_status(&clone);
+        assert_eq!(
+            status.default_branch.as_deref(),
+            Some("main"),
+            "from origin/HEAD"
+        );
+        assert!(status.has_remote);
     }
 
     #[test]
