@@ -1465,6 +1465,37 @@ expression: json_schema()
           }
         ]
       },
+      "WireBranchCommits": {
+        "description": "The commits a thread's `HEAD` reaches, newest first, at most 500 in\nall (ADR 0019).",
+        "properties": {
+          "local": {
+            "description": "The commits on no remote-tracking branch: never pushed anywhere.\nWith no remote at all, every commit.",
+            "items": {
+              "$ref": "#/$defs/WireHistoryCommit"
+            },
+            "type": "array"
+          },
+          "more": {
+            "description": "Whether the history goes on past what is listed. Left out while\nfalse.",
+            "type": "boolean"
+          },
+          "remote": {
+            "description": "The commits a remote-tracking branch has.",
+            "items": {
+              "$ref": "#/$defs/WireHistoryCommit"
+            },
+            "type": "array"
+          },
+          "user_name": {
+            "description": "The repository's `user.name`, for the user's own commits; left\nout when it has none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "WireChangeKind": {
         "description": "How a file differs from the last commit.",
         "oneOf": [
@@ -1665,6 +1696,54 @@ expression: json_schema()
           "subject"
         ],
         "type": "object"
+      },
+      "WireCommitAuthor": {
+        "description": "Who made a commit, as the daemon tells it (ADR 0019).",
+        "oneOf": [
+          {
+            "description": "The user: its author is the repository's `user.email`.",
+            "properties": {
+              "kind": {
+                "const": "you",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Claude: a `Co-Authored-By` trailer names Claude (as Claude Code\nsigns its commits), or Claude is its author.",
+            "properties": {
+              "kind": {
+                "const": "claude",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Someone else, by name.",
+            "properties": {
+              "kind": {
+                "const": "other",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "WireEntry": {
         "description": "One thing a turn shows.",
@@ -2225,6 +2304,39 @@ expression: json_schema()
           }
         ]
       },
+      "WireHistoryCommit": {
+        "description": "One commit of the history.",
+        "properties": {
+          "author": {
+            "$ref": "#/$defs/WireCommitAuthor"
+          },
+          "committed_at_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sha": {
+            "description": "Its full hash.",
+            "type": "string"
+          },
+          "short_sha": {
+            "description": "Its hash as git abbreviates it.",
+            "type": "string"
+          },
+          "subject": {
+            "description": "Its first line.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sha",
+          "short_sha",
+          "subject",
+          "author",
+          "committed_at_ms"
+        ],
+        "type": "object"
+      },
       "WireMachine": {
         "description": "The machine a daemon runs on and the user it runs as. Not an account:\nit names the daemon, for people.",
         "properties": {
@@ -2545,6 +2657,24 @@ expression: json_schema()
         "properties": {
           "branch": {
             "description": "The branch checked out; left out when the head is detached.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commits": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireBranchCommits"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The commits `HEAD` reaches, local apart from remote (ADR 0019);\nleft out with no commit yet."
+          },
+          "commits_unavailable": {
+            "description": "Why the commits could not be read, as git said it, when the rest\nof the status could; `commits` is then left out.",
             "type": [
               "string",
               "null"

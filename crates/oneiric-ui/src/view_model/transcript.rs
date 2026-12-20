@@ -920,7 +920,7 @@ pub const STDERR_LABEL: &str = "Last lines claude wrote to stderr";
 
 /// The local day `ms` falls on, counted from the Unix epoch, local time
 /// being `offset_ms` ahead of UTC.
-fn local_day(ms: u64, offset_ms: i64) -> i64 {
+pub(crate) fn local_day(ms: u64, offset_ms: i64) -> i64 {
     let local = i64::try_from(ms)
         .unwrap_or(i64::MAX)
         .saturating_add(offset_ms);
@@ -953,7 +953,7 @@ pub fn day_label(day: i64, today: i64) -> String {
 
 /// The calendar date (year, month from 1, day from 1) of a day counted
 /// from the Unix epoch (Howard Hinnant's `civil_from_days`).
-fn civil(day: i64) -> (i64, i64, i64) {
+pub(crate) fn civil(day: i64) -> (i64, i64, i64) {
     let z = day + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);

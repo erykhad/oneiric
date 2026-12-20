@@ -930,6 +930,8 @@ pub fn fixture_status() -> WireGitStatus {
             subject: "Add tests for 429 and Retry-After".into(),
             has_parent: true,
         }),
+        commits: None,
+        commits_unavailable: None,
     })
 }
 
@@ -957,6 +959,8 @@ mod tests {
             default_branch: None,
             has_remote: false,
             last_commit: None,
+            commits: None,
+            commits_unavailable: None,
         })
     }
 

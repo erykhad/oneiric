@@ -51,9 +51,64 @@ pub struct WireRepoStatus {
     /// Whether there is a remote to push to. Left out while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_remote: bool,
+    /// The commits `HEAD` reaches, local apart from remote (ADR 0019);
+    /// left out with no commit yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commits: Option<Box<WireBranchCommits>>,
+    /// Why the commits could not be read, as git said it, when the rest
+    /// of the status could; `commits` is then left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commits_unavailable: Option<String>,
     /// The commit checked out; left out before the first commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_commit: Option<WireCommit>,
+}
+
+/// The commits a thread's `HEAD` reaches, newest first, at most 500 in
+/// all (ADR 0019).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireBranchCommits {
+    /// The commits on no remote-tracking branch: never pushed anywhere.
+    /// With no remote at all, every commit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local: Vec<WireHistoryCommit>,
+    /// The commits a remote-tracking branch has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote: Vec<WireHistoryCommit>,
+    /// Whether the history goes on past what is listed. Left out while
+    /// false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
+    /// The repository's `user.name`, for the user's own commits; left
+    /// out when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
+}
+
+/// One commit of the history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireHistoryCommit {
+    /// Its full hash.
+    pub sha: String,
+    /// Its hash as git abbreviates it.
+    pub short_sha: String,
+    /// Its first line.
+    pub subject: String,
+    pub author: WireCommitAuthor,
+    pub committed_at_ms: u64,
+}
+
+/// Who made a commit, as the daemon tells it (ADR 0019).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireCommitAuthor {
+    /// The user: its author is the repository's `user.email`.
+    You,
+    /// Claude: a `Co-Authored-By` trailer names Claude (as Claude Code
+    /// signs its commits), or Claude is its author.
+    Claude,
+    /// Someone else, by name.
+    Other { name: String },
 }
 
 /// A commit, as the Changes panel names it.

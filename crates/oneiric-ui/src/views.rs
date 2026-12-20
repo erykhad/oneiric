@@ -46,8 +46,9 @@
 //! - Right: one panel at a time ([`crate::view_model::RightPanel`]), as
 //!   Zed's dock shows them. The review: Changes and History tabs
 //!   ([`crate::view_model::RightTab`]): Changes lists the selected
-//!   thread's changed files under its branch (`changes`), History says it
-//!   has nothing yet, as Zed's empty panels do; after them, a button that lets the pane fill
+//!   thread's changed files under its branch (`changes`), History the
+//!   commits its `HEAD` reaches, local ones apart from remote ones, as
+//!   Zed's History tab lists them (`commits`); after them, a button that lets the pane fill
 //!   the window and a "More" menu. Or the subagents (`subagents`): the
 //!   selected thread's subagents and background commands, a subagent
 //!   opening to its conversation.
@@ -59,6 +60,7 @@
 
 mod cards;
 mod changes;
+mod commits;
 mod conversation;
 mod git;
 pub mod settings;
@@ -1817,9 +1819,9 @@ impl WorkspaceView {
     }
 
     /// The right pane: its tabs, Changes and History. Changes shows the
-    /// selected thread's git status (`changes`); History, and Changes
-    /// while no thread is selected, say they have nothing yet, as Zed's
-    /// empty panels do.
+    /// selected thread's git status (`changes`), History its commits
+    /// (`commits`); with no thread selected they say they have
+    /// nothing yet, as Zed's empty panels do.
     fn render_right(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Pane {
         if self.model.right_panel() == RightPanel::Subagents {
             return self.render_subagents(cx);
@@ -1870,10 +1872,12 @@ impl WorkspaceView {
                 }),
             )
         });
-        let body = if open == RightTab::Changes && self.model.selected_thread().is_some() {
-            self.render_changes(window, cx)
-        } else {
-            EmptyState::new(open.placeholder()).into_any_element()
+        let body = match open {
+            _ if self.model.selected_thread().is_none() => {
+                EmptyState::new(open.placeholder()).into_any_element()
+            }
+            RightTab::Changes => self.render_changes(window, cx),
+            RightTab::History => self.render_commits(cx),
         };
         Pane::new().body(tabs.end(toggle).end(more)).body(body)
     }

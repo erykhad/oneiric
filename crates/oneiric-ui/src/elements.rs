@@ -256,6 +256,14 @@ pub mod selector {
         format!("change-section-checkbox-{}", title.to_lowercase())
     }
 
+    /// The History tab's list of commits, a virtualized list.
+    pub const COMMITS: &str = "commits";
+
+    /// A commit's row in the History tab, by its index in the list.
+    pub fn commit(index: usize) -> String {
+        format!("commit-{index}")
+    }
+
     /// A task's row in the subagents pane, by its id.
     pub fn subagent(task_id: &str) -> String {
         format!("subagent-{task_id}")

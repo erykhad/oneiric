@@ -292,6 +292,8 @@ mod tests {
                 default_branch: Some("main".into()),
                 has_remote: true,
                 last_commit: None,
+                commits: None,
+                commits_unavailable: None,
             }),
         );
         model

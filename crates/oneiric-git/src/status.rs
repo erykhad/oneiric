@@ -15,6 +15,7 @@ use std::fs;
 use std::io::Read as _;
 use std::path::Path;
 
+use crate::commits::BranchCommits;
 use crate::{Commit, Git, GitError};
 
 /// The most files a status lists; the rest are only counted
@@ -52,6 +53,10 @@ pub struct RepoStatus {
     pub has_remote: bool,
     /// The commit checked out; `None` before the first commit.
     pub last_commit: Option<Commit>,
+    /// The commits `HEAD` reaches, local apart from remote (ADR 0019);
+    /// `None` with no commit yet, git's message if reading them failed
+    /// (the rest of the status stands).
+    pub commits: Option<Box<Result<BranchCommits, String>>>,
 }
 
 /// The branch a branch tracks, and how far apart they are.
@@ -191,9 +196,13 @@ impl Git {
         status.default_branch = self.default_branch(dir);
         status.has_remote = self.default_remote(dir)?.is_some();
         // Only the panel's last row needs it: a failure loses that row,
-        // not the status.
+        // not the status. Likewise the history: its failure is shown in
+        // its place (ADR 0019).
         if !parsed.initial {
             status.last_commit = self.head_commit(dir).ok();
+            status.commits = Some(Box::new(
+                self.branch_commits(dir).map_err(|err| err.to_string()),
+            ));
         }
         Ok(Status::Repository(status))
     }

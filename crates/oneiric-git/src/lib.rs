@@ -1,7 +1,8 @@
 //! Git, through the user's own `git` binary (ADR 0014): making a thread's
 //! worktree and copying into it the untracked files its repository's
 //! `.worktreeinclude` names, removing it and its branch again, reading a
-//! folder's status (ADR 0015), and reading what a commit of a working
+//! folder's status (ADR 0015) and its commit history (ADR 0019),
+//! and reading what a commit of a working
 //! folder would hold, to describe it (ADR 0016); and what the git button
 //! runs: staging, committing what is staged, pushing, pulling, fetching
 //! and undoing the last commit (ADR 0017).
@@ -20,10 +21,12 @@ use std::path::{Path, PathBuf};
 use oneiric_process::{ResolveError, Spawn};
 
 mod actions;
+mod commits;
 mod snapshots;
 mod status;
 
 pub use actions::{Commit, Pushed};
+pub use commits::{Author, BranchCommit, BranchCommits, MAX_HISTORY};
 pub use snapshots::{FileChanges, MAX_BRANCHES, MAX_COMMITS, Sources, TurnPoint, turn_ref};
 pub use status::{
     ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Staging, Status, Upstream,

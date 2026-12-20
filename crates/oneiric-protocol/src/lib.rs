@@ -1582,6 +1582,8 @@ mod tests {
                     subject: "Rate-limit /api/export".into(),
                     has_parent: true,
                 }),
+                commits: None,
+                commits_unavailable: None,
             }),
         };
         let json = r#"{"type":"git_status","thread_id":3,"status":{"state":"repository","branch":"oneiric/thread-3","upstream":{"name":"origin/main","ahead":2,"behind":0},"files":[{"path":"src/new.rs","kind":"untracked","added":12,"removed":0,"staging":"staged"},{"path":"logo.png","from":"old.png","kind":"renamed"}],"last_commit":{"sha":"e52aa13","subject":"Rate-limit /api/export","has_parent":true}}}"#;
@@ -1603,6 +1605,44 @@ mod tests {
             })
             .unwrap(),
             r#"{"type":"stage_files","thread_id":3,"paths":["src/new.rs"],"staged":true}"#
+        );
+    }
+
+    #[test]
+    fn branch_commits_say_who_made_each_and_leave_out_what_is_empty() {
+        use git::{WireBranchCommits, WireCommitAuthor, WireHistoryCommit};
+        let commits = WireBranchCommits {
+            local: vec![WireHistoryCommit {
+                sha: "e7f0c21aa".into(),
+                short_sha: "e7f0c21".into(),
+                subject: "Remove unused import".into(),
+                author: WireCommitAuthor::Claude,
+                committed_at_ms: 5,
+            }],
+            remote: vec![WireHistoryCommit {
+                sha: "8d2b771bb".into(),
+                short_sha: "8d2b771".into(),
+                subject: "Wire limiter".into(),
+                author: WireCommitAuthor::Other { name: "Ada".into() },
+                committed_at_ms: 4,
+            }],
+            more: false,
+            user_name: None,
+        };
+        let json = r#"{"local":[{"sha":"e7f0c21aa","short_sha":"e7f0c21","subject":"Remove unused import","author":{"kind":"claude"},"committed_at_ms":5}],"remote":[{"sha":"8d2b771bb","short_sha":"8d2b771","subject":"Wire limiter","author":{"kind":"other","name":"Ada"},"committed_at_ms":4}]}"#;
+        assert_eq!(serde_json::to_string(&commits).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<WireBranchCommits>(json).unwrap(),
+            commits
+        );
+        assert_eq!(
+            serde_json::from_str::<WireBranchCommits>("{}").unwrap(),
+            WireBranchCommits {
+                local: Vec::new(),
+                remote: Vec::new(),
+                more: false,
+                user_name: None,
+            }
         );
     }
 }

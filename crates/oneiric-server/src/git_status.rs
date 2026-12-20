@@ -7,16 +7,21 @@
 //! only. The connection asks for it when it starts following a thread,
 //! when the thread's row changes while no turn runs (a turn ended, its
 //! worktree became ready), when its worktree becomes ready mid-turn, and
-//! when the client sends `refresh_git_status`; never on a timer.
+//! when the client sends `refresh_git_status`; never on a timer. The
+//! commits its `HEAD` reaches, local apart from remote, come with it
+//! (ADR 0019).
 
 use std::path::PathBuf;
 
 use oneiric_core::{ThreadId, WorkingFolder};
 use oneiric_engine::{EngineError, EngineHandle};
-use oneiric_git::{ChangeKind, Git, GitError, RepoStatus, Staging, Status};
+use oneiric_git::{
+    Author, BranchCommit, BranchCommits, ChangeKind, Git, GitError, RepoStatus, Staging, Status,
+};
 use oneiric_protocol::git::{
-    WireChangeKind, WireChangeSources, WireChangedFile, WireChangesSource, WireCommit,
-    WireGitStatus, WireRepoStatus, WireSourceChanges, WireStaging, WireUpstream,
+    WireBranchCommits, WireChangeKind, WireChangeSources, WireChangedFile, WireChangesSource,
+    WireCommit, WireCommitAuthor, WireGitStatus, WireHistoryCommit, WireRepoStatus,
+    WireSourceChanges, WireStaging, WireUpstream,
 };
 
 /// A status read for a thread.
@@ -120,6 +125,11 @@ fn status(read: Result<Status, GitError>) -> WireGitStatus {
 }
 
 fn repo_status(status: RepoStatus) -> WireRepoStatus {
+    let (commits, commits_unavailable) = match status.commits.map(|commits| *commits) {
+        Some(Ok(commits)) => (Some(Box::new(branch_commits(commits))), None),
+        Some(Err(message)) => (None, Some(message)),
+        None => (None, None),
+    };
     WireRepoStatus {
         branch: status.branch,
         upstream: status.upstream.map(|upstream| WireUpstream {
@@ -132,11 +142,37 @@ fn repo_status(status: RepoStatus) -> WireRepoStatus {
         omitted: u32::try_from(status.omitted).unwrap_or(u32::MAX),
         default_branch: status.default_branch,
         has_remote: status.has_remote,
+        commits,
+        commits_unavailable,
         last_commit: status.last_commit.map(|commit| WireCommit {
             sha: commit.sha,
             subject: commit.subject,
             has_parent: commit.has_parent,
         }),
+    }
+}
+
+/// The commits `HEAD` reaches, local apart from remote (ADR 0019).
+fn branch_commits(commits: BranchCommits) -> WireBranchCommits {
+    WireBranchCommits {
+        local: commits.local.into_iter().map(commit).collect(),
+        remote: commits.remote.into_iter().map(commit).collect(),
+        more: commits.more,
+        user_name: commits.user_name,
+    }
+}
+
+fn commit(commit: BranchCommit) -> WireHistoryCommit {
+    WireHistoryCommit {
+        sha: commit.sha,
+        short_sha: commit.short_sha,
+        subject: commit.subject,
+        author: match commit.author {
+            Author::You => WireCommitAuthor::You,
+            Author::Claude => WireCommitAuthor::Claude,
+            Author::Other(name) => WireCommitAuthor::Other { name },
+        },
+        committed_at_ms: commit.committed_at_ms,
     }
 }
 
@@ -311,6 +347,24 @@ mod tests {
                 subject: "Add x".into(),
                 has_parent: true,
             }),
+            commits: Some(Box::new(Ok(BranchCommits {
+                local: vec![BranchCommit {
+                    sha: "abcdef1234".into(),
+                    short_sha: "abcdef1".into(),
+                    subject: "Add a limiter".into(),
+                    author: Author::Claude,
+                    committed_at_ms: 9,
+                }],
+                remote: vec![BranchCommit {
+                    sha: "1234".into(),
+                    short_sha: "123".into(),
+                    subject: "Theirs".into(),
+                    author: Author::Other("Ada".into()),
+                    committed_at_ms: 8,
+                }],
+                more: true,
+                user_name: None,
+            }))),
         })));
         assert_eq!(
             wire,
@@ -338,7 +392,43 @@ mod tests {
                     subject: "Add x".into(),
                     has_parent: true,
                 }),
+                commits: Some(Box::new(WireBranchCommits {
+                    local: vec![WireHistoryCommit {
+                        sha: "abcdef1234".into(),
+                        short_sha: "abcdef1".into(),
+                        subject: "Add a limiter".into(),
+                        author: WireCommitAuthor::Claude,
+                        committed_at_ms: 9,
+                    }],
+                    remote: vec![WireHistoryCommit {
+                        sha: "1234".into(),
+                        short_sha: "123".into(),
+                        subject: "Theirs".into(),
+                        author: WireCommitAuthor::Other { name: "Ada".into() },
+                        committed_at_ms: 8,
+                    }],
+                    more: true,
+                    user_name: None,
+                })),
+                commits_unavailable: None,
             })
+        );
+    }
+
+    /// The status stands when only its commits could not be read.
+    #[test]
+    fn commits_git_could_not_read_say_why_and_leave_the_rest() {
+        let status = RepoStatus {
+            branch: Some("main".into()),
+            commits: Some(Box::new(Err("fatal: bad object HEAD".into()))),
+            ..RepoStatus::default()
+        };
+        let wire = repo_status(status);
+        assert_eq!(wire.branch.as_deref(), Some("main"));
+        assert_eq!(wire.commits, None);
+        assert_eq!(
+            wire.commits_unavailable.as_deref(),
+            Some("fatal: bad object HEAD")
         );
     }
 

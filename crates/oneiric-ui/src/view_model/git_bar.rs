@@ -402,6 +402,8 @@ mod tests {
                 subject: "Add tests".into(),
                 has_parent: true,
             }),
+            commits: None,
+            commits_unavailable: None,
         })
     }
 

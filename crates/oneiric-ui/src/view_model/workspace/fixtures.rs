@@ -1537,7 +1537,59 @@ impl WorkspaceModel {
         }
         Some(model)
     }
+
+    /// The History tab in each of [`HISTORY_FIXTURES`]' states: local
+    /// commits over remote ones, a repository with no commit yet, and a
+    /// history long enough to scroll, past the daemon's cap.
+    pub fn fixture_history(name: &str) -> Option<Self> {
+        use oneiric_protocol::git::{WireCommitAuthor, WireGitStatus, WireHistoryCommit};
+
+        use super::RightTab;
+        use crate::view_model::changes::fixture_status;
+        use crate::view_model::commits::fixture_commits;
+        if !HISTORY_FIXTURES.contains(&name) {
+            return None;
+        }
+        let mut model = Self::fixture_conversation("conversation-tools")?;
+        let now = model.now_ms();
+        let WireGitStatus::Repository(mut repo) = fixture_status() else {
+            return None;
+        };
+        repo.has_remote = true;
+        let mut commits = Some(fixture_commits(now));
+        match name {
+            "history-empty" => commits = None,
+            "history-many" => {
+                let commit = |n: u64| WireHistoryCommit {
+                    sha: format!("{n:07x}{}", "0".repeat(33)),
+                    short_sha: format!("{n:07x}"),
+                    subject: format!("Regenerate module {n:03}"),
+                    author: if n.is_multiple_of(4) {
+                        WireCommitAuthor::You
+                    } else {
+                        WireCommitAuthor::Claude
+                    },
+                    committed_at_ms: now.saturating_sub(n * 3 * 3_600_000),
+                };
+                if let Some(commits) = &mut commits {
+                    commits.local = (0..3).map(commit).collect();
+                    commits.remote = (3..500).map(commit).collect();
+                    commits.more = true;
+                }
+            }
+            _ => {}
+        }
+        repo.commits = commits.map(Box::new);
+        model
+            .changes_mut()
+            .set(ThreadId::new(4), WireGitStatus::Repository(repo));
+        model.select_right_tab(RightTab::History);
+        Some(model)
+    }
 }
+
+/// The History tab's states the gallery renders.
+pub const HISTORY_FIXTURES: [&str; 3] = ["history-commits", "history-empty", "history-many"];
 
 /// The Changes tab's states the gallery renders: files changed, a clean
 /// worktree behind its upstream, a folder in no repository, a list
