@@ -137,6 +137,7 @@ pub enum Update {
     },
     /// A thread's changes from a source other than the working tree.
     Changes {
+        request_id: u64,
         thread_id: ThreadId,
         source: WireChangesSource,
         changes: WireSourceChanges,
@@ -186,6 +187,7 @@ enum Submission {
     /// Read this thread's changes from this source; nothing replies but
     /// the changes.
     ReadChanges {
+        request_id: u64,
         thread_id: ThreadId,
         source: WireChangesSource,
     },
@@ -286,8 +288,12 @@ impl CommandSender {
 
     /// Read `thread_id`'s changes from `source`; they arrive as
     /// [`Update::Changes`]. Dropped while not connected.
-    pub fn read_changes(&self, thread_id: ThreadId, source: WireChangesSource) {
-        let _ = self.submit(Submission::ReadChanges { thread_id, source });
+    pub fn read_changes(&self, request_id: u64, thread_id: ThreadId, source: WireChangesSource) {
+        let _ = self.submit(Submission::ReadChanges {
+            request_id,
+            thread_id,
+            source,
+        });
     }
 
     /// Read what `thread_id`'s mode menu offers; it arrives as
@@ -530,10 +536,12 @@ async fn serve(
                         Update::GitStatus { thread_id, status }
                     }
                     Ok(Incoming::Message(ServerMessage::Changes {
+                        request_id,
                         thread_id,
                         source,
                         changes,
                     })) => Update::Changes {
+                        request_id,
                         thread_id,
                         source,
                         changes,
@@ -626,9 +634,11 @@ async fn serve(
                         paths,
                         staged,
                     } => client.stage_files(thread_id, paths, staged).await,
-                    Submission::ReadChanges { thread_id, source } => {
-                        client.read_changes(thread_id, source).await
-                    }
+                    Submission::ReadChanges {
+                        request_id,
+                        thread_id,
+                        source,
+                    } => client.read_changes(request_id, thread_id, source).await,
                     Submission::ReadChangeSources(thread_id) => {
                         client.read_change_sources(thread_id).await
                     }

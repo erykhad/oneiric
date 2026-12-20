@@ -33,7 +33,7 @@ use crate::theme::{
 };
 use crate::view_model::changes::{
     Badge, COMMIT_SOURCE_LABEL, COMPARE_LABEL, ChangeRow, ChangesBody, ChangesRequest, CheckState,
-    FileRow, Section, Stage, TURN_SOURCE_LABEL, UNCOMMITTED_LABEL, VIEW_OPTIONS_LABEL,
+    FileRow, ModeChoice, ModeMenu, Section, Stage, TURN_SOURCE_LABEL, VIEW_OPTIONS_LABEL,
 };
 
 const PLUS_ICON: &str = "icons/plus.svg";
@@ -202,80 +202,25 @@ impl WorkspaceView {
     /// commits and the thread's turns, each opening its own list.
     fn render_mode_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let changes = self.model.changes();
-        let menu = changes.mode_menu();
         let view = cx.entity().downgrade();
-        let refresh = view.clone();
         MenuTrigger::new(
             Tag::new(selector::CHANGES_MODE, Role::Button, changes.mode_label()),
             TriggerFace::Picker,
         )
         .dropdown_menu_with_anchor(Anchor::TopLeft, move |popup, window, cx| {
-            // A turn's end snapshot may land after the status that asked
-            // for the sources: the next opening offers it.
-            let _ = refresh.update(cx, |this, cx| {
-                this.request_changes(ChangesRequest::Sources, cx);
-            });
-            let choose = |source: WireChangesSource| {
-                let view = view.clone();
-                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
-                    let source = source.clone();
-                    let _ = view.update(cx, |this, cx| this.choose_source(source, cx));
-                }
+            let Some(this) = view.upgrade() else {
+                return popup;
             };
-            let mut popup = popup.check_side(gpui_component::Side::Right).item(
-                PopupMenuItem::new(UNCOMMITTED_LABEL)
-                    .checked(menu.uncommitted)
-                    .on_click(choose(WireChangesSource::Uncommitted)),
-            );
-            if !menu.branches.is_empty() {
-                let branches = menu.branches.clone();
-                let base = choose_list(
-                    window,
-                    cx,
-                    branches.into_iter().map(|(branch, chosen)| {
-                        let source = WireChangesSource::Base {
-                            branch: branch.clone(),
-                        };
-                        (branch, chosen, choose(source))
-                    }),
-                );
-                popup = popup.item(PopupMenuItem::submenu(COMPARE_LABEL, base));
-            }
-            if !menu.commits.is_empty() {
-                let commits = menu.commits.clone();
-                let list = choose_list(
-                    window,
-                    cx,
-                    commits.into_iter().map(|(commit, chosen)| {
-                        let source = WireChangesSource::Commit {
-                            sha: commit.sha.clone(),
-                        };
-                        (
-                            format!("{}  {}", commit.sha, commit.subject),
-                            chosen,
-                            choose(source),
-                        )
-                    }),
-                );
-                popup = popup.item(PopupMenuItem::submenu(COMMIT_SOURCE_LABEL, list));
-            }
-            if !menu.turns.is_empty() {
-                let turns = menu.turns.clone();
-                let list = choose_list(
-                    window,
-                    cx,
-                    turns.into_iter().map(|(turn, chosen)| {
-                        let source = WireChangesSource::Turn { turn };
-                        (
-                            format!("{TURN_SOURCE_LABEL} {turn}"),
-                            chosen,
-                            choose(source),
-                        )
-                    }),
-                );
-                popup = popup.item(PopupMenuItem::submenu(TURN_SOURCE_LABEL, list));
-            }
-            popup
+            // Kept while it is open, so it is filled again when the sources
+            // come: a turn's end snapshot may land after the status that
+            // asked for them.
+            let menu = cx.entity().downgrade();
+            let items = this.update(cx, |this, cx| {
+                this.mode_menu = Some(menu);
+                this.request_changes(ChangesRequest::Sources, cx);
+                this.model.changes().mode_menu()
+            });
+            fill_mode_menu(popup, items, view.clone(), window, cx)
         })
         .into_any_element()
     }
@@ -296,7 +241,11 @@ impl WorkspaceView {
         };
         cx.emit(match request {
             ChangesRequest::Sources => WorkspaceEvent::ReadChangeSources { thread_id },
-            ChangesRequest::Changes(source) => WorkspaceEvent::ReadChanges { thread_id, source },
+            ChangesRequest::Changes { request_id, source } => WorkspaceEvent::ReadChanges {
+                request_id,
+                thread_id,
+                source,
+            },
         });
     }
 
@@ -638,4 +587,44 @@ where
         }
         menu
     })
+}
+
+/// Zed's mode menu's items from `menu`: "Uncommitted" with its check at
+/// the end, then each non-empty list as a submenu.
+pub(super) fn fill_mode_menu(
+    popup: gpui_component::menu::PopupMenu,
+    menu: ModeMenu,
+    view: gpui::WeakEntity<WorkspaceView>,
+    window: &mut Window,
+    cx: &mut Context<gpui_component::menu::PopupMenu>,
+) -> gpui_component::menu::PopupMenu {
+    let choose = |choice: &ModeChoice| {
+        let view = view.clone();
+        let source = choice.source.clone();
+        move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+            let source = source.clone();
+            let _ = view.update(cx, |this, cx| this.choose_source(source, cx));
+        }
+    };
+    let mut popup = popup.check_side(gpui_component::Side::Right).item(
+        PopupMenuItem::new(menu.uncommitted.label.clone())
+            .checked(menu.uncommitted.chosen)
+            .on_click(choose(&menu.uncommitted)),
+    );
+    for (label, choices) in [
+        (COMPARE_LABEL, &menu.branches),
+        (COMMIT_SOURCE_LABEL, &menu.commits),
+        (TURN_SOURCE_LABEL, &menu.turns),
+    ] {
+        if choices.is_empty() {
+            continue;
+        }
+        let items: Vec<_> = choices
+            .iter()
+            .map(|choice| (choice.label.clone(), choice.chosen, choose(choice)))
+            .collect();
+        let list = choose_list(window, cx, items.into_iter());
+        popup = popup.item(PopupMenuItem::submenu(label, list));
+    }
+    popup
 }

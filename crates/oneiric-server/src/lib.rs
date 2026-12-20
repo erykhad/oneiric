@@ -625,11 +625,16 @@ impl Connection {
                 self.draft_requests.insert(task.id(), request_id);
                 Ok(())
             }
-            Ok(ClientMessage::ReadChanges { thread_id, source }) => {
+            Ok(ClientMessage::ReadChanges {
+                request_id,
+                thread_id,
+                source,
+            }) => {
                 let engine = self.engine.clone();
                 let thread_id = wire::thread_from_wire(thread_id);
-                self.reads
-                    .spawn(async move { git_status::changes(&engine, thread_id, source).await });
+                self.reads.spawn(async move {
+                    git_status::changes(&engine, request_id, thread_id, source).await
+                });
                 Ok(())
             }
             Ok(ClientMessage::ReadChangeSources { thread_id }) => {

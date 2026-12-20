@@ -1470,8 +1470,13 @@ impl WorkspaceModel {
                 staging: WireStaging::Unstaged,
             };
             let changes = model.changes_mut();
-            changes.choose_source(base.clone());
+            let Some(crate::view_model::changes::ChangesRequest::Changes { request_id, .. }) =
+                changes.choose_source(base.clone())
+            else {
+                return None;
+            };
             changes.changes_read(
+                request_id,
                 thread_id,
                 &base,
                 WireSourceChanges::Files {

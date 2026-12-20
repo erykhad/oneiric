@@ -79,7 +79,8 @@ pub enum WireChangesSource {
     /// What differs from where the checked-out branch left `branch`
     /// (their merge base) up to the working tree, untracked files too.
     Base { branch: String },
-    /// What commit `sha` changed against its parent.
+    /// What commit `sha` changed against its parent (a merge, against its
+    /// first parent: what it brought in).
     Commit { sha: String },
     /// What the thread's turn `turn` changed: its snapshots at its start
     /// and end.
@@ -105,7 +106,8 @@ pub enum WireSourceChanges {
 /// What the Changes tab's mode menu offers for a thread's repository.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireChangeSources {
-    /// Its branches, local then remote, the default first.
+    /// Its branches, the default first, then the most recently committed
+    /// to, at most 100; not the one checked out.
     pub branches: Vec<String>,
     /// The checked-out branch's own commits (not on the default branch),
     /// or, on the default branch, its latest: newest first, at most 50.

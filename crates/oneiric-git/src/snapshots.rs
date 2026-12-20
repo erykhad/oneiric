@@ -4,12 +4,17 @@
 //!
 //! A snapshot is the working tree as a git tree object, made as T3 Code
 //! makes its checkpoints: the user's index copied to a scratch index (so
-//! git's stat cache keeps it fast), every change staged into it
-//! (untracked files too, ignored ones not), `git write-tree`, and the
-//! tree pinned under a ref of the thread's own
-//! (`refs/oneiric/threads/<id>/turns/<n>/{start,end}`). The user's index,
-//! branches and history are never touched; the refs keep the trees from
-//! git's garbage collection until the thread is deleted.
+//! git's stat cache keeps it fast), every change under the thread's folder
+//! staged into it (untracked files too, ignored ones not; nothing outside
+//! the folder, in case the folder sits inside a larger repository such as
+//! a home folder's), `git write-tree`, and the tree pinned under a ref of
+//! the thread's own (`refs/oneiric/threads/<id>/turns/<n>/{start,end}`).
+//! The user's index, branches and history are never touched; the refs
+//! keep the trees from git's garbage collection until the thread is
+//! deleted. A branch's changes are read without writing anything.
+//!
+//! Needs git 2.31 or newer (`--path-format=absolute`,
+//! `--diff-merges=first-parent`).
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -17,7 +22,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::status::{MAX_FILES, parse_numstat};
+use crate::status::{MAX_FILES, count_lines, parse_numstat};
 use crate::{ChangeKind, ChangedFile, Commit, Git, GitError, Staging};
 
 /// Which end of a turn a snapshot is.
@@ -44,8 +49,14 @@ pub struct Sources {
     pub commits: Vec<Commit>,
 }
 
-/// The most commits [`Git::sources`] lists.
+/// The most commits and branches [`Git::sources`] lists: a menu, not a
+/// long list. Branches go most recently committed to first.
 pub const MAX_COMMITS: usize = 50;
+pub const MAX_BRANCHES: usize = 100;
+
+/// How old a scratch index left by a snapshot that never finished (the
+/// daemon died mid-way) must be before the next snapshot removes it.
+const STALE_SCRATCH: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// The ref thread `thread`'s snapshot of turn `turn` at `point` is kept
 /// under.
@@ -72,11 +83,13 @@ impl Git {
     /// is in.
     pub fn drop_snapshots(&self, dir: &Path, thread: u64) -> Result<(), GitError> {
         let prefix = format!("refs/oneiric/threads/{thread}/");
-        let out = self.run(dir, ["for-each-ref", "--format=%(refname)", &prefix])?;
-        for refname in String::from_utf8_lossy(&out).lines() {
-            self.run(dir, ["update-ref", "-d", refname.trim()])?;
+        let out = self.run(dir, ["for-each-ref", "--format=delete %(refname)", &prefix])?;
+        if out.iter().all(u8::is_ascii_whitespace) {
+            return Ok(());
         }
-        Ok(())
+        // One git for all of them.
+        self.run_with(dir, ["update-ref", "--stdin"], &[], Some(&out), &[0])
+            .map(drop)
     }
 
     /// The turns of thread `thread` with both snapshots, oldest first.
@@ -133,14 +146,55 @@ impl Git {
     }
 
     /// What differs between where the checked-out branch left `base` (their
-    /// merge base) and the working tree, untracked files included, as
-    /// Zed's branch mode shows it.
+    /// merge base) and the working tree, untracked files under `dir`
+    /// included, as Zed's branch mode shows it. Writes nothing.
     pub fn base_changes(&self, dir: &Path, base: &str) -> Result<FileChanges, GitError> {
         let base = not_an_option(base)?;
         let out = self.run(dir, ["merge-base", base, "HEAD"])?;
         let merge_base = String::from_utf8_lossy(&out).trim().to_owned();
-        let tree = self.working_tree(dir)?;
-        self.tree_changes(dir, &[&merge_base, &tree])
+        let diff = |format: &str| {
+            self.run(
+                dir,
+                [
+                    "diff",
+                    "--no-ext-diff",
+                    "-M",
+                    "-z",
+                    format,
+                    &merge_base,
+                    "--",
+                    ":/",
+                ],
+            )
+        };
+        let counts = parse_numstat(&diff("--numstat")?);
+        let mut files = parse_name_status(&diff("--name-status")?);
+        for file in &mut files {
+            file.lines = counts.get(&file.path).copied().flatten();
+        }
+        let out = self.run(
+            dir,
+            [
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--full-name",
+                "-z",
+            ],
+        )?;
+        let root = self.run(dir, ["rev-parse", "--show-toplevel"])?;
+        let root = PathBuf::from(String::from_utf8_lossy(&root).trim());
+        for path in out.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
+            let path = String::from_utf8_lossy(path).into_owned();
+            files.push(ChangedFile {
+                lines: count_lines(&root.join(&path)),
+                path,
+                from: None,
+                kind: ChangeKind::Added,
+                staging: Staging::Unstaged,
+            });
+        }
+        Ok(capped(files))
     }
 
     /// The branches (the default first, then local ones, then remote
@@ -151,6 +205,7 @@ impl Git {
             dir,
             [
                 "for-each-ref",
+                "--sort=-committerdate",
                 "--format=%(refname)",
                 "refs/heads",
                 "refs/remotes",
@@ -183,6 +238,9 @@ impl Git {
             .run(dir, ["symbolic-ref", "--quiet", "--short", "HEAD"])
             .ok()
             .map(|out| String::from_utf8_lossy(&out).trim().to_owned());
+        // Since the branch checked out is only what is uncommitted.
+        branches.retain(|name| Some(name) != current.as_ref());
+        branches.truncate(MAX_BRANCHES);
         let range = match (&default, &current) {
             (Some(default), Some(current))
                 if default != current && default != &format!("origin/{current}") =>
@@ -192,7 +250,10 @@ impl Git {
             _ => "HEAD".to_owned(),
         };
         let max = format!("--max-count={MAX_COMMITS}");
-        let commits = match self.run(dir, ["log", &max, "-z", "--format=%h%x1f%s%x1f%p", &range]) {
+        let commits = match self.run(
+            dir,
+            ["log", &max, "-z", "--format=%h%x1f%s%x1f%p", &range, "--"],
+        ) {
             Ok(out) => parse_log(&out),
             // A repository with no commit yet has no log.
             Err(_) => Vec::new(),
@@ -219,10 +280,17 @@ impl Git {
                 self.run_env(dir, ["read-tree", "--empty"], &env)?;
             }
         }
-        // A file another process holds open (a dev server's log, a
-        // database) is skipped, not the whole snapshot: git still exits
-        // non-zero then, so whether the tree can be written decides.
-        let _ = self.run_env(dir, ["add", "-A", "--ignore-errors", "--", ":/"], &env);
+        // Only what is under `dir`. A file another process holds open (a
+        // dev server's log, a database) is skipped, not the whole
+        // snapshot: git exits 1 then. Anything else it refuses (128) fails
+        // the snapshot, rather than keep the index as it was.
+        self.run_with(
+            dir,
+            ["add", "-A", "--ignore-errors", "--", "."],
+            &env,
+            None,
+            &[0, 1],
+        )?;
         let out = self.run_env(dir, ["write-tree"], &env)?;
         Ok(String::from_utf8_lossy(&out).trim().to_owned())
     }
@@ -243,11 +311,16 @@ impl Git {
         for file in &mut files {
             file.lines = counts.get(&file.path).copied().flatten();
         }
-        files.sort_by(|a, b| a.path.cmp(&b.path));
-        let omitted = files.len().saturating_sub(MAX_FILES);
-        files.truncate(MAX_FILES);
-        Ok(FileChanges { files, omitted })
+        Ok(capped(files))
     }
+}
+
+/// `files` sorted by path and cut at [`MAX_FILES`].
+fn capped(mut files: Vec<ChangedFile>) -> FileChanges {
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let omitted = files.len().saturating_sub(MAX_FILES);
+    files.truncate(MAX_FILES);
+    FileChanges { files, omitted }
 }
 
 /// `arg`, a branch or commit a client named, unless git would read it as
@@ -273,6 +346,7 @@ impl Scratch {
             ["rev-parse", "--path-format=absolute", "--git-common-dir"],
         )?;
         let common = PathBuf::from(String::from_utf8_lossy(&out).trim());
+        remove_stale_scratches(&common);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
@@ -282,6 +356,29 @@ impl Scratch {
                 std::process::id()
             )),
         })
+    }
+}
+
+/// Remove scratch indexes that snapshots which never finished left in the
+/// git folder `common`, once they are [`STALE_SCRATCH`] old.
+fn remove_stale_scratches(common: &Path) {
+    let Ok(entries) = fs::read_dir(common) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("oneiric-snapshot-index-")
+            && entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > STALE_SCRATCH);
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -510,10 +607,137 @@ mod tests {
         fs::write(root.join("a.txt"), "changed\n").unwrap();
         git.run(root, ["commit", "-q", "-am", "on the branch"])
             .unwrap();
+        // A file named like a revision does not confuse the log.
+        fs::write(root.join("HEAD"), "not a revision\n").unwrap();
         let sources = git.sources(root).unwrap();
-        assert_eq!(sources.branches, ["main", "aardvark", "feature"]);
+        assert_eq!(
+            sources.branches,
+            ["main", "aardvark"],
+            "the default first; the branch checked out is left out"
+        );
         assert_eq!(sources.commits.len(), 1, "only the branch's own");
         assert_eq!(sources.commits[0].subject, "on the branch");
         assert!(sources.commits[0].has_parent);
+    }
+
+    /// A clone whose default branch is only on the remote: it comes first,
+    /// as `origin/main`, the branch's commits count from it, and the
+    /// remote's `HEAD` is not a branch.
+    #[test]
+    fn a_default_branch_only_on_the_remote_comes_first() {
+        let origin = repo();
+        let git = git();
+        let clone = tempfile::tempdir().unwrap();
+        let work = clone.path().join("work");
+        git.run(
+            clone.path(),
+            [
+                OsStr::new("clone"),
+                OsStr::new("-q"),
+                origin.path().as_os_str(),
+                work.as_os_str(),
+            ],
+        )
+        .unwrap();
+        git.run(&work, ["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.run(&work, ["config", "user.name", "Test"]).unwrap();
+        git.run(&work, ["switch", "-q", "-c", "feature"]).unwrap();
+        git.run(&work, ["branch", "-D", "main"]).unwrap();
+        fs::write(work.join("a.txt"), "changed\n").unwrap();
+        git.run(&work, ["commit", "-q", "-am", "on the branch"])
+            .unwrap();
+        let sources = git.sources(&work).unwrap();
+        assert_eq!(sources.branches, ["origin/main"]);
+        assert_eq!(sources.commits.len(), 1);
+    }
+
+    /// A worktree's snapshot uses its own index, and its refs land in the
+    /// shared repository.
+    #[test]
+    fn a_worktree_is_snapshotted_into_the_shared_repository() {
+        let repo = repo();
+        let git = git();
+        let root = repo.path();
+        let wt_dir = tempfile::tempdir().unwrap();
+        let wt = wt_dir.path().join("wt");
+        git.run(
+            root,
+            [
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("-q"),
+                OsStr::new("-b"),
+                OsStr::new("thread-9"),
+                wt.as_os_str(),
+            ],
+        )
+        .unwrap();
+        git.snapshot(&wt, &turn_ref(9, 1, TurnPoint::Start))
+            .unwrap();
+        fs::write(wt.join("new.txt"), "new\n").unwrap();
+        git.snapshot(&wt, &turn_ref(9, 1, TurnPoint::End)).unwrap();
+        assert_eq!(
+            git.snapshotted_turns(root, 9).unwrap(),
+            [1],
+            "seen from the main checkout"
+        );
+        assert_eq!(
+            paths(&git.turn_changes(root, 9, 1).unwrap()),
+            [("new.txt".into(), ChangeKind::Added)]
+        );
+        git.drop_snapshots(root, 9).unwrap();
+        assert!(git.snapshotted_turns(&wt, 9).unwrap().is_empty());
+    }
+
+    /// A project in a folder of a larger repository (a home folder's):
+    /// nothing outside the folder goes into a snapshot.
+    #[test]
+    fn only_the_threads_folder_is_snapshotted() {
+        let repo = repo();
+        let git = git();
+        let root = repo.path();
+        let project = root.join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(root.join("private.pdf"), "not the project's\n").unwrap();
+        git.snapshot(&project, &turn_ref(5, 1, TurnPoint::Start))
+            .unwrap();
+        fs::write(project.join("main.rs"), "fn main() {}\n").unwrap();
+        fs::write(root.join("later.txt"), "nor this\n").unwrap();
+        git.snapshot(&project, &turn_ref(5, 1, TurnPoint::End))
+            .unwrap();
+        assert_eq!(
+            paths(&git.turn_changes(&project, 5, 1).unwrap()),
+            [("project/main.rs".into(), ChangeKind::Added)]
+        );
+        let tree = git
+            .run(
+                root,
+                [
+                    "ls-tree",
+                    "-r",
+                    "--name-only",
+                    &turn_ref(5, 1, TurnPoint::End),
+                ],
+            )
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&tree).contains("private.pdf"));
+    }
+
+    /// A refusal that is not a skipped file fails the snapshot, rather
+    /// than keep the index as it was.
+    #[test]
+    fn a_snapshot_git_refuses_fails() {
+        let repo = repo();
+        let git = git();
+        let root = repo.path();
+        git.run(root, ["config", "core.autocrlf", "true"]).unwrap();
+        git.run(root, ["config", "core.safecrlf", "true"]).unwrap();
+        fs::write(root.join("lf.txt"), "one\ntwo\n").unwrap();
+        assert!(
+            git.snapshot(root, &turn_ref(6, 1, TurnPoint::Start))
+                .is_err()
+        );
+        assert!(git.snapshotted_turns(root, 6).unwrap().is_empty());
     }
 }

@@ -58,26 +58,9 @@ impl DaemonExecutor {
         }
     }
 
-    /// Thread `thread_id`'s worktree lock: taken now if it is free, so
-    /// effects started in commit order hold it in that order, else once
-    /// the effect holding it ends.
-    /// Release it with [`release`] when the effect ends: an effect waiting
-    /// for it holds the lock itself, and a later one makes a new one.
+    /// Thread `thread_id`'s lock ([`hold`]).
     fn hold(&self, thread_id: ThreadId) -> impl Future<Output = OwnedMutexGuard<()>> + use<> {
-        let lock = Arc::clone(
-            self.busy
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(thread_id)
-                .or_default(),
-        );
-        let now = Arc::clone(&lock).try_lock_owned();
-        async move {
-            match now {
-                Ok(guard) => guard,
-                Err(_) => lock.lock_owned().await,
-            }
-        }
+        hold(&self.busy, thread_id)
     }
 
     /// What threads' turns stream as they run (nothing, with no Claude).
@@ -254,12 +237,37 @@ impl Executor for DaemonExecutor {
     }
 }
 
-/// Release thread `thread_id`'s worktree lock `held`, and forget it.
+/// Thread `thread_id`'s lock: taken now if it is free, so effects started
+/// in commit order hold it in that order, else once those before it end.
+/// Release it with [`release`] when the effect ends.
+fn hold(busy: &Busy, thread_id: ThreadId) -> impl Future<Output = OwnedMutexGuard<()>> + use<> {
+    let lock = Arc::clone(
+        busy.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(thread_id)
+            .or_default(),
+    );
+    let now = Arc::clone(&lock).try_lock_owned();
+    async move {
+        match now {
+            Ok(guard) => guard,
+            Err(_) => lock.lock_owned().await,
+        }
+    }
+}
+
+/// Release thread `thread_id`'s lock `held`, and forget it once nothing
+/// else holds or waits for it: an effect still waiting keeps it, so one
+/// started later queues behind that one rather than running beside it.
 fn release(busy: &Busy, thread_id: ThreadId, held: OwnedMutexGuard<()>) {
+    let mut locks = busy.lock().unwrap_or_else(PoisonError::into_inner);
     drop(held);
-    busy.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&thread_id);
+    if locks
+        .get(&thread_id)
+        .is_some_and(|lock| Arc::strong_count(lock) == 1)
+    {
+        locks.remove(&thread_id);
+    }
 }
 
 /// Where thread `thread_id`'s worktree of `repo` goes under `worktrees`.
@@ -371,6 +379,31 @@ fn within(worktrees: &Path, path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Three effects of one thread, the second waiting when the first ends:
+    /// the third waits for the second, never runs beside it, and the lock
+    /// is forgotten once all are done.
+    #[tokio::test]
+    async fn a_threads_effects_hold_its_lock_one_at_a_time() {
+        let busy = Busy::default();
+        let thread = ThreadId::new(3);
+        let first = hold(&busy, thread).await;
+        let second = tokio::spawn(hold(&busy, thread));
+        tokio::task::yield_now().await;
+        release(&busy, thread, first);
+        let second = second.await.unwrap();
+        let mut third = Box::pin(hold(&busy, thread));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), third.as_mut())
+                .await
+                .is_err(),
+            "the third waits for the second"
+        );
+        release(&busy, thread, second);
+        let third = third.await;
+        release(&busy, thread, third);
+        assert!(busy.lock().unwrap().is_empty(), "forgotten");
+    }
 
     #[test]
     fn a_worktree_goes_under_its_projects_folder_name_and_thread() {

@@ -207,10 +207,12 @@ pub enum ClientMessage {
     },
     /// Read thread `thread_id`'s changes from `source` (ADR 0018): a
     /// branch against its base, a commit, or a turn. The reply is
-    /// `changes`, naming the same thread and source; other messages keep
-    /// arriving meanwhile. `uncommitted` is the git status's, which this
+    /// `changes`, naming the same request, thread and source; other
+    /// messages keep arriving meanwhile, and replies to several reads may
+    /// come in any order. `uncommitted` is the git status's, which this
     /// does not read.
     ReadChanges {
+        request_id: u64,
         thread_id: ThreadId,
         source: git::WireChangesSource,
     },
@@ -379,6 +381,7 @@ pub enum ServerMessage {
     },
     /// The changes a `read_changes` asked for.
     Changes {
+        request_id: u64,
         thread_id: ThreadId,
         source: git::WireChangesSource,
         changes: git::WireSourceChanges,

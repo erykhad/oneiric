@@ -297,11 +297,16 @@ impl<K> Client<K> {
     /// [`ServerMessage::Changes`].
     pub async fn read_changes(
         &mut self,
+        request_id: u64,
         thread_id: oneiric_protocol::ThreadId,
         source: oneiric_protocol::git::WireChangesSource,
     ) -> Result<(), ClientError> {
-        self.send(&ClientMessage::ReadChanges { thread_id, source })
-            .await
+        self.send(&ClientMessage::ReadChanges {
+            request_id,
+            thread_id,
+            source,
+        })
+        .await
     }
 
     /// Read what the Changes tab's mode menu offers for thread

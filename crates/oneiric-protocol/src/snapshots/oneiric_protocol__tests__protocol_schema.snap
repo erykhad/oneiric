@@ -155,7 +155,7 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "What commit `sha` changed against its parent.",
+            "description": "What commit `sha` changed against its parent (a merge, against its\nfirst parent: what it brought in).",
             "properties": {
               "kind": {
                 "const": "commit",
@@ -1004,8 +1004,13 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Read thread `thread_id`'s changes from `source` (ADR 0018): a\nbranch against its base, a commit, or a turn. The reply is\n`changes`, naming the same thread and source; other messages keep\narriving meanwhile. `uncommitted` is the git status's, which this\ndoes not read.",
+        "description": "Read thread `thread_id`'s changes from `source` (ADR 0018): a\nbranch against its base, a commit, or a turn. The reply is\n`changes`, naming the same request, thread and source; other\nmessages keep arriving meanwhile, and replies to several reads may\ncome in any order. `uncommitted` is the git status's, which this\ndoes not read.",
         "properties": {
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "source": {
             "$ref": "#/$defs/WireChangesSource"
           },
@@ -1019,6 +1024,7 @@ expression: json_schema()
         },
         "required": [
           "type",
+          "request_id",
           "thread_id",
           "source"
         ],
@@ -1491,7 +1497,7 @@ expression: json_schema()
         "description": "What the Changes tab's mode menu offers for a thread's repository.",
         "properties": {
           "branches": {
-            "description": "Its branches, local then remote, the default first.",
+            "description": "Its branches, the default first, then the most recently committed\nto, at most 100; not the one checked out.",
             "items": {
               "type": "string"
             },
@@ -1601,7 +1607,7 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "What commit `sha` changed against its parent.",
+            "description": "What commit `sha` changed against its parent (a merge, against its\nfirst parent: what it brought in).",
             "properties": {
               "kind": {
                 "const": "commit",
@@ -4420,6 +4426,11 @@ expression: json_schema()
           "changes": {
             "$ref": "#/$defs/WireSourceChanges"
           },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "source": {
             "$ref": "#/$defs/WireChangesSource"
           },
@@ -4433,6 +4444,7 @@ expression: json_schema()
         },
         "required": [
           "type",
+          "request_id",
           "thread_id",
           "source",
           "changes"

@@ -182,6 +182,7 @@ async fn repo_dir(engine: &EngineHandle, thread_id: ThreadId) -> Result<PathBuf,
 /// reply to `read_changes`.
 pub(crate) async fn changes(
     engine: &EngineHandle,
+    request_id: u64,
     thread_id: ThreadId,
     source: WireChangesSource,
 ) -> oneiric_protocol::ServerMessage {
@@ -211,6 +212,7 @@ pub(crate) async fn changes(
         Err(message) => WireSourceChanges::Unavailable { message },
     };
     oneiric_protocol::ServerMessage::Changes {
+        request_id,
         thread_id: oneiric_protocol::ThreadId::new(thread_id.get()),
         source,
         changes,

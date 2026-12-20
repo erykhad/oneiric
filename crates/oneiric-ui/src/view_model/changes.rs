@@ -12,8 +12,8 @@
 
 use oneiric_protocol::ThreadId;
 use oneiric_protocol::git::{
-    WireChangeKind, WireChangeSources, WireChangedFile, WireChangesSource, WireCommit,
-    WireGitStatus, WireSourceChanges, WireStaging,
+    WireChangeKind, WireChangeSources, WireChangedFile, WireChangesSource, WireGitStatus,
+    WireSourceChanges, WireStaging,
 };
 
 use super::Tone;
@@ -238,6 +238,8 @@ pub struct ChangesModel {
     read: Option<SourceRead>,
     /// What the mode menu offers, as last read.
     sources: WireChangeSources,
+    /// The last `read_changes` asked; only its reply is kept.
+    request_id: u64,
 }
 
 /// Another source's files: on their way, read, or why not.
@@ -256,8 +258,12 @@ enum SourceRead {
 pub enum ChangesRequest {
     /// What the mode menu offers.
     Sources,
-    /// A source's files.
-    Changes(WireChangesSource),
+    /// A source's files, as request `request_id`: only the reply to the
+    /// latest one is kept, as replies may come in any order.
+    Changes {
+        request_id: u64,
+        source: WireChangesSource,
+    },
 }
 
 /// The mode menu, as Zed's (Uncommitted, Compare Against Base), with a
@@ -265,11 +271,19 @@ pub enum ChangesRequest {
 /// one shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModeMenu {
-    pub uncommitted: bool,
-    pub branches: Vec<(String, bool)>,
-    /// Each commit: its hash and subject.
-    pub commits: Vec<(WireCommit, bool)>,
-    pub turns: Vec<(u64, bool)>,
+    pub uncommitted: ModeChoice,
+    pub branches: Vec<ModeChoice>,
+    pub commits: Vec<ModeChoice>,
+    pub turns: Vec<ModeChoice>,
+}
+
+/// One choice of the mode menu: what it says, what it shows, and whether
+/// it is shown now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeChoice {
+    pub label: String,
+    pub source: WireChangesSource,
+    pub chosen: bool,
 }
 
 /// The mode menu's labels.
@@ -303,15 +317,24 @@ impl ChangesModel {
     /// What to read now that a new status came: the mode menu's sources
     /// (a turn or a commit may have come), and a branch's files, which
     /// reach up to the working tree.
-    pub fn after_status(&self) -> Vec<ChangesRequest> {
+    pub fn after_status(&mut self) -> Vec<ChangesRequest> {
         if !matches!(self.status, Some(WireGitStatus::Repository(_))) {
             return Vec::new();
         }
         let mut requests = vec![ChangesRequest::Sources];
         if matches!(self.source, WireChangesSource::Base { .. }) {
-            requests.push(ChangesRequest::Changes(self.source.clone()));
+            requests.push(self.read(self.source.clone()));
         }
         requests
+    }
+
+    /// The request for `source`'s files, the latest from now on.
+    fn read(&mut self, source: WireChangesSource) -> ChangesRequest {
+        self.request_id += 1;
+        ChangesRequest::Changes {
+            request_id: self.request_id,
+            source,
+        }
     }
 
     /// Show `source`'s changes: what to read for it, if anything.
@@ -325,18 +348,23 @@ impl ChangesModel {
             return None;
         }
         self.read = Some(SourceRead::Reading);
-        Some(ChangesRequest::Changes(source))
+        Some(self.read(source))
     }
 
     /// The daemon read `thread_id`'s `source`: kept if they are what is
     /// shown.
     pub fn changes_read(
         &mut self,
+        request_id: u64,
         thread_id: ThreadId,
         source: &WireChangesSource,
         changes: WireSourceChanges,
     ) {
-        if self.thread_id != Some(thread_id) || *source != self.source || self.editable() {
+        if request_id != self.request_id
+            || self.thread_id != Some(thread_id)
+            || *source != self.source
+            || self.editable()
+        {
             return;
         }
         self.read = Some(match changes {
@@ -365,17 +393,24 @@ impl ChangesModel {
 
     /// The mode menu's choices.
     pub fn mode_menu(&self) -> ModeMenu {
-        let source = &self.source;
+        let choice = |label: String, source: WireChangesSource| ModeChoice {
+            label,
+            chosen: source == self.source,
+            source,
+        };
         ModeMenu {
-            uncommitted: *source == WireChangesSource::Uncommitted,
+            uncommitted: choice(UNCOMMITTED_LABEL.to_owned(), WireChangesSource::Uncommitted),
             branches: self
                 .sources
                 .branches
                 .iter()
                 .map(|branch| {
-                    let chosen =
-                        matches!(source, WireChangesSource::Base { branch: b } if b == branch);
-                    (branch.clone(), chosen)
+                    choice(
+                        branch.clone(),
+                        WireChangesSource::Base {
+                            branch: branch.clone(),
+                        },
+                    )
                 })
                 .collect(),
             commits: self
@@ -383,9 +418,12 @@ impl ChangesModel {
                 .commits
                 .iter()
                 .map(|commit| {
-                    let chosen =
-                        matches!(source, WireChangesSource::Commit { sha } if *sha == commit.sha);
-                    (commit.clone(), chosen)
+                    choice(
+                        format!("{}  {}", commit.sha, commit.subject),
+                        WireChangesSource::Commit {
+                            sha: commit.sha.clone(),
+                        },
+                    )
                 })
                 .collect(),
             turns: self
@@ -393,7 +431,12 @@ impl ChangesModel {
                 .turns
                 .iter()
                 .rev()
-                .map(|turn| (*turn, *source == WireChangesSource::Turn { turn: *turn }))
+                .map(|turn| {
+                    choice(
+                        format!("{TURN_SOURCE_LABEL} {turn}"),
+                        WireChangesSource::Turn { turn: *turn },
+                    )
+                })
                 .collect(),
         }
     }
@@ -415,13 +458,18 @@ impl ChangesModel {
         }
     }
 
-    /// How many files differ, for the tab's label; `None` until the status says.
+    /// How many files the list shows, for the tab's label: the working
+    /// tree's, or another source's once read; `None` until then.
     pub fn count(&self) -> Option<usize> {
-        match &self.status {
-            Some(WireGitStatus::Repository(repo)) => {
+        match (&self.read, &self.status) {
+            (Some(SourceRead::Files { files, omitted }), _) => {
+                Some(files.len() + usize::try_from(*omitted).unwrap_or(usize::MAX))
+            }
+            (Some(_), _) => None,
+            (None, Some(WireGitStatus::Repository(repo))) => {
                 Some(repo.files.len() + usize::try_from(repo.omitted).unwrap_or(usize::MAX))
             }
-            _ => None,
+            (None, _) => None,
         }
     }
 
@@ -887,7 +935,7 @@ pub fn fixture_status() -> WireGitStatus {
 
 #[cfg(test)]
 mod tests {
-    use oneiric_protocol::git::WireRepoStatus;
+    use oneiric_protocol::git::{WireCommit, WireRepoStatus};
 
     use super::*;
 
@@ -1259,51 +1307,86 @@ mod tests {
         let mut model = showing(fixture_status());
         model.sources_read(THREAD, sources());
         let menu = model.mode_menu();
-        assert!(menu.uncommitted);
+        assert!(menu.uncommitted.chosen);
+        let labels = |choices: &[ModeChoice]| {
+            choices
+                .iter()
+                .map(|choice| (choice.label.clone(), choice.chosen))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            menu.branches,
+            labels(&menu.branches),
             [("main".into(), false), ("feature".into(), false)]
         );
-        assert_eq!(menu.turns, [(2, false), (1, false)], "newest first");
+        assert_eq!(labels(&menu.commits), [("abc1234  Add x".into(), false)]);
+        assert_eq!(
+            labels(&menu.turns),
+            [("Turn 2".into(), false), ("Turn 1".into(), false)],
+            "newest first"
+        );
 
         let base = WireChangesSource::Base {
             branch: "main".into(),
         };
-        assert_eq!(
-            model.choose_source(base.clone()),
-            Some(ChangesRequest::Changes(base.clone()))
-        );
+        let Some(ChangesRequest::Changes {
+            request_id: first,
+            source,
+        }) = model.choose_source(base.clone())
+        else {
+            panic!("a read");
+        };
+        assert_eq!(source, base);
         assert_eq!(model.mode_label(), "Since main");
         assert_eq!(model.body(), ChangesBody::Empty(READING_LABEL.into()));
+        assert_eq!(model.count(), None, "nothing to count yet");
         assert_eq!(model.choose_source(base.clone()), None, "already shown");
-        model.changes_read(THREAD, &base, files_of(&["src/b.rs", "a.rs"]));
+        model.changes_read(first, THREAD, &base, files_of(&["src/b.rs", "a.rs"]));
         let rows = model.rows();
         assert_eq!(rows.len(), 2, "no sections");
         assert!(
             rows.iter()
                 .all(|row| matches!(row, ChangeRow::File(FileRow { checked: None, .. })))
         );
+        assert_eq!(model.count(), Some(2), "the tab counts the list");
         assert_eq!(model.stage_all(), None, "nothing stages");
         assert_eq!(model.toggle_file("a.rs"), None);
         assert_eq!(model.diff_stat(), Some(("+2".into(), "−0".into())));
-        assert_eq!(
-            model.after_status(),
-            [
-                ChangesRequest::Sources,
-                ChangesRequest::Changes(base.clone())
-            ],
-            "a branch reaches the working tree"
-        );
+
+        // Replies may come in any order: only the latest request's counts.
+        let requests = model.after_status();
+        let [
+            ChangesRequest::Sources,
+            ChangesRequest::Changes {
+                request_id: second, ..
+            },
+        ] = requests[..]
+        else {
+            panic!("{requests:?}");
+        };
+        let third = match model.after_status()[..] {
+            [_, ChangesRequest::Changes { request_id, .. }] => request_id,
+            _ => panic!("a read"),
+        };
+        model.changes_read(third, THREAD, &base, files_of(&["newest.rs"]));
+        model.changes_read(second, THREAD, &base, files_of(&["older.rs"]));
+        assert!(matches!(
+            &model.rows()[..],
+            [ChangeRow::File(FileRow { name, .. })] if name == "newest.rs"
+        ));
 
         let turn = WireChangesSource::Turn { turn: 2 };
-        model.choose_source(turn.clone());
-        model.changes_read(THREAD, &base, files_of(&["late.rs"]));
+        let turn_read = match model.choose_source(turn.clone()) {
+            Some(ChangesRequest::Changes { request_id, .. }) => request_id,
+            other => panic!("{other:?}"),
+        };
+        model.changes_read(turn_read, THREAD, &base, files_of(&["late.rs"]));
         assert_eq!(
             model.body(),
             ChangesBody::Empty(READING_LABEL.into()),
-            "stale"
+            "another source's"
         );
         model.changes_read(
+            turn_read,
             THREAD,
             &turn,
             WireSourceChanges::Unavailable {
@@ -1312,10 +1395,11 @@ mod tests {
         );
         assert_eq!(model.body(), ChangesBody::Empty("no snapshots".into()));
         assert_eq!(model.after_status(), [ChangesRequest::Sources]);
-        assert_eq!(model.mode_menu().turns, [(2, true), (1, false)]);
+        assert!(model.mode_menu().turns[0].chosen);
 
         assert_eq!(model.choose_source(WireChangesSource::Uncommitted), None);
         assert_eq!(model.body(), ChangesBody::Files);
+        assert_eq!(model.count(), Some(6));
         assert!(model.stage_all().is_some(), "the working tree stages again");
         model.choose_source(turn);
         model.show(Some(ThreadId::new(99)));

@@ -110,10 +110,14 @@ async fn changes(
     thread: ThreadId,
     source: WireChangesSource,
 ) -> WireSourceChanges {
-    client.read_changes(thread, source.clone()).await.unwrap();
+    client
+        .read_changes(7, thread, source.clone())
+        .await
+        .unwrap();
     let wait = async {
         loop {
             if let Incoming::Message(ServerMessage::Changes {
+                request_id: 7,
                 thread_id,
                 source: answered,
                 changes,
@@ -168,7 +172,7 @@ async fn each_source_reads_its_own_changes() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert_eq!(offered.turns, [1], "the turn's snapshots");
-    assert_eq!(offered.branches, ["main", "feature"]);
+    assert_eq!(offered.branches, ["main"], "not the branch checked out");
     let [commit] = &offered.commits[..] else {
         panic!("{:?}", offered.commits);
     };

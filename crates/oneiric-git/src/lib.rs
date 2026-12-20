@@ -24,7 +24,7 @@ mod snapshots;
 mod status;
 
 pub use actions::{Commit, Pushed};
-pub use snapshots::{FileChanges, MAX_COMMITS, Sources, TurnPoint, turn_ref};
+pub use snapshots::{FileChanges, MAX_BRANCHES, MAX_COMMITS, Sources, TurnPoint, turn_ref};
 pub use status::{
     ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Staging, Status, Upstream,
 };
@@ -92,6 +92,24 @@ impl Git {
         I: IntoIterator<Item = A>,
         A: AsRef<OsStr>,
     {
+        self.run_with(dir, args, env, None, &[0])
+    }
+
+    /// Run git in `dir` with `args`, `env` set and `input` on its stdin,
+    /// taking any exit code in `ok` as success (`git add --ignore-errors`
+    /// exits 1 when it skipped a file, 128 when it failed).
+    fn run_with<I, A>(
+        &self,
+        dir: &Path,
+        args: I,
+        env: &[(&str, &OsStr)],
+        input: Option<&[u8]>,
+        ok: &[i32],
+    ) -> Result<Vec<u8>, GitError>
+    where
+        I: IntoIterator<Item = A>,
+        A: AsRef<OsStr>,
+    {
         let mut spawn = Spawn::background(&self.program)
             .current_dir(dir)
             .args(args.into_iter().map(|arg| arg.as_ref().to_owned()))
@@ -101,8 +119,11 @@ impl Git {
         for (key, value) in env {
             spawn = spawn.env(*key, *value);
         }
+        if let Some(input) = input {
+            spawn = spawn.input(input.to_vec());
+        }
         let finished = spawn.run().map_err(GitError::Spawn)?;
-        if finished.success() {
+        if finished.code.is_some_and(|code| ok.contains(&code)) {
             return Ok(finished.stdout);
         }
         let said = if finished.stderr.iter().all(u8::is_ascii_whitespace) {

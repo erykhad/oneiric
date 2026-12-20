@@ -378,7 +378,7 @@ pub(crate) fn parse_numstat(out: &[u8]) -> HashMap<String, Option<LineCounts>> {
 
 /// An untracked file's lines, all added; `None` if it cannot be read, is
 /// over [`MAX_COUNTED_BYTES`] or looks binary (it has a NUL byte).
-fn count_lines(path: &Path) -> Option<LineCounts> {
+pub(crate) fn count_lines(path: &Path) -> Option<LineCounts> {
     let file = fs::File::open(path).ok()?;
     if file.metadata().ok()?.len() > MAX_COUNTED_BYTES {
         return None;
