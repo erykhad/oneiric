@@ -5,7 +5,8 @@
 //! is Zed's two-line row: its subject, with an arrow when it is not
 //! pushed; under it its maker's mark (Claude's spark, or a person's
 //! initial for Zed's avatar), who made it, how long ago and its short
-//! hash, muted and split by dots. Or one line saying why there is
+//! hash, muted and split by dots; a click opens its changes in the
+//! Changes tab. Or one line saying why there is
 //! nothing to list, as Zed's placeholder does.
 //!
 //! The view only draws rows; what each says comes from
@@ -13,7 +14,7 @@
 
 use gpui::{
     AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement, Pixels, Role,
-    StatefulInteractiveElement as _, Styled, div, px, size, svg,
+    StatefulInteractiveElement as _, Styled, Window, div, px, size, svg,
 };
 use gpui_component::tooltip::Tooltip;
 use gpui_component::v_virtual_list;
@@ -106,12 +107,24 @@ impl WorkspaceView {
             .flex_col()
             .into_any_element()
     }
+
+    /// Open commit `short_sha`'s changes in the Changes tab, asking the
+    /// daemon for them unless they are already shown.
+    fn open_commit(&mut self, short_sha: &str, cx: &mut Context<Self>) {
+        if let Some(request) = self.model.open_commit(short_sha) {
+            self.request_changes(request, cx);
+        }
+        cx.notify();
+    }
 }
 
 /// A commit's row, as Zed's History tab draws it: its subject and, when
 /// it is not pushed, an arrow; under them its maker's mark, who, how long
-/// ago and its short hash. Its subject and hash in a tooltip.
-fn commit_row(index: usize, line: CommitLine, cx: &App) -> AnyElement {
+/// ago and its short hash. Its subject and hash in a tooltip; a click
+/// opens its changes in the Changes tab, as Zed's opens its diff.
+fn commit_row(index: usize, line: CommitLine, cx: &mut Context<WorkspaceView>) -> AnyElement {
+    let sha = line.short_sha.clone();
+    let open = cx.listener(move |this, _, _: &mut Window, cx| this.open_commit(&sha, cx));
     let colors = cx.colors();
     let muted = colors.color(Color::Muted);
     let mark = match line.mark {
@@ -189,7 +202,9 @@ fn commit_row(index: usize, line: CommitLine, cx: &App) -> AnyElement {
         .flex()
         .flex_col()
         .gap_0p5()
+        .cursor_pointer()
         .hover(|style| style.bg(colors.element_hover))
+        .on_click(open)
         .tooltip(move |window, cx| {
             let (title, detail) = (title.clone(), detail.clone());
             Tooltip::element(move |_, cx| commit_tooltip(&title, &detail, cx)).build(window, cx)

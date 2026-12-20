@@ -135,7 +135,8 @@ first, the local ones (on no remote-tracking branch) apart from the
 remote ones, each with who made it: Claude when a `Co-Authored-By`
 trailer names Claude, else the user by `user.email`, else the author's
 name (`docs/adr/0019-thread-commits.md`); the desktop's History tab
-lists them as Zed's does.
+lists them as Zed's does; a click opens a commit's changes in the
+Changes tab (its commit source).
 
 ## Commit message drafts
 

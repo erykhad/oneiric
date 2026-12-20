@@ -580,6 +580,18 @@ impl WorkspaceModel {
         commits::rows(self.changes.status(), self.now_ms, self.utc_offset_ms)
     }
 
+    /// Show the changes of the History tab's commit `short_sha` in the
+    /// Changes tab, as Zed's row opens the commit's diff: what to read
+    /// for it, unless it is already shown. The hash is git's abbreviation,
+    /// as the mode menu's commits name theirs.
+    pub fn open_commit(&mut self, short_sha: &str) -> Option<super::changes::ChangesRequest> {
+        self.right_tab = RightTab::Changes;
+        self.changes
+            .choose_source(oneiric_protocol::git::WireChangesSource::Commit {
+                sha: short_sha.to_owned(),
+            })
+    }
+
     /// The selected thread's subagents and background commands.
     pub fn subagents(&self) -> &SubagentsModel {
         &self.subagents
@@ -3625,6 +3637,28 @@ mod tests {
             .collect();
         assert_eq!(who, ["Claude", "You", "You", "ada lovelace"]);
         assert_eq!(model.commit_rows()[0], CommitRow::Group(LOCAL_TITLE));
+    }
+
+    /// A History commit opens its changes in the Changes tab, as Zed's
+    /// row opens the commit's diff; again, it only shows them.
+    #[test]
+    fn a_history_commit_opens_its_changes() {
+        use crate::view_model::changes::ChangesRequest;
+        use oneiric_protocol::git::WireChangesSource;
+        let mut model = WorkspaceModel::fixture_history("history-commits").unwrap();
+        let commit = WireChangesSource::Commit {
+            sha: "e7f0c21".into(),
+        };
+        assert!(matches!(
+            model.open_commit("e7f0c21"),
+            Some(ChangesRequest::Changes { source, .. }) if source == commit
+        ));
+        assert_eq!(model.right_tab(), RightTab::Changes);
+        assert_eq!(model.changes().source(), &commit);
+
+        model.select_right_tab(RightTab::History);
+        assert_eq!(model.open_commit("e7f0c21"), None);
+        assert_eq!(model.right_tab(), RightTab::Changes);
     }
 
     /// The right pane starts on Changes and keeps the tab picked.

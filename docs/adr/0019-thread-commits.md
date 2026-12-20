@@ -79,10 +79,12 @@ button's commits logged actions of the thread.
   left out. Zed's avatar
   is Claude's spark or the person's initial. The design canvas's board
   14 (day dividers, line counts, checks) is set aside for Zed's look;
-  checks come with GitHub. Zed's rows open the commit's diff on a click
-  and carry its tags; neither is wired yet, so the tooltip shows the
-  subject and hash, and a click does nothing. The Changes tab's commit
-  source (ADR 0018) is where a click would open.
+  checks come with GitHub. Zed's rows open the commit's diff on a click:
+  here a click switches to the Changes tab with that commit as its
+  source (ADR 0018), named by its short hash as the mode menu names
+  commits, so the daemon reads it with `read_changes` like any other
+  source. Zed's rows also carry the commit's tags; those are not read
+  yet, so the tooltip shows the subject and hash.
 
 ## Alternatives rejected
 
