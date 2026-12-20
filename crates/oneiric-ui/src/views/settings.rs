@@ -30,6 +30,7 @@ use crate::view_model::settings::{
     SettingsChange, SettingsModel, ThemeOption,
 };
 use crate::view_model::{AgentKind, CommandOutcome, SubmissionId};
+use oneiric_protocol::settings::{SettingControl, definitions};
 use oneiric_protocol::usage::WireProvider;
 
 /// What the settings window asks of its owner, which sends changes to the
@@ -82,6 +83,8 @@ pub const SETTINGS_WINDOW_MIN: Size<Pixels> = Size {
 };
 
 const SEARCH_PLACEHOLDER: &str = "Search settings";
+/// What an empty command field says.
+const NOT_SET: &str = "Not set";
 /// The Change… button's label, and the file dialog's button.
 const CHANGE_LABEL: &str = "Change…";
 const CHOOSE_PROGRAM: &str = "Choose";
@@ -95,6 +98,9 @@ const CONTENT_WIDTH: Pixels = px(720.);
 pub struct SettingsView {
     model: Entity<SettingsModel>,
     search: Entity<InputState>,
+    /// The text field of each command setting, by key: what is typed is
+    /// sent on Enter or when the field loses focus.
+    fields: Vec<(String, Entity<InputState>)>,
     section: SectionId,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -111,20 +117,89 @@ impl Focusable for SettingsView {
 impl SettingsView {
     pub fn new(model: Entity<SettingsModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(SEARCH_PLACEHOLDER));
-        let subscriptions = vec![
-            cx.observe(&model, |_, _, cx| cx.notify()),
+        let mut subscriptions = vec![
+            // A field being typed in keeps what is typed; the others show
+            // what the daemon sent.
+            cx.observe_in(&model, window, |this, _, window, cx| {
+                this.sync_fields(window, cx);
+                cx.notify();
+            }),
             cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
                     cx.notify();
                 }
             }),
         ];
-        Self {
+        let fields: Vec<(String, Entity<InputState>)> = definitions()
+            .into_iter()
+            .filter(|def| def.control == SettingControl::Command)
+            .map(|def| {
+                let field = cx.new(|cx| InputState::new(window, cx).placeholder(NOT_SET));
+                (def.key, field)
+            })
+            .collect();
+        for (key, field) in &fields {
+            let key = key.clone();
+            subscriptions.push(cx.subscribe_in(
+                field,
+                window,
+                move |this, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                        this.commit_field(&key, cx);
+                    }
+                },
+            ));
+        }
+        let mut view = Self {
             model,
             search,
+            fields,
             section: SectionId::default(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
+        };
+        view.sync_fields(window, cx);
+        view
+    }
+
+    fn field(&self, key: &str) -> Option<&Entity<InputState>> {
+        self.fields
+            .iter()
+            .find(|(field_key, _)| field_key == key)
+            .map(|(_, field)| field)
+    }
+
+    /// Show in each field not being typed in what its setting holds.
+    fn sync_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = client_preferences(cx);
+        for (key, field) in &self.fields {
+            if field.read(cx).focus_handle(cx).is_focused(window) {
+                continue;
+            }
+            let value = match self.model.read(cx).row_control(key, current) {
+                Some(RowControl::Command(PathValue::Set(line))) => line,
+                _ => String::new(),
+            };
+            if field.read(cx).value().as_ref() != value {
+                field.update(cx, |field, cx| field.set_value(value, window, cx));
+            }
+        }
+    }
+
+    /// Send what the field at `key` holds, if it changed.
+    fn commit_field(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(text) = self
+            .field(key)
+            .map(|field| field.read(cx).value().to_string())
+        else {
+            return;
+        };
+        let change = self.model.update(cx, |model, cx| {
+            cx.notify();
+            model.set_text(key, &text)
+        });
+        if let Some(change) = change {
+            cx.emit(SettingsEvent::Change(change));
         }
     }
 
@@ -508,6 +583,7 @@ impl SettingsView {
                 Some(self.switch(&row.key, &row.title, *on, row.enabled, cx)),
                 None,
             ),
+            RowControl::Command(_) => (None, self.command_field(&row, colors, cx)),
             RowControl::Note(text) => (
                 Some(
                     div()
@@ -630,6 +706,30 @@ impl SettingsView {
             .child(well)
             .child(change)
             .into_any_element()
+    }
+
+    /// A command setting's field, across the row under its text, in the
+    /// code font: what is typed is sent on Enter or on leaving it.
+    fn command_field(
+        &self,
+        row: &Row,
+        colors: &OneiricColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let field = self.field(&row.key)?;
+        let selector = selector::settings_field(&row.key);
+        Some(
+            div()
+                .typography(TextSize::CodeSmall, cx)
+                .text_color(colors.text)
+                .child(
+                    Input::new(field)
+                        .with_size(gpui_component::Size::Small)
+                        .disabled(!row.enabled)
+                        .tagged(Tag::new(selector, Role::TextInput, row.title.clone())),
+                )
+                .into_any_element(),
+        )
     }
 
     /// A card per theme, each drawing a small window in its own colours.

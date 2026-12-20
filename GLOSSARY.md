@@ -117,6 +117,12 @@
   opens a commit's changes in the Changes tab.
 - **`.worktreeinclude`**: a file at a repository's root naming, in
   `.gitignore` syntax, the untracked files a new worktree gets a copy of.
+- **Setup script**: the user's command (`git.setupScript`, such as
+  `pnpm install`) that the daemon runs in each new worktree once its
+  `.worktreeinclude` files are copied in, through the platform's shell,
+  before the thread's first turn (ADR 0021). A worktree is then being set
+  up; a script that fails leaves it ready with a warning, the setup
+  failure, until the thread's next turn.
 - **Commit message draft**: a subject and body a small model writes,
   through the user's own `claude`, for everything a thread has changed in
   its working folder (`draft_commit_message`, ADR 0016). A query: it

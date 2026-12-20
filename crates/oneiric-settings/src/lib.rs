@@ -455,12 +455,15 @@ mod tests {
             let loaded = parse(text);
             let states = loaded.setting_states();
             assert_eq!(states.len(), setting_keys().len(), "{text}");
-            assert_eq!(states[0].key, "log.level");
-            assert_eq!(!states[0].problems.is_empty(), concerned, "{text}");
+            let level = log_level_state(&states);
+            assert_eq!(!level.problems.is_empty(), concerned, "{text}");
+            for other in states.iter().filter(|state| state.key != "log.level") {
+                assert!(other.problems.is_empty(), "{text}: {other:?}");
+            }
             assert_eq!(loaded.file_problems(), [], "{text}");
         }
         let states = parse(r#"{ "log": { "level": "debug" } }"#).setting_states();
-        assert!(states[0].set_in_file);
+        assert!(log_level_state(&states).set_in_file);
         // A key that only starts the same is another setting.
         let lookalike = Problem::Invalid {
             key: "lo".into(),
@@ -470,7 +473,19 @@ mod tests {
         // A file that does not parse concerns the file, not a setting.
         let broken = parse(r#"{ "log": "#);
         assert_eq!(broken.file_problems().len(), 1);
-        assert!(broken.setting_states()[0].problems.is_empty());
+        assert!(
+            log_level_state(&broken.setting_states())
+                .problems
+                .is_empty()
+        );
+    }
+
+    /// `log.level`'s state among `states`.
+    fn log_level_state(states: &[SettingState]) -> &SettingState {
+        states
+            .iter()
+            .find(|state| state.key == "log.level")
+            .unwrap()
     }
 
     #[test]
@@ -499,6 +514,8 @@ mod tests {
         assert_eq!(
             setting_keys(),
             [
+                "git.confirmDefaultBranchCommit",
+                "git.setupScript",
                 "log.level",
                 "providers.claude.autoResume",
                 "providers.claude.model",

@@ -280,3 +280,138 @@ async fn a_thread_deleted_while_its_worktree_is_made_leaves_nothing() {
     })
     .await;
 }
+
+/// Set the setup script new worktrees run, and wait until the daemon has
+/// read it.
+async fn set_setup_script(daemon: &TestDaemon, script: &str) {
+    let file = serde_json::json!({ "git": { "setupScript": script } });
+    std::fs::write(daemon.settings_file(), file.to_string()).unwrap();
+    daemon
+        .until_settings(|settings| settings.git.setup_script.as_deref() == Some(script))
+        .await;
+}
+
+fn setting_up(thread: &WireThread) -> bool {
+    matches!(
+        thread.worktree.as_ref().map(|worktree| &worktree.status),
+        Some(WireWorktreeStatus::SettingUp { .. })
+    )
+}
+
+/// The setup script runs in the new worktree after `.env` is copied in,
+/// told where the project's folder is; a message sent meanwhile waits for
+/// it, then runs in the worktree.
+#[tokio::test]
+async fn the_setup_script_runs_in_the_new_worktree_before_the_first_turn() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = repository(folder.path());
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "plain-turn", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let script = if cfg!(windows) {
+        "type .env > setup-saw.txt&& echo %ONEIRIC_ROOT_PATH%>> setup-saw.txt"
+    } else {
+        "cat .env > setup-saw.txt && echo \"$ONEIRIC_ROOT_PATH\" >> setup-saw.txt"
+    };
+    set_setup_script(&daemon, script).await;
+    let mut client = connect(&daemon).await;
+    let id = thread_in_worktree(&mut client, &root).await;
+    let hello = WireCommand::SendMessage {
+        thread_id: id,
+        text: "Reply with exactly the word: hello".into(),
+    };
+    assert_eq!(send(&mut client, hello).await, Reply::Accepted);
+
+    let row = until_row(&mut client, id, setting_up).await;
+    let Some(WireWorktreeStatus::SettingUp { script: shown, .. }) =
+        row.worktree.map(|worktree| worktree.status)
+    else {
+        unreachable!()
+    };
+    assert_eq!(shown, script);
+    let row = until_row(&mut client, id, |row| ready_path(row).is_some()).await;
+    assert_eq!(row.worktree.as_ref().unwrap().setup_failure, None);
+    let path = PathBuf::from(ready_path(&row).unwrap());
+    let saw = std::fs::read_to_string(path.join("setup-saw.txt")).unwrap();
+    assert!(saw.contains("KEY=1"), "{saw}");
+    assert!(saw.contains(root.to_str().unwrap()), "{saw}");
+
+    until_row(&mut client, id, |row| {
+        row.status == WireThreadStatus::Idle && row.queue.is_empty()
+    })
+    .await;
+    let launches = claude.launches();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].cwd.as_deref(), Some(path.as_path()));
+}
+
+/// A setup script that fails leaves a ready worktree with its failure
+/// and output on the row; what was sent meanwhile waits, paused, for the
+/// user to go on.
+#[tokio::test]
+async fn a_failed_setup_script_shows_on_the_row_and_holds_the_queue() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = repository(folder.path());
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "plain-turn", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    set_setup_script(&daemon, "echo installing went wrong&& exit 3").await;
+    let mut client = connect(&daemon).await;
+    let id = thread_in_worktree(&mut client, &root).await;
+    let hello = WireCommand::SendMessage {
+        thread_id: id,
+        text: "hi".into(),
+    };
+    assert_eq!(send(&mut client, hello).await, Reply::Accepted);
+
+    let row = until_row(&mut client, id, |row| ready_path(row).is_some()).await;
+    let failure = row
+        .worktree
+        .as_ref()
+        .unwrap()
+        .setup_failure
+        .clone()
+        .unwrap();
+    assert_eq!(failure.message, "The setup script exited with code 3.");
+    assert!(
+        failure.output.contains("installing went wrong"),
+        "{failure:?}"
+    );
+    assert_eq!(row.queue.len(), 1);
+    assert!(row.queue_paused);
+    assert_eq!(row.status, WireThreadStatus::Idle);
+    assert!(claude.launches().is_empty());
+}
+
+/// A thread deleted while its setup script runs: the script is stopped,
+/// and the worktree and branch are removed.
+#[tokio::test]
+async fn a_thread_deleted_during_its_setup_stops_it_and_leaves_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = repository(folder.path());
+    let daemon = TestDaemon::start().await;
+    let long = if cfg!(windows) {
+        "ping -n 120 127.0.0.1"
+    } else {
+        "sleep 120"
+    };
+    set_setup_script(&daemon, long).await;
+    let mut client = connect(&daemon).await;
+    let id = thread_in_worktree(&mut client, &root).await;
+    let row = until_row(&mut client, id, setting_up).await;
+    let Some(WireWorktreeStatus::SettingUp { path, .. }) =
+        row.worktree.map(|worktree| worktree.status)
+    else {
+        unreachable!()
+    };
+    let path = PathBuf::from(path);
+    assert!(path.exists());
+    let branch = format!("oneiric/thread-{}", id.get());
+
+    let begun = std::time::Instant::now();
+    let delete = WireCommand::DeleteThread { thread_id: id };
+    assert_eq!(send(&mut client, delete).await, Reply::Accepted);
+    until(|| !path.exists() && !branches(&root).contains(&branch)).await;
+    assert!(
+        begun.elapsed() < Duration::from_secs(60),
+        "the script was not stopped"
+    );
+}

@@ -14,8 +14,8 @@
 //! restores the snapshot instead of migrating down).
 
 use oneiric_core::{
-    AlwaysAllow, ApprovalRequest, Effect, Event, PermissionMode, ProjectId, ProjectRoot, ThreadId,
-    Timestamp, TurnOutcome, TurnPoint, TurnUsage, WorkingFolder,
+    AlwaysAllow, ApprovalRequest, Effect, Event, PermissionMode, ProjectId, ProjectRoot,
+    SetupFailure, ThreadId, Timestamp, TurnOutcome, TurnPoint, TurnUsage, WorkingFolder,
 };
 use serde::{Deserialize, Serialize};
 
@@ -199,6 +199,18 @@ enum Stored {
         thread_id: u64,
         message: String,
     },
+    /// Schema 16.
+    WorktreeSetupStarted {
+        thread_id: u64,
+        path: String,
+        script: String,
+    },
+    /// Schema 16.
+    WorktreeSetupEnded {
+        thread_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<StoredSetupFailure>,
+    },
     /// Schema 15.
     GitActionStarted {
         thread_id: u64,
@@ -231,6 +243,13 @@ enum Stored {
         /// Milliseconds since the Unix epoch.
         ended_at: u64,
     },
+}
+
+/// Why a setup script failed, as stored in `worktree_setup_ended`.
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredSetupFailure {
+    message: String,
+    output: String,
 }
 
 /// How a turn ended, as stored in `turn_ended`.
@@ -518,6 +537,22 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             thread_id: thread_id.get(),
             path: path.clone(),
         },
+        Event::WorktreeSetupStarted {
+            thread_id,
+            path,
+            script,
+        } => Stored::WorktreeSetupStarted {
+            thread_id: thread_id.get(),
+            path: path.clone(),
+            script: script.clone(),
+        },
+        Event::WorktreeSetupEnded { thread_id, failure } => Stored::WorktreeSetupEnded {
+            thread_id: thread_id.get(),
+            failure: failure.as_ref().map(|failure| StoredSetupFailure {
+                message: failure.message.clone(),
+                output: failure.output.clone(),
+            }),
+        },
         Event::WorktreeFailed { thread_id, message } => Stored::WorktreeFailed {
             thread_id: thread_id.get(),
             message: message.clone(),
@@ -783,6 +818,22 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
         Stored::WorktreeCreated { thread_id, path } => Event::WorktreeCreated {
             thread_id: ThreadId::new(thread_id),
             path,
+        },
+        Stored::WorktreeSetupStarted {
+            thread_id,
+            path,
+            script,
+        } => Event::WorktreeSetupStarted {
+            thread_id: ThreadId::new(thread_id),
+            path,
+            script,
+        },
+        Stored::WorktreeSetupEnded { thread_id, failure } => Event::WorktreeSetupEnded {
+            thread_id: ThreadId::new(thread_id),
+            failure: failure.map(|failure| SetupFailure {
+                message: failure.message,
+                output: failure.output,
+            }),
         },
         Stored::WorktreeFailed { thread_id, message } => Event::WorktreeFailed {
             thread_id: ThreadId::new(thread_id),
@@ -1852,6 +1903,31 @@ mod tests {
                 r#"{"type":"worktree_created","thread_id":3,"path":"C:\\wt\\app\\thread-3"}"#,
             ),
             (
+                Event::WorktreeSetupStarted {
+                    thread_id: ThreadId::new(3),
+                    path: "C:\\wt\\app\\thread-3".into(),
+                    script: "pnpm i".into(),
+                },
+                r#"{"type":"worktree_setup_started","thread_id":3,"path":"C:\\wt\\app\\thread-3","script":"pnpm i"}"#,
+            ),
+            (
+                Event::WorktreeSetupEnded {
+                    thread_id: ThreadId::new(3),
+                    failure: None,
+                },
+                r#"{"type":"worktree_setup_ended","thread_id":3}"#,
+            ),
+            (
+                Event::WorktreeSetupEnded {
+                    thread_id: ThreadId::new(3),
+                    failure: Some(SetupFailure {
+                        message: "exited with code 1".into(),
+                        output: "npm ERR!".into(),
+                    }),
+                },
+                r#"{"type":"worktree_setup_ended","thread_id":3,"failure":{"message":"exited with code 1","output":"npm ERR!"}}"#,
+            ),
+            (
                 Event::WorktreeFailed {
                     thread_id: ThreadId::new(3),
                     message: "not a git repository".into(),
@@ -2009,6 +2085,8 @@ mod tests {
                 | Event::TranscriptRecorded { .. }
                 | Event::WorktreeRequested { .. }
                 | Event::WorktreeCreated { .. }
+                | Event::WorktreeSetupStarted { .. }
+                | Event::WorktreeSetupEnded { .. }
                 | Event::WorktreeFailed { .. }
                 | Event::GitActionStarted { .. }
                 | Event::GitStepDone { .. }
@@ -2016,7 +2094,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 70);
+        assert_eq!(pinned().len(), 73);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as

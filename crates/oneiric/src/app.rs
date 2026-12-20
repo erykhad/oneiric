@@ -287,8 +287,10 @@ impl AppView {
             } => {
                 // What a thread following the setting does, for its menus.
                 let auto_resume = settings.providers.claude.auto_resume;
+                let commit_guard = settings.git.confirm_default_branch_commit;
                 self.workspace.update(cx, |view, cx| {
                     view.set_auto_resume_setting(Some(auto_resume), cx);
+                    view.set_commit_guard_setting(commit_guard, cx);
                 });
                 self.settings.update(cx, |model, cx| {
                     model.show(settings, version, status, problems);

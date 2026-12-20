@@ -293,11 +293,21 @@ fn worktree(worktree: &Worktree) -> WireWorktree {
         branch: worktree.branch.clone(),
         status: match &worktree.state {
             WorktreeState::Creating => WireWorktreeStatus::Creating,
+            WorktreeState::SettingUp { path, script } => WireWorktreeStatus::SettingUp {
+                path: path.clone(),
+                script: script.clone(),
+            },
             WorktreeState::Ready { path } => WireWorktreeStatus::Ready { path: path.clone() },
             WorktreeState::Failed { message } => WireWorktreeStatus::Failed {
                 message: message.clone(),
             },
         },
+        setup_failure: worktree.setup_failure.as_ref().map(|failure| {
+            oneiric_protocol::WireSetupFailure {
+                message: failure.message.clone(),
+                output: failure.output.clone(),
+            }
+        }),
     }
 }
 
@@ -925,12 +935,13 @@ mod tests {
             panic!("not settings");
         };
         assert_eq!(problems, Vec::<String>::new());
-        let [level, rest @ ..] = &status[..] else {
-            panic!("{status:?}");
-        };
+        let level = status
+            .iter()
+            .find(|s| s.key == "log.level")
+            .unwrap_or_else(|| panic!("{status:?}"));
         let keys: Vec<&str> = status.iter().map(|s| s.key.as_str()).collect();
         assert_eq!(keys, oneiric_settings::setting_keys());
-        for other in rest {
+        for other in status.iter().filter(|s| s.key != "log.level") {
             assert!(!other.set_in_file && other.problems.is_empty(), "{other:?}");
             assert_eq!(other.overridden_by, None);
         }

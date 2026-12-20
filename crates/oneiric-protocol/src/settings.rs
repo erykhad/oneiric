@@ -11,7 +11,8 @@
 //! with its own title and description, and whether choosing it is
 //! dangerous: `x-oneiric-danger`), and what control it takes
 //! (`x-oneiric-control`: `program` for a program to pick, `model` for one
-//! of the models its provider reports; a boolean is a switch)
+//! of the models its provider reports, `command` for a command line to
+//! type; a boolean is a switch)
 //! ([`definitions`]), so no client writes them out again.
 
 use schemars::JsonSchema;
@@ -21,10 +22,44 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Settings {
+    /// Git: threads' worktrees and the git button.
+    pub git: GitSettings,
     /// The daemon's log.
     pub log: LogSettings,
     /// The coding agents oneiricd runs, one group of settings each.
     pub providers: ProvidersSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GitSettings {
+    /// Runs in each new worktree, after the files listed in
+    /// .worktreeinclude are copied in: a command such as pnpm install,
+    /// run by cmd on Windows and sh elsewhere, for at most 15 minutes.
+    /// Messages wait until it ends. If it fails, the thread says so and
+    /// can still run. Unset, nothing runs.
+    #[schemars(
+        title = "Setup script",
+        extend("x-oneiric-scope" = "user", "x-oneiric-control" = "command")
+    )]
+    pub setup_script: Option<String>,
+    /// The git button asks before it commits on the repository's default
+    /// branch in a project's own folder, offering to move the changes to
+    /// a branch of the thread's own first.
+    #[schemars(
+        title = "Confirm before committing to the default branch",
+        extend("x-oneiric-scope" = "user")
+    )]
+    pub confirm_default_branch_commit: bool,
+}
+
+impl Default for GitSettings {
+    fn default() -> Self {
+        Self {
+            setup_script: None,
+            confirm_default_branch_commit: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -241,6 +276,9 @@ pub enum SettingControl {
     Model,
     /// On or off: a setting whose value is a boolean.
     Switch,
+    /// A command line, typed as text, that a shell on the daemon's machine
+    /// runs (`x-oneiric-control: command`).
+    Command,
 }
 
 /// Every setting, sorted by key: each property of [`json_schema`] that
@@ -291,6 +329,7 @@ fn walk(root: &serde_json::Value, node: &serde_json::Value, prefix: &str, found:
                 control: match property.get("x-oneiric-control").and_then(|v| v.as_str()) {
                     Some("program") => SettingControl::Program,
                     Some("model") => SettingControl::Model,
+                    Some("command") => SettingControl::Command,
                     _ if target.get("type").and_then(|v| v.as_str()) == Some("boolean") => {
                         SettingControl::Switch
                     }
@@ -364,6 +403,8 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "git.confirmDefaultBranchCommit",
+                "git.setupScript",
                 "log.level",
                 "providers.claude.autoResume",
                 "providers.claude.model",
@@ -372,7 +413,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            definitions[0],
+            definitions[2],
             SettingDefinition {
                 key: "log.level".into(),
                 title: "Log level".into(),
@@ -386,7 +427,7 @@ mod tests {
                 control: SettingControl::Plain,
             }
         );
-        let auto_resume = &definitions[1];
+        let auto_resume = &definitions[3];
         assert_eq!(
             (
                 auto_resume.title.as_str(),
@@ -399,16 +440,45 @@ mod tests {
                 SettingControl::Switch
             )
         );
-        let model = &definitions[2];
+        let model = &definitions[4];
         assert_eq!(model.title, "Default model");
         assert_eq!(model.scope, Scope::User);
         assert_eq!(model.control, SettingControl::Model);
         assert!(model.choices.is_empty());
-        let path = &definitions[3];
+        let path = &definitions[5];
         assert_eq!(
             (path.title.as_str(), path.scope, path.control),
             ("Claude path", Scope::Machine, SettingControl::Program)
         );
+    }
+
+    /// The Git settings: a setup script typed as a command, and the
+    /// guard before committing to the default branch, on by default.
+    #[test]
+    fn git_settings_are_a_setup_command_and_the_guards_switch() {
+        let definitions = definitions();
+        let find = |key: &str| definitions.iter().find(|def| def.key == key).unwrap();
+        let script = find("git.setupScript");
+        assert_eq!(
+            (script.title.as_str(), script.scope, script.control),
+            ("Setup script", Scope::User, SettingControl::Command)
+        );
+        assert!(script.choices.is_empty());
+        let guard = find("git.confirmDefaultBranchCommit");
+        assert_eq!(
+            (guard.title.as_str(), guard.scope, guard.control),
+            (
+                "Confirm before committing to the default branch",
+                Scope::User,
+                SettingControl::Switch
+            )
+        );
+        let defaults = Settings::default().git;
+        assert_eq!(defaults.setup_script, None);
+        assert!(defaults.confirm_default_branch_commit);
+        let set: Settings = serde_json::from_str(r#"{"git":{"setupScript":"pnpm i"}}"#).unwrap();
+        assert_eq!(set.git.setup_script.as_deref(), Some("pnpm i"));
+        assert!(set.git.confirm_default_branch_commit);
     }
 
     #[test]

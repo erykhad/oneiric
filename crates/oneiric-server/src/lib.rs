@@ -65,6 +65,7 @@ mod commit;
 mod git_actions;
 mod git_status;
 mod github;
+mod setup;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 mod transcript;

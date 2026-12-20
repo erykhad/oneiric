@@ -1024,6 +1024,13 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Whether the git button asks before committing on the default
+    /// branch: the daemon's `git.confirmDefaultBranchCommit`.
+    pub fn set_commit_guard_setting(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.model.set_commit_guard_setting(on);
+        cx.notify();
+    }
+
     /// Hand submitted commands (none if they may not be sent) to whoever
     /// subscribes.
     fn emit_submitted(
@@ -2190,6 +2197,11 @@ impl WorkspaceView {
                             .when(hint.failed, |label| {
                                 label.text_color(
                                     colors.color(Color::Tone(crate::view_model::Tone::Error)),
+                                )
+                            })
+                            .when(hint.warning, |label| {
+                                label.text_color(
+                                    colors.color(Color::Tone(crate::view_model::Tone::Warning)),
                                 )
                             })
                             .child(hint.text.clone())

@@ -1162,6 +1162,29 @@ expression: json_schema()
         },
         "type": "object"
       },
+      "GitSettings": {
+        "properties": {
+          "confirmDefaultBranchCommit": {
+            "default": true,
+            "description": "The git button asks before it commits on the repository's default\nbranch in a project's own folder, offering to move the changes to\na branch of the thread's own first.",
+            "title": "Confirm before committing to the default branch",
+            "type": "boolean",
+            "x-oneiric-scope": "user"
+          },
+          "setupScript": {
+            "default": null,
+            "description": "Runs in each new worktree, after the files listed in\n.worktreeinclude are copied in: a command such as pnpm install,\nrun by cmd on Windows and sh elsewhere, for at most 15 minutes.\nMessages wait until it ends. If it fails, the thread says so and\ncan still run. Unset, nothing runs.",
+            "title": "Setup script",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-oneiric-control": "command",
+            "x-oneiric-scope": "user"
+          }
+        },
+        "type": "object"
+      },
       "LogLevel": {
         "description": "How much the daemon logs, least to most.",
         "enum": [
@@ -1264,6 +1287,14 @@ expression: json_schema()
       "Settings": {
         "description": "Every setting, as all layers add up to.",
         "properties": {
+          "git": {
+            "$ref": "#/$defs/GitSettings",
+            "default": {
+              "confirmDefaultBranchCommit": true,
+              "setupScript": null
+            },
+            "description": "Git: threads' worktrees and the git button."
+          },
           "log": {
             "$ref": "#/$defs/LogSettings",
             "default": {
@@ -3076,6 +3107,24 @@ expression: json_schema()
         ],
         "type": "string"
       },
+      "WireSetupFailure": {
+        "description": "Why a worktree's setup script failed (the `git.setupScript` setting).",
+        "properties": {
+          "message": {
+            "description": "What went wrong, for people: its exit code, a timeout, or why it\ncould not start.",
+            "type": "string"
+          },
+          "output": {
+            "description": "The end of what it printed, stdout and stderr together.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "output"
+        ],
+        "type": "object"
+      },
       "WireSignIn": {
         "description": "What the provider's program says about its sign-in.",
         "oneOf": [
@@ -4194,6 +4243,17 @@ expression: json_schema()
             "description": "The branch it was made on.",
             "type": "string"
           },
+          "setup_failure": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireSetupFailure"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why its setup script failed, until the thread's next turn starts;\nleft out if it did not. The thread can still run."
+          },
           "status": {
             "$ref": "#/$defs/WireWorktreeStatus"
           }
@@ -4217,6 +4277,27 @@ expression: json_schema()
             },
             "required": [
               "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Made at `path`, where the user's setup script `script` runs now;\nmessages still wait in the thread's queue.",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "script": {
+                "type": "string"
+              },
+              "state": {
+                "const": "setting_up",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "path",
+              "script"
             ],
             "type": "object"
           },

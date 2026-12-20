@@ -99,6 +99,15 @@ impl WorkspaceModel {
     /// [`Self::fixture_with_projects`] with thread 4 selected, working in
     /// a worktree of its own whose state is `status`, for the gallery.
     pub fn fixture_with_worktree(status: WireWorktreeStatus) -> Self {
+        Self::fixture_with_setup(status, None)
+    }
+
+    /// [`Self::fixture_with_worktree`], its setup script having failed
+    /// for `setup_failure` if given, for the gallery.
+    pub fn fixture_with_setup(
+        status: WireWorktreeStatus,
+        setup_failure: Option<oneiric_protocol::WireSetupFailure>,
+    ) -> Self {
         let mut model = Self::fixture_with_projects();
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(4),
@@ -116,6 +125,7 @@ impl WorkspaceModel {
             worktree: Some(Box::new(WireWorktree {
                 branch: "oneiric/thread-4".into(),
                 status,
+                setup_failure,
             })),
             git: None,
         });

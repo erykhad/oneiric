@@ -360,6 +360,11 @@ pub mod selector {
         format!("settings-change-{key}")
     }
 
+    /// The text field of a command setting (`git.setupScript`).
+    pub fn settings_field(key: &str) -> String {
+        format!("settings-field-{key}")
+    }
+
     /// The card of a provider (`claude`) in the Providers section.
     pub fn settings_provider(id: &str) -> String {
         format!("settings-provider-{id}")

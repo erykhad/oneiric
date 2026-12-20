@@ -2,8 +2,8 @@
 //! [`crate::decide`] accepts or rejects.
 
 use crate::{
-    ApprovalDecision, ApprovalRequest, GitAction, GitStep, ProjectId, ThreadId, Timestamp,
-    TranscriptItem, TurnOutcome, TurnUsage,
+    ApprovalDecision, ApprovalRequest, GitAction, GitStep, ProjectId, SetupFailure, ThreadId,
+    Timestamp, TranscriptItem, TurnOutcome, TurnUsage,
 };
 
 /// A request to change state. Commands may be rejected.
@@ -38,7 +38,25 @@ pub enum Command {
         thread_id: ThreadId,
         path: String,
     },
+    /// The thread's worktree was made at `path` (an absolute path), and
+    /// the setup script `script`, as the settings give it now, starts in
+    /// it: what [`crate::Effect::CreateWorktree`] reports instead of
+    /// [`Command::RecordWorktree`] when there is a script (ADR 0021).
+    StartWorktreeSetup {
+        thread_id: ThreadId,
+        path: String,
+        script: String,
+    },
+    /// The thread's setup script ended, having failed for `failure` if it
+    /// did. The worktree is ready either way; the first queued message
+    /// is sent if it succeeded.
+    EndWorktreeSetup {
+        thread_id: ThreadId,
+        failure: Option<SetupFailure>,
+    },
     /// The thread's worktree could not be made, for the reason `message`.
+    /// While its setup script runs, the setup failed for that reason
+    /// instead (a daemon that stopped meanwhile).
     FailWorktree {
         thread_id: ThreadId,
         message: String,

@@ -26,8 +26,8 @@
 use oneiric_protocol::github::WireGithub;
 use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{
-    ClaudeSettings, LogLevel, SettingControl, SettingDefinition, SettingOverride, SettingStatus,
-    Settings, definitions,
+    ClaudeSettings, GitSettings, LogLevel, SettingControl, SettingDefinition, SettingOverride,
+    SettingStatus, Settings, definitions,
 };
 use oneiric_protocol::usage::WireProvider;
 
@@ -81,6 +81,7 @@ pub enum SectionId {
     /// The window opens on it.
     #[default]
     Providers,
+    Git,
     Logging,
     Appearance,
 }
@@ -90,6 +91,7 @@ impl SectionId {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Providers => "providers",
+            Self::Git => "git",
             Self::Logging => "logging",
             Self::Appearance => "appearance",
         }
@@ -122,6 +124,12 @@ pub const SECTIONS: &[SectionDef] = &[
             "providers.claude.permissionMode",
             "providers.claude.autoResume",
         ],
+    },
+    SectionDef {
+        id: SectionId::Git,
+        label: "Git",
+        intro: "Threads’ own worktrees and the git button.",
+        keys: &["git.setupScript", "git.confirmDefaultBranchCommit"],
     },
     SectionDef {
         id: SectionId::Logging,
@@ -318,6 +326,8 @@ pub enum RowControl {
     Theme(Vec<ThemeOption>),
     /// A program's path, chosen with a file dialog.
     Path(PathValue),
+    /// A command line, typed in a field ([`SettingsModel::set_text`]).
+    Command(PathValue),
     /// On or off; `None` until the daemon has sent its settings.
     Switch(Option<bool>),
     /// Nothing to choose from yet: what the setting holds, or why there
@@ -333,7 +343,7 @@ pub struct ChoiceNote {
     pub danger: bool,
 }
 
-/// What a path setting holds, as far as this window knows.
+/// What a path or command setting holds, as far as this window knows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathValue {
     /// The daemon has not sent its settings (not connected).
@@ -632,6 +642,12 @@ impl SettingsModel {
         }
     }
 
+    /// The control of the row at `key`, with `current` client preferences
+    /// in effect; `None` for a key that is no row.
+    pub fn row_control(&self, key: &str, current: ClientPreferences) -> Option<RowControl> {
+        self.row(key, None, current).map(|row| row.control)
+    }
+
     /// The row at `key`, a client preference or a setting the schema
     /// defines; `None` for any other key.
     fn row(
@@ -653,6 +669,11 @@ impl SettingsModel {
                 (Some(_), Some(path)) => PathValue::Set(path.to_owned()),
             }),
             SettingControl::Model => self.model_control(key, value),
+            SettingControl::Command => RowControl::Command(match (&self.shown, value) {
+                (None, _) => PathValue::Unknown,
+                (Some(_), None) => PathValue::Unset,
+                (Some(_), Some(line)) => PathValue::Set(line.to_owned()),
+            }),
             SettingControl::Switch => RowControl::Switch(
                 self.value_of(key)
                     .and_then(serde_json::Value::as_bool)
@@ -785,6 +806,20 @@ impl SettingsModel {
         self.write(key, Some(serde_json::Value::String(value.to_owned())))
     }
 
+    /// The change for the text typed into the field at `key`, trimmed;
+    /// blank resets the setting. `None` if it already holds that, or
+    /// nothing can be sent now.
+    pub fn set_text(&mut self, key: &str, text: &str) -> Option<SettingsChange> {
+        let text = text.trim();
+        if text.is_empty() {
+            return self.reset(key, ClientPreferences::default());
+        }
+        if self.can_change() && self.value_of(key).and_then(|v| v.as_str()) == Some(text) {
+            return None;
+        }
+        self.write(key, Some(serde_json::Value::String(text.to_owned())))
+    }
+
     /// The change for turning the switch at `key` to `on`; `None` if it
     /// is already so, or nothing can be sent now.
     pub fn set_switch(&mut self, key: &str, on: bool) -> Option<SettingsChange> {
@@ -867,6 +902,36 @@ impl SettingsModel {
         };
         status(&mut level_status);
         model.show(settings, "v1".into(), vec![level_status], file_problems);
+        model
+    }
+
+    /// [`Self::fixture`] at the default level, with the Git settings as
+    /// `git` has them (each set in the file unless at its default); for
+    /// the gallery and tests.
+    pub fn fixture_with_git(git: GitSettings) -> Self {
+        let mut model = Self::default();
+        model.set_status(ConnectionStatus::Connected);
+        let defaults = GitSettings::default();
+        let set = [
+            ("git.setupScript", git.setup_script != defaults.setup_script),
+            (
+                "git.confirmDefaultBranchCommit",
+                git.confirm_default_branch_commit != defaults.confirm_default_branch_commit,
+            ),
+        ];
+        let settings = Settings {
+            git,
+            ..Settings::default()
+        };
+        let status = set
+            .map(|(key, set_in_file)| SettingStatus {
+                key: key.to_owned(),
+                set_in_file,
+                problems: Vec::new(),
+                overridden_by: None,
+            })
+            .into();
+        model.show(settings, "v1".into(), status, Vec::new());
         model
     }
 
@@ -958,6 +1023,7 @@ mod tests {
             RowControl::Choice(options) => options,
             RowControl::Theme(_)
             | RowControl::Path(_)
+            | RowControl::Command(_)
             | RowControl::Note(_)
             | RowControl::Switch(_) => {
                 panic!("{} is no choice", row.key)
@@ -970,6 +1036,7 @@ mod tests {
             RowControl::Theme(options) => options,
             RowControl::Choice(_)
             | RowControl::Path(_)
+            | RowControl::Command(_)
             | RowControl::Note(_)
             | RowControl::Switch(_) => {
                 panic!("{} is no theme", row.key)
@@ -1075,6 +1142,78 @@ mod tests {
         assert_eq!(labels, ["Error", "Warn", "Info", "Debug", "Trace"]);
         assert!(row.modified);
         assert!(row.enabled);
+    }
+
+    fn git_rows(model: &SettingsModel) -> Vec<Row> {
+        page(model, SectionId::Git, "").rows
+    }
+
+    /// The Git section: the setup script, typed as a command, and the
+    /// default-branch guard's switch, on by default.
+    #[test]
+    fn the_git_section_has_the_setup_script_and_the_guard() {
+        let model = SettingsModel::fixture_with_git(GitSettings::default());
+        let page = page(&model, SectionId::Git, "");
+        assert_eq!(page.title, "Git");
+        let rows = page.rows;
+        assert_eq!(
+            rows.iter().map(|row| row.key.as_str()).collect::<Vec<_>>(),
+            ["git.setupScript", "git.confirmDefaultBranchCommit"]
+        );
+        assert_eq!(rows[0].title, "Setup script");
+        assert!(rows[0].description.contains(".worktreeinclude"));
+        assert_eq!(rows[0].control, RowControl::Command(PathValue::Unset));
+        assert!(!rows[0].modified);
+        assert_eq!(rows[1].control, RowControl::Switch(Some(true)));
+
+        let model = SettingsModel::fixture_with_git(GitSettings {
+            setup_script: Some("pnpm i".into()),
+            confirm_default_branch_commit: false,
+        });
+        let rows = git_rows(&model);
+        assert_eq!(
+            rows[0].control,
+            RowControl::Command(PathValue::Set("pnpm i".into()))
+        );
+        assert!(rows[0].modified);
+        assert_eq!(rows[1].control, RowControl::Switch(Some(false)));
+        assert!(
+            SettingsModel::default()
+                .page(SectionId::Git, "", ClientPreferences::default())
+                .rows
+                .iter()
+                .any(|row| row.control == RowControl::Command(PathValue::Unknown))
+        );
+    }
+
+    /// Text typed into the setup script is written as typed, trimmed; a
+    /// blank one resets it, so nothing runs.
+    #[test]
+    fn a_typed_setup_script_is_written_and_a_blank_one_reset() {
+        let mut model = SettingsModel::fixture_with_git(GitSettings::default());
+        let (_, write) = write_of(model.set_text("git.setupScript", "  pnpm i \n").unwrap());
+        assert_eq!(
+            write,
+            SettingWrite {
+                key: "git.setupScript".into(),
+                value: Some(serde_json::Value::String("pnpm i".into())),
+                expected_version: "v1".into(),
+            }
+        );
+        let mut model = SettingsModel::fixture_with_git(GitSettings {
+            setup_script: Some("pnpm i".into()),
+            ..GitSettings::default()
+        });
+        assert_eq!(
+            model.set_text("git.setupScript", "pnpm i"),
+            None,
+            "unchanged"
+        );
+        let (_, write) = write_of(model.set_text("git.setupScript", "  ").unwrap());
+        assert_eq!(write.value, None);
+        // Blank and not set: nothing to do.
+        let mut model = SettingsModel::fixture_with_git(GitSettings::default());
+        assert_eq!(model.set_text("git.setupScript", ""), None);
     }
 
     #[test]
