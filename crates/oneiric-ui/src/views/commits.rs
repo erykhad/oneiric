@@ -5,7 +5,8 @@
 //! is Zed's two-line row: its subject, with an arrow when it is not
 //! pushed; under it its maker's mark (Claude's spark, or a person's
 //! initial for Zed's avatar), who made it, how long ago and its short
-//! hash, muted and split by dots. Or one line saying why there is
+//! hash, muted and split by dots, at Zed's sizes (14px and 12px on
+//! the golden-ratio line height its labels take), not the app's scale. Or one line saying why there is
 //! nothing to list, as Zed's placeholder does.
 //!
 //! The view only draws rows; what each says comes from
@@ -28,11 +29,18 @@ use crate::view_model::AgentKind;
 use crate::view_model::commits::{AuthorMark, CommitLine, CommitRow, CommitsBody};
 
 const ARROW_UP_ICON: &str = "icons/arrow-up.svg";
-/// A group's header: Zed's list header height.
+/// The line height Zed's labels take: the golden ratio of their size
+/// (gpui's `phi()`).
+const PHI: f32 = std::f32::consts::GOLDEN_RATIO;
+/// Zed's `LabelSize::Default`: the subject.
+const SUBJECT_SIZE: f32 = 14.;
+/// Zed's `LabelSize::Small`: who, when, the hash, a group's title.
+const META_SIZE: f32 = 12.;
+/// A group's header: Zed's list item height (`rems(1.75)`).
 const GROUP_HEIGHT: Pixels = px(28.);
-/// A commit's row, as Zed's: 4 + 20 (subject) + 2 + 18 (who, when,
-/// hash) + 4.
-const COMMIT_HEIGHT: Pixels = px(48.);
+/// A commit's row, as Zed's: a 1px border, 4px padding, the subject's
+/// line, 2px, the meta line, 4px padding, a 1px border.
+const COMMIT_HEIGHT: Pixels = px(1. + 4. + SUBJECT_SIZE * PHI + 2. + META_SIZE * PHI + 4. + 1.);
 /// What "Showing 500 commits" takes.
 const MORE_HEIGHT: Pixels = px(28.);
 /// The maker's mark: Zed's commit avatar, 14px.
@@ -156,6 +164,8 @@ fn commit_row(index: usize, line: CommitLine, cx: &App) -> AnyElement {
                 .min_w_0()
                 .truncate()
                 .typography(TextSize::Ui, cx)
+                .text_size(px(SUBJECT_SIZE))
+                .line_height(px(SUBJECT_SIZE * PHI))
                 .text_color(colors.text)
                 .child(line.subject.clone()),
         )
@@ -167,6 +177,8 @@ fn commit_row(index: usize, line: CommitLine, cx: &App) -> AnyElement {
         .items_center()
         .gap_1p5()
         .typography(TextSize::Meta, cx)
+        .text_size(px(META_SIZE))
+        .line_height(px(META_SIZE * PHI))
         .text_color(muted)
         .child(div().flex_none().size(AVATAR).flex().child(mark))
         .child(div().min_w_0().truncate().child(line.who.clone()))
@@ -184,6 +196,8 @@ fn commit_row(index: usize, line: CommitLine, cx: &App) -> AnyElement {
         .flex()
         .flex_col()
         .gap_0p5()
+        .border_1()
+        .border_color(gpui::transparent_black())
         .hover(|style| style.bg(colors.element_hover))
         .tooltip(move |window, cx| {
             let (title, detail) = (title.clone(), detail.clone());
@@ -222,15 +236,17 @@ fn commit_tooltip(title: &str, detail: &str, cx: &App) -> gpui::Div {
         )
 }
 
-/// A group's title, muted: "Local", "Remote".
+/// A group's title, muted: "Local", "Remote", placed as Zed's list
+/// headers are (28px, 10px in), with no chevron or count.
 fn group(title: &'static str, cx: &App) -> AnyElement {
     div()
         .h(GROUP_HEIGHT)
-        .px_2()
+        .pl_2p5()
+        .pr_1()
         .flex()
-        .items_end()
-        .pb_1()
+        .items_center()
         .typography(TextSize::Meta, cx)
+        .text_size(px(META_SIZE))
         .text_color(cx.colors().color(Color::Muted))
         .child(title)
         .into_any_element()

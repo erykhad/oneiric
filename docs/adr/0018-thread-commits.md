@@ -74,7 +74,9 @@ button's commits logged actions of the thread.
   them as Zed's git panel does: a virtualized list of two-line rows
   (the subject, with Zed's arrow on a local commit when there is a
   remote to push to; under it the maker's mark, who, Zed's relative
-  time and the short hash), under a plain, muted "Local" and "Remote"
+  time and the short hash), at Zed's own sizes rather than the app's
+  type scale (a 14px subject and 12px meta, each on a golden-ratio line
+  height, so a row is 54px), under a plain, muted "Local" and "Remote"
   title (no chevron or count: the groups do not fold), an empty group
   left out. Zed's avatar
   is Claude's spark or the person's initial. The design canvas's board
