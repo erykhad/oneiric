@@ -51,6 +51,18 @@ pub struct WireRepoStatus {
     /// Whether there is a remote to push to. Left out while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_remote: bool,
+    /// The commit checked out; left out before the first commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_commit: Option<WireCommit>,
+}
+
+/// A commit, as the Changes panel names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireCommit {
+    /// Its abbreviated hash.
+    pub sha: String,
+    /// Its first line.
+    pub subject: String,
 }
 
 /// What the git button runs in a thread's working folder (ADR 0017).

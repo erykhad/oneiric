@@ -43,7 +43,7 @@ use oneiric_protocol::{
     WireWorktreeStatus,
 };
 
-pub use self::git::{CommitEditor, GitClick, GitGuard, GuardAnswer};
+pub use self::git::{CommitDraft, GitClick, GitGuard, GuardAnswer};
 use self::submissions::{Pending, Submissions};
 use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
 use super::cards::PendingAsk;
@@ -452,8 +452,9 @@ pub struct WorkspaceModel {
     changes: ChangesModel,
     /// The git button's question, while it waits for an answer.
     git_guard: Option<GitGuard>,
-    /// The commit message being written, while it is.
-    commit_editor: Option<CommitEditor>,
+    /// The commit message the daemon is asked to draft, or why it could
+    /// not.
+    commit_draft: Option<CommitDraft>,
     /// The subagent the daemon was last asked to follow.
     subagent_followed: Option<(ThreadId, String)>,
 }
@@ -488,7 +489,7 @@ impl Default for WorkspaceModel {
             subagents: SubagentsModel::default(),
             changes: ChangesModel::default(),
             git_guard: None,
-            commit_editor: None,
+            commit_draft: None,
             subagent_followed: None,
         }
     }

@@ -20,7 +20,7 @@ pub use workspace::{
     CHANGES_FIXTURES, CONVERSATION_FIXTURES, MESSAGE_PLACEHOLDER, QUEUE_PLACEHOLDER, QueueEntry,
     QueueList, SUBAGENTS_FIXTURES,
 };
-pub use workspace::{CommitEditor, GitClick, GitGuard, GuardAnswer};
+pub use workspace::{CommitDraft, GitClick, GitGuard, GuardAnswer};
 
 pub mod auto_resume;
 pub mod cards;

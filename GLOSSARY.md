@@ -114,9 +114,9 @@
   through the user's own `claude`, for everything a thread has changed in
   its working folder (`draft_commit_message`, ADR 0016). A query: it
   commits nothing, and the user edits it before committing.
-- **Git button**: the button at the bottom of a thread's Changes tab
-  whose label is the next git step (Commit & push, Push, Pull, Up to
-  date), with every step in its menu (ADR 0017).
+- **Git button**: the Changes tab's two split buttons (ADR 0017): the
+  branch row's, which syncs the branch (Push ↑N, Pull ↓N, Publish, Up to
+  date), and the commit box's Commit, with Commit & push in its menu.
 - **Git action**: what the git button runs in a thread's working folder:
   commit (every change), commit and push, push, or pull. Logged as
   events, one at a time and never during a turn; shown on the thread's

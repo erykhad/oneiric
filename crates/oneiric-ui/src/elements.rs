@@ -93,19 +93,25 @@ pub mod selector {
     pub const ACCOUNT_BUTTON: &str = "account-button";
     /// The wait notice's button that opens the thread's auto-resume menu.
     pub const AUTO_RESUME_BUTTON: &str = "auto-resume-button";
-    /// The git button (the Changes tab's branch row), its menu, and why
-    /// its last action stopped.
-    pub const GIT_BUTTON: &str = "git-button";
-    pub const GIT_MENU: &str = "git-menu";
+    /// The Changes tab's branch row: its Push or Pull button, that
+    /// button's menu, and why the last git action stopped.
+    pub const GIT_SYNC: &str = "git-sync";
+    pub const GIT_SYNC_MENU: &str = "git-sync-menu";
     pub const GIT_FAILURE: &str = "git-failure";
+    /// The commit box's Commit button and its menu.
+    pub const GIT_COMMIT: &str = "git-commit";
+    pub const GIT_COMMIT_MENU: &str = "git-commit-menu";
     /// "Commit straight to main?"'s buttons.
     pub const GIT_GUARD_NEW_BRANCH: &str = "git-guard-new-branch";
     pub const GIT_GUARD_CANCEL: &str = "git-guard-cancel";
     pub const GIT_GUARD_COMMIT: &str = "git-guard-commit";
-    /// The commit message editor's field and buttons.
+    /// The commit box's field, its expand button and the button that
+    /// asks for a drafted message.
     pub const COMMIT_MESSAGE_INPUT: &str = "commit-message-input";
-    pub const COMMIT_MESSAGE_SUBMIT: &str = "commit-message-submit";
-    pub const COMMIT_MESSAGE_CANCEL: &str = "commit-message-cancel";
+    pub const COMMIT_EXPAND: &str = "commit-expand";
+    pub const COMMIT_GENERATE: &str = "commit-generate";
+    /// The commit checked out, the Changes tab's last row.
+    pub const LAST_COMMIT: &str = "last-commit";
     /// The delete dialog's buttons.
     pub const DELETE_CANCEL: &str = "delete-cancel";
     pub const DELETE_CONFIRM: &str = "delete-confirm";
@@ -224,6 +230,8 @@ pub mod selector {
     /// refresh button.
     pub const CHANGES: &str = "changes";
     pub const CHANGES_REFRESH: &str = "changes-refresh";
+    /// The Changes header's view options menu (Zed's).
+    pub const VIEW_OPTIONS: &str = "view-options";
 
     /// A file's row in the Changes tab, by its index in the list.
     pub fn change_file(index: usize) -> String {

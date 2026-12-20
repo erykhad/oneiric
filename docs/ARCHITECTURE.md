@@ -151,8 +151,10 @@ a connection that closes kills its drafts' `claude`.
 
 ## The git button
 
-The Changes tab ends with a branch row whose button is the thread's next
-git step (ADR 0017). A client sends `run_git_action { thread_id, action,
+The Changes tab ends as the canvas's board 0 and Zed's git panel do
+(ADR 0017): a branch row whose Push or Pull button syncs the branch, a
+commit box whose message (or a drafted one) the Commit button commits
+with, and the commit checked out. A client sends `run_git_action { thread_id, action,
 message?, new_branch }`; `decide` refuses it for a thread in no project,
 while a turn or another git action runs, or while its worktree is not
 ready, and otherwise commits `GitActionStarted` with
@@ -164,9 +166,9 @@ first time) or `git pull --ff-only`, reporting `RecordGitStep` for each
 step and `EndGitAction` at the end. The thread's row carries its running
 or last action (`git`); the events name its last turn, whose transcript
 shows the action as one entry. Messages sent meanwhile wait in the queue.
-The client works out the button's label and the "Commit straight to
-main?" guard from the git status, which names the default branch and
-whether there is a remote.
+The client works out the buttons and the "Commit straight to main?"
+guard from the git status, which names the default branch, whether there
+is a remote, and the last commit.
 
 ## Turns
 

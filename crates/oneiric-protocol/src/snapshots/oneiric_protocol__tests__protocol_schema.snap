@@ -1382,6 +1382,24 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireCommit": {
+        "description": "A commit, as the Changes panel names it.",
+        "properties": {
+          "sha": {
+            "description": "Its abbreviated hash.",
+            "type": "string"
+          },
+          "subject": {
+            "description": "Its first line.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sha",
+          "subject"
+        ],
+        "type": "object"
+      },
       "WireEntry": {
         "description": "One thing a turn shows.",
         "oneOf": [
@@ -2235,6 +2253,17 @@ expression: json_schema()
           "has_remote": {
             "description": "Whether there is a remote to push to. Left out while false.",
             "type": "boolean"
+          },
+          "last_commit": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireCommit"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The commit checked out; left out before the first commit."
           },
           "omitted": {
             "description": "How many more files differ than `files` lists; left out when none.",

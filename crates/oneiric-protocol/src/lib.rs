@@ -1533,9 +1533,13 @@ mod tests {
                 omitted: 0,
                 default_branch: None,
                 has_remote: false,
+                last_commit: Some(git::WireCommit {
+                    sha: "e52aa13".into(),
+                    subject: "Rate-limit /api/export".into(),
+                }),
             }),
         };
-        let json = r#"{"type":"git_status","thread_id":3,"status":{"state":"repository","branch":"oneiric/thread-3","upstream":{"name":"origin/main","ahead":2,"behind":0},"files":[{"path":"src/new.rs","kind":"untracked","added":12,"removed":0},{"path":"logo.png","from":"old.png","kind":"renamed"}]}}"#;
+        let json = r#"{"type":"git_status","thread_id":3,"status":{"state":"repository","branch":"oneiric/thread-3","upstream":{"name":"origin/main","ahead":2,"behind":0},"files":[{"path":"src/new.rs","kind":"untracked","added":12,"removed":0},{"path":"logo.png","from":"old.png","kind":"renamed"}],"last_commit":{"sha":"e52aa13","subject":"Rate-limit /api/export"}}}"#;
         assert_eq!(serde_json::to_string(&status).unwrap(), json);
         assert_eq!(serde_json::from_str::<ServerMessage>(json).unwrap(), status);
         assert_eq!(

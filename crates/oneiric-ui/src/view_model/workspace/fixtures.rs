@@ -1435,6 +1435,11 @@ impl WorkspaceModel {
             _ => fixture_status(),
         };
         model.changes_mut().set(thread_id, status);
+        if name == "changes-tree" {
+            model
+                .changes_mut()
+                .choose(crate::view_model::changes::ViewChoice::Tree);
+        }
         let run = match name {
             "changes-git-running" => Some(WireGitRun {
                 action: WireGitAction::CommitAndPush,
@@ -1466,9 +1471,11 @@ impl WorkspaceModel {
 
 /// The Changes tab's states the gallery renders: files changed, a clean
 /// worktree behind its upstream, a folder in no repository, a list
-/// long enough to scroll, and the git button running and after a failure.
-pub const CHANGES_FIXTURES: [&str; 6] = [
+/// long enough to scroll, the git button running and after a failure, and
+/// the files as a tree (the view options' Tree).
+pub const CHANGES_FIXTURES: [&str; 7] = [
     "changes-list",
+    "changes-tree",
     "changes-clean",
     "changes-not-a-repository",
     "changes-many",

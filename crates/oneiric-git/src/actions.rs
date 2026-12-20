@@ -40,6 +40,11 @@ impl Git {
             return Err(GitError::Failed("There is nothing to commit.".into()));
         }
         self.run(dir, ["commit", "--quiet", "--cleanup=strip", "-m", message])?;
+        self.head_commit(dir)
+    }
+
+    /// The commit checked out in `dir`: its abbreviated hash and subject.
+    pub(crate) fn head_commit(&self, dir: &Path) -> Result<Commit, GitError> {
         let out = self.run(dir, ["log", "-1", "--format=%h%x00%s"])?;
         let out = String::from_utf8_lossy(&out);
         let (sha, subject) = out.trim_end().split_once('\0').unwrap_or((out.trim(), ""));

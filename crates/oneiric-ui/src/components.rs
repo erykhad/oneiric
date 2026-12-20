@@ -1754,13 +1754,135 @@ impl RenderOnce for ActionButton {
     }
 }
 
+/// Zed's split button, as its git panel draws Push and Commit: one filled,
+/// outlined 20px shape whose start (Zed's `ButtonSize::Compact`) runs the
+/// main step (counts with their arrows, or an icon, then a 12px label)
+/// and whose end, a [`MenuTrigger`] with [`TriggerFace::SplitEnd`], opens
+/// the other steps. Its [`Tag`] names the start.
+#[derive(IntoElement)]
+pub struct SplitButton {
+    tag: Tag,
+    icon: Option<Icon>,
+    counts: Vec<(Icon, SharedString)>,
+    tooltip: Option<SharedString>,
+    disabled: bool,
+    on_click: Option<ClickHandler>,
+    menu: AnyElement,
+}
+
+/// A [`SplitButton`]'s height inside its outline, and its end's width:
+/// Zed's compact button and its chevron trigger.
+const SPLIT_HEIGHT: Pixels = px(18.);
+const SPLIT_END_WIDTH: Pixels = px(20.);
+
+impl SplitButton {
+    /// A button labelled with `tag`'s label, whose end is `menu`.
+    pub fn new(tag: Tag, menu: impl IntoElement) -> Self {
+        Self {
+            tag,
+            icon: None,
+            counts: Vec::new(),
+            tooltip: None,
+            disabled: false,
+            on_click: None,
+            menu: menu.into_any_element(),
+        }
+    }
+
+    pub fn icon(mut self, icon: impl Into<Icon>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    /// Counts before the label, each after its icon ("↑2"), as Zed's
+    /// remote button shows commits ahead and behind.
+    pub fn counts(mut self, counts: Vec<(Icon, SharedString)>) -> Self {
+        self.counts = counts;
+        self
+    }
+
+    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
+    }
+
+    /// Its start dimmed, taking no clicks; the menu still opens.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for SplitButton {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.colors();
+        let disabled = self.disabled;
+        let handler = self.on_click.filter(|_| !disabled);
+        let hover = colors.element_track;
+        let counts = self.counts.into_iter().map(|(icon, count)| {
+            div()
+                .flex()
+                .items_center()
+                .child(icon.size(IconSize::XSmall.px()))
+                .child(div().typography(TextSize::Hint, cx).child(count))
+        });
+        let start = div()
+            .id(ElementId::Name(self.tag.selector.clone()))
+            .h(SPLIT_HEIGHT)
+            .px_1()
+            .flex()
+            .items_center()
+            .gap_1()
+            .rounded_l(Radius::Control.px())
+            .when(disabled, |start| {
+                start.text_color(colors.color(Color::Disabled))
+            })
+            .when(!disabled, |start| {
+                start.cursor_pointer().hover(move |style| style.bg(hover))
+            })
+            .on_click(move |event, window, cx| {
+                if let Some(handler) = &handler {
+                    handler(event, window, cx);
+                }
+            })
+            .children(counts)
+            .children(self.icon.map(|icon| icon.size(IconSize::XSmall.px())))
+            .child(div().mr_0p5().child(self.tag.label.clone()))
+            .when_some(self.tooltip, |start, tooltip| {
+                start.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            })
+            .tagged(self.tag);
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .rounded(Radius::Control.px())
+            // Zed's filled split button: a raised fill in a 1px outline.
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.element_hover)
+            .text_color(colors.text)
+            .typography(TextSize::Meta, cx)
+            .child(start)
+            .child(self.menu)
+    }
+}
+
 /// A pane's tabs, as the canvas's panel tabs: equal widths across the
 /// pane, [`BarHeight::Header`] tall; the open one takes the pane's
 /// background and joins it, the others sit on
 /// `tab_inactive_background` over a 1px edge. Each [`Tag`] names its tab.
 #[derive(IntoElement, Default)]
 pub struct PanelTabs {
-    tabs: Vec<(Tag, bool, ClickHandler)>,
+    tabs: Vec<(Tag, bool, Option<SharedString>, ClickHandler)>,
     end: Vec<AnyElement>,
 }
 
@@ -1777,7 +1899,16 @@ impl PanelTabs {
         open: bool,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.tabs.push((tag, open, Box::new(on_click)));
+        self.tabs.push((tag, open, None, Box::new(on_click)));
+        self
+    }
+
+    /// A count after the last tab's label, muted, as the canvas's
+    /// "Changes (4)".
+    pub fn count(mut self, count: Option<impl Into<SharedString>>) -> Self {
+        if let Some(tab) = self.tabs.last_mut() {
+            tab.2 = count.map(Into::into);
+        }
         self
     }
 
@@ -1811,39 +1942,46 @@ impl RenderOnce for PanelTabs {
                 .border_color(colors.border)
                 .children(self.end)
         });
-        let tabs = self
-            .tabs
-            .into_iter()
-            .enumerate()
-            .map(|(index, (tag, open, on_click))| {
-                div()
-                    .id(ElementId::Name(tag.selector.clone()))
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .border_color(colors.border)
-                    .when(index < last, |tab| tab.border_r_1())
-                    .map(|tab| {
-                        if open {
-                            tab.bg(colors.background).text_color(colors.text)
-                        } else {
-                            tab.bg(colors.tab_inactive_background)
-                                .border_b_1()
+        let tabs =
+            self.tabs
+                .into_iter()
+                .enumerate()
+                .map(|(index, (tag, open, count, on_click))| {
+                    div()
+                        .id(ElementId::Name(tag.selector.clone()))
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_color(colors.border)
+                        .when(index < last, |tab| tab.border_r_1())
+                        .map(|tab| {
+                            if open {
+                                tab.bg(colors.background).text_color(colors.text)
+                            } else {
+                                tab.bg(colors.tab_inactive_background)
+                                    .border_b_1()
+                                    .text_color(colors.color(Color::Muted))
+                                    .cursor_pointer()
+                                    .hover(move |style| style.bg(hover).text_color(text))
+                                    .on_click(on_click)
+                            }
+                        })
+                        .gap_1()
+                        .child(div().truncate().child(tag.label.clone()))
+                        .children(count.map(|count| {
+                            div()
+                                .flex_none()
                                 .text_color(colors.color(Color::Muted))
-                                .cursor_pointer()
-                                .hover(move |style| style.bg(hover).text_color(text))
-                                .on_click(on_click)
-                        }
-                    })
-                    .child(div().truncate().child(tag.label.clone()))
-                    .tagged(tag)
-                    // The tag's wrapper is what the bar lays out: it shares
-                    // the width.
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-            });
+                                .child(count)
+                        }))
+                        .tagged(tag)
+                        // The tag's wrapper is what the bar lays out: it shares
+                        // the width.
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                });
         div()
             .flex_none()
             .w_full()
@@ -1921,6 +2059,9 @@ pub enum TriggerFace {
     /// a 26px subtle button with a 12px label (the wait notice's
     /// "Auto-resume").
     Picker,
+    /// A chevron, as the end of a [`SplitButton`]: 22px wide, as tall as
+    /// the button, after a crust line.
+    SplitEnd,
 }
 
 /// A button that opens a menu (gpui-component's [`DropdownMenu`], which
@@ -1978,7 +2119,13 @@ impl DropdownMenu for MenuTrigger {}
 impl RenderOnce for MenuTrigger {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.colors();
-        let (hover, text) = (colors.ghost_element_hover, colors.text);
+        // A split button's end sits on a fill, so it takes the filled
+        // button's hover; every other face is a ghost.
+        let hover = match self.face {
+            TriggerFace::SplitEnd => colors.element_track,
+            _ => colors.ghost_element_hover,
+        };
+        let text = colors.text;
         let button = self
             .base
             .flex_none()
@@ -2011,6 +2158,19 @@ impl RenderOnce for MenuTrigger {
                         .path(PICKER_CHEVRON_ICON)
                         .size(IconSize::XSmall.px())
                         .text_color(colors.color(Color::Muted)),
+                ),
+            TriggerFace::SplitEnd => button
+                .w(SPLIT_END_WIDTH)
+                // Its tag's wrapper gives it no height to fill.
+                .h(SPLIT_HEIGHT)
+                .border_l_1()
+                .border_color(colors.border)
+                .rounded_r(Radius::Control.px())
+                .text_color(colors.text)
+                .child(
+                    Icon::empty()
+                        .path(PICKER_CHEVRON_ICON)
+                        .size(IconSize::XSmall.px()),
                 ),
             TriggerFace::Icon(icon) => {
                 icon_square(button, ControlSize::Small, *icon, IconSize::Small)

@@ -4,7 +4,7 @@ Status: accepted (2026-12-20)
 
 ## Context
 
-The design canvas's board 2 ("The git button") gives a thread one button
+The design canvas's board 2 ("The git button") first gave a thread one button
 at the bottom of its Changes tab whose label is the next useful step
 (Commit & push, Push, Pull, Up to date), with every step in its menu, a
 progress line while a step runs, and a guard before committing straight
@@ -55,9 +55,25 @@ Decided with the user before this slice (2026-12-20):
   time; `git pull --ff-only`. The message is the user's, or drafted as
   ADR 0016 does. No prompt ever waits for input (`GIT_TERMINAL_PROMPT=0`).
 - **The status says what the button needs**: the repository's default
-  branch (`origin/HEAD`, else `main` or `master`) and whether it has a
-  remote, so the client works out the next step and the guard from data
-  the daemon sends (ADR 0015's status, two fields more).
+  branch (`origin/HEAD`, else `main` or `master`), whether it has a
+  remote, and the commit checked out (its hash and subject), so the
+  client works out the buttons and the guard from data the daemon sends
+  (ADR 0015's status, three fields more).
+- **Laid out as the canvas's board 0 and Zed's git panel** (revised
+  2026-12-20, before release): under the files, a branch row whose split
+  button syncs the branch (Pull ↓N, Push ↑N, Publish, Up to date, with
+  Push and Pull in its menu); then a commit box, whose field takes the
+  message (blank: drafted, as ADR 0016), whose sparkle button fills the
+  field with a draft to edit, and whose Commit split button offers
+  Commit & push in its menu; then the commit checked out. Board 2's
+  single "next step" button put committing and syncing behind one label,
+  which board 0 separates, and its "Commit with message…" dialog became
+  the inline field. No row opens a diff or folds. Sizes and spacing
+  are Zed's git panel's, on the design system's type (file names at its
+  13px UI size where Zed's are 14px, the rest at 12px), and its view
+  options menu lays the files out: List or Tree, sorted by path or name,
+  grouped as tracked and untracked or not; it lives in the client, for
+  the session.
 
 ## Alternatives rejected
 
@@ -74,9 +90,13 @@ Decided with the user before this slice (2026-12-20):
 
 - `SCHEMA_VERSION` 15: three events and an effect.
 - Protocol 1 gains `run_git_action`, the row's `git`, the transcript's
-  `git` entry and the status's `default_branch` and `has_remote`,
-  additively.
-- The desktop app sends `draft_commit_message` for "Commit with message…".
-- Not yet: staging part of the changes, the canvas's GitHub states
-  (pull requests, "Update branch", merging), a branch name drafted from
-  the thread, and listing a thread's commits.
+  `git` entry and the status's `default_branch`, `has_remote` and
+  `last_commit`, additively.
+- The desktop app sends `draft_commit_message` for the commit box's
+  sparkle button.
+- Not yet: staging part of the changes (board 0's checkboxes, "Stage
+  All", "Commit Tracked", Zed's "Staged & Unstaged" grouping), Fetch,
+  keeping the view options across restarts, its "All changes" menu and filter, undoing the
+  last commit and opening it, choosing the model that drafts, the
+  canvas's GitHub states (pull requests, "Update branch", merging), a
+  branch name drafted from the thread, and listing a thread's commits.

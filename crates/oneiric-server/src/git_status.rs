@@ -15,7 +15,7 @@ use oneiric_core::{ThreadId, WorkingFolder};
 use oneiric_engine::{EngineError, EngineHandle};
 use oneiric_git::{ChangeKind, Git, GitError, RepoStatus, Status};
 use oneiric_protocol::git::{
-    WireChangeKind, WireChangedFile, WireGitStatus, WireRepoStatus, WireUpstream,
+    WireChangeKind, WireChangedFile, WireCommit, WireGitStatus, WireRepoStatus, WireUpstream,
 };
 
 /// A status read for a thread.
@@ -111,6 +111,10 @@ fn repo_status(status: RepoStatus) -> WireRepoStatus {
         omitted: u32::try_from(status.omitted).unwrap_or(u32::MAX),
         default_branch: status.default_branch,
         has_remote: status.has_remote,
+        last_commit: status.last_commit.map(|commit| WireCommit {
+            sha: commit.sha,
+            subject: commit.subject,
+        }),
     }
 }
 
@@ -159,6 +163,10 @@ mod tests {
             omitted: 7,
             default_branch: None,
             has_remote: false,
+            last_commit: Some(oneiric_git::Commit {
+                sha: "abc1234".into(),
+                subject: "Add x".into(),
+            }),
         })));
         assert_eq!(
             wire,
@@ -180,6 +188,10 @@ mod tests {
                 omitted: 7,
                 default_branch: None,
                 has_remote: false,
+                last_commit: Some(WireCommit {
+                    sha: "abc1234".into(),
+                    subject: "Add x".into(),
+                }),
             })
         );
     }

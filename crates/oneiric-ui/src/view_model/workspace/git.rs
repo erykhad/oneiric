@@ -1,6 +1,6 @@
-//! The selected thread's git button (ADR 0017): the branch row the
-//! Changes tab ends with, what a click sends, the "Commit straight to
-//! main?" question, and the message a commit can be given first.
+//! The selected thread's git foot (ADR 0017; board 0): what a click on
+//! the branch row's or the commit box's button sends, the "Commit straight
+//! to main?" question, and the message the daemon drafts for the box.
 
 use oneiric_protocol::git::WireGitStatus;
 use oneiric_protocol::{ThreadId, WireCommand};
@@ -15,11 +15,9 @@ use crate::view_model::git_bar::{GitBar, GitChoice, git_bar, guards};
 pub enum GitClick {
     /// Send this command.
     Send(SubmissionId, WireCommand),
-    /// Ask the daemon to draft a message for this thread, for the message
-    /// editor that just opened.
+    /// Ask the daemon to draft a commit message for this thread.
     Draft(ThreadId),
-    /// Nothing to send now: a question or the editor opened, or nothing
-    /// can run.
+    /// Nothing to send now: a question opened, or nothing can run.
     Nothing,
 }
 
@@ -29,6 +27,8 @@ pub enum GitClick {
 pub struct GitGuard {
     pub thread_id: ThreadId,
     pub choice: GitChoice,
+    /// The commit box's message, sent once the user answers.
+    pub message: Option<String>,
     /// The default branch it would commit to.
     pub branch: String,
 }
@@ -43,15 +43,11 @@ pub enum GuardAnswer {
     CommitHere,
 }
 
-/// A commit's message, written (or edited from a draft) before it is made.
+/// A commit message the daemon was asked to draft for the commit box.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommitEditor {
+pub struct CommitDraft {
     pub thread_id: ThreadId,
-    /// Whether the changes move to a branch of the thread's own first.
-    pub new_branch: bool,
-    /// The drafted message once it came; `None` while it is drafted.
-    pub draft: Option<String>,
-    /// Why no draft came, if none did (the user writes one).
+    /// Why no draft came, once it did not; `None` while it is drafted.
     pub problem: Option<String>,
 }
 
@@ -65,34 +61,40 @@ impl WorkspaceModel {
         self.thread(self.selected_thread()?)
     }
 
-    /// The branch row for the selected thread: `None` unless its folder is
-    /// in a repository.
+    /// The foot of the Changes tab for the selected thread: `None` unless
+    /// its folder is in a repository.
     pub fn git_bar(&self) -> Option<GitBar> {
         let thread = self.selected_row()?;
         git_bar(self.git_status(), &thread.status, thread.git.as_ref())
     }
 
-    /// The user clicked `choice` (the button or the menu). Committing on
-    /// the default branch in the project's own folder asks first; a
-    /// message to write opens the editor and asks for a draft.
-    pub fn click_git(&mut self, choice: GitChoice) -> GitClick {
+    /// The user clicked `choice` (a button or a menu), with `message` in
+    /// the commit box (a blank one is drafted by the daemon). Committing
+    /// on the default branch in the project's own folder asks first.
+    pub fn click_git(&mut self, choice: GitChoice, message: &str) -> GitClick {
         let Some(thread) = self.selected_row() else {
             return GitClick::Nothing;
         };
         let thread_id = thread.id;
         let in_worktree = thread.worktree.is_some();
+        let message = choice
+            .commits()
+            .then(|| message.trim())
+            .filter(|message| !message.is_empty())
+            .map(str::to_owned);
         if let Some(branch) = guards(choice, self.git_status(), in_worktree) {
             self.git_guard = Some(GitGuard {
                 thread_id,
                 choice,
+                message,
                 branch,
             });
             return GitClick::Nothing;
         }
-        self.go(thread_id, choice, false)
+        self.send_git(thread_id, choice, message, false)
     }
 
-    /// The question the git button asked, while it waits for an answer.
+    /// The question a commit asked, while it waits for an answer.
     pub fn git_guard(&self) -> Option<&GitGuard> {
         self.git_guard.as_ref()
     }
@@ -101,24 +103,12 @@ impl WorkspaceModel {
         let Some(guard) = self.git_guard.take() else {
             return GitClick::Nothing;
         };
-        match answer {
-            GuardAnswer::Cancel => GitClick::Nothing,
-            GuardAnswer::NewBranch => self.go(guard.thread_id, guard.choice, true),
-            GuardAnswer::CommitHere => self.go(guard.thread_id, guard.choice, false),
-        }
-    }
-
-    fn go(&mut self, thread_id: ThreadId, choice: GitChoice, new_branch: bool) -> GitClick {
-        if choice == GitChoice::CommitWithMessage {
-            self.commit_editor = Some(CommitEditor {
-                thread_id,
-                new_branch,
-                draft: None,
-                problem: None,
-            });
-            return GitClick::Draft(thread_id);
-        }
-        self.send_git(thread_id, choice, None, new_branch)
+        let new_branch = match answer {
+            GuardAnswer::Cancel => return GitClick::Nothing,
+            GuardAnswer::NewBranch => true,
+            GuardAnswer::CommitHere => false,
+        };
+        self.send_git(guard.thread_id, guard.choice, guard.message, new_branch)
     }
 
     fn send_git(
@@ -140,58 +130,67 @@ impl WorkspaceModel {
         }
     }
 
-    /// The commit message editor, while it is open.
-    pub fn commit_editor(&self) -> Option<&CommitEditor> {
-        self.commit_editor.as_ref()
+    /// The user asked for a drafted message (the box's sparkle button):
+    /// ask the daemon, unless a draft for this thread is on its way.
+    pub fn generate_commit_message(&mut self) -> GitClick {
+        let Some(thread_id) = self.selected_thread() else {
+            return GitClick::Nothing;
+        };
+        if self.commit_drafting() {
+            return GitClick::Nothing;
+        }
+        self.commit_draft = Some(CommitDraft {
+            thread_id,
+            problem: None,
+        });
+        GitClick::Draft(thread_id)
     }
 
-    /// The daemon drafted `subject` and `body` for `thread_id`: the editor
-    /// starts from it, if it is still open for that thread.
-    pub fn commit_drafted(&mut self, thread_id: ThreadId, subject: &str, body: &str) {
-        if let Some(editor) = self
-            .commit_editor
-            .as_mut()
-            .filter(|editor| editor.thread_id == thread_id)
-        {
-            editor.draft = Some(if body.is_empty() {
+    /// Whether a message for the selected thread is being drafted.
+    pub fn commit_drafting(&self) -> bool {
+        self.selected_draft()
+            .is_some_and(|draft| draft.problem.is_none())
+    }
+
+    /// Why the selected thread's last draft did not come, if it did not.
+    pub fn commit_draft_problem(&self) -> Option<&str> {
+        self.selected_draft()?.problem.as_deref()
+    }
+
+    fn selected_draft(&self) -> Option<&CommitDraft> {
+        self.commit_draft
+            .as_ref()
+            .filter(|draft| Some(draft.thread_id) == self.selected_thread())
+    }
+
+    /// The daemon drafted `subject` and `body` for `thread_id`: the text
+    /// for the commit box, if that thread asked and is still selected.
+    pub fn commit_drafted(
+        &mut self,
+        thread_id: ThreadId,
+        subject: &str,
+        body: &str,
+    ) -> Option<String> {
+        self.commit_draft
+            .take_if(|draft| draft.thread_id == thread_id && draft.problem.is_none())?;
+        (self.selected_thread() == Some(thread_id)).then(|| {
+            if body.is_empty() {
                 subject.to_owned()
             } else {
                 format!("{subject}\n\n{body}")
-            });
-        }
+            }
+        })
     }
 
-    /// No draft came for `thread_id`, for `reason`: the user writes one.
+    /// No draft came for `thread_id`, for `reason`.
     pub fn commit_draft_failed(&mut self, thread_id: ThreadId, reason: &str) {
-        if let Some(editor) = self
-            .commit_editor
+        if let Some(draft) = self
+            .commit_draft
             .as_mut()
-            .filter(|editor| editor.thread_id == thread_id)
+            .filter(|draft| draft.thread_id == thread_id)
         {
-            editor.draft = Some(String::new());
-            editor.problem = Some(reason.to_owned());
+            draft.problem = Some(reason.to_owned());
         }
-    }
-
-    /// Commit with `message` (the editor's text). Nothing is sent for an
-    /// empty one; the editor stays open.
-    pub fn submit_commit_message(&mut self, message: &str) -> GitClick {
-        if message.trim().is_empty() {
-            return GitClick::Nothing;
-        }
-        let Some(editor) = self.commit_editor.take() else {
-            return GitClick::Nothing;
-        };
-        self.send_git(
-            editor.thread_id,
-            GitChoice::CommitWithMessage,
-            Some(message.trim().to_owned()),
-            editor.new_branch,
-        )
-    }
-
-    pub fn cancel_commit_message(&mut self) {
-        self.commit_editor = None;
     }
 }
 
@@ -225,6 +224,7 @@ mod tests {
                 omitted: 0,
                 default_branch: Some("main".into()),
                 has_remote: true,
+                last_commit: None,
             }),
         );
         model
@@ -237,28 +237,52 @@ mod tests {
         }
     }
 
+    /// Board 0: Commit sends the box's message; a blank one is left to
+    /// the daemon to draft.
     #[test]
-    fn the_button_sends_its_step_for_the_selected_thread() {
+    fn commit_sends_the_boxs_message_for_the_selected_thread() {
         let mut model = on_branch("eng-412");
         let thread_id = model.selected_thread().unwrap();
-        assert_eq!(model.git_bar().unwrap().label, "Commit & push");
         assert_eq!(
-            sent(model.click_git(GitChoice::CommitAndPush)),
+            sent(model.click_git(GitChoice::Commit, "  Add x\n")),
             WireCommand::RunGitAction {
                 thread_id,
-                action: WireGitAction::CommitAndPush,
-                message: None,
+                action: WireGitAction::Commit,
+                message: Some("Add x".into()),
                 new_branch: false,
             }
         );
+        let mut model = on_branch("eng-412");
+        assert!(matches!(
+            sent(model.click_git(GitChoice::CommitAndPush, " ")),
+            WireCommand::RunGitAction {
+                action: WireGitAction::CommitAndPush,
+                message: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn push_takes_no_message() {
+        let mut model = on_branch("eng-412");
+        assert!(matches!(
+            sent(model.click_git(GitChoice::Push, "Add x")),
+            WireCommand::RunGitAction {
+                action: WireGitAction::Push,
+                message: None,
+                ..
+            }
+        ));
     }
 
     /// Board 2's guard: on main in the project's own folder, a commit asks
-    /// first, and can move the changes to a branch of the thread's own.
+    /// first, and can move the changes to a branch of the thread's own,
+    /// keeping the box's message.
     #[test]
     fn a_commit_to_the_default_branch_asks_first() {
         let mut model = on_branch("main");
-        assert_eq!(model.click_git(GitChoice::Commit), GitClick::Nothing);
+        assert_eq!(model.click_git(GitChoice::Commit, ""), GitClick::Nothing);
         assert_eq!(model.git_guard().unwrap().branch, "main");
         assert_eq!(
             model.answer_git_guard(GuardAnswer::Cancel),
@@ -266,16 +290,22 @@ mod tests {
         );
         assert_eq!(model.git_guard(), None);
 
-        model.click_git(GitChoice::CommitAndPush);
+        model.click_git(GitChoice::CommitAndPush, "Add x");
         assert!(matches!(
             sent(model.answer_git_guard(GuardAnswer::NewBranch)),
             WireCommand::RunGitAction {
                 new_branch: true,
                 action: WireGitAction::CommitAndPush,
+                message: Some(message),
                 ..
-            }
+            } if message == "Add x"
         ));
-        model.click_git(GitChoice::Commit);
+    }
+
+    #[test]
+    fn here_commits_to_the_default_branch_all_the_same() {
+        let mut model = on_branch("main");
+        model.click_git(GitChoice::Commit, "");
         assert!(matches!(
             sent(model.answer_git_guard(GuardAnswer::CommitHere)),
             WireCommand::RunGitAction {
@@ -285,42 +315,38 @@ mod tests {
         ));
     }
 
-    /// "Commit with message…" asks for a draft, lets the user edit it, and
-    /// commits with what they wrote.
+    /// The sparkle button asks for a draft once, and the draft goes into
+    /// the box; a failure says why.
     #[test]
-    fn a_message_can_be_written_from_the_draft() {
+    fn a_drafted_message_fills_the_box() {
         let mut model = on_branch("eng-412");
         let thread_id = model.selected_thread().unwrap();
+        assert_eq!(model.generate_commit_message(), GitClick::Draft(thread_id));
+        assert!(model.commit_drafting());
         assert_eq!(
-            model.click_git(GitChoice::CommitWithMessage),
-            GitClick::Draft(thread_id)
-        );
-        assert_eq!(model.commit_editor().unwrap().draft, None, "drafting");
-        model.commit_drafted(thread_id, "Add x", "Because.");
-        assert_eq!(
-            model.commit_editor().unwrap().draft.as_deref(),
-            Some("Add x\n\nBecause.")
-        );
-        assert_eq!(model.submit_commit_message("  "), GitClick::Nothing);
-        assert!(
-            model.commit_editor().is_some(),
-            "an empty message is not sent"
+            model.generate_commit_message(),
+            GitClick::Nothing,
+            "one on its way"
         );
         assert_eq!(
-            sent(model.submit_commit_message("Add y\n")),
-            WireCommand::RunGitAction {
-                thread_id,
-                action: WireGitAction::Commit,
-                message: Some("Add y".into()),
-                new_branch: false,
-            }
+            model.commit_drafted(thread_id, "Add x", "Because."),
+            Some("Add x\n\nBecause.".into())
         );
-        assert_eq!(model.commit_editor(), None);
+        assert!(!model.commit_drafting());
+        assert_eq!(
+            model.commit_drafted(thread_id, "Again", ""),
+            None,
+            "not asked for"
+        );
 
-        model.click_git(GitChoice::CommitWithMessage);
+        model.generate_commit_message();
         model.commit_draft_failed(thread_id, "claude is not signed in");
-        let editor = model.commit_editor().unwrap();
-        assert_eq!(editor.draft.as_deref(), Some(""));
-        assert_eq!(editor.problem.as_deref(), Some("claude is not signed in"));
+        assert!(!model.commit_drafting());
+        assert_eq!(
+            model.commit_draft_problem(),
+            Some("claude is not signed in")
+        );
+        assert_eq!(model.generate_commit_message(), GitClick::Draft(thread_id));
+        assert_eq!(model.commit_draft_problem(), None, "asked again");
     }
 }

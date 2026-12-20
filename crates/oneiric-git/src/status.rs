@@ -15,7 +15,7 @@ use std::fs;
 use std::io::Read as _;
 use std::path::Path;
 
-use crate::{Git, GitError};
+use crate::{Commit, Git, GitError};
 
 /// The most files a status lists; the rest are only counted
 /// ([`RepoStatus::omitted`]), so a folder of untracked output nobody
@@ -50,6 +50,8 @@ pub struct RepoStatus {
     pub default_branch: Option<String>,
     /// Whether it has a remote a branch can be pushed to (ADR 0017).
     pub has_remote: bool,
+    /// The commit checked out; `None` before the first commit.
+    pub last_commit: Option<Commit>,
 }
 
 /// The branch a branch tracks, and how far apart they are.
@@ -158,6 +160,9 @@ impl Git {
         }
         status.default_branch = self.default_branch(dir);
         status.has_remote = self.default_remote(dir)?.is_some();
+        if !parsed.initial {
+            status.last_commit = Some(self.head_commit(dir)?);
+        }
         Ok(Status::Repository(status))
     }
 
@@ -405,6 +410,9 @@ mod tests {
         assert_eq!(status.branch.as_deref(), Some("main"));
         assert_eq!(status.upstream, None);
         assert!(status.files.is_empty());
+        let last = status.last_commit.unwrap();
+        assert_eq!(last.subject, "first");
+        assert!(last.sha.len() >= 7, "abbreviated: {}", last.sha);
     }
 
     #[test]
@@ -581,6 +589,7 @@ mod tests {
         let status = repo_status(dir.path());
         assert_eq!(status.branch.as_deref(), Some("main"));
         assert_eq!(file(&status, "a.txt").kind, ChangeKind::Untracked);
+        assert_eq!(status.last_commit, None);
     }
 
     #[test]
