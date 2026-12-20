@@ -526,7 +526,8 @@ impl Connection {
                 request_id,
                 command,
             }) => {
-                let reply = match self.engine.execute(wire::command(command)).await {
+                let command = wire::command(command, &self.settings.borrow());
+                let reply = match self.engine.execute(command).await {
                     Ok(events) => ServerMessage::Accepted {
                         request_id,
                         created_thread: wire::created_thread(&events),

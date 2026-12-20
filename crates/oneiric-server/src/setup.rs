@@ -1,6 +1,7 @@
 //! A new worktree's setup script (ADR 0021): the user's `git.setupScript`
-//! setting, read when the worktree has been made and its
-//! `.worktreeinclude` files copied in, run there by the platform's shell
+//! setting, read when the thread is made (and again when the user retries
+//! it), run once the worktree has been made and its `.worktreeinclude`
+//! files copied in, there, by the platform's shell
 //! through `oneiric-process` ([`Script`]), in a process tree, for at most
 //! [`SETUP_LIMIT`], with the end of what it prints kept for the thread.
 //!
@@ -18,7 +19,6 @@ use oneiric_core::{Command, SetupFailure, ThreadId};
 use oneiric_engine::EffectContext;
 use oneiric_process::{Script, ScriptEnd};
 use oneiric_settings::Loaded;
-use tokio::sync::watch;
 
 /// The longest a setup script runs before it is stopped.
 pub(crate) const SETUP_LIMIT: Duration = Duration::from_secs(15 * 60);
@@ -70,10 +70,9 @@ impl Cancels {
     }
 }
 
-/// The setup script the settings give now, if any (blank is none).
-pub(crate) fn script(settings: &watch::Receiver<Loaded>) -> Option<String> {
-    settings
-        .borrow()
+/// The setup script `loaded` gives, if any (blank is none).
+pub(crate) fn script(loaded: &Loaded) -> Option<String> {
+    loaded
         .settings
         .git
         .setup_script
@@ -84,7 +83,7 @@ pub(crate) fn script(settings: &watch::Receiver<Loaded>) -> Option<String> {
 }
 
 /// Run `script` in thread `thread_id`'s worktree at `path` (of the
-/// project at `root`), having reported it started, and return the
+/// project at `root`), its start already recorded, and return the
 /// command that ends it; `None` if the thread was deleted meanwhile
 /// (`cancelled`), so there is nothing to report to.
 pub(crate) async fn run(
@@ -95,15 +94,6 @@ pub(crate) async fn run(
     cancelled: Arc<AtomicBool>,
     ctx: &EffectContext,
 ) -> Option<Command> {
-    let started = Command::StartWorktreeSetup {
-        thread_id,
-        path: path.to_string_lossy().into_owned(),
-        script: script.clone(),
-    };
-    if let Err(err) = ctx.report(started).await {
-        tracing::warn!(%thread_id, %err, "could not record a setup script starting");
-        return None;
-    }
     let flag = Arc::clone(&cancelled);
     let running = tokio::task::spawn_blocking(move || {
         Script::new(script, path)

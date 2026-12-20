@@ -99,15 +99,25 @@ impl WorkspaceModel {
     /// [`Self::fixture_with_projects`] with thread 4 selected, working in
     /// a worktree of its own whose state is `status`, for the gallery.
     pub fn fixture_with_worktree(status: WireWorktreeStatus) -> Self {
-        Self::fixture_with_setup(status, None)
+        Self::fixture_with_setup(status, None, &[])
     }
 
-    /// [`Self::fixture_with_worktree`], its setup script having failed
-    /// for `setup_failure` if given, for the gallery.
+    /// [`Self::fixture_with_worktree`], its setup listing `setup`'s steps
+    /// and `queued` waiting for it (paused once its script failed), for
+    /// the gallery.
     pub fn fixture_with_setup(
         status: WireWorktreeStatus,
-        setup_failure: Option<oneiric_protocol::WireSetupFailure>,
+        setup: Option<oneiric_protocol::WireWorktreeSetup>,
+        queued: &[&str],
     ) -> Self {
+        let queue_paused = setup.as_ref().is_some_and(|setup| setup.can_skip);
+        let setup_failure = setup.as_ref().and_then(|setup| {
+            setup
+                .steps
+                .iter()
+                .filter(|_| setup.can_skip)
+                .find_map(|step| step.failure.clone())
+        });
         let mut model = Self::fixture_with_projects();
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(4),
@@ -116,8 +126,15 @@ impl WorkspaceModel {
             created_at_ms: minutes_ago(0),
             archived_at_ms: None,
             status: Default::default(),
-            queue: Vec::new(),
-            queue_paused: false,
+            queue: (1..)
+                .zip(queued)
+                .map(|(message_id, text)| WireQueuedMessage {
+                    message_id,
+                    text: (*text).to_owned(),
+                    sending: false,
+                })
+                .collect(),
+            queue_paused,
             retry_turns: Vec::new(),
             approvals: Vec::new(),
             auto_resume: None,
@@ -126,6 +143,7 @@ impl WorkspaceModel {
                 branch: "oneiric/thread-4".into(),
                 status,
                 setup_failure,
+                setup,
             })),
             git: None,
         });

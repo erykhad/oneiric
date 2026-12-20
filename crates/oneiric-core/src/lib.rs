@@ -42,6 +42,7 @@ mod state;
 mod tasks;
 mod transcript;
 mod turn;
+mod worktree;
 
 pub use approval::{
     AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, ApprovalRequest, PendingApproval,
@@ -64,3 +65,4 @@ pub use transcript::{
     TurnTranscript, fold_turns, turn_of,
 };
 pub use turn::{CurrentTurn, QueuedMessage, ThreadStatus, TurnOutcome, TurnUsage, WorkingFolder};
+pub use worktree::{SetupStep, SetupStepKind, SetupStepState, WorktreeStart};

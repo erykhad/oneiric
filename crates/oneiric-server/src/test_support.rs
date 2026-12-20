@@ -294,7 +294,6 @@ impl TestDaemon {
             crate::DaemonExecutor::new(
                 None,
                 daemon.worktrees.path().to_owned(),
-                daemon.settings.subscribe(),
                 daemon.drafter.clone(),
             ),
         );
@@ -429,7 +428,6 @@ impl TestDaemon {
             crate::DaemonExecutor::new(
                 self.executor.clone(),
                 self.worktrees.path().to_owned(),
-                self.settings.subscribe(),
                 self.drafter.clone(),
             ),
         );

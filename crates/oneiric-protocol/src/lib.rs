@@ -458,6 +458,19 @@ pub enum WireCommand {
         title: String,
         project_id: ProjectId,
     },
+    /// Retry the step of setting up the thread's worktree that failed
+    /// (its `setup.can_retry`): making it, copying files into it, or its
+    /// setup script, as the settings give it now. Accepted with no change
+    /// when nothing failed.
+    RetryWorktreeSetup {
+        thread_id: ThreadId,
+    },
+    /// Go on without the thread's failed setup script (its
+    /// `setup.can_skip`): the warning clears and the first queued message
+    /// is sent. Accepted with no change when no script failed.
+    SkipWorktreeSetup {
+        thread_id: ThreadId,
+    },
     RenameThread {
         thread_id: ThreadId,
         title: String,
@@ -822,6 +835,58 @@ pub struct WireWorktree {
     /// left out if it did not. The thread can still run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_failure: Option<WireSetupFailure>,
+    /// Its setup as steps, to show above the thread's composer while it
+    /// is made and set up, or a step failed; left out once it is ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<WireWorktreeSetup>,
+}
+
+/// A new worktree's setup, step by step, and what the user can do about
+/// a step that failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireWorktreeSetup {
+    /// In order. The script's step is there only when there is a script.
+    pub steps: Vec<WireSetupStep>,
+    /// The setup script's command line, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    /// A step failed: `retry_worktree_setup` starts again from it.
+    pub can_retry: bool,
+    /// The setup script failed: `skip_worktree_setup` goes on without it.
+    pub can_skip: bool,
+}
+
+/// One step of setting up a new worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireSetupStep {
+    pub step: WireSetupStepKind,
+    pub state: WireSetupStepState,
+    /// Why it failed, and for the script the end of what it printed;
+    /// only when it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<WireSetupFailure>,
+}
+
+/// Which step of setting up a new worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireSetupStepKind {
+    /// `git worktree add`.
+    CreateWorktree,
+    /// Copying in the untracked files `.worktreeinclude` names.
+    CopyFiles,
+    /// Running the user's setup script (`git.setupScript`).
+    RunScript,
+}
+
+/// How a step of setting up a new worktree stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireSetupStepState {
+    Pending,
+    Running,
+    Done,
+    Failed,
 }
 
 /// Why a worktree's setup script failed (the `git.setupScript` setting).

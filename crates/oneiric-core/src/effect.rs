@@ -5,7 +5,7 @@
 
 use crate::{
     ApprovalDecision, Command, GitAction, PermissionMode, ProjectRoot, ThreadId, TurnPoint,
-    WorkingFolder,
+    WorkingFolder, WorktreeStart,
 };
 
 /// A side effect a decision asks for, committed with its events so it
@@ -79,16 +79,20 @@ pub enum Effect {
     /// Make a git worktree of the repository at `repo` for the thread, on
     /// a new branch `branch` from the repository's current commit, and
     /// copy into it the files its `.worktreeinclude` names. The executor
-    /// chooses where it goes (outside the repository) and reports it with
+    /// chooses where it goes (outside the repository), reports it made
+    /// with [`Command::StartWorktreeCopy`] and ready with
     /// [`Command::RecordWorktree`], or why it could not with
-    /// [`Command::FailWorktree`] (ADR 0014). When the user's settings give
-    /// a setup script, it reports [`Command::StartWorktreeSetup`] instead
-    /// of `RecordWorktree`, runs the script there, and reports
-    /// [`Command::EndWorktreeSetup`] (ADR 0021).
+    /// [`Command::FailWorktree`] (ADR 0014). With a `setup_script`, it
+    /// reports [`Command::StartWorktreeSetup`] instead of
+    /// `RecordWorktree`, runs the script there, and reports
+    /// [`Command::EndWorktreeSetup`] (ADR 0021). A retry `start`s at the
+    /// step that failed, reporting from there on.
     CreateWorktree {
         thread_id: ThreadId,
         repo: ProjectRoot,
         branch: String,
+        setup_script: Option<String>,
+        start: WorktreeStart,
     },
     /// Remove the deleted thread's worktree of the repository at `repo`,
     /// uncommitted changes and all, and its branch `branch`: at `path`,

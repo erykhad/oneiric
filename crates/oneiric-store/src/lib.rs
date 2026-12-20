@@ -63,8 +63,11 @@ pub use file::{footprint, remove, restore, snapshot};
 /// `git_action_ended` events and the `run_git_action` effect, which a
 /// build at 14 cannot read. 16 added turn snapshots: the `snapshot_turn`
 /// and `drop_snapshots` effects, which a build at 15 cannot read. 17 added a
-/// worktree's setup script: the `worktree_setup_started` and
-/// `worktree_setup_ended` events, which a build at 16 cannot read.
+/// worktree's setup script and its steps: the `worktree_setup_started`,
+/// `worktree_setup_ended`, `worktree_copy_started`, `worktree_retried` and
+/// `worktree_setup_skipped` events, `worktree_requested`'s and
+/// `create_worktree`'s optional `setup_script`, and `create_worktree`'s
+/// optional `start`, which a build at 16 cannot read (or would ignore).
 pub const SCHEMA_VERSION: u32 = 17;
 
 #[cfg(feature = "test-support")]

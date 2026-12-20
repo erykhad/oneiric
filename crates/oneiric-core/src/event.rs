@@ -178,10 +178,30 @@ pub enum Event {
     },
     /// The thread asked for a git worktree of its project, on a new
     /// branch `branch`, to run in (ADR 0014). It is committed with the
-    /// thread's [`Event::ThreadCreated`].
+    /// thread's [`Event::ThreadCreated`]. `setup_script` is the setup
+    /// script the settings gave then, to run once it is made (ADR 0021).
     WorktreeRequested {
         thread_id: ThreadId,
         branch: String,
+        setup_script: Option<String>,
+    },
+    /// `git worktree add` made the thread's worktree at `path`; the files
+    /// its `.worktreeinclude` names are being copied in (ADR 0021).
+    WorktreeCopyStarted {
+        thread_id: ThreadId,
+        path: String,
+    },
+    /// The user retried the step of setting up the thread's worktree that
+    /// failed (ADR 0021): making it, copying files into it, or its setup
+    /// script, now `setup_script` as the settings give it.
+    WorktreeRetried {
+        thread_id: ThreadId,
+        setup_script: Option<String>,
+    },
+    /// The user went on without the thread's failed setup script (ADR
+    /// 0021): its failure is cleared and its queue resumes.
+    WorktreeSetupSkipped {
+        thread_id: ThreadId,
     },
     /// The thread's worktree is ready, at `path`.
     WorktreeCreated {
@@ -189,8 +209,7 @@ pub enum Event {
         path: String,
     },
     /// The thread's worktree was made at `path`, and the user's setup
-    /// script, `script` as the settings gave it then, runs in it (ADR
-    /// 0018). Committed instead of [`Event::WorktreeCreated`] when there
+    /// script `script` runs in it (ADR 0021). Committed instead of [`Event::WorktreeCreated`] when there
     /// is a script; messages wait until it ends.
     WorktreeSetupStarted {
         thread_id: ThreadId,
@@ -282,6 +301,9 @@ impl Event {
             | Self::TranscriptRecorded { thread_id, .. }
             | Self::WorktreeRequested { thread_id, .. }
             | Self::WorktreeCreated { thread_id, .. }
+            | Self::WorktreeCopyStarted { thread_id, .. }
+            | Self::WorktreeRetried { thread_id, .. }
+            | Self::WorktreeSetupSkipped { thread_id }
             | Self::WorktreeSetupStarted { thread_id, .. }
             | Self::WorktreeSetupEnded { thread_id, .. }
             | Self::WorktreeFailed { thread_id, .. }

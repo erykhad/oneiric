@@ -67,6 +67,7 @@ pub mod settings;
 use crate::view_model::auto_resume::{
     self, AUTO_RESUME_HEADING, AUTO_RESUME_LABEL, AutoResumeChoice, AutoResumeOption,
 };
+mod setup;
 mod subagents;
 use gpui::{
     Action, Anchor, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
@@ -2062,6 +2063,12 @@ impl WorkspaceView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        // A new worktree's setup, over the composer, while it lists steps.
+        let setup = match kind {
+            ComposerKind::Message => self.model.setup_steps(),
+            ComposerKind::Draft => None,
+        }
+        .map(|steps| setup::setup_steps(steps, cx));
         let colors = cx.colors();
         let (input, input_tag, send_tag) = match kind {
             ComposerKind::Draft => (
@@ -2194,16 +2201,6 @@ impl WorkspaceView {
                             .id(selector::WORKTREE_HINT)
                             .min_w_0()
                             .truncate()
-                            .when(hint.failed, |label| {
-                                label.text_color(
-                                    colors.color(Color::Tone(crate::view_model::Tone::Error)),
-                                )
-                            })
-                            .when(hint.warning, |label| {
-                                label.text_color(
-                                    colors.color(Color::Tone(crate::view_model::Tone::Warning)),
-                                )
-                            })
                             .child(hint.text.clone())
                             .tooltip(move |window, cx| {
                                 Tooltip::new(tooltip.clone()).build(window, cx)
@@ -2218,6 +2215,9 @@ impl WorkspaceView {
         div()
             .flex()
             .flex_col()
+            .when_some(setup, |composer, steps| {
+                composer.child(div().pb_2().child(steps))
+            })
             .child(
                 div()
                     .rounded(Radius::Surface.px())

@@ -122,7 +122,13 @@
   `.worktreeinclude` files are copied in, through the platform's shell,
   before the thread's first turn (ADR 0021). A worktree is then being set
   up; a script that fails leaves it ready with a warning, the setup
-  failure, until the thread's next turn.
+  failure, until the thread's next turn, a retry or "Continue without
+  setup".
+- **Setup steps**: a new worktree's setup as the daemon lists it over the
+  thread's composer: making it, copying its `.worktreeinclude` files in,
+  and the setup script if there is one, each pending, running, done or
+  failed (ADR 0021). A failed step can be retried
+  (`retry_worktree_setup`), which runs it again from there.
 - **Commit message draft**: a subject and body a small model writes,
   through the user's own `claude`, for everything a thread has changed in
   its working folder (`draft_commit_message`, ADR 0016). A query: it

@@ -165,6 +165,15 @@ impl Git {
     /// `path`'s parent folders are made as needed; `path` itself must not
     /// exist, and `branch` must be new, or git refuses.
     pub fn add_worktree(&self, repo: &Path, path: &Path, branch: &str) -> Result<(), GitError> {
+        self.make_worktree(repo, path, branch)?;
+        self.copy_included(repo, path)?;
+        Ok(())
+    }
+
+    /// [`Git::add_worktree`] without the copies: only `git worktree add`,
+    /// for a caller that copies the files [`WORKTREE_INCLUDE`] names as a
+    /// step of its own ([`Git::copy_included`]).
+    pub fn make_worktree(&self, repo: &Path, path: &Path, branch: &str) -> Result<(), GitError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|source| GitError::Copy {
                 path: parent.to_owned(),
@@ -182,7 +191,6 @@ impl Git {
                 OsStr::new("HEAD"),
             ],
         )?;
-        self.copy_included(repo, path)?;
         Ok(())
     }
 

@@ -40,9 +40,14 @@ pub struct Worktree {
     /// The branch it was made on.
     pub branch: String,
     pub state: WorktreeState,
-    /// Why its setup script failed, until the thread's next turn starts
-    /// (ADR 0021): the thread may run, with this warning.
+    /// Why its setup script failed, until the thread's next turn starts,
+    /// the user goes on without it or retries it (ADR 0021): the thread
+    /// may run, with this warning.
     pub setup_failure: Option<SetupFailure>,
+    /// The setup script that runs once it is made, as the settings gave
+    /// it when the thread was made or the user last retried; `None` for
+    /// none.
+    pub setup_script: Option<String>,
 }
 
 /// Why a worktree's setup script failed, and what it printed.
@@ -59,13 +64,20 @@ pub struct SetupFailure {
 pub enum WorktreeState {
     /// Being made; messages wait in the thread's queue.
     Creating,
+    /// Made at this absolute path, where the files `.worktreeinclude`
+    /// names are being copied in; messages still wait.
+    Copying { path: String },
     /// Made at this absolute path, where the user's setup script runs
     /// now (ADR 0021); messages still wait.
     SettingUp { path: String, script: String },
     /// Ready at this absolute path, where the thread's provider runs.
     Ready { path: String },
-    /// It could not be made, for this reason.
-    Failed { message: String },
+    /// It could not be made, for this reason: `git worktree add` failed
+    /// (no `path`), or copying files into it at `path` did.
+    Failed {
+        message: String,
+        path: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,12 +250,17 @@ impl State {
                     project.new_threads_in_worktree = false;
                 }
             }
-            Event::WorktreeRequested { thread_id, branch } => {
+            Event::WorktreeRequested {
+                thread_id,
+                branch,
+                setup_script,
+            } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.worktree = Some(Worktree {
                         branch: branch.clone(),
                         state: WorktreeState::Creating,
                         setup_failure: None,
+                        setup_script: setup_script.clone(),
                     });
                     if let Some(project) =
                         thread.project_id.and_then(|id| self.projects.get_mut(&id))
@@ -255,6 +272,49 @@ impl State {
             Event::WorktreeCreated { thread_id, path } => {
                 if let Some(worktree) = self.worktree_mut(*thread_id) {
                     worktree.state = WorktreeState::Ready { path: path.clone() };
+                }
+            }
+            Event::WorktreeCopyStarted { thread_id, path } => {
+                if let Some(worktree) = self.worktree_mut(*thread_id) {
+                    worktree.state = WorktreeState::Copying { path: path.clone() };
+                }
+            }
+            Event::WorktreeRetried {
+                thread_id,
+                setup_script,
+            } => {
+                if let Some(thread) = self.threads.get_mut(thread_id)
+                    && let Some(worktree) = thread.worktree.as_mut()
+                {
+                    worktree.setup_script.clone_from(setup_script);
+                    worktree.state = match (&worktree.state, setup_script) {
+                        (WorktreeState::Failed { path: None, .. }, _) => WorktreeState::Creating,
+                        (
+                            WorktreeState::Failed {
+                                path: Some(path), ..
+                            },
+                            _,
+                        ) => WorktreeState::Copying { path: path.clone() },
+                        // The queue its failure paused goes once it
+                        // succeeds: retrying is going on.
+                        (WorktreeState::Ready { path }, Some(script)) => {
+                            worktree.setup_failure = None;
+                            thread.queue_paused = false;
+                            WorktreeState::SettingUp {
+                                path: path.clone(),
+                                script: script.clone(),
+                            }
+                        }
+                        (state, _) => state.clone(),
+                    };
+                }
+            }
+            Event::WorktreeSetupSkipped { thread_id } => {
+                if let Some(thread) = self.threads.get_mut(thread_id)
+                    && let Some(worktree) = thread.worktree.as_mut()
+                {
+                    worktree.setup_failure = None;
+                    thread.queue_paused = false;
                 }
             }
             Event::WorktreeSetupStarted {
@@ -285,8 +345,13 @@ impl State {
             }
             Event::WorktreeFailed { thread_id, message } => {
                 if let Some(worktree) = self.worktree_mut(*thread_id) {
+                    let path = match &worktree.state {
+                        WorktreeState::Copying { path } => Some(path.clone()),
+                        _ => None,
+                    };
                     worktree.state = WorktreeState::Failed {
                         message: message.clone(),
+                        path,
                     };
                 }
             }

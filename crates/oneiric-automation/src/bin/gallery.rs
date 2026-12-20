@@ -65,7 +65,8 @@ use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
 use oneiric_protocol::usage::WireUsageStatus;
 use oneiric_protocol::{
-    ProjectId, ThreadId, WireProject, WireThread, WireThreadStatus, WireWorktreeStatus,
+    ProjectId, ThreadId, WireProject, WireSetupFailure, WireSetupStep, WireSetupStepKind,
+    WireSetupStepState, WireThread, WireThreadStatus, WireWorktreeSetup, WireWorktreeStatus,
 };
 use oneiric_ui::clock::unix_now_ms;
 use oneiric_ui::view_model::settings::{
@@ -81,7 +82,7 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           sidebar-collapsed, \
                           thread-selected, thread-running, thread-needs-approval, thread-queued, \
                           thread-queue-sending, thread-queue-paused, sidebar-archived-finishing, project-renaming, \
-                          thread-renaming, \
+                          thread-renaming, thread-setup-progress, thread-setup-failed-retry, \
                           sidebar-archived, delete-project, delete-thread, command-palette, \
                           composer-in-project, composer-typed, \
                           composer-rejected, composer-not-sent, \
@@ -505,6 +506,35 @@ fn providers_fixture(component: &str) -> Option<SettingsModel> {
 }
 
 /// A model and the text already typed into the composer.
+/// A worktree's setup as the daemon lists it: `steps`, the failed one
+/// with `failure` (its message and output); the script `pnpm install`.
+fn setup_steps(
+    steps: &[(WireSetupStepKind, WireSetupStepState)],
+    failure: Option<(&str, &str)>,
+) -> WireWorktreeSetup {
+    let failed = |state| state == WireSetupStepState::Failed;
+    WireWorktreeSetup {
+        steps: steps
+            .iter()
+            .map(|&(step, state)| WireSetupStep {
+                step,
+                state,
+                failure: failure.filter(|_| failed(state)).map(|(message, output)| {
+                    WireSetupFailure {
+                        message: message.into(),
+                        output: output.into(),
+                    }
+                }),
+            })
+            .collect(),
+        script: Some("pnpm install".into()),
+        can_retry: steps.iter().any(|&(_, state)| failed(state)),
+        can_skip: steps
+            .iter()
+            .any(|&(step, state)| step == WireSetupStepKind::RunScript && failed(state)),
+    }
+}
+
 fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
     let disconnected = || {
         let mut model = WorkspaceModel::default();
@@ -552,30 +582,88 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
             "",
         )),
         "thread-worktree-failed" => Some((
-            WorkspaceModel::fixture_with_worktree(WireWorktreeStatus::Failed {
-                message: "fatal: not a git repository (or any of the parent directories): .git"
-                    .into(),
-            }),
+            WorkspaceModel::fixture_with_setup(
+                WireWorktreeStatus::Failed {
+                    message: "fatal: not a git repository (or any of the parent directories): .git"
+                        .into(),
+                },
+                Some(setup_steps(
+                    &[
+                        (
+                            WireSetupStepKind::CreateWorktree,
+                            WireSetupStepState::Failed,
+                        ),
+                        (WireSetupStepKind::CopyFiles, WireSetupStepState::Pending),
+                        (WireSetupStepKind::RunScript, WireSetupStepState::Pending),
+                    ],
+                    Some((
+                        "fatal: not a git repository (or any of the parent directories): .git",
+                        "",
+                    )),
+                )),
+                &[],
+            ),
+            "",
+        )),
+        "thread-setup-progress" => Some((
+            WorkspaceModel::fixture_with_setup(
+                WireWorktreeStatus::Creating,
+                Some(setup_steps(
+                    &[
+                        (WireSetupStepKind::CreateWorktree, WireSetupStepState::Done),
+                        (WireSetupStepKind::CopyFiles, WireSetupStepState::Running),
+                        (WireSetupStepKind::RunScript, WireSetupStepState::Pending),
+                    ],
+                    None,
+                )),
+                &["Add a sidebar row for archived threads"],
+            ),
             "",
         )),
         "thread-setting-up" => Some((
-            WorkspaceModel::fixture_with_worktree(WireWorktreeStatus::SettingUp {
-                path: "C:\\Users\\you\\AppData\\Local\\Oneiric\\worktrees\\oneiric\\thread-4"
-                    .into(),
-                script: "pnpm install".into(),
-            }),
+            WorkspaceModel::fixture_with_setup(
+                WireWorktreeStatus::SettingUp {
+                    path: "C:\\Users\\you\\AppData\\Local\\Oneiric\\worktrees\\oneiric\\thread-4"
+                        .into(),
+                    script: "pnpm install".into(),
+                },
+                Some(setup_steps(
+                    &[
+                        (WireSetupStepKind::CreateWorktree, WireSetupStepState::Done),
+                        (WireSetupStepKind::CopyFiles, WireSetupStepState::Done),
+                        (WireSetupStepKind::RunScript, WireSetupStepState::Running),
+                    ],
+                    None,
+                )),
+                &[],
+            ),
             "",
         )),
-        "thread-setup-failed" => Some((
+        "thread-setup-failed" | "thread-setup-failed-retry" => Some((
             WorkspaceModel::fixture_with_setup(
                 WireWorktreeStatus::Ready {
                     path: "C:\\Users\\you\\AppData\\Local\\Oneiric\\worktrees\\oneiric\\thread-4"
                         .into(),
                 },
-                Some(oneiric_protocol::WireSetupFailure {
-                    message: "The setup script exited with code 1.".into(),
-                    output: "ERR_PNPM_NO_LOCKFILE  Cannot install with \"frozen-lockfile\"".into(),
-                }),
+                Some(setup_steps(
+                    &[
+                        (WireSetupStepKind::CreateWorktree, WireSetupStepState::Done),
+                        (WireSetupStepKind::CopyFiles, WireSetupStepState::Done),
+                        (WireSetupStepKind::RunScript, WireSetupStepState::Failed),
+                    ],
+                    Some((
+                        "The setup script exited with code 1.",
+                        "Lockfile is up to date, resolution step is skipped\n\
+                         Progress: resolved 1, reused 0, downloaded 0, added 0\n\
+                         ERR_PNPM_NO_LOCKFILE  Cannot install with \"frozen-lockfile\" \
+                         because pnpm-lock.yaml is absent",
+                    )),
+                )),
+                if component == "thread-setup-failed-retry" {
+                    &["Add a sidebar row for archived threads"]
+                } else {
+                    &[]
+                },
             ),
             "",
         )),

@@ -16,6 +16,7 @@
 use oneiric_core::{
     AlwaysAllow, ApprovalRequest, Effect, Event, PermissionMode, ProjectId, ProjectRoot,
     SetupFailure, ThreadId, Timestamp, TurnOutcome, TurnPoint, TurnUsage, WorkingFolder,
+    WorktreeStart,
 };
 use serde::{Deserialize, Serialize};
 
@@ -190,6 +191,24 @@ enum Stored {
     WorktreeRequested {
         thread_id: u64,
         branch: String,
+        /// Schema 17: the setup script to run once it is made.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setup_script: Option<String>,
+    },
+    /// Schema 17.
+    WorktreeCopyStarted {
+        thread_id: u64,
+        path: String,
+    },
+    /// Schema 17.
+    WorktreeRetried {
+        thread_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setup_script: Option<String>,
+    },
+    /// Schema 17.
+    WorktreeSetupSkipped {
+        thread_id: u64,
     },
     WorktreeCreated {
         thread_id: u64,
@@ -199,13 +218,13 @@ enum Stored {
         thread_id: u64,
         message: String,
     },
-    /// Schema 16.
+    /// Schema 17.
     WorktreeSetupStarted {
         thread_id: u64,
         path: String,
         script: String,
     },
-    /// Schema 16.
+    /// Schema 17.
     WorktreeSetupEnded {
         thread_id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -243,6 +262,14 @@ enum Stored {
         /// Milliseconds since the Unix epoch.
         ended_at: u64,
     },
+}
+
+/// The step a retried `create_worktree` starts at (schema 17).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+enum StoredWorktreeStart {
+    Copy { path: String },
+    Script { path: String },
 }
 
 /// Why a setup script failed, as stored in `worktree_setup_ended`.
@@ -529,9 +556,28 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             turn: *turn,
             item: item.into(),
         },
-        Event::WorktreeRequested { thread_id, branch } => Stored::WorktreeRequested {
+        Event::WorktreeRequested {
+            thread_id,
+            branch,
+            setup_script,
+        } => Stored::WorktreeRequested {
             thread_id: thread_id.get(),
             branch: branch.clone(),
+            setup_script: setup_script.clone(),
+        },
+        Event::WorktreeCopyStarted { thread_id, path } => Stored::WorktreeCopyStarted {
+            thread_id: thread_id.get(),
+            path: path.clone(),
+        },
+        Event::WorktreeRetried {
+            thread_id,
+            setup_script,
+        } => Stored::WorktreeRetried {
+            thread_id: thread_id.get(),
+            setup_script: setup_script.clone(),
+        },
+        Event::WorktreeSetupSkipped { thread_id } => Stored::WorktreeSetupSkipped {
+            thread_id: thread_id.get(),
         },
         Event::WorktreeCreated { thread_id, path } => Stored::WorktreeCreated {
             thread_id: thread_id.get(),
@@ -811,9 +857,28 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             turn,
             item: item.into(),
         },
-        Stored::WorktreeRequested { thread_id, branch } => Event::WorktreeRequested {
+        Stored::WorktreeRequested {
+            thread_id,
+            branch,
+            setup_script,
+        } => Event::WorktreeRequested {
             thread_id: ThreadId::new(thread_id),
             branch,
+            setup_script,
+        },
+        Stored::WorktreeCopyStarted { thread_id, path } => Event::WorktreeCopyStarted {
+            thread_id: ThreadId::new(thread_id),
+            path,
+        },
+        Stored::WorktreeRetried {
+            thread_id,
+            setup_script,
+        } => Event::WorktreeRetried {
+            thread_id: ThreadId::new(thread_id),
+            setup_script,
+        },
+        Stored::WorktreeSetupSkipped { thread_id } => Event::WorktreeSetupSkipped {
+            thread_id: ThreadId::new(thread_id),
         },
         Stored::WorktreeCreated { thread_id, path } => Event::WorktreeCreated {
             thread_id: ThreadId::new(thread_id),
@@ -947,6 +1012,12 @@ enum StoredEffect {
         thread_id: u64,
         repo: String,
         branch: String,
+        /// Schema 17: the setup script to run once it is made.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setup_script: Option<String>,
+        /// Schema 17: the step a retry starts at; absent from the start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<StoredWorktreeStart>,
     },
     /// Schema 14.
     RemoveWorktree {
@@ -1059,10 +1130,22 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             thread_id,
             repo,
             branch,
+            setup_script,
+            start,
         } => StoredEffect::CreateWorktree {
             thread_id: thread_id.get(),
             repo: repo.as_str().to_owned(),
             branch: branch.clone(),
+            setup_script: setup_script.clone(),
+            start: match start {
+                WorktreeStart::Add => None,
+                WorktreeStart::Copy { path } => {
+                    Some(StoredWorktreeStart::Copy { path: path.clone() })
+                }
+                WorktreeStart::Script { path } => {
+                    Some(StoredWorktreeStart::Script { path: path.clone() })
+                }
+            },
         },
         Effect::RemoveWorktree {
             thread_id,
@@ -1177,10 +1260,18 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             thread_id,
             repo,
             branch,
+            setup_script,
+            start,
         } => Effect::CreateWorktree {
             thread_id: ThreadId::new(thread_id),
             repo: ProjectRoot::from_stored(repo),
             branch,
+            setup_script,
+            start: match start {
+                None => WorktreeStart::Add,
+                Some(StoredWorktreeStart::Copy { path }) => WorktreeStart::Copy { path },
+                Some(StoredWorktreeStart::Script { path }) => WorktreeStart::Script { path },
+            },
         },
         StoredEffect::RemoveWorktree {
             thread_id,
@@ -1892,8 +1983,44 @@ mod tests {
                 Event::WorktreeRequested {
                     thread_id: ThreadId::new(3),
                     branch: "oneiric/thread-3".into(),
+                    setup_script: None,
                 },
                 r#"{"type":"worktree_requested","thread_id":3,"branch":"oneiric/thread-3"}"#,
+            ),
+            (
+                Event::WorktreeRequested {
+                    thread_id: ThreadId::new(3),
+                    branch: "oneiric/thread-3".into(),
+                    setup_script: Some("pnpm i".into()),
+                },
+                r#"{"type":"worktree_requested","thread_id":3,"branch":"oneiric/thread-3","setup_script":"pnpm i"}"#,
+            ),
+            (
+                Event::WorktreeCopyStarted {
+                    thread_id: ThreadId::new(3),
+                    path: "C:\\wt\\app\\thread-3".into(),
+                },
+                r#"{"type":"worktree_copy_started","thread_id":3,"path":"C:\\wt\\app\\thread-3"}"#,
+            ),
+            (
+                Event::WorktreeRetried {
+                    thread_id: ThreadId::new(3),
+                    setup_script: Some("pnpm i".into()),
+                },
+                r#"{"type":"worktree_retried","thread_id":3,"setup_script":"pnpm i"}"#,
+            ),
+            (
+                Event::WorktreeRetried {
+                    thread_id: ThreadId::new(3),
+                    setup_script: None,
+                },
+                r#"{"type":"worktree_retried","thread_id":3}"#,
+            ),
+            (
+                Event::WorktreeSetupSkipped {
+                    thread_id: ThreadId::new(3),
+                },
+                r#"{"type":"worktree_setup_skipped","thread_id":3}"#,
             ),
             (
                 Event::WorktreeCreated {
@@ -2084,6 +2211,9 @@ mod tests {
                 | Event::QueuedMessageSent { .. }
                 | Event::TranscriptRecorded { .. }
                 | Event::WorktreeRequested { .. }
+                | Event::WorktreeCopyStarted { .. }
+                | Event::WorktreeRetried { .. }
+                | Event::WorktreeSetupSkipped { .. }
                 | Event::WorktreeCreated { .. }
                 | Event::WorktreeSetupStarted { .. }
                 | Event::WorktreeSetupEnded { .. }
@@ -2094,7 +2224,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 73);
+        assert_eq!(pinned().len(), 78);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as
@@ -2306,8 +2436,34 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     repo: ProjectRoot::from_stored("C:\\work\\app".into()),
                     branch: "oneiric/thread-3".into(),
+                    setup_script: None,
+                    start: WorktreeStart::Add,
                 },
                 r#"{"type":"create_worktree","thread_id":3,"repo":"C:\\work\\app","branch":"oneiric/thread-3"}"#,
+            ),
+            (
+                Effect::CreateWorktree {
+                    thread_id: ThreadId::new(3),
+                    repo: ProjectRoot::from_stored("C:\\work\\app".into()),
+                    branch: "oneiric/thread-3".into(),
+                    setup_script: Some("pnpm i".into()),
+                    start: WorktreeStart::Copy {
+                        path: "C:\\wt\\app\\thread-3".into(),
+                    },
+                },
+                r#"{"type":"create_worktree","thread_id":3,"repo":"C:\\work\\app","branch":"oneiric/thread-3","setup_script":"pnpm i","start":{"step":"copy","path":"C:\\wt\\app\\thread-3"}}"#,
+            ),
+            (
+                Effect::CreateWorktree {
+                    thread_id: ThreadId::new(3),
+                    repo: ProjectRoot::from_stored("C:\\work\\app".into()),
+                    branch: "oneiric/thread-3".into(),
+                    setup_script: Some("pnpm i".into()),
+                    start: WorktreeStart::Script {
+                        path: "C:\\wt\\app\\thread-3".into(),
+                    },
+                },
+                r#"{"type":"create_worktree","thread_id":3,"repo":"C:\\work\\app","branch":"oneiric/thread-3","setup_script":"pnpm i","start":{"step":"script","path":"C:\\wt\\app\\thread-3"}}"#,
             ),
             (
                 Effect::RemoveWorktree {

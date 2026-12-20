@@ -26,10 +26,36 @@ pub enum Command {
     },
     /// Start a thread in project `project_id` that runs in a git worktree
     /// of its own, on a new branch (ADR 0014). Messages sent before the
-    /// worktree is ready wait in the thread's queue.
+    /// worktree is ready wait in the thread's queue. `setup_script` is the
+    /// setup script the settings give now, to run once it is made (ADR
+    /// 0021); the daemon fills it in.
     CreateThreadInWorktree {
         title: String,
         project_id: ProjectId,
+        setup_script: Option<String>,
+    },
+    /// `git worktree add` made the thread's worktree at `path` (an
+    /// absolute path), and the files its `.worktreeinclude` names are
+    /// being copied in: what [`crate::Effect::CreateWorktree`] reports
+    /// between its steps (ADR 0021).
+    StartWorktreeCopy {
+        thread_id: ThreadId,
+        path: String,
+    },
+    /// Retry the step of setting up the thread's worktree that failed
+    /// (ADR 0021): making it, copying files into it, or its setup script,
+    /// which is now `setup_script` as the settings give it (the daemon
+    /// fills it in). With no script, a failed script is gone past, as by
+    /// [`Command::SkipWorktreeSetup`]. Nothing failed, nothing changes.
+    RetryWorktree {
+        thread_id: ThreadId,
+        setup_script: Option<String>,
+    },
+    /// Go on without the thread's failed setup script (ADR 0021): the
+    /// failure is cleared, and the first queued message, if any, is sent.
+    /// No failure, nothing changes.
+    SkipWorktreeSetup {
+        thread_id: ThreadId,
     },
     /// The thread's worktree is ready at `path` (an absolute path): what
     /// [`crate::Effect::CreateWorktree`] reports. The first queued message,
@@ -38,9 +64,9 @@ pub enum Command {
         thread_id: ThreadId,
         path: String,
     },
-    /// The thread's worktree was made at `path` (an absolute path), and
-    /// the setup script `script`, as the settings give it now, starts in
-    /// it: what [`crate::Effect::CreateWorktree`] reports instead of
+    /// The thread's worktree was made at `path` (an absolute path), its
+    /// files copied in, and the setup script `script` starts in it: what
+    /// [`crate::Effect::CreateWorktree`] reports instead of
     /// [`Command::RecordWorktree`] when there is a script (ADR 0021).
     StartWorktreeSetup {
         thread_id: ThreadId,

@@ -363,7 +363,6 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
         std::path::absolute(&state_dir)
             .context("finding the state directory")?
             .join("worktrees"),
-        settings.changes.clone(),
         drafter.clone(),
     );
     let engine = oneiric_engine::spawn(store, SystemClock, executor).context("starting engine")?;

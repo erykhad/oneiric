@@ -286,6 +286,40 @@ expression: json_schema()
             "type": "object"
           },
           {
+            "description": "Retry the step of setting up the thread's worktree that failed\n(its `setup.can_retry`): making it, copying files into it, or its\nsetup script, as the settings give it now. Accepted with no change\nwhen nothing failed.",
+            "properties": {
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "retry_worktree_setup",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Go on without the thread's failed setup script (its\n`setup.can_skip`): the warning clears and the first queued message\nis sent. Accepted with no change when no script failed.",
+            "properties": {
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "skip_worktree_setup",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id"
+            ],
+            "type": "object"
+          },
+          {
             "properties": {
               "thread_id": {
                 "$ref": "#/$defs/ThreadId"
@@ -3191,6 +3225,63 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireSetupStep": {
+        "description": "One step of setting up a new worktree.",
+        "properties": {
+          "failure": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireSetupFailure"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why it failed, and for the script the end of what it printed;\nonly when it failed."
+          },
+          "state": {
+            "$ref": "#/$defs/WireSetupStepState"
+          },
+          "step": {
+            "$ref": "#/$defs/WireSetupStepKind"
+          }
+        },
+        "required": [
+          "step",
+          "state"
+        ],
+        "type": "object"
+      },
+      "WireSetupStepKind": {
+        "description": "Which step of setting up a new worktree.",
+        "oneOf": [
+          {
+            "const": "create_worktree",
+            "description": "`git worktree add`.",
+            "type": "string"
+          },
+          {
+            "const": "copy_files",
+            "description": "Copying in the untracked files `.worktreeinclude` names.",
+            "type": "string"
+          },
+          {
+            "const": "run_script",
+            "description": "Running the user's setup script (`git.setupScript`).",
+            "type": "string"
+          }
+        ]
+      },
+      "WireSetupStepState": {
+        "description": "How a step of setting up a new worktree stands.",
+        "enum": [
+          "pending",
+          "running",
+          "done",
+          "failed"
+        ],
+        "type": "string"
+      },
       "WireSignIn": {
         "description": "What the provider's program says about its sign-in.",
         "oneOf": [
@@ -4309,6 +4400,17 @@ expression: json_schema()
             "description": "The branch it was made on.",
             "type": "string"
           },
+          "setup": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireWorktreeSetup"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its setup as steps, to show above the thread's composer while it\nis made and set up, or a step failed; left out once it is ready."
+          },
           "setup_failure": {
             "anyOf": [
               {
@@ -4327,6 +4429,39 @@ expression: json_schema()
         "required": [
           "branch",
           "status"
+        ],
+        "type": "object"
+      },
+      "WireWorktreeSetup": {
+        "description": "A new worktree's setup, step by step, and what the user can do about\na step that failed.",
+        "properties": {
+          "can_retry": {
+            "description": "A step failed: `retry_worktree_setup` starts again from it.",
+            "type": "boolean"
+          },
+          "can_skip": {
+            "description": "The setup script failed: `skip_worktree_setup` goes on without it.",
+            "type": "boolean"
+          },
+          "script": {
+            "description": "The setup script's command line, when there is one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "steps": {
+            "description": "In order. The script's step is there only when there is a script.",
+            "items": {
+              "$ref": "#/$defs/WireSetupStep"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "steps",
+          "can_retry",
+          "can_skip"
         ],
         "type": "object"
       },

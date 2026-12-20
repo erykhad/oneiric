@@ -7,8 +7,8 @@
 
 use oneiric_core::{
     AlwaysAllow, Answer, ApprovalDecision, Command, Event, GitAction, GitRun, GitRunState, GitStep,
-    PermissionMode, Project, ProjectId, RequestKind, Thread, ThreadId, ThreadStatus, Worktree,
-    WorktreeState,
+    PermissionMode, Project, ProjectId, RequestKind, SetupFailure, SetupStepKind, SetupStepState,
+    Thread, ThreadId, ThreadStatus, Worktree, WorktreeState,
 };
 use oneiric_engine::{Change, CommittedEvent};
 use oneiric_protocol::git::{WireGitAction, WireGitRun, WireGitRunState, WireGitStep};
@@ -20,8 +20,8 @@ use oneiric_protocol::usage::{WireProvider, WireUsage, WireUsageStatus, WireUsag
 use oneiric_protocol::{
     self as protocol, ServerMessage, WireAlwaysAllow, WireAnswer, WireApproval,
     WireApprovalDecision, WireCommand, WireMachine, WirePermissionMode, WireProject, WireQuestion,
-    WireQuestionOption, WireQueuedMessage, WireRequestKind, WireThread, WireThreadStatus,
-    WireWorktree, WireWorktreeStatus,
+    WireQuestionOption, WireQueuedMessage, WireRequestKind, WireSetupStep, WireSetupStepKind,
+    WireSetupStepState, WireThread, WireThreadStatus, WireWorktree, WireWorktreeStatus,
 };
 use oneiric_provider_claude::{
     FindError, FoundBy, PlanWindow, Program, SignIn, StatusReport, UsageReport, VersionError,
@@ -31,7 +31,10 @@ use oneiric_settings::Loaded;
 
 pub(crate) mod transcript;
 
-pub(crate) fn command(command: WireCommand) -> Command {
+/// `command` as the domain has it. The setup script a new worktree runs
+/// (ADR 0021) is the one `settings` give now, so a new thread in a worktree
+/// and a retried setup carry it.
+pub(crate) fn command(command: WireCommand, settings: &Loaded) -> Command {
     match command {
         WireCommand::CreateProject { root, name } => Command::CreateProject { root, name },
         WireCommand::RenameProject { project_id, name } => Command::RenameProject {
@@ -46,8 +49,16 @@ pub(crate) fn command(command: WireCommand) -> Command {
             Command::CreateThreadInWorktree {
                 title,
                 project_id: project_id_from_wire(project_id),
+                setup_script: crate::setup::script(settings),
             }
         }
+        WireCommand::RetryWorktreeSetup { thread_id } => Command::RetryWorktree {
+            thread_id: thread_id_from_wire(thread_id),
+            setup_script: crate::setup::script(settings),
+        },
+        WireCommand::SkipWorktreeSetup { thread_id } => Command::SkipWorktreeSetup {
+            thread_id: thread_id_from_wire(thread_id),
+        },
         WireCommand::RenameThread { thread_id, title } => Command::RenameThread {
             thread_id: thread_id_from_wire(thread_id),
             title,
@@ -292,23 +303,66 @@ fn worktree(worktree: &Worktree) -> WireWorktree {
     WireWorktree {
         branch: worktree.branch.clone(),
         status: match &worktree.state {
-            WorktreeState::Creating => WireWorktreeStatus::Creating,
+            // Its files being copied in is still being made, to clients;
+            // its steps say which part runs.
+            WorktreeState::Creating | WorktreeState::Copying { .. } => WireWorktreeStatus::Creating,
             WorktreeState::SettingUp { path, script } => WireWorktreeStatus::SettingUp {
                 path: path.clone(),
                 script: script.clone(),
             },
             WorktreeState::Ready { path } => WireWorktreeStatus::Ready { path: path.clone() },
-            WorktreeState::Failed { message } => WireWorktreeStatus::Failed {
+            WorktreeState::Failed { message, .. } => WireWorktreeStatus::Failed {
                 message: message.clone(),
             },
         },
-        setup_failure: worktree.setup_failure.as_ref().map(|failure| {
-            oneiric_protocol::WireSetupFailure {
-                message: failure.message.clone(),
-                output: failure.output.clone(),
-            }
-        }),
+        setup_failure: worktree.setup_failure.as_ref().map(setup_failure),
+        setup: worktree_setup(worktree),
     }
+}
+
+fn setup_failure(failure: &SetupFailure) -> protocol::WireSetupFailure {
+    protocol::WireSetupFailure {
+        message: failure.message.clone(),
+        output: failure.output.clone(),
+    }
+}
+
+/// `worktree`'s setup steps, while there are any to show (ADR 0021).
+fn worktree_setup(worktree: &Worktree) -> Option<protocol::WireWorktreeSetup> {
+    let steps = worktree.setup_steps();
+    if steps.is_empty() {
+        return None;
+    }
+    Some(protocol::WireWorktreeSetup {
+        steps: steps
+            .into_iter()
+            .map(|step| {
+                let (state, failure) = match &step.state {
+                    SetupStepState::Pending => (WireSetupStepState::Pending, None),
+                    SetupStepState::Running => (WireSetupStepState::Running, None),
+                    SetupStepState::Done => (WireSetupStepState::Done, None),
+                    SetupStepState::Failed(failure) => {
+                        (WireSetupStepState::Failed, Some(setup_failure(failure)))
+                    }
+                };
+                WireSetupStep {
+                    step: match step.kind {
+                        SetupStepKind::Create => WireSetupStepKind::CreateWorktree,
+                        SetupStepKind::Copy => WireSetupStepKind::CopyFiles,
+                        SetupStepKind::Script => WireSetupStepKind::RunScript,
+                    },
+                    state,
+                    failure,
+                }
+            })
+            .collect(),
+        script: match &worktree.state {
+            WorktreeState::SettingUp { script, .. } => Some(script.clone()),
+            _ => worktree.setup_script.clone(),
+        },
+        can_retry: worktree.can_retry(),
+        can_skip: worktree.can_skip(),
+    })
 }
 
 /// What "always allow" grants, as clients show it.
@@ -616,6 +670,11 @@ mod tests {
 
     use super::*;
 
+    /// `wire` as the domain has it, with no settings.
+    fn to_domain(wire: WireCommand) -> Command {
+        command(wire, &Loaded::default())
+    }
+
     #[test]
     fn usage_goes_out_as_the_provider_worked_it_out() {
         let window = |id: &str, percent: f32, status| PlanWindow {
@@ -829,7 +888,7 @@ mod tests {
     #[test]
     fn an_answer_to_an_approval_arrives_as_the_users_decision() {
         assert_eq!(
-            command(WireCommand::ResolveApproval {
+            to_domain(WireCommand::ResolveApproval {
                 thread_id: protocol::ThreadId::new(4),
                 request_id: "r1".into(),
                 decision: WireApprovalDecision::Allow,
@@ -845,7 +904,7 @@ mod tests {
     #[test]
     fn a_message_arrives_as_typed() {
         assert_eq!(
-            command(WireCommand::SendMessage {
+            to_domain(WireCommand::SendMessage {
                 thread_id: protocol::ThreadId::new(4),
                 text: " hi ".into(),
             }),
@@ -859,7 +918,7 @@ mod tests {
     #[test]
     fn a_stop_names_its_thread() {
         assert_eq!(
-            command(WireCommand::StopTurn {
+            to_domain(WireCommand::StopTurn {
                 thread_id: protocol::ThreadId::new(4),
             }),
             Command::StopTurn {
@@ -900,7 +959,7 @@ mod tests {
     #[test]
     fn commands_arrive_as_domain_commands() {
         assert_eq!(
-            command(WireCommand::RenameThread {
+            to_domain(WireCommand::RenameThread {
                 thread_id: protocol::ThreadId::new(3),
                 title: "x".into()
             }),
@@ -910,7 +969,7 @@ mod tests {
             }
         );
         assert_eq!(
-            command(WireCommand::CreateThread {
+            to_domain(WireCommand::CreateThread {
                 title: "x".into(),
                 project_id: Some(protocol::ProjectId::new(2)),
             }),

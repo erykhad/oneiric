@@ -162,6 +162,11 @@ pub mod selector {
     /// The queue over the selected thread's composer, its Clear All, and
     /// each queued message's row and buttons, by its number in the queue.
     pub const QUEUE_LIST: &str = "queue-list";
+    /// The new worktree's setup over the selected thread's composer, and
+    /// its buttons for a failed step.
+    pub const SETUP_STEPS: &str = "setup-steps";
+    pub const RETRY_SETUP_BUTTON: &str = "retry-setup-button";
+    pub const SKIP_SETUP_BUTTON: &str = "skip-setup-button";
     pub const CLEAR_QUEUE_BUTTON: &str = "clear-queue-button";
 
     /// The selected thread's conversation, a virtualized list.

@@ -14,16 +14,15 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use oneiric_core::{Command, Effect, ProjectRoot, ThreadId};
+use oneiric_core::{Command, Effect, ProjectRoot, ThreadId, WorktreeStart};
 use oneiric_engine::{EffectContext, EffectFuture, Executor, NoExecutor};
 use oneiric_git::Git;
 use oneiric_provider_claude::CommitDrafter;
-use oneiric_settings::Loaded;
-use tokio::sync::{OwnedMutexGuard, watch};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::{ClaudeExecutor, setup};
 
@@ -42,22 +41,17 @@ pub struct DaemonExecutor {
     /// thread's worktree waits for making it to end (a thread deleted
     /// while its worktree is made).
     busy: Busy,
-    /// The settings as they change: where a new worktree's setup script
-    /// comes from (ADR 0021).
-    settings: watch::Receiver<Loaded>,
     /// What stops a deleted thread's setup script.
     cancels: setup::Cancels,
 }
 
 impl DaemonExecutor {
     /// An executor that puts threads' worktrees under `worktrees` (an
-    /// absolute path), runs each new one's setup script as `settings`
-    /// give it at that moment, runs turns on `claude` and drafts commit
-    /// messages with `drafter`.
+    /// absolute path), runs turns on `claude` and drafts commit messages
+    /// with `drafter`.
     pub fn new(
         claude: Option<ClaudeExecutor>,
         worktrees: PathBuf,
-        settings: watch::Receiver<Loaded>,
         drafter: Arc<dyn CommitDrafter>,
     ) -> Self {
         Self {
@@ -65,7 +59,6 @@ impl DaemonExecutor {
             worktrees,
             drafter,
             busy: Arc::default(),
-            settings,
             cancels: setup::Cancels::default(),
         }
     }
@@ -92,12 +85,19 @@ impl Executor for DaemonExecutor {
                     thread_id,
                     repo,
                     branch,
+                    setup_script,
+                    start,
                 },
                 _,
             ) => {
-                let path = worktree_path(&self.worktrees, repo, *thread_id);
-                let repo = PathBuf::from(repo.as_str());
-                let branch = branch.clone();
+                let making = Making {
+                    thread_id: *thread_id,
+                    path: worktree_path(&self.worktrees, repo, *thread_id),
+                    repo: PathBuf::from(repo.as_str()),
+                    branch: branch.clone(),
+                    setup_script: setup_script.clone(),
+                    start: start.clone(),
+                };
                 let thread_id = *thread_id;
                 let held = self.hold(thread_id);
                 let busy = Arc::clone(&self.busy);
@@ -105,45 +105,11 @@ impl Executor for DaemonExecutor {
                 // after it stops its setup script.
                 let cancelled = self.cancels.register(thread_id);
                 let cancels = self.cancels.clone();
-                let settings = self.settings.clone();
                 Box::pin(async move {
                     let held = held.await;
-                    let made = {
-                        let repo = repo.clone();
-                        tokio::task::spawn_blocking(move || {
-                            create(&repo, &path, &branch).map(|()| path)
-                        })
-                        .await
-                    };
-                    let command = match made {
-                        // Its setup script, if the settings give one now,
-                        // runs while the lock is held, so a removal waits
-                        // for it to stop.
-                        Ok(Ok(path)) => match setup::script(&settings)
-                            .filter(|_| !cancelled.load(Ordering::SeqCst))
-                        {
-                            Some(script) => {
-                                setup::run(
-                                    thread_id,
-                                    script,
-                                    path,
-                                    repo,
-                                    Arc::clone(&cancelled),
-                                    &ctx,
-                                )
-                                .await
-                            }
-                            None => Some(Command::RecordWorktree {
-                                thread_id,
-                                path: path.to_string_lossy().into_owned(),
-                            }),
-                        },
-                        Ok(Err(message)) => Some(Command::FailWorktree { thread_id, message }),
-                        Err(panicked) => Some(Command::FailWorktree {
-                            thread_id,
-                            message: format!("making the worktree failed: {panicked}"),
-                        }),
-                    };
+                    // Its setup script runs while the lock is held, so a
+                    // removal waits for it to stop.
+                    let command = making.run(Arc::clone(&cancelled), &ctx).await;
                     cancels.forget(thread_id, &cancelled);
                     release(&busy, thread_id, held);
                     command
@@ -323,11 +289,116 @@ fn worktree_path(worktrees: &Path, repo: &ProjectRoot, thread_id: ThreadId) -> P
         .join(format!("thread-{}", thread_id.get()))
 }
 
+/// Making a thread's worktree and setting it up, step by step, from the
+/// step `start` names (ADR 0021): `git worktree add`, reported with
+/// [`Command::StartWorktreeCopy`]; copying the files `.worktreeinclude`
+/// names; then the setup script, reported with
+/// [`Command::StartWorktreeSetup`], or none, with
+/// [`Command::RecordWorktree`]. A step that fails ends it with
+/// [`Command::FailWorktree`].
+struct Making {
+    thread_id: ThreadId,
+    /// Where this executor makes it.
+    path: PathBuf,
+    repo: PathBuf,
+    branch: String,
+    setup_script: Option<String>,
+    start: WorktreeStart,
+}
+
+impl Making {
+    /// Run the steps, reporting each start, and return the command that
+    /// ends it; `None` if the thread was deleted meanwhile.
+    async fn run(self, cancelled: Arc<AtomicBool>, ctx: &EffectContext) -> Option<Command> {
+        let thread_id = self.thread_id;
+        let fail = |message: String| Some(Command::FailWorktree { thread_id, message });
+        let (path, copy) = match self.start {
+            WorktreeStart::Add => {
+                let (repo, path, branch) = (self.repo.clone(), self.path.clone(), self.branch);
+                match blocking(move || add(&repo, &path, &branch)).await {
+                    Ok(()) => {}
+                    Err(message) => return fail(message),
+                }
+                let made = Command::StartWorktreeCopy {
+                    thread_id,
+                    path: self.path.to_string_lossy().into_owned(),
+                };
+                if !report(ctx, made).await {
+                    return None;
+                }
+                (self.path, true)
+            }
+            WorktreeStart::Copy { path } => (PathBuf::from(path), true),
+            WorktreeStart::Script { path } => (PathBuf::from(path), false),
+        };
+        if copy {
+            let (repo, at) = (self.repo.clone(), path.clone());
+            if let Err(message) = blocking(move || copy_included(&repo, &at)).await {
+                return fail(message);
+            }
+        }
+        let shown = path.to_string_lossy().into_owned();
+        let Some(script) = self
+            .setup_script
+            .filter(|_| !cancelled.load(Ordering::SeqCst))
+        else {
+            return Some(Command::RecordWorktree {
+                thread_id,
+                path: shown,
+            });
+        };
+        // A retried script's start was recorded with the retry.
+        if copy {
+            let started = Command::StartWorktreeSetup {
+                thread_id,
+                path: shown,
+                script: script.clone(),
+            };
+            if !report(ctx, started).await {
+                return None;
+            }
+        }
+        setup::run(thread_id, script, path, self.repo, cancelled, ctx).await
+    }
+}
+
+/// Report `command`, a step's start; `false` if it could not be (the
+/// engine stopped), so the effect goes no further.
+async fn report(ctx: &EffectContext, command: Command) -> bool {
+    match ctx.report(command).await {
+        Ok(_) => true,
+        Err(err) => {
+            tracing::warn!(%err, "could not record a worktree step");
+            false
+        }
+    }
+}
+
+/// Run `step` off the async threads, as a failure's message if it fails
+/// or panics.
+async fn blocking(
+    step: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(step)
+        .await
+        .unwrap_or_else(|panicked| Err(format!("making the worktree failed: {panicked}")))
+}
+
 /// Make the worktree, or say why it could not be made, for the thread.
-fn create(repo: &Path, path: &Path, branch: &str) -> Result<(), String> {
+fn add(repo: &Path, path: &Path, branch: &str) -> Result<(), String> {
     let git = Git::find().map_err(|err| err.to_string())?;
-    git.add_worktree(repo, path, branch).map_err(|err| {
+    git.make_worktree(repo, path, branch).map_err(|err| {
         tracing::warn!(repo = %repo.display(), %err, "could not make a worktree");
+        err.to_string()
+    })
+}
+
+/// Copy the files `repo`'s `.worktreeinclude` names into the worktree at
+/// `path`, or say why they could not be.
+fn copy_included(repo: &Path, path: &Path) -> Result<(), String> {
+    let git = Git::find().map_err(|err| err.to_string())?;
+    git.copy_included(repo, path).map(drop).map_err(|err| {
+        tracing::warn!(path = %path.display(), %err, "could not copy files into a worktree");
         err.to_string()
     })
 }

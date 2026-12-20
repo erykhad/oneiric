@@ -114,14 +114,20 @@ then a copy of what `.worktreeinclude` names. It reports the path or git's
 refusal, and the thread's row shows the worktree being made, ready or
 failed. Messages sent meanwhile wait in the queue; once it is ready every
 turn runs there. The project row remembers whether its last new thread
-asked for one (`docs/adr/0014-thread-worktrees.md`). When the settings
-give a setup script (`git.setupScript`), the executor reports the worktree
-made with `StartWorktreeSetup` instead, runs the script there through
-`oneiric-process` (`Script`: the platform's shell, a process tree, a
-15-minute limit, the end of its output kept) and reports
-`EndWorktreeSetup`; messages wait until then, and a failure leaves the
-worktree ready with a warning and the queue paused
-(`docs/adr/0021-worktree-setup-script.md`). Deleting the thread
+asked for one (`docs/adr/0014-thread-worktrees.md`). The setup script
+the settings give when the thread is made (`git.setupScript`) is recorded
+with the request and carried by the effect; the executor reports each
+step as it starts (`StartWorktreeCopy` once git made it, then
+`StartWorktreeSetup` instead of `RecordWorktree` when there is a script),
+runs the script there through `oneiric-process` (`Script`: the platform's
+shell, a process tree, a 15-minute limit, the end of its output kept) and
+reports `EndWorktreeSetup`; messages wait until then, and a failure
+leaves the worktree ready with a warning and the queue paused. The core
+turns the worktree's state into its setup steps, which the thread's row
+carries for clients to list over the composer; `retry_worktree_setup`
+asks for the effect again from the step that failed, with the script the
+settings give then, and `skip_worktree_setup` goes on without a failed
+script (`docs/adr/0021-worktree-setup-script.md`). Deleting the thread
 (or its project) asks for `Effect::RemoveWorktree`, which the same
 executor runs once any creation has ended: `git worktree remove --force`,
 `git worktree prune` and `git branch -D`, only ever below its worktrees
