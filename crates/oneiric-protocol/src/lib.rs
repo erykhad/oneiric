@@ -1575,6 +1575,7 @@ mod tests {
                 },
             ],
             omitted: 0,
+            user_name: None,
         };
         let json = r#"{"base":"main","commits":[{"sha":"e7f0c21aa","short_sha":"e7f0c21","subject":"Remove unused import","author":{"kind":"claude"},"committed_at_ms":5,"added":0,"removed":1},{"sha":"8d2b771bb","short_sha":"8d2b771","subject":"Wire limiter","author":{"kind":"other","name":"Ada"},"committed_at_ms":4,"added":6,"removed":2}]}"#;
         assert_eq!(serde_json::to_string(&commits).unwrap(), json);

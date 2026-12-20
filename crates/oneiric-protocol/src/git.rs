@@ -69,6 +69,10 @@ pub struct WireBranchCommits {
     /// How many more there are than `commits` lists; left out when none.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub omitted: u32,
+    /// The repository's `user.name`, for the mark on the user's own
+    /// commits; left out when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
 }
 
 /// One commit on a thread's branch.

@@ -140,6 +140,7 @@ fn branch_commits(commits: BranchCommits) -> WireBranchCommits {
             })
             .collect(),
         omitted: u32::try_from(commits.omitted).unwrap_or(u32::MAX),
+        user_name: commits.user_name,
     }
 }
 
@@ -212,6 +213,7 @@ mod tests {
                     },
                 ],
                 omitted: 3,
+                user_name: None,
             }),
         })));
         assert_eq!(
@@ -257,6 +259,7 @@ mod tests {
                         },
                     ],
                     omitted: 3,
+                    user_name: None,
                 }),
             })
         );

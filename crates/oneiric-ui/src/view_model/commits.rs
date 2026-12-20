@@ -104,7 +104,11 @@ pub fn rows(status: Option<&WireGitStatus>, now_ms: u64, utc_offset_ms: i64) -> 
             rows.push(CommitRow::Day(day_label(day, today)));
             last_day = Some(day);
         }
-        rows.push(CommitRow::Commit(line(commit, now_ms)));
+        rows.push(CommitRow::Commit(line(
+            commit,
+            commits.user_name.as_deref(),
+            now_ms,
+        )));
     }
     match commits.omitted {
         0 => {}
@@ -121,10 +125,14 @@ fn branch_commits(status: Option<&WireGitStatus>) -> Option<&WireBranchCommits> 
     }
 }
 
-fn line(commit: &WireCommit, now_ms: u64) -> CommitLine {
+/// `user_name` is git's `user.name`, for the user's own commits' mark.
+fn line(commit: &WireCommit, user_name: Option<&str>, now_ms: u64) -> CommitLine {
     let (mark, who) = match &commit.author {
         WireCommitAuthor::Claude => (AuthorMark::Claude, "Claude".to_owned()),
-        WireCommitAuthor::You => (AuthorMark::Initial("Y".to_owned()), "you".to_owned()),
+        WireCommitAuthor::You => (
+            AuthorMark::Initial(user_name.map_or_else(|| "Y".to_owned(), initial)),
+            "you".to_owned(),
+        ),
         WireCommitAuthor::Other { name } => (AuthorMark::Initial(initial(name)), name.clone()),
     };
     CommitLine {
@@ -195,6 +203,7 @@ pub fn fixture_commits(now_ms: u64) -> WireBranchCommits {
             ),
         ],
         omitted: 0,
+        user_name: None,
     }
 }
 
@@ -241,6 +250,27 @@ mod tests {
                 "# Thu 17 Dec",
                 "a03b9f2"
             ]
+        );
+    }
+
+    /// The user's own commits carry their initial, from git's `user.name`.
+    #[test]
+    fn your_commits_carry_your_initial() {
+        let mut commits = fixture_commits(NOON);
+        commits.user_name = Some("eryk".into());
+        let status = repo(Some(commits));
+        let marks: Vec<AuthorMark> = rows(Some(&status), NOON, 0)
+            .into_iter()
+            .filter_map(|row| match row {
+                CommitRow::Commit(line) if line.who == "you" => Some(line.mark),
+                _ => None,
+            })
+            .collect();
+        assert!(!marks.is_empty());
+        assert!(
+            marks
+                .iter()
+                .all(|mark| *mark == AuthorMark::Initial("E".into()))
         );
     }
 
@@ -318,6 +348,7 @@ mod tests {
             base: "main".into(),
             commits: Vec::new(),
             omitted: 0,
+            user_name: None,
         };
         assert_eq!(
             empty(Some(&repo(Some(none)))),

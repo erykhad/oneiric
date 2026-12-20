@@ -30,6 +30,8 @@ pub struct BranchCommits {
     pub commits: Vec<BranchCommit>,
     /// How many more there are than `commits` lists.
     pub omitted: usize,
+    /// The repository's `user.name`, for the user's own commits' mark.
+    pub user_name: Option<String>,
 }
 
 /// One commit on a branch.
@@ -123,17 +125,16 @@ impl Git {
             .chain(range),
         )?;
         let email = self.config(dir, "user.email");
+        let user_name = self.config(dir, "user.name");
         // The name tells the user's commits only with no email set.
-        let name = email
-            .is_none()
-            .then(|| self.config(dir, "user.name"))
-            .flatten();
+        let name = email.is_none().then(|| user_name.clone()).flatten();
         let me = Me { email, name };
         let commits = parse_log(&String::from_utf8_lossy(&log), &me);
         Ok(Some(BranchCommits {
             base,
             omitted: total.saturating_sub(commits.len()),
             commits,
+            user_name,
         }))
     }
 
