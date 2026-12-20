@@ -39,6 +39,10 @@ const MORE_HEIGHT: Pixels = px(28.);
 const AVATAR: Pixels = px(14.);
 /// Zed's "unpushed" badge: a 16px square.
 const UNPUSHED_BADGE: Pixels = px(16.);
+/// A row's insets: where a sidebar thread row's mark starts, and its
+/// right inset.
+const ROW_LEFT: Pixels = px(12.);
+const ROW_RIGHT: Pixels = px(10.);
 
 impl WorkspaceView {
     /// The History tab's body: the commits, or why there are none.
@@ -180,7 +184,8 @@ fn commit_row(index: usize, line: CommitLine, cx: &App) -> AnyElement {
         .h(COMMIT_HEIGHT)
         .w_full()
         .py_1()
-        .px_2()
+        .pl(ROW_LEFT)
+        .pr(ROW_RIGHT)
         .flex()
         .flex_col()
         .gap_0p5()
@@ -226,7 +231,8 @@ fn commit_tooltip(title: &str, detail: &str, cx: &App) -> gpui::Div {
 fn group(title: &'static str, cx: &App) -> AnyElement {
     div()
         .h(GROUP_HEIGHT)
-        .px_2()
+        .pl(ROW_LEFT)
+        .pr(ROW_RIGHT)
         .flex()
         .items_end()
         .pb_1()
@@ -240,7 +246,8 @@ fn group(title: &'static str, cx: &App) -> AnyElement {
 fn more(text: String, cx: &App) -> AnyElement {
     div()
         .h(MORE_HEIGHT)
-        .px_2()
+        .pl(ROW_LEFT)
+        .pr(ROW_RIGHT)
         .flex()
         .items_center()
         .typography(TextSize::Meta, cx)
