@@ -55,10 +55,13 @@ pub mod selector {
     pub const STOP_TURN_BUTTON: &str = "stop-turn-button";
     /// The selected thread's own permission mode, on its composer.
     pub const MODE_CHIP: &str = "mode-chip";
-    /// A draft's choice of where its thread works: the project's checkout,
-    /// or a worktree of its own.
-    pub const DRAFT_LOCAL_CHECKOUT: &str = "draft-local-checkout";
-    pub const DRAFT_OWN_WORKTREE: &str = "draft-own-worktree";
+    /// The composer's pickers: the model, and for a draft in a project the
+    /// issue it starts from, where it works (its checkout or a new
+    /// worktree) and its new branch's base (ADR 0022).
+    pub const MODEL_PICKER: &str = "model-picker";
+    pub const DRAFT_ISSUE: &str = "draft-issue";
+    pub const DRAFT_PLACE: &str = "draft-place";
+    pub const DRAFT_BASE: &str = "draft-base";
     /// The selected thread's worktree, at the end of its composer's hint.
     pub const WORKTREE_HINT: &str = "worktree-hint";
     pub const STATUS_LINE: &str = "status-line";

@@ -2137,6 +2137,25 @@ impl RenderOnce for AgentMark {
 /// The avatar's diameter: Zed's `Avatar` default (`rems(1.)`).
 const AVATAR: Pixels = px(16.);
 
+/// The widest a [`TriggerFace::Picker`]'s text gets (a long branch) before
+/// it is cut.
+const PICKER_TEXT_MAX_WIDTH: Pixels = px(240.);
+
+/// The icon before a [`TriggerFace::Picker`]'s text.
+#[derive(IntoElement)]
+struct PickerIcon {
+    path: &'static str,
+}
+
+impl RenderOnce for PickerIcon {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        Icon::empty()
+            .path(self.path)
+            .size(IconSize::XSmall.px())
+            .text_color(cx.colors().color(Color::Muted))
+    }
+}
+
 /// What a [`MenuTrigger`] shows.
 pub enum TriggerFace {
     /// Its tag's label, as a title-bar menu's name: a 22px subtle button
@@ -2167,6 +2186,11 @@ pub struct MenuTrigger {
     base: Stateful<Div>,
     tag: Tag,
     face: TriggerFace,
+    /// What a [`TriggerFace::Picker`] shows in place of its tag's label,
+    /// which then names it in full.
+    text: Option<SharedString>,
+    /// What a [`TriggerFace::Picker`] shows before its text.
+    leading: Option<AnyElement>,
     selected: bool,
 }
 
@@ -2176,8 +2200,29 @@ impl MenuTrigger {
             base: div().id(ElementId::Name(tag.selector.clone())),
             tag,
             face,
+            text: None,
+            leading: None,
             selected: false,
         }
+    }
+
+    /// Show `text` on a [`TriggerFace::Picker`] in place of its tag's
+    /// label, which then says in full what it is ("Model: Opus").
+    pub fn text(mut self, text: impl Into<SharedString>) -> Self {
+        self.text = Some(text.into());
+        self
+    }
+
+    /// Show the icon at `path` before a [`TriggerFace::Picker`]'s text.
+    pub fn icon(self, path: &'static str) -> Self {
+        self.leading(PickerIcon { path })
+    }
+
+    /// Show `leading` (an agent's mark) before a
+    /// [`TriggerFace::Picker`]'s text.
+    pub fn leading(mut self, leading: impl IntoElement) -> Self {
+        self.leading = Some(leading.into_any_element());
+        self
     }
 }
 
@@ -2245,7 +2290,13 @@ impl RenderOnce for MenuTrigger {
                 .rounded(Radius::Control.px())
                 .typography(TextSize::Meta, cx)
                 .text_color(colors.color(Color::Secondary))
-                .child(self.tag.label.clone())
+                .children(self.leading)
+                .child(
+                    div()
+                        .max_w(PICKER_TEXT_MAX_WIDTH)
+                        .truncate()
+                        .child(self.text.unwrap_or_else(|| self.tag.label.clone())),
+                )
                 .child(
                     Icon::empty()
                         .path(PICKER_CHEVRON_ICON)

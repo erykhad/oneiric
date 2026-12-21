@@ -40,6 +40,7 @@ async fn the_driver_types_like_a_keyboard_against_the_daemon(cx: &mut TestAppCon
     assert_eq!(
         daemon.threads(),
         [WireThread {
+            model: None,
             thread_id: ThreadId::new(1),
             project_id: None,
             title: "abc".into(),
@@ -54,6 +55,7 @@ async fn the_driver_types_like_a_keyboard_against_the_daemon(cx: &mut TestAppCon
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         }]
     );
 }

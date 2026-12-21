@@ -9,10 +9,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use gpui::{Entity, Role, TestAppContext, VisualTestContext};
-use oneiric_protocol::{ThreadId, WireCommand, WireThread};
+use oneiric_protocol::providers::{WireModel, WireProgram, WireProviderStatus, WireSignIn};
+use oneiric_protocol::start::{WireIssueRef, WireStartFrom, WireStartKind, WireStartPoint};
+use oneiric_protocol::usage::WireProvider;
+use oneiric_protocol::{ProjectId, ThreadId, WireCommand, WireThread};
 use oneiric_ui::elements::selector;
-use oneiric_ui::test_support::{click, composer_text, open, status_label};
-use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, SubmissionId, WorkspaceModel};
+use oneiric_ui::test_support::{Recorder, click, composer_text, open, status_label};
+use oneiric_ui::view_model::start_from::StartPoints;
+use oneiric_ui::view_model::{
+    CommandOutcome, ConnectionStatus, Group, SubmissionId, WorkspaceModel,
+};
 use oneiric_ui::views::WorkspaceView;
 use serde_json::Value;
 
@@ -29,6 +35,8 @@ fn clicking_new_thread_sends_the_typed_title_and_clears_the_input(cx: &mut TestA
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
+            issue: None,
+            model: None,
             title: "Fix login".into(),
             project_id: None,
         }]
@@ -50,6 +58,8 @@ fn enter_in_the_input_submits(cx: &mut TestAppContext) {
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
+            issue: None,
+            model: None,
             title: "Ship it".into(),
             project_id: None,
         }]
@@ -66,6 +76,8 @@ fn an_empty_title_is_sent_for_the_daemon_to_judge(cx: &mut TestAppContext) {
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
+            issue: None,
+            model: None,
             title: "".into(),
             project_id: None,
         }]
@@ -80,6 +92,7 @@ fn the_row_appears_when_the_daemon_event_arrives(cx: &mut TestAppContext) {
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             let thread = WireThread {
+                model: None,
                 thread_id: ThreadId::new(1),
                 project_id: None,
                 title: "Fix login".into(),
@@ -94,6 +107,7 @@ fn the_row_appears_when_the_daemon_event_arrives(cx: &mut TestAppContext) {
                 permission_mode: None,
                 worktree: None,
                 git: None,
+                seed: None,
             };
             view.upsert_thread(&thread, window, cx);
         });
@@ -268,6 +282,7 @@ fn a_sent_thread_is_selected_and_focused_when_it_arrives(cx: &mut TestAppContext
                 cx,
             );
             let thread = WireThread {
+                model: None,
                 thread_id: ThreadId::new(1),
                 project_id: None,
                 title: "Fix login".into(),
@@ -282,6 +297,7 @@ fn a_sent_thread_is_selected_and_focused_when_it_arrives(cx: &mut TestAppContext
                 permission_mode: None,
                 worktree: None,
                 git: None,
+                seed: None,
             };
             view.upsert_thread(&thread, window, cx);
         });
@@ -405,5 +421,252 @@ fn the_queued_messages_buttons_send_remove_edit_and_clear(cx: &mut TestAppContex
                 message_id: 1
             },
         ]
+    );
+}
+
+/// Answer the last search a draft's pickers sent with `found`.
+fn answer(
+    view: &Entity<WorkspaceView>,
+    recorder: &Recorder,
+    cx: &mut VisualTestContext,
+    found: StartPoints,
+) {
+    let (search, _, _) = recorder.searches().last().cloned().expect("nothing asked");
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| view.start_points(search, Ok(found), cx));
+    });
+    cx.run_until_parked();
+}
+
+fn repository(points: Vec<WireStartPoint>) -> StartPoints {
+    StartPoints {
+        no_repository: false,
+        base: Some("origin/main".into()),
+        points,
+    }
+}
+
+/// A window on a draft in project 1.
+fn open_draft(
+    cx: &mut TestAppContext,
+) -> (Entity<WorkspaceView>, Recorder, &mut VisualTestContext) {
+    let mut model = WorkspaceModel::fixture_with_projects();
+    model.start_draft(Group::Project(ProjectId::new(1)));
+    open(cx, model)
+}
+
+/// Let typing in a picker's search pause for long enough to be sent.
+fn pause(cx: &mut VisualTestContext) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(400));
+    cx.run_until_parked();
+}
+
+/// The issue is searched for from the input box and named by its number
+/// once picked; with nothing typed it names the thread.
+#[gpui::test]
+fn an_issue_is_searched_for_and_picked_in_the_input_box(cx: &mut TestAppContext) {
+    let (view, recorder, cx) = open_draft(cx);
+    assert!(
+        cx.debug_bounds(selector::DRAFT_ISSUE).is_none(),
+        "not offered before the daemon said there is a repository"
+    );
+    answer(&view, &recorder, cx, repository(Vec::new()));
+
+    click(cx, selector::DRAFT_ISSUE);
+    let searches = recorder.searches();
+    assert_eq!(searches.len(), 2, "{searches:?}");
+    assert_eq!(searches[1].1, WireStartKind::Issue);
+    cx.simulate_input("cs");
+    cx.simulate_input("v");
+    pause(cx);
+    let searches = recorder.searches();
+    assert_eq!(searches.len(), 3, "typing is one search: {searches:?}");
+    assert_eq!(searches[2].2, "csv");
+    let issue = WireStartPoint::Issue {
+        number: 418,
+        title: "CSV export breaks on emoji".into(),
+        branch: "418-csv-export-breaks-on-emoji".into(),
+    };
+    answer(&view, &recorder, cx, repository(vec![issue]));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    // Focus is back in the composer: Enter sends.
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        recorder.sent(),
+        [WireCommand::CreateThread {
+            title: "CSV export breaks on emoji".into(),
+            project_id: Some(ProjectId::new(1)),
+            model: None,
+            issue: Some(WireIssueRef {
+                number: 418,
+                title: "CSV export breaks on emoji".into(),
+            }),
+        }]
+    );
+}
+
+/// Enter before a typed search is answered picks nothing: not the first
+/// issue of the search before it.
+#[gpui::test]
+fn enter_before_the_answer_picks_no_earlier_issue(cx: &mut TestAppContext) {
+    let (view, recorder, cx) = open_draft(cx);
+    answer(&view, &recorder, cx, repository(Vec::new()));
+    let issue = |number, title: &str| WireStartPoint::Issue {
+        number,
+        title: title.into(),
+        branch: String::new(),
+    };
+    click(cx, selector::DRAFT_ISSUE);
+    answer(&view, &recorder, cx, repository(vec![issue(7, "Newest")]));
+    cx.simulate_input("csv");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let picked = |view: &Entity<WorkspaceView>, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let picker = view.read(cx).model().start_picker();
+            picker.issue().map(|issue| issue.number)
+        })
+    };
+    assert_eq!(picked(&view, cx), None);
+    // Still open: answered, Enter picks what was searched for.
+    pause(cx);
+    answer(&view, &recorder, cx, repository(vec![issue(9, "CSV")]));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(picked(&view, cx), Some(9));
+    assert!(recorder.sent().is_empty());
+}
+
+/// Under the input box: a new worktree in place of the current checkout,
+/// and then the branch it starts from.
+#[gpui::test]
+fn a_new_worktree_and_its_base_branch_are_picked_under_the_input_box(cx: &mut TestAppContext) {
+    let (view, recorder, cx) = open_draft(cx);
+    answer(&view, &recorder, cx, repository(Vec::new()));
+    assert!(
+        cx.debug_bounds(selector::DRAFT_BASE).is_none(),
+        "the current checkout has no base to pick"
+    );
+    click(cx, selector::DRAFT_PLACE);
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+
+    click(cx, selector::DRAFT_BASE);
+    let branch = WireStartPoint::Branch {
+        name: "release/2".into(),
+        local: false,
+    };
+    answer(&view, &recorder, cx, repository(vec![branch]));
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds(selector::DRAFT_BASE).is_some(),
+        "the list closed, its button stays"
+    );
+    cx.simulate_input("Ship it");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        recorder.sent(),
+        [WireCommand::CreateThreadInWorktree {
+            title: "Ship it".into(),
+            project_id: ProjectId::new(1),
+            start: Some(WireStartFrom::BaseBranch {
+                name: "release/2".into()
+            }),
+            model: None,
+        }]
+    );
+}
+
+/// Esc closes a list and goes back to the composer, picking nothing.
+#[gpui::test]
+fn esc_closes_a_list_and_goes_back_to_the_input_box(cx: &mut TestAppContext) {
+    let (view, recorder, cx) = open_draft(cx);
+    answer(&view, &recorder, cx, repository(Vec::new()));
+    click(cx, selector::DRAFT_ISSUE);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.simulate_input("Fix login");
+    assert_eq!(composer_text(&view, cx), "Fix login");
+}
+
+/// A project whose folder has no git has no worktree, base branch or
+/// issue to offer; the model still is.
+#[gpui::test]
+fn a_project_with_no_git_offers_only_the_model(cx: &mut TestAppContext) {
+    let (view, recorder, cx) = open_draft(cx);
+    let none = StartPoints {
+        no_repository: true,
+        ..StartPoints::default()
+    };
+    answer(&view, &recorder, cx, none);
+    give_models(&view, cx);
+    for hidden in [
+        selector::DRAFT_ISSUE,
+        selector::DRAFT_PLACE,
+        selector::DRAFT_BASE,
+    ] {
+        assert!(cx.debug_bounds(hidden).is_none(), "{hidden}");
+    }
+    assert!(cx.debug_bounds(selector::MODEL_PICKER).is_some());
+}
+
+fn give_models(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) {
+    let models = [("default", "Default (recommended)"), ("opus", "Opus")];
+    let claude = WireProviderStatus {
+        provider: WireProvider::Claude,
+        checking: false,
+        checked_at_ms: None,
+        program: WireProgram::Unchecked,
+        sign_in: WireSignIn::Unknown,
+        models: models
+            .map(|(value, label)| WireModel {
+                value: value.into(),
+                label: label.into(),
+                description: None,
+                default: value == "default",
+            })
+            .into(),
+    };
+    cx.update(|_, cx| view.update(cx, |view, cx| view.set_providers(&[claude], cx)));
+    cx.run_until_parked();
+}
+
+/// The model is picked in the input box: a draft's goes with its thread, a
+/// thread's is sent at once.
+#[gpui::test]
+fn the_model_is_picked_in_the_input_box(cx: &mut TestAppContext) {
+    let (view, recorder, cx) = open(cx, WorkspaceModel::fixture(1));
+    assert!(
+        cx.debug_bounds(selector::MODEL_PICKER).is_none(),
+        "none known yet"
+    );
+    give_models(&view, cx);
+    click(cx, selector::MODEL_PICKER);
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+    assert!(recorder.sent().is_empty(), "kept for the thread");
+    click(cx, selector::COMPOSER_INPUT);
+    cx.simulate_input("Ship it");
+    cx.simulate_keystrokes("enter");
+    assert!(
+        matches!(&recorder.sent()[..], [WireCommand::CreateThread { model: Some(model), .. }] if model == "opus"),
+        "{:?}",
+        recorder.sent()
+    );
+
+    click(cx, "thread-row-1");
+    click(cx, selector::MODEL_PICKER);
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+    assert_eq!(
+        recorder.sent().last(),
+        Some(&WireCommand::SetThreadModel {
+            thread_id: ThreadId::new(1),
+            model: Some("opus".into()),
+        })
     );
 }

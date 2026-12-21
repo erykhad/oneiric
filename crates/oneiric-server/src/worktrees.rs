@@ -1,7 +1,9 @@
 //! The daemon's executor: [`DaemonExecutor`] runs [`Effect::CreateWorktree`],
-//! [`Effect::RemoveWorktree`], [`Effect::RunGitAction`] and the turn
-//! snapshots ([`Effect::SnapshotTurn`], [`Effect::DropSnapshots`], ADR 0018)
-//! itself, through the user's `git` (`oneiric-git`), and hands every other
+//! [`Effect::RemoveWorktree`], [`Effect::ReadIssue`],
+//! [`Effect::RunGitAction`] and the turn snapshots
+//! ([`Effect::SnapshotTurn`], [`Effect::DropSnapshots`], ADR 0018) itself,
+//! through the user's `git` (`oneiric-git`) and, for an issue a thread
+//! starts from, their `gh` (`oneiric-github`), and hands every other
 //! effect, a thread's turns, to the Claude provider's executor. A new
 //! worktree's setup script runs as part of making it ([`setup`], ADR 0021).
 //!
@@ -18,13 +20,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use oneiric_core::{Command, Effect, ProjectRoot, ThreadId, WorktreeStart};
+use oneiric_core::{Command, Effect, ProjectRoot, StartFrom, ThreadId, WorktreeStart};
 use oneiric_engine::{EffectContext, EffectFuture, Executor, NoExecutor};
-use oneiric_git::Git;
+use oneiric_git::{Git, Listed};
 use oneiric_provider_claude::CommitDrafter;
 use tokio::sync::OwnedMutexGuard;
 
-use crate::{ClaudeExecutor, setup};
+use crate::{ClaudeExecutor, setup, start_from};
 
 /// Each thread's lock, while one of its worktree or snapshot effects runs.
 type Busy = Arc<Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>>;
@@ -37,6 +39,8 @@ pub struct DaemonExecutor {
     worktrees: PathBuf,
     /// What drafts a commit's message when the git button gives none.
     drafter: Arc<dyn CommitDrafter>,
+    /// The user's `gh`, which reads the issue a worktree starts from.
+    gh: Arc<dyn oneiric_github::Gh>,
     /// One lock per thread with a worktree effect running, so removing a
     /// thread's worktree waits for making it to end (a thread deleted
     /// while its worktree is made).
@@ -47,17 +51,19 @@ pub struct DaemonExecutor {
 
 impl DaemonExecutor {
     /// An executor that puts threads' worktrees under `worktrees` (an
-    /// absolute path), runs turns on `claude` and drafts commit messages
-    /// with `drafter`.
+    /// absolute path), reading issues they start from through `gh`, runs
+    /// turns on `claude` and drafts commit messages with `drafter`.
     pub fn new(
         claude: Option<ClaudeExecutor>,
         worktrees: PathBuf,
         drafter: Arc<dyn CommitDrafter>,
+        gh: Arc<dyn oneiric_github::Gh>,
     ) -> Self {
         Self {
             claude,
             worktrees,
             drafter,
+            gh,
             busy: Arc::default(),
             cancels: setup::Cancels::default(),
         }
@@ -85,6 +91,7 @@ impl Executor for DaemonExecutor {
                     thread_id,
                     repo,
                     branch,
+                    from,
                     setup_script,
                     start,
                 },
@@ -95,6 +102,8 @@ impl Executor for DaemonExecutor {
                     path: worktree_path(&self.worktrees, repo, *thread_id),
                     repo: PathBuf::from(repo.as_str()),
                     branch: branch.clone(),
+                    from: from.clone(),
+                    gh: Arc::clone(&self.gh),
                     setup_script: setup_script.clone(),
                     start: start.clone(),
                 };
@@ -113,6 +122,22 @@ impl Executor for DaemonExecutor {
                     cancels.forget(thread_id, &cancelled);
                     release(&busy, thread_id, held);
                     command
+                })
+            }
+            (
+                Effect::ReadIssue {
+                    thread_id,
+                    repo,
+                    issue,
+                },
+                _,
+            ) => {
+                let (thread_id, issue) = (*thread_id, issue.clone());
+                let repo = PathBuf::from(repo.as_str());
+                let gh = Arc::clone(&self.gh);
+                Box::pin(async move {
+                    let text = start_from::issue_text(&repo, &issue, gh.as_ref()).await;
+                    Some(Command::SeedFirstMessage { thread_id, text })
                 })
             }
             (
@@ -302,6 +327,10 @@ struct Making {
     path: PathBuf,
     repo: PathBuf,
     branch: String,
+    /// What the branch starts from.
+    from: StartFrom,
+    /// Reads the issue it starts from, when it goes in the first message.
+    gh: Arc<dyn oneiric_github::Gh>,
     setup_script: Option<String>,
     start: WorktreeStart,
 }
@@ -315,13 +344,14 @@ impl Making {
         let (path, copy) = match self.start {
             WorktreeStart::Add => {
                 let (repo, path, branch) = (self.repo.clone(), self.path.clone(), self.branch);
-                match blocking(move || add(&repo, &path, &branch)).await {
-                    Ok(()) => {}
-                    Err(message) => return fail(message),
+                let from = self.from.clone();
+                if let Err(message) = blocking(move || add(&repo, &path, &branch, &from)).await {
+                    return fail(message);
                 }
                 let made = Command::StartWorktreeCopy {
                     thread_id,
                     path: self.path.to_string_lossy().into_owned(),
+                    seed: start_from::seed(&self.repo, &self.from, self.gh.as_ref()).await,
                 };
                 if !report(ctx, made).await {
                     return None;
@@ -387,23 +417,35 @@ async fn blocking(
 
 /// Make the worktree, or say why it could not be made, for the thread.
 /// What an earlier attempt left (one interrupted, or whose checkout
-/// failed) is taken up: a worktree git already made there is kept, a
-/// folder git does not know (this executor's own, in its worktrees
+/// failed) is taken up: a worktree git already made there is kept, one
+/// it was cut off making is made again, a folder git does not know (this executor's own, in its worktrees
 /// folder) is deleted first, and a branch git made is checked out.
-fn add(repo: &Path, path: &Path, branch: &str) -> Result<(), String> {
+fn add(repo: &Path, path: &Path, branch: &str, from: &StartFrom) -> Result<(), String> {
     let git = Git::find().map_err(|err| err.to_string())?;
     let made = || -> Result<(), oneiric_git::GitError> {
         if path.exists() {
-            if git.is_worktree(repo, path)? {
-                return Ok(());
+            match git.listed(repo, path)? {
+                Listed::Worktree => return Ok(()),
+                // Cut off mid-checkout: its files are not all there. Its
+                // branch is the thread's, if the thread makes one.
+                Listed::Locked => {
+                    git.remove_worktree(repo, path)?;
+                    if from.makes_branch() {
+                        git.delete_branch(repo, branch)?;
+                    }
+                }
+                Listed::No => {
+                    std::fs::remove_dir_all(path).map_err(|source| {
+                        oneiric_git::GitError::Copy {
+                            path: path.to_owned(),
+                            source,
+                        }
+                    })?;
+                    git.remove_worktree(repo, path)?;
+                }
             }
-            std::fs::remove_dir_all(path).map_err(|source| oneiric_git::GitError::Copy {
-                path: path.to_owned(),
-                source,
-            })?;
-            git.remove_worktree(repo, path)?;
         }
-        git.make_worktree(repo, path, branch)
+        start_from::check_out(&git, repo, path, branch, from)
     };
     made().map_err(|err| {
         tracing::warn!(repo = %repo.display(), %err, "could not make a worktree");
@@ -430,7 +472,8 @@ struct Removal {
     recorded: Option<PathBuf>,
     /// Where this executor makes it, for one never recorded.
     path: PathBuf,
-    branch: String,
+    /// The branch to delete; `None` for one the thread checked out.
+    branch: Option<String>,
 }
 
 /// How often, and how far apart, a removal is tried: on Windows the
@@ -440,10 +483,11 @@ const ATTEMPTS: u32 = 10;
 const BETWEEN_ATTEMPTS: Duration = Duration::from_millis(300);
 
 impl Removal {
-    /// Remove the worktree, then delete the branch if the worktree was
-    /// made (recorded, or its folder is there): a worktree that failed
-    /// before git made anything may have failed because the branch was
-    /// someone else's. Says what failed, if anything did.
+    /// Remove the worktree, then delete the branch if the thread made it
+    /// and the worktree was made (recorded, or its folder is there): a
+    /// worktree that failed before git made anything may have failed
+    /// because the branch was someone else's. Says what failed, if
+    /// anything did.
     fn run(self) -> Result<(), String> {
         let made = self.recorded.is_some() || self.path.exists();
         let path = self.recorded.unwrap_or(self.path);
@@ -459,8 +503,10 @@ impl Removal {
         if let Err(message) = remove_folder(&git, &self.repo, &path) {
             failed.push(message);
         }
-        if made && let Err(err) = git.delete_branch(&self.repo, &self.branch) {
-            failed.push(format!("branch {}: {err}", self.branch));
+        if let Some(branch) = self.branch.filter(|_| made)
+            && let Err(err) = git.delete_branch(&self.repo, &branch)
+        {
+            failed.push(format!("branch {branch}: {err}"));
         }
         if failed.is_empty() {
             Ok(())
@@ -597,10 +643,34 @@ mod tests {
         let path = folder.path().join("app").join("thread-2");
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("half.txt"), "left").unwrap();
-        add(root, &path, "oneiric/thread-2").unwrap();
-        assert!(git.is_worktree(root, &path).unwrap());
+        add(root, &path, "oneiric/thread-2", &StartFrom::CurrentCommit).unwrap();
+        assert_eq!(git.listed(root, &path).unwrap(), Listed::Worktree);
         assert!(!path.join("half.txt").exists());
-        add(root, &path, "oneiric/thread-2").unwrap();
+        add(root, &path, "oneiric/thread-2", &StartFrom::CurrentCommit).unwrap();
+
+        // Cut off mid-checkout, git leaves it locked and in part: it is
+        // made again, on an issue's branch too, which was the thread's.
+        let issue = StartFrom::Issue {
+            number: 418,
+            title: "CSV".into(),
+            seed: true,
+            base: None,
+        };
+        let path = folder.path().join("app").join("thread-3");
+        add(root, &path, "418-csv", &issue).unwrap();
+        std::fs::write(path.join("half.txt"), "left").unwrap();
+        let lock = ["worktree", "lock", path.to_str().unwrap()];
+        assert!(
+            oneiric_process::Spawn::background(git.program())
+                .current_dir(root)
+                .args(lock)
+                .run()
+                .unwrap()
+                .success()
+        );
+        add(root, &path, "418-csv", &issue).unwrap();
+        assert_eq!(git.listed(root, &path).unwrap(), Listed::Worktree);
+        assert!(!path.join("half.txt").exists());
     }
 
     /// A recorded path outside the folder (a log edited by hand, or a
@@ -615,7 +685,7 @@ mod tests {
             repo: outside.path().to_owned(),
             recorded: Some(outside.path().to_owned()),
             path: folder.path().join("app").join("thread-2"),
-            branch: "main".into(),
+            branch: Some("main".into()),
         };
         let err = removal.run().unwrap_err();
         assert!(err.contains("not in the worktrees folder"), "{err}");

@@ -78,8 +78,10 @@ async fn thread_in_worktree(client: &mut Client<()>, root: &Path) -> ThreadId {
     };
     assert_eq!(send(client, project).await, Reply::Accepted);
     let thread = WireCommand::CreateThreadInWorktree {
+        model: None,
         title: "t".into(),
         project_id: ProjectId::new(1),
+        start: None,
     };
     match send(client, thread).await {
         Reply::Created(id) => id,

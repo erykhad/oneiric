@@ -2,8 +2,8 @@
 //! [`crate::decide`] accepts or rejects.
 
 use crate::{
-    ApprovalDecision, ApprovalRequest, GitAction, GitStep, ProjectId, SetupFailure, ThreadId,
-    Timestamp, TranscriptItem, TurnOutcome, TurnUsage,
+    ApprovalDecision, ApprovalRequest, GitAction, GitStep, IssueRef, ProjectId, SetupFailure,
+    StartFrom, ThreadId, Timestamp, TranscriptItem, TurnOutcome, TurnUsage,
 };
 
 /// A request to change state. Commands may be rejected.
@@ -19,28 +19,38 @@ pub enum Command {
         project_id: ProjectId,
         name: String,
     },
-    /// Start a thread, in a project or in none.
+    /// Start a thread, in a project or in none, whose provider runs
+    /// `model` (`None`: the user's setting). With an `issue` of its
+    /// project's repository, the issue goes before its first message;
+    /// messages sent before it is read wait in the thread's queue.
     CreateThread {
         title: String,
         project_id: Option<ProjectId>,
+        model: Option<String>,
+        issue: Option<IssueRef>,
     },
     /// Start a thread in project `project_id` that runs in a git worktree
-    /// of its own, on a new branch (ADR 0014). Messages sent before the
-    /// worktree is ready wait in the thread's queue. `setup_script` is the
-    /// setup script the settings give now, to run once it is made (ADR
-    /// 0021); the daemon fills it in.
+    /// of its own (ADR 0014), starting from `start` (ADR 0022). Messages
+    /// sent before the worktree is ready wait in the thread's queue.
+    /// `setup_script` is the setup script the settings give now, to run
+    /// once it is made (ADR 0021); the daemon fills it in. `model` is as
+    /// for [`Command::CreateThread`].
     CreateThreadInWorktree {
         title: String,
         project_id: ProjectId,
+        start: StartFrom,
         setup_script: Option<String>,
+        model: Option<String>,
     },
     /// `git worktree add` made the thread's worktree at `path` (an
     /// absolute path), and the files its `.worktreeinclude` names are
     /// being copied in: what [`crate::Effect::CreateWorktree`] reports
-    /// between its steps (ADR 0021).
+    /// between its steps (ADR 0021). `seed` is what goes before the
+    /// thread's first message (an issue, when asked for; ADR 0022).
     StartWorktreeCopy {
         thread_id: ThreadId,
         path: String,
+        seed: Option<String>,
     },
     /// Retry the step of setting up the thread's worktree that failed
     /// (ADR 0021): making it, copying files into it, or its setup script,
@@ -193,6 +203,23 @@ pub enum Command {
     SetAutoResume {
         thread_id: ThreadId,
         auto_resume: Option<bool>,
+    },
+
+    /// Choose the model the thread's provider runs, by the name the
+    /// provider gives it, or `None` to follow the user's setting. It takes
+    /// effect with the thread's next turn.
+    SetThreadModel {
+        thread_id: ThreadId,
+        model: Option<String>,
+    },
+
+    /// The issue the thread starts from was read (or could not be, and is
+    /// only named): `text` goes before its first message. What
+    /// [`crate::Effect::ReadIssue`] reports. The first queued message, if
+    /// any, is sent.
+    SeedFirstMessage {
+        thread_id: ThreadId,
+        text: String,
     },
 
     /// Stop the thread's running turn: its provider is asked to interrupt

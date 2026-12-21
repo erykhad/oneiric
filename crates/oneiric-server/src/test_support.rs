@@ -24,7 +24,7 @@ use std::time::Duration;
 use oneiric_core::Timestamp;
 use oneiric_engine::{Clock, EngineHandle};
 pub use oneiric_github::testing::FakeGh;
-pub use oneiric_github::{Checks, PrState, PullRequest, Review};
+pub use oneiric_github::{Checks, IssueText, OpenPull, PrState, PullRequest, Review};
 use oneiric_protocol::settings::SettingOverride;
 pub use oneiric_provider_claude::testing::{
     Drafted, FakeClaude, NOT_LOGGED_IN_OUTPUT, Recorded, draft_output,
@@ -296,6 +296,7 @@ impl TestDaemon {
                 None,
                 daemon.worktrees.path().to_owned(),
                 daemon.drafter.clone(),
+                Arc::clone(&daemon.github.gh),
             ),
         );
         daemon
@@ -430,6 +431,7 @@ impl TestDaemon {
                 self.executor.clone(),
                 self.worktrees.path().to_owned(),
                 self.drafter.clone(),
+                Arc::clone(&self.github.gh),
             ),
         );
     }

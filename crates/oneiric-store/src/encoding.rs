@@ -14,7 +14,7 @@
 //! restores the snapshot instead of migrating down).
 
 use oneiric_core::{
-    AlwaysAllow, ApprovalRequest, Effect, Event, PermissionMode, ProjectId, ProjectRoot,
+    AlwaysAllow, ApprovalRequest, Effect, Event, IssueRef, PermissionMode, ProjectId, ProjectRoot,
     SetupFailure, ThreadId, Timestamp, TurnOutcome, TurnPoint, TurnUsage, WorkingFolder,
     WorktreeStart,
 };
@@ -22,12 +22,14 @@ use serde::{Deserialize, Serialize};
 
 mod approval;
 mod git;
+mod start;
 mod transcript;
 
 use approval::{
     StoredAlways, StoredApprovalOutcome, StoredDecision, StoredPermissionMode, StoredRequestKind,
 };
 use git::{StoredGitAction, StoredGitStep};
+use start::{StoredStart, start_of, stored_start};
 use transcript::StoredItem;
 
 /// An event as stored in the `payload` column.
@@ -94,6 +96,18 @@ enum Stored {
         thread_id: u64,
         /// `null`: the thread follows the user's setting.
         auto_resume: Option<bool>,
+    },
+    /// Schema 18.
+    ThreadModelSet {
+        thread_id: u64,
+        /// `null`: the thread follows the user's setting.
+        model: Option<String>,
+    },
+    /// Schema 18.
+    IssueRequested {
+        thread_id: u64,
+        number: u64,
+        title: String,
     },
     /// Schema 12.
     PermissionModeSet {
@@ -191,6 +205,10 @@ enum Stored {
     WorktreeRequested {
         thread_id: u64,
         branch: String,
+        /// What it starts from; absent: the current commit (and in every
+        /// row written before schema 18).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<StoredStart>,
         /// Schema 17: the setup script to run once it is made.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         setup_script: Option<String>,
@@ -209,6 +227,11 @@ enum Stored {
     /// Schema 17.
     WorktreeSetupSkipped {
         thread_id: u64,
+    },
+    /// Schema 18.
+    FirstMessageSeeded {
+        thread_id: u64,
+        text: String,
     },
     WorktreeCreated {
         thread_id: u64,
@@ -427,6 +450,15 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             text: text.clone(),
             started_at: started_at.as_millis(),
         },
+        Event::ThreadModelSet { thread_id, model } => Stored::ThreadModelSet {
+            thread_id: thread_id.get(),
+            model: model.clone(),
+        },
+        Event::IssueRequested { thread_id, issue } => Stored::IssueRequested {
+            thread_id: thread_id.get(),
+            number: issue.number,
+            title: issue.title.clone(),
+        },
         Event::AutoResumeSet {
             thread_id,
             auto_resume,
@@ -559,10 +591,12 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
         Event::WorktreeRequested {
             thread_id,
             branch,
+            start,
             setup_script,
         } => Stored::WorktreeRequested {
             thread_id: thread_id.get(),
             branch: branch.clone(),
+            start: stored_start(start),
             setup_script: setup_script.clone(),
         },
         Event::WorktreeCopyStarted { thread_id, path } => Stored::WorktreeCopyStarted {
@@ -578,6 +612,10 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
         },
         Event::WorktreeSetupSkipped { thread_id } => Stored::WorktreeSetupSkipped {
             thread_id: thread_id.get(),
+        },
+        Event::FirstMessageSeeded { thread_id, text } => Stored::FirstMessageSeeded {
+            thread_id: thread_id.get(),
+            text: text.clone(),
         },
         Event::WorktreeCreated { thread_id, path } => Stored::WorktreeCreated {
             thread_id: thread_id.get(),
@@ -720,6 +758,18 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             text,
             started_at: Timestamp::from_millis(started_at),
         },
+        Stored::ThreadModelSet { thread_id, model } => Event::ThreadModelSet {
+            thread_id: ThreadId::new(thread_id),
+            model,
+        },
+        Stored::IssueRequested {
+            thread_id,
+            number,
+            title,
+        } => Event::IssueRequested {
+            thread_id: ThreadId::new(thread_id),
+            issue: IssueRef { number, title },
+        },
         Stored::AutoResumeSet {
             thread_id,
             auto_resume,
@@ -860,10 +910,12 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
         Stored::WorktreeRequested {
             thread_id,
             branch,
+            start,
             setup_script,
         } => Event::WorktreeRequested {
             thread_id: ThreadId::new(thread_id),
             branch,
+            start: start_of(start),
             setup_script,
         },
         Stored::WorktreeCopyStarted { thread_id, path } => Event::WorktreeCopyStarted {
@@ -879,6 +931,10 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
         },
         Stored::WorktreeSetupSkipped { thread_id } => Event::WorktreeSetupSkipped {
             thread_id: ThreadId::new(thread_id),
+        },
+        Stored::FirstMessageSeeded { thread_id, text } => Event::FirstMessageSeeded {
+            thread_id: ThreadId::new(thread_id),
+            text,
         },
         Stored::WorktreeCreated { thread_id, path } => Event::WorktreeCreated {
             thread_id: ThreadId::new(thread_id),
@@ -976,6 +1032,10 @@ enum StoredEffect {
         /// in every row written before schema 12).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission_mode: Option<StoredPermissionMode>,
+        /// The thread's own model (schema 18); absent: it follows the
+        /// setting (and in every row written before threads had one).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     ResumeTurn {
         thread_id: u64,
@@ -989,6 +1049,17 @@ enum StoredEffect {
         auto_resume: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission_mode: Option<StoredPermissionMode>,
+        /// The thread's own model (schema 18); absent: it follows the
+        /// setting (and in every row written before threads had one).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    /// Schema 18.
+    ReadIssue {
+        thread_id: u64,
+        repo: String,
+        number: u64,
+        title: String,
     },
     ApplyAutoResume {
         thread_id: u64,
@@ -1012,6 +1083,10 @@ enum StoredEffect {
         thread_id: u64,
         repo: String,
         branch: String,
+        /// What it starts from; absent: the current commit (and in every
+        /// row written before schema 18).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<StoredStart>,
         /// Schema 17: the setup script to run once it is made.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         setup_script: Option<String>,
@@ -1026,7 +1101,10 @@ enum StoredEffect {
         /// Where it was recorded; absent if it never was.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
-        branch: String,
+        /// The branch to delete; absent: the thread checked out a branch
+        /// that was there before it, which stays (schema 18).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
     },
     /// Schema 15.
     RunGitAction {
@@ -1075,6 +1153,7 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             resume,
             auto_resume,
             permission_mode,
+            model,
         } => StoredEffect::RunTurn {
             thread_id: thread_id.get(),
             turn: *turn,
@@ -1084,6 +1163,7 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             resume: resume.clone(),
             auto_resume: *auto_resume,
             permission_mode: permission_mode.map(StoredPermissionMode::from),
+            model: model.clone(),
         },
         Effect::ResumeTurn {
             thread_id,
@@ -1092,6 +1172,7 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             session,
             auto_resume,
             permission_mode,
+            model,
         } => StoredEffect::ResumeTurn {
             thread_id: thread_id.get(),
             turn: *turn,
@@ -1100,6 +1181,17 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             session: session.clone(),
             auto_resume: *auto_resume,
             permission_mode: permission_mode.map(StoredPermissionMode::from),
+            model: model.clone(),
+        },
+        Effect::ReadIssue {
+            thread_id,
+            repo,
+            issue,
+        } => StoredEffect::ReadIssue {
+            thread_id: thread_id.get(),
+            repo: repo.as_str().to_owned(),
+            number: issue.number,
+            title: issue.title.clone(),
         },
         Effect::ApplyAutoResume {
             thread_id,
@@ -1130,12 +1222,14 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             thread_id,
             repo,
             branch,
+            from,
             setup_script,
             start,
         } => StoredEffect::CreateWorktree {
             thread_id: thread_id.get(),
             repo: repo.as_str().to_owned(),
             branch: branch.clone(),
+            from: stored_start(from),
             setup_script: setup_script.clone(),
             start: match start {
                 WorktreeStart::Add => None,
@@ -1206,6 +1300,7 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             resume,
             auto_resume,
             permission_mode,
+            model,
         } => Effect::RunTurn {
             thread_id: ThreadId::new(thread_id),
             turn,
@@ -1214,6 +1309,7 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             resume,
             auto_resume,
             permission_mode: permission_mode.map(PermissionMode::from),
+            model,
         },
         StoredEffect::ResumeTurn {
             thread_id,
@@ -1223,6 +1319,7 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             session,
             auto_resume,
             permission_mode,
+            model,
         } => Effect::ResumeTurn {
             thread_id: ThreadId::new(thread_id),
             turn,
@@ -1230,6 +1327,17 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             session,
             auto_resume,
             permission_mode: permission_mode.map(PermissionMode::from),
+            model,
+        },
+        StoredEffect::ReadIssue {
+            thread_id,
+            repo,
+            number,
+            title,
+        } => Effect::ReadIssue {
+            thread_id: ThreadId::new(thread_id),
+            repo: ProjectRoot::from_stored(repo),
+            issue: IssueRef { number, title },
         },
         StoredEffect::ApplyAutoResume {
             thread_id,
@@ -1260,12 +1368,14 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             thread_id,
             repo,
             branch,
+            from,
             setup_script,
             start,
         } => Effect::CreateWorktree {
             thread_id: ThreadId::new(thread_id),
             repo: ProjectRoot::from_stored(repo),
             branch,
+            from: start_of(from),
             setup_script,
             start: match start {
                 None => WorktreeStart::Add,
@@ -1350,8 +1460,8 @@ mod tests {
     use super::*;
     use oneiric_core::{
         AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, FileChange, GitAction, GitStep,
-        ItemKind, PermissionMode, Question, QuestionOption, RequestKind, TaskEnded, TaskStarted,
-        TaskStatus, ToolCall, ToolKind, ToolStatus, TranscriptItem,
+        ItemKind, PermissionMode, Question, QuestionOption, RequestKind, StartFrom, TaskEnded,
+        TaskStarted, TaskStatus, ToolCall, ToolKind, ToolStatus, TranscriptItem,
     };
 
     /// Every event variant and exactly the JSON it is stored as. A failure
@@ -1461,6 +1571,55 @@ mod tests {
                     session_id: "0f8c".into(),
                 },
                 r#"{"type":"provider_session_started","thread_id":3,"session_id":"0f8c"}"#,
+            ),
+            (
+                Event::ThreadModelSet {
+                    thread_id: ThreadId::new(3),
+                    model: Some("opus".into()),
+                },
+                r#"{"type":"thread_model_set","thread_id":3,"model":"opus"}"#,
+            ),
+            (
+                Event::ThreadModelSet {
+                    thread_id: ThreadId::new(3),
+                    model: None,
+                },
+                r#"{"type":"thread_model_set","thread_id":3,"model":null}"#,
+            ),
+            (
+                Event::IssueRequested {
+                    thread_id: ThreadId::new(3),
+                    issue: IssueRef {
+                        number: 418,
+                        title: "CSV emoji".into(),
+                    },
+                },
+                r#"{"type":"issue_requested","thread_id":3,"number":418,"title":"CSV emoji"}"#,
+            ),
+            (
+                Event::WorktreeRequested {
+                    thread_id: ThreadId::new(3),
+                    branch: "oneiric/thread-3".into(),
+                    start: StartFrom::BaseBranch {
+                        name: "release/2".into(),
+                    },
+                    setup_script: None,
+                },
+                r#"{"type":"worktree_requested","thread_id":3,"branch":"oneiric/thread-3","start":{"from":"base_branch","name":"release/2"}}"#,
+            ),
+            (
+                Event::WorktreeRequested {
+                    thread_id: ThreadId::new(3),
+                    branch: "418-csv-emoji".into(),
+                    start: StartFrom::Issue {
+                        number: 418,
+                        title: "CSV emoji".into(),
+                        seed: true,
+                        base: Some("release/2".into()),
+                    },
+                    setup_script: None,
+                },
+                r#"{"type":"worktree_requested","thread_id":3,"branch":"418-csv-emoji","start":{"from":"issue","number":418,"title":"CSV emoji","seed":true,"base":"release/2"}}"#,
             ),
             (
                 Event::AutoResumeSet {
@@ -1983,6 +2142,7 @@ mod tests {
                 Event::WorktreeRequested {
                     thread_id: ThreadId::new(3),
                     branch: "oneiric/thread-3".into(),
+                    start: StartFrom::CurrentCommit,
                     setup_script: None,
                 },
                 r#"{"type":"worktree_requested","thread_id":3,"branch":"oneiric/thread-3"}"#,
@@ -1991,6 +2151,7 @@ mod tests {
                 Event::WorktreeRequested {
                     thread_id: ThreadId::new(3),
                     branch: "oneiric/thread-3".into(),
+                    start: StartFrom::CurrentCommit,
                     setup_script: Some("pnpm i".into()),
                 },
                 r#"{"type":"worktree_requested","thread_id":3,"branch":"oneiric/thread-3","setup_script":"pnpm i"}"#,
@@ -2021,6 +2182,59 @@ mod tests {
                     thread_id: ThreadId::new(3),
                 },
                 r#"{"type":"worktree_setup_skipped","thread_id":3}"#,
+            ),
+            (
+                Event::WorktreeRequested {
+                    thread_id: ThreadId::new(3),
+                    branch: "oneiric/thread-3".into(),
+                    start: StartFrom::DefaultBranch,
+                    setup_script: None,
+                },
+                r#"{"type":"worktree_requested","thread_id":3,"branch":"oneiric/thread-3","start":{"from":"default_branch"}}"#,
+            ),
+            (
+                Event::WorktreeRequested {
+                    thread_id: ThreadId::new(3),
+                    branch: "feature/x".into(),
+                    start: StartFrom::Branch {
+                        name: "feature/x".into(),
+                    },
+                    setup_script: None,
+                },
+                r#"{"type":"worktree_requested","thread_id":3,"branch":"feature/x","start":{"from":"branch","name":"feature/x"}}"#,
+            ),
+            (
+                Event::WorktreeRequested {
+                    thread_id: ThreadId::new(3),
+                    branch: "fix-csv".into(),
+                    start: StartFrom::PullRequest {
+                        number: 131,
+                        branch: "fix-csv".into(),
+                    },
+                    setup_script: None,
+                },
+                r#"{"type":"worktree_requested","thread_id":3,"branch":"fix-csv","start":{"from":"pull_request","number":131,"branch":"fix-csv"}}"#,
+            ),
+            (
+                Event::WorktreeRequested {
+                    thread_id: ThreadId::new(3),
+                    branch: "418-csv-emoji".into(),
+                    start: StartFrom::Issue {
+                        base: None,
+                        number: 418,
+                        title: "CSV emoji".into(),
+                        seed: true,
+                    },
+                    setup_script: None,
+                },
+                r#"{"type":"worktree_requested","thread_id":3,"branch":"418-csv-emoji","start":{"from":"issue","number":418,"title":"CSV emoji","seed":true}}"#,
+            ),
+            (
+                Event::FirstMessageSeeded {
+                    thread_id: ThreadId::new(3),
+                    text: "Issue #418".into(),
+                },
+                r#"{"type":"first_message_seeded","thread_id":3,"text":"Issue #418"}"#,
             ),
             (
                 Event::WorktreeCreated {
@@ -2195,6 +2409,8 @@ mod tests {
                 | Event::TurnStarted { .. }
                 | Event::ProviderSessionStarted { .. }
                 | Event::AutoResumeSet { .. }
+                | Event::ThreadModelSet { .. }
+                | Event::IssueRequested { .. }
                 | Event::PermissionModeSet { .. }
                 | Event::UsageLimitWaitStarted { .. }
                 | Event::UsageLimitWaitEnded { .. }
@@ -2217,6 +2433,7 @@ mod tests {
                 | Event::WorktreeCreated { .. }
                 | Event::WorktreeSetupStarted { .. }
                 | Event::WorktreeSetupEnded { .. }
+                | Event::FirstMessageSeeded { .. }
                 | Event::WorktreeFailed { .. }
                 | Event::GitActionStarted { .. }
                 | Event::GitStepDone { .. }
@@ -2224,7 +2441,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 78);
+        assert_eq!(pinned().len(), 88);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as
@@ -2235,6 +2452,7 @@ mod tests {
         let pinned = [
             (
                 Effect::RunTurn {
+                    model: None,
                     thread_id: ThreadId::new(3),
                     turn: 2,
                     text: "Reply with: hello".into(),
@@ -2249,6 +2467,7 @@ mod tests {
             ),
             (
                 Effect::RunTurn {
+                    model: None,
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     text: "hi".into(),
@@ -2261,6 +2480,7 @@ mod tests {
             ),
             (
                 Effect::RunTurn {
+                    model: None,
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     text: "hi".into(),
@@ -2273,6 +2493,7 @@ mod tests {
             ),
             (
                 Effect::RunTurn {
+                    model: None,
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     text: "hi".into(),
@@ -2285,6 +2506,7 @@ mod tests {
             ),
             (
                 Effect::ResumeTurn {
+                    model: None,
                     thread_id: ThreadId::new(3),
                     turn: 2,
                     folder: WorkingFolder::Project(ProjectRoot::from_stored(
@@ -2298,6 +2520,7 @@ mod tests {
             ),
             (
                 Effect::ResumeTurn {
+                    model: None,
                     thread_id: ThreadId::new(3),
                     turn: 2,
                     folder: WorkingFolder::Home,
@@ -2309,6 +2532,7 @@ mod tests {
             ),
             (
                 Effect::ResumeTurn {
+                    model: None,
                     thread_id: ThreadId::new(3),
                     turn: 2,
                     folder: WorkingFolder::Home,
@@ -2324,6 +2548,30 @@ mod tests {
                     auto_resume: None,
                 },
                 r#"{"type":"apply_auto_resume","thread_id":3,"auto_resume":null}"#,
+            ),
+            (
+                Effect::RunTurn {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    text: "hi".into(),
+                    folder: WorkingFolder::Home,
+                    resume: None,
+                    auto_resume: None,
+                    permission_mode: None,
+                    model: Some("opus".into()),
+                },
+                r#"{"type":"run_turn","thread_id":3,"turn":1,"text":"hi","model":"opus"}"#,
+            ),
+            (
+                Effect::ReadIssue {
+                    thread_id: ThreadId::new(3),
+                    repo: ProjectRoot::from_stored("C:\\work\\app".into()),
+                    issue: IssueRef {
+                        number: 418,
+                        title: "CSV emoji".into(),
+                    },
+                },
+                r#"{"type":"read_issue","thread_id":3,"repo":"C:\\work\\app","number":418,"title":"CSV emoji"}"#,
             ),
             (
                 Effect::ApplyAutoResume {
@@ -2410,6 +2658,7 @@ mod tests {
             ),
             (
                 Effect::RunTurn {
+                    model: None,
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     text: "hi".into(),
@@ -2422,6 +2671,7 @@ mod tests {
             ),
             (
                 Effect::ResumeTurn {
+                    model: None,
                     thread_id: ThreadId::new(3),
                     turn: 2,
                     folder: WorkingFolder::Worktree("C:\\wt\\app\\thread-3".into()),
@@ -2436,6 +2686,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     repo: ProjectRoot::from_stored("C:\\work\\app".into()),
                     branch: "oneiric/thread-3".into(),
+                    from: StartFrom::CurrentCommit,
                     setup_script: None,
                     start: WorktreeStart::Add,
                 },
@@ -2446,6 +2697,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     repo: ProjectRoot::from_stored("C:\\work\\app".into()),
                     branch: "oneiric/thread-3".into(),
+                    from: StartFrom::CurrentCommit,
                     setup_script: Some("pnpm i".into()),
                     start: WorktreeStart::Copy {
                         path: "C:\\wt\\app\\thread-3".into(),
@@ -2458,6 +2710,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     repo: ProjectRoot::from_stored("C:\\work\\app".into()),
                     branch: "oneiric/thread-3".into(),
+                    from: StartFrom::CurrentCommit,
                     setup_script: Some("pnpm i".into()),
                     start: WorktreeStart::Script {
                         path: "C:\\wt\\app\\thread-3".into(),
@@ -2466,11 +2719,25 @@ mod tests {
                 r#"{"type":"create_worktree","thread_id":3,"repo":"C:\\work\\app","branch":"oneiric/thread-3","setup_script":"pnpm i","start":{"step":"script","path":"C:\\wt\\app\\thread-3"}}"#,
             ),
             (
+                Effect::CreateWorktree {
+                    thread_id: ThreadId::new(3),
+                    repo: ProjectRoot::from_stored("C:\\work\\app".into()),
+                    branch: "fix-csv".into(),
+                    from: StartFrom::PullRequest {
+                        number: 131,
+                        branch: "fix-csv".into(),
+                    },
+                    setup_script: None,
+                    start: WorktreeStart::Add,
+                },
+                r#"{"type":"create_worktree","thread_id":3,"repo":"C:\\work\\app","branch":"fix-csv","from":{"from":"pull_request","number":131,"branch":"fix-csv"}}"#,
+            ),
+            (
                 Effect::RemoveWorktree {
                     thread_id: ThreadId::new(3),
                     repo: ProjectRoot::from_stored("C:\\work\\app".into()),
                     path: Some("C:\\wt\\app\\thread-3".into()),
-                    branch: "oneiric/thread-3".into(),
+                    branch: Some("oneiric/thread-3".into()),
                 },
                 r#"{"type":"remove_worktree","thread_id":3,"repo":"C:\\work\\app","path":"C:\\wt\\app\\thread-3","branch":"oneiric/thread-3"}"#,
             ),
@@ -2479,9 +2746,18 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     repo: ProjectRoot::from_stored("C:\\work\\app".into()),
                     path: None,
-                    branch: "oneiric/thread-3".into(),
+                    branch: Some("oneiric/thread-3".into()),
                 },
                 r#"{"type":"remove_worktree","thread_id":3,"repo":"C:\\work\\app","branch":"oneiric/thread-3"}"#,
+            ),
+            (
+                Effect::RemoveWorktree {
+                    thread_id: ThreadId::new(3),
+                    repo: ProjectRoot::from_stored("C:\\work\\app".into()),
+                    path: Some("C:\\wt\\app\\thread-3".into()),
+                    branch: None,
+                },
+                r#"{"type":"remove_worktree","thread_id":3,"repo":"C:\\work\\app","path":"C:\\wt\\app\\thread-3"}"#,
             ),
             (
                 Effect::RunGitAction {
@@ -2540,6 +2816,7 @@ mod tests {
                 Effect::RunTurn { .. }
                 | Effect::ResumeTurn { .. }
                 | Effect::ApplyAutoResume { .. }
+                | Effect::ReadIssue { .. }
                 | Effect::AnswerApproval { .. }
                 | Effect::StopTurn { .. }
                 | Effect::EndRun { .. }

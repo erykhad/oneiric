@@ -203,6 +203,8 @@ mod tests {
         for i in 0..n {
             engine
                 .execute(Command::CreateThread {
+                    issue: None,
+                    model: None,
                     title: format!("t{i}"),
                     project_id: None,
                 })
@@ -246,6 +248,8 @@ mod tests {
     async fn create_in(engine: &EngineHandle, project: u64, title: &str) {
         engine
             .execute(Command::CreateThread {
+                issue: None,
+                model: None,
                 title: title.into(),
                 project_id: Some(ProjectId::new(project)),
             })

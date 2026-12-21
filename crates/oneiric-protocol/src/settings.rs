@@ -78,8 +78,8 @@ pub struct ClaudeSettings {
     pub path: Option<String>,
     /// The model new threads start with, by the name claude gives it
     /// (opus, sonnet). Unset, claude picks its own default (your own Claude
-    /// settings may choose it). Applies the next time a thread's claude
-    /// starts.
+    /// settings may choose it). Applies with a thread's next message,
+    /// unless the thread has a model of its own.
     #[schemars(
         title = "Default model",
         extend("x-oneiric-scope" = "user", "x-oneiric-control" = "model")
