@@ -144,6 +144,17 @@ fn default_start(git: &Git, repo: &Path) -> Result<String, oneiric_git::GitError
     })
 }
 
+/// Where [`default_start`] will start, in the words a client shows, as far
+/// as is known without asking `origin`: its default branch, or what is
+/// checked out with no `origin`.
+fn default_base(git: &Git, repo: &Path) -> Option<String> {
+    match git.has_origin(repo) {
+        Ok(true) => git.origin_default(repo).ok().flatten(),
+        Ok(false) => git.current(repo),
+        Err(_) => None,
+    }
+}
+
 /// Where a new branch from the branch `base` starts: `origin`'s latest,
 /// unless the local one has commits of its own.
 fn base_start(git: &Git, repo: &Path, base: &str) -> Result<String, oneiric_git::GitError> {
@@ -233,10 +244,9 @@ pub(crate) async fn find(
     }
     let base = {
         let (git, repo) = (git.clone(), repo.clone());
-        tokio::task::spawn_blocking(move || git.origin_default(&repo))
+        tokio::task::spawn_blocking(move || default_base(&git, &repo))
             .await
             .ok()
-            .and_then(Result::ok)
             .flatten()
     };
     let points = match kind {

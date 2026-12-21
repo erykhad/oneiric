@@ -2757,15 +2757,22 @@ mod tests {
         assert_eq!(model.start_picker().issue(), None);
         assert_eq!(model.model_choice().unwrap().label, "Default");
 
-        // Thread 3 is project 2's only one: archived, a draft there.
+        // The only thread there is, archived: a draft in its place, with
+        // what was picked before the thread was shown gone.
+        let mut model = WorkspaceModel::default();
+        model.set_status(ConnectionStatus::Connected);
+        let mut only = thread(9, None, "only");
+        model.show_snapshot(&[], std::slice::from_ref(&only));
         model.start_draft(Group::NoProject);
-        let before = model.start_picker().draft();
-        model.select_thread(ThreadId::new(3));
-        let row = archived(thread(3, Some(2), "t"), |t| t.archived_at_ms = Some(1));
-        model.upsert_thread(&row);
-        if let Selection::Draft(_) = model.selection() {
-            assert_ne!(model.start_picker().draft(), before);
-        }
+        model.pick_start(StartPick::Base("release/2".into()));
+        model.select_thread(ThreadId::new(9));
+        only.archived_at_ms = Some(1);
+        model.upsert_thread(&only);
+        assert_eq!(model.selection(), Selection::Draft(Group::NoProject));
+        assert_eq!(
+            model.start_picker().worktree_start(),
+            WireStartFrom::DefaultBranch
+        );
     }
 
     /// While the daemon is away a draft asks nothing, and asks once it is

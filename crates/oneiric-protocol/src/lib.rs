@@ -446,8 +446,9 @@ pub enum ServerMessage {
         body: String,
     },
     /// What a `find_start_points` found, best match first. `base` is
-    /// where a new branch starts (`origin/main`), when the project knows
-    /// `origin`'s default branch without asking it. `no_repository` (left
+    /// where a new branch starts by default: `origin`'s default branch
+    /// (`origin/main`), when the project knows it without asking `origin`,
+    /// or with no `origin` the branch or commit checked out. `no_repository` (left
     /// out when false): the project's folder is in no git repository, or
     /// git is not installed, so it has nothing to start from and no
     /// worktree can be made of it.

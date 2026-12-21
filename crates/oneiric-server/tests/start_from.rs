@@ -491,3 +491,27 @@ async fn an_issues_branch_that_was_there_is_refused_and_never_deleted() {
         "418-csv-export-breaks-on-emoji"
     );
 }
+
+/// With no `origin`, a new branch starts from what is checked out, and the
+/// client is told so.
+#[tokio::test]
+async fn with_no_origin_the_default_base_is_what_is_checked_out() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = repositories(folder.path());
+    git(&app, &["remote", "remove", "origin"]);
+    git(&app, &["switch", "-q", "-c", "mine"]);
+    commit(&app, "mine.txt", "my work");
+    let daemon = TestDaemon::start_with_github(github()).await;
+    let mut client = connect(&daemon).await;
+    project(&mut client, &app).await;
+    let Reply::StartPoints { base, .. } = find(&mut client, WireStartKind::Branch, "").await else {
+        panic!("expected start points");
+    };
+    assert_eq!(base.as_deref(), Some("mine"));
+    let id = start(&mut client, WireStartFrom::DefaultBranch).await;
+    let row = until_made(&mut client, id).await;
+    assert_eq!(
+        git_out(&ready_path(&row), &["log", "-1", "--format=%s"]),
+        "my work"
+    );
+}

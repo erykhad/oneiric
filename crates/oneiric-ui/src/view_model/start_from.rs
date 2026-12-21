@@ -65,6 +65,9 @@ pub struct StartRow {
     pub note: &'static str,
     /// It is what is picked now.
     pub checked: bool,
+    /// It can be picked: not while it answers an earlier search than what
+    /// is typed now, so Enter picks nothing the user has not seen.
+    pub enabled: bool,
 }
 
 /// What the daemon found for a search.
@@ -88,7 +91,7 @@ pub enum NoStartPoints {
 }
 
 /// The base branch while the daemon has not said which is the default.
-const DEFAULT_BASE: &str = "Default branch";
+const DEFAULT_BASE: &str = "Default base";
 /// The issue picker with nothing picked, and the row that unpicks one.
 const ISSUE_LABEL: &str = "Issue";
 const NO_ISSUE: &str = "No issue";
@@ -103,6 +106,8 @@ struct Found {
     /// The latest search has not been answered.
     loading: bool,
     points: Vec<WireStartPoint>,
+    /// The query they were found for.
+    found_for: String,
     /// Why nothing could be found, in the daemon's words.
     problem: Option<String>,
 }
@@ -119,8 +124,8 @@ pub struct StartPicker {
     asked: bool,
     issues: Found,
     bases: Found,
-    /// Where a new branch starts by default (`origin/main`), once the
-    /// daemon said.
+    /// Where a new branch starts by default (`origin/main`, or the current
+    /// branch with no `origin`), once the daemon said.
     default_base: Option<String>,
     issue: Option<WireIssueRef>,
     /// The base branch picked; `None`: the default.
@@ -226,6 +231,7 @@ impl StartPicker {
         };
         let found = self.found_in_mut(list);
         found.loading = false;
+        found.found_for.clone_from(&found.query);
         match answer {
             Ok(StartPoints { base, points, .. }) => {
                 found.points = points;
@@ -260,6 +266,7 @@ impl StartPicker {
     pub fn rows(&self, list: StartList) -> Vec<StartRow> {
         let found = self.found_in(list);
         let searching = !found.query.trim().is_empty();
+        let enabled = found.found_for == found.query;
         let mut rows = Vec::new();
         match list {
             StartList::Issues if self.issue.is_some() && !searching => rows.push(StartRow {
@@ -268,6 +275,7 @@ impl StartPicker {
                 label: NO_ISSUE.to_owned(),
                 note: "",
                 checked: false,
+                enabled: true,
             }),
             StartList::Bases if !searching => rows.push(StartRow {
                 pick: StartPick::DefaultBase,
@@ -275,6 +283,7 @@ impl StartPicker {
                 label: self.default_base().to_owned(),
                 note: "default",
                 checked: self.base.is_none(),
+                enabled: true,
             }),
             StartList::Issues | StartList::Bases => {}
         }
@@ -290,6 +299,7 @@ impl StartPicker {
                     number: Some(format!("#{number}")),
                     label: title.clone(),
                     note: "",
+                    enabled,
                 })
             }
             WireStartPoint::Branch { name, local } => Some(StartRow {
@@ -298,6 +308,7 @@ impl StartPicker {
                 number: None,
                 label: name.clone(),
                 note: if *local { "local" } else { "origin" },
+                enabled,
             }),
             // Neither list asks for pull requests.
             WireStartPoint::PullRequest { .. } => None,
@@ -426,7 +437,7 @@ mod tests {
     #[test]
     fn a_new_branch_starts_from_the_default_branch_until_another_is_picked() {
         let mut picker = StartPicker::default();
-        assert_eq!(picker.label(StartList::Bases), "Default branch");
+        assert_eq!(picker.label(StartList::Bases), "Default base");
         let search = picker.first_search().unwrap();
         assert_eq!(search.kind, WireStartKind::Branch);
         assert_eq!(picker.first_search(), None, "once");
@@ -547,9 +558,27 @@ mod tests {
         assert_eq!(picker.worktree_start(), WireStartFrom::DefaultBranch);
         let new = picker.first_search().unwrap();
         picker.found(old.id, ok(Some("origin/old"), Vec::new()));
-        assert_eq!(picker.label(StartList::Bases), "Default branch");
+        assert_eq!(picker.label(StartList::Bases), "Default base");
         picker.found(new.id, ok(Some("origin/main"), Vec::new()));
         assert_eq!(picker.label(StartList::Bases), "origin/main");
+    }
+
+    /// While what is typed has no answer yet, the rows found for the search
+    /// before it stay, but none can be picked.
+    #[test]
+    fn rows_of_an_earlier_search_cannot_be_picked() {
+        let mut picker = StartPicker::default();
+        let first = picker.open(StartList::Issues);
+        picker.found(first.id, ok(None, vec![issue(7, "Newest")]));
+        assert!(picker.rows(StartList::Issues)[0].enabled);
+        let typed = picker.set_query(StartList::Issues, "csv");
+        let rows = picker.rows(StartList::Issues);
+        assert_eq!((rows.len(), rows[0].enabled), (1, false));
+        picker.found(typed, ok(None, vec![issue(9, "CSV")]));
+        assert!(picker.rows(StartList::Issues)[0].enabled);
+        // Opened again, what was found for "csv" is not the empty search's.
+        picker.open(StartList::Issues);
+        assert!(!picker.rows(StartList::Issues)[0].enabled);
     }
 
     /// A first search lost with the connection is asked again, for what is

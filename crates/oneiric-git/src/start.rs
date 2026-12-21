@@ -100,6 +100,17 @@ impl Git {
         Ok(!found.iter().all(u8::is_ascii_whitespace))
     }
 
+    /// What `repo` has checked out: its current branch, or its commit's
+    /// short name while on none; `None` if git cannot say.
+    pub fn current(&self, repo: &Path) -> Option<String> {
+        let name = |args: &[&str]| {
+            let out = self.run(repo, args).ok()?;
+            Some(String::from_utf8_lossy(&out).trim().to_owned()).filter(|name| !name.is_empty())
+        };
+        name(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .or_else(|| name(&["rev-parse", "--short", "HEAD"]))
+    }
+
     /// [`ORIGIN`]'s default branch as the repository last saw it
     /// (`origin/main`), without the network; `None` if it is not known
     /// (no `origin`, or it was added without a clone or `remote set-head`).
@@ -152,8 +163,8 @@ impl Git {
     /// out `checkout`. `path`'s parent folders are made as needed; `path`
     /// itself must not exist, a new branch must be new, and an existing
     /// one must not be checked out elsewhere, or git refuses. A new branch
-    /// git made before the checkout failed is deleted again, so a retry
-    /// finds none in its way. It copies nothing in: the files [`crate::WORKTREE_INCLUDE`]
+    /// git made before the checkout failed is deleted again, unless git
+    /// kept the worktree, so a retry finds none in its way. It copies nothing in: the files [`crate::WORKTREE_INCLUDE`]
     /// names are [`Git::copy_included`]'s.
     pub fn add_worktree(
         &self,
@@ -178,8 +189,12 @@ impl Git {
                     ["worktree", "add", "--no-track", "-b", branch, &path, from],
                 );
                 if let Err(err) = added {
-                    if !existed && self.has_branch(repo, branch)? {
-                        self.delete_branch(repo, branch)?;
+                    // Why it failed is what the user needs. A branch that
+                    // cannot be deleted is in use: git kept the worktree
+                    // (a failing `post-checkout` hook), which a retry takes
+                    // up.
+                    if !existed {
+                        let _ = self.delete_branch(repo, branch);
                     }
                     return Err(err);
                 }
@@ -296,6 +311,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::Listed;
 
     fn run(git: &Git, dir: &Path, args: &[&str]) -> String {
         String::from_utf8(git.run(dir, args).unwrap())
@@ -456,6 +472,45 @@ mod tests {
         run(&git, &work, &["config", "filter.broken.required", "false"]);
         git.add_worktree(&work, &path, new).unwrap();
         assert_eq!(subject(&git, &path), "filtered");
+    }
+
+    /// A failing `post-checkout` hook is git's own words, not that the
+    /// branch it left could not be deleted: git keeps that worktree.
+    #[test]
+    fn a_failing_hook_says_so() {
+        let Repos {
+            git,
+            work,
+            elsewhere,
+            _dir,
+        } = repos();
+        let hook = work.join(".git/hooks/post-checkout");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(&hook, "#!/bin/sh\necho lfs is missing >&2\nexit 2\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = elsewhere.join("thread-10");
+        let new = Checkout::NewBranch {
+            branch: "420-csv",
+            from: "HEAD",
+        };
+        let err = git.add_worktree(&work, &path, new).unwrap_err();
+        assert!(err.to_string().contains("lfs is missing"), "{err}");
+        assert_eq!(git.listed(&work, &path).unwrap(), Listed::Worktree);
+    }
+
+    #[test]
+    fn what_is_checked_out_is_a_branch_or_a_commit() {
+        let Repos {
+            git, work, _dir, ..
+        } = repos();
+        assert_eq!(git.current(&work).as_deref(), Some("main"));
+        run(&git, &work, &["switch", "-q", "--detach"]);
+        let commit = run(&git, &work, &["rev-parse", "--short", "HEAD"]);
+        assert_eq!(git.current(&work), Some(commit));
     }
 
     /// With an `origin` nothing was ever pushed to, there is no branch of

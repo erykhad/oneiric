@@ -508,6 +508,38 @@ fn an_issue_is_searched_for_and_picked_in_the_input_box(cx: &mut TestAppContext)
     );
 }
 
+/// Enter before a typed search is answered picks nothing: not the first
+/// issue of the search before it.
+#[gpui::test]
+fn enter_before_the_answer_picks_no_earlier_issue(cx: &mut TestAppContext) {
+    let (view, recorder, cx) = open_draft(cx);
+    answer(&view, &recorder, cx, repository(Vec::new()));
+    let issue = |number, title: &str| WireStartPoint::Issue {
+        number,
+        title: title.into(),
+        branch: String::new(),
+    };
+    click(cx, selector::DRAFT_ISSUE);
+    answer(&view, &recorder, cx, repository(vec![issue(7, "Newest")]));
+    cx.simulate_input("csv");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let picked = |view: &Entity<WorkspaceView>, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let picker = view.read(cx).model().start_picker();
+            picker.issue().map(|issue| issue.number)
+        })
+    };
+    assert_eq!(picked(&view, cx), None);
+    // Still open: answered, Enter picks what was searched for.
+    pause(cx);
+    answer(&view, &recorder, cx, repository(vec![issue(9, "CSV")]));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(picked(&view, cx), Some(9));
+    assert!(recorder.sent().is_empty());
+}
+
 /// Under the input box: a new worktree in place of the current checkout,
 /// and then the branch it starts from.
 #[gpui::test]

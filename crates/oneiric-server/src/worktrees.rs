@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use oneiric_core::{Command, Effect, ProjectRoot, StartFrom, ThreadId, WorktreeStart};
 use oneiric_engine::{EffectContext, EffectFuture, Executor, NoExecutor};
-use oneiric_git::Git;
+use oneiric_git::{Git, Listed};
 use oneiric_provider_claude::CommitDrafter;
 use tokio::sync::OwnedMutexGuard;
 
@@ -417,21 +417,33 @@ async fn blocking(
 
 /// Make the worktree, or say why it could not be made, for the thread.
 /// What an earlier attempt left (one interrupted, or whose checkout
-/// failed) is taken up: a worktree git already made there is kept, a
-/// folder git does not know (this executor's own, in its worktrees
+/// failed) is taken up: a worktree git already made there is kept, one
+/// it was cut off making is made again, a folder git does not know (this executor's own, in its worktrees
 /// folder) is deleted first, and a branch git made is checked out.
 fn add(repo: &Path, path: &Path, branch: &str, from: &StartFrom) -> Result<(), String> {
     let git = Git::find().map_err(|err| err.to_string())?;
     let made = || -> Result<(), oneiric_git::GitError> {
         if path.exists() {
-            if git.is_worktree(repo, path)? {
-                return Ok(());
+            match git.listed(repo, path)? {
+                Listed::Worktree => return Ok(()),
+                // Cut off mid-checkout: its files are not all there. Its
+                // branch is the thread's, if the thread makes one.
+                Listed::Locked => {
+                    git.remove_worktree(repo, path)?;
+                    if from.makes_branch() {
+                        git.delete_branch(repo, branch)?;
+                    }
+                }
+                Listed::No => {
+                    std::fs::remove_dir_all(path).map_err(|source| {
+                        oneiric_git::GitError::Copy {
+                            path: path.to_owned(),
+                            source,
+                        }
+                    })?;
+                    git.remove_worktree(repo, path)?;
+                }
             }
-            std::fs::remove_dir_all(path).map_err(|source| oneiric_git::GitError::Copy {
-                path: path.to_owned(),
-                source,
-            })?;
-            git.remove_worktree(repo, path)?;
         }
         start_from::check_out(&git, repo, path, branch, from)
     };
@@ -632,9 +644,33 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("half.txt"), "left").unwrap();
         add(root, &path, "oneiric/thread-2", &StartFrom::CurrentCommit).unwrap();
-        assert!(git.is_worktree(root, &path).unwrap());
+        assert_eq!(git.listed(root, &path).unwrap(), Listed::Worktree);
         assert!(!path.join("half.txt").exists());
         add(root, &path, "oneiric/thread-2", &StartFrom::CurrentCommit).unwrap();
+
+        // Cut off mid-checkout, git leaves it locked and in part: it is
+        // made again, on an issue's branch too, which was the thread's.
+        let issue = StartFrom::Issue {
+            number: 418,
+            title: "CSV".into(),
+            seed: true,
+            base: None,
+        };
+        let path = folder.path().join("app").join("thread-3");
+        add(root, &path, "418-csv", &issue).unwrap();
+        std::fs::write(path.join("half.txt"), "left").unwrap();
+        let lock = ["worktree", "lock", path.to_str().unwrap()];
+        assert!(
+            oneiric_process::Spawn::background(git.program())
+                .current_dir(root)
+                .args(lock)
+                .run()
+                .unwrap()
+                .success()
+        );
+        add(root, &path, "418-csv", &issue).unwrap();
+        assert_eq!(git.listed(root, &path).unwrap(), Listed::Worktree);
+        assert!(!path.join("half.txt").exists());
     }
 
     /// A recorded path outside the folder (a log edited by hand, or a

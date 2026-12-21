@@ -251,8 +251,10 @@ A thread runs turns on its provider, Claude, one at a time (ADR 0008):
    `--include-partial-messages --permission-prompt-tool stdio`, one
    `--settings` JSON object holding `autoContinueAtUsageLimit` (auto-resume:
    the thread's own choice, else `providers.claude.autoResume`; see
-   "Auto-resume" below), `--model <name>` when the settings
-   choose one (`providers.claude.model`), `--allow-dangerously-skip-permissions`
+   "Auto-resume" below), `--model <name>` for the
+   thread's own model (`RunTurn`'s `model`), else the one the settings
+   choose (`providers.claude.model`; none, or `default`, passes no flag),
+   `--allow-dangerously-skip-permissions`
    only when the settings choose the bypass mode, and `--resume <session
    id>` when there is one, then sends `initialize` and
    `set_permission_mode` with the thread's own mode, if it keeps one

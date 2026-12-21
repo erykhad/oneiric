@@ -69,6 +69,17 @@ pub struct Git {
     program: PathBuf,
 }
 
+/// Whether git lists a folder among a repository's worktrees
+/// ([`Git::listed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listed {
+    No,
+    Worktree,
+    /// Locked, as git keeps one from before its checkout until it is done:
+    /// one nobody else locked was cut off halfway.
+    Locked,
+}
+
 impl Git {
     /// The `git` on `PATH`.
     pub fn find() -> Result<Self, GitError> {
@@ -179,22 +190,34 @@ impl Git {
 
     /// Whether `path` (which must exist) is one of the repository at
     /// `repo`'s worktrees, as git lists them.
-    pub fn is_worktree(&self, repo: &Path, path: &Path) -> Result<bool, GitError> {
+    pub fn listed(&self, repo: &Path, path: &Path) -> Result<Listed, GitError> {
         let Ok(path) = fs::canonicalize(path) else {
-            return Ok(false);
+            return Ok(Listed::No);
         };
-        let listed = self.run(repo, ["worktree", "list", "--porcelain"])?;
-        Ok(listed
-            .split(|byte| *byte == b'\n')
-            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-            .filter_map(|field| field.strip_prefix(b"worktree "))
-            .filter_map(|listed| fs::canonicalize(String::from_utf8_lossy(listed).as_ref()).ok())
-            .any(|listed| listed == path))
+        let out = self.run(repo, ["worktree", "list", "--porcelain"])?;
+        // One block of lines per worktree, its path first.
+        let mut listed = Listed::No;
+        for line in out.split(|byte| *byte == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if let Some(at) = line.strip_prefix(b"worktree ") {
+                if listed != Listed::No {
+                    break;
+                }
+                let at = fs::canonicalize(String::from_utf8_lossy(at).as_ref());
+                if at.is_ok_and(|at| at == path) {
+                    listed = Listed::Worktree;
+                }
+            } else if listed != Listed::No && line.starts_with(b"locked") {
+                listed = Listed::Locked;
+            }
+        }
+        Ok(listed)
     }
 
     /// Remove the worktree of the repository at `repo` that is at `path`,
-    /// uncommitted changes and untracked files included, then prune git's
-    /// list of worktrees. A folder already gone is no error: it is only
+    /// uncommitted changes and untracked files included, locked or not (git
+    /// keeps one locked while it makes it), then prune git's list of
+    /// worktrees. A folder already gone is no error: it is only
     /// pruned from the list.
     pub fn remove_worktree(&self, repo: &Path, path: &Path) -> Result<(), GitError> {
         if path.exists() {
@@ -203,6 +226,8 @@ impl Git {
                 [
                     OsStr::new("worktree"),
                     OsStr::new("remove"),
+                    // Twice, for a locked one.
+                    OsStr::new("--force"),
                     OsStr::new("--force"),
                     path.as_os_str(),
                 ],
@@ -632,14 +657,22 @@ mod tests {
             .unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let path = elsewhere.path().join("wt");
-        assert!(!git.is_worktree(repo.path(), &path).unwrap());
+        assert_eq!(git.listed(repo.path(), &path).unwrap(), Listed::No);
         let checkout = Checkout::Existing {
             branch: "oneiric/thread-6",
         };
         git.add_worktree(repo.path(), &path, checkout).unwrap();
         assert_eq!(branch_of(&git, &path), "oneiric/thread-6");
-        assert!(git.is_worktree(repo.path(), &path).unwrap());
-        assert!(!git.is_worktree(repo.path(), elsewhere.path()).unwrap());
+        assert_eq!(git.listed(repo.path(), &path).unwrap(), Listed::Worktree);
+        assert_eq!(
+            git.listed(repo.path(), elsewhere.path()).unwrap(),
+            Listed::No
+        );
+        git.run(repo.path(), ["worktree", "lock", path.to_str().unwrap()])
+            .unwrap();
+        assert_eq!(git.listed(repo.path(), &path).unwrap(), Listed::Locked);
+        git.remove_worktree(repo.path(), &path).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]

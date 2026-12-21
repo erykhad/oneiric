@@ -38,7 +38,8 @@ reaches GitHub through the user's own `gh`.
   and runs `git worktree add --no-track -b <branch> <path> origin/<default>`:
   tracking nothing, so the first push goes under the branch's own name
   (git's default `push.default=simple` refuses a push to an upstream of
-  another name). With no `origin`, it branches from the current commit;
+  another name). With no `origin`, or one nothing was pushed to yet, it
+  branches from the current commit;
   if the fetch fails (offline), from what was last fetched, logged. For a
   pull request it fetches `origin`'s head branch and checks it out as a
   local branch of the same name tracking `origin/<branch>`, so a push

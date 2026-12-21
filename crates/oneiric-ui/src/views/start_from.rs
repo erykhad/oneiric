@@ -18,11 +18,11 @@ use gpui::{
     ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement as _, Styled, WeakEntity,
     Window, div, px,
 };
-use gpui_component::IndexPath;
 use gpui_component::command::{Command, CommandItem, CommandState};
 use gpui_component::menu::DropdownMenu as _;
 use gpui_component::popover::Popover;
 use gpui_component::tooltip::Tooltip;
+use gpui_component::{Disableable as _, IndexPath};
 use oneiric_protocol::ProjectId;
 
 use super::{WorkspaceEvent, WorkspaceView, described_item};
@@ -338,6 +338,7 @@ fn start_item(row: StartRow) -> CommandItem {
     CommandItem::new()
         .label(name)
         .checked(row.checked)
+        .disabled(!row.enabled)
         .child(move |_, cx| {
             let colors = cx.colors();
             div()
@@ -347,6 +348,9 @@ fn start_item(row: StartRow) -> CommandItem {
                 .items_center()
                 .gap_2()
                 .typography(TextSize::Ui, cx)
+                .when(!row.enabled, |item| {
+                    item.text_color(colors.color(Color::Placeholder))
+                })
                 .children(row.number.clone().map(|number| {
                     div()
                         .flex_none()
