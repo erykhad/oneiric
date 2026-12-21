@@ -1,0 +1,190 @@
+//! A program on a pseudo-terminal: its output as it comes, its input, its
+//! size, and its end.
+
+use std::io::{self, Read as _, Write as _};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+use crate::Size;
+
+/// How long a terminal whose program has ended waits for the last of its
+/// output (something it left behind may hold the terminal open).
+const LAST_OUTPUT: Duration = Duration::from_secs(1);
+
+/// What to run on a pseudo-terminal, and where.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Launch {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    /// The folder it starts in.
+    pub folder: PathBuf,
+    /// Set over the daemon's own variables.
+    pub env: Vec<(String, String)>,
+    /// Taken out of the daemon's own variables.
+    pub without: Vec<String>,
+}
+
+/// What comes from a program on a pseudo-terminal, on threads of its own.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PtyEvent {
+    Output(Vec<u8>),
+    /// It ended, with this exit code if it could be read. Nothing follows.
+    Exited(Option<u32>),
+}
+
+type Master = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
+
+/// A program running on a pseudo-terminal. Dropping it, or
+/// [`Pty::close`], ends the program and what it started there.
+pub struct Pty {
+    input: mpsc::Sender<Vec<u8>>,
+    master: Master,
+    killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+}
+
+impl Pty {
+    /// Start `launch` on a terminal of `size`, telling `on_event` of its
+    /// output and its end.
+    pub fn start(
+        launch: &Launch,
+        size: Size,
+        on_event: impl FnMut(PtyEvent) + Send + 'static,
+    ) -> io::Result<Self> {
+        let pair = native_pty_system()
+            .openpty(pty_size(size))
+            .map_err(io::Error::other)?;
+        let mut command = CommandBuilder::new(&launch.program);
+        command.args(&launch.args);
+        command.cwd(&launch.folder);
+        for name in &launch.without {
+            command.env_remove(name);
+        }
+        for (name, value) in &launch.env {
+            command.env(name, value);
+        }
+        let mut output = pair.master.try_clone_reader().map_err(io::Error::other)?;
+        let mut writer = pair.master.take_writer().map_err(io::Error::other)?;
+        let mut child = pair
+            .slave
+            .spawn_command(command)
+            .map_err(io::Error::other)?;
+        // Held on, it would keep the terminal open after the program ends.
+        drop(pair.slave);
+        let killer = child.clone_killer();
+        let master: Master = Arc::new(Mutex::new(Some(pair.master)));
+
+        let (input, typed) = mpsc::channel::<Vec<u8>>();
+        // Of its own: a program that does not read its input blocks it.
+        thread("pty-input", move || {
+            while let Ok(bytes) = typed.recv() {
+                let written = writer.write_all(&bytes).and_then(|()| writer.flush());
+                if written.is_err() {
+                    return;
+                }
+            }
+        })?;
+
+        let on_event = Arc::new(Mutex::new(on_event));
+        let (ended, output_ended) = mpsc::channel::<()>();
+        let events = Arc::clone(&on_event);
+        thread("pty-output", move || {
+            // Dropped as the output ends, whatever ends it.
+            let _ended = ended;
+            let mut buffer = vec![0; 64 * 1024];
+            loop {
+                match output.read(&mut buffer) {
+                    Ok(0) => return,
+                    Ok(read) => tell(&events, PtyEvent::Output(buffer[..read].to_vec())),
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    // How a terminal nobody holds any more reads on Unix.
+                    Err(_) => return,
+                }
+            }
+        })?;
+
+        let waited = Arc::clone(&master);
+        thread("pty-wait", move || {
+            let code = child.wait().ok().map(|status| status.exit_code());
+            // Windows ends the output only once the console is closed.
+            drop(take(&waited));
+            let _ = output_ended.recv_timeout(LAST_OUTPUT);
+            tell(&on_event, PtyEvent::Exited(code));
+        })?;
+
+        Ok(Self {
+            input,
+            master,
+            killer: Mutex::new(Some(killer)),
+        })
+    }
+
+    /// Type `bytes` into it. Nothing happens once it has ended.
+    pub fn write(&self, bytes: impl Into<Vec<u8>>) {
+        let _ = self.input.send(bytes.into());
+    }
+
+    pub fn resize(&self, size: Size) -> io::Result<()> {
+        match &*self.master.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(master) => master.resize(pty_size(size)).map_err(io::Error::other),
+            None => Ok(()),
+        }
+    }
+
+    /// End the program and everything it started that is still on its
+    /// terminal. [`PtyEvent::Exited`] follows. Returns at once.
+    pub fn close(&self) {
+        let master = take(&self.master);
+        let killer = self
+            .killer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if master.is_none() && killer.is_none() {
+            return;
+        }
+        // Off this thread: closing a console may wait for its programs,
+        // and hanging up gives the shell a moment before killing it. If no
+        // thread can be started, both are dropped here, which closes the
+        // terminal all the same.
+        let _ = thread("pty-close", move || {
+            drop(master);
+            if let Some(mut killer) = killer {
+                let _ = killer.kill();
+            }
+        });
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn take(master: &Master) -> Option<Box<dyn MasterPty + Send>> {
+    master.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+fn tell(on_event: &Mutex<impl FnMut(PtyEvent)>, event: PtyEvent) {
+    (on_event.lock().unwrap_or_else(PoisonError::into_inner))(event);
+}
+
+fn thread(name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(run)
+        .map(drop)
+}
+
+fn pty_size(size: Size) -> PtySize {
+    PtySize {
+        rows: size.rows,
+        cols: size.cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "oneiric-pty"
+description = "Terminals: a shell on a pseudo-terminal, its screen and scrollback, and the shell integration that marks its commands."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+alacritty_terminal = "0.26.0"
+dotenvy = "0.15.7"
+portable-pty = "0.9.0"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
