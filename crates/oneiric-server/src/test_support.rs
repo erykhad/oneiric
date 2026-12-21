@@ -5,8 +5,9 @@
 //! file of its own in a temporary directory ([`TestDaemon::settings_file`]),
 //! and the plan usage read from a [`FakeUsage`] and Claude's setup from a
 //! [`FakeStatus`], never from the real `claude`, and GitHub from a
-//! [`FakeGh`] (by default one that is not installed), never the real `gh`. By default it runs no
-//! effects and drafts no commit message (as with no `claude` installed);
+//! [`FakeGh`] (by default one that is not installed), never the real
+//! `gh`. By default it runs no effects and drafts no commit message (as
+//! with no `claude` installed);
 //! one started with [`TestDaemon::start_on_disk_with_claude`] runs turns
 //! on a fake `claude` that plays recordings ([`FakeClaude`]) and drafts
 //! with it.

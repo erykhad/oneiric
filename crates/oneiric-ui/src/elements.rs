@@ -123,8 +123,12 @@ pub mod selector {
     pub const SETTINGS_NOTICE: &str = "settings-notice";
     /// What the Providers section says when it has no list.
     pub const SETTINGS_PROVIDERS: &str = "settings-providers";
-    /// The Source Control section's lists, while they wait for the daemon.
-    pub const SETTINGS_SOURCE_CONTROL: &str = "settings-source-control";
+    /// The Source Control section's version control list, while it waits
+    /// for the daemon.
+    pub const SETTINGS_VERSION_CONTROL: &str = "settings-version-control";
+    /// The Source Control section's source control providers list, while
+    /// it waits for the daemon.
+    pub const SETTINGS_SOURCE_CONTROL_PROVIDERS: &str = "settings-source-control-providers";
 
     pub fn thread_row(id: ThreadId) -> String {
         format!("thread-row-{}", id.get())

@@ -632,14 +632,14 @@ impl SettingsView {
         let mut elements = vec![group_heading("Version control", colors, cx).into_any_element()];
         elements.extend(self.cards(
             found.version_control,
-            selector::SETTINGS_SOURCE_CONTROL,
+            selector::SETTINGS_VERSION_CONTROL,
             colors,
             cx,
         ));
         elements.push(group_heading("Source control providers", colors, cx).into_any_element());
         elements.extend(self.cards(
             found.providers,
-            selector::SETTINGS_SOURCE_CONTROL,
+            selector::SETTINGS_SOURCE_CONTROL_PROVIDERS,
             colors,
             cx,
         ));

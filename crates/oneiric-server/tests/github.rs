@@ -271,7 +271,7 @@ async fn a_signed_out_gh_says_so_and_queries_nothing() {
     ));
     assert!(github.pull_requests.is_empty());
 
-    // Signing in shows once the user checks again.
+    // Signing in shows at once when the user checks again.
     gh.set_login(Some("octocat"));
     gh.set_pull_request(
         "octo",
@@ -285,6 +285,36 @@ async fn a_signed_out_gh_says_so_and_queries_nothing() {
         github.pull_requests[0].pull_request.state,
         WirePullRequestState::Draft
     );
+}
+
+/// While `gh` is not signed in, every round asks it again (no GraphQL
+/// points), so signing in in a terminal shows without a click.
+#[tokio::test]
+async fn signing_in_shows_on_the_next_round_without_asking() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = repository(
+        folder.path(),
+        "app",
+        "https://github.com/octo/app",
+        "eng-412",
+    );
+    let gh = FakeGh::signed_out();
+    let daemon = TestDaemon::start_with_github(gh.clone()).await;
+    let mut client = connect(&daemon).await;
+    thread_in(&mut client, &app, 1).await;
+    client.watch_github().await.unwrap();
+    until_github(&mut client, |github| github.checked_at_ms.is_some()).await;
+
+    gh.set_login(Some("octocat"));
+    gh.set_pull_request("octo", "app", "eng-412", Some(pull(7, PrState::Open, None)));
+    let github = until_github(&mut client, |github| !github.pull_requests.is_empty()).await;
+    assert!(matches!(
+        github.cli,
+        WireGhCli::Found {
+            sign_in: WireGhSignIn::SignedIn { .. },
+            ..
+        }
+    ));
 }
 
 #[tokio::test]

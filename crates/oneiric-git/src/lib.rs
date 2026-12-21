@@ -6,7 +6,7 @@
 //! folder would hold, to describe it (ADR 0016); and what the git button
 //! runs: staging, committing what is staged, pushing, pulling, fetching
 //! and undoing the last commit (ADR 0017); and where a folder's branch is
-//! pushed, for its pull request (ADR 0018).
+//! pushed, for its pull request (ADR 0020).
 //!
 //! The CLI, not a library: it is what the user's other tools run, it reads
 //! their configuration and hooks, and it refuses to clobber uncommitted

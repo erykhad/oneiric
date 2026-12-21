@@ -27,8 +27,9 @@ impl PullRequestLabel {
 
 /// What a thread's row says of its pull request when the thread is idle:
 /// what needs the user first (failing checks, changes asked for), else
-/// its number, in the merged tone once it merged. A closed one that did not merge says
-/// nothing: the branch has no pull request to follow any more.
+/// its number, in the merged tone once it merged. A closed one that did
+/// not merge says nothing: the branch has no pull request to follow any
+/// more.
 pub fn row_label(pull: &WirePullRequest) -> Option<PullRequestLabel> {
     let number = pull.number;
     Some(match pull.state {

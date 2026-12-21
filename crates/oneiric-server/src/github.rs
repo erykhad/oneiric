@@ -14,10 +14,13 @@
 //! in one query through `oneiric-github`.
 //!
 //! `gh` itself is checked (found, its version, `gh auth status`) on the
-//! first round, when a client asks, and after a query fails (the user may
-//! have signed out); not every round, since its sign-in rarely changes.
-//! The user's `git` is checked with it (found on `PATH`, its version), for
-//! the settings window's Source Control section.
+//! first round, when a client asks, after a query fails (the user may
+//! have signed out), and every round while it is missing or not signed in
+//! (so signing in in a terminal shows by itself; none of it costs GraphQL
+//! points); not every round once signed in, since its sign-in rarely
+//! changes. The user's `git` is checked with it (found on `PATH`, its
+//! version), for the settings window's Source Control section, and every
+//! round while it is missing.
 //!
 //! What it finds is observed, not recorded (ADR 0015): no event, no table,
 //! read again after a restart. It is held in a `tokio::sync::watch`
@@ -199,7 +202,9 @@ async fn run(services: GithubServices, engine: EngineHandle, shared: Arc<Shared>
             }
         }
         last_round = Some(Instant::now());
-        if asked {
+        // Said while a check runs that a client waits for: one it asked
+        // for, or the first.
+        if asked || latest.borrow().cli.is_none() {
             latest.send_if_modified(|report| !std::mem::replace(&mut report.checking, true));
         }
         let mut report = latest.borrow().clone();
@@ -208,8 +213,10 @@ async fn run(services: GithubServices, engine: EngineHandle, shared: Arc<Shared>
             report.cli = Some(oneiric_github::check(services.gh.as_ref()).await);
             report.git = Some(check_git().await);
             report.checked_at_ms = Some((services.now_ms)());
-            check_gh = false;
         }
+        // Until both are usable, look again next round.
+        check_gh = !report.cli.as_ref().is_some_and(GhCheck::signed_in)
+            || matches!(report.git, Some(GitProgram::Missing(_)));
         if report.cli.as_ref().is_some_and(GhCheck::signed_in) {
             match read(&services, &engine).await {
                 Ok(found) => {

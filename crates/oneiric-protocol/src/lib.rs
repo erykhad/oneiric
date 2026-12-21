@@ -92,9 +92,9 @@
 //! daemon sees it through the user's `gh` ([`ServerMessage::Github`]:
 //! whether `gh` is installed and signed in, and every thread's pull
 //! request; the user's `git` too, checked with `gh`) at once and again
-//! whenever it changes. The daemon reads it in
-//! one query for every thread, every minute while some client watches,
-//! and at once when one sends [`ClientMessage::RefreshPullRequests`] or
+//! whenever it changes. The daemon reads it in one query for every
+//! thread, every minute while some client watches, and at once when one
+//! sends [`ClientMessage::RefreshPullRequests`] or
 //! [`ClientMessage::CheckProviders`].
 //!
 //! Changes are additive within a [`PROTOCOL_VERSION`]; anything else bumps it.
@@ -157,9 +157,8 @@ pub enum ClientMessage {
     /// Sending it again sends it again.
     WatchGithub,
     /// Check `gh` and `git` and read every thread's pull request again
-    /// now, as the Changes panel's refresh does. Watching clients get the
-    /// result as it changes (first with `checking: true`). Nothing else
-    /// replies.
+    /// now, for a client's refresh. Watching clients get the result as it
+    /// changes (first with `checking: true`). Nothing else replies.
     RefreshPullRequests,
     /// Follow thread `thread_id`'s transcript: its newest page now, then
     /// each change and what its agent is writing. One thread at a time:

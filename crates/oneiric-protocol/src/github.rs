@@ -17,7 +17,9 @@ use crate::ThreadId;
 /// GitHub as last read: `gh`'s setup and every thread's pull request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireGithub {
-    /// A read is running; the rest is what the last one found.
+    /// A check a client waits for is running (the first, or one asked
+    /// for); the rest is what the last one found. The minute's rounds do
+    /// not set it.
     pub checking: bool,
     /// When `gh` was last checked, in milliseconds since the Unix epoch;
     /// `null` before the first check has ended.

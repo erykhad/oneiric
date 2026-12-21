@@ -858,7 +858,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Check `gh` and `git` and read every thread's pull request again\nnow, as the Changes panel's refresh does. Watching clients get the\nresult as it changes (first with `checking: true`). Nothing else\nreplies.",
+        "description": "Check `gh` and `git` and read every thread's pull request again\nnow, for a client's refresh. Watching clients get the result as it\nchanges (first with `checking: true`). Nothing else replies.",
         "properties": {
           "type": {
             "const": "refresh_pull_requests",
@@ -2591,7 +2591,7 @@ expression: json_schema()
             ]
           },
           "checking": {
-            "description": "A read is running; the rest is what the last one found.",
+            "description": "A check a client waits for is running (the first, or one asked\nfor); the rest is what the last one found. The minute's rounds do\nnot set it.",
             "type": "boolean"
           },
           "cli": {

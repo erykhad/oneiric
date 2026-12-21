@@ -48,8 +48,9 @@ Decided with the user before this slice (2026-12-20):
   daemon-wide rather than per connection as the git status is (ADR 0015).
   It runs only while some client watches (`watch_github`): a round when
   the first does, then every 60 s, and at once on `refresh_pull_requests`
-  (the Changes panel's refresh) or `check_providers` (the settings
-  window's Check again); never twice at once. A round asks the engine for
+  (for a client's refresh; the desktop app sends none yet) or
+  `check_providers` (the settings window's Check again); never twice at
+  once. A round asks the engine for
   the working folder of every thread neither archived nor in an archived
   project and in a project (`EngineHandle::project_folders`), reads each
   distinct folder's push target with two git calls (`rev-parse
@@ -105,10 +106,13 @@ Decided with the user before this slice (2026-12-20):
   (with its `git` check, `WireGitProgram`), additively.
 - A thread's pull request shows within a minute of being opened, merged
   or failing CI, or at once on refresh. The monitor does not yet refresh
-  itself when a git action pushes; the button's next round or a refresh
+  itself when a git action pushes; the monitor's next round or a refresh
   shows it.
 - Threads that share a folder (a project's checkout) share its branch's
   pull request.
 - GitHub Enterprise hosts, `url.<base>.insteadOf` rewrites of a remote's
-  URL, and labels that need new actions (board 2's "Commit, push & open
+  URL, fork workflows (a branch pushed to a fork, `branch.<b>.pushRemote`
+  or `remote.pushDefault`, whose pull request is in the upstream
+  repository; and a new branch tracking `origin/main` before its first
+  push, which looks up `main`), and labels that need new actions (board 2's "Commit, push & open
   PR", "Update branch", "Squash and merge") come later.

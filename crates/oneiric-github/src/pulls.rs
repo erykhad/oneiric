@@ -110,12 +110,16 @@ pub async fn pull_requests(
         // A repository GitHub cannot resolve is an error beside the data
         // of the rest, and gh exits 1: the data still counts.
         found.extend(query.read(&ran.stdout).map_err(|reason| {
-            let said = ran.stderr.trim();
-            QueryError::Failed(if said.is_empty() {
-                reason
-            } else {
-                said.to_owned()
-            })
+            // Its first line: the rest is advice for a terminal.
+            match ran
+                .stderr
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+            {
+                Some(said) => QueryError::Failed(said.to_owned()),
+                None => QueryError::Failed(reason),
+            }
         })?);
     }
     Ok(found)
@@ -363,6 +367,17 @@ mod tests {
             Head::new(oneiric.clone(), "t3/worktree-cleanup"),
             Head::new(oneiric, "nope-branch"),
         ]
+    }
+
+    /// A failed query says gh's first line, for one line on a card.
+    #[tokio::test]
+    async fn a_failed_query_says_the_first_line_gh_printed() {
+        let gh = crate::testing::FakeGh::signed_in("octocat");
+        gh.set_failing(Some(
+            "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n",
+        ));
+        let err = pull_requests(&gh, &heads()).await.unwrap_err();
+        assert_eq!(err.to_string(), "error connecting to api.github.com");
     }
 
     #[test]
