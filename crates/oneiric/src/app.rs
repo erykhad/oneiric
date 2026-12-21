@@ -111,10 +111,9 @@ impl AppView {
                 }
                 // And whatever showed the Pull requests panel, or opened
                 // one of them (or hid it, or went back).
-                if let Some((thread_id, number)) =
-                    workspace.update(cx, |view, _| view.follow_pull_requests())
+                if let Some(followed) = workspace.update(cx, |view, _| view.follow_pull_requests())
                 {
-                    this.commands.watch_pull_requests(thread_id, number);
+                    this.commands.watch_pull_requests(followed);
                 }
             }),
             // Quitting waits for the last save (within GPUI's shutdown
@@ -406,12 +405,20 @@ impl AppView {
             Update::PullRequests { thread_id, list } => self
                 .workspace
                 .update(cx, |view, cx| view.pull_requests(thread_id, list, cx)),
-            Update::PullRequestActed {
+            Update::PullRequestActed { key, id, outcome } => {
+                self.workspace.update(cx, |view, cx| {
+                    view.pull_request_acted(key, id, outcome, cx);
+                })
+            }
+            Update::PullRequestOptions { id, options } => self.workspace.update(cx, |view, cx| {
+                view.pull_request_options(id, options, window, cx);
+            }),
+            Update::PullRequestChanges {
                 thread_id,
                 number,
-                outcome,
+                changes,
             } => self.workspace.update(cx, |view, cx| {
-                view.pull_request_acted(thread_id, number, outcome, cx);
+                view.pull_request_changes(thread_id, number, *changes, cx);
             }),
             Update::PullRequest {
                 thread_id,
@@ -473,11 +480,18 @@ impl AppView {
             }
             WorkspaceEvent::RefreshPullRequests => self.commands.refresh_pull_requests(),
             WorkspaceEvent::ActOnPullRequest(request) => {
-                let (thread_id, number) = (request.thread_id, request.number);
                 if let Err(reason) = self.commands.act_on_pull_request(request.clone()) {
+                    let (key, id) = ((request.thread_id, request.number), request.id);
                     workspace.update(cx, |view, cx| {
-                        let outcome = CommandOutcome::NotSent(reason);
-                        view.pull_request_acted(thread_id, number, outcome, cx);
+                        view.pull_request_acted(key, id, CommandOutcome::NotSent(reason), cx);
+                    });
+                }
+            }
+            WorkspaceEvent::ReadPullRequestOptions(request) => {
+                if let Err(reason) = self.commands.read_pull_request_options(request.clone()) {
+                    let options = Err(CommandOutcome::NotSent(reason));
+                    workspace.update(cx, |view, cx| {
+                        view.pull_request_options(request.id, options, window, cx);
                     });
                 }
             }

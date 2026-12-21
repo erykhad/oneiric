@@ -37,7 +37,7 @@ WebSocket protocol to it. This is the shape T3 Code uses; see
 | `oneiric-automation` | Dev-only: input driver, MCP control surface, the `oneiric-dev`, `gallery` and `brand-icon` binaries; `record-claude`, which records the real Claude Code CLI's protocol into `fixtures/claude-code/` | Be depended on by anything that ships |
 | `oneiric-provider-claude` | The Claude adapter (ADR 0008): finding the user's own `claude` (refusing `.cmd`/`.bat`), the tested version range (older refused, newer a warning), a session in a process tree speaking stream-json and the control protocol (`request_id` correlation with a timeout, `initialize`, `get_usage`, close stdin then kill after a grace period), tolerant decoding of its stdout, the plan-usage probe, the monitor that keeps the plan usage up to date while clients watch it, the status check (where `claude` is and how it was found, its version, the plan or platform `initialize` reports) and its monitor, the daemon's settings for Claude as what starts a `claude` reads them (`ClaudeConfig`), and a thread's run across turns (`Run`: the turn flags, the supervised permission mode, user messages, requests held until answered (tool calls, Claude's questions, its plan, which leaves plan mode with `set_permission_mode` once approved), auto-resume told at start and with `apply_flag_settings`, a turn re-run after a restart, and `RunEvent`s, its canonical events); drafting a commit message in one print-mode run with a small model and no tools (`CommitDrafter`, `UsersClaudeDrafter`; ADR 0016); behind `test-support`, a fake `claude` that plays the recordings (`testing::FakeClaude`) | Read or store Claude's credentials or config files, emulate a capability `claude` lacks, depend on the engine or the core, or be depended on by clients |
 | `oneiric-git` | Git through the user's own `git` binary (ADR 0014): making a thread's worktree on a new branch and copying in what `.worktreeinclude` names, removing it and its branch; reading a folder's status, its branch, upstream and changed files with line counts (ADR 0015), and its commit history, local commits apart from remote ones, with who made each (ADR 0019); what a commit of a working folder would hold (`Changes`: the stat, the diff against `HEAD` cut at a line, untracked names; ADR 0016); what the git button runs: moving the changes to a new branch, staging and unstaging files, committing what is staged (or every tracked change), pushing and pulling (ADR 0017); where a folder's branch is pushed (`push_target`, ADR 0020), and every branch a worktree has had checked out (`worktree_push_targets`, ADR 0022); its own path and version (`git --version`), for the settings window; git's own message when it refuses | Spawn anything but through `oneiric-process`, or know about threads or the engine |
-| `oneiric-github` | GitHub through the user's own `gh` (ADR 0020): finding it, its version and `gh auth status`; a repository's `owner/name` from a remote's URL; every branch's pull request (number, title, state, review decision, checks rollup, base branch, URL) in one batched GraphQL query, values as variables; for the Pull requests panel, the pull requests of a thread's branches, one pull request in full (people, labels, body, checks, commits, files, review threads, timeline, the stack it sits in, whether it can be merged), and commenting on, merging and closing one with `gh pr` (ADR 0022); behind `test-support`, a fake `gh` that answers as the real one does (`testing::FakeGh`) | Store or read a token, make a request of its own, spawn anything but through `oneiric-process`, or know about threads or the engine |
+| `oneiric-github` | GitHub through the user's own `gh` (ADR 0020): finding it, its version and `gh auth status`; a repository's `owner/name` from a remote's URL; every branch's pull request (number, title, state, review decision, checks rollup, base branch, URL) in one batched GraphQL query, values as variables; for the Pull requests panel, the pull requests of a thread's branches, one pull request in full (people, labels, body, checks, commits, files, review threads, timeline, the stack it sits in, whether it can be merged), its diffs, what its details can be set to, and commenting on, editing, reviewing, merging and closing one (ADR 0022); behind `test-support`, a fake `gh` that answers as the real one does (`testing::FakeGh`) | Store or read a token, make a request of its own, spawn anything but through `oneiric-process`, or know about threads or the engine |
 | `oneiric-process` | Spawning, waiting for and killing processes; agent processes as process trees (piped stdio, a Windows job object or a Unix process group, killed whole on stop or drop); resolving a program on `PATH`, refusing `.cmd`/`.bat`; the user's own command line run by the platform's shell in a tree, with a time limit and its output's end kept (`Script`, ADR 0021) | Kill anything it did not spawn |
 | `oneiric-update` | Release manifests, install layout, staging, the update journal, apply and recover; `oneiric-updater`, `oneiric-launcher` | Touch SQL (it calls `oneiric-store`) |
 | `oneiric-install` | What the daemon shares with the updater (and the desktop app, for its config directory): the database lock (`lock`), custody of the state (update fence, admission), how a daemon is launched (`launch`), the trial handshake files, run tokens, atomic writes, the per-user state and config directories | Do network, archive or signature work, or read update records |
@@ -1036,15 +1036,23 @@ connection that shows it, not by the monitor:
   `pull_request_overview` (one point each), which also works out its
   stack and whether it can be merged. A failed read keeps what came
   before, with the reason.
+- **Diffs.** With `changes` in `watch_pull_requests` (the Changes tab
+  shows), also `pull_request_changes`, from the REST API: once, and again
+  when the commits change or on `refresh_pull_requests`.
 - **Acting.** `act_on_pull_request { request_id, thread_id, repository,
-  number, action }` comments on it, closes it, merges it or turns auto-merge on or
-  off, through `gh pr` in a task that outlives the connection. Replied to
-  as a command is; not logged.
+  number, action }` comments on it, edits it, reviews it, closes it, merges
+  it or turns auto-merge on or off, through `gh` in a task that outlives the
+  connection. Replied to as a command is; not logged.
+  `read_pull_request_options` answers with what one of its details can be
+  set to.
 - **Wire.** `pull_requests { thread_id, list }` and `pull_request
   { thread_id, number, view }`, to that connection only.
   `oneiric_ui::view_model::pull_request_panel` words them and keeps what
-  this window is doing to a pull request and the comments being written;
-  the view draws the list virtualized and the overview in a GPUI `list`,
+  this window is doing to a pull request and what is being written; its
+  `changes` lays out the diffs and the review, its `editing` what is written
+  in place and the details' lists;
+  the view draws the list virtualized and the overview, diffs included, in
+  a GPUI `list`, laid out again only when the panel's revision changes,
   the description and comments through gpui-component's Markdown view.
 
 ## Plan usage
@@ -1288,5 +1296,5 @@ thread's permission mode from its composer, purging a deleted thread's
 transcript,
 persisted projections, git beyond a thread's worktree, status, commit,
 push and pull, showing its pull request and the Pull requests panel
-(opening and reviewing pull requests, diffs, staging), terminals, and
+(opening pull requests, staging by line, the working tree's diffs), terminals, and
 auto-starting the daemon from the desktop app.

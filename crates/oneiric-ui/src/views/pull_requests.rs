@@ -5,16 +5,17 @@
 //! selected; and one pull request opened from its row, under a back
 //! chevron and its title: its state, number (a link to GitHub), author and
 //! branches, its stack, and its tabs. Conversation has its details
-//! (reviewers, assignees, labels, milestone, issue), its description as
-//! Markdown, what a merge waits for and its activity; Commits and Changes
-//! list its commits and files. At its foot, always in sight, a comment
-//! box and the merge bar ("Merge when ready" and the merge button). Both
-//! headers end as the review's does, with the full-screen button and
-//! "More".
+//! ([`details`]: reviewers, assignees, labels, milestone, issue), its
+//! description as Markdown, what a merge waits for and its activity with
+//! the review threads ([`threads`]); at its foot, always in sight, a
+//! comment box and the merge bar ("Merge when ready" and the merge
+//! button). Commits lists its commits; Changes its diffs, to comment on and
+//! review ([`changes`]). What can be edited is edited in place
+//! ([`editor`]). Both headers end as the review's does, with the
+//! full-screen button and "More".
 //!
-//! Left out until something is behind them: the header's "New", the
-//! details' add buttons, the description's Edit, replying to and
-//! resolving review threads, and drafting or fixing with Claude.
+//! Left out until something is behind them: the header's "New", and
+//! drafting or fixing with Claude.
 //!
 //! The view only draws rows; what each says comes from
 //! [`crate::view_model::pull_request_panel`].
@@ -22,9 +23,9 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Anchor, AnyElement, App, AppContext as _, Context, ElementId, Entity, HighlightStyle,
-    InteractiveElement as _, IntoElement, ParentElement, Pixels, Role,
-    StatefulInteractiveElement as _, Styled, StyledText, Subscription, Window, div, list, px, rems,
-    size, svg,
+    InteractiveElement as _, IntoElement, ListOffset, MouseButton, MouseUpEvent, ParentElement,
+    Pixels, Role, StatefulInteractiveElement as _, Styled, StyledText, Subscription, Window, div,
+    list, px, rems, size, svg,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -33,22 +34,31 @@ use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable as _, Icon, Sizable as _, v_virtual_list};
 
-use super::{WorkspaceEvent, WorkspaceView, changes};
-use crate::components::{Bar, EmptyState, IconButton, MenuTrigger, Pane, SplitButton, TriggerFace};
+use super::{WorkspaceEvent, WorkspaceView};
+use crate::components::{
+    ActionButton, Bar, EmptyState, IconButton, MenuTrigger, Pane, SplitButton, TriggerFace,
+};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
     ActiveColors as _, Color, ControlSize, HEADING_WEIGHT, IconSize, Radius, RowHeight,
     StyledTypography as _, TextSize,
 };
 use crate::view_model::Tone;
+use crate::view_model::pull_request_panel::editing::EditTarget;
 use crate::view_model::pull_request_panel::{
     ActivityMark, ActivityRow, BACK_LABEL, CHECKED_OUT_LABEL, CLOSE_LABEL,
-    CLOSE_WITH_COMMENT_LABEL, COMMENT_LABEL, COMMENT_PLACEHOLDER, CheckRow, Chip, ChipKind,
-    CommentBar, CommitRow, ListBody, ListRow, MERGE_WHEN_READY_LABEL, METHOD_LABEL, MergeBar,
-    MergeRow, MergeRowClick, MetaIcon, MetaPart, OPEN_ON_GITHUB_LABEL, OverviewHeader,
-    OverviewItem, PULL_REQUESTS_LABEL, PullRequestRequest, PullRow, REFRESH_LABEL, Standing,
-    THIS_THREAD_LABEL, ThreadCard,
+    CLOSE_WITH_COMMENT_LABEL, COMMENT_LABEL, COMMENT_PLACEHOLDER, CheckRow, CommentBar, CommitRow,
+    ListBody, ListRow, MERGE_WHEN_READY_LABEL, METHOD_LABEL, MergeBar, MergeRow, MergeRowClick,
+    MetaIcon, MetaPart, OPEN_ON_GITHUB_LABEL, OverviewHeader, OverviewItem, PULL_REQUESTS_LABEL,
+    PullRequestRequest, PullRow, REFRESH_LABEL, THIS_THREAD_LABEL,
 };
+
+mod changes;
+mod details;
+mod editor;
+mod threads;
+
+pub(super) use self::editor::InlineEditor;
 
 pub(super) const PULL_REQUEST_ICON: &str = "icons/git-pull-request.svg";
 const GIT_BRANCH_ICON: &str = "icons/git-branch.svg";
@@ -75,9 +85,6 @@ const PULL_ROW_HEIGHT: Pixels = px(52.);
 /// Both boards' left inset, and a row's right one.
 const LEFT: Pixels = px(14.);
 const RIGHT: Pixels = px(12.);
-/// A detail's row, and its label's column.
-const DETAIL_HEIGHT: Pixels = px(34.);
-const DETAIL_LABEL_WIDTH: Pixels = px(74.);
 /// A line of the Merge section, and its icon's column.
 const MERGE_ROW_HEIGHT: Pixels = px(28.);
 const MERGE_MARK_WIDTH: Pixels = px(14.);
@@ -134,6 +141,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> Pane {
         self.follow_comment_box(window, cx);
+        self.follow_inline_editor(window, cx);
         if self.model.pull_request_panel().opened().is_some() {
             return self.render_open_pull_request(cx);
         }
@@ -233,6 +241,13 @@ impl WorkspaceView {
             this.model.pull_request_panel_mut().back();
             cx.notify();
         }));
+        let refresh = IconButton::new(
+            Tag::new(selector::PULL_REQUEST_REFRESH, Role::Button, REFRESH_LABEL),
+            Icon::empty().path(REFRESH_ICON),
+        )
+        .on_click(cx.listener(|_this, _, _window, cx| {
+            cx.emit(WorkspaceEvent::RefreshPullRequests);
+        }));
         let (full_screen, more) = self.panel_buttons(cx);
         let bar = Bar::header()
             .child(
@@ -245,19 +260,34 @@ impl WorkspaceView {
                     .child(back)
                     .child(div().min_w_0().truncate().child(title)),
             )
+            .end(refresh)
             .end(full_screen)
             .end(more);
+        let release = cx.listener(|this: &mut Self, _: &MouseUpEvent, _window, cx| {
+            if this.model.pull_request_panel().is_dragging() {
+                this.model.pull_request_panel_mut().release_lines();
+                cx.notify();
+            }
+        });
+        let released_outside = cx.listener(|this: &mut Self, _: &MouseUpEvent, _window, cx| {
+            if this.model.pull_request_panel().is_dragging() {
+                this.model.pull_request_panel_mut().release_lines();
+                cx.notify();
+            }
+        });
         let overview = div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
+            .on_mouse_up(MouseButton::Left, release)
+            .on_mouse_up_out(MouseButton::Left, released_outside)
             .child(
                 list(
                     self.pull_request_list.clone(),
                     cx.processor(|this, index: usize, _window, cx| {
                         match this.pull_request_rows.get(index).cloned() {
-                            Some(item) => overview_item(item, cx),
+                            Some(item) => this.overview_item(item, cx),
                             None => div().into_any_element(),
                         }
                     }),
@@ -275,7 +305,7 @@ impl WorkspaceView {
             .flex()
             .flex_col();
         let panel = self.model.pull_request_panel();
-        let (comment, merge) = (panel.comment_bar(), panel.merge_bar());
+        let (comment, merge, review) = (panel.comment_bar(), panel.merge_bar(), panel.review_bar());
         let problem = panel.action_problem().map(|text| {
             let colors = cx.colors();
             div()
@@ -296,13 +326,21 @@ impl WorkspaceView {
                 .flex_col()
                 .children(problem)
                 .children(comment.map(|bar| self.render_comment_box(bar, cx)))
-                .children(merge.map(|bar| self.render_merge_bar(bar, cx))),
+                .children(merge.map(|bar| self.render_merge_bar(bar, cx)))
+                .children(review.map(|bar| self.render_review_bar(bar, cx))),
         )
     }
 
     /// Bring the open pull request's list up to date with its blocks;
-    /// another pull request, or another of its tabs, starts at its top.
+    /// another pull request, or another of its tabs, starts at its top. A
+    /// diff may be thousands of rows, so they are laid out only when they
+    /// may have changed.
     fn sync_pull_request(&mut self) {
+        let drawn = (self.model.pull_request_revision(), self.model.now_ms());
+        if self.pull_request_drawn == Some(drawn) {
+            return;
+        }
+        self.pull_request_drawn = Some(drawn);
         let panel = self.model.pull_request_panel();
         let shown = panel.opened().map(|number| (number, panel.tab()));
         let items = panel.overview(self.model.now_ms());
@@ -323,13 +361,29 @@ impl WorkspaceView {
             self.pull_request_list
                 .splice(start..old.len() - end, items.len() - end - start);
         }
+        if let Some(at) = self.model.pull_request_boxes().take_reveal(&items) {
+            // With the line it is on.
+            self.pull_request_list.scroll_to(ListOffset {
+                item_ix: at.saturating_sub(3),
+                offset_in_item: px(0.),
+            });
+        }
         self.pull_request_rows = items;
+    }
+
+    /// Bring block `index` of the open pull request to the top.
+    pub fn scroll_pull_request_to(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.pull_request_list.scroll_to(ListOffset {
+            item_ix: index,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
     }
 
     /// Keep the comment box on the pull request open.
     fn follow_comment_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.pull_request_comment.text(cx);
-        if let Some(text) = self.model.pull_request_panel_mut().follow_box(&text) {
+        if let Some(text) = self.model.pull_request_boxes().follow_box(&text) {
             self.pull_request_comment.set_text(&text, window, cx);
             self.pull_request_comment.expanded = false;
         }
@@ -433,9 +487,8 @@ impl WorkspaceView {
             .flex_none()
             .flex()
             .flex_col()
+            // Its own surface sets it off: no line over it, as on the board.
             .bg(colors.surface_raised)
-            .border_t_1()
-            .border_color(colors.border)
             .child(
                 div()
                     .flex()
@@ -462,6 +515,18 @@ impl WorkspaceView {
                     .child(comment),
             )
             .into_any_element()
+    }
+
+    /// Answer a comment that has no thread: quote it in the comment box.
+    fn quote_in_comment(&mut self, body: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let held = self.pull_request_comment.text(cx);
+        let text = self.model.pull_request_panel().quote(body, &held);
+        self.pull_request_comment.set_text(&text, window, cx);
+        self.pull_request_comment.expanded = true;
+        self.pull_request_comment
+            .input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
     }
 
     fn comment_on_pull_request(&mut self, cx: &mut Context<Self>) {
@@ -738,45 +803,98 @@ fn meta_part(part: MetaPart, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// One block of the open pull request, as wide as the panel.
-fn overview_item(item: OverviewItem, cx: &mut Context<WorkspaceView>) -> AnyElement {
-    let block = match item {
-        OverviewItem::Header(header) => overview_header(header, cx),
-        OverviewItem::Section { title, line } => section(title, line, cx),
-        OverviewItem::Detail { label, values } => detail(label, values, cx),
-        OverviewItem::Markdown { key, text } => div()
-            .px(LEFT)
-            .pt(px(2.))
-            .pb_3()
-            .child(markdown(key, text, cx))
-            .into_any_element(),
-        OverviewItem::Note(text) => div()
-            .px(LEFT)
-            .pt(px(2.))
-            .pb_3()
-            .typography(TextSize::Meta, cx)
-            .text_color(cx.colors().color(Color::Muted))
-            .child(text)
-            .into_any_element(),
-        OverviewItem::Merge(row) => merge_row(row, cx),
-        OverviewItem::Check(check) => check_row(check, cx),
-        OverviewItem::Activity(row) => activity_row(row, cx),
-        OverviewItem::Commit(commit) => commit_row(commit, cx),
-        // Nothing to stage: `busy` never matters.
-        OverviewItem::File(index, file) => changes::file_row(index, file, false, cx),
-        OverviewItem::Gap => div().h_2().into_any_element(),
-        OverviewItem::Problem(text) => div().py_1().child(problem(text, cx)).into_any_element(),
-    };
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .child(block)
-        .into_any_element()
+impl WorkspaceView {
+    /// One block of the open pull request, as wide as the panel.
+    fn overview_item(&self, item: OverviewItem, cx: &mut Context<Self>) -> AnyElement {
+        let block = match item {
+            OverviewItem::Header(header) => overview_header(header, cx),
+            OverviewItem::Section { title, line, edit } => section(title, line, edit, cx),
+            OverviewItem::Detail {
+                field,
+                label,
+                values,
+                edit,
+            } => self.render_detail(field, label, values, edit, cx),
+            OverviewItem::Markdown { key, text } => div()
+                .px(LEFT)
+                .pt(px(2.))
+                .pb_3()
+                .child(markdown(key, text, cx))
+                .into_any_element(),
+            OverviewItem::Note(text) => div()
+                .px(LEFT)
+                .pt(px(2.))
+                .pb_3()
+                .typography(TextSize::Meta, cx)
+                .text_color(cx.colors().color(Color::Muted))
+                .child(text)
+                .into_any_element(),
+            OverviewItem::Merge(row) => merge_row(row, cx),
+            OverviewItem::Check(check) => check_row(check, cx),
+            OverviewItem::Activity(row) => activity_row(row, cx),
+            OverviewItem::Thread(card) => self.render_thread(card, cx),
+            OverviewItem::Editor(editor) => {
+                let lines = matches!(editor.target, EditTarget::Lines(_));
+                div()
+                    .map(|space| {
+                        if lines {
+                            space
+                                .pl(threads::DIFF_LEFT)
+                                .pr(threads::DIFF_RIGHT)
+                                .py(px(2.))
+                        } else {
+                            space.px(LEFT).pt(px(2.)).pb_3()
+                        }
+                    })
+                    .child(self.render_editor(editor, cx))
+                    .into_any_element()
+            }
+            OverviewItem::Commit(commit) => commit_row(commit, cx),
+            OverviewItem::ReviewBanner(text) => changes::review_banner(text, cx),
+            OverviewItem::Files { count, open } => changes::files_header(count, open, cx),
+            OverviewItem::DiffFile(row) => changes::diff_file(row, cx),
+            OverviewItem::HunkGap(context) => changes::hunk_gap(&context, cx),
+            OverviewItem::DiffLine(line) => changes::diff_line(line, cx),
+            OverviewItem::Gap => div().h_2().into_any_element(),
+            OverviewItem::Problem(text) => div().py_1().child(problem(text, cx)).into_any_element(),
+        };
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(block)
+            .into_any_element()
+    }
 }
 
-/// A section's title, muted at the foot of its 34px, a line over it.
-fn section(title: &'static str, line: bool, cx: &App) -> AnyElement {
+/// A section's title, muted at the foot of its 34px, a line over it, and
+/// "Edit" at its end when what is under it can be.
+fn section(
+    title: &'static str,
+    line: bool,
+    edit: Option<EditTarget>,
+    cx: &mut Context<WorkspaceView>,
+) -> AnyElement {
+    let colors = cx.colors().clone();
+    let edit = edit.map(|target| {
+        div()
+            .id(selector::PULL_REQUEST_DESCRIBE)
+            .flex_none()
+            .text_color(colors.color(Color::Muted))
+            .cursor_pointer()
+            .hover(move |style| style.text_color(colors.text))
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.model.pull_request_panel_mut().edit(target.clone());
+                cx.notify();
+            }))
+            .child("Edit")
+            .tagged(Tag::new(
+                selector::PULL_REQUEST_DESCRIBE,
+                Role::Button,
+                format!("Edit the {}", title.to_lowercase()),
+            ))
+            .flex_none()
+    });
     let colors = cx.colors();
     div()
         .h(SECTION_HEIGHT)
@@ -789,7 +907,8 @@ fn section(title: &'static str, line: bool, cx: &App) -> AnyElement {
         })
         .typography(TextSize::Meta, cx)
         .text_color(colors.color(Color::Placeholder))
-        .child(title)
+        .child(div().flex_1().child(title))
+        .children(edit)
         .into_any_element()
 }
 
@@ -993,89 +1112,6 @@ fn overview_header(header: OverviewHeader, cx: &mut Context<WorkspaceView>) -> A
         .into_any_element()
 }
 
-/// A detail's label and its values, wrapping.
-fn detail(label: &'static str, values: Vec<Chip>, cx: &App) -> AnyElement {
-    let colors = cx.colors();
-    let quiet = colors.color(Color::Placeholder);
-    let values = values.into_iter().map(|chip| match chip.kind {
-        ChipKind::Person { initial, verdict } => div()
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .child(avatar(initial, cx))
-            .child(chip.text)
-            .children(verdict.map(|standing| {
-                match standing {
-                    Standing::Approved => svg()
-                        .path(CHECK_ICON)
-                        .size(px(11.))
-                        .text_color(colors.tone(Tone::Success))
-                        .into_any_element(),
-                    Standing::Word(word, tone) => div()
-                        .typography(TextSize::Meta, cx)
-                        .text_color(tone.map_or(quiet, |tone| colors.tone(tone)))
-                        .child(word)
-                        .into_any_element(),
-                }
-            }))
-            .into_any_element(),
-        ChipKind::Label(tone) => div()
-            .h(px(20.))
-            .px(px(7.))
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .rounded(Radius::Full.px())
-            .border_1()
-            .border_color(colors.border_strong)
-            .typography(TextSize::Meta, cx)
-            .text_color(colors.color(Color::Secondary))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(tone.map_or(colors.color(Color::Muted), |tone| colors.tone(tone))),
-            )
-            .child(chip.text)
-            .into_any_element(),
-        ChipKind::Text => div().min_w_0().child(chip.text).into_any_element(),
-        ChipKind::Aside => div()
-            .typography(TextSize::Meta, cx)
-            .text_color(quiet)
-            .child(chip.text)
-            .into_any_element(),
-    });
-    div()
-        .min_h(DETAIL_HEIGHT)
-        .px(LEFT)
-        .py(px(5.))
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .typography(TextSize::Ui, cx)
-        .text_color(colors.text)
-        .child(
-            div()
-                .flex_none()
-                .w(DETAIL_LABEL_WIDTH)
-                .typography(TextSize::Meta, cx)
-                .text_color(colors.color(Color::Muted))
-                .child(label),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_1p5()
-                .children(values),
-        )
-        .into_any_element()
-}
-
 /// Markdown at the panel's own size: 13/20, its headings only heavier.
 fn markdown(key: String, text: String, cx: &App) -> AnyElement {
     div()
@@ -1245,9 +1281,21 @@ fn named(who: &str, rest: &str, who_color: gpui::Hsla) -> StyledText {
     )])
 }
 
-/// An item of the activity: its mark, who did what when, then the commits,
-/// the text or the review threads it holds.
-fn activity_row(row: ActivityRow, cx: &App) -> AnyElement {
+/// An item of the activity: its mark, who did what when, then the commits
+/// or the text it holds, which can be answered.
+fn activity_row(row: ActivityRow, cx: &mut Context<WorkspaceView>) -> AnyElement {
+    let answer = row.body.clone().map(|body| {
+        ActionButton::new(Tag::new(
+            selector::activity_reply(&row.key),
+            Role::Button,
+            "Reply",
+        ))
+        .control_size(ControlSize::Chip)
+        .subtle()
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.quote_in_comment(&body, window, cx);
+        }))
+    });
     let colors = cx.colors();
     let mark = match row.mark {
         ActivityMark::Person(initial) => avatar(initial, cx),
@@ -1313,21 +1361,6 @@ fn activity_row(row: ActivityRow, cx: &App) -> AnyElement {
             .border_color(colors.border)
             .child(markdown(format!("{}-body", row.key), body, cx))
     });
-    let resolved = row.resolved.map(|resolved| {
-        div()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .text_color(colors.color(Color::Muted))
-            .child(
-                svg()
-                    .flex_none()
-                    .path(CHECK_ICON)
-                    .size(px(11.))
-                    .text_color(colors.tone(Tone::Success)),
-            )
-            .child(resolved)
-    });
     div()
         .px(LEFT)
         .py_1p5()
@@ -1354,62 +1387,7 @@ fn activity_row(row: ActivityRow, cx: &App) -> AnyElement {
                 .child(headline)
                 .children(commits)
                 .children(body)
-                .children(row.threads.into_iter().map(|card| thread_card(card, cx)))
-                .children(resolved),
-        )
-        .into_any_element()
-}
-
-/// A review thread: where it is and how it stands, over what it says.
-fn thread_card(card: ThreadCard, cx: &App) -> AnyElement {
-    let colors = cx.colors();
-    div()
-        .rounded(Radius::Block.px())
-        .border_1()
-        .border_color(colors.border)
-        .child(
-            div()
-                .h(px(26.))
-                .px_2()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .border_b_1()
-                .border_color(colors.border)
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(6.))
-                        .rounded_full()
-                        .bg(colors.tone(Tone::Warning)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .typography(TextSize::CodeSmall, cx)
-                        .text_color(colors.color(Color::Secondary))
-                        .child(card.place),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(colors.color(Color::Placeholder))
-                        .child(card.note),
-                ),
-        )
-        .child(
-            div()
-                .px_2()
-                .py_1p5()
-                .line_clamp(3)
-                .text_color(colors.text)
-                .child(named(
-                    &card.author,
-                    &card.text,
-                    colors.color(Color::Secondary),
-                )),
+                .children(answer.map(|answer| div().flex().child(answer))),
         )
         .into_any_element()
 }

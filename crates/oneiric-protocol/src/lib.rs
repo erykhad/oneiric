@@ -103,8 +103,10 @@
 //! names, that pull request in full ([`ServerMessage::PullRequest`]):
 //! read for it alone through the user's `gh`, at once, every minute while
 //! it follows them, and at once on [`ClientMessage::RefreshPullRequests`]
-//! and after it comments on one, merges it or closes it
-//! ([`ClientMessage::ActOnPullRequest`]).
+//! and after it comments on one, edits, reviews, merges or closes it
+//! ([`ClientMessage::ActOnPullRequest`]). Asked for that pull request's
+//! changes, it also gets its diffs
+//! ([`ServerMessage::PullRequestChanges`]).
 //!
 //! Changes are additive within a [`PROTOCOL_VERSION`]; anything else bumps it.
 //! Version 1 is unreleased and may still change incompatibly.
@@ -178,11 +180,27 @@ pub enum ClientMessage {
     /// through the user's `gh` at once, then every minute while followed,
     /// and at once on `refresh_pull_requests`. One thread at a time:
     /// another replaces it, and a new `number` (or none) with the same
-    /// thread changes only the pull request followed; `null` stops.
+    /// thread changes only the pull request followed; `null` stops. With
+    /// `changes`, that pull request's diffs come too
+    /// (`pull_request_changes`): at once, when its commits change, and on
+    /// `refresh_pull_requests`.
     WatchPullRequests {
         thread_id: Option<ThreadId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         number: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        changes: bool,
+    },
+    /// Read what detail `field` of pull request `number` of `repository`,
+    /// thread `thread_id`'s, can be set to. The reply is
+    /// `pull_request_options`, or `rejected` or `failed` as
+    /// `act_on_pull_request`'s.
+    ReadPullRequestOptions {
+        request_id: u64,
+        thread_id: ThreadId,
+        repository: pull_requests::WireGithubRepository,
+        number: u64,
+        field: pull_requests::WireDetailField,
     },
     /// Do `action` to pull request `number` of `repository`, the one
     /// thread `thread_id`'s branches are pushed to, through the user's own
@@ -389,6 +407,18 @@ pub enum ServerMessage {
         number: u64,
         // Boxed: far larger than most messages.
         view: Box<pull_requests::WirePullRequestView>,
+    },
+    /// What the pull request a client follows with `watch_pull_requests`
+    /// and `changes` changes, as just read: it replaces what it had.
+    PullRequestChanges {
+        thread_id: ThreadId,
+        number: u64,
+        changes: Box<pull_requests::WirePullRequestChanges>,
+    },
+    /// The reply to `read_pull_request_options`.
+    PullRequestOptions {
+        request_id: u64,
+        options: pull_requests::WireDetailOptions,
     },
     /// Some of a thread's turns, oldest first, as of the event at `seq`:
     /// the newest (`before` left out), or those before `before`. `earlier`
@@ -1472,6 +1502,7 @@ mod tests {
             serde_json::to_string(&ClientMessage::WatchPullRequests {
                 thread_id: Some(ThreadId::new(7)),
                 number: Some(131),
+                changes: false,
             })
             .unwrap(),
             r#"{"type":"watch_pull_requests","thread_id":7,"number":131}"#
@@ -1483,7 +1514,8 @@ mod tests {
             .unwrap(),
             ClientMessage::WatchPullRequests {
                 thread_id: None,
-                number: None
+                number: None,
+                changes: false,
             }
         );
         let summary = pull_requests::WirePullRequestSummary {
@@ -1562,7 +1594,10 @@ mod tests {
     /// a merge, the commit the user saw.
     #[test]
     fn acting_on_a_pull_request_wire_format_is_stable() {
-        use pull_requests::{WireMergeBlock, WireMergeMethod, WirePullRequestAction};
+        use pull_requests::{
+            WireDetailField, WireDiffSide, WireLineRange, WireLineSpot, WireMergeBlock,
+            WireMergeMethod, WirePullRequestAction,
+        };
         let act = |action| ClientMessage::ActOnPullRequest {
             request_id: 5,
             thread_id: ThreadId::new(7),
@@ -1585,6 +1620,30 @@ mod tests {
                     head_oid: "8d2b771e".into(),
                 },
                 r#"{"kind":"merge","method":"squash","head_oid":"8d2b771e"}"#,
+            ),
+            (
+                WirePullRequestAction::SetDetails {
+                    field: WireDetailField::Labels,
+                    add: vec!["L1".into()],
+                    remove: Vec::new(),
+                },
+                r#"{"kind":"set_details","field":"labels","add":["L1"],"remove":[]}"#,
+            ),
+            (
+                WirePullRequestAction::CommentOnLines {
+                    lines: WireLineRange {
+                        path: "a.rs".into(),
+                        end: WireLineSpot {
+                            side: WireDiffSide::New,
+                            line: 14,
+                        },
+                        start: None,
+                    },
+                    body: "Why?".into(),
+                    head_oid: "8d2b771e".into(),
+                    in_review: true,
+                },
+                r#"{"kind":"comment_on_lines","lines":{"path":"a.rs","end":{"side":"new","line":14}},"body":"Why?","head_oid":"8d2b771e","in_review":true}"#,
             ),
             (
                 WirePullRequestAction::CancelMergeWhenReady,

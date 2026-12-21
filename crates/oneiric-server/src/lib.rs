@@ -310,9 +310,10 @@ struct Connection {
     pull_requests_read: mpsc::UnboundedSender<pull_requests::Read>,
     pull_requests_reads: mpsc::UnboundedReceiver<pull_requests::Read>,
     /// Replies to what the client did to pull requests, each from a task
-    /// of its own that outlives the connection.
-    pull_request_done: mpsc::UnboundedSender<ServerMessage>,
-    pull_request_dones: mpsc::UnboundedReceiver<ServerMessage>,
+    /// of its own that outlives the connection, and whether to read them
+    /// again for it.
+    pull_request_done: mpsc::UnboundedSender<(ServerMessage, bool)>,
+    pull_request_dones: mpsc::UnboundedReceiver<(ServerMessage, bool)>,
     streaming_feed: StreamingFeed,
     /// The thread whose transcript the client follows, if any.
     transcript: Option<Following>,
@@ -499,12 +500,14 @@ impl Connection {
                 Some(read) = self.git.finished.recv() => {
                     self.git_status_read(read).await?;
                 }
-                Some(reply) = self.pull_request_dones.recv() => {
+                Some((reply, reread)) = self.pull_request_dones.recv() => {
                     self.send(&reply).await?;
                     // Done or refused, the client sees how it now stands.
-                    self.github_feed.refresh();
-                    if let Some(following) = &self.pull_requests {
-                        following.acted();
+                    if reread {
+                        self.github_feed.refresh();
+                        if let Some(following) = &self.pull_requests {
+                            following.acted();
+                        }
                     }
                 }
                 Some(read) = self.pull_requests_reads.recv() => {
@@ -645,6 +648,7 @@ impl Connection {
                 number,
                 action,
             }) => {
+                let reread = pull_requests::rereads(&action);
                 let acting = pull_requests::act(
                     self.github_feed.clone(),
                     self.engine.clone(),
@@ -667,16 +671,39 @@ impl Connection {
                             reason: "it did not finish".into(),
                         }
                     });
-                    let _ = done.send(reply);
+                    let _ = done.send((reply, reread));
                 });
                 Ok(())
             }
-            Ok(ClientMessage::WatchPullRequests { thread_id, number }) => {
+            Ok(ClientMessage::ReadPullRequestOptions {
+                request_id,
+                thread_id,
+                repository,
+                number,
+                field,
+            }) => {
+                self.reads.spawn(pull_requests::options(
+                    self.github_feed.clone(),
+                    self.engine.clone(),
+                    request_id,
+                    wire::thread_from_wire(thread_id),
+                    repository,
+                    number,
+                    field,
+                ));
+                Ok(())
+            }
+            Ok(ClientMessage::WatchPullRequests {
+                thread_id,
+                number,
+                changes,
+            }) => {
+                let open = pull_requests::Open::new(number, changes);
                 let thread_id = thread_id.map(wire::thread_from_wire);
                 match (&self.pull_requests, thread_id) {
                     (_, None) => self.pull_requests = None,
                     (Some(following), Some(thread_id)) if following.thread_id == thread_id => {
-                        following.open(number);
+                        following.open(open);
                     }
                     (_, Some(thread_id)) => {
                         // The last follower stops before this one starts.
@@ -685,7 +712,7 @@ impl Connection {
                             self.github_feed.clone(),
                             self.engine.clone(),
                             thread_id,
-                            number,
+                            open,
                             self.pull_requests_read.clone(),
                         ));
                     }

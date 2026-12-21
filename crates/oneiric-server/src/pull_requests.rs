@@ -1,8 +1,8 @@
 //! The Pull requests panel's reads and actions (ADR 0022): the pull
 //! requests of the thread one connection follows, opened from the branches
 //! it works on, and the one pull request it has open, read through the
-//! user's `gh` for that connection alone; and what a client does to one
-//! ([`act`]).
+//! user's `gh` for that connection alone; what a client does to one
+//! ([`act`]); and what one's details can be set to ([`options`]).
 //!
 //! A connection follows one thread at a time (`watch_pull_requests`).
 //! Its reads run in a task of their own, so the connection's other
@@ -11,7 +11,9 @@
 //! `oneiric-github`), then the open pull request (one more query), at
 //! once, every [`crate::GithubServices::interval`] after, and at once when
 //! the client refreshes or has acted on one. Opening another pull request
-//! reads only it. While GitHub works out whether the open one merges, it
+//! reads only it. Its diffs are read only for a client that asks for them,
+//! and again only when its commits change or the client refreshes. While
+//! GitHub works out whether the open one merges, it
 //! is read again sooner, a few times. A failed read keeps what was read
 //! before, with the reason. After an action, a read begun before it is not
 //! sent on: it may show the pull request as it was. Dropping the follower
@@ -21,23 +23,27 @@
 //! recorded: no event, no table.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use oneiric_core::ThreadId;
 use oneiric_engine::EngineHandle;
 use oneiric_git::Git;
 use oneiric_github::{
-    Activity, ChangedFile, Check, CheckState, Commit, FileChange, MergeBlock, MergeMethod, Merging,
-    PullAction, PullOverview, PullSummary, Repo, ReviewThread, Verdict, WhenReady,
+    Activity, ChangedFile, Check, CheckState, Commit, DetailField, DetailOptions, DiffLine,
+    DiffSide, FileChange, FileDiff, LineKind, LineRange, LineSpot, MergeBlock, MergeMethod,
+    Merging, NoDiff, PullAction, PullOverview, PullSummary, Repo, ReviewEvent, ReviewThread,
+    Verdict, WhenReady,
 };
 use oneiric_protocol::ServerMessage;
 use oneiric_protocol::git::{WireChangeKind, WireChangedFile, WireStaging};
 use oneiric_protocol::pull_requests::{
-    WireActivity, WireCheck, WireCheckState, WireGithubRepository, WireIssueRef, WireLabel,
-    WireListedPullRequest, WireMergeBlock, WireMergeMethod, WireMergeWhenReady, WireMerging,
-    WirePullRequestAction, WirePullRequestCommit, WirePullRequestList, WirePullRequestOverview,
-    WirePullRequestStack, WirePullRequestSummary, WirePullRequestView, WireReviewThread,
-    WireReviewer, WireStackedPullRequest, WireVerdict,
+    WireActivity, WireCheck, WireCheckState, WireDetailField, WireDetailOption, WireDetailOptions,
+    WireDiffHunk, WireDiffLine, WireDiffSide, WireFileDiff, WireGithubRepository, WireIssueRef,
+    WireLabel, WireLineKind, WireLineRange, WireLineSpot, WireListedPullRequest, WireMergeBlock,
+    WireMergeMethod, WireMergeWhenReady, WireMerging, WireNoDiff, WirePullRequestAction,
+    WirePullRequestChanges, WirePullRequestCommit, WirePullRequestList, WirePullRequestOverview,
+    WirePullRequestStack, WirePullRequestSummary, WirePullRequestView, WireReviewEvent,
+    WireReviewThread, WireReviewer, WireStackedPullRequest, WireThreadComment, WireVerdict,
 };
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -53,6 +59,27 @@ use crate::github::{
 const RECHECKS: u32 = 3;
 const RECHECK_SHARE: u32 = 12;
 
+/// The pull request a client has open, if any, and whether it wants its
+/// diffs too.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Open {
+    number: Option<u64>,
+    changes: bool,
+    /// Counts what it was asked to open: one closed and opened again before
+    /// the follower looks is still sent again.
+    opening: u64,
+}
+
+impl Open {
+    pub(crate) fn new(number: Option<u64>, changes: bool) -> Self {
+        Self {
+            number,
+            changes,
+            opening: 0,
+        }
+    }
+}
+
 /// What a follower read, and which of its rounds of reads began it.
 pub(crate) struct Read {
     round: u64,
@@ -63,8 +90,11 @@ pub(crate) struct Read {
 /// that ends when this is dropped.
 pub(crate) struct Following {
     pub(crate) thread_id: ThreadId,
-    number: watch::Sender<Option<u64>>,
+    open: watch::Sender<Open>,
     refresh: Arc<Notify>,
+    /// The client asked for everything again: the diffs too, though the
+    /// commits are the same.
+    all: Arc<AtomicBool>,
     /// How many times what is read was made out of date by an action.
     round: Arc<AtomicU64>,
     task: JoinHandle<()>,
@@ -77,18 +107,21 @@ impl Drop for Following {
 }
 
 impl Following {
-    /// Follow pull request `number` (or none) of the same thread from now
-    /// on: it is read at once; the list is not read again for it.
-    pub(crate) fn open(&self, number: Option<u64>) {
-        self.number.send_if_modified(|open| {
-            let changed = *open != number;
-            *open = number;
+    /// Follow `open` of the same thread from now on: it is read at once;
+    /// the list is not read again for it.
+    pub(crate) fn open(&self, open: Open) {
+        self.open.send_if_modified(|now| {
+            let opening = now.opening + u64::from(now.number != open.number);
+            let next = Open { opening, ..open };
+            let changed = *now != next;
+            *now = next;
             changed
         });
     }
 
-    /// Read the list and the open pull request again now.
+    /// Read the list and the open pull request again now, its diffs too.
     pub(crate) fn refresh(&self) {
+        self.all.store(true, Ordering::SeqCst);
         self.refresh.notify_one();
     }
 
@@ -96,13 +129,16 @@ impl Following {
     /// may not show it, and does not count.
     pub(crate) fn acted(&self) {
         self.round.fetch_add(1, Ordering::SeqCst);
-        self.refresh();
+        self.refresh.notify_one();
     }
 
     /// Whether `read` is about what is followed now, as it now is: one
     /// read before a change may still arrive after it.
     pub(crate) fn current(&self, read: &Read) -> bool {
-        if read.round != self.round.load(Ordering::SeqCst) {
+        // An action changes no diff, and one dropped would not come again.
+        if read.round != self.round.load(Ordering::SeqCst)
+            && !matches!(read.message, ServerMessage::PullRequestChanges { .. })
+        {
             return false;
         }
         let thread = oneiric_protocol::ThreadId::new(self.thread_id.get());
@@ -110,49 +146,63 @@ impl Following {
             ServerMessage::PullRequests { thread_id, .. } => *thread_id == thread,
             ServerMessage::PullRequest {
                 thread_id, number, ..
-            } => *thread_id == thread && Some(*number) == *self.number.borrow(),
+            }
+            | ServerMessage::PullRequestChanges {
+                thread_id, number, ..
+            } => *thread_id == thread && Some(*number) == self.open.borrow().number,
             _ => false,
         }
     }
 }
 
-/// Start following `thread_id`'s pull requests, and pull request `number`
-/// of its branch's repository; what is read goes to `out`.
+/// Start following `thread_id`'s pull requests, and `open` of its
+/// branches' repository; what is read goes to `out`.
 pub(crate) fn follow(
     feed: GithubFeed,
     engine: EngineHandle,
     thread_id: ThreadId,
-    number: Option<u64>,
+    open: Open,
     out: mpsc::UnboundedSender<Read>,
 ) -> Following {
-    let (number_sender, numbers) = watch::channel(number);
+    let (open_sender, opened) = watch::channel(open);
     let refresh = Arc::new(Notify::new());
+    let all = Arc::new(AtomicBool::new(false));
     let round = Arc::new(AtomicU64::new(0));
     let task = tokio::spawn(run(
         feed,
         engine,
         thread_id,
-        numbers,
-        Arc::clone(&refresh),
-        Arc::clone(&round),
+        opened,
+        Asked {
+            refresh: Arc::clone(&refresh),
+            all: Arc::clone(&all),
+            round: Arc::clone(&round),
+        },
         out,
     ));
     Following {
         thread_id,
-        number: number_sender,
+        open: open_sender,
         refresh,
+        all,
         round,
         task,
     }
+}
+
+/// What the connection asks of its follower's task.
+struct Asked {
+    refresh: Arc<Notify>,
+    all: Arc<AtomicBool>,
+    round: Arc<AtomicU64>,
 }
 
 async fn run(
     feed: GithubFeed,
     engine: EngineHandle,
     thread_id: ThreadId,
-    mut numbers: watch::Receiver<Option<u64>>,
-    refresh: Arc<Notify>,
-    rounds: Arc<AtomicU64>,
+    mut opened: watch::Receiver<Open>,
+    asked: Asked,
     out: mpsc::UnboundedSender<Read>,
 ) {
     let services = feed.services().clone();
@@ -167,12 +217,18 @@ async fn run(
     // The pull request last read, and what was read of it.
     let mut view: Option<(u64, WirePullRequestView)> = None;
     let mut read_list = true;
+    // Whether to read the open pull request again, though it is the same.
+    let mut read_view = true;
+    let mut last = Open::default();
+    // The diffs last read, and what they were read of.
+    let mut diffs: Option<(DiffsOf, WirePullRequestChanges)> = None;
     // When the next round is due: a pull request opened meanwhile does
     // not put it off.
     let mut next = Instant::now();
     let mut rechecks = Rechecks::default();
     loop {
-        let round = rounds.load(Ordering::SeqCst);
+        let round = asked.round.load(Ordering::SeqCst);
+        let all = asked.all.swap(false, Ordering::SeqCst);
         if read_list {
             next = Instant::now() + services.interval;
             match branches_of(&engine, thread_id).await {
@@ -194,8 +250,11 @@ async fn run(
                 return;
             }
         }
-        let number = *numbers.borrow_and_update();
-        if let Some(number) = number {
+        let open = *opened.borrow_and_update();
+        // Opened again, it is sent again: the client let go of it.
+        if let Some(number) = open.number
+            && (read_view || open.opening != last.opening)
+        {
             let mut shown = match view.take() {
                 Some((was, shown)) if was == number => shown,
                 _ => {
@@ -250,18 +309,95 @@ async fn run(
             }
             view = Some((number, shown));
         }
+        if open.changes
+            && let Some(ThreadBranches { repo, .. }) = &branches
+            && let Some((number, shown)) = &view
+            && open.number == Some(*number)
+            && let Some(pull) = &shown.pull_request
+        {
+            let of = DiffsOf {
+                repo: repo.clone(),
+                number: *number,
+                head_oid: pull.merging.head_oid.clone(),
+                base: pull.base_branch.clone(),
+            };
+            let (changes, fresh) = match diffs.take() {
+                Some((was, changes)) if was == of && changes.problem.is_none() && !all => {
+                    (changes, false)
+                }
+                was => {
+                    let kept = was
+                        .filter(|(was, _)| was.repo == of.repo && was.number == of.number)
+                        .map(|(_, changes)| changes);
+                    (read_diffs(&services, &of, kept).await, true)
+                }
+            };
+            if fresh || open != last {
+                let message = ServerMessage::PullRequestChanges {
+                    thread_id: wire_thread,
+                    number: *number,
+                    changes: Box::new(changes.clone()),
+                };
+                if out.send(Read { round, message }).is_err() {
+                    return;
+                }
+            }
+            diffs = Some((of, changes));
+        }
+        last = open;
         let recheck = rechecks.due(view.as_ref().is_some_and(|(_, view)| is_checking(view)));
         tokio::select! {
-            () = tokio::time::sleep_until(next) => read_list = true,
+            () = tokio::time::sleep_until(next) => (read_list, read_view) = (true, true),
             () = tokio::time::sleep(services.interval / RECHECK_SHARE), if recheck => {
-                read_list = false;
+                (read_list, read_view) = (false, true);
             }
-            () = refresh.notified() => read_list = true,
-            changed = numbers.changed() => {
+            () = asked.refresh.notified() => (read_list, read_view) = (true, true),
+            changed = opened.changed() => {
                 if changed.is_err() {
                     return;
                 }
-                read_list = false;
+                (read_list, read_view) = (false, false);
+            }
+        }
+    }
+}
+
+/// What a pull request's diffs were read of: they are the same while all
+/// of it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiffsOf {
+    repo: Repo,
+    number: u64,
+    head_oid: String,
+    base: String,
+}
+
+/// Read the diffs of `of`; a failed read keeps `kept`, those read before,
+/// with the reason.
+async fn read_diffs(
+    services: &GithubServices,
+    of: &DiffsOf,
+    kept: Option<WirePullRequestChanges>,
+) -> WirePullRequestChanges {
+    let read =
+        oneiric_github::pull_request_changes(services.gh.as_ref(), &of.repo, of.number).await;
+    match read {
+        Ok(changes) => WirePullRequestChanges {
+            head_oid: of.head_oid.clone(),
+            files: changes.files.into_iter().map(file_diff).collect(),
+            more: changes.more,
+            problem: None,
+        },
+        Err(err) => {
+            tracing::debug!(%err, number = of.number, "reading a pull request's diffs failed");
+            WirePullRequestChanges {
+                problem: Some(err.to_string()),
+                ..kept.unwrap_or(WirePullRequestChanges {
+                    head_oid: of.head_oid.clone(),
+                    files: Vec::new(),
+                    more: false,
+                    problem: None,
+                })
             }
         }
     }
@@ -331,8 +467,7 @@ fn is_checking(view: &WirePullRequestView) -> bool {
         && view
             .pull_request
             .as_ref()
-            .and_then(|pull| pull.merging.as_ref())
-            .is_some_and(|merging| merging.blocked == Some(WireMergeBlock::Checking))
+            .is_some_and(|pull| pull.merging.blocked == Some(WireMergeBlock::Checking))
 }
 
 /// The GitHub branches `thread_id` works on, if any are, or why git could
@@ -387,24 +522,23 @@ pub(crate) async fn act(
         request_id,
         reason: reason.to_owned(),
     };
-    if matches!(&action, WirePullRequestAction::Comment { body } if body.trim().is_empty()) {
+    let says = match &action {
+        WirePullRequestAction::Comment { body }
+        | WirePullRequestAction::Reply { body, .. }
+        | WirePullRequestAction::CommentOnLines { body, .. }
+        | WirePullRequestAction::EditReviewComment { body, .. } => !body.trim().is_empty(),
+        _ => true,
+    };
+    if !says {
         return rejected("A comment needs some text.");
     }
-    let branches = match branches_of(&engine, thread_id).await {
-        Ok(Ok(Some(branches))) => branches,
-        Ok(Ok(None)) => return rejected(NOT_ON_GITHUB),
-        Ok(Err(reason)) => return ServerMessage::Failed { request_id, reason },
-        Err(()) => return rejected("The daemon is stopping."),
+    let repo = match named_repository(&engine, thread_id, &named).await {
+        Ok(repo) => repo,
+        Err(refused) => return refused.reply(request_id),
     };
-    if repository(&branches.repo) != named {
-        return rejected(&format!(
-            "This thread's branch is no longer in {}/{}.",
-            named.owner, named.name
-        ));
-    }
     let done = oneiric_github::act_on_pull_request(
         feed.services().gh.as_ref(),
-        &branches.repo,
+        &repo,
         number,
         pull_action(action),
     )
@@ -418,6 +552,118 @@ pub(crate) async fn act(
             tracing::info!(%thread_id, number, %reason, "acting on a pull request failed");
             ServerMessage::Failed { request_id, reason }
         }
+    }
+}
+
+/// Why what a client asked of a pull request was not tried.
+enum Refused {
+    /// It asked for something that cannot be.
+    Rejected(String),
+    /// It could not be told.
+    Failed(String),
+}
+
+impl Refused {
+    fn reply(self, request_id: u64) -> ServerMessage {
+        match self {
+            Self::Rejected(reason) => ServerMessage::Rejected { request_id, reason },
+            Self::Failed(reason) => ServerMessage::Failed { request_id, reason },
+        }
+    }
+}
+
+/// The repository `thread_id`'s branches are pushed to, if it is `named`,
+/// the one the client saw.
+async fn named_repository(
+    engine: &EngineHandle,
+    thread_id: ThreadId,
+    named: &WireGithubRepository,
+) -> Result<Repo, Refused> {
+    match branches_of(engine, thread_id).await {
+        Ok(Ok(Some(branches))) if repository(&branches.repo) == *named => Ok(branches.repo),
+        Ok(Ok(Some(_))) => Err(Refused::Rejected(format!(
+            "This thread's branch is no longer in {}/{}.",
+            named.owner, named.name
+        ))),
+        Ok(Ok(None)) => Err(Refused::Rejected(NOT_ON_GITHUB.to_owned())),
+        Ok(Err(reason)) => Err(Refused::Failed(reason)),
+        Err(()) => Err(Refused::Rejected("The daemon is stopping.".to_owned())),
+    }
+}
+
+/// Whether `action` changes what a follower reads: a file marked as viewed
+/// shows at once in the client that marked it, and is marked often.
+pub(crate) fn rereads(action: &WirePullRequestAction) -> bool {
+    !matches!(action, WirePullRequestAction::MarkViewed { .. })
+}
+
+/// Read what detail `field` of a pull request can be set to, and return
+/// the reply to `request_id`.
+pub(crate) async fn options(
+    feed: GithubFeed,
+    engine: EngineHandle,
+    request_id: u64,
+    thread_id: ThreadId,
+    named: WireGithubRepository,
+    number: u64,
+    field: WireDetailField,
+) -> ServerMessage {
+    let repo = match named_repository(&engine, thread_id, &named).await {
+        Ok(repo) => repo,
+        Err(refused) => return refused.reply(request_id),
+    };
+    let gh = feed.services().gh.clone();
+    match oneiric_github::pull_request_options(gh.as_ref(), &repo, number, detail(field)).await {
+        Ok(options) => ServerMessage::PullRequestOptions {
+            request_id,
+            options: detail_options(options),
+        },
+        Err(err) => ServerMessage::Failed {
+            request_id,
+            reason: err.to_string(),
+        },
+    }
+}
+
+fn detail(field: WireDetailField) -> DetailField {
+    match field {
+        WireDetailField::Reviewers => DetailField::Reviewers,
+        WireDetailField::Assignees => DetailField::Assignees,
+        WireDetailField::Labels => DetailField::Labels,
+        WireDetailField::Milestone => DetailField::Milestone,
+        WireDetailField::Issues => DetailField::Issues,
+    }
+}
+
+fn detail_options(options: DetailOptions) -> WireDetailOptions {
+    WireDetailOptions {
+        options: options
+            .options
+            .into_iter()
+            .map(|option| WireDetailOption {
+                id: option.id,
+                name: option.name,
+                detail: option.detail,
+                color: option.color,
+                chosen: option.chosen,
+            })
+            .collect(),
+        more: options.more,
+    }
+}
+
+fn line_range(lines: WireLineRange) -> LineRange {
+    let spot = |spot: WireLineSpot| LineSpot {
+        side: match spot.side {
+            WireDiffSide::Old => DiffSide::Old,
+            WireDiffSide::New => DiffSide::New,
+        },
+        line: spot.line,
+    };
+    LineRange {
+        path: lines.path,
+        end: spot(lines.end),
+        start: lines.start.map(spot),
     }
 }
 
@@ -445,6 +691,51 @@ fn pull_action(action: WirePullRequestAction) -> PullAction {
             head_oid,
         },
         WirePullRequestAction::CancelMergeWhenReady => PullAction::CancelMergeWhenReady,
+        WirePullRequestAction::Describe { body, was } => PullAction::Describe { body, was },
+        WirePullRequestAction::SetDetails { field, add, remove } => PullAction::SetDetails {
+            field: detail(field),
+            add,
+            remove,
+        },
+        WirePullRequestAction::Reply { thread, body } => PullAction::Reply { thread, body },
+        WirePullRequestAction::Resolve { thread, resolved } => {
+            PullAction::Resolve { thread, resolved }
+        }
+        WirePullRequestAction::CommentOnLines {
+            lines,
+            body,
+            head_oid,
+            in_review,
+        } => PullAction::CommentOnLines {
+            lines: line_range(lines),
+            body,
+            head_oid,
+            in_review,
+        },
+        WirePullRequestAction::StartReview { head_oid } => PullAction::StartReview { head_oid },
+        WirePullRequestAction::SubmitReview {
+            event,
+            body,
+            head_oid,
+        } => PullAction::SubmitReview {
+            event: match event {
+                WireReviewEvent::Approve => ReviewEvent::Approve,
+                WireReviewEvent::RequestChanges => ReviewEvent::RequestChanges,
+                WireReviewEvent::Comment => ReviewEvent::Comment,
+            },
+            body,
+            head_oid,
+        },
+        WirePullRequestAction::DiscardReview => PullAction::DiscardReview,
+        WirePullRequestAction::EditReviewComment { comment, body } => {
+            PullAction::EditReviewComment { comment, body }
+        }
+        WirePullRequestAction::DeleteReviewComment { comment } => {
+            PullAction::DeleteReviewComment { comment }
+        }
+        WirePullRequestAction::MarkViewed { path, viewed } => {
+            PullAction::MarkViewed { path, viewed }
+        }
     }
 }
 
@@ -461,6 +752,8 @@ fn merging(merging: &Merging) -> WireMerging {
             MergeBlock::Behind => WireMergeBlock::Behind,
             MergeBlock::Requirements => WireMergeBlock::Requirements,
             MergeBlock::Checking => WireMergeBlock::Checking,
+            MergeBlock::Merged => WireMergeBlock::Merged,
+            MergeBlock::Closed => WireMergeBlock::Closed,
         }),
         methods: merging
             .methods
@@ -494,7 +787,7 @@ fn file(file: &ChangedFile) -> WireChangedFile {
     let lines = |count: u64| Some(u32::try_from(count).unwrap_or(u32::MAX));
     WireChangedFile {
         path: file.path.clone(),
-        from: None,
+        from: file.from.clone(),
         kind: match file.change {
             FileChange::Added => WireChangeKind::Added,
             FileChange::Deleted => WireChangeKind::Deleted,
@@ -507,14 +800,64 @@ fn file(file: &ChangedFile) -> WireChangedFile {
     }
 }
 
-fn thread(thread: ReviewThread) -> WireReviewThread {
+fn diff_line(line: DiffLine) -> WireDiffLine {
+    WireDiffLine {
+        kind: match line.kind {
+            LineKind::Context => WireLineKind::Context,
+            LineKind::Added => WireLineKind::Added,
+            LineKind::Deleted => WireLineKind::Deleted,
+        },
+        old: line.old,
+        new: line.new,
+        text: line.text,
+    }
+}
+
+fn file_diff(diff: FileDiff) -> WireFileDiff {
+    WireFileDiff {
+        file: file(&diff.file),
+        hunks: diff
+            .hunks
+            .into_iter()
+            .map(|hunk| WireDiffHunk {
+                context: hunk.context,
+                lines: hunk.lines.into_iter().map(diff_line).collect(),
+            })
+            .collect(),
+        missing: diff.missing.map(|missing| match missing {
+            NoDiff::NoLines => WireNoDiff::NoLines,
+            NoDiff::TooLarge => WireNoDiff::TooLarge,
+        }),
+    }
+}
+
+fn thread(thread: &ReviewThread) -> WireReviewThread {
     WireReviewThread {
-        path: thread.path,
+        id: thread.id.clone(),
+        path: thread.path.clone(),
         line: thread.line,
+        start_line: thread.start_line,
+        side: match thread.side {
+            DiffSide::Old => WireDiffSide::Old,
+            DiffSide::New => WireDiffSide::New,
+        },
         resolved: thread.resolved,
-        author: thread.author,
-        body: thread.body,
-        replies: thread.replies,
+        resolved_by: thread.resolved_by.clone(),
+        can_reply: thread.can_reply,
+        can_resolve: thread.can_resolve,
+        excerpt: thread.excerpt.iter().cloned().map(diff_line).collect(),
+        comments: thread
+            .comments
+            .iter()
+            .map(|comment| WireThreadComment {
+                id: comment.id.clone(),
+                author: comment.author.clone(),
+                at_ms: comment.at_ms,
+                body: comment.body.clone(),
+                pending: comment.pending,
+            })
+            .collect(),
+        more_comments: thread.more_comments,
     }
 }
 
@@ -588,7 +931,7 @@ fn activity(item: &Activity) -> WireActivity {
             verdict: verdict(given),
             body,
             comments,
-            threads: threads.into_iter().map(thread).collect(),
+            threads,
             url,
         },
         Activity::Commit(made) => WireActivity::Commit(commit(&made)),
@@ -636,7 +979,12 @@ fn overview(repo: &Repo, pull: &PullOverview) -> WirePullRequestOverview {
                 .collect(),
         }),
         mergeable: pull.mergeable,
-        merging: pull.merging.as_ref().map(merging),
+        merging: merging(&pull.merging),
+        can_edit: pull.can_edit,
+        can_triage: pull.can_triage,
+        own: pull.own,
+        pending_review: pull.pending_review,
+        threads: pull.threads.iter().map(thread).collect(),
         unresolved_threads: pull.unresolved_threads,
         unresolved_from: pull.unresolved_from.clone(),
         review: pull.review.map(review),
@@ -672,6 +1020,7 @@ fn overview(repo: &Repo, pull: &PullOverview) -> WirePullRequestOverview {
         check_runs: pull.check_runs.iter().map(check).collect(),
         commit_log: pull.commit_log.iter().map(commit).collect(),
         files: pull.files.iter().map(file).collect(),
+        viewed: pull.viewed.clone(),
         activity: pull.activity.iter().map(activity).collect(),
         earlier_activity: pull.earlier_activity,
     }

@@ -5,7 +5,9 @@
 //! ([`pull_requests`]); and, on demand for the Pull requests panel
 //! (ADR 0022), the pull requests of the branches a thread works on
 //! ([`thread_pull_requests`]) and one pull request in full with the stack
-//! it sits in ([`pull_request_overview`]), and what the panel does to it
+//! it sits in ([`pull_request_overview`]), its diffs
+//! ([`pull_request_changes`]), what its details can be set to
+//! ([`pull_request_options`]), and what the panel does to it
 //! ([`act_on_pull_request`]).
 //!
 //! oneiric stores no GitHub token and makes no request of its own: every
@@ -18,6 +20,9 @@
 
 mod actions;
 mod auth;
+mod changes;
+mod details;
+mod diff;
 mod overview;
 mod pulls;
 mod remote;
@@ -28,11 +33,16 @@ pub mod testing;
 mod thread_pulls;
 mod time;
 
-pub use actions::{MergeMethod, PullAction, act_on_pull_request};
+pub use actions::{
+    DiffSide, LineRange, LineSpot, MergeMethod, PullAction, ReviewEvent, act_on_pull_request,
+};
 pub use auth::{GhCheck, SignIn, check};
+pub use changes::{FileDiff, NoDiff, PullChanges, pull_request_changes};
+pub use details::{DetailField, DetailOption, DetailOptions, pull_request_options};
+pub use diff::{DiffLine, Hunk, LineKind};
 pub use overview::{
     ACTIVITY, Activity, ChangedFile, Check, CheckState, Commit, FileChange, IssueRef, Label,
-    MergeBlock, Merging, PullOverview, ReviewThread, Reviewer, Verdict, WhenReady,
+    MergeBlock, Merging, PullOverview, ReviewThread, Reviewer, ThreadComment, Verdict, WhenReady,
     pull_request_overview,
 };
 pub use pulls::{

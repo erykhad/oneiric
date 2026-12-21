@@ -1624,25 +1624,50 @@ impl WorkspaceModel {
     /// states, over a conversation (boards 5 and 6), for the gallery and
     /// tests; `None` for a name that is not one.
     pub fn fixture_pull_requests(name: &str) -> Option<Self> {
-        use crate::view_model::pull_request_panel::{
-            PullRequestPanel, PullRequestTab, fixture, fixture_merged, fixture_open, fixture_ready,
+        use crate::view_model::pull_request_panel::changes::LineAt;
+        use crate::view_model::pull_request_panel::editing::EditTarget;
+        use crate::view_model::pull_request_panel::fixtures::{
+            fixture, fixture_changes, fixture_merged, fixture_open, fixture_ready,
+            fixture_reviewing,
         };
+        use crate::view_model::pull_request_panel::{PullRequestPanel, PullRequestTab};
         if !PULL_REQUESTS_FIXTURES.contains(&name) {
             return None;
         }
         let mut model = Self::fixture_conversation("conversation-tools")?;
         let thread = ThreadId::new(4);
         let now = model.now_ms();
-        let on_tab = |tab| {
-            let mut panel = fixture_open(thread, now);
-            panel.select_tab(tab);
-            panel
+        let line = |line| LineAt {
+            file: 1,
+            hunk: 0,
+            line,
         };
         let panel = match name {
             "pull-request-open" => fixture_open(thread, now),
             "pull-request-ready" => fixture_ready(thread, now),
-            "pull-request-commits" => on_tab(PullRequestTab::Commits),
-            "pull-request-changes" => on_tab(PullRequestTab::Changes),
+            "pull-request-commits" => {
+                let mut panel = fixture_open(thread, now);
+                panel.select_tab(PullRequestTab::Commits);
+                panel
+            }
+            "pull-request-changes" => {
+                let mut panel = fixture_changes(thread, now);
+                panel.press_line(line(2), false);
+                panel.drag_line(line(3));
+                panel.release_lines();
+                panel
+            }
+            "pull-request-reviewing" => fixture_reviewing(thread, now),
+            "pull-request-editing" => {
+                let mut panel = fixture_open(thread, now);
+                panel.edit(EditTarget::Description);
+                panel
+            }
+            "pull-request-replying" => {
+                let mut panel = fixture_open(thread, now);
+                panel.edit(EditTarget::Reply("PRRT_1".into()));
+                panel
+            }
             "pull-request-merged" => fixture_merged(thread, now),
             "pull-requests-not-on-github" => {
                 let mut panel = fixture(thread, now);
@@ -1746,12 +1771,15 @@ pub const CHANGES_FIXTURES: [&str; 8] = [
 /// The subagents pane's states the gallery renders: its list, a finished
 /// subagent open, a running one open, and a thread with none.
 /// The Pull requests panel's gallery scenes.
-pub const PULL_REQUESTS_FIXTURES: [&str; 8] = [
+pub const PULL_REQUESTS_FIXTURES: [&str; 11] = [
     "pull-requests-list",
     "pull-request-open",
     "pull-request-ready",
     "pull-request-commits",
     "pull-request-changes",
+    "pull-request-reviewing",
+    "pull-request-editing",
+    "pull-request-replying",
     "pull-request-merged",
     "pull-requests-not-on-github",
     "pull-requests-loading",

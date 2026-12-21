@@ -16,8 +16,9 @@ use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_process::{Spawn, resolve_program};
 use oneiric_protocol::github::WireChecks;
 use oneiric_protocol::pull_requests::{
-    WireActivity, WireCheckState, WireGithubRepository, WireMergeBlock, WireMergeMethod,
-    WirePullRequestAction, WirePullRequestList, WirePullRequestView,
+    WireActivity, WireCheckState, WireDetailField, WireGithubRepository, WireLineKind,
+    WireMergeBlock, WireMergeMethod, WirePullRequestAction, WirePullRequestChanges,
+    WirePullRequestList, WirePullRequestView,
 };
 use oneiric_protocol::{ProjectId, ServerMessage, ThreadId, WireCommand, WireWorktreeStatus};
 use oneiric_server::test_support::{FAKE_GITHUB_INTERVAL, FakeGh, TestDaemon, recorded};
@@ -174,7 +175,7 @@ async fn a_worktree_threads_pull_requests_are_its_own_branches() {
     git(&worktree, &["switch", "-q", "-c", BRANCH]);
 
     client
-        .watch_pull_requests(Some(thread), None)
+        .watch_pull_requests(Some(thread), None, false)
         .await
         .unwrap();
     let list = list_of(&mut client, thread).await;
@@ -196,7 +197,7 @@ async fn a_threads_pull_requests_are_followed_and_one_opens_in_full() {
     let thread = thread_in(&mut client, &ours, 1).await;
 
     client
-        .watch_pull_requests(Some(thread), None)
+        .watch_pull_requests(Some(thread), None, false)
         .await
         .unwrap();
     let list = list_of(&mut client, thread).await;
@@ -214,7 +215,7 @@ async fn a_threads_pull_requests_are_followed_and_one_opens_in_full() {
 
     // Opening #75 reads it alone, in full, with the stack it sits in.
     client
-        .watch_pull_requests(Some(thread), Some(75))
+        .watch_pull_requests(Some(thread), Some(75), false)
         .await
         .unwrap();
     let view = view_of(&mut client, thread, 75).await;
@@ -227,7 +228,7 @@ async fn a_threads_pull_requests_are_followed_and_one_opens_in_full() {
     let stacked: Vec<u64> = stack.pull_requests.iter().map(|pull| pull.number).collect();
     assert_eq!((stack.base.as_str(), stacked), ("main", vec![73, 75]));
     assert_eq!(
-        pull.merging.unwrap().blocked,
+        pull.merging.blocked,
         Some(WireMergeBlock::StackedOn {
             number: 73,
             mergeable: false
@@ -251,7 +252,7 @@ async fn a_threads_pull_requests_are_followed_and_one_opens_in_full() {
     assert!(gh.panel_queries().1 >= 2);
 
     // Not followed, nothing more is read.
-    client.watch_pull_requests(None, None).await.unwrap();
+    client.watch_pull_requests(None, None, false).await.unwrap();
     tokio::time::sleep(FAKE_GITHUB_INTERVAL).await;
     let stopped = gh.panel_queries();
     tokio::time::sleep(FAKE_GITHUB_INTERVAL * 5).await;
@@ -272,7 +273,7 @@ async fn a_branch_not_on_github_asks_github_nothing() {
     let mut client = connect(&daemon).await;
     let thread = thread_in(&mut client, &elsewhere, 1).await;
     client
-        .watch_pull_requests(Some(thread), Some(75))
+        .watch_pull_requests(Some(thread), Some(75), false)
         .await
         .unwrap();
     let list = list_of(&mut client, thread).await;
@@ -300,7 +301,7 @@ async fn a_failed_read_keeps_what_was_read_and_says_why() {
     let mut client = connect(&daemon).await;
     let thread = thread_in(&mut client, &ours, 1).await;
     client
-        .watch_pull_requests(Some(thread), Some(999))
+        .watch_pull_requests(Some(thread), Some(999), false)
         .await
         .unwrap();
     let list = list_of(&mut client, thread).await;
@@ -325,6 +326,135 @@ async fn a_failed_read_keeps_what_was_read_and_says_why() {
     assert_eq!(list.pull_requests.len(), 2, "what was read stays");
 }
 
+/// #75's one file, as the REST API lists it.
+const FILES: &str = r#"[{"filename":"src/export.ts","status":"modified","additions":1,"deletions":1,"patch":"@@ -9,2 +9,2 @@ router\n one\n-two\n+2"}]"#;
+
+async fn changes_of(client: &mut Client<()>, thread: ThreadId) -> WirePullRequestChanges {
+    until(client, |message| match message {
+        ServerMessage::PullRequestChanges {
+            thread_id,
+            number: 75,
+            changes,
+        } if thread_id == thread => Some(*changes),
+        _ => None,
+    })
+    .await
+}
+
+/// The diffs come to a client that asks for them, and are read again only
+/// when it refreshes: the commits stay the same.
+#[tokio::test]
+async fn a_pull_requests_diffs_come_when_asked_for_and_once() {
+    let folder = tempfile::tempdir().unwrap();
+    let ours = repository(folder.path(), "ours", REMOTE, BRANCH);
+    let gh = recorded_gh();
+    gh.set_files_answer(FILES);
+    let daemon = TestDaemon::start_with_github(gh.clone()).await;
+    let mut client = connect(&daemon).await;
+    let thread = thread_in(&mut client, &ours, 1).await;
+    client
+        .watch_pull_requests(Some(thread), Some(75), false)
+        .await
+        .unwrap();
+    view_of(&mut client, thread, 75).await;
+    view_of(&mut client, thread, 75).await;
+    assert_eq!(gh.file_reads(), 0, "nobody asked");
+
+    client
+        .watch_pull_requests(Some(thread), Some(75), true)
+        .await
+        .unwrap();
+    let changes = changes_of(&mut client, thread).await;
+    assert_eq!(changes.problem, None);
+    assert!(changes.head_oid.starts_with("1b8ae58"));
+    let hunk = &changes.files[0].hunks[0];
+    let lines: Vec<(WireLineKind, Option<u32>, Option<u32>)> = hunk
+        .lines
+        .iter()
+        .map(|line| (line.kind, line.old, line.new))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (WireLineKind::Context, Some(9), Some(9)),
+            (WireLineKind::Deleted, Some(10), None),
+            (WireLineKind::Added, None, Some(10)),
+        ]
+    );
+    for _ in 0..3 {
+        view_of(&mut client, thread, 75).await;
+    }
+    assert_eq!(gh.file_reads(), 1);
+
+    // Closed and opened again, they come again without being read.
+    client
+        .watch_pull_requests(Some(thread), None, false)
+        .await
+        .unwrap();
+    client
+        .watch_pull_requests(Some(thread), Some(75), true)
+        .await
+        .unwrap();
+    changes_of(&mut client, thread).await;
+    assert_eq!(gh.file_reads(), 1);
+    client.refresh_pull_requests().await.unwrap();
+    changes_of(&mut client, thread).await;
+    assert_eq!(gh.file_reads(), 2);
+}
+
+/// What a detail can be set to is read when asked, and setting it names
+/// what was picked.
+#[tokio::test]
+async fn a_detail_is_picked_from_what_github_offers() {
+    let folder = tempfile::tempdir().unwrap();
+    let ours = repository(folder.path(), "ours", REMOTE, BRANCH);
+    let gh = recorded_gh();
+    gh.set_options_answer(
+        r#"{"data":{"repository":{
+            "labels":{"totalCount":1,"nodes":[{"id":"L1","name":"bug","color":"d73a4a","description":null}]},
+            "pullRequest":{"id":"PR_75","body":""}}}}"#,
+    );
+    let daemon = TestDaemon::start_with_github(gh.clone()).await;
+    let mut client = connect(&daemon).await;
+    let thread = thread_in(&mut client, &ours, 1).await;
+    let repository = WireGithubRepository {
+        owner: "erykhad".into(),
+        name: "oneiric".into(),
+    };
+    client
+        .read_pull_request_options(thread, repository, 75, WireDetailField::Labels, ())
+        .await
+        .unwrap();
+    let Reply::PullRequestOptions(options) = reply(&mut client).await else {
+        panic!("expected the options");
+    };
+    let named: Vec<(&str, bool)> = options
+        .options
+        .iter()
+        .map(|option| (option.name.as_str(), option.chosen))
+        .collect();
+    assert_eq!(named, [("bug", false)]);
+
+    let set = WirePullRequestAction::SetDetails {
+        field: WireDetailField::Labels,
+        add: vec!["L1".into()],
+        remove: Vec::new(),
+    };
+    assert_eq!(act(&mut client, thread, set).await, Reply::Accepted);
+    let (args, input) = gh.actions().remove(0);
+    assert_eq!(args.join(" "), "api graphql --input -");
+    assert!(input.contains("addLabelsToLabelable"), "{input}");
+    assert!(input.contains(r#""labelIds":["L1"]"#), "{input}");
+}
+
+async fn reply(client: &mut Client<()>) -> Reply {
+    loop {
+        if let Incoming::Reply((), reply) = client.next_message().await.unwrap() {
+            return reply;
+        }
+    }
+}
+
 /// Do `action` to #75 and wait for its reply.
 async fn act(client: &mut Client<()>, thread: ThreadId, action: WirePullRequestAction) -> Reply {
     act_in(client, thread, "erykhad", action).await
@@ -345,11 +475,7 @@ async fn act_in(
         .act_on_pull_request(thread, repository, 75, action, ())
         .await
         .unwrap();
-    loop {
-        if let Incoming::Reply((), reply) = client.next_message().await.unwrap() {
-            return reply;
-        }
-    }
+    reply(client).await
 }
 
 /// What the client does to a pull request goes through `gh pr`, and its

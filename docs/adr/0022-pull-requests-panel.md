@@ -1,6 +1,7 @@
 # 0022: The Pull requests panel shows a thread's own pull requests, read on demand, and acts on one through `gh`
 
-Status: accepted (2026-12-20; which pull requests, and the actions, 2026-12-21)
+Status: accepted (2026-12-20; which pull requests, and the actions,
+2026-12-21; editing, diffs and reviews, 2026-12-22)
 
 ## Context
 
@@ -8,7 +9,8 @@ The design canvas's Git & GitHub page shows a Pull requests panel in the
 right pane: the selected thread's pull requests (board 5), and one pull
 request opened from its row as GitHub's own page shows it: state, stack,
 people, labels, description, checks, activity, a comment box and a merge
-button (board 6).
+button (board 6), its review threads (board 8), and its diffs, to comment
+on and review (boards 12 and 13).
 
 ADR 0020 reads every thread's pull request in one batched query, every
 minute while a client watches. That summary (state, review decision,
@@ -57,7 +59,8 @@ unless they are the thread's too.
   whether a pull request merges only once asked, so while it has not, the
   open one is read again after a few seconds, at most three times.
 - **Two queries, values as variables.** Through the user's `gh`, as ADR
-  0020, one point each (checked against GitHub when they were written):
+  0020, one point for the first and two for the second (checked against
+  GitHub when they were written):
   - **The list** (`oneiric_github::thread_pull_requests`): the ten newest
     pull requests of each branch, by `headRefName`.
   - **One pull request** (`oneiric_github::pull_request_overview`), by
@@ -65,29 +68,54 @@ unless they are the thread's too.
     branches, reviewers (each one's latest verdict, then pending requests),
     assignees, labels, milestone, closing issues, the body, the head
     commit's checks (each with its link), its commits and files (a hundred
-    each), its review threads, and the newest hundred timeline items; with
+    each), its review threads (thirty comments each, with the lines each is about),
+    which files the user has viewed, whether they have a review started, and
+    the newest hundred timeline items; with
     the repository's merge settings and its hundred newest open pull
     requests, from which `oneiric-github` works out the stack it sits in:
     down to the default branch, and up through the oldest built on each.
-- **Whether it can be merged is the daemon's to say** (`merging`): not
-  without write access, as a draft, before the pull request it is based
+- **Diffs are read when they show.** GraphQL has no patches, so a pull
+  request's are the REST API's (`pull_request_changes`), at most three
+  hundred files and twenty thousand lines. `watch_pull_requests` with
+  `changes`, which the desktop app sets while the Changes tab shows, has
+  the follower read them once, and again only when the head commit or the
+  base changes or the user refreshes. The daemon parses them into numbered
+  lines; the client draws only those in sight.
+- **Whether it can be merged is the daemon's to say** (`merging`): not once
+  merged or closed, not without write access, as a draft, before the pull request it is based
   on, with conflicts, behind its base where the repository minds, or with
   its rules unmet; `mergeStateStatus` says the last three. A failing check
   the repository does not require does not block it, as on GitHub. GitHub
   itself would merge one before the one it is based on, into that one's
   branch; that is right when the branch is a long-lived one (a release's),
   so the merge button's menu offers it, naming the branch.
-- **Actions run `gh pr`, unlogged.** `act_on_pull_request { request_id,
+- **Actions run `gh`, unlogged.** `act_on_pull_request { request_id,
   thread_id, repository, number, action }` comments (the text on standard
   input), closes (then comments, so trying again never comments twice),
-  merges by a method the repository allows, or turns GitHub's auto-merge on
-  or off ("Merge when ready"). It names the repository the client saw, so
+    merges by a method the repository allows, or turns GitHub's auto-merge on or
+  off ("Merge when ready"), with `gh pr`; and edits and reviews it with
+  GraphQL mutations, their values as JSON on standard input: the description
+  (refused if it is no longer the one the client showed, since an agent may
+  have rewritten it), the details, replies, resolving threads, line
+  comments, a review started, submitted or thrown away, and files marked as
+  viewed. It names the repository the client saw, so
   a number is never acted on in another one the folder has moved to, and a
   merge names the commit (`--match-head-commit`), so one pushed since is
   not merged unseen. A read begun before an action ends is not sent on. The reply is `accepted`, or `rejected` or `failed` with `gh`'s
   own words. GitHub is the record, as for what is read: no event, no table,
   no retry. An action goes on if its client goes away, whose next read
   shows what became of it.
+- **A detail is picked from what GitHub offers now.**
+  `read_pull_request_options` answers with what a field can be set to and
+  what is set, read when its list opens; closing the list sends only what
+  changed (`set_details`). GitHub links an issue to a pull request by a
+  closing keyword in its description and has no call to link one otherwise,
+  so an issue added is a "Closes #12" line there, and one removed is its
+  keyword taken out.
+- **A review is GitHub's own pending review.** Comments added to it are on
+  GitHub at once, seen only by the user until submitted, so they outlive
+  the app and show on GitHub's page too; nothing of it is kept here. GitHub
+  allows one at a time, so while one is started a line comment joins it.
 - **Behaviour in the daemon, words in the client.** The daemon sends the
   stack in order, why a merge is blocked and every timestamp in
   milliseconds; `oneiric_ui::view_model::pull_request_panel` words them
@@ -121,17 +149,19 @@ unless they are the thread's too.
 ## Consequences
 
 - Protocol 1 gains `watch_pull_requests`, `act_on_pull_request`,
-  `pull_requests` and `pull_request`, and `refresh_pull_requests` also
-  refreshes a followed panel, all additively.
-- An open panel and pull request cost about two points a minute, on top
+  `read_pull_request_options`, `pull_requests`, `pull_request`,
+  `pull_request_changes` and `pull_request_options`, and
+  `refresh_pull_requests` also refreshes a followed panel, all additively.
+- An open panel and pull request cost about three points a minute, on top
   of ADR 0020's one.
 - The right pane gains a third panel, with a status bar button between
   the subagents' and the review's.
 - Later slices: the header's "New" (open a pull request), editing the
-  description, people and labels, replying to and resolving review
-  threads, merging a whole stack in one step (board 10), and handing any
-  of it to Claude. The Changes tab lists files and opens no diff until a
-  diff view exists.
+  title, merging a whole stack in one step (board 10), and handing any of it
+  to Claude. A comment that has no thread is answered by quoting it in the
+  comment box, as GitHub has nothing else for it.
+- A list offers the first hundred people, labels, milestones and open issues
+  of a repository, and people only, not teams, to ask for a review.
 - A branch an agent only looked at in its worktree counts as the thread's.
   A repository with no `HEAD` logs (`core.logAllRefUpdates` off) shows the
   branch checked out only.

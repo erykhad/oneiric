@@ -166,8 +166,11 @@
   thread's pull requests, those opened from the branches it works on
   (every branch its own worktree has had checked out, else the branch
   checked out in its project's folder), and opening one as GitHub's page
-  shows it, to comment on, merge or close; read on demand for the
-  connection that shows it (ADR 0022).
+  shows it, to comment on, edit, review, merge or close; read on demand for
+  the connection that shows it (ADR 0022).
+- **Review thread**: comments on lines of a pull request's diff, answered
+  and resolved as one. **Pending review**: the user's review not yet
+  submitted, its comments seen only by them; it lives on GitHub (ADR 0022).
 - **Pending request**: something a provider asked during a turn that waits
   for the user's answer: an approval, a question, or a plan to accept. It
   ends when answered, withdrawn by the provider, or when its turn ends

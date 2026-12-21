@@ -21,6 +21,7 @@ use oneiric_protocol::{ThreadId, WireCommand};
 
 use crate::elements::frame_root;
 use crate::view_model::pull_request_panel::PullRequestRequest;
+use crate::view_model::pull_request_panel::editing::OptionsRequest;
 use crate::view_model::{SubmissionId, WorkspaceModel};
 use crate::views::{WorkspaceEvent, WorkspaceView};
 
@@ -31,6 +32,7 @@ pub struct Recorder {
     sent: Rc<RefCell<Vec<(SubmissionId, WireCommand)>>>,
     reads: Rc<RefCell<Vec<(ThreadId, WireChangesSource)>>>,
     acts: Rc<RefCell<Vec<PullRequestRequest>>>,
+    options: Rc<RefCell<Vec<OptionsRequest>>>,
 }
 
 impl Recorder {
@@ -48,8 +50,16 @@ impl Recorder {
             WorkspaceEvent::ActOnPullRequest(request) => {
                 self.acts.borrow_mut().push(request.clone());
             }
+            WorkspaceEvent::ReadPullRequestOptions(request) => {
+                self.options.borrow_mut().push(request.clone());
+            }
             _ => {}
         }
+    }
+
+    /// The details' lists asked for.
+    pub fn options(&self) -> Vec<OptionsRequest> {
+        self.options.borrow().clone()
     }
 
     /// What was asked of pull requests.

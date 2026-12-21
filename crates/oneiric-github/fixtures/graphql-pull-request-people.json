@@ -211,79 +211,191 @@
        "path": "src/export.ts",
        "additions": 3,
        "deletions": 2,
-       "changeType": "MODIFIED"
+       "changeType": "MODIFIED",
+       "viewerViewedState": "VIEWED"
       },
       {
        "path": "src/rateLimit.ts",
        "additions": 134,
        "deletions": 0,
-       "changeType": "ADDED"
+       "changeType": "ADDED",
+       "viewerViewedState": "UNVIEWED"
       },
       {
        "path": "src/old.ts",
        "additions": 0,
        "deletions": 0,
-       "changeType": "RENAMED"
+       "changeType": "RENAMED",
+       "viewerViewedState": "UNVIEWED"
       }
      ]
     },
     "reviewThreads": {
      "nodes": [
       {
+       "id": "PRRT_1",
        "isResolved": false,
        "path": "src/export.ts",
        "line": 21,
+       "startLine": 20,
+       "diffSide": "RIGHT",
+       "viewerCanReply": true,
+       "viewerCanResolve": true,
+       "viewerCanUnresolve": false,
+       "resolvedBy": null,
+       "started": {
+        "nodes": [
+         {
+          "diffHunk": "@@ -16,4 +16,6 @@ router\n y\n z\n a\n b\n+c\n+rateLimit()",
+          "pullRequestReview": {
+           "id": "PRR_1"
+          }
+         }
+        ]
+       },
        "comments": {
         "totalCount": 3,
         "nodes": [
          {
+          "id": "C1",
           "author": {
            "login": "ana-r"
           },
+          "createdAt": "2026-12-20T01:00:30Z",
           "body": "Should the window come from config?",
-          "pullRequestReview": {
-           "id": "PRR_1"
-          }
+          "state": "SUBMITTED"
+         },
+         {
+          "id": "C2",
+          "author": {
+           "login": "octocat"
+          },
+          "createdAt": "2026-12-20T01:00:30Z",
+          "body": "Agreed.",
+          "state": "SUBMITTED"
          }
         ]
        }
       },
       {
+       "id": "PRRT_2",
        "isResolved": false,
        "path": "src/rateLimit.ts",
        "line": null,
-       "comments": {
-        "totalCount": 1,
+       "startLine": null,
+       "diffSide": "RIGHT",
+       "viewerCanReply": true,
+       "viewerCanResolve": true,
+       "viewerCanUnresolve": false,
+       "resolvedBy": null,
+       "started": {
         "nodes": [
          {
-          "author": {
-           "login": "ana-r"
-          },
-          "body": "Nit: name the prefix.",
+          "diffHunk": "@@ -1 +1 @@\n+x",
           "pullRequestReview": {
            "id": "PRR_1"
           }
          }
         ]
-       }
-      },
-      {
-       "isResolved": true,
-       "path": "src/old.ts",
-       "line": 1,
+       },
        "comments": {
         "totalCount": 1,
         "nodes": [
          {
+          "id": "C3",
           "author": {
-           "login": "mo-k"
+           "login": "ana-r"
           },
-          "body": "Gone.",
+          "createdAt": "2026-12-20T01:00:30Z",
+          "body": "Nit: name the prefix.",
+          "state": "SUBMITTED"
+         }
+        ]
+       }
+      },
+      {
+       "id": "PRRT_3",
+       "isResolved": true,
+       "path": "src/old.ts",
+       "line": 1,
+       "startLine": null,
+       "diffSide": "RIGHT",
+       "viewerCanReply": true,
+       "viewerCanResolve": false,
+       "viewerCanUnresolve": true,
+       "resolvedBy": {
+        "login": "mo-k"
+       },
+       "started": {
+        "nodes": [
+         {
+          "diffHunk": "@@ -1 +1 @@\n+x",
           "pullRequestReview": {
            "id": "PRR_0"
           }
          }
         ]
+       },
+       "comments": {
+        "totalCount": 1,
+        "nodes": [
+         {
+          "id": "C4",
+          "author": {
+           "login": "mo-k"
+          },
+          "createdAt": "2026-12-20T01:00:30Z",
+          "body": "Gone.",
+          "state": "SUBMITTED"
+         }
+        ]
+       }
+      },
+      {
+       "id": "PRRT_4",
+       "isResolved": false,
+       "path": "src/export.ts",
+       "line": 3,
+       "startLine": null,
+       "diffSide": "RIGHT",
+       "viewerCanReply": true,
+       "viewerCanResolve": true,
+       "viewerCanUnresolve": false,
+       "resolvedBy": null,
+       "started": {
+        "nodes": [
+         {
+          "diffHunk": "@@ -1 +1 @@\n+x",
+          "pullRequestReview": {
+           "id": "PRR_9"
+          }
+         }
+        ]
+       },
+       "comments": {
+        "totalCount": 1,
+        "nodes": [
+         {
+          "id": "C5",
+          "author": {
+           "login": "octocat"
+          },
+          "createdAt": "2026-12-20T01:00:30Z",
+          "body": "Mine, not sent yet.",
+          "state": "PENDING"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    "viewerCanUpdate": true,
+    "viewerDidAuthor": false,
+    "pending": {
+     "nodes": [
+      {
+       "comments": {
+        "totalCount": 1
        }
       }
      ]

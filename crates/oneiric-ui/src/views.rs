@@ -70,7 +70,10 @@ pub mod settings;
 use crate::view_model::auto_resume::{
     self, AUTO_RESUME_HEADING, AUTO_RESUME_LABEL, AutoResumeChoice, AutoResumeOption,
 };
-use crate::view_model::pull_request_panel::{OverviewItem, PullRequestRequest, PullRequestTab};
+use crate::view_model::pull_request_panel::editing::OptionsRequest;
+use crate::view_model::pull_request_panel::{
+    Followed, OverviewItem, PullRequestKey, PullRequestRequest, PullRequestTab,
+};
 mod setup;
 mod subagents;
 use gpui::{
@@ -165,9 +168,13 @@ pub enum WorkspaceEvent {
     /// Read the pull requests again now: every thread's, and the Pull
     /// requests panel's own.
     RefreshPullRequests,
-    /// Comment on, merge or close a pull request of a thread's; what
+    /// Comment on, edit, review, merge or close a pull request of a
+    /// thread's; what
     /// became of it arrives through [`WorkspaceView::pull_request_acted`].
     ActOnPullRequest(PullRequestRequest),
+    /// Read what a detail of a pull request can be set to; it arrives
+    /// through [`WorkspaceView::pull_request_options`].
+    ReadPullRequestOptions(OptionsRequest),
 }
 
 actions!(
@@ -540,8 +547,14 @@ pub struct WorkspaceView {
     pull_request_list: ListState,
     pull_request_rows: Vec<OverviewItem>,
     pull_request_shown: Option<(u64, PullRequestTab)>,
+    /// What the blocks were last laid out of: the panel's revision, and the
+    /// time.
+    pull_request_drawn: Option<(u64, u64)>,
     /// The comment box under it.
     pull_request_comment: pull_requests::CommentBox,
+    /// The field for what is written in place, and the open detail's list.
+    pull_request_editor: pull_requests::InlineEditor,
+    pull_request_picker: Option<Entity<CommandState>>,
 }
 
 /// The title bar's open menu ([`MenuBar::open`]): the popup that shows its
@@ -646,7 +659,10 @@ impl WorkspaceView {
             pull_request_list: ListState::new(0, ListAlignment::Top, px(400.)),
             pull_request_rows: Vec::new(),
             pull_request_shown: None,
+            pull_request_drawn: None,
             pull_request_comment: pull_requests::CommentBox::new(window, cx),
+            pull_request_editor: pull_requests::InlineEditor::new(window, cx),
+            pull_request_picker: None,
             _ticks: cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(AGE_TICK).await;
@@ -746,7 +762,7 @@ impl WorkspaceView {
 
     /// Follow the Pull requests panel's thread and open pull request, if
     /// that changed; see [`WorkspaceModel::follow_pull_requests`].
-    pub fn follow_pull_requests(&mut self) -> Option<(Option<ThreadId>, Option<u64>)> {
+    pub fn follow_pull_requests(&mut self) -> Option<Followed> {
         self.model.follow_pull_requests()
     }
 
@@ -777,18 +793,46 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// What became of what was asked of pull request `number` of a
-    /// thread's ([`WorkspaceEvent::ActOnPullRequest`]).
-    pub fn pull_request_acted(
+    /// What the open pull request changes came, for its Changes tab.
+    pub fn pull_request_changes(
         &mut self,
         thread_id: ThreadId,
         number: u64,
-        outcome: CommandOutcome,
+        changes: oneiric_protocol::pull_requests::WirePullRequestChanges,
         cx: &mut Context<Self>,
     ) {
         self.model
             .pull_request_panel_mut()
-            .acted((thread_id, number), outcome);
+            .set_changes(thread_id, number, changes);
+        cx.notify();
+    }
+
+    /// What became of request `id` ([`WorkspaceEvent::ActOnPullRequest`]),
+    /// on pull request `key`.
+    pub fn pull_request_acted(
+        &mut self,
+        key: PullRequestKey,
+        id: u64,
+        outcome: CommandOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.pull_request_panel_mut().acted(key, id, outcome);
+        cx.notify();
+    }
+
+    /// What request `id` ([`WorkspaceEvent::ReadPullRequestOptions`]) can
+    /// be set to, or why that is not known.
+    pub fn pull_request_options(
+        &mut self,
+        id: u64,
+        options: Result<oneiric_protocol::pull_requests::WireDetailOptions, CommandOutcome>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.pull_request_panel_mut().set_options(id, options);
+        if let Some(picker) = &self.pull_request_picker {
+            picker.update(cx, |picker, cx| picker.set_loading(false, window, cx));
+        }
         cx.notify();
     }
 

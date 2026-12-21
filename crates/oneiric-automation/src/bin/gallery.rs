@@ -34,7 +34,8 @@
 //!             changes-git-running, changes-git-failed,
 //!             history-commits, history-empty, history-many,
 //!             pull-requests-list, pull-request-open, pull-request-ready,
-//!             pull-request-commits, pull-request-changes, pull-request-merged,
+//!             pull-request-commits, pull-request-changes, pull-request-reviewing,
+//!             pull-request-editing, pull-request-replying, pull-request-merged,
 //!             pull-requests-not-on-github,
 //!             pull-requests-loading
 //! ```
@@ -119,7 +120,8 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           changes-git-running, changes-git-failed, \
                           history-commits, history-empty, history-many, \
                           pull-requests-list, pull-request-open, pull-request-ready, \
-                          pull-request-commits, pull-request-changes, pull-request-merged, \
+                          pull-request-commits, pull-request-changes, pull-request-reviewing, \
+                          pull-request-editing, pull-request-replying, pull-request-merged, \
                           pull-requests-not-on-github, pull-requests-loading";
 
 /// The Source Control section (its settings, git and GitHub as the daemon

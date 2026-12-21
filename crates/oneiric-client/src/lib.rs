@@ -87,6 +87,9 @@ pub enum Reply {
     /// The commit message drafted for a `draft_commit_message`: its first
     /// line and its body (empty if it has none). Nothing was committed.
     CommitMessageDraft { subject: String, body: String },
+    /// What a pull request's detail can be set to, for a
+    /// `read_pull_request_options`.
+    PullRequestOptions(oneiric_protocol::pull_requests::WireDetailOptions),
 }
 
 /// What arrives on a connection.
@@ -309,14 +312,42 @@ impl<K> Client<K> {
     /// request `number` of its branches' repository: they arrive as
     /// [`ServerMessage::PullRequests`] and [`ServerMessage::PullRequest`]
     /// at once, every minute and after
-    /// [`Client::refresh_pull_requests`].
+    /// [`Client::refresh_pull_requests`]; with `changes`, its diffs too, as
+    /// [`ServerMessage::PullRequestChanges`].
     pub async fn watch_pull_requests(
         &mut self,
         thread_id: Option<ThreadId>,
         number: Option<u64>,
+        changes: bool,
     ) -> Result<(), ClientError> {
-        self.send(&ClientMessage::WatchPullRequests { thread_id, number })
-            .await
+        self.send(&ClientMessage::WatchPullRequests {
+            thread_id,
+            number,
+            changes,
+        })
+        .await
+    }
+
+    /// Read what detail `field` of pull request `number` of `repository`,
+    /// thread `thread_id`'s, can be set to. Its reply arrives as
+    /// [`Incoming::Reply`] with `key`: [`Reply::PullRequestOptions`], or
+    /// why there are none.
+    pub async fn read_pull_request_options(
+        &mut self,
+        thread_id: ThreadId,
+        repository: oneiric_protocol::pull_requests::WireGithubRepository,
+        number: u64,
+        field: oneiric_protocol::pull_requests::WireDetailField,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::ReadPullRequestOptions {
+            request_id,
+            thread_id,
+            repository,
+            number,
+            field,
+        })
+        .await
     }
 
     /// Ask the daemon to read the followed thread's git status again; it
@@ -473,6 +504,10 @@ impl<K> Client<K> {
                     body: body.clone(),
                 },
             ),
+            ServerMessage::PullRequestOptions {
+                request_id,
+                ref options,
+            } => (request_id, Reply::PullRequestOptions(options.clone())),
             other => return Incoming::Message(other),
         };
         match self.awaiting.iter().position(|(id, _)| *id == request_id) {

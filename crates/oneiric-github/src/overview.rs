@@ -12,7 +12,8 @@
 
 use serde::Deserialize;
 
-use crate::actions::MergeMethod;
+use crate::actions::{DiffSide, MergeMethod};
+use crate::diff::{DiffLine, last_lines};
 use crate::pulls::{Checks, PrState, QueryError, Review};
 use crate::remote::Repo;
 use crate::run::Gh;
@@ -31,8 +32,12 @@ const PEOPLE: usize = 20;
 /// How many commits, newest first, and how many changed files are read.
 const COMMITS: usize = 100;
 const FILES: usize = 100;
-/// How many review threads are read.
+/// How many review threads are read, how many comments of each, and how
+/// many lines of the diff each comes with at least and at most.
 const THREADS: usize = 100;
+const REPLIES: usize = 30;
+const EXCERPT: usize = 4;
+const LONG_EXCERPT: usize = 12;
 
 /// One pull request, in full.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,9 +62,19 @@ pub struct PullOverview {
     /// Whether it merges cleanly; `None` while GitHub works it out or once
     /// it is merged or closed.
     pub mergeable: Option<bool>,
-    /// How it may be merged; `None` once it is merged or closed.
-    pub merging: Option<Merging>,
-    /// How many of its review threads are not resolved, and who started
+    pub merging: Merging,
+    /// The user may change its title, description and what it closes.
+    pub can_edit: bool,
+    /// The user may change its people, labels and milestone.
+    pub can_triage: bool,
+    /// It is the user's own, which GitHub lets nobody approve themselves.
+    pub own: bool,
+    /// How many comments the user's review holds, while one is started and
+    /// not submitted; only they see it.
+    pub pending_review: Option<u32>,
+    /// Its review threads, the user's own unsubmitted ones too.
+    pub threads: Vec<ReviewThread>,
+    /// How many of those others see are not resolved, and who started
     /// them, each once.
     pub unresolved_threads: u32,
     pub unresolved_from: Vec<String>,
@@ -80,13 +95,16 @@ pub struct PullOverview {
     pub commit_log: Vec<Commit>,
     /// The files it changes: the first hundred.
     pub files: Vec<ChangedFile>,
+    /// Those of them the user has marked as viewed since they last
+    /// changed.
+    pub viewed: Vec<String>,
     /// Its timeline, oldest first.
     pub activity: Vec<Activity>,
     /// Older timeline items were left out.
     pub earlier_activity: bool,
 }
 
-/// How an open pull request may be merged.
+/// How a pull request may be merged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Merging {
     /// Its newest commit, which a merge names.
@@ -118,6 +136,10 @@ pub enum MergeBlock {
     Requirements,
     /// GitHub has not worked it out yet.
     Checking,
+    /// It is merged already.
+    Merged,
+    /// It is closed.
+    Closed,
 }
 
 /// Whether GitHub merges it by itself once it can (auto-merge).
@@ -146,6 +168,8 @@ pub struct Commit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangedFile {
     pub path: String,
+    /// Where it was renamed from, if that was read.
+    pub from: Option<String>,
     pub additions: u64,
     pub deletions: u64,
     pub change: FileChange,
@@ -159,18 +183,48 @@ pub enum FileChange {
     Renamed,
 }
 
-/// A thread a review started on a line of a file.
+/// A thread a review started on lines of a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewThread {
+    /// GitHub's id, which replying to it and resolving it name.
+    pub id: String,
     pub path: String,
-    /// Its line in the file now; `None` once the line is gone.
-    pub line: Option<u64>,
+    /// The last line it is on, in the file now; `None` once that line is
+    /// gone.
+    pub line: Option<u32>,
+    /// The first, when it is on several.
+    pub start_line: Option<u32>,
+    pub side: DiffSide,
     pub resolved: bool,
+    pub resolved_by: Option<String>,
+    pub can_reply: bool,
+    /// The user may resolve it, or open it again.
+    pub can_resolve: bool,
+    /// The lines it was started on, and some before them.
+    pub excerpt: Vec<DiffLine>,
+    /// Oldest first: the first thirty.
+    pub comments: Vec<ThreadComment>,
+    /// How many comments were left out.
+    pub more_comments: u32,
+}
+
+impl ReviewThread {
+    /// Nothing in it is submitted yet: only the user sees it.
+    fn is_pending(&self) -> bool {
+        self.comments.iter().all(|comment| comment.pending)
+    }
+}
+
+/// A comment in a review thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadComment {
+    pub id: String,
     pub author: Option<String>,
-    /// Its first comment, in GitHub's Markdown.
+    pub at_ms: Option<u64>,
+    /// In GitHub's Markdown.
     pub body: String,
-    /// How many comments follow the first.
-    pub replies: u32,
+    /// It is part of the user's review not yet submitted.
+    pub pending: bool,
 }
 
 /// A reviewer and where they stand.
@@ -243,8 +297,8 @@ pub enum Activity {
         body: String,
         /// How many inline comments it has.
         comments: u32,
-        /// The threads it started.
-        threads: Vec<ReviewThread>,
+        /// The threads it started, by their ids.
+        threads: Vec<String>,
         url: String,
     },
     Commit(Commit),
@@ -303,9 +357,13 @@ fn query() -> String {
          additions deletions changedFiles baseRefName headRefName isCrossRepository headRefOid mergeable mergeStateStatus reviewDecision \
          autoMergeRequest {{ enabledAt }} viewerCanEnableAutoMerge \
          log: commits(last: {COMMITS}) {{ nodes {{ commit {{ ...line }} }} }} \
-         files(first: {FILES}) {{ nodes {{ path additions deletions changeType }} }} \
-         reviewThreads(first: {THREADS}) {{ nodes {{ isResolved path line comments(first: 1) {{ totalCount \
-         nodes {{ author {{ login }} body pullRequestReview {{ id }} }} }} }} }} \
+         files(first: {FILES}) {{ nodes {{ path additions deletions changeType viewerViewedState }} }} \
+         viewerCanUpdate viewerDidAuthor \
+         pending: reviews(states: PENDING, first: 1) {{ nodes {{ comments {{ totalCount }} }} }} \
+         reviewThreads(first: {THREADS}) {{ nodes {{ id isResolved path line startLine diffSide \
+         viewerCanReply viewerCanResolve viewerCanUnresolve resolvedBy {{ login }} \
+         started: comments(first: 1) {{ nodes {{ diffHunk pullRequestReview {{ id }} }} }} \
+         comments(first: {REPLIES}) {{ totalCount nodes {{ id author {{ login }} createdAt body state }} }} }} }} \
          reviewRequests(first: {PEOPLE}) {{ nodes {{ requestedReviewer {{ __typename \
          ... on User {{ login }} ... on Team {{ name }} ... on Mannequin {{ login }} ... on Bot {{ login }} }} }} }} \
          latestOpinionatedReviews(first: {PEOPLE}) {{ nodes {{ author {{ login }} state }} }} \
@@ -434,6 +492,11 @@ impl MergeRules {
         methods
     }
 
+    /// The user may label, assign and ask for reviews.
+    fn may_triage(&self) -> bool {
+        self.may_merge() || self.viewer_permission.as_deref() == Some("TRIAGE")
+    }
+
     fn may_merge(&self) -> bool {
         matches!(
             self.viewer_permission.as_deref(),
@@ -489,6 +552,11 @@ struct Node {
     log: Option<Nodes<LoggedCommit>>,
     files: Option<Nodes<FileNode>>,
     review_threads: Option<Nodes<ThreadNode>>,
+    #[serde(default)]
+    viewer_can_update: bool,
+    #[serde(default)]
+    viewer_did_author: bool,
+    pending: Option<Nodes<PendingReview>>,
     review_decision: Option<String>,
     review_requests: Option<Nodes<ReviewRequest>>,
     latest_opinionated_reviews: Option<Nodes<LatestReview>>,
@@ -559,16 +627,43 @@ struct FileNode {
     deletions: u64,
     #[serde(default)]
     change_type: String,
+    viewer_viewed_state: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PendingReview {
+    comments: Option<Count>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ThreadNode {
     #[serde(default)]
+    id: String,
+    #[serde(default)]
     is_resolved: bool,
     path: String,
-    line: Option<u64>,
+    line: Option<u32>,
+    start_line: Option<u32>,
+    #[serde(default)]
+    diff_side: String,
+    #[serde(default)]
+    viewer_can_reply: bool,
+    #[serde(default)]
+    viewer_can_resolve: bool,
+    #[serde(default)]
+    viewer_can_unresolve: bool,
+    resolved_by: Option<Login>,
+    started: Option<Nodes<StartNode>>,
     comments: Option<ThreadComments>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartNode {
+    #[serde(default)]
+    diff_hunk: String,
+    pull_request_review: Option<ReviewId>,
 }
 
 #[derive(Deserialize)]
@@ -577,16 +672,20 @@ struct ThreadComments {
     #[serde(default)]
     total_count: u32,
     #[serde(default = "Vec::new")]
-    nodes: Vec<Option<ThreadComment>>,
+    nodes: Vec<Option<ThreadCommentNode>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ThreadComment {
+struct ThreadCommentNode {
+    #[serde(default)]
+    id: String,
     author: Option<Login>,
+    created_at: Option<String>,
     #[serde(default)]
     body: String,
-    pull_request_review: Option<ReviewId>,
+    #[serde(default)]
+    state: String,
 }
 
 #[derive(Deserialize)]
@@ -814,28 +913,52 @@ impl TimelineCommit {
 impl ThreadNode {
     /// The review that started it, and the thread.
     fn into_thread(self) -> (Option<String>, ReviewThread) {
-        let (total, first) = match self.comments {
-            Some(comments) => (
-                comments.total_count,
-                comments.nodes.into_iter().flatten().next(),
+        let started = self
+            .started
+            .map(Nodes::into_iter)
+            .into_iter()
+            .flatten()
+            .next();
+        let (review, hunk) = match started {
+            Some(started) => (
+                started.pull_request_review.map(|review| review.id),
+                started.diff_hunk,
             ),
-            None => (0, None),
+            None => (None, String::new()),
         };
-        let (review, author, body) = match first {
-            Some(first) => (
-                first.pull_request_review.map(|review| review.id),
-                login(first.author),
-                first.body,
-            ),
-            None => (None, None, String::new()),
+        let (total, nodes) = match self.comments {
+            Some(comments) => (comments.total_count, comments.nodes),
+            None => (0, Vec::new()),
+        };
+        let comments: Vec<ThreadComment> = nodes
+            .into_iter()
+            .flatten()
+            .map(|comment| ThreadComment {
+                id: comment.id,
+                author: login(comment.author),
+                at_ms: at(comment.created_at.as_deref()),
+                body: comment.body,
+                pending: comment.state == "PENDING",
+            })
+            .collect();
+        // Every line it is on, up to a point.
+        let lines = match (self.start_line, self.line) {
+            (Some(start), Some(end)) => end.saturating_sub(start) as usize + 1,
+            _ => 1,
         };
         let thread = ReviewThread {
+            id: self.id,
             path: self.path,
             line: self.line,
+            start_line: self.start_line,
+            side: DiffSide::named(&self.diff_side),
             resolved: self.is_resolved,
-            author,
-            body,
-            replies: total.saturating_sub(1),
+            resolved_by: login(self.resolved_by),
+            can_reply: self.viewer_can_reply,
+            can_resolve: self.viewer_can_resolve || self.viewer_can_unresolve,
+            excerpt: last_lines(&hunk, lines.clamp(EXCERPT, LONG_EXCERPT)),
+            more_comments: total.saturating_sub(u32::try_from(comments.len()).unwrap_or(u32::MAX)),
+            comments,
         };
         (review, thread)
     }
@@ -853,20 +976,18 @@ impl Node {
         })
     }
 
-    /// How it may be merged under `rules`; `None` once it is merged or
-    /// closed.
-    fn merging(
-        &self,
-        state: PrState,
-        stack: Option<&Stack>,
-        rules: &MergeRules,
-    ) -> Option<Merging> {
-        if !matches!(state, PrState::Open | PrState::Draft) {
-            return None;
-        }
+    /// How it may be merged under `rules`.
+    fn merging(&self, state: PrState, stack: Option<&Stack>, rules: &MergeRules) -> Merging {
+        let done = match state {
+            PrState::Merged => Some(MergeBlock::Merged),
+            PrState::Closed => Some(MergeBlock::Closed),
+            PrState::Open | PrState::Draft => None,
+        };
         let under = stack.and_then(|stack| stack.under(self.number));
         let methods = rules.methods();
-        let blocked = if !rules.may_merge() || methods.is_empty() {
+        let blocked = if done.is_some() {
+            done
+        } else if !rules.may_merge() || methods.is_empty() {
             Some(MergeBlock::NotPermitted)
         } else if state == PrState::Draft {
             Some(MergeBlock::Draft)
@@ -899,18 +1020,18 @@ impl Node {
             // without waiting for it.
             WhenReady::Unavailable
         };
-        Some(Merging {
+        Merging {
             head_oid: self.head_ref_oid.clone(),
             blocked,
             methods,
             when_ready,
-        })
+        }
     }
 
     fn into_overview(self, stack: Option<Stack>, rules: &MergeRules) -> PullOverview {
         let state = pr_state(&self.state, self.is_draft);
         let merging = self.merging(state, stack.as_ref(), rules);
-        let mut threads: Vec<(Option<String>, ReviewThread)> = self
+        let threads: Vec<(Option<String>, ReviewThread)> = self
             .review_threads
             .map(Nodes::into_iter)
             .into_iter()
@@ -919,9 +1040,15 @@ impl Node {
             .collect();
         let mut unresolved_threads = 0;
         let mut unresolved_from: Vec<String> = Vec::new();
-        for (_, thread) in threads.iter().filter(|(_, thread)| !thread.resolved) {
+        for (_, thread) in threads
+            .iter()
+            .filter(|(_, thread)| !thread.resolved && !thread.is_pending())
+        {
             unresolved_threads += 1;
-            if let Some(author) = &thread.author
+            if let Some(author) = thread
+                .comments
+                .first()
+                .and_then(|first| first.author.as_ref())
                 && !unresolved_from.contains(author)
             {
                 unresolved_from.push(author.clone());
@@ -985,7 +1112,7 @@ impl Node {
                     .nodes
                     .into_iter()
                     .flatten()
-                    .filter_map(|item| item.into_activity(&mut threads))
+                    .filter_map(|item| item.into_activity(&threads))
                     .collect();
                 (
                     activity,
@@ -996,6 +1123,12 @@ impl Node {
             }
             None => (Vec::new(), false),
         };
+        let files: Vec<FileNode> = self
+            .files
+            .map(Nodes::into_iter)
+            .into_iter()
+            .flatten()
+            .collect();
         PullOverview {
             number: self.number,
             title: self.title,
@@ -1012,6 +1145,17 @@ impl Node {
             head_branch: self.head_ref_name,
             stack,
             merging,
+            can_edit: self.viewer_can_update,
+            can_triage: rules.may_triage(),
+            own: self.viewer_did_author,
+            pending_review: self
+                .pending
+                .map(Nodes::into_iter)
+                .into_iter()
+                .flatten()
+                .next()
+                .map(|review| review.comments.map_or(0, |comments| comments.total_count)),
+            threads: threads.into_iter().map(|(_, thread)| thread).collect(),
             unresolved_threads,
             unresolved_from,
             commit_log: self
@@ -1021,13 +1165,16 @@ impl Node {
                 .flatten()
                 .map(|logged| logged.commit.into_commit())
                 .collect(),
-            files: self
-                .files
-                .map(Nodes::into_iter)
+            viewed: files
+                .iter()
+                .filter(|file| file.viewer_viewed_state.as_deref() == Some("VIEWED"))
+                .map(|file| file.path.clone())
+                .collect(),
+            files: files
                 .into_iter()
-                .flatten()
                 .map(|file| ChangedFile {
                     path: file.path,
+                    from: None,
                     additions: file.additions,
                     deletions: file.deletions,
                     change: file_change(&file.change_type),
@@ -1117,8 +1264,8 @@ impl Context {
 }
 
 impl Item {
-    /// The item; a review takes those of `threads` it started.
-    fn into_activity(self, threads: &mut Vec<(Option<String>, ReviewThread)>) -> Option<Activity> {
+    /// The item; a review names those of `threads` it started.
+    fn into_activity(self, threads: &[(Option<String>, ReviewThread)]) -> Option<Activity> {
         Some(match self {
             Self::IssueComment {
                 author,
@@ -1145,10 +1292,20 @@ impl Item {
                 if state == "PENDING" {
                     return None;
                 }
-                let started = threads
-                    .extract_if(.., |(review, _)| review.as_deref() == Some(id.as_str()))
-                    .map(|(_, thread)| thread)
+                let started: Vec<String> = threads
+                    .iter()
+                    .filter(|(review, _)| review.as_deref() == Some(id.as_str()))
+                    .map(|(_, thread)| thread.id.clone())
                     .collect();
+                // A reply is a review of its own to GitHub; here it shows
+                // in its thread. With threads left out, it may not.
+                if state == "COMMENTED"
+                    && body.trim().is_empty()
+                    && started.is_empty()
+                    && threads.len() < THREADS
+                {
+                    return None;
+                }
                 Activity::Review {
                     author: login(author),
                     at_ms: at(submitted_at.or(created_at).as_deref()),
@@ -1273,7 +1430,7 @@ mod tests {
         assert_eq!(numbers, [73, 75]);
         assert_eq!(
             pull.merging,
-            Some(Merging {
+            Merging {
                 head_oid: "1b8ae58cf58f7997f78e8d61e3b7a1743c33a2b4".into(),
                 blocked: Some(MergeBlock::StackedOn {
                     number: 73,
@@ -1282,7 +1439,7 @@ mod tests {
                 }),
                 methods: vec![MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase],
                 when_ready: WhenReady::NotAllowed,
-            })
+            }
         );
     }
 
@@ -1297,7 +1454,6 @@ mod tests {
         };
         let blocked = |state: &str| {
             merging(&|repository| repository["pullRequest"]["mergeStateStatus"] = state.into())
-                .unwrap()
                 .blocked
         };
         assert_eq!(blocked("CLEAN"), None);
@@ -1311,23 +1467,24 @@ mod tests {
         assert_eq!(blocked("BEHIND"), Some(MergeBlock::Behind));
         assert_eq!(blocked("UNKNOWN"), Some(MergeBlock::Checking));
 
-        let as_is = merging(&|_| {}).unwrap();
+        let as_is = merging(&|_| {});
         assert_eq!(as_is.methods, [MergeMethod::Merge, MergeMethod::Squash]);
         assert_eq!(as_is.when_ready, WhenReady::Off);
         let reader = merging(&|repository| repository["viewerPermission"] = "READ".into());
-        assert_eq!(reader.unwrap().blocked, Some(MergeBlock::NotPermitted));
+        assert_eq!(reader.blocked, Some(MergeBlock::NotPermitted));
         let draft = merging(&|repository| repository["pullRequest"]["isDraft"] = true.into());
-        assert_eq!(draft.unwrap().blocked, Some(MergeBlock::Draft));
+        assert_eq!(draft.blocked, Some(MergeBlock::Draft));
         let waiting = merging(&|repository| {
             repository["pullRequest"]["autoMergeRequest"] =
                 serde_json::json!({ "enabledAt": "2026-12-20T00:28:16Z" });
         });
-        assert_eq!(waiting.unwrap().when_ready, WhenReady::On);
+        assert_eq!(waiting.when_ready, WhenReady::On);
         let closed = merging(&|repository| repository["pullRequest"]["state"] = "CLOSED".into());
-        assert_eq!(closed, None);
+        assert_eq!(closed.blocked, Some(MergeBlock::Closed));
     }
 
-    /// A thread sits under the review that started it.
+    /// A review names the threads it started; the user's own, not yet
+    /// submitted, count as nobody else's.
     #[test]
     fn review_threads_come_with_their_review_and_the_unresolved_are_counted() {
         let pull = read(PEOPLE_AND_CHECKS).unwrap().unwrap();
@@ -1336,24 +1493,41 @@ mod tests {
         let Activity::Review { threads, .. } = &pull.activity[1] else {
             panic!("expected the review, got {:?}", pull.activity[1]);
         };
-        let threads: Vec<(&str, Option<u64>, u32, bool)> = threads
+        assert_eq!(*threads, ["PRRT_1", "PRRT_2"]);
+        let first = &pull.threads[0];
+        assert_eq!(
+            (
+                first.path.as_str(),
+                first.start_line,
+                first.line,
+                first.side
+            ),
+            ("src/export.ts", Some(20), Some(21), DiffSide::New)
+        );
+        assert!(first.can_reply && first.can_resolve);
+        assert_eq!(first.comments[1].body, "Agreed.");
+        assert_eq!(first.more_comments, 1);
+        let excerpt: Vec<(Option<u32>, &str)> = first
+            .excerpt
             .iter()
-            .map(|thread| {
-                (
-                    thread.path.as_str(),
-                    thread.line,
-                    thread.replies,
-                    thread.resolved,
-                )
-            })
+            .map(|line| (line.new, line.text.as_str()))
             .collect();
         assert_eq!(
-            threads,
+            excerpt,
             [
-                ("src/export.ts", Some(21), 2, false),
-                ("src/rateLimit.ts", None, 0, false)
+                (Some(18), "a"),
+                (Some(19), "b"),
+                (Some(20), "c"),
+                (Some(21), "rateLimit()")
             ]
         );
+        assert_eq!(pull.threads[1].line, None, "its line is gone");
+        assert_eq!(pull.threads[2].resolved_by.as_deref(), Some("mo-k"));
+        let pending = &pull.threads[3];
+        assert!(pending.comments[0].pending);
+        assert_eq!(pull.pending_review, Some(1));
+        assert_eq!(pull.viewed, ["src/export.ts"]);
+        assert!(pull.can_edit && pull.can_triage && !pull.own);
         assert_eq!(pull.comments, 4);
         let files: Vec<(FileChange, u64)> = pull
             .files
@@ -1374,7 +1548,8 @@ mod tests {
     fn a_merged_pull_request_comes_with_its_activity_in_order() {
         let pull = read(MERGED_REVIEWED).unwrap().unwrap();
         assert_eq!((pull.state, pull.mergeable), (PrState::Merged, None));
-        assert_eq!((pull.merging, pull.stack), (None, None));
+        assert_eq!(pull.merging.blocked, Some(MergeBlock::Merged));
+        assert_eq!(pull.stack, None);
         assert!(!pull.earlier_activity);
         let kinds: Vec<&str> = pull
             .activity

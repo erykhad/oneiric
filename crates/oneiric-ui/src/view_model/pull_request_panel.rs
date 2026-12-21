@@ -10,25 +10,32 @@
 //! follows it ([`PullRequestPanel::follow`]), works out the stack and
 //! whether it can be merged, and does what the user asks of it
 //! ([`PullRequestRequest`]); this model keeps what it sent and words it.
-//! What is open, the merge method picked and a comment being written are
-//! this window's own state.
+//! What is open, the merge method picked and what is being written are
+//! this window's own state. The Changes tab's diffs and review are in
+//! [`changes`], writing in place and the details' lists in [`editing`].
 //!
 //! Later slices' actions are left out until they do something: the
-//! header's "New", editing the description, people and labels, replying to
-//! and resolving review threads, and sending any of it to Claude.
+//! header's "New", and sending any of it to Claude.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use oneiric_protocol::ThreadId;
 use oneiric_protocol::github::{WireChecks, WirePullRequestState, WireReviewDecision};
 use oneiric_protocol::pull_requests::{
-    WireActivity, WireCheck, WireCheckState, WireGithubRepository, WireMergeBlock, WireMergeMethod,
-    WireMergeWhenReady, WirePullRequestAction, WirePullRequestList, WirePullRequestOverview,
-    WirePullRequestSummary, WirePullRequestView, WireReviewThread, WireVerdict,
+    WireActivity, WireCheck, WireCheckState, WireDetailField, WireGithubRepository, WireLineKind,
+    WireMergeBlock, WireMergeMethod, WireMergeWhenReady, WirePullRequestAction,
+    WirePullRequestList, WirePullRequestOverview, WirePullRequestSummary, WirePullRequestView,
+    WireReviewThread, WireVerdict,
 };
 
-use super::changes::{FileRow, listed_file};
+use self::changes::{DiffFileRow, DiffLineRow, Diffs, LineSelection};
+use self::editing::{EditTarget, Editor, EditorBox, Picker};
 use super::{CommandOutcome, Tone, age};
+
+pub mod changes;
+pub mod editing;
+pub mod fixtures;
 
 /// The panel's title, and the status bar button's name.
 pub const PULL_REQUESTS_LABEL: &str = "Pull requests";
@@ -203,15 +210,19 @@ pub struct StackStep {
 pub enum OverviewItem {
     Header(OverviewHeader),
     /// A section's title, with a line over it unless the header's own is
-    /// there.
+    /// there, and "Edit" beside it if what is under it can be.
     Section {
         title: &'static str,
         line: bool,
+        edit: Option<EditTarget>,
     },
-    /// A label and its values: "Reviewers  ana-r ✓  mo-k pending".
+    /// A label and its values: "Reviewers  ana-r ✓  mo-k pending", and the
+    /// name of the button that opens its list, if it can be changed.
     Detail {
+        field: WireDetailField,
         label: &'static str,
         values: Vec<Chip>,
+        edit: Option<&'static str>,
     },
     /// Markdown, rendered as the conversation renders it.
     Markdown {
@@ -225,9 +236,22 @@ pub enum OverviewItem {
     /// A check, listed under the checks' line while it is unfolded.
     Check(CheckRow),
     Activity(ActivityRow),
+    /// A review thread: under the review that started it, or on its lines.
+    Thread(ThreadCard),
+    /// Where text is being written.
+    Editor(EditorBox),
     Commit(CommitRow),
-    /// A file it changes, by its place in the list.
-    File(usize, FileRow),
+    /// That the user is reviewing it, and with how much.
+    ReviewBanner(String),
+    /// The Changes tab's "Files", how many, and whether they are listed.
+    Files {
+        count: u64,
+        open: bool,
+    },
+    DiffFile(DiffFileRow),
+    /// Lines left out before a run of lines, and what the run is in.
+    HunkGap(Arc<str>),
+    DiffLine(DiffLineRow),
     /// The space a section ends with.
     Gap,
     /// Why it may be out of date, or missing.
@@ -310,11 +334,8 @@ pub struct ActivityRow {
     /// Commits pushed: each short id and headline.
     pub commits: Vec<(String, String)>,
     /// A comment or a review's text, in Markdown.
+    /// Quoting it answers it.
     pub body: Option<String>,
-    /// A review's threads not resolved.
-    pub threads: Vec<ThreadCard>,
-    /// "2 threads resolved", once some are.
-    pub resolved: Option<String>,
 }
 
 /// What an activity item starts with.
@@ -328,15 +349,53 @@ pub enum ActivityMark {
     State(Option<Tone>),
 }
 
-/// A review thread, over the first comment in it.
+/// A review thread: where it is, the lines it is about, and what was said.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadCard {
+    pub id: String,
     /// "export.ts:21".
     pub place: String,
-    /// "2 replies · unresolved".
-    pub note: String,
-    pub author: String,
+    /// It is drawn on its lines, which it need not show again.
+    pub in_diff: bool,
+    pub excerpt: Vec<ExcerptLine>,
+    pub comments: Vec<ThreadCommentRow>,
+    /// "3 more on GitHub".
+    pub more: Option<String>,
+    /// "Resolved by ana-r", once it is.
+    pub resolved: Option<String>,
+    /// A resolved one is unfolded; others always are.
+    pub open: bool,
+    /// Its lines can be shown in the Changes tab: they are still there.
+    pub in_changes: bool,
+    pub can_reply: bool,
+    pub can_resolve: bool,
+    /// Where the answer is being written.
+    pub reply: Option<EditorBox>,
+    /// Something is being done to the pull request.
+    pub busy: bool,
+}
+
+/// A line of the diff a thread is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExcerptLine {
+    pub kind: WireLineKind,
+    pub number: Option<u32>,
     pub text: String,
+}
+
+/// A comment in a thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadCommentRow {
+    pub id: String,
+    pub initial: String,
+    pub author: String,
+    pub age: Option<String>,
+    /// In Markdown.
+    pub body: String,
+    /// It is the user's own, not yet submitted: theirs to change.
+    pub pending: bool,
+    /// Where it is being changed.
+    pub editor: Option<EditorBox>,
 }
 
 /// A commit's row in the Commits tab.
@@ -382,10 +441,20 @@ pub struct CommentBar {
 /// `repository`, `thread_id`'s.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequestRequest {
+    /// Names it when its outcome comes ([`PullRequestPanel::acted`]).
+    pub id: u64,
     pub thread_id: ThreadId,
     pub repository: WireGithubRepository,
     pub number: u64,
     pub action: WirePullRequestAction,
+}
+
+/// What the daemon is asked to follow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Followed {
+    pub thread_id: Option<ThreadId>,
+    pub number: Option<u64>,
+    pub changes: bool,
 }
 
 /// A thread's pull request, by its number.
@@ -395,6 +464,8 @@ pub type PullRequestKey = (ThreadId, u64);
 /// written; kept while others are shown.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Acts {
+    /// The last request's id.
+    last_id: u64,
     running: BTreeMap<PullRequestKey, Running>,
     /// Why the last action failed.
     problems: BTreeMap<PullRequestKey, String>,
@@ -405,12 +476,36 @@ struct Acts {
     /// The comment GitHub took while the box held it, until the box is
     /// next looked at.
     sent: Option<String>,
+    /// Text being written in place.
+    editor: Editor,
+    /// Files marked as viewed here, or not, by their paths, until a read
+    /// says so too.
+    viewed: BTreeMap<(PullRequestKey, String), Mark>,
+}
+
+impl Acts {
+    fn next_id(&mut self) -> u64 {
+        self.last_id += 1;
+        self.last_id
+    }
+}
+
+/// A file marked as viewed, or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mark {
+    id: u64,
+    viewed: bool,
+    /// How many reads came since GitHub took it; 0 until it has.
+    reads: u8,
 }
 
 /// An action on its way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Running {
+    id: u64,
     action: WirePullRequestAction,
+    /// Where its text was written, which closes once it is done.
+    edit: Option<EditTarget>,
     /// GitHub has done it: only the read that shows so is awaited.
     done: bool,
 }
@@ -428,6 +523,18 @@ pub struct PullRequestPanel {
     checks_open: bool,
     /// The merge method picked in this window.
     method: Option<WireMergeMethod>,
+    /// What it changes, for the Changes tab.
+    diffs: Option<(u64, Diffs)>,
+    files_folded: bool,
+    /// Files unfolded or folded by hand, by path.
+    unfolded: BTreeMap<String, bool>,
+    selection: Option<LineSelection>,
+    /// Resolved threads unfolded by hand.
+    resolved_open: BTreeSet<String>,
+    /// The thread to bring into sight in the Changes tab.
+    reveal: Option<String>,
+    editing: Option<EditTarget>,
+    picker: Option<Picker>,
     /// The signed-in GitHub login, to say "you".
     login: Option<String>,
     acts: Acts,
@@ -456,10 +563,15 @@ impl PullRequestPanel {
         self.login = login;
     }
 
-    /// What the daemon should follow for this panel: the thread shown and
-    /// the pull request open.
-    pub fn follow(&self) -> (Option<ThreadId>, Option<u64>) {
-        (self.thread_id, self.thread_id.and(self.open))
+    /// What the daemon should follow for this panel: the thread shown, the
+    /// pull request open, and whether its diffs are wanted.
+    pub fn follow(&self) -> Followed {
+        let number = self.thread_id.and(self.open);
+        Followed {
+            thread_id: self.thread_id,
+            number,
+            changes: number.is_some() && self.tab == PullRequestTab::Changes,
+        }
     }
 
     /// The thread's pull requests came.
@@ -473,8 +585,21 @@ impl PullRequestPanel {
     pub fn set_view(&mut self, thread_id: ThreadId, number: u64, view: WirePullRequestView) {
         let key = (thread_id, number);
         // It shows what was done to it.
-        if self.acts.running.get(&key).is_some_and(|act| act.done) {
-            self.acts.running.remove(&key);
+        if self.acts.running.get(&key).is_some_and(|act| act.done)
+            && let Some(done) = self.acts.running.remove(&key)
+            && let Some(target) = done.edit
+        {
+            self.finish_edit(key, &target);
+        }
+        if let Some(pull) = &view.pull_request {
+            // One read may have begun before GitHub took a mark.
+            self.acts.viewed.retain(|(of, path), mark| {
+                if *of != key || mark.reads == 0 {
+                    return true;
+                }
+                mark.reads += 1;
+                mark.viewed != pull.viewed.contains(path) && mark.reads < 4
+            });
         }
         if self.thread_id == Some(thread_id) && self.open == Some(number) {
             self.view = Some((number, view));
@@ -496,6 +621,14 @@ impl PullRequestPanel {
         self.tab = PullRequestTab::default();
         self.checks_open = false;
         self.method = None;
+        self.diffs = None;
+        self.files_folded = false;
+        self.unfolded.clear();
+        self.selection = None;
+        self.resolved_open.clear();
+        self.reveal = None;
+        self.editing = None;
+        self.picker = None;
     }
 
     pub fn opened(&self) -> Option<u64> {
@@ -513,6 +646,13 @@ impl PullRequestPanel {
 
     pub fn select_tab(&mut self, tab: PullRequestTab) {
         self.tab = tab;
+    }
+
+    /// Unfold a resolved thread, or fold it.
+    pub fn toggle_resolved(&mut self, thread: &str) {
+        if !self.resolved_open.remove(thread) {
+            self.resolved_open.insert(thread.to_owned());
+        }
     }
 
     /// List each check under the checks' line, or hide them again.
@@ -656,20 +796,7 @@ impl PullRequestPanel {
                     })
                 }));
             }
-            PullRequestTab::Changes => {
-                items.push(OverviewItem::Gap);
-                items.extend(
-                    pull.files
-                        .iter()
-                        .map(listed_file)
-                        .enumerate()
-                        .map(|(index, file)| OverviewItem::File(index, file)),
-                );
-                let left_out = pull.changed_files.saturating_sub(pull.files.len() as u64);
-                if left_out > 0 {
-                    items.push(OverviewItem::Note(format!("{left_out} more on GitHub.")));
-                }
-            }
+            PullRequestTab::Changes => self.changes(pull, now, &mut items),
         }
         items
     }
@@ -731,13 +858,18 @@ impl PullRequestPanel {
         items.push(OverviewItem::Section {
             title: "Details",
             line: false,
+            edit: None,
         });
         items.extend(self.details(pull));
+        let describing = self.editor_at(&EditTarget::Description);
         items.push(OverviewItem::Section {
             title: "Description",
             line: true,
+            edit: (pull.can_edit && describing.is_none()).then_some(EditTarget::Description),
         });
-        items.push(if pull.body.trim().is_empty() {
+        items.push(if let Some(editor) = describing {
+            OverviewItem::Editor(editor)
+        } else if pull.body.trim().is_empty() {
             OverviewItem::Note(NO_DESCRIPTION_LABEL.to_owned())
         } else {
             OverviewItem::Markdown {
@@ -749,12 +881,9 @@ impl PullRequestPanel {
         if !merge.is_empty() {
             items.push(OverviewItem::Section {
                 // Merged or closed, only its checks are left to say.
-                title: if pull.merging.is_some() {
-                    "Merge"
-                } else {
-                    "Checks"
-                },
+                title: if is_open(pull) { "Merge" } else { "Checks" },
                 line: true,
+                edit: None,
             });
             for row in merge {
                 let checks = row.click == Some(MergeRowClick::ToggleChecks) && self.checks_open;
@@ -772,17 +901,22 @@ impl PullRequestPanel {
         items.push(OverviewItem::Section {
             title: "Activity",
             line: true,
+            edit: None,
         });
         if pull.earlier_activity {
             items.push(OverviewItem::Note(
                 "Older activity is on GitHub.".to_owned(),
             ));
         }
-        items.extend(
-            self.activity(pull, now)
-                .into_iter()
-                .map(OverviewItem::Activity),
-        );
+        for (row, threads) in self.activity(pull, now) {
+            items.push(OverviewItem::Activity(row));
+            items.extend(
+                pull.threads
+                    .iter()
+                    .filter(|thread| threads.contains(&thread.id))
+                    .map(|thread| OverviewItem::Thread(self.thread_card(thread, false, now))),
+            );
+        }
         items.push(OverviewItem::Gap);
     }
 
@@ -818,59 +952,70 @@ impl PullRequestPanel {
                 kind: ChipKind::Label(label_tone(&label.color)),
             })
             .collect();
+        let or_none = |values: Vec<Chip>| if values.is_empty() { none() } else { values };
+        let triage = |label| pull.can_triage.then_some(label);
         let mut items = vec![
             OverviewItem::Detail {
+                field: WireDetailField::Reviewers,
                 label: "Reviewers",
-                values: if reviewers.is_empty() {
-                    none()
-                } else {
-                    reviewers
-                },
+                values: or_none(reviewers),
+                edit: triage("Request review").filter(|_| is_open(pull)),
             },
             OverviewItem::Detail {
+                field: WireDetailField::Assignees,
                 label: "Assignees",
-                values: if assignees.is_empty() {
-                    none()
-                } else {
-                    assignees
-                },
+                values: or_none(assignees),
+                edit: triage("Assign"),
             },
             OverviewItem::Detail {
+                field: WireDetailField::Labels,
                 label: "Labels",
-                values: if labels.is_empty() { none() } else { labels },
+                values: or_none(labels),
+                edit: triage("Change labels"),
             },
         ];
-        if let Some(milestone) = &pull.milestone {
+        let milestone: Vec<Chip> = pull
+            .milestone
+            .iter()
+            .map(|milestone| Chip {
+                text: milestone.clone(),
+                kind: ChipKind::Text,
+            })
+            .collect();
+        if !milestone.is_empty() || pull.can_triage {
             items.push(OverviewItem::Detail {
+                field: WireDetailField::Milestone,
                 label: "Milestone",
-                values: vec![Chip {
-                    text: milestone.clone(),
-                    kind: ChipKind::Text,
-                }],
+                values: or_none(milestone),
+                edit: triage("Set the milestone"),
             });
         }
-        if !pull.closing_issues.is_empty() {
-            let mut values: Vec<Chip> = pull
-                .closing_issues
-                .iter()
-                .map(|issue| Chip {
-                    text: format!("#{} {}", issue.number, issue.title),
-                    kind: ChipKind::Text,
-                })
-                .collect();
-            if pull.merging.is_some() {
-                values.push(Chip {
-                    text: "closes on merge".to_owned(),
-                    kind: ChipKind::Aside,
-                });
-            }
+        let mut issues: Vec<Chip> = pull
+            .closing_issues
+            .iter()
+            .map(|issue| Chip {
+                text: format!("#{} {}", issue.number, issue.title),
+                kind: ChipKind::Text,
+            })
+            .collect();
+        if !issues.is_empty() && is_open(pull) {
+            issues.push(Chip {
+                text: "closes on merge".to_owned(),
+                kind: ChipKind::Aside,
+            });
+        }
+        // Linked by its description, and only until it merges.
+        let link = pull.can_edit && is_open(pull);
+        if !issues.is_empty() || link {
             items.push(OverviewItem::Detail {
-                label: if pull.closing_issues.len() == 1 {
-                    "Issue"
-                } else {
+                field: WireDetailField::Issues,
+                label: if pull.closing_issues.len() > 1 {
                     "Issues"
+                } else {
+                    "Issue"
                 },
-                values,
+                values: or_none(issues),
+                edit: link.then_some("Link an issue"),
             });
         }
         items
@@ -880,9 +1025,10 @@ impl PullRequestPanel {
     /// merge stand; only the checks once it is merged or closed.
     fn merge_rows(&self, pull: &WirePullRequestOverview) -> Vec<MergeRow> {
         let mut rows: Vec<MergeRow> = checks_line(pull).into_iter().collect();
-        let Some(merging) = &pull.merging else {
+        if !is_open(pull) {
             return rows;
-        };
+        }
+        let merging = &pull.merging;
         let line = |icon, tone, title: &str, detail: String, state: &str| MergeRow {
             icon,
             tone,
@@ -969,9 +1115,14 @@ impl PullRequestPanel {
         rows
     }
 
-    /// The timeline as rows, a run of commits by one author as one.
-    fn activity(&self, pull: &WirePullRequestOverview, now: u64) -> Vec<ActivityRow> {
-        let mut rows: Vec<ActivityRow> = Vec::new();
+    /// The timeline as rows, a run of commits by one author as one, each
+    /// with the ids of the threads it started.
+    fn activity<'a>(
+        &self,
+        pull: &'a WirePullRequestOverview,
+        now: u64,
+    ) -> Vec<(ActivityRow, &'a [String])> {
+        let mut rows: Vec<(ActivityRow, &[String])> = Vec::new();
         for (index, item) in pull.activity.iter().enumerate() {
             let ago = |at: &Option<u64>| at.map(|at| age(at, now));
             let row =
@@ -983,15 +1134,14 @@ impl PullRequestPanel {
                     age: ago(at),
                     commits: Vec::new(),
                     body: None,
-                    threads: Vec::new(),
-                    resolved: None,
                 };
             let person = |login: &Option<String>| ActivityMark::Person(initial(login.as_deref()));
             let said = |body: &String| (!body.trim().is_empty()).then(|| body.clone());
+            let mut started: &[String] = &[];
             let row = match item {
                 WireActivity::Commit(commit) => {
                     let made = (commit.short_oid.clone(), commit.headline.clone());
-                    if let Some(last) = rows.last_mut()
+                    if let Some((last, _)) = rows.last_mut()
                         && last.mark == ActivityMark::Commits
                         && last.actor == self.who(commit.author.as_deref())
                     {
@@ -1038,16 +1188,9 @@ impl PullRequestPanel {
                         0 => word.to_owned(),
                         n => format!("{word} with {}", counted(u64::from(*n), "comment")),
                     };
-                    let resolved = threads.iter().filter(|thread| thread.resolved).count();
+                    started = threads;
                     ActivityRow {
                         body: said(body),
-                        threads: threads
-                            .iter()
-                            .filter(|thread| !thread.resolved)
-                            .map(|thread| self.thread_card(thread))
-                            .collect(),
-                        resolved: (resolved > 0)
-                            .then(|| format!("{} resolved", counted(resolved as u64, "thread"))),
                         ..row(person(author), author, action, at_ms)
                     }
                 }
@@ -1089,40 +1232,82 @@ impl PullRequestPanel {
                     at_ms,
                 ),
             };
-            rows.push(row);
+            rows.push((row, started));
         }
         rows
     }
 
-    fn thread_card(&self, thread: &WireReviewThread) -> ThreadCard {
+    fn thread_card(&self, thread: &WireReviewThread, in_diff: bool, now: u64) -> ThreadCard {
         let file = thread
             .path
             .rsplit_once('/')
             .map_or(thread.path.as_str(), |(_, name)| name);
-        let replies = match thread.replies {
-            0 => "no replies".to_owned(),
-            1 => "1 reply".to_owned(),
-            n => format!("{n} replies"),
-        };
+        let submitted = thread.comments.iter().any(|comment| !comment.pending);
         ThreadCard {
-            place: match thread.line {
-                Some(line) => format!("{file}:{line}"),
-                None => file.to_owned(),
+            id: thread.id.clone(),
+            place: match (thread.start_line, thread.line) {
+                (Some(start), Some(line)) if start != line => format!("{file}:{start}–{line}"),
+                (_, Some(line)) => format!("{file}:{line}"),
+                (_, None) => format!("{file} · outdated"),
             },
-            note: format!("{replies} · unresolved"),
-            author: self.who(thread.author.as_deref()),
-            // One paragraph: the card clamps it.
-            text: thread.body.split_whitespace().collect::<Vec<_>>().join(" "),
+            in_diff,
+            excerpt: if in_diff {
+                Vec::new()
+            } else {
+                thread
+                    .excerpt
+                    .iter()
+                    .map(|line| ExcerptLine {
+                        kind: line.kind,
+                        number: line.new.or(line.old),
+                        text: changes::untabbed(line.text.clone()),
+                    })
+                    .collect()
+            },
+            comments: thread
+                .comments
+                .iter()
+                .map(|comment| ThreadCommentRow {
+                    id: comment.id.clone(),
+                    initial: initial(comment.author.as_deref()),
+                    author: self.who(comment.author.as_deref()),
+                    age: comment.at_ms.map(|at| age(at, now)),
+                    body: comment.body.clone(),
+                    pending: comment.pending,
+                    editor: self.editor_at(&EditTarget::ReviewComment(comment.id.clone())),
+                })
+                .collect(),
+            more: (thread.more_comments > 0)
+                .then(|| format!("{} more on GitHub.", thread.more_comments)),
+            resolved: thread.resolved.then(|| match &thread.resolved_by {
+                Some(login) => format!("Resolved by {}", self.who(Some(login))),
+                None => "Resolved".to_owned(),
+            }),
+            open: !thread.resolved || self.resolved_open.contains(&thread.id),
+            in_changes: !in_diff && thread.line.is_some(),
+            // Only the user sees one not submitted: there is nobody to answer.
+            can_reply: thread.can_reply && submitted,
+            can_resolve: thread.can_resolve && submitted,
+            reply: self.editor_at(&EditTarget::Reply(thread.id.clone())),
+            busy: self.running().is_some(),
         }
     }
 
     // What the user does to the open pull request.
 
-    /// The merge bar; `None` until it is read and once it is merged or
-    /// closed.
+    /// The merge bar, at the Conversation tab's foot; `None` until the pull
+    /// request is read. Merged or closed, it stays, and does nothing.
     pub fn merge_bar(&self) -> Option<MergeBar> {
+        if self.tab != PullRequestTab::Conversation {
+            return None;
+        }
         let pull = self.read()?;
-        let merging = pull.merging.as_ref()?;
+        let merging = &pull.merging;
+        let done = match merging.blocked {
+            Some(WireMergeBlock::Merged) => Some("It is merged"),
+            Some(WireMergeBlock::Closed) => Some("It is closed"),
+            _ => None,
+        };
         let running = self.running();
         let method = self.merge_method()?;
         let merges = matches!(running, Some(WirePullRequestAction::Merge { .. }));
@@ -1134,6 +1319,7 @@ impl PullRequestPanel {
         Some(MergeBar {
             when_ready,
             when_ready_locked: match merging.when_ready {
+                _ if done.is_some() => done,
                 _ if running.is_some() => Some("Waiting for GitHub"),
                 WireMergeWhenReady::On | WireMergeWhenReady::Off => None,
                 WireMergeWhenReady::NotAllowed => {
@@ -1151,7 +1337,7 @@ impl PullRequestPanel {
                 }
             },
             blocked: match merging.blocked {
-                _ if running.is_some() => Some("Waiting for GitHub".to_owned()),
+                _ if done.is_none() && running.is_some() => Some("Waiting for GitHub".to_owned()),
                 None => None,
                 Some(block) => Some(match block {
                     WireMergeBlock::NotPermitted => {
@@ -1166,6 +1352,9 @@ impl PullRequestPanel {
                     }
                     WireMergeBlock::Checking => {
                         "GitHub is checking whether it can be merged".to_owned()
+                    }
+                    WireMergeBlock::Merged | WireMergeBlock::Closed => {
+                        done.unwrap_or_default().to_owned()
                     }
                 }),
             },
@@ -1193,8 +1382,12 @@ impl PullRequestPanel {
         })
     }
 
-    /// The comment box's buttons; `None` until the pull request is read.
+    /// The comment box's buttons, at the Conversation tab's foot; `None`
+    /// until the pull request is read.
     pub fn comment_bar(&self) -> Option<CommentBar> {
+        if self.tab != PullRequestTab::Conversation {
+            return None;
+        }
         let pull = self.read()?;
         let running = self.running();
         Some(CommentBar {
@@ -1204,7 +1397,7 @@ impl PullRequestPanel {
                 _ => COMMENT_LABEL,
             },
             free: running.is_none(),
-            can_close: pull.merging.is_some(),
+            can_close: is_open(pull),
         })
     }
 
@@ -1224,7 +1417,7 @@ impl PullRequestPanel {
     /// The method a merge uses: the one picked here, else the
     /// repository's first.
     fn merge_method(&self) -> Option<WireMergeMethod> {
-        let methods = &self.read()?.merging.as_ref()?.methods;
+        let methods = &self.read()?.merging.methods;
         self.method
             .filter(|method| methods.contains(method))
             .or_else(|| methods.first().copied())
@@ -1240,7 +1433,7 @@ impl PullRequestPanel {
     /// Merge the open pull request, if it can be: what to ask for. With
     /// `anyway`, also when only the one it is based on should go first.
     pub fn merge(&mut self, anyway: bool) -> Option<PullRequestRequest> {
-        let merging = self.read()?.merging.as_ref()?;
+        let merging = &self.read()?.merging;
         match merging.blocked {
             None => {}
             Some(WireMergeBlock::StackedOn {
@@ -1252,12 +1445,12 @@ impl PullRequestPanel {
             method: self.merge_method()?,
             head_oid: merging.head_oid.clone(),
         };
-        self.start(action)
+        self.start(action, None)
     }
 
     /// Have GitHub merge it once it can (`on`), or not after all.
     pub fn set_merge_when_ready(&mut self, on: bool) -> Option<PullRequestRequest> {
-        let merging = self.read()?.merging.as_ref()?;
+        let merging = &self.read()?.merging;
         let action = match (merging.when_ready, on) {
             (WireMergeWhenReady::Off, true) => WirePullRequestAction::MergeWhenReady {
                 method: self.merge_method()?,
@@ -1266,7 +1459,7 @@ impl PullRequestPanel {
             (WireMergeWhenReady::On, false) => WirePullRequestAction::CancelMergeWhenReady,
             _ => return None,
         };
-        self.start(action)
+        self.start(action, None)
     }
 
     /// Comment `text`, unless it is blank.
@@ -1276,34 +1469,49 @@ impl PullRequestPanel {
         if body.is_empty() {
             return None;
         }
-        self.start(WirePullRequestAction::Comment { body })
+        self.start(WirePullRequestAction::Comment { body }, None)
     }
 
     /// Close it without merging, with `text` as a comment unless it is
     /// blank.
     pub fn close(&mut self, text: &str) -> Option<PullRequestRequest> {
-        self.read()?.merging.as_ref()?;
+        if !is_open(self.read()?) {
+            return None;
+        }
         let body = text.trim().to_owned();
-        self.start(WirePullRequestAction::Close { body })
+        self.start(WirePullRequestAction::Close { body }, None)
     }
 
-    /// Note that `action` runs on the open pull request; `None` while
-    /// another does.
-    fn start(&mut self, action: WirePullRequestAction) -> Option<PullRequestRequest> {
+    /// The place whose text is on its way to GitHub.
+    fn running_edit(&self) -> Option<&EditTarget> {
+        self.acts.running.get(&self.open_key()?)?.edit.as_ref()
+    }
+
+    /// Note that `action` runs on the open pull request, its text written
+    /// at `edit`; `None` while another does.
+    fn start(
+        &mut self,
+        action: WirePullRequestAction,
+        edit: Option<EditTarget>,
+    ) -> Option<PullRequestRequest> {
         let key = self.open_key()?;
         let repository = self.read()?.repository.clone();
         if self.acts.running.contains_key(&key) {
             return None;
         }
         self.acts.problems.remove(&key);
+        let id = self.acts.next_id();
         self.acts.running.insert(
             key,
             Running {
+                id,
                 action: action.clone(),
+                edit,
                 done: false,
             },
         );
         Some(PullRequestRequest {
+            id,
             thread_id: key.0,
             repository,
             number: key.1,
@@ -1311,19 +1519,34 @@ impl PullRequestPanel {
         })
     }
 
-    /// What became of what was asked of pull request `key`. Done, it
-    /// counts as running until a read shows it; its comment is taken out
-    /// of the box. Not done, the problem says why and the text stays.
-    pub fn acted(&mut self, key: PullRequestKey, outcome: CommandOutcome) {
-        let problem = match outcome {
-            CommandOutcome::Accepted | CommandOutcome::Created(_) => None,
-            CommandOutcome::Rejected(reason)
-            | CommandOutcome::Failed(reason)
-            | CommandOutcome::NotSent(reason) => Some(reason),
-            CommandOutcome::Unknown(reason) => Some(format!(
-                "The connection was lost before GitHub answered; check whether it went through ({reason})"
-            )),
-        };
+    /// What became of request `id`, on pull request `key`. Done, it counts
+    /// as running until a read shows it; its comment is taken out of the
+    /// box. Not done, the problem says why and the text stays.
+    pub fn acted(&mut self, key: PullRequestKey, id: u64, outcome: CommandOutcome) {
+        let problem = problem_of(outcome);
+        if let Some(place) = self
+            .acts
+            .viewed
+            .iter()
+            .find(|(_, mark)| mark.id == id)
+            .map(|(place, _)| place.clone())
+        {
+            match problem {
+                Some(problem) => {
+                    self.acts.viewed.remove(&place);
+                    self.acts.problems.insert(key, problem);
+                }
+                None => {
+                    if let Some(mark) = self.acts.viewed.get_mut(&place) {
+                        mark.reads = 1;
+                    }
+                }
+            }
+            return;
+        }
+        if self.acts.running.get(&key).is_none_or(|act| act.id != id) {
+            return;
+        }
         if let Some(problem) = problem {
             self.acts.running.remove(&key);
             self.acts.problems.insert(key, problem);
@@ -1349,8 +1572,11 @@ impl PullRequestPanel {
             }
         }
         // Only the open one is read again.
-        if self.open_key() != Some(key) {
-            self.acts.running.remove(&key);
+        if self.open_key() != Some(key)
+            && let Some(done) = self.acts.running.remove(&key)
+            && let Some(target) = done.edit
+        {
+            self.finish_edit(key, &target);
         }
     }
 
@@ -1376,6 +1602,27 @@ impl PullRequestPanel {
             open.and_then(|key| self.acts.drafts.remove(&key))
                 .unwrap_or_default(),
         )
+    }
+}
+
+/// Whether it can still change: open, or a draft.
+fn is_open(pull: &WirePullRequestOverview) -> bool {
+    matches!(
+        pull.state,
+        WirePullRequestState::Open | WirePullRequestState::Draft
+    )
+}
+
+/// Why `outcome` is not what was asked for; `None` when it is.
+fn problem_of(outcome: CommandOutcome) -> Option<String> {
+    match outcome {
+        CommandOutcome::Accepted | CommandOutcome::Created(_) => None,
+        CommandOutcome::Rejected(reason)
+        | CommandOutcome::Failed(reason)
+        | CommandOutcome::NotSent(reason) => Some(reason),
+        CommandOutcome::Unknown(reason) => Some(format!(
+            "The connection was lost before GitHub answered; check whether it went through ({reason})"
+        )),
     }
 }
 
@@ -1592,360 +1839,9 @@ fn check_row(check: &WireCheck) -> CheckRow {
     }
 }
 
-/// Thread `thread`'s panel, signed in as `octocat`, for the gallery and
-/// tests: two open pull requests from its worktree's branches (the newer a
-/// draft built on the one checked out), a closed one and a merged one.
-pub fn fixture(thread: ThreadId, now: u64) -> PullRequestPanel {
-    use oneiric_protocol::pull_requests::WireListedPullRequest;
-    let hour = 3_600_000;
-    let pull = |number: u64, title: &str, state, author: &str, base: &str, head: &str| {
-        WirePullRequestSummary {
-            number,
-            title: title.into(),
-            url: format!("https://github.com/acme/web/pull/{number}"),
-            state,
-            author: Some(author.into()),
-            created_at_ms: Some(now - 2 * hour),
-            review: None,
-            checks: None,
-            failing_checks: 0,
-            comments: 0,
-            base_branch: base.into(),
-            head_branch: head.into(),
-        }
-    };
-    let mut ours = pull(
-        31,
-        "Rate-limit /api/export",
-        WirePullRequestState::Open,
-        "octocat",
-        "eng-410-redis-client",
-        "eng-412-rate-limit",
-    );
-    ours.review = Some(WireReviewDecision::Approved);
-    ours.checks = Some(WireChecks::Failing);
-    ours.failing_checks = 1;
-    ours.comments = 2;
-    let mut above = pull(
-        34,
-        "Rate-limit /api/reports",
-        WirePullRequestState::Draft,
-        "claude-bot",
-        "eng-412-rate-limit",
-        "eng-414-reports",
-    );
-    above.created_at_ms = Some(now - 20 * 60_000);
-    above.checks = Some(WireChecks::Pending);
-    let mut closed = pull(
-        27,
-        "Rate-limit with an in-memory counter",
-        WirePullRequestState::Closed,
-        "octocat",
-        "main",
-        "eng-412-rate-limit",
-    );
-    closed.created_at_ms = Some(now - 50 * hour);
-    let mut merged = pull(
-        24,
-        "Move the export route to its own module",
-        WirePullRequestState::Merged,
-        "octocat",
-        "main",
-        "eng-411-export-route",
-    );
-    merged.created_at_ms = Some(now - 80 * hour);
-    merged.checks = Some(WireChecks::Passing);
-    let listed = |pull_request: WirePullRequestSummary| WireListedPullRequest {
-        checked_out: pull_request.number == 31,
-        pull_request,
-    };
-    let mut panel = PullRequestPanel::default();
-    panel.set_login(Some("octocat".into()));
-    panel.show(Some(thread));
-    panel.set_list(
-        thread,
-        WirePullRequestList {
-            repository: Some(WireGithubRepository {
-                owner: "acme".into(),
-                name: "web".into(),
-            }),
-            pull_requests: [above, ours, closed, merged].map(listed).into(),
-            read_at_ms: Some(now),
-            problem: None,
-        },
-    );
-    panel
-}
-
-/// The fixture panel with #31 open and read, as board 6 draws it: a check
-/// fails, two threads wait, and #29 merges first.
-pub fn fixture_open(thread: ThreadId, now: u64) -> PullRequestPanel {
-    use oneiric_protocol::git::{WireChangeKind, WireChangedFile, WireStaging};
-    use oneiric_protocol::pull_requests::{
-        WireIssueRef, WireLabel, WireMerging, WirePullRequestCommit, WirePullRequestStack,
-        WireReviewer, WireStackedPullRequest,
-    };
-    let minute = 60_000;
-    let mut panel = fixture(thread, now);
-    panel.open(31);
-    let check = |name: &str, state, run: u64| WireCheck {
-        name: name.into(),
-        group: Some("ci".into()),
-        state,
-        url: Some(format!("https://github.com/acme/web/actions/runs/{run}")),
-    };
-    let commit = |oid: &str, headline: &str, ago: u64| WirePullRequestCommit {
-        author: Some("octocat".into()),
-        at_ms: Some(now - ago * minute),
-        oid: oid.into(),
-        short_oid: oid.into(),
-        headline: headline.into(),
-    };
-    let commits = vec![
-        commit("c19e0a4", "Add Redis-backed rate limiter", 120),
-        commit("8d2b771", "Wire limiter into /api/export", 118),
-    ];
-    let review_thread = |path: &str, line, replies, body: &str| WireReviewThread {
-        path: path.into(),
-        line: Some(line),
-        resolved: false,
-        author: Some("ana-r".into()),
-        body: body.into(),
-        replies,
-    };
-    let file = |path: &str, kind, added, removed| WireChangedFile {
-        path: path.into(),
-        from: None,
-        kind,
-        added: Some(added),
-        removed: Some(removed),
-        staging: WireStaging::Unstaged,
-    };
-    let stacked = |number, title: &str| WireStackedPullRequest {
-        number,
-        title: title.into(),
-    };
-    let mut activity: Vec<WireActivity> =
-        commits.iter().cloned().map(WireActivity::Commit).collect();
-    activity.push(WireActivity::Review {
-        author: Some("ana-r".into()),
-        at_ms: Some(now - 12 * minute),
-        verdict: WireVerdict::Approved,
-        body: String::new(),
-        comments: 2,
-        threads: vec![
-            review_thread(
-                "src/server/routes/export.ts",
-                21,
-                2,
-                "Should the window come from config? Reports will want a different one.",
-            ),
-            review_thread(
-                "src/server/middleware/rateLimit.ts",
-                9,
-                0,
-                "Nit: name the prefix so reports can share it.",
-            ),
-        ],
-        url: "https://github.com/acme/web/pull/31#pullrequestreview-1".into(),
-    });
-    panel.set_view(
-        thread,
-        31,
-        WirePullRequestView {
-            pull_request: Some(WirePullRequestOverview {
-                repository: WireGithubRepository {
-                    owner: "acme".into(),
-                    name: "web".into(),
-                },
-                number: 31,
-                title: "Rate-limit /api/export".into(),
-                url: "https://github.com/acme/web/pull/31".into(),
-                state: WirePullRequestState::Open,
-                author: Some("octocat".into()),
-                created_at_ms: Some(now - 120 * minute),
-                additions: 137,
-                deletions: 2,
-                changed_files: 3,
-                commits: 2,
-                comments: 4,
-                base_branch: "eng-410-redis-client".into(),
-                head_branch: "eng-412-rate-limit".into(),
-                stack: Some(WirePullRequestStack {
-                    base: "main".into(),
-                    pull_requests: vec![
-                        stacked(29, "Add Redis client and health check"),
-                        stacked(31, "Rate-limit /api/export"),
-                        stacked(34, "Rate-limit /api/reports"),
-                    ],
-                }),
-                mergeable: Some(true),
-                merging: Some(WireMerging {
-                    head_oid: "8d2b771e0c0f4b1f9b3c1c0d5a7e6f4b2a190817".into(),
-                    blocked: Some(WireMergeBlock::StackedOn {
-                        number: 29,
-                        mergeable: true,
-                    }),
-                    methods: vec![
-                        WireMergeMethod::Squash,
-                        WireMergeMethod::Merge,
-                        WireMergeMethod::Rebase,
-                    ],
-                    when_ready: WireMergeWhenReady::Unavailable,
-                }),
-                unresolved_threads: 2,
-                unresolved_from: vec!["ana-r".into()],
-                review: Some(WireReviewDecision::Approved),
-                reviewers: vec![
-                    WireReviewer {
-                        name: "ana-r".into(),
-                        verdict: WireVerdict::Approved,
-                    },
-                    WireReviewer {
-                        name: "mo-k".into(),
-                        verdict: WireVerdict::Requested,
-                    },
-                ],
-                assignees: vec!["octocat".into()],
-                labels: vec![
-                    WireLabel {
-                        name: "backend".into(),
-                        color: "1d76db".into(),
-                    },
-                    WireLabel {
-                        name: "rate-limits".into(),
-                        color: "fbca04".into(),
-                    },
-                ],
-                milestone: Some("Q1 hardening".into()),
-                closing_issues: vec![WireIssueRef {
-                    number: 12,
-                    title: "Limit exports".into(),
-                    url: "https://github.com/acme/web/issues/12".into(),
-                }],
-                body: "## Summary\n\n- Redis-backed limiter, 10 requests per minute per org\n- 429 with `Retry-After` in seconds\n- Builds on the Redis client from #29\n\n## Testing\n\n`pnpm vitest rateLimit` · 6 passed".into(),
-                checks: Some(WireChecks::Failing),
-                check_runs: vec![
-                    check("lint", WireCheckState::Failed, 1),
-                    check("test", WireCheckState::Passed, 2),
-                    check("build", WireCheckState::Passed, 3),
-                    check("e2e", WireCheckState::Passed, 4),
-                ],
-                commit_log: commits,
-                files: vec![
-                    file(
-                        "src/server/middleware/rateLimit.ts",
-                        WireChangeKind::Added,
-                        96,
-                        0,
-                    ),
-                    file(
-                        "src/server/middleware/rateLimit.test.ts",
-                        WireChangeKind::Added,
-                        38,
-                        0,
-                    ),
-                    file(
-                        "src/server/routes/export.ts",
-                        WireChangeKind::Modified,
-                        3,
-                        2,
-                    ),
-                ],
-                activity,
-                earlier_activity: false,
-            }),
-            read_at_ms: Some(now),
-            problem: None,
-        },
-    );
-    panel
-}
-
-/// The fixture panel with `change` made to what was read of #31.
-fn fixture_with(
-    thread: ThreadId,
-    now: u64,
-    change: impl FnOnce(&mut WirePullRequestOverview),
-) -> PullRequestPanel {
-    let mut panel = fixture_open(thread, now);
-    if let Some((number, mut view)) = panel.view.clone()
-        && let Some(pull) = view.pull_request.as_mut()
-    {
-        change(pull);
-        panel.set_view(thread, number, view);
-    }
-    panel
-}
-
-/// The fixture panel with #31 open and ready to merge: approved, checks
-/// green, threads resolved, a comment being written.
-pub fn fixture_ready(thread: ThreadId, now: u64) -> PullRequestPanel {
-    let mut panel = fixture_with(thread, now, |pull| {
-        pull.checks = Some(WireChecks::Passing);
-        for check in &mut pull.check_runs {
-            check.state = WireCheckState::Passed;
-        }
-        pull.base_branch = "main".into();
-        pull.stack = None;
-        pull.unresolved_threads = 0;
-        pull.unresolved_from.clear();
-        pull.body = "Redis-backed limiter, 10 requests per minute per org.".into();
-        if let Some(merging) = &mut pull.merging {
-            merging.blocked = None;
-            merging.when_ready = WireMergeWhenReady::Off;
-        }
-        for item in &mut pull.activity {
-            if let WireActivity::Review { threads, .. } = item {
-                for thread in threads {
-                    thread.resolved = true;
-                }
-            }
-        }
-    });
-    panel.toggle_checks();
-    panel
-        .acts
-        .drafts
-        .insert((thread, 31), "Merging this before the reports one.".into());
-    panel
-}
-
-/// The fixture panel with #31 open, merged: no checks, a short
-/// description, its activity in view, for the gallery.
-pub fn fixture_merged(thread: ThreadId, now: u64) -> PullRequestPanel {
-    let minute = 60_000;
-    fixture_with(thread, now, |pull| {
-        pull.state = WirePullRequestState::Merged;
-        pull.mergeable = None;
-        pull.merging = None;
-        pull.stack = None;
-        pull.unresolved_threads = 0;
-        pull.unresolved_from.clear();
-        pull.labels.clear();
-        pull.milestone = None;
-        pull.body = "Redis-backed limiter, 10 requests per minute per org.".into();
-        pull.checks = None;
-        pull.check_runs.clear();
-        pull.review = None;
-        pull.activity.extend([
-            WireActivity::Comment {
-                author: Some("mo-k".into()),
-                at_ms: Some(now - 8 * minute),
-                body: "Thanks, **merging** once CI is green.".into(),
-                url: "https://github.com/acme/web/pull/31#issuecomment-2".into(),
-            },
-            WireActivity::Merged {
-                actor: Some("mo-k".into()),
-                at_ms: Some(now - 5 * minute),
-                into: "eng-410-redis-client".into(),
-            },
-        ]);
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use super::fixtures::*;
     use super::*;
 
     const NOW: u64 = 1_800_000_000_000;
@@ -2033,12 +1929,42 @@ mod tests {
         );
     }
 
+    fn followed(panel: &PullRequestPanel) -> (Option<ThreadId>, Option<u64>) {
+        let followed = panel.follow();
+        (followed.thread_id, followed.number)
+    }
+
+    /// Its diffs are asked for only while they show.
+    #[test]
+    fn the_diffs_are_followed_only_in_the_changes_tab() {
+        let mut panel = fixture_open(THREAD, NOW);
+        assert!(!panel.follow().changes);
+        panel.select_tab(PullRequestTab::Changes);
+        assert!(panel.follow().changes);
+        panel.back();
+        assert!(!panel.follow().changes);
+    }
+
+    /// The comment box and the merge bar belong to the conversation.
+    #[test]
+    fn the_foot_goes_with_the_tab() {
+        let mut panel = fixture_open(THREAD, NOW);
+        assert!(panel.merge_bar().is_some() && panel.comment_bar().is_some());
+        assert!(panel.review_bar().is_none());
+        panel.select_tab(PullRequestTab::Commits);
+        assert!(panel.merge_bar().is_none() && panel.comment_bar().is_none());
+        assert!(panel.review_bar().is_none());
+        panel.select_tab(PullRequestTab::Changes);
+        assert!(panel.merge_bar().is_none() && panel.comment_bar().is_none());
+        assert!(panel.review_bar().is_some());
+    }
+
     #[test]
     fn opening_one_follows_it_and_another_thread_closes_it() {
         let mut panel = fixture(THREAD, NOW);
-        assert_eq!(panel.follow(), (Some(THREAD), None));
+        assert_eq!(followed(&panel), (Some(THREAD), None));
         panel.open(31);
-        assert_eq!(panel.follow(), (Some(THREAD), Some(31)));
+        assert_eq!(followed(&panel), (Some(THREAD), Some(31)));
         assert_eq!(
             panel.open_title().as_deref(),
             Some("Rate-limit /api/export")
@@ -2054,16 +1980,16 @@ mod tests {
         panel.select_tab(PullRequestTab::Commits);
         // The next one in its stack opens on its conversation.
         panel.open(29);
-        assert_eq!(panel.follow(), (Some(THREAD), Some(29)));
+        assert_eq!(followed(&panel), (Some(THREAD), Some(29)));
         assert_eq!(panel.tab(), PullRequestTab::Conversation);
         assert_eq!(panel.open_title().as_deref(), Some("#29"));
         panel.back();
-        assert_eq!(panel.follow(), (Some(THREAD), None));
+        assert_eq!(followed(&panel), (Some(THREAD), None));
         panel.open(31);
         panel.show(Some(ThreadId::new(2)));
-        assert_eq!(panel.follow(), (Some(ThreadId::new(2)), None));
+        assert_eq!(followed(&panel), (Some(ThreadId::new(2)), None));
         panel.show(None);
-        assert_eq!(panel.follow(), (None, None));
+        assert_eq!(followed(&panel), (None, None));
     }
 
     fn header(panel: &PullRequestPanel) -> OverviewHeader {
@@ -2127,7 +2053,7 @@ mod tests {
         let sections: Vec<(&str, bool)> = items
             .iter()
             .filter_map(|item| match item {
-                OverviewItem::Section { title, line } => Some((*title, *line)),
+                OverviewItem::Section { title, line, .. } => Some((*title, *line)),
                 _ => None,
             })
             .collect();
@@ -2144,7 +2070,7 @@ mod tests {
             items
                 .iter()
                 .find_map(|item| match item {
-                    OverviewItem::Detail { label, values } if *label == wanted => {
+                    OverviewItem::Detail { label, values, .. } if *label == wanted => {
                         Some(values.clone())
                     }
                     _ => None,
@@ -2195,18 +2121,88 @@ mod tests {
             ]
         );
         assert_eq!(activity[0].commits.len(), 2);
-        let threads: Vec<(&str, &str)> = activity[1]
-            .threads
+    }
+
+    fn cards(panel: &PullRequestPanel) -> Vec<ThreadCard> {
+        panel
+            .overview(NOW)
+            .into_iter()
+            .filter_map(|item| match item {
+                OverviewItem::Thread(card) => Some(card),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Each thread shows the lines it is about and all that was said;
+    /// resolved, it folds to a line until it is opened.
+    #[test]
+    fn a_reviews_threads_follow_it() {
+        let mut panel = fixture_open(THREAD, NOW);
+        let threads = cards(&panel);
+        let places: Vec<&str> = threads.iter().map(|card| card.place.as_str()).collect();
+        assert_eq!(places, ["export.ts:21", "rateLimit.ts:9"]);
+        assert_eq!(threads[0].excerpt.last().unwrap().number, Some(21));
+        let said: Vec<(&str, Option<&str>)> = threads[0]
+            .comments
             .iter()
-            .map(|thread| (thread.place.as_str(), thread.note.as_str()))
+            .map(|comment| (comment.author.as_str(), comment.age.as_deref()))
             .collect();
+        assert_eq!(said, [("ana-r", Some("12m")), ("you", Some("4m"))]);
+        assert!(threads[0].open && threads[0].in_changes && threads[0].reply.is_none());
+        panel.edit(EditTarget::Reply("PRRT_1".into()));
+        assert!(cards(&panel)[0].reply.is_some());
+
+        let mut panel = fixture_ready(THREAD, NOW);
+        let card = cards(&panel).remove(0);
+        assert_eq!(card.resolved.as_deref(), Some("Resolved by you"));
+        assert!(!card.open);
+        panel.toggle_resolved("PRRT_1");
+        assert!(cards(&panel)[0].open);
         assert_eq!(
-            threads,
+            panel.resolve("PRRT_1", false).unwrap().action,
+            WirePullRequestAction::Resolve {
+                thread: "PRRT_1".into(),
+                resolved: false
+            }
+        );
+    }
+
+    /// What the user may not change has no button; a merged one's reviewers
+    /// and issues are settled.
+    #[test]
+    fn the_details_are_editable_by_those_who_may() {
+        let editable = |panel: &PullRequestPanel| -> Vec<&'static str> {
+            panel
+                .overview(NOW)
+                .into_iter()
+                .filter_map(|item| match item {
+                    OverviewItem::Detail { label, edit, .. } => edit.map(|_| label),
+                    OverviewItem::Section { title, edit, .. } => edit.map(|_| title),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            editable(&fixture_open(THREAD, NOW)),
             [
-                ("export.ts:21", "2 replies · unresolved"),
-                ("rateLimit.ts:9", "no replies · unresolved")
+                "Reviewers",
+                "Assignees",
+                "Labels",
+                "Milestone",
+                "Issue",
+                "Description"
             ]
         );
+        assert_eq!(
+            editable(&fixture_merged(THREAD, NOW)),
+            ["Assignees", "Labels", "Milestone", "Description"]
+        );
+        let reader = fixture_with(THREAD, NOW, |pull| {
+            pull.can_edit = false;
+            pull.can_triage = false;
+        });
+        assert!(editable(&reader).is_empty());
     }
 
     #[test]
@@ -2238,7 +2234,7 @@ mod tests {
             pull.unresolved_threads = 0;
             pull.review = Some(WireReviewDecision::ReviewRequired);
             pull.mergeable = Some(false);
-            pull.merging.as_mut().unwrap().blocked = Some(WireMergeBlock::Conflicts);
+            pull.merging.blocked = Some(WireMergeBlock::Conflicts);
         });
         assert_eq!(
             merge_lines(&running),
@@ -2251,8 +2247,8 @@ mod tests {
     }
 
     #[test]
-    fn the_other_tabs_list_its_commits_and_its_files() {
-        let mut panel = fixture_with(THREAD, NOW, |pull| pull.changed_files = 5);
+    fn the_commits_tab_lists_its_commits() {
+        let mut panel = fixture_open(THREAD, NOW);
         panel.select_tab(PullRequestTab::Commits);
         let commits: Vec<String> = panel
             .overview(NOW)
@@ -2265,20 +2261,6 @@ mod tests {
             })
             .collect();
         assert_eq!(commits, ["c19e0a4 you", "8d2b771 you"]);
-        panel.select_tab(PullRequestTab::Changes);
-        let items = panel.overview(NOW);
-        let files: Vec<&str> = items
-            .iter()
-            .filter_map(|item| match item {
-                OverviewItem::File(_, file) => Some(file.name.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(files, ["rateLimit.ts", "rateLimit.test.ts", "export.ts"]);
-        assert_eq!(
-            items.last(),
-            Some(&OverviewItem::Note("2 more on GitHub.".into()))
-        );
     }
 
     #[test]
@@ -2307,11 +2289,15 @@ mod tests {
         assert!(panel.comment("Hi").is_none());
 
         // Done, it waits for the read that shows it merged.
-        panel.acted((THREAD, 31), CommandOutcome::Accepted);
+        panel.acted((THREAD, 31), request.id, CommandOutcome::Accepted);
         assert_eq!(panel.merge_bar().unwrap().label, "Merging…");
         let merged = fixture_merged(THREAD, NOW).view.unwrap().1;
         panel.set_view(THREAD, 31, merged);
-        assert_eq!(panel.merge_bar(), None);
+        // Merged, the bar stays and does nothing.
+        let bar = panel.merge_bar().unwrap();
+        assert_eq!(bar.blocked.as_deref(), Some("It is merged"));
+        assert_eq!(bar.when_ready_locked, Some("It is merged"));
+        assert!(panel.merge(false).is_none());
         assert!(panel.comment_bar().unwrap().free);
         assert!(!panel.comment_bar().unwrap().can_close);
     }
@@ -2328,7 +2314,7 @@ mod tests {
         assert!(panel.merge(true).is_some());
 
         let mut conflicts = fixture_with(THREAD, NOW, |pull| {
-            pull.merging.as_mut().unwrap().blocked = Some(WireMergeBlock::StackedOn {
+            pull.merging.blocked = Some(WireMergeBlock::StackedOn {
                 number: 29,
                 mergeable: false,
             });
@@ -2340,9 +2326,10 @@ mod tests {
     #[test]
     fn a_refused_merge_says_why_until_the_next_try() {
         let mut panel = fixture_ready(THREAD, NOW);
-        panel.merge(false).unwrap();
+        let request = panel.merge(false).unwrap();
         panel.acted(
             (THREAD, 31),
+            request.id,
             CommandOutcome::Failed("Head branch was modified".into()),
         );
         assert_eq!(panel.action_problem(), Some("Head branch was modified"));
@@ -2383,17 +2370,17 @@ mod tests {
         );
         assert_eq!(request.repository.name, "web");
         assert_eq!(panel.comment_bar().unwrap().label, "Commenting…");
-        panel.acted(key, CommandOutcome::Failed("offline".into()));
+        panel.acted(key, request.id, CommandOutcome::Failed("offline".into()));
         assert_eq!(panel.follow_box(" Looks good "), None, "it stays");
 
-        panel.comment("Looks good").unwrap();
-        panel.acted(key, CommandOutcome::Accepted);
+        let sent = panel.comment("Looks good").unwrap().id;
+        panel.acted(key, sent, CommandOutcome::Accepted);
         assert_eq!(panel.follow_box("Looks good").as_deref(), Some(""));
 
         // What was typed since is not what was sent.
         panel.set_view(THREAD, 31, fixture_open(THREAD, NOW).view.unwrap().1);
-        panel.comment("Looks good").unwrap();
-        panel.acted(key, CommandOutcome::Accepted);
+        let sent = panel.comment("Looks good").unwrap().id;
+        panel.acted(key, sent, CommandOutcome::Accepted);
         assert_eq!(panel.follow_box("Looks good, but"), None);
     }
 
@@ -2417,19 +2404,19 @@ mod tests {
         // Answered after the box moved on.
         let mut panel = fixture_open(THREAD, NOW);
         panel.follow_box("");
-        panel.comment("Looks good").unwrap();
+        let sent = panel.comment("Looks good").unwrap().id;
         panel.show(elsewhere);
         panel.follow_box("Looks good");
-        panel.acted(key, CommandOutcome::Accepted);
+        panel.acted(key, sent, CommandOutcome::Accepted);
         back(&mut panel);
         assert_eq!(panel.follow_box("").as_deref(), Some(""));
 
         // Answered while another panel hid the box, still holding it.
         let mut panel = fixture_open(THREAD, NOW);
         panel.follow_box("");
-        panel.comment("Looks good").unwrap();
+        let sent = panel.comment("Looks good").unwrap().id;
         panel.show(elsewhere);
-        panel.acted(key, CommandOutcome::Accepted);
+        panel.acted(key, sent, CommandOutcome::Accepted);
         assert_eq!(panel.follow_box("Looks good").as_deref(), Some(""));
         back(&mut panel);
         assert_eq!(panel.follow_box("").as_deref(), Some(""));
@@ -2489,18 +2476,12 @@ mod tests {
     fn events_and_empty_reviews_read_plainly() {
         let panel = fixture_with(THREAD, NOW, |pull| {
             pull.state = WirePullRequestState::Merged;
-            pull.merging = None;
+            pull.merging.blocked = Some(WireMergeBlock::Merged);
             pull.mergeable = None;
             pull.checks = None;
             pull.check_runs.clear();
             pull.body = " ".into();
             pull.earlier_activity = true;
-            for item in &mut pull.activity {
-                if let WireActivity::Review { threads, .. } = item {
-                    threads.truncate(1);
-                    threads[0].resolved = true;
-                }
-            }
             pull.activity.remove(0);
             pull.activity.extend([
                 WireActivity::ReviewRequested {
@@ -2542,7 +2523,6 @@ mod tests {
                 "you merged it into main",
             ]
         );
-        assert_eq!(rows[1].resolved.as_deref(), Some("1 thread resolved"));
-        assert!(rows[1].threads.is_empty() && rows[1].body.is_none());
+        assert!(rows[1].body.is_none());
     }
 }

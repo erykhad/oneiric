@@ -123,11 +123,22 @@ pub struct WirePullRequestOverview {
     /// works it out, and once it is merged or closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mergeable: Option<bool>,
-    /// How it may be merged; left out once it is merged or closed.
+    pub merging: WireMerging,
+    /// The user may change its description and what it closes.
+    pub can_edit: bool,
+    /// The user may change its people, labels and milestone.
+    pub can_triage: bool,
+    /// It is the user's own, which GitHub lets nobody approve themselves.
+    pub own: bool,
+    /// How many comments the user's review holds, while one is started and
+    /// not submitted; only they see it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub merging: Option<WireMerging>,
-    /// How many of its review threads are not resolved, and the logins
-    /// that started them, each once.
+    pub pending_review: Option<u32>,
+    /// Its review threads: the first hundred, the user's own unsubmitted
+    /// ones too.
+    pub threads: Vec<WireReviewThread>,
+    /// How many of those others see are not resolved, and the logins that
+    /// started them, each once.
     pub unresolved_threads: u32,
     pub unresolved_from: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -150,6 +161,9 @@ pub struct WirePullRequestOverview {
     pub commit_log: Vec<WirePullRequestCommit>,
     /// The files it changes against its base: the first hundred.
     pub files: Vec<WireChangedFile>,
+    /// Those of them the user has marked as viewed since they last
+    /// changed.
+    pub viewed: Vec<String>,
     /// Its timeline, oldest first: the newest hundred items.
     pub activity: Vec<WireActivity>,
     /// Older timeline items were left out (GitHub's page shows them).
@@ -171,7 +185,7 @@ pub struct WireStackedPullRequest {
     pub title: String,
 }
 
-/// How an open pull request may be merged.
+/// How a pull request may be merged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireMerging {
     /// Its newest commit: what a merge names, so one pushed since the
@@ -206,6 +220,10 @@ pub enum WireMergeBlock {
     Requirements,
     /// GitHub has not worked it out yet; the daemon asks again soon.
     Checking,
+    /// It is merged already.
+    Merged,
+    /// It is closed.
+    Closed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -235,9 +253,13 @@ pub enum WireMergeWhenReady {
 pub enum WirePullRequestAction {
     /// Comment `body`, in GitHub's Markdown, on its conversation. A blank
     /// one is refused.
-    Comment { body: String },
+    Comment {
+        body: String,
+    },
     /// Close it without merging, then comment `body` unless it is blank.
-    Close { body: String },
+    Close {
+        body: String,
+    },
     /// Merge it now; refused if `head_oid` (its `merging`'s) is no longer
     /// its newest commit.
     Merge {
@@ -251,6 +273,202 @@ pub enum WirePullRequestAction {
     },
     /// Do not have GitHub merge it by itself after all.
     CancelMergeWhenReady,
+    /// Make `body` its description; refused if that is no longer `was`,
+    /// the one the client showed.
+    Describe {
+        body: String,
+        was: String,
+    },
+    /// Add `add` to a detail and take `remove` out, each an option's `id`
+    /// (`pull_request_options`). A milestone is one or none.
+    SetDetails {
+        field: WireDetailField,
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+    /// Answer review thread `thread`. A blank one is refused.
+    Reply {
+        thread: String,
+        body: String,
+    },
+    /// Resolve review thread `thread`, or open it again.
+    Resolve {
+        thread: String,
+        resolved: bool,
+    },
+    /// Comment on lines of its diff (`pull_request_changes`, as of
+    /// `head_oid`): at once, or, with `in_review`, as part of the user's
+    /// review, started if there is none. At once is refused while one is.
+    CommentOnLines {
+        lines: WireLineRange,
+        body: String,
+        head_oid: String,
+        in_review: bool,
+    },
+    /// Start a review with nothing in it yet.
+    StartReview {
+        head_oid: String,
+    },
+    /// Submit the user's review, or, with none started, one that says only
+    /// this.
+    SubmitReview {
+        event: WireReviewEvent,
+        body: String,
+        head_oid: String,
+    },
+    /// Throw the user's unsubmitted review away, its comments too.
+    DiscardReview,
+    /// Change a comment of the user's in a review thread.
+    EditReviewComment {
+        comment: String,
+        body: String,
+    },
+    DeleteReviewComment {
+        comment: String,
+    },
+    /// Mark a file it changes as viewed, or not.
+    MarkViewed {
+        path: String,
+        viewed: bool,
+    },
+}
+
+/// A detail that is picked from a list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireDetailField {
+    Reviewers,
+    Assignees,
+    Labels,
+    Milestone,
+    /// The issues it closes when it merges, by closing keywords in its
+    /// description.
+    Issues,
+}
+
+/// What a detail of a pull request can be set to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireDetailOptions {
+    /// Those set now first.
+    pub options: Vec<WireDetailOption>,
+    /// The repository has more than are listed.
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireDetailOption {
+    /// What `set_details` names.
+    pub id: String,
+    /// A login, a team's or label's name, a title.
+    pub name: String,
+    /// A person's name, a label's description, an issue's number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// A label's colour: six hex digits, no `#`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// It is set now.
+    pub chosen: bool,
+}
+
+/// What a review says of the pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireReviewEvent {
+    Approve,
+    RequestChanges,
+    Comment,
+}
+
+/// Lines of a pull request's diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireLineRange {
+    pub path: String,
+    /// The last line.
+    pub end: WireLineSpot,
+    /// The first, when there are several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<WireLineSpot>,
+}
+
+/// A line by its number on one side of the diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireLineSpot {
+    pub side: WireDiffSide,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireDiffSide {
+    /// Before the change: a deleted line.
+    Old,
+    /// After it.
+    New,
+}
+
+/// What a pull request changes, line by line, to a client that asks for it
+/// (`watch_pull_requests` with `changes`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WirePullRequestChanges {
+    /// The commit it is as of, which a comment on its lines names.
+    pub head_oid: String,
+    /// The first three hundred.
+    pub files: Vec<WireFileDiff>,
+    /// It may change more files than are listed.
+    pub more: bool,
+    /// The last read failed, and why, for people; the rest is as read
+    /// before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireFileDiff {
+    pub file: WireChangedFile,
+    pub hunks: Vec<WireDiffHunk>,
+    /// Why there are no hunks, when lines changed or may have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<WireNoDiff>,
+}
+
+/// Why a file's diff is not there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireNoDiff {
+    /// It is binary, or empty.
+    NoLines,
+    /// It is too large; GitHub's page may show it.
+    TooLarge,
+}
+
+/// A run of changed lines and the lines around them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireDiffHunk {
+    /// What git says the lines are in ("fn main() {"); empty when it says
+    /// nothing.
+    pub context: String,
+    pub lines: Vec<WireDiffLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireDiffLine {
+    pub kind: WireLineKind,
+    /// Its number before the change; left out for one added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old: Option<u32>,
+    /// Its number after the change; left out for one deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new: Option<u32>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireLineKind {
+    Context,
+    Added,
+    Deleted,
 }
 
 /// A commit of a pull request.
@@ -266,20 +484,47 @@ pub struct WirePullRequestCommit {
     pub headline: String,
 }
 
-/// A thread a review started on a line of a file.
+/// A thread a review started on lines of a file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireReviewThread {
+    /// What replying to it and resolving it name.
+    pub id: String,
     pub path: String,
-    /// Its line in the file now; left out once the line is gone.
+    /// The last line it is on, in the file now; left out once that line is
+    /// gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub line: Option<u64>,
+    pub line: Option<u32>,
+    /// The first, when it is on several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    pub side: WireDiffSide,
     pub resolved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+    pub can_reply: bool,
+    /// The user may resolve it, or open it again.
+    pub can_resolve: bool,
+    /// The lines it was started on, and some before them.
+    pub excerpt: Vec<WireDiffLine>,
+    /// Oldest first: the first thirty.
+    pub comments: Vec<WireThreadComment>,
+    /// How many comments were left out.
+    pub more_comments: u32,
+}
+
+/// A comment in a review thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireThreadComment {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
-    /// Its first comment, in GitHub's Markdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<u64>,
+    /// In GitHub's Markdown.
     pub body: String,
-    /// How many comments follow the first.
-    pub replies: u32,
+    /// It is part of the user's review not yet submitted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -364,9 +609,9 @@ pub enum WireActivity {
         body: String,
         /// How many inline comments it has.
         comments: u32,
-        /// The threads it started.
+        /// The threads it started, by their ids.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        threads: Vec<WireReviewThread>,
+        threads: Vec<String>,
         url: String,
     },
     Commit(WirePullRequestCommit),

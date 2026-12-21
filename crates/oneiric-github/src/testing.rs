@@ -18,7 +18,8 @@ use crate::run::{Gh, Ran, RunError, Running};
 /// It answers `--version`, `auth status --json hosts` (signed in as its
 /// login, or with no account), `api graphql` (each branch's pull request
 /// from those it was given, in GitHub's own JSON, read from the query's
-/// variables as GitHub would) and `pr` (which it keeps, doing nothing).
+/// variables as GitHub would) and a pull request's files. `pr` and
+/// mutations it keeps, doing nothing.
 #[derive(Debug, Clone)]
 pub struct FakeGh {
     state: Arc<Mutex<State>>,
@@ -41,7 +42,13 @@ struct State {
     /// How many panel and overview queries it got, of `queries`.
     panel_queries: usize,
     overview_queries: usize,
-    /// Every `pr` call, with what came on its standard input.
+    /// What a pull request's options query answers, and the page of its
+    /// files.
+    options: Option<String>,
+    files: Option<String>,
+    /// How many times its files were read.
+    file_reads: usize,
+    /// Every `pr` call and mutation, with what came on its standard input.
     actions: Vec<(Vec<String>, String)>,
     /// What a failing `api graphql` or `pr` prints on stderr.
     failing: Option<String>,
@@ -67,6 +74,9 @@ impl FakeGh {
                 panel_branches: Vec::new(),
                 panel_queries: 0,
                 overview_queries: 0,
+                options: None,
+                files: None,
+                file_reads: 0,
                 actions: Vec::new(),
                 failing: None,
             })),
@@ -137,7 +147,24 @@ impl FakeGh {
         self.lock().panel_branches.clone()
     }
 
-    /// Every `gh pr` call it got, with what came on its standard input.
+    /// From now on, every pull request's options query answers `json`.
+    pub fn set_options_answer(&self, json: &str) {
+        self.lock().options = Some(json.to_owned());
+    }
+
+    /// From now on, every pull request's files are `json`, as the REST API
+    /// lists them; until then it has none.
+    pub fn set_files_answer(&self, json: &str) {
+        self.lock().files = Some(json.to_owned());
+    }
+
+    /// How many times a pull request's files were read.
+    pub fn file_reads(&self) -> usize {
+        self.lock().file_reads
+    }
+
+    /// Every `gh pr` call and mutation it got, with what came on its
+    /// standard input.
     pub fn actions(&self) -> Vec<(Vec<String>, String)> {
         self.lock().actions.clone()
     }
@@ -185,11 +212,21 @@ impl FakeGh {
                     state.login.is_some(),
                 )
             }
-            Some("pr") => {
+            // A `gh pr` command, or a mutation: its text is on the input.
+            _ if args.first().is_some_and(|arg| arg == "pr")
+                || args.iter().any(|arg| arg == "--input") =>
+            {
                 state.actions.push((args.to_vec(), input.to_owned()));
                 match &state.failing {
                     Some(stderr) => ran("", stderr, false),
                     None => ran("", "", true),
+                }
+            }
+            Some("api") if args.get(1).is_some_and(|arg| arg.starts_with("repos/")) => {
+                state.file_reads += 1;
+                match &state.failing {
+                    Some(stderr) => ran("", stderr, false),
+                    None => ran(state.files.as_deref().unwrap_or("[]"), "", true),
                 }
             }
             Some("api") => {
@@ -219,6 +256,13 @@ impl FakeGh {
                         });
                         return ran(&answer, "", true);
                     }
+                    if fields.contains_key("pull") {
+                        let answer = state.options.as_deref().unwrap_or(NOTHING_OFFERED);
+                        return ran(answer, "", true);
+                    }
+                    if fields.contains_key("target") {
+                        return ran(NOTHING_OFFERED, "", true);
+                    }
                     if let Some(number) = fields.get("number").and_then(|n| n.parse().ok()) {
                         state.overview_queries += 1;
                         return match state.overviews.get(&(owner, name, number)) {
@@ -239,6 +283,10 @@ impl FakeGh {
         }
     }
 }
+
+/// A pull request with nothing set, no review started and nothing offered.
+const NOTHING_OFFERED: &str =
+    r#"{"data":{"repository":{"pullRequest":{"id":"PR_1","body":"","pending":{"nodes":[]}}}}}"#;
 
 fn ran(stdout: &str, stderr: &str, success: bool) -> Ran {
     Ran {

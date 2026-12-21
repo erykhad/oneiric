@@ -50,7 +50,7 @@ use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
 use super::cards::PendingAsk;
 use super::changes::{ChangesModel, ChangesRequest};
 use super::commits;
-use super::pull_request_panel::PullRequestPanel;
+use super::pull_request_panel::{Followed, PullRequestPanel};
 use super::subagents::SubagentsModel;
 use super::transcript::{Actions, Row as TranscriptRow, TranscriptModel};
 use super::usage::UsageMeter;
@@ -483,7 +483,10 @@ pub struct WorkspaceModel {
     pull_request_panel: PullRequestPanel,
     /// The thread and pull request the daemon was last asked to follow
     /// for the panel.
-    pull_requests_followed: (Option<ThreadId>, Option<u64>),
+    pull_requests_followed: Followed,
+    /// Counts what may have changed in the panel, so its rows are laid out
+    /// only then.
+    pull_request_revision: u64,
 }
 
 impl Default for WorkspaceModel {
@@ -523,7 +526,8 @@ impl Default for WorkspaceModel {
             commit_box: CommitBoxState::default(),
             subagent_followed: None,
             pull_request_panel: PullRequestPanel::default(),
-            pull_requests_followed: (None, None),
+            pull_requests_followed: Followed::default(),
+            pull_request_revision: 0,
         }
     }
 }
@@ -576,7 +580,7 @@ impl WorkspaceModel {
         self.transcript.show(selected);
         self.subagents.show(selected);
         self.changes.show(selected);
-        self.pull_request_panel.show(selected);
+        self.pull_request_panel_mut().show(selected);
         Some(selected)
     }
 
@@ -639,20 +643,33 @@ impl WorkspaceModel {
         &self.pull_request_panel
     }
 
+    /// The same, to change what it shows: it is laid out again.
     pub fn pull_request_panel_mut(&mut self) -> &mut PullRequestPanel {
+        self.pull_request_revision += 1;
         &mut self.pull_request_panel
     }
 
+    /// The same, to keep its text fields in step or ask it something once,
+    /// which changes nothing it shows.
+    pub fn pull_request_boxes(&mut self) -> &mut PullRequestPanel {
+        &mut self.pull_request_panel
+    }
+
+    /// Changes whenever what the panel shows may have.
+    pub fn pull_request_revision(&self) -> u64 {
+        self.pull_request_revision
+    }
+
     /// What the daemon should follow for the Pull requests panel, if that
-    /// changed since it was last asked: the selected thread and the pull
-    /// request open while the panel shows, nothing while it does not (so
+    /// changed since it was last asked: the selected thread, the pull
+    /// request open and whether its diffs show, while the panel shows, nothing while it does not (so
     /// GitHub is asked nothing for a panel nobody sees). `None` when
     /// nothing changed.
-    pub fn follow_pull_requests(&mut self) -> Option<(Option<ThreadId>, Option<u64>)> {
+    pub fn follow_pull_requests(&mut self) -> Option<Followed> {
         let wanted = if self.shows_panel(RightPanel::PullRequests) {
             self.pull_request_panel.follow()
         } else {
-            (None, None)
+            Followed::default()
         };
         if wanted == self.pull_requests_followed {
             return None;
@@ -1673,7 +1690,7 @@ impl WorkspaceModel {
             } => Some(login.clone()),
             _ => None,
         };
-        self.pull_request_panel.set_login(login);
+        self.pull_request_panel_mut().set_login(login);
         self.pull_requests = github
             .pull_requests
             .iter()
@@ -3969,12 +3986,17 @@ mod tests {
         model.pull_request_panel_mut().show(Some(thread));
         assert_eq!(model.follow_pull_requests(), None, "the review shows");
         model.toggle_panel(RightPanel::PullRequests);
-        assert_eq!(model.follow_pull_requests(), Some((Some(thread), None)));
+        let followed = |number| Followed {
+            thread_id: Some(thread),
+            number,
+            changes: false,
+        };
+        assert_eq!(model.follow_pull_requests(), Some(followed(None)));
         assert_eq!(model.follow_pull_requests(), None, "asked already");
         model.pull_request_panel_mut().open(31);
-        assert_eq!(model.follow_pull_requests(), Some((Some(thread), Some(31))));
+        assert_eq!(model.follow_pull_requests(), Some(followed(Some(31))));
         model.toggle_panel(RightPanel::PullRequests);
-        assert_eq!(model.follow_pull_requests(), Some((None, None)));
+        assert_eq!(model.follow_pull_requests(), Some(Followed::default()));
     }
 
     /// The right pane starts on Changes and keeps the tab picked.

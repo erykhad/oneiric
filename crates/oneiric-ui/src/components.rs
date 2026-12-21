@@ -1860,7 +1860,7 @@ pub struct SplitButton {
     disabled: bool,
     fill: Option<Tone>,
     on_click: Option<ClickHandler>,
-    menu: AnyElement,
+    menu: Option<AnyElement>,
 }
 
 /// A [`SplitButton`]'s height inside its outline, and its end's width:
@@ -1876,6 +1876,14 @@ impl SplitButton {
     /// A button labelled with `tag`'s label, whose end is `menu`.
     pub fn new(tag: Tag, menu: impl IntoElement) -> Self {
         Self {
+            menu: Some(menu.into_any_element()),
+            ..Self::alone(tag)
+        }
+    }
+
+    /// The same with no other steps, so no end.
+    pub fn alone(tag: Tag) -> Self {
+        Self {
             tag,
             icon: None,
             counts: Vec::new(),
@@ -1883,7 +1891,7 @@ impl SplitButton {
             disabled: false,
             fill: None,
             on_click: None,
-            menu: menu.into_any_element(),
+            menu: None,
         }
     }
 
@@ -1954,6 +1962,9 @@ impl RenderOnce for SplitButton {
             .items_center()
             .gap_1()
             .rounded_l(Radius::Control.px())
+            .when(self.menu.is_none(), |start| {
+                start.rounded_r(Radius::Control.px())
+            })
             .when(disabled && fill.is_none(), |start| {
                 start.text_color(colors.color(Color::Disabled))
             })
@@ -1991,7 +2002,7 @@ impl RenderOnce for SplitButton {
             })
             .typography(TextSize::Meta, cx)
             .child(start)
-            .child(self.menu)
+            .children(self.menu)
     }
 }
 
