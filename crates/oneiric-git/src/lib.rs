@@ -26,6 +26,7 @@ use oneiric_process::{ResolveError, Spawn};
 mod actions;
 mod commits;
 mod push_target;
+mod review;
 mod snapshots;
 mod start;
 mod status;
@@ -33,6 +34,7 @@ mod status;
 pub use actions::{Commit, Pushed};
 pub use commits::{Author, BranchCommit, BranchCommits, MAX_HISTORY};
 pub use push_target::PushTarget;
+pub use review::{ReviewError, ReviewOf, ReviewRange};
 pub use snapshots::{FileChanges, MAX_BRANCHES, MAX_COMMITS, Sources, TurnPoint, turn_ref};
 pub use start::{BranchRef, Checkout, ORIGIN};
 pub use status::{
