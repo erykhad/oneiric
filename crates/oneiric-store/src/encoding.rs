@@ -14,8 +14,9 @@
 //! restores the snapshot instead of migrating down).
 
 use oneiric_core::{
-    AlwaysAllow, ApprovalRequest, Effect, Event, PermissionMode, ProjectId, ProjectRoot, ThreadId,
-    Timestamp, TurnOutcome, TurnUsage, WorkingFolder,
+    AlwaysAllow, ApprovalRequest, Effect, Event, PermissionMode, ProjectId, ProjectRoot,
+    SetupFailure, ThreadId, Timestamp, TurnOutcome, TurnPoint, TurnUsage, WorkingFolder,
+    WorktreeStart,
 };
 use serde::{Deserialize, Serialize};
 
@@ -193,11 +194,29 @@ enum Stored {
         thread_id: u64,
         branch: String,
         /// What it starts from; absent: the current commit (and in every
-        /// row written before schema 16).
+        /// row written before schema 18).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start: Option<StoredStart>,
+        /// Schema 17: the setup script to run once it is made.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setup_script: Option<String>,
     },
-    /// Schema 16.
+    /// Schema 17.
+    WorktreeCopyStarted {
+        thread_id: u64,
+        path: String,
+    },
+    /// Schema 17.
+    WorktreeRetried {
+        thread_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setup_script: Option<String>,
+    },
+    /// Schema 17.
+    WorktreeSetupSkipped {
+        thread_id: u64,
+    },
+    /// Schema 18.
     FirstMessageSeeded {
         thread_id: u64,
         text: String,
@@ -209,6 +228,18 @@ enum Stored {
     WorktreeFailed {
         thread_id: u64,
         message: String,
+    },
+    /// Schema 17.
+    WorktreeSetupStarted {
+        thread_id: u64,
+        path: String,
+        script: String,
+    },
+    /// Schema 17.
+    WorktreeSetupEnded {
+        thread_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<StoredSetupFailure>,
     },
     /// Schema 15.
     GitActionStarted {
@@ -242,6 +273,21 @@ enum Stored {
         /// Milliseconds since the Unix epoch.
         ended_at: u64,
     },
+}
+
+/// The step a retried `create_worktree` starts at (schema 17).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+enum StoredWorktreeStart {
+    Copy { path: String },
+    Script { path: String },
+}
+
+/// Why a setup script failed, as stored in `worktree_setup_ended`.
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredSetupFailure {
+    message: String,
+    output: String,
 }
 
 /// How a turn ended, as stored in `turn_ended`.
@@ -525,10 +571,26 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             thread_id,
             branch,
             start,
+            setup_script,
         } => Stored::WorktreeRequested {
             thread_id: thread_id.get(),
             branch: branch.clone(),
             start: stored_start(start),
+            setup_script: setup_script.clone(),
+        },
+        Event::WorktreeCopyStarted { thread_id, path } => Stored::WorktreeCopyStarted {
+            thread_id: thread_id.get(),
+            path: path.clone(),
+        },
+        Event::WorktreeRetried {
+            thread_id,
+            setup_script,
+        } => Stored::WorktreeRetried {
+            thread_id: thread_id.get(),
+            setup_script: setup_script.clone(),
+        },
+        Event::WorktreeSetupSkipped { thread_id } => Stored::WorktreeSetupSkipped {
+            thread_id: thread_id.get(),
         },
         Event::FirstMessageSeeded { thread_id, text } => Stored::FirstMessageSeeded {
             thread_id: thread_id.get(),
@@ -537,6 +599,22 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
         Event::WorktreeCreated { thread_id, path } => Stored::WorktreeCreated {
             thread_id: thread_id.get(),
             path: path.clone(),
+        },
+        Event::WorktreeSetupStarted {
+            thread_id,
+            path,
+            script,
+        } => Stored::WorktreeSetupStarted {
+            thread_id: thread_id.get(),
+            path: path.clone(),
+            script: script.clone(),
+        },
+        Event::WorktreeSetupEnded { thread_id, failure } => Stored::WorktreeSetupEnded {
+            thread_id: thread_id.get(),
+            failure: failure.as_ref().map(|failure| StoredSetupFailure {
+                message: failure.message.clone(),
+                output: failure.output.clone(),
+            }),
         },
         Event::WorktreeFailed { thread_id, message } => Stored::WorktreeFailed {
             thread_id: thread_id.get(),
@@ -800,10 +878,26 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             thread_id,
             branch,
             start,
+            setup_script,
         } => Event::WorktreeRequested {
             thread_id: ThreadId::new(thread_id),
             branch,
             start: start_of(start),
+            setup_script,
+        },
+        Stored::WorktreeCopyStarted { thread_id, path } => Event::WorktreeCopyStarted {
+            thread_id: ThreadId::new(thread_id),
+            path,
+        },
+        Stored::WorktreeRetried {
+            thread_id,
+            setup_script,
+        } => Event::WorktreeRetried {
+            thread_id: ThreadId::new(thread_id),
+            setup_script,
+        },
+        Stored::WorktreeSetupSkipped { thread_id } => Event::WorktreeSetupSkipped {
+            thread_id: ThreadId::new(thread_id),
         },
         Stored::FirstMessageSeeded { thread_id, text } => Event::FirstMessageSeeded {
             thread_id: ThreadId::new(thread_id),
@@ -812,6 +906,22 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
         Stored::WorktreeCreated { thread_id, path } => Event::WorktreeCreated {
             thread_id: ThreadId::new(thread_id),
             path,
+        },
+        Stored::WorktreeSetupStarted {
+            thread_id,
+            path,
+            script,
+        } => Event::WorktreeSetupStarted {
+            thread_id: ThreadId::new(thread_id),
+            path,
+            script,
+        },
+        Stored::WorktreeSetupEnded { thread_id, failure } => Event::WorktreeSetupEnded {
+            thread_id: ThreadId::new(thread_id),
+            failure: failure.map(|failure| SetupFailure {
+                message: failure.message,
+                output: failure.output,
+            }),
         },
         Stored::WorktreeFailed { thread_id, message } => Event::WorktreeFailed {
             thread_id: ThreadId::new(thread_id),
@@ -926,9 +1036,15 @@ enum StoredEffect {
         repo: String,
         branch: String,
         /// What it starts from; absent: the current commit (and in every
-        /// row written before schema 16).
+        /// row written before schema 18).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        start: Option<StoredStart>,
+        from: Option<StoredStart>,
+        /// Schema 17: the setup script to run once it is made.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setup_script: Option<String>,
+        /// Schema 17: the step a retry starts at; absent from the start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<StoredWorktreeStart>,
     },
     /// Schema 14.
     RemoveWorktree {
@@ -938,7 +1054,7 @@ enum StoredEffect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
         /// The branch to delete; absent: the thread checked out a branch
-        /// that was there before it, which stays (schema 16).
+        /// that was there before it, which stays (schema 18).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch: Option<String>,
     },
@@ -955,6 +1071,28 @@ enum StoredEffect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         new_branch: Option<String>,
     },
+    /// Schema 16.
+    SnapshotTurn {
+        thread_id: u64,
+        turn: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_root: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
+        point: StoredTurnPoint,
+    },
+    /// Schema 16.
+    DropSnapshots {
+        thread_id: u64,
+        repo: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredTurnPoint {
+    Start,
+    End,
 }
 
 pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error> {
@@ -1022,12 +1160,24 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             thread_id,
             repo,
             branch,
+            from,
+            setup_script,
             start,
         } => StoredEffect::CreateWorktree {
             thread_id: thread_id.get(),
             repo: repo.as_str().to_owned(),
             branch: branch.clone(),
-            start: stored_start(start),
+            from: stored_start(from),
+            setup_script: setup_script.clone(),
+            start: match start {
+                WorktreeStart::Add => None,
+                WorktreeStart::Copy { path } => {
+                    Some(StoredWorktreeStart::Copy { path: path.clone() })
+                }
+                WorktreeStart::Script { path } => {
+                    Some(StoredWorktreeStart::Script { path: path.clone() })
+                }
+            },
         },
         Effect::RemoveWorktree {
             thread_id,
@@ -1053,6 +1203,25 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
             action: (*action).into(),
             message: message.clone(),
             new_branch: new_branch.clone(),
+        },
+        Effect::SnapshotTurn {
+            thread_id,
+            turn,
+            folder,
+            point,
+        } => StoredEffect::SnapshotTurn {
+            thread_id: thread_id.get(),
+            turn: *turn,
+            project_root: stored_root(folder),
+            worktree: stored_worktree(folder),
+            point: match point {
+                TurnPoint::Start => StoredTurnPoint::Start,
+                TurnPoint::End => StoredTurnPoint::End,
+            },
+        },
+        Effect::DropSnapshots { thread_id, repo } => StoredEffect::DropSnapshots {
+            thread_id: thread_id.get(),
+            repo: repo.as_str().to_owned(),
         },
     };
     serde_json::to_string(&stored)
@@ -1123,12 +1292,20 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             thread_id,
             repo,
             branch,
+            from,
+            setup_script,
             start,
         } => Effect::CreateWorktree {
             thread_id: ThreadId::new(thread_id),
             repo: ProjectRoot::from_stored(repo),
             branch,
-            start: start_of(start),
+            from: start_of(from),
+            setup_script,
+            start: match start {
+                None => WorktreeStart::Add,
+                Some(StoredWorktreeStart::Copy { path }) => WorktreeStart::Copy { path },
+                Some(StoredWorktreeStart::Script { path }) => WorktreeStart::Script { path },
+            },
         },
         StoredEffect::RemoveWorktree {
             thread_id,
@@ -1154,6 +1331,25 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             action: action.into(),
             message,
             new_branch,
+        },
+        StoredEffect::SnapshotTurn {
+            thread_id,
+            turn,
+            project_root,
+            worktree,
+            point,
+        } => Effect::SnapshotTurn {
+            thread_id: ThreadId::new(thread_id),
+            turn,
+            folder: folder_of(project_root, worktree),
+            point: match point {
+                StoredTurnPoint::Start => TurnPoint::Start,
+                StoredTurnPoint::End => TurnPoint::End,
+            },
+        },
+        StoredEffect::DropSnapshots { thread_id, repo } => Effect::DropSnapshots {
+            thread_id: ThreadId::new(thread_id),
+            repo: ProjectRoot::from_stored(repo),
         },
     })
 }
@@ -1822,6 +2018,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     branch: "oneiric/thread-3".into(),
                     start: StartFrom::CurrentCommit,
+                    setup_script: None,
                 },
                 r#"{"type":"worktree_requested","thread_id":3,"branch":"oneiric/thread-3"}"#,
             ),
@@ -1829,7 +2026,44 @@ mod tests {
                 Event::WorktreeRequested {
                     thread_id: ThreadId::new(3),
                     branch: "oneiric/thread-3".into(),
+                    start: StartFrom::CurrentCommit,
+                    setup_script: Some("pnpm i".into()),
+                },
+                r#"{"type":"worktree_requested","thread_id":3,"branch":"oneiric/thread-3","setup_script":"pnpm i"}"#,
+            ),
+            (
+                Event::WorktreeCopyStarted {
+                    thread_id: ThreadId::new(3),
+                    path: "C:\\wt\\app\\thread-3".into(),
+                },
+                r#"{"type":"worktree_copy_started","thread_id":3,"path":"C:\\wt\\app\\thread-3"}"#,
+            ),
+            (
+                Event::WorktreeRetried {
+                    thread_id: ThreadId::new(3),
+                    setup_script: Some("pnpm i".into()),
+                },
+                r#"{"type":"worktree_retried","thread_id":3,"setup_script":"pnpm i"}"#,
+            ),
+            (
+                Event::WorktreeRetried {
+                    thread_id: ThreadId::new(3),
+                    setup_script: None,
+                },
+                r#"{"type":"worktree_retried","thread_id":3}"#,
+            ),
+            (
+                Event::WorktreeSetupSkipped {
+                    thread_id: ThreadId::new(3),
+                },
+                r#"{"type":"worktree_setup_skipped","thread_id":3}"#,
+            ),
+            (
+                Event::WorktreeRequested {
+                    thread_id: ThreadId::new(3),
+                    branch: "oneiric/thread-3".into(),
                     start: StartFrom::DefaultBranch,
+                    setup_script: None,
                 },
                 r#"{"type":"worktree_requested","thread_id":3,"branch":"oneiric/thread-3","start":{"from":"default_branch"}}"#,
             ),
@@ -1840,6 +2074,7 @@ mod tests {
                     start: StartFrom::Branch {
                         name: "feature/x".into(),
                     },
+                    setup_script: None,
                 },
                 r#"{"type":"worktree_requested","thread_id":3,"branch":"feature/x","start":{"from":"branch","name":"feature/x"}}"#,
             ),
@@ -1851,6 +2086,7 @@ mod tests {
                         number: 131,
                         branch: "fix-csv".into(),
                     },
+                    setup_script: None,
                 },
                 r#"{"type":"worktree_requested","thread_id":3,"branch":"fix-csv","start":{"from":"pull_request","number":131,"branch":"fix-csv"}}"#,
             ),
@@ -1863,6 +2099,7 @@ mod tests {
                         title: "CSV emoji".into(),
                         seed: true,
                     },
+                    setup_script: None,
                 },
                 r#"{"type":"worktree_requested","thread_id":3,"branch":"418-csv-emoji","start":{"from":"issue","number":418,"title":"CSV emoji","seed":true}}"#,
             ),
@@ -1881,6 +2118,31 @@ mod tests {
                 r#"{"type":"worktree_created","thread_id":3,"path":"C:\\wt\\app\\thread-3"}"#,
             ),
             (
+                Event::WorktreeSetupStarted {
+                    thread_id: ThreadId::new(3),
+                    path: "C:\\wt\\app\\thread-3".into(),
+                    script: "pnpm i".into(),
+                },
+                r#"{"type":"worktree_setup_started","thread_id":3,"path":"C:\\wt\\app\\thread-3","script":"pnpm i"}"#,
+            ),
+            (
+                Event::WorktreeSetupEnded {
+                    thread_id: ThreadId::new(3),
+                    failure: None,
+                },
+                r#"{"type":"worktree_setup_ended","thread_id":3}"#,
+            ),
+            (
+                Event::WorktreeSetupEnded {
+                    thread_id: ThreadId::new(3),
+                    failure: Some(SetupFailure {
+                        message: "exited with code 1".into(),
+                        output: "npm ERR!".into(),
+                    }),
+                },
+                r#"{"type":"worktree_setup_ended","thread_id":3,"failure":{"message":"exited with code 1","output":"npm ERR!"}}"#,
+            ),
+            (
                 Event::WorktreeFailed {
                     thread_id: ThreadId::new(3),
                     message: "not a git repository".into(),
@@ -1895,6 +2157,24 @@ mod tests {
                     started_at: Timestamp::from_millis(1_700_000_000_000),
                 },
                 r#"{"type":"git_action_started","thread_id":3,"turn":2,"action":"commit_and_push","started_at":1700000000000}"#,
+            ),
+            (
+                Event::GitActionStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    action: GitAction::Uncommit,
+                    started_at: Timestamp::from_millis(1_700_000_000_000),
+                },
+                r#"{"type":"git_action_started","thread_id":3,"turn":2,"action":"uncommit","started_at":1700000000000}"#,
+            ),
+            (
+                Event::GitActionStarted {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    action: GitAction::Fetch,
+                    started_at: Timestamp::from_millis(1_700_000_000_000),
+                },
+                r#"{"type":"git_action_started","thread_id":3,"turn":2,"action":"fetch","started_at":1700000000000}"#,
             ),
             (
                 Event::GitStepDone {
@@ -1935,6 +2215,27 @@ mod tests {
                     step: GitStep::Pulled { commits: 4 },
                 },
                 r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"pulled","commits":4}}"#,
+            ),
+            (
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    step: GitStep::Fetched {
+                        remote: "origin".into(),
+                    },
+                },
+                r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"fetched","remote":"origin"}}"#,
+            ),
+            (
+                Event::GitStepDone {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    step: GitStep::Uncommitted {
+                        sha: "e52aa13".into(),
+                        subject: "Add x".into(),
+                    },
+                },
+                r#"{"type":"git_step_done","thread_id":3,"turn":2,"step":{"type":"uncommitted","sha":"e52aa13","subject":"Add x"}}"#,
             ),
             (
                 Event::GitActionEnded {
@@ -1998,7 +2299,12 @@ mod tests {
                 | Event::QueuedMessageSent { .. }
                 | Event::TranscriptRecorded { .. }
                 | Event::WorktreeRequested { .. }
+                | Event::WorktreeCopyStarted { .. }
+                | Event::WorktreeRetried { .. }
+                | Event::WorktreeSetupSkipped { .. }
                 | Event::WorktreeCreated { .. }
+                | Event::WorktreeSetupStarted { .. }
+                | Event::WorktreeSetupEnded { .. }
                 | Event::FirstMessageSeeded { .. }
                 | Event::WorktreeFailed { .. }
                 | Event::GitActionStarted { .. }
@@ -2007,7 +2313,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 71);
+        assert_eq!(pinned().len(), 83);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as
@@ -2219,7 +2525,9 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     repo: ProjectRoot::from_stored("C:\\work\\app".into()),
                     branch: "oneiric/thread-3".into(),
-                    start: StartFrom::CurrentCommit,
+                    from: StartFrom::CurrentCommit,
+                    setup_script: None,
+                    start: WorktreeStart::Add,
                 },
                 r#"{"type":"create_worktree","thread_id":3,"repo":"C:\\work\\app","branch":"oneiric/thread-3"}"#,
             ),
@@ -2227,13 +2535,41 @@ mod tests {
                 Effect::CreateWorktree {
                     thread_id: ThreadId::new(3),
                     repo: ProjectRoot::from_stored("C:\\work\\app".into()),
+                    branch: "oneiric/thread-3".into(),
+                    from: StartFrom::CurrentCommit,
+                    setup_script: Some("pnpm i".into()),
+                    start: WorktreeStart::Copy {
+                        path: "C:\\wt\\app\\thread-3".into(),
+                    },
+                },
+                r#"{"type":"create_worktree","thread_id":3,"repo":"C:\\work\\app","branch":"oneiric/thread-3","setup_script":"pnpm i","start":{"step":"copy","path":"C:\\wt\\app\\thread-3"}}"#,
+            ),
+            (
+                Effect::CreateWorktree {
+                    thread_id: ThreadId::new(3),
+                    repo: ProjectRoot::from_stored("C:\\work\\app".into()),
+                    branch: "oneiric/thread-3".into(),
+                    from: StartFrom::CurrentCommit,
+                    setup_script: Some("pnpm i".into()),
+                    start: WorktreeStart::Script {
+                        path: "C:\\wt\\app\\thread-3".into(),
+                    },
+                },
+                r#"{"type":"create_worktree","thread_id":3,"repo":"C:\\work\\app","branch":"oneiric/thread-3","setup_script":"pnpm i","start":{"step":"script","path":"C:\\wt\\app\\thread-3"}}"#,
+            ),
+            (
+                Effect::CreateWorktree {
+                    thread_id: ThreadId::new(3),
+                    repo: ProjectRoot::from_stored("C:\\work\\app".into()),
                     branch: "fix-csv".into(),
-                    start: StartFrom::PullRequest {
+                    from: StartFrom::PullRequest {
                         number: 131,
                         branch: "fix-csv".into(),
                     },
+                    setup_script: None,
+                    start: WorktreeStart::Add,
                 },
-                r#"{"type":"create_worktree","thread_id":3,"repo":"C:\\work\\app","branch":"fix-csv","start":{"from":"pull_request","number":131,"branch":"fix-csv"}}"#,
+                r#"{"type":"create_worktree","thread_id":3,"repo":"C:\\work\\app","branch":"fix-csv","from":{"from":"pull_request","number":131,"branch":"fix-csv"}}"#,
             ),
             (
                 Effect::RemoveWorktree {
@@ -2284,6 +2620,33 @@ mod tests {
                 },
                 r#"{"type":"run_git_action","thread_id":3,"worktree":"C:\\wt\\app\\thread-3","action":"pull"}"#,
             ),
+            (
+                Effect::SnapshotTurn {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    folder: WorkingFolder::Project(ProjectRoot::from_stored(
+                        "C:\\work\\app".into(),
+                    )),
+                    point: TurnPoint::Start,
+                },
+                r#"{"type":"snapshot_turn","thread_id":3,"turn":2,"project_root":"C:\\work\\app","point":"start"}"#,
+            ),
+            (
+                Effect::SnapshotTurn {
+                    thread_id: ThreadId::new(3),
+                    turn: 2,
+                    folder: WorkingFolder::Worktree("C:\\wt\\app\\thread-3".into()),
+                    point: TurnPoint::End,
+                },
+                r#"{"type":"snapshot_turn","thread_id":3,"turn":2,"worktree":"C:\\wt\\app\\thread-3","point":"end"}"#,
+            ),
+            (
+                Effect::DropSnapshots {
+                    thread_id: ThreadId::new(3),
+                    repo: ProjectRoot::from_stored("C:\\work\\app".into()),
+                },
+                r#"{"type":"drop_snapshots","thread_id":3,"repo":"C:\\work\\app"}"#,
+            ),
         ];
         for (effect, json) in pinned {
             // A new variant fails to compile here: pin its format, and bump
@@ -2297,7 +2660,9 @@ mod tests {
                 | Effect::EndRun { .. }
                 | Effect::CreateWorktree { .. }
                 | Effect::RemoveWorktree { .. }
-                | Effect::RunGitAction { .. } => {}
+                | Effect::RunGitAction { .. }
+                | Effect::SnapshotTurn { .. }
+                | Effect::DropSnapshots { .. } => {}
             }
             assert_eq!(encode_effect(&effect).unwrap(), json);
             assert_eq!(decode_effect(json).unwrap(), effect);

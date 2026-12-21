@@ -1,8 +1,9 @@
 //! Running what the git button asks for ([`Effect::RunGitAction`], ADR
 //! 0017) in a thread's working folder, through the user's `git`: moving
-//! the changes to a branch of the thread's own, committing every change
-//! with the message given or one a small model drafts (ADR 0016),
-//! pushing and pulling. Each step done is reported as it ends, and the
+//! the changes to a branch of the thread's own, committing what is staged
+//! (every tracked change when nothing is) with the message given or one
+//! a small model drafts (ADR 0016),
+//! pushing, pulling, fetching and undoing the last commit. Each step done is reported as it ends, and the
 //! action's end with why it stopped, if it did.
 
 use std::path::PathBuf;
@@ -68,7 +69,7 @@ async fn steps(
             Some(message) => message,
             None => drafted(drafter, &request.folder).await?,
         };
-        let commit = blocking(dir.clone(), move |git, dir| git.commit_all(dir, &message)).await?;
+        let commit = blocking(dir.clone(), move |git, dir| git.commit(dir, &message)).await?;
         report(GitStep::Committed {
             sha: commit.sha,
             subject: commit.subject,
@@ -87,6 +88,18 @@ async fn steps(
         GitAction::Pull => {
             let commits = blocking(dir, |git, dir| git.pull(dir)).await?;
             report(GitStep::Pulled { commits }).await?;
+        }
+        GitAction::Fetch => {
+            let remote = blocking(dir, |git, dir| git.fetch(dir)).await?;
+            report(GitStep::Fetched { remote }).await?;
+        }
+        GitAction::Uncommit => {
+            let undone = blocking(dir, |git, dir| git.uncommit(dir)).await?;
+            report(GitStep::Uncommitted {
+                sha: undone.sha,
+                subject: undone.subject,
+            })
+            .await?;
         }
         GitAction::Commit => {}
     }

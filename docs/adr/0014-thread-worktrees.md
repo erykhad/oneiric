@@ -61,7 +61,7 @@ research behind the canvas's Git & GitHub page, board 0):
 - **The branch is `oneiric/thread-<id>`, from the checkout's current
   commit.** Renaming it after the first message and branching from a
   fetched `origin/<default>` (the canvas's new-thread screen) come later.
-  (ADR 0019 added branching from the fetched default branch, an existing
+  (ADR 0022 added branching from the fetched default branch, an existing
   branch, a pull request or an issue.)
 - **`.worktreeinclude` is copied in.** After `worktree add`, the untracked
   files and folders of the repository that its `.worktreeinclude` names

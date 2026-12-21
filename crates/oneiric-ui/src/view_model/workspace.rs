@@ -35,7 +35,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use oneiric_protocol::git::WireGitRun;
+use oneiric_protocol::git::{WireChangesSource, WireGitRun};
 use oneiric_protocol::github::{WireGithub, WirePullRequest};
 use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
@@ -44,11 +44,12 @@ use oneiric_protocol::{
     WireWorktreeStatus,
 };
 
-pub use self::git::{CommitEditor, GitClick, GitGuard, GuardAnswer};
+pub use self::git::{CommitBoxState, CommitDraft, GitClick, GitGuard, GuardAnswer};
 use self::submissions::{Pending, Submissions};
 use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
 use super::cards::PendingAsk;
-use super::changes::ChangesModel;
+use super::changes::{ChangesModel, ChangesRequest};
+use super::commits;
 use super::start_from::{StartPicker, StartSearch, StartTab};
 use super::subagents::SubagentsModel;
 use super::transcript::{Actions, Row as TranscriptRow, TranscriptModel};
@@ -62,15 +63,19 @@ mod approvals;
 mod fixtures;
 mod git;
 pub use self::fixtures::{
-    CHANGES_FIXTURES, CONVERSATION_FIXTURES, GITHUB_FIXTURES, SUBAGENTS_FIXTURES,
+    CHANGES_FIXTURES, CONVERSATION_FIXTURES, GITHUB_FIXTURES, HISTORY_FIXTURES, SUBAGENTS_FIXTURES,
 };
 mod queue;
+mod setup;
 mod sidebar;
 mod status;
 mod submissions;
 
 pub use self::approvals::{ALLOW_ALL_EDITS_LABEL, ALWAYS_ALLOW_LABEL, AlwaysButton, ApprovalCard};
 pub use self::queue::{QUEUE_PLACEHOLDER, QueueEntry, QueueList};
+pub use self::setup::{
+    RETRY_SETUP_LABEL, SKIP_SETUP_LABEL, SetupStepRow, SetupSteps, StepError, StepState,
+};
 pub use self::sidebar::{RowStatus, SidebarEntry};
 pub use self::status::Banner;
 
@@ -126,15 +131,13 @@ pub struct ThreadRow {
     pub seed: Option<String>,
 }
 
-/// What a thread's composer says about its worktree, at the end of its
-/// hint line (the design's "eng-412 · worktree").
+/// What a thread's composer says about its ready worktree, at the end of
+/// its hint line (the design's "eng-412 · worktree").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeHint {
     pub text: String,
-    /// The worktree's folder, or what it waits for, or why it failed.
+    /// The worktree's folder.
     pub tooltip: String,
-    /// It could not be made: shown as an error.
-    pub failed: bool,
 }
 
 /// The chip on a thread's composer that says the permission mode it keeps
@@ -417,7 +420,7 @@ pub struct WorkspaceModel {
     /// The draft's choice of a worktree, once the user made one; until
     /// then it is its project's last choice.
     draft_worktree: Option<bool>,
-    /// What the draft's worktree starts from (ADR 0019).
+    /// What the draft's worktree starts from (ADR 0022).
     start: StartPicker,
     /// The row whose name is being edited, if any: one at a time.
     renaming: Option<Target>,
@@ -448,14 +451,21 @@ pub struct WorkspaceModel {
     /// The plan usage the daemon last sent, for the usage meter.
     usage: Option<WireUsage>,
     /// Each thread's pull request, as the daemon last read it through the
-    /// user's `gh` (ADR 0018).
+    /// user's `gh` (ADR 0020).
     pull_requests: HashMap<ThreadId, WirePullRequest>,
     /// `providers.claude.autoResume` as the daemon last sent it, for what
     /// following the setting means.
     auto_resume_setting: Option<bool>,
-    /// The time the sidebar's ages are worked out at, in milliseconds since
-    /// the Unix epoch, as the view last said ([`Self::set_now`]).
+    /// The `git.confirmDefaultBranchCommit` setting: whether the git
+    /// button asks before committing on the default branch.
+    commit_guard_setting: bool,
+    /// The time the sidebar's and the History tab's ages are worked out
+    /// at, in milliseconds since the Unix epoch, as the view last said
+    /// ([`Self::set_now`]).
     now_ms: u64,
+    /// How far local time is ahead of UTC, in milliseconds, as the view
+    /// last said ([`Self::set_utc_offset`]).
+    utc_offset_ms: i64,
     /// The conversation of the thread the daemon is asked to follow.
     transcript: TranscriptModel,
     /// That thread's subagents and background commands.
@@ -464,8 +474,12 @@ pub struct WorkspaceModel {
     changes: ChangesModel,
     /// The git button's question, while it waits for an answer.
     git_guard: Option<GitGuard>,
-    /// The commit message being written, while it is.
-    commit_editor: Option<CommitEditor>,
+    /// The commit message the daemon is asked to draft, or why it could
+    /// not.
+    commit_draft: Option<CommitDraft>,
+    /// The commit box: whose message it holds, and the commit a message
+    /// was sent over.
+    commit_box: CommitBoxState,
     /// The subagent the daemon was last asked to follow.
     subagent_followed: Option<(ThreadId, String)>,
 }
@@ -497,12 +511,15 @@ impl Default for WorkspaceModel {
             usage: None,
             pull_requests: HashMap::new(),
             auto_resume_setting: None,
+            commit_guard_setting: true,
             now_ms: 0,
+            utc_offset_ms: 0,
             transcript: TranscriptModel::default(),
             subagents: SubagentsModel::default(),
             changes: ChangesModel::default(),
             git_guard: None,
-            commit_editor: None,
+            commit_draft: None,
+            commit_box: CommitBoxState::default(),
             subagent_followed: None,
         }
     }
@@ -566,6 +583,30 @@ impl WorkspaceModel {
 
     pub fn changes_mut(&mut self) -> &mut ChangesModel {
         &mut self.changes
+    }
+
+    /// What the History tab shows: the commits the selected thread's
+    /// `HEAD` reaches, local apart from remote (ADR 0019), or why there
+    /// are none.
+    pub fn commits_body(&self) -> commits::CommitsBody {
+        commits::body(self.changes.status())
+    }
+
+    /// The History tab's rows, local commits then remote ones, ages as
+    /// of [`Self::now_ms`].
+    pub fn commit_rows(&self) -> Vec<commits::CommitRow> {
+        commits::rows(self.changes.status(), self.now_ms, self.utc_offset_ms)
+    }
+
+    /// Show the changes of the History tab's commit `short_sha` in the
+    /// Changes tab, as Zed's row opens the commit's diff: what to read
+    /// for it, unless it is already shown. The hash is git's abbreviation,
+    /// as the mode menu's commits name theirs.
+    pub fn open_commit(&mut self, short_sha: &str) -> Option<ChangesRequest> {
+        self.right_tab = RightTab::Changes;
+        self.changes.choose_source(WireChangesSource::Commit {
+            sha: short_sha.to_owned(),
+        })
     }
 
     /// The selected thread's subagents and background commands.
@@ -894,9 +935,10 @@ impl WorkspaceModel {
     }
 
     /// How far local time is ahead of UTC, in milliseconds: the view reads
-    /// the time zone, so the conversation's day dividers fall at local
-    /// midnight.
+    /// the time zone, so the conversation's day dividers, and the History
+    /// tab's "Yesterday", fall at local midnight.
     pub fn set_utc_offset(&mut self, offset_ms: i64) {
+        self.utc_offset_ms = offset_ms;
         self.transcript.set_utc_offset(offset_ms);
     }
 
@@ -1109,27 +1151,56 @@ impl WorkspaceModel {
         })
     }
 
-    /// What the selected thread's composer says about its worktree; `None`
-    /// if it has none, or for a draft.
+    /// What the selected thread's composer says about its worktree once
+    /// it is ready; `None` if it has none, for a draft, and while its
+    /// setup shows over the composer ([`Self::setup_steps`]), which says
+    /// more.
     pub fn worktree_hint(&self) -> Option<WorktreeHint> {
         let worktree = self.thread(self.selected_thread()?)?.worktree.as_ref()?;
-        Some(match &worktree.status {
-            WireWorktreeStatus::Creating => WorktreeHint {
-                text: format!("{} · making worktree…", worktree.branch),
-                tooltip: "Messages wait until the worktree is ready.".into(),
-                failed: false,
-            },
-            WireWorktreeStatus::Ready { path } => WorktreeHint {
+        match &worktree.status {
+            WireWorktreeStatus::Ready { path } if worktree.setup.is_none() => Some(WorktreeHint {
                 text: format!("{} · worktree", worktree.branch),
                 tooltip: path.clone(),
-                failed: false,
-            },
-            WireWorktreeStatus::Failed { message } => WorktreeHint {
-                text: "Worktree failed".into(),
-                tooltip: message.clone(),
-                failed: true,
-            },
-        })
+            }),
+            _ => None,
+        }
+    }
+
+    /// The selected thread's worktree setup, over its composer, while the
+    /// daemon lists its steps (ADR 0021); `None` once it is ready with no
+    /// failed setup script.
+    pub fn setup_steps(&self) -> Option<SetupSteps> {
+        let thread_id = self.selected_thread()?;
+        let worktree = self.thread(thread_id)?.worktree.as_ref()?;
+        SetupSteps::of(worktree, self.submissions.setting_up(thread_id))
+    }
+
+    /// The command that retries the failed step of the selected thread's
+    /// worktree setup; `None` if none failed, or one is on its way.
+    pub fn submit_retry_setup(&mut self) -> Option<(SubmissionId, WireCommand)> {
+        let steps = self.setup_steps()?;
+        if !steps.can_retry || steps.waiting {
+            return None;
+        }
+        let thread_id = self.selected_thread()?;
+        self.submit(
+            Pending::Setup { thread_id },
+            WireCommand::RetryWorktreeSetup { thread_id },
+        )
+    }
+
+    /// The command that goes on without the selected thread's failed
+    /// setup script; `None` if it did not fail, or one is on its way.
+    pub fn submit_skip_setup(&mut self) -> Option<(SubmissionId, WireCommand)> {
+        let steps = self.setup_steps()?;
+        if !steps.can_skip || steps.waiting {
+            return None;
+        }
+        let thread_id = self.selected_thread()?;
+        self.submit(
+            Pending::Setup { thread_id },
+            WireCommand::SkipWorktreeSetup { thread_id },
+        )
     }
 
     /// Whether the selected thread is running a turn (waiting for a usage
@@ -1650,7 +1721,7 @@ impl WorkspaceModel {
     }
 
     /// GitHub as the daemon last read it: each thread's pull request, for
-    /// its sidebar row and its branch row.
+    /// its sidebar row.
     pub fn set_github(&mut self, github: &WireGithub) {
         self.pull_requests = github
             .pull_requests
@@ -1658,11 +1729,6 @@ impl WorkspaceModel {
             .map(|pull| (pull.thread_id, pull.pull_request.clone()))
             .collect();
         self.rebuild();
-    }
-
-    /// Thread `id`'s pull request, as the daemon last read it.
-    pub fn pull_request(&self, id: ThreadId) -> Option<&WirePullRequest> {
-        self.pull_requests.get(&id)
     }
 
     pub fn usage(&self) -> Option<&WireUsage> {
@@ -1683,6 +1749,11 @@ impl WorkspaceModel {
 
     /// The setting a thread with no choice of its own follows
     /// (`providers.claude.autoResume`), as the daemon last sent it.
+    /// The `git.confirmDefaultBranchCommit` setting, as the daemon sent it.
+    pub fn set_commit_guard_setting(&mut self, on: bool) {
+        self.commit_guard_setting = on;
+    }
+
     pub fn set_auto_resume_setting(&mut self, on: Option<bool>) {
         self.auto_resume_setting = on;
     }
@@ -2001,15 +2072,22 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
 }
 
 /// Whether deleting `thread` removes a worktree of its own: one ready or
-/// still being made. One that failed left nothing to lose.
+/// still being made, or one git made before copying files into it
+/// failed. One git could not make left nothing to lose.
 fn has_worktree(thread: &ThreadRow) -> bool {
-    thread
-        .worktree
-        .as_ref()
-        .is_some_and(|worktree| !matches!(worktree.status, WireWorktreeStatus::Failed { .. }))
+    thread.worktree.as_ref().is_some_and(|worktree| {
+        !matches!(
+            worktree.status,
+            WireWorktreeStatus::Failed { path: None, .. }
+        )
+    })
 }
 #[cfg(test)]
 mod tests {
+    use oneiric_protocol::{
+        WireSetupFailure, WireSetupStep, WireSetupStepKind, WireSetupStepState, WireWorktreeSetup,
+    };
+
     use super::*;
     use crate::view_model::Tone;
     use oneiric_protocol::start::{WireStartFrom, WireStartKind, WireStartPoint};
@@ -2373,7 +2451,7 @@ mod tests {
     /// A draft's worktree starts from what its picker picked: searches
     /// go for its project, a picked issue names the thread when nothing
     /// is typed, and a tab that needs a pick sends nothing until one is
-    /// made (ADR 0019).
+    /// made (ADR 0022).
     #[test]
     fn a_drafts_worktree_starts_from_what_was_picked() {
         let mut model = WorkspaceModel::fixture_with_projects();
@@ -2437,50 +2515,191 @@ mod tests {
         assert_eq!(model.seed_note(), None);
     }
 
-    /// The selected thread's composer says where it works: its branch in
-    /// its worktree, the worktree being made, or why it could not be.
+    /// The selected thread's composer says which branch its ready
+    /// worktree is on; while the worktree is made or set up, or a step
+    /// failed, its steps over the composer say it instead.
     #[test]
     fn the_composer_says_which_worktree_the_thread_works_in() {
         let mut model = WorkspaceModel::fixture_with_projects();
         model.select_thread(ThreadId::new(1));
         assert_eq!(model.worktree_hint(), None);
-        let with = |status| {
+        let with = |status, setup| {
             archived(thread(1, Some(1), "t"), |t| {
                 t.worktree = Some(Box::new(WireWorktree {
                     branch: "oneiric/thread-1".into(),
                     status,
+                    setup_failure: None,
+                    setup,
                 }));
             })
         };
-        model.upsert_thread(&with(WireWorktreeStatus::Creating));
-        assert_eq!(
-            model.worktree_hint(),
-            Some(WorktreeHint {
-                text: "oneiric/thread-1 · making worktree…".into(),
-                tooltip: "Messages wait until the worktree is ready.".into(),
-                failed: false,
-            })
-        );
-        model.upsert_thread(&with(WireWorktreeStatus::Ready {
-            path: "C:\\wt\\app\\thread-1".into(),
-        }));
+        let creating = WireWorktreeSetup {
+            steps: vec![WireSetupStep {
+                step: WireSetupStepKind::CreateWorktree,
+                state: WireSetupStepState::Running,
+                failure: None,
+            }],
+            script: None,
+            can_retry: false,
+            can_skip: false,
+        };
+        model.upsert_thread(&with(WireWorktreeStatus::Creating, Some(creating)));
+        assert_eq!(model.worktree_hint(), None);
+        assert_eq!(model.setup_steps().unwrap().title, "Setting up worktree");
+        model.upsert_thread(&with(
+            WireWorktreeStatus::Ready {
+                path: "C:\\wt\\app\\thread-1".into(),
+            },
+            None,
+        ));
         assert_eq!(
             model.worktree_hint(),
             Some(WorktreeHint {
                 text: "oneiric/thread-1 · worktree".into(),
                 tooltip: "C:\\wt\\app\\thread-1".into(),
-                failed: false,
             })
         );
-        model.upsert_thread(&with(WireWorktreeStatus::Failed {
-            message: "fatal: not a git repository".into(),
-        }));
+        assert_eq!(model.setup_steps(), None, "gone once ready");
+    }
+
+    /// A failed step's Retry, and a failed script's "Continue without
+    /// setup", send their commands once; the buttons wait meanwhile, and
+    /// neither is offered when the daemon does not offer it.
+    #[test]
+    fn a_failed_setup_step_is_retried_or_gone_past_once() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.select_thread(ThreadId::new(1));
+        let with = |can_skip| {
+            archived(thread(1, Some(1), "t"), |t| {
+                t.worktree = Some(Box::new(WireWorktree {
+                    branch: "oneiric/thread-1".into(),
+                    status: WireWorktreeStatus::Ready { path: "p".into() },
+                    setup_failure: None,
+                    setup: Some(WireWorktreeSetup {
+                        steps: vec![WireSetupStep {
+                            step: WireSetupStepKind::RunScript,
+                            state: WireSetupStepState::Failed,
+                            failure: Some(WireSetupFailure {
+                                message: "exited with code 1".into(),
+                                output: String::new(),
+                            }),
+                        }],
+                        script: Some("pnpm i".into()),
+                        can_retry: true,
+                        can_skip,
+                    }),
+                }));
+            })
+        };
+        model.upsert_thread(&with(false));
+        assert_eq!(model.submit_skip_setup(), None, "not offered");
+        model.upsert_thread(&with(true));
+        let thread_id = ThreadId::new(1);
+        let (_, retry) = model.submit_retry_setup().unwrap();
+        assert_eq!(retry, WireCommand::RetryWorktreeSetup { thread_id });
+        assert!(model.setup_steps().unwrap().waiting);
+        assert_eq!(model.submit_retry_setup(), None, "on its way");
+        assert_eq!(model.submit_skip_setup(), None, "on its way");
+
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.select_thread(ThreadId::new(1));
+        model.upsert_thread(&with(true));
+        let (_, skip) = model.submit_skip_setup().unwrap();
+        assert_eq!(skip, WireCommand::SkipWorktreeSetup { thread_id });
+    }
+
+    /// A thread's row says its worktree is being made or set up, or that
+    /// it or its setup failed, while no turn says more.
+    #[test]
+    fn a_thread_row_says_how_its_worktree_stands() {
+        let row_for = |status, setup_failure| {
+            let mut model = WorkspaceModel::fixture(0);
+            let mut row = thread(1, None, "t");
+            row.worktree = Some(Box::new(WireWorktree {
+                branch: "b".into(),
+                status,
+                setup_failure,
+                setup: None,
+            }));
+            model.show_snapshot(&[], &[row]);
+            row_status(&model)
+        };
+        let ready = || WireWorktreeStatus::Ready { path: "p".into() };
+        assert_eq!(row_for(ready(), None), None);
         assert_eq!(
-            model.worktree_hint(),
-            Some(WorktreeHint {
-                text: "Worktree failed".into(),
-                tooltip: "fatal: not a git repository".into(),
-                failed: true,
+            row_for(WireWorktreeStatus::Creating, None),
+            Some(RowStatus {
+                label: "Making worktree…".into(),
+                tone: Tone::Accent,
+            })
+        );
+        assert_eq!(
+            row_for(
+                WireWorktreeStatus::SettingUp {
+                    path: "p".into(),
+                    script: "s".into(),
+                },
+                None
+            ),
+            Some(RowStatus {
+                label: "Setting up…".into(),
+                tone: Tone::Accent,
+            })
+        );
+        assert_eq!(
+            row_for(
+                ready(),
+                Some(WireSetupFailure {
+                    message: "m".into(),
+                    output: String::new(),
+                })
+            ),
+            Some(RowStatus {
+                label: "Setup failed".into(),
+                tone: Tone::Warning,
+            })
+        );
+        assert_eq!(
+            row_for(
+                WireWorktreeStatus::Failed {
+                    message: "m".into(),
+                    path: None,
+                },
+                None
+            ),
+            Some(RowStatus {
+                label: "Worktree failed".into(),
+                tone: Tone::Error,
+            })
+        );
+        // While its files are copied in, the row says so, as its step does.
+        let copying = WireWorktree {
+            branch: "b".into(),
+            status: WireWorktreeStatus::Creating,
+            setup_failure: None,
+            setup: Some(WireWorktreeSetup {
+                steps: vec![
+                    WireSetupStep {
+                        step: WireSetupStepKind::CreateWorktree,
+                        state: WireSetupStepState::Done,
+                        failure: None,
+                    },
+                    WireSetupStep {
+                        step: WireSetupStepKind::CopyFiles,
+                        state: WireSetupStepState::Running,
+                        failure: None,
+                    },
+                ],
+                script: None,
+                can_retry: false,
+                can_skip: false,
+            }),
+        };
+        assert_eq!(
+            RowStatus::of_worktree(&copying),
+            Some(RowStatus {
+                label: "Copying files…".into(),
+                tone: Tone::Accent,
             })
         );
     }
@@ -3172,6 +3391,7 @@ mod tests {
             checking: false,
             checked_at_ms: Some(0),
             cli: oneiric_protocol::github::WireGhCli::Unchecked,
+            git: Default::default(),
             pull_requests: vec![oneiric_protocol::github::WireThreadPullRequest {
                 thread_id: ThreadId::new(1),
                 pull_request: pull,
@@ -3201,7 +3421,6 @@ mod tests {
                 tone: Tone::Error,
             })
         );
-        assert_eq!(model.pull_request(ThreadId::new(1)), Some(&pull));
         // What the thread is doing comes first.
         let mut running = selected_thread_with(WireThreadStatus::Running);
         running.set_github(&github_with(pull));
@@ -3817,6 +4036,48 @@ mod tests {
             ..thread
         };
         assert!(!other.shows_rename_key() && !other.shows_delete_key());
+    }
+
+    /// The History tab lists the shown thread's commits, local ones
+    /// first.
+    #[test]
+    fn the_history_tab_lists_the_threads_commits_local_first() {
+        use crate::view_model::commits::{CommitRow, CommitsBody, LOCAL_TITLE};
+        let model = WorkspaceModel::fixture_history("history-commits").unwrap();
+        assert_eq!(model.right_tab(), RightTab::History);
+        assert_eq!(model.commits_body(), CommitsBody::Commits);
+        let who: Vec<String> = model
+            .commit_rows()
+            .into_iter()
+            .filter_map(|row| match row {
+                CommitRow::Commit(line) => Some(line.who),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(who, ["Claude", "You", "You", "ada lovelace"]);
+        assert_eq!(model.commit_rows()[0], CommitRow::Group(LOCAL_TITLE));
+    }
+
+    /// A History commit opens its changes in the Changes tab, as Zed's
+    /// row opens the commit's diff; again, it only shows them.
+    #[test]
+    fn a_history_commit_opens_its_changes() {
+        use crate::view_model::changes::ChangesRequest;
+        use oneiric_protocol::git::WireChangesSource;
+        let mut model = WorkspaceModel::fixture_history("history-commits").unwrap();
+        let commit = WireChangesSource::Commit {
+            sha: "e7f0c21".into(),
+        };
+        assert!(matches!(
+            model.open_commit("e7f0c21"),
+            Some(ChangesRequest::Changes { source, .. }) if source == commit
+        ));
+        assert_eq!(model.right_tab(), RightTab::Changes);
+        assert_eq!(model.changes().source(), &commit);
+
+        model.select_right_tab(RightTab::History);
+        assert_eq!(model.open_commit("e7f0c21"), None);
+        assert_eq!(model.right_tab(), RightTab::Changes);
     }
 
     /// The right pane starts on Changes and keeps the tab picked.
@@ -4505,6 +4766,8 @@ mod tests {
                 t.worktree = Some(Box::new(WireWorktree {
                     branch: format!("oneiric/thread-{id}"),
                     status,
+                    setup_failure: None,
+                    setup: None,
                 }));
             })
         };
@@ -4544,6 +4807,7 @@ mod tests {
             4,
             WireWorktreeStatus::Failed {
                 message: "fatal".into(),
+                path: None,
             },
         ));
         assert_eq!(
@@ -4554,12 +4818,29 @@ mod tests {
             "\u{201c}Fix login\u{201d} and its history will be deleted; the project \
              \u{201c}oneiric\u{201d} stays. This cannot be undone."
         );
+        // Git made it before copying files in failed: it goes too.
+        model.upsert_thread(&with(
+            4,
+            WireWorktreeStatus::Failed {
+                message: "copying .env failed".into(),
+                path: Some("C:\\wt\\oneiric\\thread-4".into()),
+            },
+        ));
+        assert!(
+            model
+                .delete_prompt(Target::Thread(ThreadId::new(4)))
+                .unwrap()
+                .body
+                .contains("Its worktree and branch oneiric/thread-4 go too,")
+        );
         let mut alone = WorkspaceModel::fixture_with_projects();
         alone.upsert_thread(&archived(thread(2, Some(2), "Only"), |t| {
             t.archived_at_ms = None;
             t.worktree = Some(Box::new(WireWorktree {
                 branch: "oneiric/thread-2".into(),
                 status: WireWorktreeStatus::Creating,
+                setup_failure: None,
+                setup: None,
             }));
         }));
         assert!(

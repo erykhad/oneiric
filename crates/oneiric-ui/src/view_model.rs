@@ -17,14 +17,16 @@ pub use workspace::{
     Selection, SidebarBody, SidebarEntry, Target, ThreadRow, WorkspaceModel,
 };
 pub use workspace::{
-    CHANGES_FIXTURES, CONVERSATION_FIXTURES, GITHUB_FIXTURES, MESSAGE_PLACEHOLDER,
-    QUEUE_PLACEHOLDER, QueueEntry, QueueList, SUBAGENTS_FIXTURES,
+    CHANGES_FIXTURES, CONVERSATION_FIXTURES, GITHUB_FIXTURES, HISTORY_FIXTURES,
+    MESSAGE_PLACEHOLDER, QUEUE_PLACEHOLDER, QueueEntry, QueueList, RETRY_SETUP_LABEL,
+    SKIP_SETUP_LABEL, SUBAGENTS_FIXTURES, SetupStepRow, SetupSteps, StepError, StepState,
 };
-pub use workspace::{CommitEditor, GitClick, GitGuard, GuardAnswer};
+pub use workspace::{CommitBoxState, CommitDraft, GitClick, GitGuard, GuardAnswer};
 
 pub mod auto_resume;
 pub mod cards;
 pub mod changes;
+pub mod commits;
 pub mod git_bar;
 pub mod pull_request;
 pub mod settings;

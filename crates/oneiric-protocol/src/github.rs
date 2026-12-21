@@ -1,6 +1,7 @@
-//! GitHub as the daemon sees it through the user's own `gh` (ADR 0018):
+//! GitHub as the daemon sees it through the user's own `gh` (ADR 0020):
 //! whether `gh` is installed and signed in, and the pull request of every
-//! thread whose branch has one.
+//! thread whose branch has one. The user's `git` is checked with `gh`, and
+//! sent with it, for the settings window's Source Control section.
 //!
 //! The daemon reads all of it with one batched GraphQL query for every
 //! thread, on a slow cadence while some client watches and when one asks;
@@ -16,12 +17,18 @@ use crate::ThreadId;
 /// GitHub as last read: `gh`'s setup and every thread's pull request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireGithub {
-    /// A read is running; the rest is what the last one found.
+    /// A check a client waits for is running (the first, or one asked
+    /// for); the rest is what the last one found. The minute's rounds do
+    /// not set it.
     pub checking: bool,
     /// When `gh` was last checked, in milliseconds since the Unix epoch;
     /// `null` before the first check has ended.
     pub checked_at_ms: Option<u64>,
     pub cli: WireGhCli,
+    /// The user's `git`, checked whenever `gh` is; `unchecked` from a
+    /// daemon that does not send it.
+    #[serde(default)]
+    pub git: crate::git::WireGitProgram,
     /// The pull request of each thread whose branch has one, by thread;
     /// a thread left out has none (or its branch is not on GitHub).
     pub pull_requests: Vec<WireThreadPullRequest>,

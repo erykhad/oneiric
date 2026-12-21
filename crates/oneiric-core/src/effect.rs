@@ -5,7 +5,7 @@
 
 use crate::{
     ApprovalDecision, Command, GitAction, PermissionMode, ProjectRoot, StartFrom, ThreadId,
-    WorkingFolder,
+    TurnPoint, WorkingFolder, WorktreeStart,
 };
 
 /// A side effect a decision asks for, committed with its events so it
@@ -77,20 +77,28 @@ pub enum Effect {
     /// the effect that owns the process, which closes it.
     EndRun { thread_id: ThreadId },
     /// Make a git worktree of the repository at `repo` for the thread on
-    /// the branch `branch`, starting from `start` (ADR 0019): a new
-    /// branch from the current commit, or from the default branch fetched
-    /// from `origin`; or the existing branch, or a pull request's head
-    /// fetched from `origin`, checked out. Then copy into it the files its
+    /// the branch `branch`, starting `from` (ADR 0022): a new branch from
+    /// the current commit, or from the default branch fetched from
+    /// `origin`; or the existing branch, or a pull request's head fetched
+    /// from `origin`, checked out. Then copy into it the files its
     /// `.worktreeinclude` names. The executor chooses where it goes
-    /// (outside the repository) and reports it with
-    /// [`Command::RecordWorktree`], with the issue as a first message when
-    /// `start` asks for one, or why it could not with
-    /// [`Command::FailWorktree`] (ADR 0014).
+    /// (outside the repository), reports it made with
+    /// [`Command::StartWorktreeCopy`], with the issue as a first message
+    /// when `from` asks for one, and ready with
+    /// [`Command::RecordWorktree`], or why it could not with
+    /// [`Command::FailWorktree`] (ADR 0014). With a `setup_script`, it
+    /// reports [`Command::StartWorktreeSetup`] instead of
+    /// `RecordWorktree`, runs the script there, and reports
+    /// [`Command::EndWorktreeSetup`] (ADR 0021). A retry `start`s at the
+    /// step that failed, reporting from there on; a retried script's start
+    /// is not reported, as the retry recorded it.
     CreateWorktree {
         thread_id: ThreadId,
         repo: ProjectRoot,
         branch: String,
-        start: StartFrom,
+        from: StartFrom,
+        setup_script: Option<String>,
+        start: WorktreeStart,
     },
     /// Remove the deleted thread's worktree of the repository at `repo`,
     /// uncommitted changes and all, and its branch `branch` if the thread
@@ -109,7 +117,8 @@ pub enum Effect {
         branch: Option<String>,
     },
     /// Run git action `action` in `folder` (ADR 0017): move the changes to
-    /// the new branch `new_branch` first, if given; commit every change
+    /// the new branch `new_branch` first, if given; commit what is staged
+    /// (every tracked change when nothing is)
     /// with `message`, or one a small model drafts; push; or pull. The
     /// executor reports each step done with [`Command::RecordGitStep`]
     /// and the end with [`Command::EndGitAction`].
@@ -119,6 +128,21 @@ pub enum Effect {
         action: GitAction,
         message: Option<String>,
         new_branch: Option<String>,
+    },
+    /// Snapshot `folder`'s working tree as the thread's turn `turn` begins
+    /// or ends (ADR 0018), for what the turn changed. It reports nothing:
+    /// a snapshot that fails only leaves that turn without its changes.
+    SnapshotTurn {
+        thread_id: ThreadId,
+        turn: u64,
+        folder: WorkingFolder,
+        point: TurnPoint,
+    },
+    /// Delete a deleted thread's turn snapshots from the repository at
+    /// `repo` (ADR 0018). It reports nothing.
+    DropSnapshots {
+        thread_id: ThreadId,
+        repo: ProjectRoot,
     },
 }
 
@@ -160,7 +184,9 @@ impl Effect {
                 thread_id: *thread_id,
             },
             // It may have been made in part; it is not made again blindly,
-            // and the thread says what happened.
+            // and the thread says what happened. Stopped while its setup
+            // script ran, the worktree is there and the setup failed
+            // (ADR 0021).
             Self::CreateWorktree { thread_id, .. } => Command::FailWorktree {
                 thread_id: *thread_id,
                 message: "The daemon stopped before the worktree was ready.".into(),
@@ -180,6 +206,14 @@ impl Effect {
                 thread_id: *thread_id,
                 failure: Some("The daemon stopped before the git action finished.".into()),
             },
+            // A missing snapshot only leaves a turn without its changes,
+            // and the refs of a deleted thread stay until deleted by hand:
+            // neither is worth running again, and nothing else changes.
+            Self::SnapshotTurn { thread_id, .. } | Self::DropSnapshots { thread_id, .. } => {
+                Command::NoteSnapshotMissed {
+                    thread_id: *thread_id,
+                }
+            }
         }
     }
 }
@@ -187,6 +221,24 @@ impl Effect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A snapshot the daemon stopped before is not taken again: its
+    /// interruption changes nothing.
+    #[test]
+    fn an_interrupted_snapshot_changes_nothing() {
+        let snapshot = Effect::SnapshotTurn {
+            thread_id: ThreadId::new(2),
+            turn: 1,
+            folder: WorkingFolder::Home,
+            point: TurnPoint::End,
+        };
+        assert_eq!(
+            snapshot.interrupted(),
+            Command::NoteSnapshotMissed {
+                thread_id: ThreadId::new(2)
+            }
+        );
+    }
 
     #[test]
     fn an_interrupted_turn_ends_the_threads_running_turn() {

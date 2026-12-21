@@ -1,6 +1,6 @@
 //! Where a folder's branch goes when it is pushed: the remote's URL and
 //! the branch's name there, so its pull request can be looked up
-//! (ADR 0018).
+//! (ADR 0020).
 
 use std::path::Path;
 

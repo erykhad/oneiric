@@ -99,33 +99,64 @@
 - **Worktree (thread's)**: a git worktree of a thread's project, made by
   the daemon outside the repository when the thread asks for one (ADR
   0014), on a branch of its own (`oneiric/thread-<id>`, or named after an
-  issue) or on an existing branch it checks out (ADR 0019). Being made,
+  issue) or on an existing branch it checks out (ADR 0022). Being made,
   ready (its working folder from then on) or failed. Opt-in per thread;
   the project remembers its last thread's choice. Deleting the thread
   removes it, uncommitted changes included, and the branch if the thread
   made it; archiving keeps it.
-- **Start point**: what a thread's worktree starts from (ADR 0019): the
+- **Start point**: what a thread's worktree starts from (ADR 0022): the
   current commit, the default branch's latest (fetched from `origin`), an
   existing branch, an open pull request's head, or an issue.
 - **Seed (thread's)**: what goes before the first message the user sends
   a thread: the issue its worktree started from, read through `gh`
-  (ADR 0019).
+  (ADR 0022).
 - **Git status (thread's)**: what git says of a thread's working folder
   now: its branch, how far it is from its upstream, and each file that
   differs from the last commit (modified, added, deleted, renamed,
   untracked, conflicted) with its line counts. Observed by the daemon and
   sent to the client following the thread, never logged (ADR 0015).
+- **Thread's commits**: the commits a thread's `HEAD` reaches, newest
+  first, in two groups: **local** ones no remote-tracking branch has
+  (never pushed) and **remote** ones a remote has. Each says who made
+  it: Claude (a `Co-Authored-By` trailer names Claude), the user (their
+  `user.email`), or someone else. Read with the git status (ADR 0019);
+  the desktop app's History tab lists them as Zed's does, and a click
+  opens a commit's changes in the Changes tab.
 - **`.worktreeinclude`**: a file at a repository's root naming, in
   `.gitignore` syntax, the untracked files a new worktree gets a copy of.
+- **Setup script**: the user's command (`git.setupScript`, such as
+  `pnpm install`) that the daemon runs in each new worktree once its
+  `.worktreeinclude` files are copied in, through the platform's shell,
+  before the thread's first turn (ADR 0021). A worktree is then being set
+  up; a script that fails leaves it ready with a warning, the setup
+  failure, until the thread's next turn, a retry or "Continue without
+  setup".
+- **Setup steps**: a new worktree's setup as the daemon lists it over the
+  thread's composer: making it, copying its `.worktreeinclude` files in,
+  and the setup script if there is one, each pending, running, done or
+  failed (ADR 0021). A failed step can be retried
+  (`retry_worktree_setup`), which runs it again from there.
 - **Commit message draft**: a subject and body a small model writes,
   through the user's own `claude`, for everything a thread has changed in
   its working folder (`draft_commit_message`, ADR 0016). A query: it
   commits nothing, and the user edits it before committing.
-- **Git button**: the button at the bottom of a thread's Changes tab
-  whose label is the next git step (Commit & push, Push, Pull, Up to
-  date), with every step in its menu (ADR 0017).
+- **Git button**: the Changes tab's split buttons, as Zed's (ADR 0017):
+  the remote button by the branch (Fetch, ↑N Push, ↓N Pull, Publish),
+  and Commit ("Commit Tracked" with nothing staged) with Commit & push
+  in its menu; and Uncommit on the last commit.
+- **Change source**: whose changes the Changes tab lists, from its mode
+  menu (ADR 0018): uncommitted (the working tree), a branch since its
+  base ("Since main"), one commit, or one turn.
+- **Turn snapshot**: the thread's working tree as a git tree, taken at a
+  turn's start and end and kept under the thread's own ref; a turn's
+  changes are the difference between them.
+- **Staging**: what the Changes tab's checkboxes do, as Zed's: put a
+  file's change in git's index, or take it out, for the next commit.
+  Observed, not recorded; refused while a turn or git action runs.
 - **Git action**: what the git button runs in a thread's working folder:
-  commit (every change), commit and push, push, or pull. Logged as
+  commit (what is staged, or every tracked change), commit and push,
+  push, pull, fetch, or uncommit (undo the last commit, keeping its
+  changes). Logged as
   events, one at a time and never during a turn; shown on the thread's
   row and as one entry in its last turn.
 - **Pull request (thread's)**: the open (else newest) pull request of
@@ -133,7 +164,7 @@
   the user's own `gh`: number, title, state (open, draft, merged,
   closed), review decision, checks rollup, base branch. Read for every
   shown thread in one batched query by one daemon-wide monitor while
-  clients watch, never logged (ADR 0018).
+  clients watch, never logged (ADR 0020).
 - **Pending request**: something a provider asked during a turn that waits
   for the user's answer: an approval, a question, or a plan to accept. It
   ends when answered, withdrawn by the provider, or when its turn ends
@@ -187,7 +218,17 @@
 - **Providers section**: the settings window's first section: a card per
   provider the daemon says it has, with its setup and Check again (or,
   without the daemon's list, why there is none), then that provider's
-  settings (`providers.<id>.*`).
+  settings (`providers.<id>.*`). Coding agents only: GitHub is a source
+  control provider, shown under Source Control.
+- **Source control provider**: a service that hosts repositories and
+  their pull requests, reached through the user's own program for it:
+  today GitHub, through `gh` (ADR 0020). Not a provider: a provider runs
+  agents' turns.
+- **Source Control section**: the settings window's section for the
+  repositories threads work in (the `git.*` settings), the version control
+  the daemon drives (the user's `git`, found and its version) and the
+  source control providers (GitHub: `gh` found, its version, signed in as
+  whom), each as the daemon last checked it.
 - **Command**: a request to change state; may be rejected.
 - **Query (request)**: a request a connection answers without changing
   state (reading a transcript page, drafting a commit message); no event,

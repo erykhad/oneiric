@@ -61,14 +61,20 @@ pub use file::{footprint, remove, restore, snapshot};
 /// `remove_worktree` effect, which a build at 13 cannot read. 15 added the
 /// git button's actions: the `git_action_started`, `git_step_done` and
 /// `git_action_ended` events and the `run_git_action` effect, which a
-/// build at 14 cannot read. 16 added what a worktree starts from (ADR
-/// 0019): the `worktree_requested` event's and the `create_worktree`
-/// effect's optional `start`, the `first_message_seeded` event, and a
-/// `remove_worktree` effect with no `branch` (a branch the thread checked
-/// out, which stays), which a build at 15 cannot read (or would misread,
-/// branching from the current commit, or failing to decode the removal);
-/// what was stored before reads as it did.
-pub const SCHEMA_VERSION: u32 = 16;
+/// build at 14 cannot read. 16 added turn snapshots: the `snapshot_turn`
+/// and `drop_snapshots` effects, which a build at 15 cannot read. 17 added a
+/// worktree's setup script and its steps: the `worktree_setup_started`,
+/// `worktree_setup_ended`, `worktree_copy_started`, `worktree_retried` and
+/// `worktree_setup_skipped` events, `worktree_requested`'s and
+/// `create_worktree`'s optional `setup_script`, and `create_worktree`'s
+/// optional `start`, which a build at 16 cannot read (or would ignore). 18
+/// added what a worktree starts from (ADR 0022): `worktree_requested`'s
+/// optional `start`, `create_worktree`'s optional `from`, the
+/// `first_message_seeded` event, and a `remove_worktree` effect with no
+/// `branch` (a branch the thread checked out, which stays), which a build
+/// at 17 cannot read (or would misread, branching from the current
+/// commit); what was stored before reads as it did.
+pub const SCHEMA_VERSION: u32 = 18;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

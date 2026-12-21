@@ -16,27 +16,43 @@ use gpui::{
     Styled as _, Subscription, TestAppContext, VisualTestContext, Window, px, size,
 };
 use gpui_component::Root;
-use oneiric_protocol::WireCommand;
+use oneiric_protocol::git::WireChangesSource;
+use oneiric_protocol::{ThreadId, WireCommand};
 
 use crate::elements::frame_root;
 use crate::view_model::{SubmissionId, WorkspaceModel};
 use crate::views::{WorkspaceEvent, WorkspaceView};
 
-/// The commands a workspace submitted, in order.
+/// The commands a workspace submitted, and the changes it asked the
+/// daemon to read, in order.
 #[derive(Clone, Default)]
-pub struct Recorder(Rc<RefCell<Vec<(SubmissionId, WireCommand)>>>);
+pub struct Recorder {
+    sent: Rc<RefCell<Vec<(SubmissionId, WireCommand)>>>,
+    reads: Rc<RefCell<Vec<(ThreadId, WireChangesSource)>>>,
+}
 
 impl Recorder {
-    /// Record a submitted command; asking for an earlier page of the
-    /// conversation sends none.
+    /// Record a submitted command or a read of a source's changes;
+    /// asking for an earlier page of the conversation sends none.
     fn record(&self, event: &WorkspaceEvent) {
-        if let WorkspaceEvent::Submit { id, command } = event {
-            self.0.borrow_mut().push((*id, command.clone()));
+        match event {
+            WorkspaceEvent::Submit { id, command } => {
+                self.sent.borrow_mut().push((*id, command.clone()));
+            }
+            WorkspaceEvent::ReadChanges {
+                thread_id, source, ..
+            } => self.reads.borrow_mut().push((*thread_id, source.clone())),
+            _ => {}
         }
     }
 
+    /// The sources whose changes were asked for, and for which thread.
+    pub fn reads(&self) -> Vec<(ThreadId, WireChangesSource)> {
+        self.reads.borrow().clone()
+    }
+
     pub fn sent(&self) -> Vec<WireCommand> {
-        self.0
+        self.sent
             .borrow()
             .iter()
             .map(|(_, command)| command.clone())
@@ -44,7 +60,7 @@ impl Recorder {
     }
 
     pub fn last_id(&self) -> SubmissionId {
-        self.0.borrow().last().expect("nothing was sent").0
+        self.sent.borrow().last().expect("nothing was sent").0
     }
 }
 

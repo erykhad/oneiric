@@ -287,8 +287,10 @@ impl AppView {
             } => {
                 // What a thread following the setting does, for its menus.
                 let auto_resume = settings.providers.claude.auto_resume;
+                let commit_guard = settings.git.confirm_default_branch_commit;
                 self.workspace.update(cx, |view, cx| {
                     view.set_auto_resume_setting(Some(auto_resume), cx);
+                    view.set_commit_guard_setting(commit_guard, cx);
                 });
                 self.settings.update(cx, |model, cx| {
                     model.show(settings, version, status, problems);
@@ -377,6 +379,19 @@ impl AppView {
             Update::GitStatus { thread_id, status } => self
                 .workspace
                 .update(cx, |view, cx| view.git_status(thread_id, status, cx)),
+            Update::Changes {
+                request_id,
+                thread_id,
+                source,
+                changes,
+            } => self.workspace.update(cx, |view, cx| {
+                view.changes_read(request_id, thread_id, source, changes, cx);
+            }),
+            Update::ChangeSources { thread_id, sources } => {
+                self.workspace.update(cx, |view, cx| {
+                    view.change_sources(thread_id, sources, window, cx)
+                })
+            }
             Update::TaskChanged {
                 thread_id,
                 seq,
@@ -447,7 +462,24 @@ impl AppView {
             WorkspaceEvent::ReadTranscript { thread_id, before } => {
                 self.commands.read_transcript(*thread_id, *before);
             }
-            WorkspaceEvent::RefreshGitStatus => self.commands.refresh_git_status(),
+            WorkspaceEvent::ReadChanges {
+                request_id,
+                thread_id,
+                source,
+            } => {
+                self.commands
+                    .read_changes(*request_id, *thread_id, source.clone());
+            }
+            WorkspaceEvent::ReadChangeSources { thread_id } => {
+                self.commands.read_change_sources(*thread_id);
+            }
+            WorkspaceEvent::StageFiles {
+                thread_id,
+                paths,
+                staged,
+            } => self
+                .commands
+                .stage_files(*thread_id, paths.clone(), *staged),
         }
     }
 

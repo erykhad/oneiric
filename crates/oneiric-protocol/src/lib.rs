@@ -69,8 +69,9 @@
 //! subagents and background commands), then each change to one
 //! ([`ServerMessage::TaskChanged`]), and the git status of its working
 //! folder ([`ServerMessage::GitStatus`]), again after each turn ends, when
-//! its worktree becomes ready, and when the client sends
-//! [`ClientMessage::RefreshGitStatus`]. A client that sends
+//! its worktree becomes ready, when the client sends
+//! [`ClientMessage::RefreshGitStatus`], and after
+//! [`ClientMessage::StageFiles`]. A client that sends
 //! [`ClientMessage::WatchSubagent`] gets that task's subagent's
 //! conversation ([`ServerMessage::SubagentTranscript`]), then each change
 //! to it ([`ServerMessage::SubagentChanged`]), until it watches another or
@@ -90,9 +91,10 @@
 //! A client that sends [`ClientMessage::WatchGithub`] gets GitHub as the
 //! daemon sees it through the user's `gh` ([`ServerMessage::Github`]:
 //! whether `gh` is installed and signed in, and every thread's pull
-//! request) at once and again whenever it changes. The daemon reads it in
-//! one query for every thread, every minute while some client watches,
-//! and at once when one sends [`ClientMessage::RefreshPullRequests`] or
+//! request; the user's `git` too, checked with `gh`) at once and again
+//! whenever it changes. The daemon reads it in one query for every
+//! thread, every minute while some client watches, and at once when one
+//! sends [`ClientMessage::RefreshPullRequests`] or
 //! [`ClientMessage::CheckProviders`].
 //!
 //! A client starting a thread in its own worktree can ask what it may
@@ -149,19 +151,19 @@ pub enum ClientMessage {
     /// Sending it again sends them again.
     WatchProviders,
     /// Check every provider's setup again: find its program, read its
-    /// version and ask it about its sign-in. Watching clients get the
-    /// result as it changes (first with `checking: true`). Nothing else
-    /// replies.
+    /// version and ask it about its sign-in; `gh` and `git` too, as
+    /// `refresh_pull_requests` does. Watching clients get the result as it
+    /// changes (first with `checking: true`). Nothing else replies.
     CheckProviders,
     /// Send GitHub as the daemon sees it through the user's `gh` (whether
-    /// it is installed and signed in, and every thread's pull request) now
-    /// and whenever it changes (`github`). The daemon reads the pull
-    /// requests, in one query for every thread, only while some client
-    /// watches: when the first does, then every minute. Sending it again
-    /// sends it again.
+    /// it is installed and signed in, and every thread's pull request; the
+    /// user's `git` too) now and whenever it changes (`github`). The
+    /// daemon reads the pull requests, in one query for every thread, only
+    /// while some client watches: when the first does, then every minute.
+    /// Sending it again sends it again.
     WatchGithub,
-    /// Check `gh` and read every thread's pull request again now, as the
-    /// Changes panel's refresh does. Watching clients get the result as it
+    /// Check `gh` and `git` and read every thread's pull request again
+    /// now, for a client's refresh. Watching clients get the result as it
     /// changes (first with `checking: true`). Nothing else replies.
     RefreshPullRequests,
     /// Follow thread `thread_id`'s transcript: its newest page now, then
@@ -172,6 +174,17 @@ pub enum ClientMessage {
     /// send it (`git_status`), as after a turn. Nothing else replies;
     /// with no thread followed it does nothing.
     RefreshGitStatus,
+    /// Stage (`staged: true`) or unstage the files `paths` of thread
+    /// `thread_id`'s working folder (paths as the status names them), as
+    /// Zed's git panel's checkboxes do, then send the followed thread's
+    /// status (`git_status`). Refused, with the status sent all the same, for a
+    /// thread whose folder git may not change now: in no repository,
+    /// archived, or while a turn or a git action runs (ADR 0017).
+    StageFiles {
+        thread_id: ThreadId,
+        paths: Vec<String>,
+        staged: bool,
+    },
     /// Send the page of thread `thread_id`'s turns that ends before
     /// `before` (a page's `earlier`).
     ReadTranscript { thread_id: ThreadId, before: u64 },
@@ -219,8 +232,24 @@ pub enum ClientMessage {
         request_id: u64,
         thread_id: ThreadId,
     },
+    /// Read thread `thread_id`'s changes from `source` (ADR 0018): a
+    /// branch against its base, a commit, or a turn. The reply is
+    /// `changes`, naming the same request, thread and source; other
+    /// messages keep arriving meanwhile, and replies to several reads may
+    /// come in any order. `uncommitted` is the git status's, which this
+    /// does not read.
+    ReadChanges {
+        request_id: u64,
+        thread_id: ThreadId,
+        source: git::WireChangesSource,
+    },
+    /// Read what the Changes tab's mode menu offers for thread
+    /// `thread_id`: its repository's branches, the checked-out branch's
+    /// commits, and its turns with snapshots. The reply is
+    /// `change_sources`.
+    ReadChangeSources { thread_id: ThreadId },
     /// List what a thread in project `project_id` can start its worktree
-    /// from (ADR 0019): its branches, or its open pull requests or issues
+    /// from (ADR 0022): its branches, or its open pull requests or issues
     /// on GitHub (through the user's `gh`), whose names or titles match
     /// `query` (all, when empty), at most 20. The reply is
     /// `start_points`, `rejected` (no such project) or `failed` (git or
@@ -396,6 +425,18 @@ pub enum ServerMessage {
         thread_id: ThreadId,
         status: git::WireGitStatus,
     },
+    /// The changes a `read_changes` asked for.
+    Changes {
+        request_id: u64,
+        thread_id: ThreadId,
+        source: git::WireChangesSource,
+        changes: git::WireSourceChanges,
+    },
+    /// What a `read_change_sources` asked for.
+    ChangeSources {
+        thread_id: ThreadId,
+        sources: git::WireChangeSources,
+    },
     /// A commit message drafted for a `draft_commit_message`: its first
     /// line, and what follows the blank line after it (empty if nothing
     /// does), as plain text for the user to edit.
@@ -449,15 +490,30 @@ pub enum WireCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start: Option<start::WireStartFrom>,
     },
+    /// Retry the step of setting up the thread's worktree that failed
+    /// (its `setup.can_retry`): making it, copying files into it, or its
+    /// setup script, as the settings give it now. Accepted with no change
+    /// when nothing failed.
+    RetryWorktreeSetup {
+        thread_id: ThreadId,
+    },
+    /// Go on without the thread's failed setup script (its
+    /// `setup.can_skip`): the warning clears and the first queued message
+    /// is sent. Accepted with no change when no script failed.
+    SkipWorktreeSetup {
+        thread_id: ThreadId,
+    },
     RenameThread {
         thread_id: ThreadId,
         title: String,
     },
     /// Run `action` with git in the thread's working folder (ADR 0017):
-    /// committing every change with `message`, or one a small model drafts
-    /// when it is left out, after moving the changes to a new branch of the
-    /// thread's own when `new_branch` (offered when committing on the
-    /// default branch in the project's own folder); pushing; or pulling.
+    /// committing what is staged (every tracked change when nothing is)
+    /// with `message`, or one a small model drafts when it is left out,
+    /// after moving the changes to a new branch of the thread's own when
+    /// `new_branch` (offered when committing on the default branch in the
+    /// project's own folder); pushing; pulling; fetching; or undoing the
+    /// last commit.
     /// Refused while a turn or another git action runs, or for a thread in
     /// no project. The row's `git` shows it running; each step and the
     /// outcome also show in the transcript's last turn.
@@ -800,7 +856,7 @@ pub struct WireThread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<Box<git::WireGitRun>>,
     /// What goes before the first message the user sends it, in its
-    /// first turn: the issue its worktree started from (ADR 0019). Left
+    /// first turn: the issue its worktree started from (ADR 0022). Left
     /// out once that turn has started, or if it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<String>,
@@ -812,6 +868,73 @@ pub struct WireWorktree {
     /// The branch it works on.
     pub branch: String,
     pub status: WireWorktreeStatus,
+    /// Why its setup script failed, until the thread's next turn starts;
+    /// left out if it did not. The thread can still run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_failure: Option<WireSetupFailure>,
+    /// Its setup as steps, to show above the thread's composer while it
+    /// is made and set up, or a step failed; left out once it is ready
+    /// with no failed setup script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<WireWorktreeSetup>,
+}
+
+/// A new worktree's setup, step by step, and what the user can do about
+/// a step that failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireWorktreeSetup {
+    /// In order. The script's step is there only when there is a script.
+    pub steps: Vec<WireSetupStep>,
+    /// The setup script's command line, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    /// A step failed: `retry_worktree_setup` starts again from it.
+    pub can_retry: bool,
+    /// The setup script failed: `skip_worktree_setup` goes on without it.
+    pub can_skip: bool,
+}
+
+/// One step of setting up a new worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireSetupStep {
+    pub step: WireSetupStepKind,
+    pub state: WireSetupStepState,
+    /// Why it failed, and for the script the end of what it printed;
+    /// only when it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<WireSetupFailure>,
+}
+
+/// Which step of setting up a new worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireSetupStepKind {
+    /// `git worktree add`.
+    CreateWorktree,
+    /// Copying in the untracked files `.worktreeinclude` names.
+    CopyFiles,
+    /// Running the user's setup script (`git.setupScript`).
+    RunScript,
+}
+
+/// How a step of setting up a new worktree stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireSetupStepState {
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+
+/// Why a worktree's setup script failed (the `git.setupScript` setting).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireSetupFailure {
+    /// What went wrong, for people: its exit code, a timeout, or why it
+    /// could not start.
+    pub message: String,
+    /// The end of what it printed, stdout and stderr together.
+    pub output: String,
 }
 
 /// Whether a thread's worktree is there.
@@ -820,12 +943,20 @@ pub struct WireWorktree {
 pub enum WireWorktreeStatus {
     /// Being made; messages wait in the thread's queue.
     Creating,
+    /// Made at `path`, where the user's setup script `script` runs now;
+    /// messages still wait in the thread's queue.
+    SettingUp { path: String, script: String },
     /// Ready at `path`, an absolute path on the daemon's machine, where the
     /// thread's agent works.
     Ready { path: String },
     /// It could not be made, for the reason `message`; the thread takes no
-    /// message.
-    Failed { message: String },
+    /// message. `path` is where git made it, when only copying files into
+    /// it failed: deleting the thread removes that folder and its branch.
+    Failed {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
 }
 
 /// A tool call the agent asks to run, waiting for the user's answer, in
@@ -1207,7 +1338,7 @@ mod tests {
     }
 
     /// A worktree without `start` starts from the current commit, as
-    /// before ADR 0019; with it, from what the user picked.
+    /// before ADR 0022; with it, from what the user picked.
     #[test]
     fn create_thread_in_worktree_wire_format() {
         let old = r#"{"type":"create_thread_in_worktree","title":"t","project_id":1}"#;
@@ -1346,6 +1477,10 @@ mod tests {
                     login: "octocat".into(),
                 },
             },
+            git: git::WireGitProgram::Found {
+                path: "/usr/bin/git".into(),
+                version: Some("2.47.1".into()),
+            },
             pull_requests: vec![github::WireThreadPullRequest {
                 thread_id: ThreadId::new(7),
                 pull_request: github::WirePullRequest {
@@ -1363,12 +1498,22 @@ mod tests {
             stale: false,
             problem: None,
         });
-        let json = r#"{"type":"github","checking":false,"checked_at_ms":1000,"cli":{"state":"found","path":"/usr/bin/gh","version":"2.106.0","sign_in":{"state":"signed_in","login":"octocat"}},"pull_requests":[{"thread_id":7,"pull_request":{"number":131,"title":"Rate-limit /api/export","url":"https://github.com/o/n/pull/131","state":"open","checks":"failing","base_branch":"main","head_branch":"eng-412"}}],"read_at_ms":1000,"stale":false}"#;
+        let json = r#"{"type":"github","checking":false,"checked_at_ms":1000,"cli":{"state":"found","path":"/usr/bin/gh","version":"2.106.0","sign_in":{"state":"signed_in","login":"octocat"}},"git":{"state":"found","path":"/usr/bin/git","version":"2.47.1"},"pull_requests":[{"thread_id":7,"pull_request":{"number":131,"title":"Rate-limit /api/export","url":"https://github.com/o/n/pull/131","state":"open","checks":"failing","base_branch":"main","head_branch":"eng-412"}}],"read_at_ms":1000,"stale":false}"#;
         assert_eq!(serde_json::to_string(&message).unwrap(), json);
         assert_eq!(
             serde_json::from_str::<ServerMessage>(json).unwrap(),
             message
         );
+        // A daemon from before `git` was sent: not checked.
+        let older = json.replace(
+            r#""git":{"state":"found","path":"/usr/bin/git","version":"2.47.1"},"#,
+            "",
+        );
+        let ServerMessage::Github(github) = serde_json::from_str::<ServerMessage>(&older).unwrap()
+        else {
+            panic!("not github");
+        };
+        assert_eq!(github.git, git::WireGitProgram::Unchecked);
     }
 
     /// Usage is watched with a bare message, and arrives as the usage's
@@ -1704,6 +1849,7 @@ mod tests {
                         kind: WireChangeKind::Untracked,
                         added: Some(12),
                         removed: Some(0),
+                        staging: git::WireStaging::Staged,
                     },
                     WireChangedFile {
                         path: "logo.png".into(),
@@ -1711,14 +1857,22 @@ mod tests {
                         kind: WireChangeKind::Renamed,
                         added: None,
                         removed: None,
+                        staging: git::WireStaging::Unstaged,
                     },
                 ],
                 omitted: 0,
                 default_branch: None,
                 has_remote: false,
+                last_commit: Some(git::WireCommit {
+                    sha: "e52aa13".into(),
+                    subject: "Rate-limit /api/export".into(),
+                    has_parent: true,
+                }),
+                commits: None,
+                commits_unavailable: None,
             }),
         };
-        let json = r#"{"type":"git_status","thread_id":3,"status":{"state":"repository","branch":"oneiric/thread-3","upstream":{"name":"origin/main","ahead":2,"behind":0},"files":[{"path":"src/new.rs","kind":"untracked","added":12,"removed":0},{"path":"logo.png","from":"old.png","kind":"renamed"}]}}"#;
+        let json = r#"{"type":"git_status","thread_id":3,"status":{"state":"repository","branch":"oneiric/thread-3","upstream":{"name":"origin/main","ahead":2,"behind":0},"files":[{"path":"src/new.rs","kind":"untracked","added":12,"removed":0,"staging":"staged"},{"path":"logo.png","from":"old.png","kind":"renamed"}],"last_commit":{"sha":"e52aa13","subject":"Rate-limit /api/export","has_parent":true}}}"#;
         assert_eq!(serde_json::to_string(&status).unwrap(), json);
         assert_eq!(serde_json::from_str::<ServerMessage>(json).unwrap(), status);
         assert_eq!(
@@ -1728,6 +1882,53 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ClientMessage::RefreshGitStatus).unwrap(),
             r#"{"type":"refresh_git_status"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::StageFiles {
+                thread_id: ThreadId::new(3),
+                paths: vec!["src/new.rs".into()],
+                staged: true,
+            })
+            .unwrap(),
+            r#"{"type":"stage_files","thread_id":3,"paths":["src/new.rs"],"staged":true}"#
+        );
+    }
+
+    #[test]
+    fn branch_commits_say_who_made_each_and_leave_out_what_is_empty() {
+        use git::{WireBranchCommits, WireCommitAuthor, WireHistoryCommit};
+        let commits = WireBranchCommits {
+            local: vec![WireHistoryCommit {
+                sha: "e7f0c21aa".into(),
+                short_sha: "e7f0c21".into(),
+                subject: "Remove unused import".into(),
+                author: WireCommitAuthor::Claude,
+                committed_at_ms: 5,
+            }],
+            remote: vec![WireHistoryCommit {
+                sha: "8d2b771bb".into(),
+                short_sha: "8d2b771".into(),
+                subject: "Wire limiter".into(),
+                author: WireCommitAuthor::Other { name: "Ada".into() },
+                committed_at_ms: 4,
+            }],
+            more: false,
+            user_name: None,
+        };
+        let json = r#"{"local":[{"sha":"e7f0c21aa","short_sha":"e7f0c21","subject":"Remove unused import","author":{"kind":"claude"},"committed_at_ms":5}],"remote":[{"sha":"8d2b771bb","short_sha":"8d2b771","subject":"Wire limiter","author":{"kind":"other","name":"Ada"},"committed_at_ms":4}]}"#;
+        assert_eq!(serde_json::to_string(&commits).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<WireBranchCommits>(json).unwrap(),
+            commits
+        );
+        assert_eq!(
+            serde_json::from_str::<WireBranchCommits>("{}").unwrap(),
+            WireBranchCommits {
+                local: Vec::new(),
+                remote: Vec::new(),
+                more: false,
+                user_name: None,
+            }
         );
     }
 }

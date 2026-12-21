@@ -1,4 +1,4 @@
-//! What a thread's worktree starts from, end to end (ADR 0019): a real
+//! What a thread's worktree starts from, end to end (ADR 0022): a real
 //! daemon in-process, a client speaking the protocol, the user's real
 //! `git` fetching from a bare `origin` in a temporary folder, and a fake
 //! `gh` (`oneiric_github::testing::FakeGh`) answering for GitHub. The

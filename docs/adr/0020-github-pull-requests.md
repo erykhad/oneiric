@@ -1,11 +1,11 @@
-# 0018: Threads' pull requests come from one batched query through the user's `gh`, observed by one daemon-wide monitor
+# 0020: Threads' pull requests come from one batched query through the user's `gh`, observed by one daemon-wide monitor
 
 Status: accepted (2026-12-20)
 
 ## Context
 
 The design canvas's Git & GitHub page shows each thread's pull request:
-the sidebar row's meta ("#131", "CI failing", "Merged #126"), the Changes
+the sidebar row's meta ("#131", "CI failing", "#126" merged), the Changes
 tab's branch row ("#131 ✓" when it is ready to merge), and the git
 button's label (board 2: "Commit & push" while a pull request is open,
 "Push" after commits). Later slices open, review and merge pull requests;
@@ -48,8 +48,9 @@ Decided with the user before this slice (2026-12-20):
   daemon-wide rather than per connection as the git status is (ADR 0015).
   It runs only while some client watches (`watch_github`): a round when
   the first does, then every 60 s, and at once on `refresh_pull_requests`
-  (the Changes panel's refresh) or `check_providers` (the settings
-  window's Check again); never twice at once. A round asks the engine for
+  (for a client's refresh; the desktop app sends none yet) or
+  `check_providers` (the settings window's Check again); never twice at
+  once. A round asks the engine for
   the working folder of every thread neither archived nor in an archived
   project and in a project (`EngineHandle::project_folders`), reads each
   distinct folder's push target with two git calls (`rev-parse
@@ -67,11 +68,17 @@ Decided with the user before this slice (2026-12-20):
   marked stale.
 - **What clients show is worked out from that data.** The sidebar row of
   an idle thread shows its pull request (failing checks, then changes
-  requested, then its number; merged; nothing once closed unmerged); the
-  branch row shows its number with a check once approved with passing
-  checks; the settings window's Providers section shows a GitHub card
-  under the providers': `gh` found or not, signed in as whom, or what to
-  run (`gh auth login`).
+  requested, then its number, a merged one's in the merged tone; nothing
+  once closed unmerged). GitHub is a source control provider, not a
+  provider (those are the coding agents): the settings window's Source
+  Control section lists it under "Source control providers", `gh` found
+  or not, its version, authenticated as whom, or (muted, since it is no
+  fault) not signed in and what to run (`gh auth login`). The Changes
+  tab's branch row and the git button's label do not show it yet.
+- **The user's `git` is checked with `gh`** (found on `PATH` through
+  `oneiric-git`, `git --version`) and sent in the same message, for the
+  same section's "Version control" list; its refresh is
+  `check_providers`, which checks `gh` and `git` again too.
 
 ## Alternatives rejected
 
@@ -95,14 +102,17 @@ Decided with the user before this slice (2026-12-20):
 ## Consequences
 
 - No schema change: nothing new is stored.
-- Protocol 1 gains `watch_github`, `refresh_pull_requests` and `github`,
-  additively.
+- Protocol 1 gains `watch_github`, `refresh_pull_requests` and `github`
+  (with its `git` check, `WireGitProgram`), additively.
 - A thread's pull request shows within a minute of being opened, merged
   or failing CI, or at once on refresh. The monitor does not yet refresh
-  itself when a git action pushes; the button's next round or a refresh
+  itself when a git action pushes; the monitor's next round or a refresh
   shows it.
 - Threads that share a folder (a project's checkout) share its branch's
   pull request.
 - GitHub Enterprise hosts, `url.<base>.insteadOf` rewrites of a remote's
-  URL, and labels that need new actions (board 2's "Commit, push & open
+  URL, fork workflows (a branch pushed to a fork, `branch.<b>.pushRemote`
+  or `remote.pushDefault`, whose pull request is in the upstream
+  repository; and a new branch tracking `origin/main` before its first
+  push, which looks up `main`), and labels that need new actions (board 2's "Commit, push & open
   PR", "Update branch", "Squash and merge") come later.

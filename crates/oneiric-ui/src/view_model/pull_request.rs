@@ -1,8 +1,7 @@
-//! What a thread's pull request looks like where it shows (ADR 0018; the
+//! What a thread's pull request looks like where it shows (ADR 0020; the
 //! design canvas's Git & GitHub page): in the sidebar row's meta after the
-//! thread's age ("#31", "CI failing", "Merged #26"), and on the Changes
-//! tab's branch row beside the branch ("#31 ✓"). The daemon reads the
-//! pull request through the user's `gh`; this only words it.
+//! thread's age ("#31", "CI failing", "#26" in the merged tone). The daemon
+//! reads the pull request through the user's `gh`; this only words it.
 
 use oneiric_protocol::github::{
     WireChecks, WirePullRequest, WirePullRequestState, WireReviewDecision,
@@ -28,14 +27,13 @@ impl PullRequestLabel {
 
 /// What a thread's row says of its pull request when the thread is idle:
 /// what needs the user first (failing checks, changes asked for), else
-/// its number, or that it merged. A closed one that did not merge says
-/// nothing: the branch has no pull request to follow any more.
+/// its number, in the merged tone once it merged. A closed one that did
+/// not merge says nothing: the branch has no pull request to follow any
+/// more.
 pub fn row_label(pull: &WirePullRequest) -> Option<PullRequestLabel> {
     let number = pull.number;
     Some(match pull.state {
-        WirePullRequestState::Merged => {
-            PullRequestLabel::new(format!("Merged #{number}"), Tone::Merged)
-        }
+        WirePullRequestState::Merged => PullRequestLabel::new(format!("#{number}"), Tone::Merged),
         WirePullRequestState::Closed => return None,
         WirePullRequestState::Open | WirePullRequestState::Draft
             if pull.checks == Some(WireChecks::Failing) =>
@@ -52,47 +50,6 @@ pub fn row_label(pull: &WirePullRequest) -> Option<PullRequestLabel> {
         }
         WirePullRequestState::Open => PullRequestLabel::new(format!("#{number}"), Tone::Success),
     })
-}
-
-/// What the branch row says beside the branch: the number, with a check
-/// once it is approved and its checks pass (board 2's "#31 ✓", ready to
-/// merge), a cross while they fail, and its state when it is not open.
-pub fn branch_label(pull: &WirePullRequest) -> PullRequestLabel {
-    let number = pull.number;
-    match pull.state {
-        WirePullRequestState::Merged => {
-            PullRequestLabel::new(format!("#{number} merged"), Tone::Merged)
-        }
-        WirePullRequestState::Closed => {
-            PullRequestLabel::new(format!("#{number} closed"), Tone::Deleted)
-        }
-        WirePullRequestState::Draft => {
-            PullRequestLabel::new(format!("#{number} draft"), Tone::Info)
-        }
-        WirePullRequestState::Open => match (pull.checks, pull.review) {
-            (Some(WireChecks::Failing), _) => {
-                PullRequestLabel::new(format!("#{number} ✗"), Tone::Error)
-            }
-            (Some(WireChecks::Passing) | None, Some(WireReviewDecision::Approved)) => {
-                PullRequestLabel::new(format!("#{number} ✓"), Tone::Success)
-            }
-            _ => PullRequestLabel::new(format!("#{number}"), Tone::Success),
-        },
-    }
-}
-
-/// What a tooltip or an accessible name says of it: its number and title.
-pub fn describe(pull: &WirePullRequest) -> String {
-    let state = match pull.state {
-        WirePullRequestState::Open => "open",
-        WirePullRequestState::Draft => "draft",
-        WirePullRequestState::Merged => "merged",
-        WirePullRequestState::Closed => "closed",
-    };
-    format!(
-        "Pull request #{} ({state}) into {}: {}",
-        pull.number, pull.base_branch, pull.title
-    )
 }
 
 #[cfg(test)]
@@ -122,7 +79,7 @@ mod tests {
         Some(PullRequestLabel::new(text, tone))
     }
 
-    /// The canvas's sidebar: "#31", "CI failing", "Merged #26".
+    /// The canvas's sidebar: "#31", "CI failing", "#26" merged.
     #[test]
     fn a_rows_meta_says_what_needs_the_user_first() {
         use WirePullRequestState::*;
@@ -131,7 +88,7 @@ mod tests {
         let failing = fixture(31, Open, Some(WireChecks::Failing), None);
         assert_eq!(row_label(&failing), label("CI failing", Tone::Error));
         let merged = fixture(26, Merged, Some(WireChecks::Passing), None);
-        assert_eq!(row_label(&merged), label("Merged #26", Tone::Merged));
+        assert_eq!(row_label(&merged), label("#26", Tone::Merged));
         let changes = fixture(
             31,
             Open,
@@ -147,40 +104,5 @@ mod tests {
             label("Draft #34", Tone::Info)
         );
         assert_eq!(row_label(&fixture(27, Closed, None, None)), None);
-    }
-
-    #[test]
-    fn the_branch_row_gives_the_number_and_whether_it_is_ready() {
-        use WirePullRequestState::*;
-        let branch = |pull: WirePullRequest| branch_label(&pull).label;
-        assert_eq!(
-            branch(fixture(
-                31,
-                Open,
-                Some(WireChecks::Passing),
-                Some(WireReviewDecision::Approved)
-            )),
-            "#31 ✓"
-        );
-        assert_eq!(
-            branch(fixture(31, Open, Some(WireChecks::Pending), None)),
-            "#31"
-        );
-        assert_eq!(
-            branch(fixture(
-                31,
-                Open,
-                Some(WireChecks::Failing),
-                Some(WireReviewDecision::Approved)
-            )),
-            "#31 ✗"
-        );
-        assert_eq!(branch(fixture(26, Merged, None, None)), "#26 merged");
-        assert_eq!(branch(fixture(27, Closed, None, None)), "#27 closed");
-        assert_eq!(branch(fixture(34, Draft, None, None)), "#34 draft");
-        assert_eq!(
-            describe(&fixture(31, Open, None, None)),
-            "Pull request #31 (open) into main: PR 31"
-        );
     }
 }

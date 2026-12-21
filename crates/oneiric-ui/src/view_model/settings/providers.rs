@@ -5,104 +5,31 @@
 //!
 //! oneiric never signs anyone in to a provider (ADR 0008): a provider
 //! that reports no plan is signed in to in its own program, in a terminal.
-//!
-//! GitHub's card follows the providers' ([`github_card`]): whether the
-//! user's `gh` is installed and signed in, which the daemon checks for
-//! the threads' pull requests (ADR 0018). It is not a provider, but it is
-//! set up the same way, in its own program.
 
-use oneiric_protocol::github::{WireGhCli, WireGhSignIn, WireGithub};
 use oneiric_protocol::providers::{
     WireFoundBy, WireMissing, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
 };
 use oneiric_protocol::usage::WireProvider;
 
+use super::card::{CardLine, CardList, CardMark, StatusCard, check_label};
 use crate::view_model::{ConnectionStatus, Tone};
-
-/// What the Providers section shows above the providers' settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProviderList {
-    /// A card per provider the daemon has, in the order it sent them.
-    Cards(Vec<ProviderCard>),
-    /// No list to show, and why: one muted line, as Zed draws an empty
-    /// panel.
-    Placeholder(&'static str),
-}
 
 /// The section's list: the providers the daemon sent on this connection
 /// (`None` before it has), `connection` saying how it stands.
-pub fn list(
-    providers: Option<&[WireProviderStatus]>,
-    connection: &ConnectionStatus,
-) -> ProviderList {
+pub fn list(providers: Option<&[WireProviderStatus]>, connection: &ConnectionStatus) -> CardList {
     match (connection, providers) {
         (ConnectionStatus::Disconnected(_), _) => {
-            ProviderList::Placeholder("Not connected to oneiricd. Its providers show once it is.")
+            CardList::Placeholder("Not connected to oneiricd. Its providers show once it is.")
         }
-        (ConnectionStatus::Connecting, _) => ProviderList::Placeholder("Connecting to oneiricd…"),
+        (ConnectionStatus::Connecting, _) => CardList::Placeholder("Connecting to oneiricd…"),
         (ConnectionStatus::Connected, None) => {
-            ProviderList::Placeholder("Asking oneiricd for its providers…")
+            CardList::Placeholder("Asking oneiricd for its providers…")
         }
         (ConnectionStatus::Connected, Some([])) => {
-            ProviderList::Placeholder("oneiricd has no providers.")
+            CardList::Placeholder("oneiricd has no providers.")
         }
         (ConnectionStatus::Connected, Some(providers)) => {
-            ProviderList::Cards(providers.iter().map(card).collect())
-        }
-    }
-}
-
-/// What a card's header starts with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CardMark {
-    /// The provider's agent mark.
-    Provider(WireProvider),
-    /// GitHub, for `gh`.
-    Github,
-}
-
-/// A provider (or GitHub) as the section shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProviderCard {
-    pub mark: CardMark,
-    /// As selectors name it (`claude`).
-    pub id: &'static str,
-    /// What people call it (`Claude`).
-    pub name: &'static str,
-    /// Where it stands, in a few words, and in what tone.
-    pub headline: String,
-    pub tone: Tone,
-    /// What else there is to know, one line each: the version, where the
-    /// program is, what to do.
-    pub details: Vec<CardLine>,
-    /// A check is running.
-    pub checking: bool,
-    /// What the Check again button says.
-    pub check_label: &'static str,
-    /// Check again can be asked for now: no check is running.
-    pub can_check: bool,
-}
-
-/// One line under a card's headline.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CardLine {
-    pub text: String,
-    /// `None`: muted, as plain detail.
-    pub tone: Option<Tone>,
-}
-
-impl CardLine {
-    fn muted(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            tone: None,
-        }
-    }
-
-    fn toned(text: impl Into<String>, tone: Tone) -> Self {
-        Self {
-            text: text.into(),
-            tone: Some(tone),
+            CardList::Cards(providers.iter().map(card).collect())
         }
     }
 }
@@ -116,22 +43,18 @@ pub fn names(provider: WireProvider) -> (&'static str, &'static str) {
 
 /// The card for one provider, as the daemon last checked it (while
 /// connected: there is no card otherwise).
-pub fn card(status: &WireProviderStatus) -> ProviderCard {
+pub fn card(status: &WireProviderStatus) -> StatusCard {
     let (name, id) = names(status.provider);
     let (headline, tone, details) = worded(status);
-    ProviderCard {
+    StatusCard {
         mark: CardMark::Provider(status.provider),
         id,
         name,
         headline,
-        tone,
+        tone: Some(tone),
         details,
         checking: status.checking,
-        check_label: if status.checking {
-            "Checking…"
-        } else {
-            "Check again"
-        },
+        check_label: check_label(status.checking),
         can_check: !status.checking,
     }
 }
@@ -275,87 +198,6 @@ fn found(
     (headline, tone, details)
 }
 
-/// GitHub's card: the user's `gh` as the daemon last checked it, and why
-/// the threads' pull requests could not be read last, if they could not.
-pub fn github_card(github: &WireGithub) -> ProviderCard {
-    let (headline, tone, mut details) = match &github.cli {
-        WireGhCli::Unchecked => {
-            let headline = if github.checking {
-                "Checking…"
-            } else {
-                "Not checked yet"
-            };
-            (headline.to_owned(), Tone::Accent, Vec::new())
-        }
-        WireGhCli::Missing { .. } => (
-            "Not found".to_owned(),
-            Tone::Warning,
-            vec![CardLine::toned(
-                "No gh on PATH. Install the GitHub CLI and run gh auth login in a terminal to \
-                 see threads’ pull requests.",
-                Tone::Warning,
-            )],
-        ),
-        WireGhCli::Found {
-            path,
-            version,
-            sign_in,
-        } => {
-            let (headline, tone, hint) = match sign_in {
-                WireGhSignIn::SignedIn { login } => {
-                    (format!("Signed in · {login}"), Tone::Success, None)
-                }
-                WireGhSignIn::SignedOut => (
-                    "Not signed in".to_owned(),
-                    Tone::Warning,
-                    Some(CardLine::toned(
-                        "gh isn’t signed in to github.com. Run gh auth login in a terminal.",
-                        Tone::Warning,
-                    )),
-                ),
-                WireGhSignIn::Failed { reason } => (
-                    "Couldn’t ask gh".to_owned(),
-                    Tone::Warning,
-                    Some(CardLine::toned(
-                        format!("Asking it about its sign-in failed: {reason}"),
-                        Tone::Warning,
-                    )),
-                ),
-            };
-            let mut details: Vec<CardLine> = hint.into_iter().collect();
-            details.push(CardLine::muted(match version {
-                Some(version) => format!("gh {version} · {path}"),
-                None => path.clone(),
-            }));
-            (headline, tone, details)
-        }
-    };
-    if let Some(problem) = &github.problem {
-        details.insert(
-            0,
-            CardLine::toned(
-                format!("Reading pull requests failed: {problem}"),
-                Tone::Warning,
-            ),
-        );
-    }
-    ProviderCard {
-        mark: CardMark::Github,
-        id: "github",
-        name: "GitHub",
-        headline,
-        tone,
-        details,
-        checking: github.checking,
-        check_label: if github.checking {
-            "Checking…"
-        } else {
-            "Check again"
-        },
-        can_check: !github.checking,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,73 +227,8 @@ mod tests {
         }
     }
 
-    fn texts(card: &ProviderCard) -> Vec<&str> {
+    fn texts(card: &StatusCard) -> Vec<&str> {
         card.details.iter().map(|line| line.text.as_str()).collect()
-    }
-
-    fn github(cli: WireGhCli) -> WireGithub {
-        WireGithub {
-            checking: false,
-            checked_at_ms: Some(1),
-            cli,
-            pull_requests: Vec::new(),
-            read_at_ms: None,
-            stale: false,
-            problem: None,
-        }
-    }
-
-    fn gh_found(sign_in: WireGhSignIn) -> WireGhCli {
-        WireGhCli::Found {
-            path: "C:/Program Files/GitHub CLI/gh.exe".into(),
-            version: Some("2.106.0".into()),
-            sign_in,
-        }
-    }
-
-    #[test]
-    fn githubs_card_says_whether_gh_is_signed_in() {
-        let signed_in = github_card(&github(gh_found(WireGhSignIn::SignedIn {
-            login: "octocat".into(),
-        })));
-        assert_eq!(
-            (signed_in.mark, signed_in.id, signed_in.name),
-            (CardMark::Github, "github", "GitHub")
-        );
-        assert_eq!(signed_in.headline, "Signed in · octocat");
-        assert_eq!(signed_in.tone, Tone::Success);
-        assert_eq!(
-            texts(&signed_in),
-            ["gh 2.106.0 · C:/Program Files/GitHub CLI/gh.exe"]
-        );
-        let signed_out = github_card(&github(gh_found(WireGhSignIn::SignedOut)));
-        assert_eq!(signed_out.headline, "Not signed in");
-        assert_eq!(
-            texts(&signed_out)[0],
-            "gh isn’t signed in to github.com. Run gh auth login in a terminal."
-        );
-        let missing = github_card(&github(WireGhCli::Missing {
-            reason: "gh was not found on PATH".into(),
-        }));
-        assert_eq!(
-            (missing.headline.as_str(), missing.tone),
-            ("Not found", Tone::Warning)
-        );
-    }
-
-    #[test]
-    fn a_failed_read_of_the_pull_requests_is_said_first() {
-        let mut sent = github(gh_found(WireGhSignIn::SignedIn {
-            login: "octocat".into(),
-        }));
-        sent.problem = Some("error connecting to api.github.com".into());
-        sent.checking = true;
-        let card = github_card(&sent);
-        assert_eq!(
-            texts(&card)[0],
-            "Reading pull requests failed: error connecting to api.github.com"
-        );
-        assert_eq!((card.check_label, card.can_check), ("Checking…", false));
     }
 
     #[test]
@@ -465,7 +242,7 @@ mod tests {
         let card = card(&status);
         assert_eq!((card.name, card.id), ("Claude", "claude"));
         assert_eq!(card.headline, "Ready · Claude Pro");
-        assert_eq!(card.tone, Tone::Success);
+        assert_eq!(card.tone, Some(Tone::Success));
         assert_eq!(
             texts(&card),
             [
@@ -520,7 +297,7 @@ mod tests {
         );
         let card = card(&status);
         assert_eq!(card.headline, "Too old");
-        assert_eq!(card.tone, Tone::Error);
+        assert_eq!(card.tone, Some(Tone::Error));
         assert!(card.details[0].text.ends_with("Update Claude."));
     }
 
@@ -529,7 +306,7 @@ mod tests {
         let status = status(found_at(tested()), WireSignIn::NoPlan);
         let card = card(&status);
         assert_eq!(card.headline, "No plan reported");
-        assert_eq!(card.tone, Tone::Warning);
+        assert_eq!(card.tone, Some(Tone::Warning));
         assert!(
             card.details[0]
                 .text
@@ -553,7 +330,7 @@ mod tests {
         };
         let not_installed = card_for(WireMissing::NotInstalled, None);
         assert_eq!(not_installed.headline, "Not found");
-        assert_eq!(not_installed.tone, Tone::Error);
+        assert_eq!(not_installed.tone, Some(Tone::Error));
         assert!(texts(&not_installed)[0].starts_with("No claude on PATH or in ~/.local/bin"));
         let not_there = card_for(WireMissing::NotAtPath, Some("D:/claude.exe"));
         assert!(texts(&not_there)[0].starts_with("Nothing runnable at D:/claude.exe."));
@@ -586,7 +363,7 @@ mod tests {
     #[test]
     fn the_list_is_the_providers_the_daemon_sent_in_its_order() {
         let sent = [claude_ready()];
-        let ProviderList::Cards(cards) = list(Some(&sent), &ConnectionStatus::Connected) else {
+        let CardList::Cards(cards) = list(Some(&sent), &ConnectionStatus::Connected) else {
             panic!("expected cards");
         };
         assert_eq!(cards.len(), 1);
@@ -601,19 +378,19 @@ mod tests {
         // What was sent before belongs to a connection that is gone.
         assert_eq!(
             list(Some(&sent), &disconnected),
-            ProviderList::Placeholder("Not connected to oneiricd. Its providers show once it is.")
+            CardList::Placeholder("Not connected to oneiricd. Its providers show once it is.")
         );
         assert_eq!(
             list(None, &ConnectionStatus::Connecting),
-            ProviderList::Placeholder("Connecting to oneiricd…")
+            CardList::Placeholder("Connecting to oneiricd…")
         );
         assert_eq!(
             list(None, &ConnectionStatus::Connected),
-            ProviderList::Placeholder("Asking oneiricd for its providers…")
+            CardList::Placeholder("Asking oneiricd for its providers…")
         );
         assert_eq!(
             list(Some(&[]), &ConnectionStatus::Connected),
-            ProviderList::Placeholder("oneiricd has no providers.")
+            CardList::Placeholder("oneiricd has no providers.")
         );
     }
 }

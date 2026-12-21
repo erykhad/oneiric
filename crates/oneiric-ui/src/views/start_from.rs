@@ -1,4 +1,4 @@
-//! What a draft's own worktree starts from (ADR 0019; the canvas's Git &
+//! What a draft's own worktree starts from (ADR 0022; the canvas's Git &
 //! GitHub page, board 1): tabs for a new branch, an existing branch, a
 //! pull request or an issue; for the last three a search field over what
 //! the daemon found, one row each; then where the worktree starts and on

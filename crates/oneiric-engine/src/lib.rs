@@ -188,10 +188,21 @@ impl EngineHandle {
             .await
     }
 
+    /// The folder git may change for `thread_id` now, or why not, as
+    /// [`oneiric_core::git_folder`] says of the projection: what staging
+    /// asks before it runs.
+    pub async fn git_folder(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Result<WorkingFolder, DecideError>, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(Request::GitFolder { thread_id, reply }, rx).await
+    }
+
     /// The working folder of each thread in a project that neither it
     /// nor its project is archived ([`oneiric_core::State::project_folders`]),
     /// as the projection now says: what the daemon looks up pull requests
-    /// for (ADR 0018).
+    /// for (ADR 0020).
     pub async fn project_folders(&self) -> Result<Vec<(ThreadId, WorkingFolder)>, EngineError> {
         let (reply, rx) = oneshot::channel();
         self.call(Request::ProjectFolders { reply }, rx).await

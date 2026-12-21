@@ -46,8 +46,9 @@
 //! - Right: one panel at a time ([`crate::view_model::RightPanel`]), as
 //!   Zed's dock shows them. The review: Changes and History tabs
 //!   ([`crate::view_model::RightTab`]): Changes lists the selected
-//!   thread's changed files under its branch (`changes`), History says it
-//!   has nothing yet, as Zed's empty panels do; after them, a button that lets the pane fill
+//!   thread's changed files under its branch (`changes`), History the
+//!   commits its `HEAD` reaches, local ones apart from remote ones, as
+//!   Zed's History tab lists them (`commits`); after them, a button that lets the pane fill
 //!   the window and a "More" menu. Or the subagents (`subagents`): the
 //!   selected thread's subagents and background commands, a subagent
 //!   opening to its conversation.
@@ -59,6 +60,7 @@
 
 mod cards;
 mod changes;
+mod commits;
 mod conversation;
 mod git;
 pub mod settings;
@@ -66,6 +68,7 @@ mod start_from;
 use crate::view_model::auto_resume::{
     self, AUTO_RESUME_HEADING, AUTO_RESUME_LABEL, AutoResumeChoice, AutoResumeOption,
 };
+mod setup;
 mod subagents;
 use gpui::{
     Action, Anchor, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
@@ -134,15 +137,30 @@ pub enum WorkspaceEvent {
     /// `before`: the conversation is scrolled to its earliest row. It
     /// arrives through [`WorkspaceView::transcript_page`].
     ReadTranscript { thread_id: ThreadId, before: u64 },
-    /// Ask the daemon to read the followed thread's git status again. It
-    /// arrives through [`WorkspaceView::git_status`].
-    RefreshGitStatus,
+    /// Stage (or, with `staged` false, unstage) `paths` in `thread_id`'s
+    /// working folder (a checkbox or Stage All); its status follows.
+    StageFiles {
+        thread_id: ThreadId,
+        paths: Vec<String>,
+        staged: bool,
+    },
+    /// Read `thread_id`'s changes from `source` (a branch against its
+    /// base, a commit, a turn); they arrive through
+    /// [`WorkspaceView::changes_read`].
+    ReadChanges {
+        request_id: u64,
+        thread_id: ThreadId,
+        source: oneiric_protocol::git::WireChangesSource,
+    },
+    /// Read what `thread_id`'s Changes mode menu offers; it arrives
+    /// through [`WorkspaceView::change_sources`].
+    ReadChangeSources { thread_id: ThreadId },
     /// Ask the daemon to draft a commit message for `thread_id`'s changes,
     /// for the commit message editor. It arrives through
     /// [`WorkspaceView::commit_draft`].
     DraftCommitMessage { thread_id: ThreadId },
     /// Ask the daemon what a draft's worktree in `project_id` can start
-    /// from (ADR 0019). What it finds arrives through
+    /// from (ADR 0022). What it finds arrives through
     /// [`WorkspaceView::start_points`] under `search`.
     FindStartPoints {
         search: u64,
@@ -477,13 +495,15 @@ pub struct WorkspaceView {
     composer: Entity<InputState>,
     /// The selected thread's composer: what is typed there is a message.
     message: Entity<InputState>,
-    /// The commit message editor's field, while it is open.
-    commit_input: git::CommitInput,
+    /// The Changes tab's commit box (board 0).
+    commit_box: git::CommitBox,
+    /// The Changes tab's mode menu, while it is open.
+    mode_menu: Option<gpui::WeakEntity<gpui_component::menu::PopupMenu>>,
     /// The placeholder it was last given ([`Self::sync_message_placeholder`]).
     message_placeholder: &'static str,
     /// The field in the row being renamed; one rename at a time.
     rename: Entity<InputState>,
-    /// The draft's start picker's search field (ADR 0019).
+    /// The draft's start picker's search field (ADR 0022).
     start_search: Entity<InputState>,
     /// Where its list is scrolled to.
     start_scroll: VirtualListScrollHandle,
@@ -599,7 +619,8 @@ impl WorkspaceView {
             model,
             composer,
             message,
-            commit_input: None,
+            commit_box: git::CommitBox::new(window, cx),
+            mode_menu: None,
             message_placeholder: MESSAGE_PLACEHOLDER,
             rename,
             start_search,
@@ -754,6 +775,48 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.model.changes_mut().set(thread_id, status);
+        if self.model.changes().thread_id() == Some(thread_id) {
+            for request in self.model.changes_mut().after_status() {
+                self.request_changes(request, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The daemon read `thread_id`'s changes from `source`.
+    pub fn changes_read(
+        &mut self,
+        request_id: u64,
+        thread_id: ThreadId,
+        source: oneiric_protocol::git::WireChangesSource,
+        changes: oneiric_protocol::git::WireSourceChanges,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .changes_mut()
+            .changes_read(request_id, thread_id, &source, changes);
+        cx.notify();
+    }
+
+    /// The daemon read what `thread_id`'s Changes mode menu offers.
+    pub fn change_sources(
+        &mut self,
+        thread_id: ThreadId,
+        sources: oneiric_protocol::git::WireChangeSources,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.changes_mut().sources_read(thread_id, sources);
+        // The mode menu, if open, offers what just came.
+        if let Some(menu) = self.mode_menu.as_ref().and_then(gpui::WeakEntity::upgrade) {
+            let items = self.model.changes().mode_menu();
+            let view = cx.entity().downgrade();
+            menu.update(cx, |menu, cx| {
+                menu.rebuild(window, cx, move |popup, window, cx| {
+                    changes::fill_mode_menu(popup, items, view, window, cx)
+                });
+            });
+        }
         cx.notify();
     }
 
@@ -845,9 +908,8 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// The plan usage the daemon sent, for the status bar's meter.
     /// GitHub as the daemon last read it: each thread's pull request, for
-    /// the sidebar and the branch row.
+    /// the sidebar.
     pub fn set_github(
         &mut self,
         github: &oneiric_protocol::github::WireGithub,
@@ -869,6 +931,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// The plan usage the daemon sent, for the status bar's meter.
     pub fn set_usage(&mut self, usage: WireUsage, cx: &mut Context<Self>) {
         self.model.set_usage(Some(usage));
         cx.notify();
@@ -1004,6 +1067,13 @@ impl WorkspaceView {
     /// daemon's `providers.claude.autoResume`, as it last sent it.
     pub fn set_auto_resume_setting(&mut self, on: Option<bool>, cx: &mut Context<Self>) {
         self.model.set_auto_resume_setting(on);
+        cx.notify();
+    }
+
+    /// Whether the git button asks before committing on the default
+    /// branch: the daemon's `git.confirmDefaultBranchCommit`.
+    pub fn set_commit_guard_setting(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.model.set_commit_guard_setting(on);
         cx.notify();
     }
 
@@ -1665,7 +1735,7 @@ impl WorkspaceView {
                                 .gap_2()
                                 .children(self.render_approvals(cx))
                                 // The issue the thread started from goes
-                                // with its first message (ADR 0019).
+                                // with its first message (ADR 0022).
                                 .children(self.model.seed_note().map(|note| {
                                     div()
                                         .px_1()
@@ -1826,22 +1896,31 @@ impl WorkspaceView {
     }
 
     /// The right pane: its tabs, Changes and History. Changes shows the
-    /// selected thread's git status (`changes`); History, and Changes
-    /// while no thread is selected, say they have nothing yet, as Zed's
-    /// empty panels do.
-    fn render_right(&mut self, cx: &mut Context<Self>) -> Pane {
+    /// selected thread's git status (`changes`), History its commits
+    /// (`commits`); with no thread selected they say they have
+    /// nothing yet, as Zed's empty panels do.
+    fn render_right(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Pane {
         if self.model.right_panel() == RightPanel::Subagents {
             return self.render_subagents(cx);
         }
         let open = self.model.right_tab();
+        let changed = self
+            .model
+            .selected_thread()
+            .and(self.model.changes().count())
+            .filter(|count| *count > 0);
         let tabs = RightTab::ALL
             .into_iter()
             .fold(PanelTabs::new(), |tabs, tab| {
-                tabs.tab(
+                let tabs = tabs.tab(
                     Tag::new(selector::right_tab(tab.label()), Role::Tab, tab.label()),
                     tab == open,
                     cx.listener(move |this, _, _window, cx| this.select_right_tab(tab, cx)),
-                )
+                );
+                match tab {
+                    RightTab::Changes => tabs.count(changed.map(|count| format!("({count})"))),
+                    RightTab::History => tabs,
+                }
             });
         let full_screen = self.model.full_screen_toggle();
         let full_screen_icon = match full_screen {
@@ -1870,10 +1949,12 @@ impl WorkspaceView {
                 }),
             )
         });
-        let body = if open == RightTab::Changes && self.model.selected_thread().is_some() {
-            self.render_changes(cx)
-        } else {
-            EmptyState::new(open.placeholder()).into_any_element()
+        let body = match open {
+            _ if self.model.selected_thread().is_none() => {
+                EmptyState::new(open.placeholder()).into_any_element()
+            }
+            RightTab::Changes => self.render_changes(window, cx),
+            RightTab::History => self.render_commits(cx),
         };
         Pane::new().body(tabs.end(toggle).end(more)).body(body)
     }
@@ -2040,6 +2121,12 @@ impl WorkspaceView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        // A new worktree's setup, over the composer, while it lists steps.
+        let setup = match kind {
+            ComposerKind::Message => self.model.setup_steps(),
+            ComposerKind::Draft => None,
+        }
+        .map(|steps| setup::setup_steps(steps, cx));
         let colors = cx.colors();
         let (input, input_tag, send_tag) = match kind {
             ComposerKind::Draft => (
@@ -2175,11 +2262,6 @@ impl WorkspaceView {
                             .id(selector::WORKTREE_HINT)
                             .min_w_0()
                             .truncate()
-                            .when(hint.failed, |label| {
-                                label.text_color(
-                                    colors.color(Color::Tone(crate::view_model::Tone::Error)),
-                                )
-                            })
                             .child(hint.text.clone())
                             .tooltip(move |window, cx| {
                                 Tooltip::new(tooltip.clone()).build(window, cx)
@@ -2194,6 +2276,9 @@ impl WorkspaceView {
         div()
             .flex()
             .flex_col()
+            .when_some(setup, |composer, steps| {
+                composer.child(div().pb_2().child(steps))
+            })
             .child(
                 div()
                     .rounded(Radius::Surface.px())
@@ -2799,7 +2884,7 @@ impl Render for WorkspaceView {
         // screen, the right pane alone.
         let full_screen = self.model.right_panel_full_screen();
         let main = if full_screen {
-            self.render_right(cx).into_any_element()
+            self.render_right(window, cx).into_any_element()
         } else {
             h_resizable("workspace-main")
                 .child(resizable_panel().child(self.render_center(window, cx)))
@@ -2809,7 +2894,7 @@ impl Render for WorkspaceView {
                         .size_range(RIGHT_MIN_WIDTH..RIGHT_MAX_WIDTH)
                         .fixed()
                         .visible(self.model.right_panel_open())
-                        .child(self.render_right(cx)),
+                        .child(self.render_right(window, cx)),
                 )
                 .into_any_element()
         };

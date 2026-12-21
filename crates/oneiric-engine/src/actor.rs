@@ -50,6 +50,10 @@ pub(crate) enum Request {
         thread_id: ThreadId,
         reply: oneshot::Sender<Option<WorkingFolder>>,
     },
+    GitFolder {
+        thread_id: ThreadId,
+        reply: oneshot::Sender<Result<WorkingFolder, oneiric_core::DecideError>>,
+    },
     ProjectFolders {
         reply: oneshot::Sender<Vec<(ThreadId, WorkingFolder)>>,
     },
@@ -206,6 +210,9 @@ impl<C: Clock> Actor<C> {
             Request::WorkingFolder { thread_id, reply } => {
                 let _ = reply.send(self.state.working_folder(thread_id));
             }
+            Request::GitFolder { thread_id, reply } => {
+                let _ = reply.send(oneiric_core::git_folder(&self.state, thread_id));
+            }
             Request::ProjectFolders { reply } => {
                 let _ = reply.send(self.state.project_folders());
             }
@@ -309,7 +316,11 @@ impl<C: Clock> Actor<C> {
             next_thread_id: self.state.next_thread_id(),
             next_project_id: self.state.next_project_id(),
         };
-        let decision = oneiric_core::decide(&self.state, command, ctx)?;
+        let mut decision = oneiric_core::decide(&self.state, command, ctx)?;
+        // Turn snapshots (ADR 0018) go first, so a turn's start snapshot
+        // is asked for before its provider runs.
+        let snapshots = oneiric_core::snapshot_effects(&self.state, &decision);
+        decision.effects.splice(0..0, snapshots);
         self.commit(now, decision, finishes)
     }
 

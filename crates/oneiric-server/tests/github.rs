@@ -1,4 +1,4 @@
-//! Threads' pull requests end to end (ADR 0018): a real daemon in-process,
+//! Threads' pull requests end to end (ADR 0020): a real daemon in-process,
 //! a client speaking the protocol, the user's real `git` reading
 //! repositories in temporary folders, and a fake `gh` answering as the
 //! real one does (`oneiric_github::testing::FakeGh`), so GitHub is never
@@ -271,7 +271,7 @@ async fn a_signed_out_gh_says_so_and_queries_nothing() {
     ));
     assert!(github.pull_requests.is_empty());
 
-    // Signing in shows once the user checks again.
+    // Signing in shows at once when the user checks again.
     gh.set_login(Some("octocat"));
     gh.set_pull_request(
         "octo",
@@ -285,6 +285,36 @@ async fn a_signed_out_gh_says_so_and_queries_nothing() {
         github.pull_requests[0].pull_request.state,
         WirePullRequestState::Draft
     );
+}
+
+/// While `gh` is not signed in, every round asks it again (no GraphQL
+/// points), so signing in in a terminal shows without a click.
+#[tokio::test]
+async fn signing_in_shows_on_the_next_round_without_asking() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = repository(
+        folder.path(),
+        "app",
+        "https://github.com/octo/app",
+        "eng-412",
+    );
+    let gh = FakeGh::signed_out();
+    let daemon = TestDaemon::start_with_github(gh.clone()).await;
+    let mut client = connect(&daemon).await;
+    thread_in(&mut client, &app, 1).await;
+    client.watch_github().await.unwrap();
+    until_github(&mut client, |github| github.checked_at_ms.is_some()).await;
+
+    gh.set_login(Some("octocat"));
+    gh.set_pull_request("octo", "app", "eng-412", Some(pull(7, PrState::Open, None)));
+    let github = until_github(&mut client, |github| !github.pull_requests.is_empty()).await;
+    assert!(matches!(
+        github.cli,
+        WireGhCli::Found {
+            sign_in: WireGhSignIn::SignedIn { .. },
+            ..
+        }
+    ));
 }
 
 #[tokio::test]
@@ -328,4 +358,27 @@ async fn without_gh_the_daemon_says_it_is_missing() {
         matches!(github.cli, WireGhCli::Missing { .. }),
         "{github:?}"
     );
+}
+
+/// The user's `git` is checked with `gh`, for the settings window's
+/// Source Control section; the tests' machine has one on `PATH`.
+#[tokio::test]
+async fn the_users_git_is_checked_with_gh() {
+    let daemon = TestDaemon::start().await;
+    let mut client = connect(&daemon).await;
+    client.watch_github().await.unwrap();
+    let github = until_github(&mut client, |github| github.checked_at_ms.is_some()).await;
+    match &github.git {
+        oneiric_protocol::git::WireGitProgram::Found {
+            path,
+            version: Some(version),
+        } => {
+            assert!(std::path::Path::new(path).is_absolute(), "{path}");
+            assert!(
+                version.starts_with(|c: char| c.is_ascii_digit()),
+                "{version}"
+            );
+        }
+        other => panic!("git not found: {other:?}"),
+    }
 }

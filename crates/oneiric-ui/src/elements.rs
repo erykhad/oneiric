@@ -59,7 +59,7 @@ pub mod selector {
     /// or a worktree of its own.
     pub const DRAFT_LOCAL_CHECKOUT: &str = "draft-local-checkout";
     pub const DRAFT_OWN_WORKTREE: &str = "draft-own-worktree";
-    /// What a draft's worktree starts from (ADR 0019): the search field,
+    /// What a draft's worktree starts from (ADR 0022): the search field,
     /// and the box that puts a picked issue in the first message. Its
     /// tabs are [`start_tab`], its rows `start-point-<index>`.
     pub const START_SEARCH: &str = "start-search";
@@ -98,21 +98,25 @@ pub mod selector {
     pub const ACCOUNT_BUTTON: &str = "account-button";
     /// The wait notice's button that opens the thread's auto-resume menu.
     pub const AUTO_RESUME_BUTTON: &str = "auto-resume-button";
-    /// The git button (the Changes tab's branch row), its menu, and why
-    /// its last action stopped.
-    pub const GIT_BUTTON: &str = "git-button";
-    pub const GIT_MENU: &str = "git-menu";
-    pub const GIT_FAILURE: &str = "git-failure";
-    /// The branch row's pull request number (ADR 0018).
-    pub const GIT_PULL_REQUEST: &str = "git-pull-request";
+    /// The branch row's remote button (Fetch, Push, Pull) and its menu,
+    /// and the last commit's Uncommit.
+    pub const GIT_REMOTE: &str = "git-remote";
+    pub const GIT_REMOTE_MENU: &str = "git-remote-menu";
+    pub const UNCOMMIT: &str = "uncommit";
+    /// The commit editor's Commit button and its menu.
+    pub const GIT_COMMIT: &str = "git-commit";
+    pub const GIT_COMMIT_MENU: &str = "git-commit-menu";
     /// "Commit straight to main?"'s buttons.
     pub const GIT_GUARD_NEW_BRANCH: &str = "git-guard-new-branch";
     pub const GIT_GUARD_CANCEL: &str = "git-guard-cancel";
     pub const GIT_GUARD_COMMIT: &str = "git-guard-commit";
-    /// The commit message editor's field and buttons.
+    /// The commit editor's field, its expand button and the button that
+    /// asks for a drafted message.
     pub const COMMIT_MESSAGE_INPUT: &str = "commit-message-input";
-    pub const COMMIT_MESSAGE_SUBMIT: &str = "commit-message-submit";
-    pub const COMMIT_MESSAGE_CANCEL: &str = "commit-message-cancel";
+    pub const COMMIT_EXPAND: &str = "commit-expand";
+    pub const COMMIT_GENERATE: &str = "commit-generate";
+    /// The commit checked out, the Changes tab's last row.
+    pub const LAST_COMMIT: &str = "last-commit";
     /// The delete dialog's buttons.
     pub const DELETE_CANCEL: &str = "delete-cancel";
     pub const DELETE_CONFIRM: &str = "delete-confirm";
@@ -124,6 +128,12 @@ pub mod selector {
     pub const SETTINGS_NOTICE: &str = "settings-notice";
     /// What the Providers section says when it has no list.
     pub const SETTINGS_PROVIDERS: &str = "settings-providers";
+    /// The Source Control section's version control list, while it waits
+    /// for the daemon.
+    pub const SETTINGS_VERSION_CONTROL: &str = "settings-version-control";
+    /// The Source Control section's source control providers list, while
+    /// it waits for the daemon.
+    pub const SETTINGS_SOURCE_CONTROL_PROVIDERS: &str = "settings-source-control-providers";
 
     pub fn thread_row(id: ThreadId) -> String {
         format!("thread-row-{}", id.get())
@@ -161,6 +171,11 @@ pub mod selector {
     /// The queue over the selected thread's composer, its Clear All, and
     /// each queued message's row and buttons, by its number in the queue.
     pub const QUEUE_LIST: &str = "queue-list";
+    /// The new worktree's setup over the selected thread's composer, and
+    /// its buttons for a failed step.
+    pub const SETUP_STEPS: &str = "setup-steps";
+    pub const RETRY_SETUP_BUTTON: &str = "retry-setup-button";
+    pub const SKIP_SETUP_BUTTON: &str = "skip-setup-button";
     pub const CLEAR_QUEUE_BUTTON: &str = "clear-queue-button";
 
     /// The selected thread's conversation, a virtualized list.
@@ -227,14 +242,42 @@ pub mod selector {
     pub const SUBAGENT_BACK: &str = "subagent-back";
     pub const SUBAGENT_CONVERSATION: &str = "subagent-conversation";
 
-    /// The Changes tab's list of files, a virtualized list, and its
-    /// refresh button.
+    /// The Changes tab's list of files, a virtualized list.
     pub const CHANGES: &str = "changes";
-    pub const CHANGES_REFRESH: &str = "changes-refresh";
+    /// The Changes header's view options menu (Zed's), and its Stage All
+    /// (or Unstage All).
+    pub const VIEW_OPTIONS: &str = "view-options";
+    pub const STAGE_ALL: &str = "stage-all";
+    pub const STAGE_ALL_MENU: &str = "stage-all-menu";
+    /// The Changes header's mode menu ("Uncommitted").
+    pub const CHANGES_MODE: &str = "changes-mode";
 
     /// A file's row in the Changes tab, by its index in the list.
     pub fn change_file(index: usize) -> String {
         format!("change-file-{index}")
+    }
+
+    /// The checkbox of the file in row `index` of the Changes list.
+    pub fn change_file_checkbox(index: usize) -> String {
+        format!("change-file-checkbox-{index}")
+    }
+
+    /// The header of the Changes list's section `title` ("Tracked"), and
+    /// its checkbox.
+    pub fn change_section(title: &str) -> String {
+        format!("change-section-{}", title.to_lowercase())
+    }
+
+    pub fn change_section_checkbox(title: &str) -> String {
+        format!("change-section-checkbox-{}", title.to_lowercase())
+    }
+
+    /// The History tab's list of commits, a virtualized list.
+    pub const COMMITS: &str = "commits";
+
+    /// A commit's row in the History tab, by its index in the list.
+    pub fn commit(index: usize) -> String {
+        format!("commit-{index}")
     }
 
     /// A task's row in the subagents pane, by its id.
@@ -349,6 +392,11 @@ pub mod selector {
         format!("settings-change-{key}")
     }
 
+    /// The text field of a command setting (`git.setupScript`).
+    pub fn settings_field(key: &str) -> String {
+        format!("settings-field-{key}")
+    }
+
     /// The card of a provider (`claude`) in the Providers section.
     pub fn settings_provider(id: &str) -> String {
         format!("settings-provider-{id}")
@@ -357,6 +405,17 @@ pub mod selector {
     /// A provider's Check again button.
     pub fn settings_provider_check(id: &str) -> String {
         format!("settings-provider-check-{id}")
+    }
+
+    /// The card of a program (`git`, `github`) in the Source Control
+    /// section.
+    pub fn settings_source_control(id: &str) -> String {
+        format!("settings-source-control-{id}")
+    }
+
+    /// A Source Control card's Check again button.
+    pub fn settings_source_control_check(id: &str) -> String {
+        format!("settings-source-control-check-{id}")
     }
 }
 

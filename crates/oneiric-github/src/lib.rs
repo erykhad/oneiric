@@ -1,4 +1,4 @@
-//! GitHub, through the user's own `gh` CLI (ADR 0018): whether it is
+//! GitHub, through the user's own `gh` CLI (ADR 0020): whether it is
 //! installed and signed in ([`check`]), the GitHub repository a git
 //! remote points at ([`Repo::from_remote_url`]), and the pull request of
 //! every branch asked about in one batched GraphQL query

@@ -27,7 +27,7 @@
 //! whether the user's `gh` is installed and signed in and every thread's
 //! pull request, at once and after every change ([`github`]: one query
 //! for every thread, every minute while anyone watches, and when a client
-//! asks; ADR 0018). The connection only translates frames; [`wire`] maps
+//! asks; ADR 0020). The connection only translates frames; [`wire`] maps
 //! domain types to wire types.
 //!
 //! Effects run on [`DaemonExecutor`]: a thread's worktree through the
@@ -65,6 +65,7 @@ mod commit;
 mod git_actions;
 mod git_status;
 mod github;
+mod setup;
 mod start_from;
 #[cfg(feature = "test-support")]
 pub mod test_support;
@@ -319,6 +320,9 @@ struct Connection {
     /// The request each task in `drafts` answers, so one whose task
     /// panicked still gets a reply.
     draft_requests: std::collections::HashMap<tokio::task::Id, u64>,
+    /// Changes and change sources being read for this client, each ending
+    /// in its reply (ADR 0018).
+    reads: JoinSet<ServerMessage>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -394,6 +398,7 @@ impl Connection {
             drafter: shared.claude.drafter,
             drafts: JoinSet::new(),
             draft_requests: std::collections::HashMap::new(),
+            reads: JoinSet::new(),
             shutdown: shared.shutdown,
         }
     }
@@ -463,6 +468,12 @@ impl Connection {
                 Some(done) = self.drafts.join_next_with_id(), if !self.drafts.is_empty() => {
                     self.drafted(done).await?;
                 }
+                Some(done) = self.reads.join_next(), if !self.reads.is_empty() => {
+                    match done {
+                        Ok(reply) => self.send(&reply).await?,
+                        Err(err) => tracing::error!(%err, "reading changes did not finish"),
+                    }
+                }
                 change = stream.next() => {
                     match change.map_err(ConnectionError::Engine)? {
                         Some(change) => {
@@ -524,7 +535,8 @@ impl Connection {
                 request_id,
                 command,
             }) => {
-                let reply = match self.engine.execute(wire::command(command)).await {
+                let command = wire::command(command, &self.settings.borrow());
+                let reply = match self.engine.execute(command).await {
                     Ok(events) => ServerMessage::Accepted {
                         request_id,
                         created_thread: wire::created_thread(&events),
@@ -619,6 +631,20 @@ impl Connection {
                 self.read_git_status();
                 Ok(())
             }
+            Ok(ClientMessage::StageFiles {
+                thread_id,
+                paths,
+                staged,
+            }) => {
+                let thread_id = wire::thread_from_wire(thread_id);
+                if let Err(reason) = git_status::stage(&self.engine, thread_id, paths, staged).await
+                {
+                    tracing::info!(%thread_id, %reason, "staging was refused");
+                }
+                // Refused or not, the client sees how the index stands.
+                self.read_git_status();
+                Ok(())
+            }
             Ok(ClientMessage::ReadTranscript { thread_id, before }) => {
                 let page = self
                     .engine
@@ -642,6 +668,25 @@ impl Connection {
                     commit::reply(request_id, commit::draft(drafter.as_ref(), folder).await)
                 });
                 self.draft_requests.insert(task.id(), request_id);
+                Ok(())
+            }
+            Ok(ClientMessage::ReadChanges {
+                request_id,
+                thread_id,
+                source,
+            }) => {
+                let engine = self.engine.clone();
+                let thread_id = wire::thread_from_wire(thread_id);
+                self.reads.spawn(async move {
+                    git_status::changes(&engine, request_id, thread_id, source).await
+                });
+                Ok(())
+            }
+            Ok(ClientMessage::ReadChangeSources { thread_id }) => {
+                let engine = self.engine.clone();
+                let thread_id = wire::thread_from_wire(thread_id);
+                self.reads
+                    .spawn(async move { git_status::sources(&engine, thread_id).await });
                 Ok(())
             }
             Ok(ClientMessage::FindStartPoints {

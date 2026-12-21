@@ -1,4 +1,4 @@
-//! What a thread's own worktree starts from (ADR 0019), and the branches,
+//! What a thread's own worktree starts from (ADR 0022), and the branches,
 //! pull requests and issues a client offers to start from.
 //!
 //! A client asks with `find_start_points` as the user types; the daemon

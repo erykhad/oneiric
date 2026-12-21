@@ -108,13 +108,14 @@ pub(crate) async fn run_tree(spawn: Spawn, timeout: Duration) -> Result<Ran, Run
         let _ = tokio::task::spawn_blocking(move || tree.kill()).await;
         return Err(RunError::TimedOut(timeout));
     };
-    let stderr = stderr.await.unwrap_or_default();
     // Stdout closed: it has exited or is about to. Reap it, and kill
-    // anything it left behind.
+    // anything it left behind, before waiting for stderr: something it
+    // started may hold stderr open.
     let stopped = tokio::task::spawn_blocking(move || tree.stop(Duration::from_secs(2)))
         .await
         .map_err(|err| RunError::Io(err.to_string()))?
         .map_err(io)?;
+    let stderr = stderr.await.unwrap_or_default();
     let success = match stopped {
         oneiric_process::Stopped::Exited(status) => status.success(),
         oneiric_process::Stopped::Killed {

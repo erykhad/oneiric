@@ -41,6 +41,9 @@ pub(super) enum Pending {
     /// A retry of a thread's turn: nothing to put back; its Retry button
     /// waits meanwhile.
     Retry { thread_id: ThreadId, turn: u64 },
+    /// A retry of a thread's worktree setup, or going on without it:
+    /// nothing to put back; its buttons wait meanwhile.
+    Setup { thread_id: ThreadId },
 }
 
 /// Submissions in flight, and the id the next one gets. Ids start at 1 and
@@ -108,6 +111,14 @@ impl Submissions {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Whether a retry or skip of thread `thread_id`'s worktree setup is
+    /// in flight.
+    pub(super) fn setting_up(&self, thread_id: ThreadId) -> bool {
+        self.in_flight.iter().any(
+            |(_, pending)| matches!(pending, Pending::Setup { thread_id: t } if *t == thread_id),
+        )
     }
 
     /// The submission `id`, no longer in flight, if it was: each outcome

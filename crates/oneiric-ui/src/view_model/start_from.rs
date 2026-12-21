@@ -1,4 +1,4 @@
-//! What a new thread's own worktree starts from (ADR 0019; the canvas's
+//! What a new thread's own worktree starts from (ADR 0022; the canvas's
 //! Git & GitHub page, board 1): a new branch from the default branch, an
 //! existing branch, an open pull request or an issue, picked from what the
 //! daemon finds as the user types.

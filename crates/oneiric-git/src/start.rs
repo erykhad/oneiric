@@ -1,4 +1,4 @@
-//! What a thread's worktree starts from (ADR 0019): fetching `origin` and
+//! What a thread's worktree starts from (ADR 0022): fetching `origin` and
 //! finding its default branch, finding a branch to check out, and the
 //! branches a user picks from.
 
@@ -105,10 +105,13 @@ impl Git {
     }
 
     /// Make a worktree of the repository at `repo` at `path` that checks
-    /// out `checkout`, then copy in the files [`crate::WORKTREE_INCLUDE`]
-    /// names ([`Git::copy_included`]). `path`'s parent folders are made as
-    /// needed; `path` itself must not exist, a new branch must be new, and
-    /// an existing one must not be checked out elsewhere, or git refuses.
+    /// out `checkout`. `path`'s parent folders are made as needed; `path`
+    /// itself must not exist, and a branch must not be checked out
+    /// elsewhere, or git refuses. A new branch must be new, or hold
+    /// nothing `from` does not (what a retry finds when git made the
+    /// branch and the checkout then failed): it is then checked out as it
+    /// is. It copies nothing in: the files [`crate::WORKTREE_INCLUDE`]
+    /// names are [`Git::copy_included`]'s.
     pub fn add_worktree(
         &self,
         repo: &Path,
@@ -126,10 +129,14 @@ impl Git {
             Checkout::NewBranch { branch, from } => {
                 refuse_option(branch)?;
                 refuse_option(from)?;
-                self.run(
-                    repo,
-                    ["worktree", "add", "--no-track", "-b", branch, &path, from],
-                )?;
+                if self.has_branch(repo, branch)? && self.is_within(repo, branch, from)? {
+                    self.run(repo, ["worktree", "add", &path, branch])?;
+                } else {
+                    self.run(
+                        repo,
+                        ["worktree", "add", "--no-track", "-b", branch, &path, from],
+                    )?;
+                }
             }
             Checkout::Existing { branch } => {
                 refuse_option(branch)?;
@@ -148,8 +155,21 @@ impl Git {
                 }
             }
         }
-        self.copy_included(repo, Path::new(path.as_ref()))?;
         Ok(())
+    }
+
+    /// Whether every commit of the local branch `branch` is in `from`, so
+    /// it has none of its own.
+    fn is_within(&self, repo: &Path, branch: &str, from: &str) -> Result<bool, GitError> {
+        let own = self.run(
+            repo,
+            [
+                "rev-list",
+                "--max-count=1",
+                &format!("{from}..refs/heads/{branch}"),
+            ],
+        )?;
+        Ok(own.iter().all(u8::is_ascii_whitespace))
     }
 
     fn is_ref(&self, repo: &Path, name: &str) -> Result<bool, GitError> {
@@ -338,6 +358,38 @@ mod tests {
                 .is_err()
         );
         assert_eq!(subject(&git, &work), "first", "the checkout is untouched");
+    }
+
+    /// An issue's branch may be there already: left by an attempt whose
+    /// checkout failed (nothing of its own), it is taken up; with work of
+    /// its own, it is refused, never built on or reset.
+    #[test]
+    fn a_new_branch_that_exists_is_taken_up_only_with_nothing_of_its_own() {
+        let Repos {
+            git,
+            work,
+            elsewhere,
+            _dir,
+        } = repos();
+        git.fetch_origin(&work).unwrap();
+        let new = |branch| Checkout::NewBranch {
+            branch,
+            from: "origin/main",
+        };
+        run(&git, &work, &["branch", "418-csv"]);
+        let path = elsewhere.join("thread-7");
+        git.add_worktree(&work, &path, new("418-csv")).unwrap();
+        assert_eq!(
+            run(&git, &path, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "418-csv"
+        );
+        run(&git, &work, &["switch", "-q", "-c", "419-mine"]);
+        commit(&git, &work, "mine.txt", "my work");
+        run(&git, &work, &["switch", "-q", "main"]);
+        let refused = git
+            .add_worktree(&work, &elsewhere.join("thread-8"), new("419-mine"))
+            .unwrap_err();
+        assert!(refused.to_string().contains("already exists"), "{refused}");
     }
 
     #[test]

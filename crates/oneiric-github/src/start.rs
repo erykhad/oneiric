@@ -1,4 +1,4 @@
-//! What a thread can start from on GitHub (ADR 0019): a repository's open
+//! What a thread can start from on GitHub (ADR 0022): a repository's open
 //! issues and pull requests, searched as the user types and capped, and
 //! one issue's text to put in a thread's first message.
 //!

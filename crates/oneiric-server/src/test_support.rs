@@ -5,8 +5,9 @@
 //! file of its own in a temporary directory ([`TestDaemon::settings_file`]),
 //! and the plan usage read from a [`FakeUsage`] and Claude's setup from a
 //! [`FakeStatus`], never from the real `claude`, and GitHub from a
-//! [`FakeGh`] (by default one that is not installed), never the real `gh`. By default it runs no
-//! effects and drafts no commit message (as with no `claude` installed);
+//! [`FakeGh`] (by default one that is not installed), never the real
+//! `gh`. By default it runs no effects and drafts no commit message (as
+//! with no `claude` installed);
 //! one started with [`TestDaemon::start_on_disk_with_claude`] runs turns
 //! on a fake `claude` that plays recordings ([`FakeClaude`]) and drafts
 //! with it.
@@ -353,6 +354,22 @@ impl TestDaemon {
             .await
             .expect("the settings for Claude never changed so")
             .expect("the settings are followed");
+    }
+
+    /// Wait (up to 10 s) until the settings the daemon follows satisfy
+    /// `done`: a change to the settings file has reached it.
+    pub async fn until_settings(
+        &self,
+        done: impl Fn(&oneiric_protocol::settings::Settings) -> bool,
+    ) {
+        let mut settings = self.settings.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            settings.wait_for(|loaded| done(&loaded.settings)),
+        )
+        .await
+        .expect("the settings never changed so")
+        .expect("the settings are followed");
     }
 
     pub fn url(&self) -> String {

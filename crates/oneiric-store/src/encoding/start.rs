@@ -1,7 +1,7 @@
 //! How what a thread's worktree starts from is stored (the
 //! `worktree_requested` event's and the `create_worktree` effect's
-//! `start`), since schema 16. Absent, it is the checkout's current commit,
-//! as every worktree before schema 16 started. Own types, mapped
+//! `from`), since schema 18. Absent, it is the checkout's current commit,
+//! as every worktree before schema 18 started. Own types, mapped
 //! explicitly, for the same reason as the events'.
 
 use oneiric_core::StartFrom;

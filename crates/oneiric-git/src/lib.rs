@@ -1,12 +1,14 @@
 //! Git, through the user's own `git` binary (ADR 0014): making a thread's
 //! worktree and copying into it the untracked files its repository's
 //! `.worktreeinclude` names, removing it and its branch again, reading a
-//! folder's status (ADR 0015), and reading what a commit of a working
+//! folder's status (ADR 0015) and its commit history (ADR 0019),
+//! and reading what a commit of a working
 //! folder would hold, to describe it (ADR 0016); and what the git button
-//! runs: committing every change, pushing and pulling (ADR 0017); and
-//! where a folder's branch is pushed, for its pull request (ADR 0018);
-//! and what a worktree starts from: `origin`'s default branch after a
-//! fetch, an existing branch or a pull request's head (ADR 0019).
+//! runs: staging, committing what is staged, pushing, pulling, fetching
+//! and undoing the last commit (ADR 0017); where a folder's branch is
+//! pushed, for its pull request (ADR 0020); and what a worktree starts
+//! from: `origin`'s default branch after a fetch, an existing branch or a
+//! pull request's head (ADR 0022).
 //!
 //! The CLI, not a library: it is what the user's other tools run, it reads
 //! their configuration and hooks, and it refuses to clobber uncommitted
@@ -22,14 +24,20 @@ use std::path::{Path, PathBuf};
 use oneiric_process::{ResolveError, Spawn};
 
 mod actions;
+mod commits;
 mod push_target;
+mod snapshots;
 mod start;
 mod status;
 
 pub use actions::{Commit, Pushed};
+pub use commits::{Author, BranchCommit, BranchCommits, MAX_HISTORY};
 pub use push_target::PushTarget;
+pub use snapshots::{FileChanges, MAX_BRANCHES, MAX_COMMITS, Sources, TurnPoint, turn_ref};
 pub use start::{BranchRef, Checkout, ORIGIN};
-pub use status::{ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Status, Upstream};
+pub use status::{
+    ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Staging, Status, Upstream,
+};
 
 /// The file at a repository's root that names, in `.gitignore` syntax, the
 /// untracked files (such as `.env`) a new worktree gets a copy of: the
@@ -74,21 +82,72 @@ impl Git {
         }
     }
 
+    /// Where this git is: an absolute path.
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    /// Its version, as `git --version` says it after "git version"
+    /// (`2.47.1.windows.1`), for the settings window.
+    pub fn version(&self) -> Result<String, GitError> {
+        let stdout = self.run(&std::env::temp_dir(), ["--version"])?;
+        let said = String::from_utf8_lossy(&stdout);
+        parse_version(&said)
+            .ok_or_else(|| GitError::Failed(format!("unexpected git --version: {}", said.trim())))
+    }
+
     /// Run git in `dir` with `args`, and return what it printed on stdout.
     fn run<I, A>(&self, dir: &Path, args: I) -> Result<Vec<u8>, GitError>
     where
         I: IntoIterator<Item = A>,
         A: AsRef<OsStr>,
     {
-        let finished = Spawn::background(&self.program)
+        self.run_env(dir, args, &[])
+    }
+
+    /// [`Git::run`], with `env` set for git too (a scratch index).
+    fn run_env<I, A>(
+        &self,
+        dir: &Path,
+        args: I,
+        env: &[(&str, &OsStr)],
+    ) -> Result<Vec<u8>, GitError>
+    where
+        I: IntoIterator<Item = A>,
+        A: AsRef<OsStr>,
+    {
+        self.run_with(dir, args, env, None, &[0])
+    }
+
+    /// Run git in `dir` with `args`, `env` set and `input` on its stdin,
+    /// taking any exit code in `ok` as success (`git add --ignore-errors`
+    /// exits 1 when it skipped a file, 128 when it failed).
+    fn run_with<I, A>(
+        &self,
+        dir: &Path,
+        args: I,
+        env: &[(&str, &OsStr)],
+        input: Option<&[u8]>,
+        ok: &[i32],
+    ) -> Result<Vec<u8>, GitError>
+    where
+        I: IntoIterator<Item = A>,
+        A: AsRef<OsStr>,
+    {
+        let mut spawn = Spawn::background(&self.program)
             .current_dir(dir)
             .args(args.into_iter().map(|arg| arg.as_ref().to_owned()))
             // Never wait for a password or an editor nobody can see.
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_EDITOR", "true")
-            .run()
-            .map_err(GitError::Spawn)?;
-        if finished.success() {
+            .env("GIT_EDITOR", "true");
+        for (key, value) in env {
+            spawn = spawn.env(*key, *value);
+        }
+        if let Some(input) = input {
+            spawn = spawn.input(input.to_vec());
+        }
+        let finished = spawn.run().map_err(GitError::Spawn)?;
+        if finished.code.is_some_and(|code| ok.contains(&code)) {
             return Ok(finished.stdout);
         }
         let said = if finished.stderr.iter().all(u8::is_ascii_whitespace) {
@@ -102,6 +161,35 @@ impl Git {
         } else {
             message
         }))
+    }
+
+    /// Whether the repository at `repo` has a local branch `branch`.
+    pub fn has_branch(&self, repo: &Path, branch: &str) -> Result<bool, GitError> {
+        let listed = self.run(
+            repo,
+            [
+                OsStr::new("branch"),
+                OsStr::new("--list"),
+                OsStr::new("--"),
+                OsStr::new(branch),
+            ],
+        )?;
+        Ok(!listed.iter().all(u8::is_ascii_whitespace))
+    }
+
+    /// Whether `path` (which must exist) is one of the repository at
+    /// `repo`'s worktrees, as git lists them.
+    pub fn is_worktree(&self, repo: &Path, path: &Path) -> Result<bool, GitError> {
+        let Ok(path) = fs::canonicalize(path) else {
+            return Ok(false);
+        };
+        let listed = self.run(repo, ["worktree", "list", "--porcelain"])?;
+        Ok(listed
+            .split(|byte| *byte == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .filter_map(|field| field.strip_prefix(b"worktree "))
+            .filter_map(|listed| fs::canonicalize(String::from_utf8_lossy(listed).as_ref()).ok())
+            .any(|listed| listed == path))
     }
 
     /// Remove the worktree of the repository at `repo` that is at `path`,
@@ -128,16 +216,7 @@ impl Git {
     /// not. One that does not exist is no error; one checked out in a
     /// worktree is refused by git.
     pub fn delete_branch(&self, repo: &Path, branch: &str) -> Result<(), GitError> {
-        let listed = self.run(
-            repo,
-            [
-                OsStr::new("branch"),
-                OsStr::new("--list"),
-                OsStr::new("--"),
-                OsStr::new(branch),
-            ],
-        )?;
-        if listed.iter().all(u8::is_ascii_whitespace) {
+        if !self.has_branch(repo, branch)? {
             return Ok(());
         }
         self.run(
@@ -327,6 +406,13 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), GitError> {
     Ok(())
 }
 
+/// The version in `git --version`'s first line (`git version 2.47.1`).
+fn parse_version(stdout: &str) -> Option<String> {
+    let version = stdout.lines().next()?.trim().strip_prefix("git version ")?;
+    let version = version.trim();
+    (!version.is_empty()).then(|| version.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,12 +433,16 @@ mod tests {
         (dir, git)
     }
 
-    /// A new branch `branch` from the current commit.
-    fn new_branch(branch: &str) -> Checkout<'_> {
-        Checkout::NewBranch {
+    /// Make the worktree on a new branch `branch` from the current commit
+    /// and copy its files in, as the daemon does.
+    fn add_worktree(git: &Git, repo: &Path, path: &Path, branch: &str) -> Result<(), GitError> {
+        let checkout = Checkout::NewBranch {
             branch,
             from: "HEAD",
-        }
+        };
+        git.add_worktree(repo, path, checkout)?;
+        git.copy_included(repo, path)?;
+        Ok(())
     }
 
     fn branch_of(git: &Git, dir: &Path) -> String {
@@ -361,19 +451,36 @@ mod tests {
     }
 
     #[test]
+    fn the_version_is_what_git_version_says_after_its_name() {
+        assert_eq!(
+            parse_version("git version 2.47.1.windows.1\n").as_deref(),
+            Some("2.47.1.windows.1")
+        );
+        assert_eq!(
+            parse_version("git version 2.39.5 (Apple Git-154)\n").as_deref(),
+            Some("2.39.5 (Apple Git-154)")
+        );
+        assert_eq!(parse_version("something else"), None);
+        assert_eq!(parse_version(""), None);
+    }
+
+    #[test]
+    fn the_users_git_says_its_version() {
+        let git = Git::find().unwrap();
+        let version = git.version().unwrap();
+        assert!(
+            version.starts_with(|c: char| c.is_ascii_digit()),
+            "{version}"
+        );
+        assert!(git.program().is_absolute());
+    }
+
+    #[test]
     fn a_worktree_is_made_on_a_new_branch_outside_the_repository() {
         let (repo, git) = repo();
         let elsewhere = tempfile::tempdir().unwrap();
         let path = elsewhere.path().join("app").join("thread-2");
-        git.add_worktree(
-            repo.path(),
-            &path,
-            Checkout::NewBranch {
-                branch: "oneiric/thread-2",
-                from: "HEAD",
-            },
-        )
-        .unwrap();
+        add_worktree(&git, repo.path(), &path, "oneiric/thread-2").unwrap();
         assert_eq!(fs::read_to_string(path.join("README.md")).unwrap(), "hello");
         assert_eq!(branch_of(&git, &path), "oneiric/thread-2");
         assert_eq!(
@@ -394,8 +501,7 @@ mod tests {
         fs::write(root.join(WORKTREE_INCLUDE), ".env\nnode_modules/\n").unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let path = elsewhere.path().join("wt");
-        git.add_worktree(root, &path, new_branch("oneiric/thread-3"))
-            .unwrap();
+        add_worktree(&git, root, &path, "oneiric/thread-3").unwrap();
         assert_eq!(fs::read_to_string(path.join(".env")).unwrap(), "KEY=1\n");
         assert_eq!(
             fs::read_to_string(path.join("node_modules").join("pkg").join("index.js")).unwrap(),
@@ -410,8 +516,7 @@ mod tests {
         fs::write(repo.path().join(".env"), "KEY=1\n").unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let path = elsewhere.path().join("wt");
-        git.add_worktree(repo.path(), &path, new_branch("b"))
-            .unwrap();
+        add_worktree(&git, repo.path(), &path, "b").unwrap();
         assert!(!path.join(".env").exists());
     }
 
@@ -419,9 +524,7 @@ mod tests {
     fn a_folder_that_is_not_a_repository_fails_with_what_git_said() {
         let plain = tempfile::tempdir().unwrap();
         let git = Git::find().unwrap();
-        let err = git
-            .add_worktree(plain.path(), &plain.path().join("wt"), new_branch("b"))
-            .unwrap_err();
+        let err = add_worktree(&git, plain.path(), &plain.path().join("wt"), "b").unwrap_err();
         assert!(
             matches!(&err, GitError::Failed(message) if message.contains("not a git repository")),
             "{err}"
@@ -520,17 +623,28 @@ mod tests {
         );
     }
 
+    /// A retry after git made the branch but not the worktree takes that
+    /// branch up; the worktree it makes is then listed.
+    #[test]
+    fn a_worktree_is_made_on_its_branch_if_that_exists_already() {
+        let (repo, git) = repo();
+        git.run(repo.path(), ["branch", "oneiric/thread-6"])
+            .unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let path = elsewhere.path().join("wt");
+        assert!(!git.is_worktree(repo.path(), &path).unwrap());
+        add_worktree(&git, repo.path(), &path, "oneiric/thread-6").unwrap();
+        assert_eq!(branch_of(&git, &path), "oneiric/thread-6");
+        assert!(git.is_worktree(repo.path(), &path).unwrap());
+        assert!(!git.is_worktree(repo.path(), elsewhere.path()).unwrap());
+    }
+
     #[test]
     fn a_branch_that_exists_is_refused() {
         let (repo, git) = repo();
         let elsewhere = tempfile::tempdir().unwrap();
-        let err = git
-            .add_worktree(
-                repo.path(),
-                &elsewhere.path().join("wt"),
-                new_branch("main"),
-            )
-            .unwrap_err();
+        let err =
+            add_worktree(&git, repo.path(), &elsewhere.path().join("wt"), "main").unwrap_err();
         assert!(matches!(err, GitError::Failed(_)), "{err}");
     }
 
@@ -546,8 +660,7 @@ mod tests {
         let (repo, git) = repo();
         let elsewhere = tempfile::tempdir().unwrap();
         let path = elsewhere.path().join("app").join("thread-4");
-        git.add_worktree(repo.path(), &path, new_branch("oneiric/thread-4"))
-            .unwrap();
+        add_worktree(&git, repo.path(), &path, "oneiric/thread-4").unwrap();
         fs::write(path.join("README.md"), "changed").unwrap();
         fs::write(path.join("new.txt"), "untracked").unwrap();
         git.remove_worktree(repo.path(), &path).unwrap();
@@ -569,8 +682,7 @@ mod tests {
         let (repo, git) = repo();
         let elsewhere = tempfile::tempdir().unwrap();
         let path = elsewhere.path().join("wt");
-        git.add_worktree(repo.path(), &path, new_branch("oneiric/thread-5"))
-            .unwrap();
+        add_worktree(&git, repo.path(), &path, "oneiric/thread-5").unwrap();
         fs::remove_dir_all(&path).unwrap();
         git.remove_worktree(repo.path(), &path).unwrap();
         let listed = git.run(repo.path(), ["worktree", "list"]).unwrap();

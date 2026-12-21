@@ -1,4 +1,4 @@
-//! GitHub for every connection (ADR 0018): whether the user's `gh` is
+//! GitHub for every connection (ADR 0020): whether the user's `gh` is
 //! installed and signed in, and the pull request of every thread whose
 //! branch has one.
 //!
@@ -14,8 +14,13 @@
 //! in one query through `oneiric-github`.
 //!
 //! `gh` itself is checked (found, its version, `gh auth status`) on the
-//! first round, when a client asks, and after a query fails (the user may
-//! have signed out); not every round, since its sign-in rarely changes.
+//! first round, when a client asks, after a query fails (the user may
+//! have signed out), and every round while it is missing or not signed in
+//! (so signing in in a terminal shows by itself; none of it costs GraphQL
+//! points); not every round once signed in, since its sign-in rarely
+//! changes. The user's `git` is checked with it (found on `PATH`, its
+//! version), for the settings window's Source Control section, and every
+//! round while it is missing.
 //!
 //! What it finds is observed, not recorded (ADR 0015): no event, no table,
 //! read again after a restart. It is held in a `tokio::sync::watch`
@@ -31,6 +36,7 @@ use oneiric_core::{ThreadId, WorkingFolder};
 use oneiric_engine::{EngineError, EngineHandle};
 use oneiric_git::Git;
 use oneiric_github::{Checks, GhCheck, Head, PrState, PullRequest, Repo, Review, SignIn};
+use oneiric_protocol::git::WireGitProgram;
 use oneiric_protocol::github::{
     WireChecks, WireGhCli, WireGhSignIn, WireGithub, WirePullRequest, WirePullRequestState,
     WireReviewDecision, WireThreadPullRequest,
@@ -80,11 +86,43 @@ pub(crate) struct GithubReport {
     pub checked_at_ms: Option<u64>,
     /// `None` before the first check.
     pub cli: Option<GhCheck>,
+    /// The user's `git`; `None` before the first check.
+    pub git: Option<GitProgram>,
     /// Each thread's pull request, with the branch it is for, by thread.
     pub pull_requests: BTreeMap<ThreadId, (Head, PullRequest)>,
     pub read_at_ms: Option<u64>,
     /// The last read failed, and why.
     pub problem: Option<String>,
+}
+
+/// The user's `git` as a check found it: where it is and its version, or
+/// why there is none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GitProgram {
+    Missing(String),
+    Found {
+        path: PathBuf,
+        version: Option<String>,
+    },
+}
+
+/// Find the user's `git` and ask its version, off the async runtime.
+async fn check_git() -> GitProgram {
+    let checked = tokio::task::spawn_blocking(|| match Git::find() {
+        Err(err) => GitProgram::Missing(err.to_string()),
+        Ok(git) => {
+            let version = git
+                .version()
+                .inspect_err(|err| tracing::warn!(%err, "reading git's version failed"))
+                .ok();
+            GitProgram::Found {
+                path: git.program().to_owned(),
+                version,
+            }
+        }
+    })
+    .await;
+    checked.unwrap_or_else(|err| GitProgram::Missing(err.to_string()))
 }
 
 /// Follows the daemon's GitHub monitor. Clones follow the same one; it
@@ -164,16 +202,21 @@ async fn run(services: GithubServices, engine: EngineHandle, shared: Arc<Shared>
             }
         }
         last_round = Some(Instant::now());
-        if asked {
+        // Said while a check runs that a client waits for: one it asked
+        // for, or the first.
+        if asked || latest.borrow().cli.is_none() {
             latest.send_if_modified(|report| !std::mem::replace(&mut report.checking, true));
         }
         let mut report = latest.borrow().clone();
         report.checking = false;
         if asked || check_gh {
             report.cli = Some(oneiric_github::check(services.gh.as_ref()).await);
+            report.git = Some(check_git().await);
             report.checked_at_ms = Some((services.now_ms)());
-            check_gh = false;
         }
+        // Until both are usable, look again next round.
+        check_gh = !report.cli.as_ref().is_some_and(GhCheck::signed_in)
+            || matches!(report.git, Some(GitProgram::Missing(_)));
         if report.cli.as_ref().is_some_and(GhCheck::signed_in) {
             match read(&services, &engine).await {
                 Ok(found) => {
@@ -327,6 +370,16 @@ fn wire(report: &GithubReport) -> WireGithub {
                 },
             },
         },
+        git: match &report.git {
+            None => WireGitProgram::Unchecked,
+            Some(GitProgram::Missing(reason)) => WireGitProgram::Missing {
+                reason: reason.clone(),
+            },
+            Some(GitProgram::Found { path, version }) => WireGitProgram::Found {
+                path: path.display().to_string(),
+                version: version.clone(),
+            },
+        },
         pull_requests: report
             .pull_requests
             .iter()
@@ -462,12 +515,23 @@ mod tests {
                     login: "octocat".into(),
                 },
             }),
+            git: Some(GitProgram::Found {
+                path: PathBuf::from("git"),
+                version: Some("2.47.1".into()),
+            }),
             pull_requests: BTreeMap::from([(ThreadId::new(3), (head, pull))]),
             read_at_ms: Some(5),
             problem: Some("timed out".into()),
         };
         let wired = wire(&report);
         assert!(wired.stale, "read once, then failed");
+        assert_eq!(
+            wired.git,
+            WireGitProgram::Found {
+                path: "git".into(),
+                version: Some("2.47.1".into()),
+            }
+        );
         assert_eq!(
             wired.pull_requests,
             [WireThreadPullRequest {

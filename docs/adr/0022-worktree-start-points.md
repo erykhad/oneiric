@@ -1,4 +1,4 @@
-# 0019: A thread's worktree starts from the default branch's latest, a branch, a pull request or an issue
+# 0022: A thread's worktree starts from the default branch's latest, a branch, a pull request or an issue
 
 Status: accepted (2026-12-20)
 
@@ -11,7 +11,7 @@ board 1 ("New thread from a branch, pull request or issue"), has the
 new-thread screen pick what the worktree starts from: a new branch from
 `origin/main` "fetched from origin just now", an existing branch, a pull
 request, or an issue, the issue's branch named after it
-(`eng-418-csv-emoji`) and the issue put in the first message. ADR 0018
+(`eng-418-csv-emoji`) and the issue put in the first message. ADR 0020
 reaches GitHub through the user's own `gh`.
 
 ## Decision
@@ -90,9 +90,9 @@ reaches GitHub through the user's own `gh`.
 
 ## Consequences
 
-- Schema 16: `worktree_requested`'s and `create_worktree`'s `start`, the
+- Schema 18: `worktree_requested`'s and `create_worktree`'s `start`, the
   `first_message_seeded` event and a `remove_worktree` with no `branch`;
-  a build at 15 refuses the log. What was stored before reads as the
+  a build at 17 refuses the log. What was stored before reads as the
   current commit.
 - Protocol 1 gains `create_thread_in_worktree`'s `start` (left out: the
   current commit), `find_start_points`, `start_points` and the thread

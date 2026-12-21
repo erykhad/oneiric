@@ -1,4 +1,4 @@
-//! What a thread's worktree starts from (ADR 0019): making it there, in
+//! What a thread's worktree starts from (ADR 0022): making it there, in
 //! the worktree effect, and listing what a client may pick.
 //!
 //! Making it: a new branch from the current commit, or from `origin`'s
@@ -24,60 +24,43 @@ use oneiric_protocol::start::{WireStartKind, WireStartPoint};
 /// The most start points one `find_start_points` lists.
 pub(crate) const MAX_START_POINTS: usize = 20;
 
-/// Make the worktree of `repo` at `path` on `branch`, from `start`, and
-/// return the first message drafted for the thread, if `start` asks for
-/// one; or say why it could not be made.
-pub(crate) async fn make(
-    repo: PathBuf,
-    path: PathBuf,
-    branch: String,
-    start: StartFrom,
-    gh: Arc<dyn Gh>,
-) -> Result<Option<String>, String> {
-    let git = Git::find().map_err(|err| err.to_string())?;
-    let made = {
-        let (git, repo, start) = (git.clone(), repo.clone(), start.clone());
-        tokio::task::spawn_blocking(move || check_out(&git, &repo, &path, &branch, &start))
-            .await
-            .map_err(|err| format!("making the worktree failed: {err}"))?
-    };
-    made.map_err(|err| {
-        tracing::warn!(repo = %repo.display(), %err, "could not make a worktree");
-        err.to_string()
-    })?;
+/// What goes before the first message of a thread whose worktree of `repo`
+/// starts from `start`: the issue, when `start` asks for it.
+pub(crate) async fn seed(repo: &Path, start: &StartFrom, gh: &dyn Gh) -> Option<String> {
     let StartFrom::Issue {
         number,
         title,
         seed: true,
     } = start
     else {
-        return Ok(None);
+        return None;
     };
-    let read = match github_repo(&git, &repo).await {
-        Ok(on_github) => oneiric_github::issue(gh.as_ref(), &on_github, number)
+    let read = async {
+        let git = Git::find().map_err(|err| err.to_string())?;
+        let on_github = github_repo(&git, repo).await?;
+        oneiric_github::issue(gh, &on_github, *number)
             .await
-            .map_err(|err| err.to_string()),
-        Err(err) => Err(err),
+            .map_err(|err| err.to_string())
     };
-    Ok(Some(match read {
+    Some(match read.await {
         Ok(issue) => issue_seed(&issue),
         // The worktree is there all the same: the first message names the
         // issue, and the agent can read it itself.
         Err(err) => {
             tracing::warn!(number, %err, "could not read the issue for a first message");
             issue_seed(&IssueText {
-                number,
-                title,
+                number: *number,
+                title: title.clone(),
                 url: String::new(),
                 body: String::new(),
             })
         }
-    }))
+    })
 }
 
-/// Check out `start` in a new worktree at `path`; git blocks until it
-/// exits.
-fn check_out(
+/// Check out `start` in a new worktree of `repo` at `path` on `branch`; git
+/// blocks until it exits.
+pub(crate) fn check_out(
     git: &Git,
     repo: &Path,
     path: &Path,
@@ -85,6 +68,11 @@ fn check_out(
     start: &StartFrom,
 ) -> Result<(), oneiric_git::GitError> {
     match start {
+        // The thread's own branch, named by its number: one there already
+        // is what an earlier attempt left, wherever HEAD has gone since.
+        StartFrom::CurrentCommit | StartFrom::DefaultBranch if git.has_branch(repo, branch)? => {
+            git.add_worktree(repo, path, Checkout::Existing { branch })
+        }
         StartFrom::CurrentCommit => git.add_worktree(
             repo,
             path,

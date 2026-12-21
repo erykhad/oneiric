@@ -1,4 +1,4 @@
-//! What a thread's own worktree starts from (ADR 0019): the checkout's
+//! What a thread's own worktree starts from (ADR 0022): the checkout's
 //! current commit, the default branch's latest, an existing branch, an
 //! open pull request's head, or an issue ([`StartFrom`]); and the branch
 //! it works on, which the thread makes unless it checks out one that
@@ -10,7 +10,7 @@ use crate::ThreadId;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartFrom {
     /// The checkout's current commit, on a new branch: ADR 0014's, and
-    /// what every worktree asked for before ADR 0019 started from.
+    /// what every worktree asked for before ADR 0022 started from.
     CurrentCommit,
     /// The default branch's latest commit, fetched from `origin` first, on
     /// a new branch.
