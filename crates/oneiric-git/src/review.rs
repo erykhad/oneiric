@@ -215,7 +215,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::ChangeKind;
+    use crate::{ChangeKind, Checkout};
 
     fn git() -> Git {
         Git::find().unwrap()
@@ -498,7 +498,11 @@ mod tests {
         let root = repo.path();
         let elsewhere = tempfile::tempdir().unwrap();
         let worktree = elsewhere.path().join("wt");
-        git().add_worktree(root, &worktree, "thread-7").unwrap();
+        let checkout = Checkout::NewBranch {
+            branch: "thread-7",
+            from: "HEAD",
+        };
+        git().add_worktree(root, &worktree, checkout).unwrap();
         fs::write(root.join("a.txt"), "the main checkout's\n").unwrap();
         commit(&worktree, "a.txt", "the worktree's\n", "in the worktree");
         fs::write(worktree.join("new.txt"), "new\n").unwrap();
