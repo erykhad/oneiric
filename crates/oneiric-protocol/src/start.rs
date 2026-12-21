@@ -19,6 +19,10 @@ pub enum WireStartFrom {
     /// The default branch's latest commit, fetched from `origin` first,
     /// on a new branch (the current commit when there is no `origin`).
     DefaultBranch,
+    /// The latest commit of the branch `name`, on a new branch: `origin`'s
+    /// if it has one, fetched first, unless the local one has commits of
+    /// its own.
+    BaseBranch { name: String },
     /// The existing branch `name`, checked out as it is: the local one,
     /// else `origin`'s, which it then tracks.
     Branch { name: String },
@@ -26,8 +30,9 @@ pub enum WireStartFrom {
     /// `branch`: fetched and checked out tracking it, so a push updates
     /// the pull request.
     PullRequest { number: u64, branch: String },
-    /// Issue `number`, titled `title`: as `default_branch`, on a new
-    /// branch named after it. With `seed`, the issue (read through `gh`)
+    /// Issue `number`, titled `title`, on a new branch named after it: from
+    /// the branch `base`, as `base_branch`, or as `default_branch` when it
+    /// is left out. With `seed`, the issue (read through `gh`)
     /// goes before the first message the user sends (the row's `seed`
     /// until then).
     Issue {
@@ -35,7 +40,17 @@ pub enum WireStartFrom {
         title: String,
         #[serde(default)]
         seed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
     },
+}
+
+/// An issue a thread in its project's own checkout starts from
+/// (`create_thread`'s `issue`), as a `find_start_points` listed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireIssueRef {
+    pub number: u64,
+    pub title: String,
 }
 
 /// What a `find_start_points` lists.
@@ -52,7 +67,8 @@ pub enum WireStartKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WireStartPoint {
-    /// A branch to check out: local, or only `origin`'s.
+    /// A branch to check out or to branch from: local, or only
+    /// `origin`'s.
     Branch { name: String, local: bool },
     /// An open pull request; its head branch `branch` is checked out.
     /// One `from_fork` has its head in a fork, which cannot be checked

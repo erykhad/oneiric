@@ -77,6 +77,7 @@ fn a_threads_archive_button_archives_it(cx: &mut TestAppContext) {
 fn the_clock_shows_the_archive_and_its_rows_unarchive(cx: &mut TestAppContext) {
     let (view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_projects());
     let archived = WireThread {
+        model: None,
         thread_id: ThreadId::new(2),
         project_id: Some(ProjectId::new(2)),
         title: "Read how the sidebar groups threads".into(),
@@ -158,6 +159,8 @@ fn sending_a_new_thread_leaves_the_archive(cx: &mut TestAppContext) {
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
+            issue: None,
+            model: None,
             title: "New idea".into(),
             project_id: None,
         }]
@@ -171,6 +174,7 @@ fn sending_a_new_thread_leaves_the_archive(cx: &mut TestAppContext) {
 fn with_everything_archived_the_placeholder_shows(cx: &mut TestAppContext) {
     let (view, _recorder, cx) = open(cx, WorkspaceModel::fixture(0));
     let archived = WireThread {
+        model: None,
         thread_id: ThreadId::new(1),
         project_id: None,
         title: "Old idea".into(),
@@ -209,6 +213,7 @@ fn with_everything_archived_the_placeholder_shows(cx: &mut TestAppContext) {
 fn clicking_an_archived_thread_opens_it_in_the_projects(cx: &mut TestAppContext) {
     let (view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_projects());
     let archived = WireThread {
+        model: None,
         thread_id: ThreadId::new(2),
         project_id: Some(ProjectId::new(2)),
         title: "Read how the sidebar groups threads".into(),

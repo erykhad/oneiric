@@ -50,6 +50,8 @@ async fn send(client: &mut Client<()>, command: WireCommand) -> Reply {
 
 async fn create_thread(client: &mut Client<()>) -> ThreadId {
     let command = WireCommand::CreateThread {
+        issue: None,
+        model: None,
         title: "t".into(),
         project_id: None,
     };

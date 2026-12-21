@@ -474,10 +474,19 @@ pub enum WireCommand {
         name: String,
     },
     /// Start a thread in the project `project_id`, or in none when absent.
+    /// With an `issue` of the project's GitHub repository (read through
+    /// `gh`), the issue goes before the first message the user sends (the
+    /// row's `seed` until then); one sent before it is read waits in the
+    /// queue. An `issue` with no project is rejected.
     CreateThread {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_id: Option<ProjectId>,
+        /// The model its agent runs, as `set_thread_model`'s.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issue: Option<start::WireIssueRef>,
     },
     /// Start a thread in the project `project_id` that works in a git
     /// worktree of its own, outside the project's folder, starting from
@@ -489,6 +498,9 @@ pub enum WireCommand {
         project_id: ProjectId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start: Option<start::WireStartFrom>,
+        /// The model its agent runs, as `set_thread_model`'s.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     /// Retry the step of setting up the thread's worktree that failed
     /// (its `setup.can_retry`): making it, copying files into it, or its
@@ -630,6 +642,14 @@ pub enum WireCommand {
     SetAutoResume {
         thread_id: ThreadId,
         auto_resume: Option<bool>,
+    },
+    /// Choose the model the thread's agent runs, by the `value` its
+    /// provider's status lists it under (`providers`' `models`), or `null`
+    /// to follow the user's setting (`providers.claude.model`). It takes
+    /// effect with the thread's next turn.
+    SetThreadModel {
+        thread_id: ThreadId,
+        model: Option<String>,
     },
 }
 
@@ -836,6 +856,11 @@ pub struct WireThread {
     /// thread follows the user's setting (`providers.claude.autoResume`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_resume: Option<bool>,
+    /// The model its agent runs, by the name its provider gives it: the
+    /// thread's own choice. Left out while the thread follows the user's
+    /// setting (`providers.claude.model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// The turns that offer Retry (`retry_turn`), by number, oldest first:
     /// each that failed, or that the daemon's stop cut off, until it is
     /// retried. Left out while empty.
@@ -856,7 +881,7 @@ pub struct WireThread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<Box<git::WireGitRun>>,
     /// What goes before the first message the user sends it, in its
-    /// first turn: the issue its worktree started from (ADR 0022). Left
+    /// first turn: the issue it started from (ADR 0022). Left
     /// out once that turn has started, or if it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<String>,
@@ -1074,6 +1099,8 @@ mod tests {
     #[test]
     fn create_thread_without_a_project_is_unchanged() {
         let command = WireCommand::CreateThread {
+            issue: None,
+            model: None,
             title: "t".into(),
             project_id: None,
         };
@@ -1098,6 +1125,7 @@ mod tests {
     #[test]
     fn a_threads_status_is_on_its_row_unless_idle() {
         let thread = |status| WireThread {
+            model: None,
             thread_id: ThreadId::new(7),
             project_id: None,
             title: "t".into(),
@@ -1152,6 +1180,7 @@ mod tests {
     #[test]
     fn a_thread_needing_approval_lists_its_requests() {
         let thread = WireThread {
+            model: None,
             thread_id: ThreadId::new(7),
             project_id: None,
             title: "t".into(),
@@ -1245,6 +1274,7 @@ mod tests {
     #[test]
     fn a_threads_queue_is_on_its_row_unless_empty() {
         let thread = WireThread {
+            model: None,
             thread_id: ThreadId::new(7),
             project_id: None,
             title: "t".into(),
@@ -1305,6 +1335,45 @@ mod tests {
     }
 
     #[test]
+    fn set_thread_model_wire_format() {
+        for (model, json) in [
+            (
+                Some("opus".to_owned()),
+                r#"{"type":"set_thread_model","thread_id":7,"model":"opus"}"#,
+            ),
+            (
+                None,
+                r#"{"type":"set_thread_model","thread_id":7,"model":null}"#,
+            ),
+        ] {
+            let command = WireCommand::SetThreadModel {
+                thread_id: ThreadId::new(7),
+                model,
+            };
+            assert_eq!(serde_json::to_string(&command).unwrap(), json);
+            assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+        }
+    }
+
+    /// A thread can be started with a model of its own, and from an issue
+    /// in its project's own checkout.
+    #[test]
+    fn create_thread_with_a_model_and_an_issue_wire_format() {
+        let command = WireCommand::CreateThread {
+            title: "t".into(),
+            project_id: Some(ProjectId::new(1)),
+            model: Some("opus".into()),
+            issue: Some(start::WireIssueRef {
+                number: 418,
+                title: "CSV emoji".into(),
+            }),
+        };
+        let json = r#"{"type":"create_thread","title":"t","project_id":1,"model":"opus","issue":{"number":418,"title":"CSV emoji"}}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+    }
+
+    #[test]
     fn retry_turn_wire_format() {
         let command = WireCommand::RetryTurn {
             thread_id: ThreadId::new(7),
@@ -1345,15 +1414,18 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<WireCommand>(old).unwrap(),
             WireCommand::CreateThreadInWorktree {
+                model: None,
                 title: "t".into(),
                 project_id: ProjectId::new(1),
                 start: None,
             }
         );
         let command = WireCommand::CreateThreadInWorktree {
+            model: None,
             title: "t".into(),
             project_id: ProjectId::new(1),
             start: Some(start::WireStartFrom::Issue {
+                base: None,
                 number: 418,
                 title: "CSV export breaks on emoji".into(),
                 seed: true,
@@ -1362,6 +1434,15 @@ mod tests {
         let json = r#"{"type":"create_thread_in_worktree","title":"t","project_id":1,"start":{"from":"issue","number":418,"title":"CSV export breaks on emoji","seed":true}}"#;
         assert_eq!(serde_json::to_string(&command).unwrap(), json);
         assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+        let based = start::WireStartFrom::BaseBranch {
+            name: "release/2".into(),
+        };
+        let json = r#"{"from":"base_branch","name":"release/2"}"#;
+        assert_eq!(serde_json::to_string(&based).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<start::WireStartFrom>(json).unwrap(),
+            based
+        );
         let pull = r#"{"from":"pull_request","number":131,"branch":"eng-412"}"#;
         assert_eq!(
             serde_json::from_str::<start::WireStartFrom>(pull).unwrap(),
@@ -1433,6 +1514,7 @@ mod tests {
     #[test]
     fn ids_are_bare_numbers_on_the_wire() {
         let thread = WireThread {
+            model: None,
             thread_id: ThreadId::new(7),
             project_id: Some(ProjectId::new(3)),
             title: "t".into(),
@@ -1808,6 +1890,7 @@ mod tests {
             r#""allow_always""#
         );
         let thread = WireThread {
+            model: None,
             thread_id: ThreadId::new(7),
             project_id: None,
             title: "t".into(),

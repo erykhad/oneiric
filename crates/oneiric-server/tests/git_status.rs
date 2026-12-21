@@ -75,12 +75,15 @@ async fn thread_in(client: &mut Client<()>, root: &Path, worktree: bool) -> Thre
     assert_eq!(send(client, project).await, Reply::Accepted);
     let thread = if worktree {
         WireCommand::CreateThreadInWorktree {
+            model: None,
             title: "t".into(),
             project_id: ProjectId::new(1),
             start: None,
         }
     } else {
         WireCommand::CreateThread {
+            issue: None,
+            model: None,
             title: "t".into(),
             project_id: Some(ProjectId::new(1)),
         }
@@ -204,6 +207,8 @@ async fn a_thread_with_no_repository_says_why() {
     let daemon = TestDaemon::start().await;
     let mut client = connect(&daemon).await;
     let projectless = WireCommand::CreateThread {
+        issue: None,
+        model: None,
         title: "t".into(),
         project_id: None,
     };

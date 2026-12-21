@@ -124,6 +124,22 @@ impl Executor for DaemonExecutor {
                 })
             }
             (
+                Effect::ReadIssue {
+                    thread_id,
+                    repo,
+                    issue,
+                },
+                _,
+            ) => {
+                let (thread_id, issue) = (*thread_id, issue.clone());
+                let repo = PathBuf::from(repo.as_str());
+                let gh = Arc::clone(&self.gh);
+                Box::pin(async move {
+                    let text = start_from::issue_text(&repo, &issue, gh.as_ref()).await;
+                    Some(Command::SeedFirstMessage { thread_id, text })
+                })
+            }
+            (
                 Effect::RemoveWorktree {
                     thread_id,
                     repo,

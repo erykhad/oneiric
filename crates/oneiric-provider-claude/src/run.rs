@@ -1147,6 +1147,15 @@ impl Run {
         applied
     }
 
+    /// Switch `claude` to `model`, by the name it lists it under, for its
+    /// next turns (`set_model`).
+    pub async fn set_model(&mut self, model: &str) -> Result<(), ControlError> {
+        self.session
+            .request(json!({"subtype": "set_model", "model": model}))
+            .await
+            .map(|_| ())
+    }
+
     /// The last lines `claude` wrote to stderr.
     pub fn stderr_tail(&self) -> Vec<String> {
         self.session.stderr_tail()

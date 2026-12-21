@@ -71,8 +71,10 @@ pub use file::{footprint, remove, restore, snapshot};
 /// added what a worktree starts from (ADR 0022): `worktree_requested`'s
 /// optional `start`, `create_worktree`'s optional `from`, the
 /// `first_message_seeded` event, and a `remove_worktree` effect with no
-/// `branch` (a branch the thread checked out, which stays), which a build
-/// at 17 cannot read (or would misread, branching from the current
+/// `branch` (a branch the thread checked out, which stays); a thread's own
+/// model: `thread_model_set` and `run_turn`'s and `resume_turn`'s optional
+/// `model`; and an issue for a thread in its project's own checkout:
+/// `issue_requested` and the `read_issue` effect; which a build at 17 cannot read (or would misread, branching from the current
 /// commit); what was stored before reads as it did.
 pub const SCHEMA_VERSION: u32 = 18;
 

@@ -734,6 +734,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
         "sidebar-archived-finishing" => {
             let mut model = WorkspaceModel::fixture_with_archived();
             model.upsert_thread(&WireThread {
+                model: None,
                 thread_id: ThreadId::new(3),
                 project_id: None,
                 title: "Draft release notes".into(),
@@ -779,6 +780,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
         "thread-seeded" => {
             let mut model = WorkspaceModel::fixture_with_projects();
             model.upsert_thread(&WireThread {
+                model: None,
                 thread_id: ThreadId::new(40),
                 project_id: Some(ProjectId::new(1)),
                 title: "CSV export breaks on emoji".into(),

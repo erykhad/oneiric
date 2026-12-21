@@ -180,6 +180,8 @@ values), and `claude_fixtures.rs` checks them like the recordings.
 | `approval-exit.jsonl` | `approval-exit` (`claude` dying while a tool approval waits for its answer; the recorder kills the process tree at the `can_use_tool` request): `2.1.352/tool-allowed.jsonl` up to that request, then the kill's note and an `exit` with code `null` |
 | `background-command.jsonl` | `background-command`: a Bash command run in the background, which ends after the turn's `result` and which `claude` then goes on with by itself: `2.1.352/subagent-background.jsonl` with the Agent call, its subagent's messages and its notification replaced by a Bash call with `run_in_background`, a `local_bash` task (`is_backgrounded: true`) and its `task_notification` (shaped as `2.1.352/interrupt.jsonl`'s, `completed`), and the replies reworded; its partial messages are left out |
 | `steer.jsonl` | `steer`: a turn interrupted mid-tool, then the next message to the same process: `2.1.352/interrupt.jsonl`'s process up to its `idle`, then `2.1.352/two-turns.jsonl`'s second turn (its ids renumbered after the first part's), as steering a turn (interrupt, then send) would record it |
+| `set-model-when-idle.jsonl` | `set-model-when-idle`: `2.1.352/set-model.jsonl` with the first turn's `idle` before `set_model`, as a host that waits for it (oneiric's daemon) sees them; nothing else changed |
+| `set-model-refused.jsonl` | `set-model-refused`: the same up to `set_model`, naming a model there is not and answered with an error, then the exit |
 
 What they cannot know and guess (`background-command.jsonl`: whether
 `claude` stays in its turn while a background command runs, as it does for a
@@ -191,7 +193,7 @@ the `You've hit your` prefix, `api_retry`'s `attempt`, `max_retries` and
 `retry_delay_ms` during a usage-limit wait, whether a retry repeats the
 `rate_limit_event`, which frames the resumed process sends before its
 reply, whether `apply_flag_settings` is taken mid-wait and what an
-interrupted wait's `result` says, and the exit codes. A recording settles each. `approval-exit` guesses
+interrupted wait's `result` says, and the exit codes. `set-model-refused.jsonl` guesses that `claude` refuses it, and in what words. A recording settles each. `approval-exit` guesses
 nothing the recorder does not do itself, but has not been run.
 
 A scenario's recording replaces its synthetic file: once

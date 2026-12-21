@@ -1,8 +1,10 @@
 //! What a thread's own worktree starts from (ADR 0022): the checkout's
-//! current commit, the default branch's latest, an existing branch, an
-//! open pull request's head, or an issue ([`StartFrom`]); and the branch
-//! it works on, which the thread makes unless it checks out one that
-//! exists ([`StartFrom::branch`]).
+//! current commit, the latest of the default branch or another base
+//! branch, an existing branch, an open pull request's head, or an issue
+//! ([`StartFrom`]); and the branch it works on, which the thread makes
+//! unless it checks out one that exists ([`StartFrom::branch`]). And the
+//! issue a thread in its project's own checkout starts from
+//! ([`IssueRef`]).
 
 use crate::ThreadId;
 
@@ -15,6 +17,10 @@ pub enum StartFrom {
     /// The default branch's latest commit, fetched from `origin` first, on
     /// a new branch.
     DefaultBranch,
+    /// The latest commit of the branch `name`, on a new branch: `origin`'s
+    /// if it has one, fetched first, unless the local one has commits of
+    /// its own.
+    BaseBranch { name: String },
     /// The existing branch `name`, checked out as it is: the local one,
     /// else `origin`'s, which it then tracks.
     Branch { name: String },
@@ -22,14 +28,31 @@ pub enum StartFrom {
     /// `origin`: fetched and checked out tracking it, so a push updates
     /// the pull request.
     PullRequest { number: u64, branch: String },
-    /// Issue `number`, titled `title`: the default branch's latest, as
-    /// [`StartFrom::DefaultBranch`], on a new branch named after it.
-    /// With `seed`, the issue is put in the thread's first message.
+    /// Issue `number`, titled `title`, on a new branch named after it: from
+    /// the branch `base` as [`StartFrom::BaseBranch`], or the default
+    /// branch's latest when it is `None`. With `seed`, the issue is put in
+    /// the thread's first message.
     Issue {
         number: u64,
         title: String,
         seed: bool,
+        base: Option<String>,
     },
+}
+
+/// An issue of a project's repository, as the user picked it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueRef {
+    pub number: u64,
+    pub title: String,
+}
+
+impl IssueRef {
+    /// What goes before the first message when the issue itself could not
+    /// be read: its number and title, for the agent to read it by.
+    pub fn named(&self) -> String {
+        format!("Issue #{}: {}", self.number, self.title.trim())
+    }
 }
 
 impl StartFrom {
@@ -38,10 +61,26 @@ impl StartFrom {
     /// one named after the issue).
     pub fn branch(&self, thread_id: ThreadId) -> String {
         match self {
-            Self::CurrentCommit | Self::DefaultBranch => crate::thread_branch(thread_id),
+            Self::CurrentCommit | Self::DefaultBranch | Self::BaseBranch { .. } => {
+                crate::thread_branch(thread_id)
+            }
             Self::Branch { name } => name.trim().to_owned(),
             Self::PullRequest { branch, .. } => branch.trim().to_owned(),
             Self::Issue { number, title, .. } => issue_branch(*number, title),
+        }
+    }
+
+    /// Whether it names every branch it needs: the one it checks out, and
+    /// the one it starts from.
+    pub fn is_named(&self) -> bool {
+        match self {
+            Self::CurrentCommit | Self::DefaultBranch | Self::Issue { base: None, .. } => true,
+            Self::BaseBranch { name }
+            | Self::Branch { name }
+            | Self::PullRequest { branch: name, .. }
+            | Self::Issue {
+                base: Some(name), ..
+            } => !name.trim().is_empty(),
         }
     }
 
@@ -130,6 +169,7 @@ mod tests {
             number: 418,
             title: "CSV export breaks on emoji".into(),
             seed: true,
+            base: None,
         };
         let pull = StartFrom::PullRequest {
             number: 131,
@@ -143,6 +183,11 @@ mod tests {
         assert_eq!(issue.branch(thread), "418-csv-export-breaks-on-emoji");
         assert_eq!(pull.branch(thread), "eng-412-rate-limit");
         assert_eq!(branch.branch(thread), "feature/x");
+        let based = StartFrom::BaseBranch {
+            name: "release/2".into(),
+        };
+        assert_eq!(based.branch(thread), "oneiric/thread-4");
+        assert!(based.makes_branch(), "it starts from it, on its own");
         assert!(StartFrom::DefaultBranch.makes_branch() && issue.makes_branch());
         assert!(!pull.makes_branch() && !branch.makes_branch());
     }

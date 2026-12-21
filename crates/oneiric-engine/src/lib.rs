@@ -355,6 +355,8 @@ mod tests {
         let engine = engine();
         let first = engine
             .execute(Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "a".into(),
                 project_id: None,
             })
@@ -362,6 +364,8 @@ mod tests {
             .unwrap();
         let second = engine
             .execute(Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "b".into(),
                 project_id: None,
             })
@@ -385,6 +389,8 @@ mod tests {
         let engine = engine();
         engine
             .execute(Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "a".into(),
                 project_id: None,
             })
@@ -408,6 +414,8 @@ mod tests {
         for project_id in [Some(oneiric_core::ProjectId::new(1)), None] {
             engine
                 .execute(Command::CreateThread {
+                    issue: None,
+                    model: None,
                     title: "a".into(),
                     project_id,
                 })
@@ -447,6 +455,8 @@ mod tests {
         let engine = engine();
         let result = engine
             .execute(Command::CreateThread {
+                issue: None,
+                model: None,
                 title: " ".into(),
                 project_id: None,
             })
@@ -464,6 +474,8 @@ mod tests {
         let (_, mut stream) = engine.open_stream(None, None).await.unwrap();
         engine
             .execute(Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "x".into(),
                 project_id: None,
             })

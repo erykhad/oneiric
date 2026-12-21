@@ -1077,12 +1077,15 @@ impl WorkspaceModel {
                     _ => title.to_owned(),
                 };
                 WireCommand::CreateThreadInWorktree {
+                    model: None,
                     title,
                     project_id,
                     start: Some(self.start.start()?),
                 }
             }
             None => WireCommand::CreateThread {
+                issue: None,
+                model: None,
                 title: title.to_owned(),
                 project_id: group.project_id(),
             },
@@ -2139,6 +2142,7 @@ mod tests {
 
     fn thread(id: u64, project_id: Option<u64>, title: &str) -> WireThread {
         WireThread {
+            model: None,
             thread_id: ThreadId::new(id),
             project_id: project_id.map(ProjectId::new),
             title: title.into(),
@@ -2390,6 +2394,8 @@ mod tests {
         assert_eq!(
             command,
             WireCommand::CreateThread {
+                issue: None,
+                model: None,
                 title: "Fix login".into(),
                 project_id: Some(ProjectId::new(2)),
             }
@@ -2426,6 +2432,7 @@ mod tests {
         assert_eq!(
             command,
             WireCommand::CreateThreadInWorktree {
+                model: None,
                 title: "Fix login".into(),
                 project_id: ProjectId::new(2),
                 start: Some(WireStartFrom::DefaultBranch),
@@ -2482,9 +2489,11 @@ mod tests {
         assert_eq!(
             command,
             WireCommand::CreateThreadInWorktree {
+                model: None,
                 title: "CSV export breaks on emoji".into(),
                 project_id: ProjectId::new(1),
                 start: Some(WireStartFrom::Issue {
+                    base: None,
                     number: 12345,
                     title: "CSV export breaks on emoji".into(),
                     seed: true,
@@ -2813,6 +2822,8 @@ mod tests {
             assert_eq!(
                 command,
                 WireCommand::CreateThread {
+                    issue: None,
+                    model: None,
                     title: title.into(),
                     project_id: None,
                 }

@@ -104,6 +104,22 @@ impl Git {
             .ok_or_else(|| GitError::Failed(format!("{ORIGIN} has no default branch.")))
     }
 
+    /// Where a new branch from the branch `branch` starts: [`ORIGIN`]'s as
+    /// last fetched ([`Git::fetch_origin_branch`] first for the latest),
+    /// unless the local one has commits of its own or `origin` has none.
+    pub fn base_start(&self, repo: &Path, branch: &str) -> Result<String, GitError> {
+        refuse_option(branch)?;
+        let on_origin = format!("{ORIGIN}/{branch}");
+        let fetched = self.is_ref(repo, &format!("refs/remotes/{on_origin}"))?;
+        let local = self.is_ref(repo, &format!("refs/heads/{branch}"))?;
+        match (fetched, local) {
+            (true, false) => Ok(on_origin),
+            (true, true) if self.is_within(repo, branch, &on_origin)? => Ok(on_origin),
+            (_, true) => Ok(branch.to_owned()),
+            (false, false) => Err(no_branch(branch)),
+        }
+    }
+
     /// Make a worktree of the repository at `repo` at `path` that checks
     /// out `checkout`. `path`'s parent folders are made as needed; `path`
     /// itself must not exist, and a branch must not be checked out
@@ -149,9 +165,7 @@ impl Git {
                         ["worktree", "add", "--track", "-b", branch, &path, &upstream],
                     )?;
                 } else {
-                    return Err(GitError::Failed(format!(
-                        "There is no branch {branch} here or on {ORIGIN}."
-                    )));
+                    return Err(no_branch(branch));
                 }
             }
         }
@@ -232,6 +246,10 @@ impl Git {
         }
         Ok(found)
     }
+}
+
+fn no_branch(branch: &str) -> GitError {
+    GitError::Failed(format!("There is no branch {branch} here or on {ORIGIN}."))
 }
 
 /// A name git would take for an option is refused before git sees it.
@@ -390,6 +408,27 @@ mod tests {
             .add_worktree(&work, &elsewhere.join("thread-8"), new("419-mine"))
             .unwrap_err();
         assert!(refused.to_string().contains("already exists"), "{refused}");
+    }
+
+    /// A base branch is `origin`'s latest, though the local one is behind;
+    /// one with commits of its own is the base as it is.
+    #[test]
+    fn a_base_branch_is_the_latest_that_has_the_users_own_commits() {
+        let Repos {
+            git, work, _dir, ..
+        } = repos();
+        git.fetch_origin_branch(&work, "main").unwrap();
+        assert_eq!(subject(&git, &work), "first", "the local one is behind");
+        assert_eq!(git.base_start(&work, "main").unwrap(), "origin/main");
+        assert_eq!(git.base_start(&work, "feature").unwrap(), "origin/feature");
+        commit(&git, &work, "mine.txt", "my work");
+        assert_eq!(git.base_start(&work, "main").unwrap(), "main");
+        run(&git, &work, &["branch", "local-only"]);
+        assert_eq!(git.base_start(&work, "local-only").unwrap(), "local-only");
+        assert_eq!(
+            git.base_start(&work, "nope").unwrap_err().to_string(),
+            "There is no branch nope here or on origin."
+        );
     }
 
     #[test]

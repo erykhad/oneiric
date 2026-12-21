@@ -611,6 +611,7 @@ mod tests {
     /// An effect on `thread`.
     fn run(thread: u64) -> Effect {
         Effect::RunTurn {
+            model: None,
             thread_id: ThreadId::new(thread),
             turn: 1,
             text: "hi".into(),

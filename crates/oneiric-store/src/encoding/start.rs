@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "from", rename_all = "snake_case")]
 pub(super) enum StoredStart {
     DefaultBranch,
+    BaseBranch {
+        name: String,
+    },
     Branch {
         name: String,
     },
@@ -22,6 +25,9 @@ pub(super) enum StoredStart {
         number: u64,
         title: String,
         seed: bool,
+        /// Absent: the default branch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
     },
 }
 
@@ -30,6 +36,7 @@ pub(super) fn stored_start(start: &StartFrom) -> Option<StoredStart> {
     match start {
         StartFrom::CurrentCommit => None,
         StartFrom::DefaultBranch => Some(StoredStart::DefaultBranch),
+        StartFrom::BaseBranch { name } => Some(StoredStart::BaseBranch { name: name.clone() }),
         StartFrom::Branch { name } => Some(StoredStart::Branch { name: name.clone() }),
         StartFrom::PullRequest { number, branch } => Some(StoredStart::PullRequest {
             number: *number,
@@ -39,10 +46,12 @@ pub(super) fn stored_start(start: &StartFrom) -> Option<StoredStart> {
             number,
             title,
             seed,
+            base,
         } => Some(StoredStart::Issue {
             number: *number,
             title: title.clone(),
             seed: *seed,
+            base: base.clone(),
         }),
     }
 }
@@ -52,6 +61,7 @@ pub(super) fn start_of(stored: Option<StoredStart>) -> StartFrom {
     match stored {
         None => StartFrom::CurrentCommit,
         Some(StoredStart::DefaultBranch) => StartFrom::DefaultBranch,
+        Some(StoredStart::BaseBranch { name }) => StartFrom::BaseBranch { name },
         Some(StoredStart::Branch { name }) => StartFrom::Branch { name },
         Some(StoredStart::PullRequest { number, branch }) => {
             StartFrom::PullRequest { number, branch }
@@ -60,10 +70,12 @@ pub(super) fn start_of(stored: Option<StoredStart>) -> StartFrom {
             number,
             title,
             seed,
+            base,
         }) => StartFrom::Issue {
             number,
             title,
             seed,
+            base,
         },
     }
 }

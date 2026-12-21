@@ -238,8 +238,25 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Start a thread in the project `project_id`, or in none when absent.",
+            "description": "Start a thread in the project `project_id`, or in none when absent.\nWith an `issue` of the project's GitHub repository (read through\n`gh`), the issue goes before the first message the user sends (the\nrow's `seed` until then); one sent before it is read waits in the\nqueue. An `issue` with no project is rejected.",
             "properties": {
+              "issue": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WireIssueRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "model": {
+                "description": "The model its agent runs, as `set_thread_model`'s.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "project_id": {
                 "anyOf": [
                   {
@@ -267,6 +284,13 @@ expression: json_schema()
           {
             "description": "Start a thread in the project `project_id` that works in a git\nworktree of its own, outside the project's folder, starting from\n`start` (left out: the folder's current commit, on a new branch).\nThe thread's row shows the worktree being made, then ready or\nfailed; messages sent before it is ready wait in the queue.",
             "properties": {
+              "model": {
+                "description": "The model its agent runs, as `set_thread_model`'s.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "project_id": {
                 "$ref": "#/$defs/ProjectId"
               },
@@ -684,6 +708,29 @@ expression: json_schema()
               "thread_id"
             ],
             "type": "object"
+          },
+          {
+            "description": "Choose the model the thread's agent runs, by the `value` its\nprovider's status lists it under (`providers`' `models`), or `null`\nto follow the user's setting (`providers.claude.model`). It takes\neffect with the thread's next turn.",
+            "properties": {
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "set_thread_model",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -721,6 +768,24 @@ expression: json_schema()
             "type": "string"
           }
         ]
+      },
+      "WireIssueRef": {
+        "description": "An issue a thread in its project's own checkout starts from\n(`create_thread`'s `issue`), as a `find_start_points` listed it.",
+        "properties": {
+          "number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "title"
+        ],
+        "type": "object"
       },
       "WirePermissionMode": {
         "description": "A permission mode a thread is switched to from oneiric: the one an\naccepted plan leaves plan mode in, or accepting edits from \"always\nallow\".",
@@ -767,6 +832,23 @@ expression: json_schema()
             "type": "object"
           },
           {
+            "description": "The latest commit of the branch `name`, on a new branch: `origin`'s\nif it has one, fetched first, unless the local one has commits of\nits own.",
+            "properties": {
+              "from": {
+                "const": "base_branch",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
             "description": "The existing branch `name`, checked out as it is: the local one,\nelse `origin`'s, which it then tracks.",
             "properties": {
               "from": {
@@ -807,8 +889,14 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Issue `number`, titled `title`: as `default_branch`, on a new\nbranch named after it. With `seed`, the issue (read through `gh`)\ngoes before the first message the user sends (the row's `seed`\nuntil then).",
+            "description": "Issue `number`, titled `title`, on a new branch named after it: from\nthe branch `base`, as `base_branch`, or as `default_branch` when it\nis left out. With `seed`, the issue (read through `gh`)\ngoes before the first message the user sends (the row's `seed`\nuntil then).",
             "properties": {
+              "base": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "from": {
                 "const": "issue",
                 "type": "string"
@@ -3589,7 +3677,7 @@ expression: json_schema()
         "description": "Something a thread's worktree can start from, found by a\n`find_start_points`.",
         "oneOf": [
           {
-            "description": "A branch to check out: local, or only `origin`'s.",
+            "description": "A branch to check out or to branch from: local, or only\n`origin`'s.",
             "properties": {
               "kind": {
                 "const": "branch",
@@ -3878,6 +3966,13 @@ expression: json_schema()
             ],
             "description": "The git action it runs, or the last one it ran (ADR 0017)."
           },
+          "model": {
+            "description": "The model its agent runs, by the name its provider gives it: the\nthread's own choice. Left out while the thread follows the user's\nsetting (`providers.claude.model`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "permission_mode": {
             "anyOf": [
               {
@@ -3921,7 +4016,7 @@ expression: json_schema()
             "type": "array"
           },
           "seed": {
-            "description": "What goes before the first message the user sends it, in its\nfirst turn: the issue its worktree started from (ADR 0022). Left\nout once that turn has started, or if it has none.",
+            "description": "What goes before the first message the user sends it, in its\nfirst turn: the issue it started from (ADR 0022). Left\nout once that turn has started, or if it has none.",
             "type": [
               "string",
               "null"

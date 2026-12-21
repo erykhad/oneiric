@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_process::{Spawn, resolve_program};
-use oneiric_protocol::start::{WireStartFrom, WireStartKind, WireStartPoint};
+use oneiric_protocol::start::{WireIssueRef, WireStartFrom, WireStartKind, WireStartPoint};
 use oneiric_protocol::{
     ProjectId, ServerMessage, ThreadId, WireCommand, WireThread, WireWorktreeStatus,
 };
@@ -143,6 +143,7 @@ async fn project(client: &mut Client<()>, root: &Path) {
 
 async fn start(client: &mut Client<()>, start: WireStartFrom) -> ThreadId {
     let command = WireCommand::CreateThreadInWorktree {
+        model: None,
         title: "t".into(),
         project_id: ProjectId::new(1),
         start: Some(start),
@@ -223,6 +224,7 @@ async fn a_thread_starts_from_an_issue_on_origins_latest_default_branch() {
     );
 
     let issue = WireStartFrom::Issue {
+        base: None,
         number: 418,
         title: "CSV export breaks on emoji".into(),
         seed: true,
@@ -248,6 +250,92 @@ async fn a_thread_starts_from_an_issue_on_origins_latest_default_branch() {
              Exports with 🎉 in a name fail."
         )
     );
+}
+
+/// A thread starts on a branch of its own from another base branch than
+/// the default, as `origin` has it now; an issue's branch does too.
+#[tokio::test]
+async fn a_new_branch_starts_from_the_base_branch_picked() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = repositories(folder.path());
+    let daemon = TestDaemon::start_with_github(github()).await;
+    let mut client = connect(&daemon).await;
+    project(&mut client, &app).await;
+
+    let base = WireStartFrom::BaseBranch {
+        name: "fix-csv".into(),
+    };
+    let id = start(&mut client, base).await;
+    let row = until_made(&mut client, id).await;
+    let path = ready_path(&row);
+    assert_eq!(
+        row.worktree.as_ref().unwrap().branch,
+        format!("oneiric/thread-{}", id.get()),
+        "its own branch, not the base"
+    );
+    assert_eq!(
+        git_out(&path, &["log", "-1", "--format=%s"]),
+        "fix the csv export"
+    );
+
+    let issue = WireStartFrom::Issue {
+        number: 418,
+        title: "CSV export breaks on emoji".into(),
+        seed: true,
+        base: Some("fix-csv".into()),
+    };
+    let id = start(&mut client, issue).await;
+    let row = until_made(&mut client, id).await;
+    assert_eq!(
+        git_out(&ready_path(&row), &["log", "-1", "--format=%s"]),
+        "fix the csv export"
+    );
+}
+
+/// A thread in the project's own checkout can start from an issue too: it
+/// is read into the row's seed, with no worktree made.
+#[tokio::test]
+async fn an_issue_goes_before_the_first_message_in_the_projects_own_checkout() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = repositories(folder.path());
+    let daemon = TestDaemon::start_with_github(github()).await;
+    let mut client = connect(&daemon).await;
+    project(&mut client, &app).await;
+
+    let command = WireCommand::CreateThread {
+        title: "CSV export breaks on emoji".into(),
+        project_id: Some(ProjectId::new(1)),
+        model: None,
+        issue: Some(WireIssueRef {
+            number: 418,
+            title: "CSV export breaks on emoji".into(),
+        }),
+    };
+    let Reply::Created(id) = send(&mut client, command).await else {
+        panic!("the thread was not created");
+    };
+    let read = async {
+        loop {
+            if let Incoming::Message(ServerMessage::ThreadUpserted { thread, .. }) =
+                client.next_message().await.unwrap()
+                && thread.thread_id == id
+                && thread.seed.is_some()
+            {
+                return thread;
+            }
+        }
+    };
+    let row = tokio::time::timeout(Duration::from_secs(30), read)
+        .await
+        .expect("the issue is read");
+    assert!(
+        row.seed
+            .as_deref()
+            .unwrap()
+            .ends_with("Exports with 🎉 in a name fail."),
+        "{row:?}"
+    );
+    assert_eq!(row.worktree, None);
 }
 
 /// A pull request's worktree checks out its head branch tracking

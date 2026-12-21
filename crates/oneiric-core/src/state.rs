@@ -117,6 +117,10 @@ pub struct Thread {
     /// "always allow"); `None` to start in the user's setting's, which
     /// the core does not know.
     pub permission_mode: Option<PermissionMode>,
+    /// The model its provider runs, by the name the provider gives it:
+    /// the thread's own choice, or `None` to follow the user's setting,
+    /// which the core does not know.
+    pub model: Option<String>,
     /// The turns that offer a retry, by number, with the message a retry
     /// sends again: each one that failed, or that the daemon's stop cut
     /// off (an interruption the user did not ask for), until it is
@@ -129,6 +133,9 @@ pub struct Thread {
     /// What goes before the first message the user sends (the issue its
     /// worktree started from), until its first turn starts (ADR 0022).
     pub seed: Option<String>,
+    /// Whether the issue it starts from is still being read into its
+    /// `seed`; its messages wait meanwhile.
+    pub reading_issue: bool,
 }
 
 impl Thread {
@@ -246,10 +253,12 @@ impl State {
                         provider_session: None,
                         auto_resume: None,
                         permission_mode: None,
+                        model: None,
                         retryable: BTreeMap::new(),
                         worktree: None,
                         git: None,
                         seed: None,
+                        reading_issue: false,
                     },
                 );
                 if let Some(project) = project_id.and_then(|id| self.projects.get_mut(&id)) {
@@ -354,6 +363,7 @@ impl State {
             Event::FirstMessageSeeded { thread_id, text } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.seed = Some(text.clone());
+                    thread.reading_issue = false;
                 }
             }
             Event::WorktreeFailed { thread_id, message } => {
@@ -403,6 +413,16 @@ impl State {
             } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.auto_resume = *auto_resume;
+                }
+            }
+            Event::ThreadModelSet { thread_id, model } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.model.clone_from(model);
+                }
+            }
+            Event::IssueRequested { thread_id, .. } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.reading_issue = true;
                 }
             }
             Event::PermissionModeSet { thread_id, mode } => {

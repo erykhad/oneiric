@@ -69,8 +69,8 @@ pub use binary::{
 };
 pub use config::{ClaudeConfig, ConfigFeed, PermissionMode, fixed_config};
 pub use control::{
-    Account, ExtraUsage, Initialized, ModelInfo, ModelScopedWindow, RateLimits, SessionTotals,
-    Usage, UsageWindow,
+    Account, DEFAULT_MODEL, ExtraUsage, Initialized, ModelInfo, ModelScopedWindow, RateLimits,
+    SessionTotals, Usage, UsageWindow,
 };
 pub use draft::{
     ChangesToDescribe, CommitDrafter, CommitMessage, DRAFT_MODEL, DRAFT_TIMEOUT, DraftError,

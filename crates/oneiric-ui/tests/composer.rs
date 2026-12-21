@@ -29,6 +29,8 @@ fn clicking_new_thread_sends_the_typed_title_and_clears_the_input(cx: &mut TestA
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
+            issue: None,
+            model: None,
             title: "Fix login".into(),
             project_id: None,
         }]
@@ -50,6 +52,8 @@ fn enter_in_the_input_submits(cx: &mut TestAppContext) {
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
+            issue: None,
+            model: None,
             title: "Ship it".into(),
             project_id: None,
         }]
@@ -66,6 +70,8 @@ fn an_empty_title_is_sent_for_the_daemon_to_judge(cx: &mut TestAppContext) {
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
+            issue: None,
+            model: None,
             title: "".into(),
             project_id: None,
         }]
@@ -80,6 +86,7 @@ fn the_row_appears_when_the_daemon_event_arrives(cx: &mut TestAppContext) {
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             let thread = WireThread {
+                model: None,
                 thread_id: ThreadId::new(1),
                 project_id: None,
                 title: "Fix login".into(),
@@ -269,6 +276,7 @@ fn a_sent_thread_is_selected_and_focused_when_it_arrives(cx: &mut TestAppContext
                 cx,
             );
             let thread = WireThread {
+                model: None,
                 thread_id: ThreadId::new(1),
                 project_id: None,
                 title: "Fix login".into(),

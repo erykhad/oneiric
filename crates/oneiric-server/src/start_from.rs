@@ -1,5 +1,5 @@
 //! What a thread's worktree starts from (ADR 0022): making it there, in
-//! the worktree effect, and listing what a client may pick.
+//! the worktree effect, reading the issue a thread starts from, and listing what a client may pick.
 //!
 //! Making it: a new branch from the current commit, or from `origin`'s
 //! default branch after fetching `origin` (the last fetched one if the
@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use oneiric_core::{ProjectRoot, StartFrom};
+use oneiric_core::{IssueRef, ProjectRoot, StartFrom};
 use oneiric_git::{Checkout, Git, ORIGIN};
 use oneiric_github::{Gh, IssueText, Repo};
 use oneiric_protocol::ServerMessage;
@@ -31,31 +31,38 @@ pub(crate) async fn seed(repo: &Path, start: &StartFrom, gh: &dyn Gh) -> Option<
         number,
         title,
         seed: true,
+        ..
     } = start
     else {
         return None;
     };
+    let issue = IssueRef {
+        number: *number,
+        title: title.clone(),
+    };
+    Some(issue_text(repo, &issue, gh).await)
+}
+
+/// What goes before the first message of a thread that starts from
+/// `issue` of the repository at `repo`: the issue as `gh` reads it, or
+/// only its name if it cannot.
+pub(crate) async fn issue_text(repo: &Path, issue: &IssueRef, gh: &dyn Gh) -> String {
     let read = async {
         let git = Git::find().map_err(|err| err.to_string())?;
         let on_github = github_repo(&git, repo).await?;
-        oneiric_github::issue(gh, &on_github, *number)
+        oneiric_github::issue(gh, &on_github, issue.number)
             .await
             .map_err(|err| err.to_string())
     };
-    Some(match read.await {
+    match read.await {
         Ok(issue) => issue_seed(&issue),
-        // The worktree is there all the same: the first message names the
+        // The thread is there all the same: the first message names the
         // issue, and the agent can read it itself.
         Err(err) => {
-            tracing::warn!(number, %err, "could not read the issue for a first message");
-            issue_seed(&IssueText {
-                number: *number,
-                title: title.clone(),
-                url: String::new(),
-                body: String::new(),
-            })
+            tracing::warn!(number = issue.number, %err, "could not read the issue for a first message");
+            issue.named()
         }
-    })
+    }
 }
 
 /// Check out `start` in a new worktree of `repo` at `path` on `branch`; git
@@ -70,7 +77,9 @@ pub(crate) fn check_out(
     match start {
         // The thread's own branch, named by its number: one there already
         // is what an earlier attempt left, wherever HEAD has gone since.
-        StartFrom::CurrentCommit | StartFrom::DefaultBranch if git.has_branch(repo, branch)? => {
+        StartFrom::CurrentCommit | StartFrom::DefaultBranch | StartFrom::BaseBranch { .. }
+            if git.has_branch(repo, branch)? =>
+        {
             git.add_worktree(repo, path, Checkout::Existing { branch })
         }
         StartFrom::CurrentCommit => git.add_worktree(
@@ -81,8 +90,14 @@ pub(crate) fn check_out(
                 from: "HEAD",
             },
         ),
-        StartFrom::DefaultBranch | StartFrom::Issue { .. } => {
-            let from = default_start(git, repo)?;
+        StartFrom::DefaultBranch | StartFrom::BaseBranch { .. } | StartFrom::Issue { .. } => {
+            let from = match start {
+                StartFrom::BaseBranch { name }
+                | StartFrom::Issue {
+                    base: Some(name), ..
+                } => base_start(git, repo, name.trim())?,
+                _ => default_start(git, repo)?,
+            };
             git.add_worktree(
                 repo,
                 path,
@@ -118,6 +133,18 @@ fn default_start(git: &Git, repo: &Path) -> Result<String, oneiric_git::GitError
         tracing::warn!(repo = %repo.display(), %err, "could not fetch origin; branching from what was last fetched");
     }
     git.find_origin_default(repo)
+}
+
+/// Where a new branch from the branch `base` starts: `origin`'s latest,
+/// unless the local one has commits of its own.
+fn base_start(git: &Git, repo: &Path, base: &str) -> Result<String, oneiric_git::GitError> {
+    if git.has_origin(repo)?
+        && let Err(err) = git.fetch_origin_branch(repo, base)
+    {
+        // Offline, or a branch only this machine has.
+        tracing::info!(base, %err, "could not fetch the base branch; using it as it is here");
+    }
+    git.base_start(repo, base)
 }
 
 /// The thread's first message for `issue`: its number and title, its

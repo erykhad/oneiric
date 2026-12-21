@@ -7,8 +7,8 @@
 
 use oneiric_core::{
     AlwaysAllow, Answer, ApprovalDecision, Command, Event, GitAction, GitRun, GitRunState, GitStep,
-    PermissionMode, Project, ProjectId, RequestKind, SetupFailure, SetupStepKind, SetupStepState,
-    StartFrom, Thread, ThreadId, ThreadStatus, Worktree, WorktreeState,
+    IssueRef, PermissionMode, Project, ProjectId, RequestKind, SetupFailure, SetupStepKind,
+    SetupStepState, StartFrom, Thread, ThreadId, ThreadStatus, Worktree, WorktreeState,
 };
 use oneiric_engine::{Change, CommittedEvent};
 use oneiric_protocol::git::{WireGitAction, WireGitRun, WireGitRunState, WireGitStep};
@@ -16,7 +16,7 @@ use oneiric_protocol::providers::{
     WireFoundBy, WireMissing, WireModel, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
 };
 use oneiric_protocol::settings::{SettingOverride, SettingStatus};
-use oneiric_protocol::start::WireStartFrom;
+use oneiric_protocol::start::{WireIssueRef, WireStartFrom};
 use oneiric_protocol::usage::{WireProvider, WireUsage, WireUsageStatus, WireUsageWindow};
 use oneiric_protocol::{
     self as protocol, ServerMessage, WireAlwaysAllow, WireAnswer, WireApproval,
@@ -42,19 +42,28 @@ pub(crate) fn command(command: WireCommand, settings: &Loaded) -> Command {
             project_id: project_id_from_wire(project_id),
             name,
         },
-        WireCommand::CreateThread { title, project_id } => Command::CreateThread {
+        WireCommand::CreateThread {
+            title,
+            project_id,
+            model,
+            issue,
+        } => Command::CreateThread {
             title,
             project_id: project_id.map(project_id_from_wire),
+            model,
+            issue: issue.map(|WireIssueRef { number, title }| IssueRef { number, title }),
         },
         WireCommand::CreateThreadInWorktree {
             title,
             project_id,
             start,
+            model,
         } => Command::CreateThreadInWorktree {
             title,
             project_id: project_id_from_wire(project_id),
             start: start.map_or(StartFrom::CurrentCommit, start_from_wire),
             setup_script: crate::setup::script(settings),
+            model,
         },
         WireCommand::RetryWorktreeSetup { thread_id } => Command::RetryWorktree {
             thread_id: thread_id_from_wire(thread_id),
@@ -153,6 +162,10 @@ pub(crate) fn command(command: WireCommand, settings: &Loaded) -> Command {
             thread_id: thread_id_from_wire(thread_id),
             auto_resume,
         },
+        WireCommand::SetThreadModel { thread_id, model } => Command::SetThreadModel {
+            thread_id: thread_id_from_wire(thread_id),
+            model,
+        },
     }
 }
 
@@ -237,6 +250,7 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
             .collect(),
         queue_paused: thread.queue_paused,
         auto_resume: thread.auto_resume,
+        model: thread.model.clone(),
         retry_turns: thread.retryable.keys().copied().collect(),
         permission_mode: thread.permission_mode.map(wire_permission_mode),
         worktree: thread
@@ -312,16 +326,19 @@ fn start_from_wire(start: WireStartFrom) -> StartFrom {
     match start {
         WireStartFrom::CurrentCommit => StartFrom::CurrentCommit,
         WireStartFrom::DefaultBranch => StartFrom::DefaultBranch,
+        WireStartFrom::BaseBranch { name } => StartFrom::BaseBranch { name },
         WireStartFrom::Branch { name } => StartFrom::Branch { name },
         WireStartFrom::PullRequest { number, branch } => StartFrom::PullRequest { number, branch },
         WireStartFrom::Issue {
             number,
             title,
             seed,
+            base,
         } => StartFrom::Issue {
             number,
             title,
             seed,
+            base,
         },
     }
 }
@@ -763,6 +780,8 @@ mod tests {
     #[test]
     fn a_thread_leaves_as_its_row() {
         let row = Thread {
+            model: None,
+            reading_issue: false,
             id: ThreadId::new(2),
             project_id: Some(ProjectId::new(4)),
             title: "t".into(),
@@ -790,6 +809,7 @@ mod tests {
             ServerMessage::ThreadUpserted {
                 seq: 9,
                 thread: WireThread {
+                    model: None,
                     thread_id: protocol::ThreadId::new(2),
                     project_id: Some(protocol::ProjectId::new(4)),
                     title: "t".into(),
@@ -813,6 +833,8 @@ mod tests {
     #[test]
     fn a_threads_status_leaves_on_its_row() {
         let waiting = Thread {
+            model: None,
+            reading_issue: false,
             id: ThreadId::new(2),
             project_id: None,
             title: "t".into(),
@@ -1001,10 +1023,14 @@ mod tests {
         );
         assert_eq!(
             to_domain(WireCommand::CreateThread {
+                issue: None,
+                model: None,
                 title: "x".into(),
                 project_id: Some(protocol::ProjectId::new(2)),
             }),
             Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "x".into(),
                 project_id: Some(ProjectId::new(2)),
             }

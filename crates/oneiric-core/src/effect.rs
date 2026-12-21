@@ -4,8 +4,8 @@
 //! [`Command`], decided like any other.
 
 use crate::{
-    ApprovalDecision, Command, GitAction, PermissionMode, ProjectRoot, StartFrom, ThreadId,
-    TurnPoint, WorkingFolder, WorktreeStart,
+    ApprovalDecision, Command, GitAction, IssueRef, PermissionMode, ProjectRoot, StartFrom,
+    ThreadId, TurnPoint, WorkingFolder, WorktreeStart,
 };
 
 /// A side effect a decision asks for, committed with its events so it
@@ -24,6 +24,8 @@ pub enum Effect {
     /// (Claude's own wait) as `auto_resume`, the thread's choice, says, or
     /// as the user's setting says when it is `None`, and starts in
     /// `permission_mode`, the thread's own, or the setting's when `None`.
+    /// The turn runs on `model`, the thread's own (a running process is
+    /// switched to it first), or the setting's when `None`.
     RunTurn {
         thread_id: ThreadId,
         turn: u64,
@@ -32,6 +34,7 @@ pub enum Effect {
         resume: Option<String>,
         auto_resume: Option<bool>,
         permission_mode: Option<PermissionMode>,
+        model: Option<String>,
     },
     /// Reopen provider session `session` in `folder` to go on with the
     /// thread's turn number `turn`, which a provider process was running
@@ -46,6 +49,7 @@ pub enum Effect {
         session: String,
         auto_resume: Option<bool>,
         permission_mode: Option<PermissionMode>,
+        model: Option<String>,
     },
     /// Tell the thread's provider process, if one runs, that the thread's
     /// choice of auto-resume is now `auto_resume` (`None`: the user's
@@ -54,6 +58,14 @@ pub enum Effect {
     ApplyAutoResume {
         thread_id: ThreadId,
         auto_resume: Option<bool>,
+    },
+    /// Read `issue` of the repository at `repo`, which the thread starts
+    /// from, and report what goes before its first message with
+    /// [`Command::SeedFirstMessage`] (ADR 0022).
+    ReadIssue {
+        thread_id: ThreadId,
+        repo: ProjectRoot,
+        issue: IssueRef,
     },
     /// Interrupt the thread's turn number `turn`: the executor hands the
     /// request to the effect that owns the thread's provider process, and
@@ -167,6 +179,13 @@ impl Effect {
             Self::ApplyAutoResume { thread_id, .. } => Command::EndInterruptedTurn {
                 thread_id: *thread_id,
             },
+            // Not read again: the agent can read it by its number.
+            Self::ReadIssue {
+                thread_id, issue, ..
+            } => Command::SeedFirstMessage {
+                thread_id: *thread_id,
+                text: issue.named(),
+            },
             // The daemon stopped before the request reached the process,
             // so the process went with it, as above.
             Self::StopTurn { thread_id, .. } => Command::EndInterruptedTurn {
@@ -243,6 +262,7 @@ mod tests {
     #[test]
     fn an_interrupted_turn_ends_the_threads_running_turn() {
         let run = Effect::RunTurn {
+            model: None,
             thread_id: ThreadId::new(2),
             turn: 1,
             text: "hi".into(),
@@ -267,6 +287,7 @@ mod tests {
         };
         assert_eq!(end.interrupted(), run.interrupted());
         let resume = Effect::ResumeTurn {
+            model: None,
             thread_id: ThreadId::new(2),
             turn: 1,
             folder: WorkingFolder::Home,

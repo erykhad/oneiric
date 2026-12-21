@@ -373,6 +373,7 @@ impl StartPicker {
                 branch: branch.clone(),
             },
             WireStartPoint::Issue { number, title, .. } => WireStartFrom::Issue {
+                base: None,
                 number: *number,
                 title: title.clone(),
                 seed: self.seed,
@@ -489,6 +490,7 @@ mod tests {
         assert_eq!(
             picker.start(),
             Some(WireStartFrom::Issue {
+                base: None,
                 number: 12345,
                 title: "CSV export breaks on emoji".into(),
                 seed: true,
