@@ -97,7 +97,7 @@ pub use semver::Version;
 pub use session::{
     Closed, ControlError, DEFAULT_REQUEST_TIMEOUT, SHUTDOWN_GRACE, Session, SpawnError,
 };
-pub use spawn::SessionOptions;
+pub use spawn::{SessionOptions, hosted_session_env};
 pub use status::{
     ClaudeChecker, ClaudeStatus, Program, SignIn, StatusFeed, StatusOptions, StatusReport,
     StatusSource, check_claude, monitor_status, platform_label,

@@ -4755,6 +4755,8 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "dirs",
+ "jsonc-parser",
  "oneiric-client",
  "oneiric-core",
  "oneiric-engine",
@@ -4764,11 +4766,13 @@ dependencies = [
  "oneiric-process",
  "oneiric-protocol",
  "oneiric-provider-claude",
+ "oneiric-pty",
  "oneiric-server",
  "oneiric-settings",
  "oneiric-store",
  "oneiric-update",
  "semver",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -4810,6 +4814,7 @@ dependencies = [
 name = "oneiric-ui"
 version = "0.0.0"
 dependencies = [
+ "alacritty_terminal",
  "anyhow",
  "gpui",
  "gpui-component",
@@ -4820,6 +4825,7 @@ dependencies = [
  "rust-embed",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

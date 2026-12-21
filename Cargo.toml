@@ -25,6 +25,7 @@ oneiric-install = { path = "crates/oneiric-install" }
 oneiric-settings = { path = "crates/oneiric-settings" }
 oneiric-provider-claude = { path = "crates/oneiric-provider-claude" }
 oneiric-git = { path = "crates/oneiric-git" }
+oneiric-pty = { path = "crates/oneiric-pty" }
 
 # Third-party crates. Pin fast-moving UI crates exactly.
 anyhow = "1.0.105"

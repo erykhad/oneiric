@@ -69,6 +69,7 @@ fn deny_answers_it_and_the_card_goes_when_the_row_says_so(cx: &mut TestAppContex
                     permission_mode: None,
                     worktree: None,
                     git: None,
+                    terminal: None,
                 },
                 window,
                 cx,

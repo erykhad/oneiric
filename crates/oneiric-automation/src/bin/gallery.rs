@@ -511,6 +511,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
                 permission_mode: None,
                 worktree: None,
                 git: None,
+                terminal: None,
             });
             Some((model, ""))
         }

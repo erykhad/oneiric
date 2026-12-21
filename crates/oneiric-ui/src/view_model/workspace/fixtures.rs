@@ -38,6 +38,7 @@ impl WorkspaceModel {
                 permission_mode: None,
                 worktree: None,
                 git: None,
+                terminal: None,
             })
             .collect();
         model.show_snapshot(&[], &threads);
@@ -73,6 +74,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            terminal: None,
         };
         model.show_snapshot(
             &[
@@ -118,6 +120,7 @@ impl WorkspaceModel {
                 status,
             })),
             git: None,
+            terminal: None,
         });
         model.select_thread(ThreadId::new(4));
         model
@@ -151,6 +154,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            terminal: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(3),
@@ -167,6 +171,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            terminal: None,
         });
         model.toggle_archived();
         model
@@ -198,6 +203,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            terminal: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(3),
@@ -216,6 +222,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            terminal: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(1),
@@ -232,6 +239,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            terminal: None,
         });
         model.upsert_thread(&WireThread {
             thread_id: ThreadId::new(4),
@@ -248,6 +256,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            terminal: None,
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -283,6 +292,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            terminal: None,
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -329,6 +339,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            terminal: None,
         });
         model
     }
@@ -1311,6 +1322,7 @@ impl WorkspaceModel {
             permission_mode,
             worktree: None,
             git: None,
+            terminal: None,
         });
         model.set_now(now);
         model.select_thread(thread_id);

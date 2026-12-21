@@ -56,7 +56,7 @@ pub use event::{Event, Subject};
 pub use git::{GitAction, GitRun, GitRunState, GitStep, TurnPoint, thread_branch};
 pub use ids::{ProjectId, ThreadId, Timestamp};
 pub use root::ProjectRoot;
-pub use state::{Project, State, Thread, Worktree, WorktreeState};
+pub use state::{Project, State, TerminalPlace, Thread, Worktree, WorktreeState};
 pub use tasks::{Task, TaskState, ThreadTasks, ToolUse};
 pub use transcript::{
     Changed, Entry, FileChange, ItemKind, KnownTask, SubagentTranscript, TaskEnded, TaskNames,

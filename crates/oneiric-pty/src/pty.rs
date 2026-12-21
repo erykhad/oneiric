@@ -48,11 +48,11 @@ pub struct Pty {
 
 impl Pty {
     /// Start `launch` on a terminal of `size`, telling `on_event` of its
-    /// output and its end.
+    /// output and its end. What it returns is typed in reply.
     pub fn start(
         launch: &Launch,
         size: Size,
-        on_event: impl FnMut(PtyEvent) + Send + 'static,
+        on_event: impl FnMut(PtyEvent) -> Vec<String> + Send + 'static,
     ) -> io::Result<Self> {
         let pair = native_pty_system()
             .openpty(pty_size(size))
@@ -91,6 +91,7 @@ impl Pty {
         let on_event = Arc::new(Mutex::new(on_event));
         let (ended, output_ended) = mpsc::channel::<()>();
         let events = Arc::clone(&on_event);
+        let reply = input.clone();
         thread("pty-output", move || {
             // Dropped as the output ends, whatever ends it.
             let _ended = ended;
@@ -98,7 +99,11 @@ impl Pty {
             loop {
                 match output.read(&mut buffer) {
                     Ok(0) => return,
-                    Ok(read) => tell(&events, PtyEvent::Output(buffer[..read].to_vec())),
+                    Ok(read) => {
+                        for text in tell(&events, PtyEvent::Output(buffer[..read].to_vec())) {
+                            let _ = reply.send(text.into_bytes());
+                        }
+                    }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                     // How a terminal nobody holds any more reads on Unix.
                     Err(_) => return,
@@ -169,8 +174,8 @@ fn take(master: &Master) -> Option<Box<dyn MasterPty + Send>> {
     master.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
-fn tell(on_event: &Mutex<impl FnMut(PtyEvent)>, event: PtyEvent) {
-    (on_event.lock().unwrap_or_else(PoisonError::into_inner))(event);
+fn tell(on_event: &Mutex<impl FnMut(PtyEvent) -> Vec<String>>, event: PtyEvent) -> Vec<String> {
+    (on_event.lock().unwrap_or_else(PoisonError::into_inner))(event)
 }
 
 fn thread(name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<()> {

@@ -174,8 +174,16 @@ pub struct TestDaemon {
     providers: StatusFeed,
     /// What drafts commit messages; kept across restarts.
     drafter: Arc<dyn CommitDrafter>,
+    /// Threads' terminals: new ones after a restart, which find what the
+    /// last ones kept.
+    terminals: crate::Terminals,
     /// The settings for Claude its executor follows, once it has one.
     claude_config: Option<oneiric_provider_claude::ConfigFeed>,
+}
+
+/// Terminals that keep what they show next to `config`'s settings.
+fn terminals(config: &tempfile::TempDir, settings: &Watched) -> crate::Terminals {
+    crate::Terminals::new(&config.path().join("state"), settings.subscribe())
 }
 
 struct Running {
@@ -249,6 +257,7 @@ impl TestDaemon {
                 now_ms: || FIXED_NOW_MS,
             },
         );
+        let terminals = terminals(&config, &settings);
         let mut daemon = Self {
             addr,
             running: Running::idle(),
@@ -262,6 +271,7 @@ impl TestDaemon {
             usage,
             providers,
             drafter: Arc::new(NoClaude),
+            terminals,
             claude_config: None,
         };
         daemon.running = Running::serve(
@@ -273,7 +283,9 @@ impl TestDaemon {
                 None,
                 daemon.worktrees.path().to_owned(),
                 daemon.drafter.clone(),
+                daemon.terminals.clone(),
             ),
+            daemon.terminals.clone(),
         );
         daemon
     }
@@ -380,6 +392,8 @@ impl TestDaemon {
 
     async fn run_again(&mut self, store: Store) {
         self.running.stop().await;
+        self.terminals.shut_down();
+        self.terminals = terminals(&self.config, &self.settings);
         let listener = TcpListener::bind(self.addr).await.expect("bind again");
         self.running = Running::serve(
             listener,
@@ -390,7 +404,9 @@ impl TestDaemon {
                 self.executor.clone(),
                 self.worktrees.path().to_owned(),
                 self.drafter.clone(),
+                self.terminals.clone(),
             ),
+            self.terminals.clone(),
         );
     }
 }
@@ -411,6 +427,7 @@ impl Running {
         settings: crate::DaemonSettings,
         claude: crate::ClaudeServices,
         executor: crate::DaemonExecutor,
+        terminals: crate::Terminals,
     ) -> Self {
         let clock = FixedClock(Timestamp::from_millis(FIXED_NOW_MS));
         let streaming = executor.streaming();
@@ -421,8 +438,10 @@ impl Running {
             let shutdown = async move {
                 let _ = stopped.await;
             };
-            let _ =
-                crate::serve_until(listener, served, settings, claude, streaming, shutdown).await;
+            let _ = crate::serve_until(
+                listener, served, settings, claude, streaming, terminals, shutdown,
+            )
+            .await;
         });
         Self {
             task,
@@ -445,5 +464,6 @@ impl Running {
 impl Drop for TestDaemon {
     fn drop(&mut self) {
         self.running.task.abort();
+        self.terminals.shut_down();
     }
 }

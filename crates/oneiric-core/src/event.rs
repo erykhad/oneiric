@@ -183,6 +183,13 @@ pub enum Event {
         thread_id: ThreadId,
         branch: String,
     },
+    /// The thread's agent is a program in a terminal (ADR 0020): `command`,
+    /// run in the user's shell, or the shell alone when it is empty. It is
+    /// committed with the thread's [`Event::ThreadCreated`].
+    TerminalThreadStarted {
+        thread_id: ThreadId,
+        command: String,
+    },
     /// The thread's worktree is ready, at `path`.
     WorktreeCreated {
         thread_id: ThreadId,
@@ -266,6 +273,7 @@ impl Event {
             | Self::QueuedMessageSent { thread_id, .. }
             | Self::TranscriptRecorded { thread_id, .. }
             | Self::WorktreeRequested { thread_id, .. }
+            | Self::TerminalThreadStarted { thread_id, .. }
             | Self::WorktreeCreated { thread_id, .. }
             | Self::WorktreeFailed { thread_id, .. }
             | Self::GitActionStarted { thread_id, .. }

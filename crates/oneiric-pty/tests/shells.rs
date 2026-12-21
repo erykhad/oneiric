@@ -40,6 +40,7 @@ impl Terminal {
         };
         let pty = Pty::start(&launch, size, move |event| {
             let _ = sender.send(event);
+            Vec::new()
         })
         .unwrap();
         Self {

@@ -12,6 +12,7 @@ publish.workspace = true
 test-support = ["gpui/test-support"]
 
 [dependencies]
+alacritty_terminal = "0.26.0"
 anyhow.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
@@ -29,3 +30,4 @@ workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 gpui_platform.workspace = true
 oneiric-ui = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true

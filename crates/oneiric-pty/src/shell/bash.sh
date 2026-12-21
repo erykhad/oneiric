@@ -13,8 +13,7 @@ else
   [ -r ~/.bashrc ] && . ~/.bashrc
 fi
 
-# PS0, which runs as a command starts, came with bash 4.4.
-if [ -z "$__oneiric_marked" ] && [ "${BASH_VERSINFO[0]}${BASH_VERSINFO[1]}" -ge 44 ]; then
+if [ -z "$__oneiric_marked" ]; then
   __oneiric_marked=1
   __oneiric_ran=
 
@@ -47,7 +46,9 @@ if [ -z "$__oneiric_marked" ] && [ "${BASH_VERSINFO[0]}${BASH_VERSINFO[1]}" -ge 
     return "$code"
   }
 
-  # The arithmetic runs in this shell, so it can note that a command ran.
+  # PS0 runs as a command starts. It came with bash 4.4; before that only
+  # prompts are marked. The arithmetic runs in this shell, so it can note
+  # that a command ran.
   PS0="${PS0}"'$(__oneiric_started)${__oneiric_nothing[$((__oneiric_ran=1))]}'
   # First, to see how the command went, then the user's, then the prompt.
   __oneiric_code() { __oneiric_last=$?; return "$__oneiric_last"; }

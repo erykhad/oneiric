@@ -54,6 +54,7 @@ async fn the_driver_types_like_a_keyboard_against_the_daemon(cx: &mut TestAppCon
             permission_mode: None,
             worktree: None,
             git: None,
+            terminal: None,
         }]
     );
 }

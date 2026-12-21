@@ -1,0 +1,517 @@
+//! Terminals end to end (ADR 0020): a real daemon in-process, a client
+//! speaking the protocol, and this machine's real shell: typing into one,
+//! a second client that looks later, scripts, a restart, a terminal
+//! thread, and what goes with a deleted or archived thread.
+
+// Integration tests may start a real daemon (clippy.toml, disallowed-types).
+#![allow(clippy::disallowed_types)]
+// Test helpers may panic on setup failure; clippy only exempts #[test] fns.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Duration;
+
+use oneiric_client::{Client, Incoming, Reply, Resume};
+use oneiric_protocol::terminal::{
+    TerminalId, WireBlock, WireBlockState, WireOpenTerminal, WireScript, WireTerminal,
+    WireTerminalKind, WireTerminalState,
+};
+use oneiric_protocol::{ProjectId, ServerMessage, ThreadId, WireCommand};
+use oneiric_server::test_support::TestDaemon;
+
+/// How long anything may take: a shell starts in seconds on a busy
+/// machine.
+const PATIENCE: Duration = Duration::from_secs(60);
+const SHELL: WireOpenTerminal = WireOpenTerminal::Shell { typed: None };
+
+/// A client, and what it knows of the terminals it follows.
+struct Viewer {
+    client: Client<()>,
+    terminals: Vec<WireTerminal>,
+    /// What each drew, sequences and all.
+    drawn: HashMap<TerminalId, String>,
+    blocks: HashMap<TerminalId, Vec<WireBlock>>,
+    scripts: Option<(Vec<WireScript>, Option<String>)>,
+}
+
+impl Viewer {
+    async fn connect(daemon: &TestDaemon) -> Self {
+        let (client, _) = Client::connect(&daemon.url(), "test", Resume::FromStart)
+            .await
+            .unwrap();
+        Self {
+            client,
+            terminals: Vec::new(),
+            drawn: HashMap::new(),
+            blocks: HashMap::new(),
+            scripts: None,
+        }
+    }
+
+    /// Take the next message in; the reply, if it is one.
+    async fn next(&mut self) -> Option<Reply> {
+        match self.client.next_message().await.unwrap() {
+            Incoming::Reply((), reply) => return Some(reply),
+            Incoming::Message(ServerMessage::Terminals { terminals, .. }) => {
+                self.terminals = terminals;
+            }
+            Incoming::Message(ServerMessage::TerminalScreen {
+                terminal_id,
+                text,
+                blocks,
+                ..
+            }) => {
+                self.drawn.insert(terminal_id, text);
+                self.blocks.insert(terminal_id, blocks);
+            }
+            Incoming::Message(ServerMessage::TerminalOutput {
+                terminal_id,
+                text,
+                blocks,
+                ..
+            }) => {
+                self.drawn.entry(terminal_id).or_default().push_str(&text);
+                let known = self.blocks.entry(terminal_id).or_default();
+                for block in blocks {
+                    known.retain(|old| old.id != block.id);
+                    known.push(block);
+                }
+            }
+            Incoming::Message(ServerMessage::Scripts {
+                scripts, problem, ..
+            }) => self.scripts = Some((scripts, problem)),
+            Incoming::Message(_) => {}
+        }
+        None
+    }
+
+    async fn reply(&mut self) -> Reply {
+        let wait = async {
+            loop {
+                if let Some(reply) = self.next().await {
+                    return reply;
+                }
+            }
+        };
+        tokio::time::timeout(PATIENCE, wait).await.expect("a reply")
+    }
+
+    async fn send(&mut self, command: WireCommand) -> Reply {
+        self.client.send_command(command, ()).await.unwrap();
+        self.reply().await
+    }
+
+    async fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        while !done(self) {
+            let next = tokio::time::timeout_at(deadline, self.next()).await;
+            assert!(
+                next.is_ok(),
+                "waited in vain for {what}: {:#?} {:?} {:?}",
+                self.terminals,
+                self.blocks,
+                self.drawn
+            );
+        }
+    }
+
+    async fn project(&mut self, root: &Path) {
+        let project = WireCommand::CreateProject {
+            root: root.to_str().unwrap().to_owned(),
+            name: None,
+        };
+        assert_eq!(self.send(project).await, Reply::Accepted);
+    }
+
+    async fn thread(&mut self) -> ThreadId {
+        let thread = WireCommand::CreateThread {
+            title: "t".into(),
+            project_id: Some(ProjectId::new(1)),
+        };
+        self.created(thread).await
+    }
+
+    async fn created(&mut self, thread: WireCommand) -> ThreadId {
+        match self.send(thread).await {
+            Reply::Created(id) => id,
+            reply => panic!("expected the created thread, got {reply:?}"),
+        }
+    }
+
+    async fn watch(&mut self, thread: ThreadId) {
+        self.client.watch_terminals(Some(thread)).await.unwrap();
+    }
+
+    async fn open(&mut self, thread: ThreadId, what: WireOpenTerminal) -> Reply {
+        let size = (100, 30);
+        self.client
+            .open_terminal(thread, what, None, size, ())
+            .await
+            .unwrap();
+        self.reply().await
+    }
+
+    async fn opened(&mut self, thread: ThreadId, what: WireOpenTerminal) -> TerminalId {
+        match self.open(thread, what).await {
+            Reply::TerminalOpened(id) => id,
+            reply => panic!("expected a terminal, got {reply:?}"),
+        }
+    }
+
+    fn terminal(&self, id: TerminalId) -> Option<&WireTerminal> {
+        self.terminals.iter().find(|t| t.terminal_id == id)
+    }
+
+    fn at_a_prompt(&self, id: TerminalId) -> bool {
+        self.blocks
+            .get(&id)
+            .and_then(|blocks| blocks.last())
+            .is_some_and(|block| block.state == WireBlockState::Prompt)
+    }
+
+    fn ran(&self, id: TerminalId, command: &str) -> Option<WireBlockState> {
+        let blocks = self.blocks.get(&id)?;
+        let block = blocks
+            .iter()
+            .find(|block| block.command.as_deref() == Some(command))?;
+        Some(block.state)
+    }
+
+    /// Run `command` in `id` and wait until it went well.
+    async fn run(&mut self, id: TerminalId, command: &str) {
+        self.until("a prompt", |viewer| viewer.at_a_prompt(id))
+            .await;
+        self.client
+            .terminal_input(id, format!("{command}\r"))
+            .await
+            .unwrap();
+        self.until(command, |viewer| {
+            viewer.ran(id, command) == Some(WireBlockState::Finished { exit_code: Some(0) })
+        })
+        .await;
+    }
+}
+
+/// A daemon whose shells start without the user's own profile, on disk so
+/// it can restart.
+async fn daemon() -> TestDaemon {
+    let daemon = TestDaemon::start_on_disk().await;
+    let (shell, arguments) = shell();
+    settings(
+        &daemon,
+        serde_json::json!({
+            "shell": shell,
+            "arguments": arguments,
+            "env": { "GREETING": "port $ONEIRIC_PORT" },
+        }),
+    )
+    .await;
+    daemon
+}
+
+fn shell() -> (&'static str, &'static [&'static str]) {
+    if cfg!(windows) {
+        ("powershell.exe", &["-NoProfile"])
+    } else {
+        ("bash", &[])
+    }
+}
+
+/// How the shell writes the variable `name`.
+fn variable(name: &str) -> String {
+    if cfg!(windows) {
+        format!("$env:{name}")
+    } else {
+        format!("${name}")
+    }
+}
+
+/// Set the daemon's `terminal` settings, and wait until it has them.
+async fn settings(daemon: &TestDaemon, terminal: serde_json::Value) {
+    let file = serde_json::json!({ "terminal": terminal }).to_string();
+    std::fs::write(daemon.settings_file(), file).unwrap();
+    let mut viewer = Viewer::connect(daemon).await;
+    viewer.client.watch_settings().await.unwrap();
+    let wait = async {
+        loop {
+            if let Incoming::Message(ServerMessage::Settings { settings, .. }) =
+                viewer.client.next_message().await.unwrap()
+                && serde_json::to_value(&settings.terminal)
+                    .unwrap()
+                    .get("shell")
+                    == terminal.get("shell")
+            {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(PATIENCE, wait)
+        .await
+        .expect("the settings");
+}
+
+#[tokio::test]
+async fn a_shell_runs_in_the_threads_folder_for_every_client_that_looks() {
+    let daemon = daemon().await;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join(".env"), "FROM_DOTENV=dotted\n").unwrap();
+    let mut viewer = Viewer::connect(&daemon).await;
+    viewer.project(root.path()).await;
+    let thread = viewer.thread().await;
+    viewer.watch(thread).await;
+    let id = viewer.opened(thread, SHELL).await;
+    viewer
+        .until("the list", |viewer| viewer.terminal(id).is_some())
+        .await;
+    viewer.run(id, "cd .").await;
+    let command = format!(
+        "echo \"{} {}\"",
+        variable("GREETING"),
+        variable("FROM_DOTENV")
+    );
+    viewer.run(id, &command).await;
+    // Thread 1 has the block of ports after the first.
+    let drawn = &viewer.drawn[&id];
+    assert!(drawn.contains("port 20010 dotted"), "{drawn:?}");
+    viewer
+        .until("the prompt in the list", |viewer| {
+            viewer.terminal(id).unwrap().state == WireTerminalState::Idle
+        })
+        .await;
+    let terminal = viewer.terminal(id).unwrap();
+    assert_eq!(terminal.kind, WireTerminalKind::Shell);
+    assert_eq!(
+        Path::new(&terminal.folder).canonicalize().unwrap(),
+        root.path().canonicalize().unwrap()
+    );
+
+    // One that looks later is shown what is there, and what follows.
+    let mut late = Viewer::connect(&daemon).await;
+    late.watch(thread).await;
+    late.until("the screen", |late| {
+        late.drawn
+            .get(&id)
+            .is_some_and(|drawn| drawn.contains("port 20010 dotted"))
+    })
+    .await;
+    assert_eq!(late.blocks[&id], viewer.blocks[&id]);
+    late.run(id, "echo both").await;
+    viewer
+        .until("the other's command", |viewer| {
+            viewer.ran(id, "echo both").is_some()
+        })
+        .await;
+
+    // Beside it, in the same tab; and what is typed there waits for Enter.
+    let typed = WireOpenTerminal::Shell {
+        typed: Some("echo typed".into()),
+    };
+    viewer
+        .client
+        .open_terminal(thread, typed, Some(id), (80, 24), ())
+        .await
+        .unwrap();
+    let Reply::TerminalOpened(beside) = viewer.reply().await else {
+        panic!("expected a terminal");
+    };
+    viewer
+        .until("what was typed", |viewer| {
+            viewer
+                .drawn
+                .get(&beside)
+                .is_some_and(|drawn| drawn.contains("typed"))
+        })
+        .await;
+    let tabs: Vec<u64> = viewer.terminals.iter().map(|t| t.tab).collect();
+    assert_eq!(tabs[0], tabs[1]);
+    assert_eq!(viewer.ran(beside, "echo typed"), None);
+    viewer.client.close_terminal(beside).await.unwrap();
+    viewer
+        .until("the close", |viewer| viewer.terminals.len() == 1)
+        .await;
+}
+
+#[tokio::test]
+async fn a_script_runs_in_a_terminal_of_its_own_again_and_again() {
+    let daemon = daemon().await;
+    let root = tempfile::tempdir().unwrap();
+    let mut viewer = Viewer::connect(&daemon).await;
+    viewer.project(root.path()).await;
+    let thread = viewer.thread().await;
+    viewer.watch(thread).await;
+
+    // With no file there is nothing to run; editing makes one.
+    viewer.client.read_scripts(thread).await.unwrap();
+    viewer
+        .until("no scripts", |viewer| {
+            viewer.scripts == Some((Vec::new(), None))
+        })
+        .await;
+    viewer.client.edit_scripts(thread, ()).await.unwrap();
+    let Reply::ScriptsFile(file) = viewer.reply().await else {
+        panic!("expected the file");
+    };
+    assert_eq!(Path::new(&file), root.path().join("oneiric.json"));
+    std::fs::write(
+        &file,
+        r#"{"scripts":{"serve":"echo http://localhost:4321/ ; exit 3"}}"#,
+    )
+    .unwrap();
+    viewer.scripts = None;
+    viewer.client.read_scripts(thread).await.unwrap();
+    viewer
+        .until(
+            "the script",
+            |viewer| matches!(&viewer.scripts, Some((scripts, None)) if scripts.len() == 1),
+        )
+        .await;
+
+    let script = |name: &str| WireOpenTerminal::Script { name: name.into() };
+    let id = viewer.opened(thread, script("serve")).await;
+    let ended = |viewer: &Viewer| {
+        viewer.terminal(id).is_some_and(|terminal| {
+            terminal.state == WireTerminalState::Exited { exit_code: Some(3) }
+        })
+    };
+    viewer.until("its end", ended).await;
+    assert!(viewer.drawn[&id].contains("4321"));
+    // It serves nothing once it ended.
+    assert_eq!(viewer.terminal(id).unwrap().port, None);
+
+    // Again: the same terminal, from an empty screen, as the file now has
+    // it.
+    std::fs::write(&file, r#"{"scripts":{"serve":"echo second"}}"#).unwrap();
+    assert_eq!(viewer.opened(thread, script("serve")).await, id);
+    viewer
+        .until("its second end", |viewer| {
+            viewer.terminal(id).is_some_and(|terminal| {
+                terminal.state == WireTerminalState::Exited { exit_code: Some(0) }
+            })
+        })
+        .await;
+    let drawn = &viewer.drawn[&id];
+    assert!(
+        drawn.contains("second") && !drawn.contains("4321"),
+        "{drawn:?}"
+    );
+    assert_eq!(viewer.terminals.len(), 1);
+
+    let missing = viewer.open(thread, script("build")).await;
+    assert!(matches!(&missing, Reply::Rejected(why) if why.contains("build")));
+}
+
+#[tokio::test]
+async fn terminals_come_back_after_a_restart_and_go_with_their_thread() {
+    let mut daemon = daemon().await;
+    let root = tempfile::tempdir().unwrap();
+    let mut viewer = Viewer::connect(&daemon).await;
+    viewer.project(root.path()).await;
+    let thread = viewer.thread().await;
+    viewer.watch(thread).await;
+    let id = viewer.opened(thread, SHELL).await;
+    viewer.run(id, "echo kept").await;
+    let kept = viewer.blocks[&id].len();
+    daemon.restart().await;
+
+    let mut viewer = Viewer::connect(&daemon).await;
+    viewer.watch(thread).await;
+    viewer
+        .until("the terminal", |viewer| viewer.drawn.contains_key(&id))
+        .await;
+    assert!(viewer.drawn[&id].contains("kept"));
+    // A new shell waits under it, its commands numbered on.
+    viewer
+        .until("a new prompt", |viewer| {
+            viewer.blocks[&id].len() > kept && viewer.at_a_prompt(id)
+        })
+        .await;
+    viewer.run(id, "echo alive").await;
+
+    // Archived, its terminals close, and open again with it.
+    let archive = WireCommand::ArchiveThread { thread_id: thread };
+    assert_eq!(viewer.send(archive).await, Reply::Accepted);
+    viewer
+        .until("the close", |viewer| viewer.terminals.is_empty())
+        .await;
+    let refused = viewer.open(thread, SHELL).await;
+    assert!(matches!(&refused, Reply::Rejected(why) if why.contains("archived")));
+    let unarchive = WireCommand::UnarchiveThread { thread_id: thread };
+    viewer.drawn.clear();
+    assert_eq!(viewer.send(unarchive).await, Reply::Accepted);
+    viewer
+        .until("the terminal again", |viewer| {
+            viewer
+                .drawn
+                .get(&id)
+                .is_some_and(|drawn| drawn.contains("alive"))
+        })
+        .await;
+
+    let delete = WireCommand::DeleteThread { thread_id: thread };
+    assert_eq!(viewer.send(delete).await, Reply::Accepted);
+    viewer
+        .until("the end", |viewer| viewer.terminals.is_empty())
+        .await;
+    let kept = daemon.settings_file().with_file_name("state");
+    let files = std::fs::read_dir(kept.join("terminals")).unwrap().count();
+    assert_eq!(files, 0);
+}
+
+#[tokio::test]
+async fn a_terminal_thread_runs_its_command_in_its_shell() {
+    let daemon = daemon().await;
+    let root = tempfile::tempdir().unwrap();
+    let mut viewer = Viewer::connect(&daemon).await;
+    viewer.project(root.path()).await;
+    let thread = viewer
+        .created(WireCommand::CreateTerminalThread {
+            title: "agent".into(),
+            project_id: Some(ProjectId::new(1)),
+            worktree: false,
+            command: "echo i-am-the-agent".into(),
+        })
+        .await;
+    // Its terminal opens as soon as someone looks.
+    viewer.watch(thread).await;
+    viewer
+        .until("the agent", |viewer| !viewer.terminals.is_empty())
+        .await;
+    let id = viewer.terminals[0].terminal_id;
+    assert!(matches!(
+        viewer.terminals[0].kind,
+        WireTerminalKind::Agent { .. }
+    ));
+    viewer
+        .until("its command", |viewer| {
+            viewer.ran(id, "echo i-am-the-agent")
+                == Some(WireBlockState::Finished { exit_code: Some(0) })
+        })
+        .await;
+    // The shell stays when the command ends.
+    viewer.run(id, "echo still-here").await;
+    let message = WireCommand::SendMessage {
+        thread_id: thread,
+        text: "hi".into(),
+    };
+    assert!(matches!(viewer.send(message).await, Reply::Rejected(_)));
+}
+
+#[tokio::test]
+async fn a_shell_that_is_not_there_says_so() {
+    let daemon = TestDaemon::start().await;
+    settings(
+        &daemon,
+        serde_json::json!({ "shell": "oneiric-no-such-shell" }),
+    )
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    let mut viewer = Viewer::connect(&daemon).await;
+    viewer.project(root.path()).await;
+    let thread = viewer.thread().await;
+    let refused = viewer.open(thread, SHELL).await;
+    assert!(
+        matches!(&refused, Reply::Rejected(why) if why.contains("oneiric-no-such-shell")),
+        "{refused:?}"
+    );
+}

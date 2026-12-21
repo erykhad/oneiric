@@ -357,13 +357,15 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
     let drafter = std::sync::Arc::new(oneiric_provider_claude::UsersClaudeDrafter::new(
         claude_config.clone(),
     ));
-    // Threads' worktrees go in the state directory, outside every project.
+    // Threads' worktrees go in the state directory, outside every project,
+    // and so does what their terminals showed.
+    let state = std::path::absolute(&state_dir).context("finding the state directory")?;
+    let terminals = oneiric_server::Terminals::new(&state, settings.changes.clone());
     let executor = DaemonExecutor::new(
         Some(executor),
-        std::path::absolute(&state_dir)
-            .context("finding the state directory")?
-            .join("worktrees"),
+        state.join("worktrees"),
         drafter.clone(),
+        terminals.clone(),
     );
     let engine = oneiric_engine::spawn(store, SystemClock, executor).context("starting engine")?;
     let listener = TcpListener::bind(args.listen)
@@ -398,10 +400,12 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
             drafter,
         },
         streaming,
+        terminals.clone(),
         stop_signal(),
     )
     .await;
     tracing::info!("oneiricd stopping");
+    terminals.shut_down();
     // Running turns are interrupted and their claude stopped; what they
     // report in the grace period is committed (ADR 0009).
     engine.shutdown().await;

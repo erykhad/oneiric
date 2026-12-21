@@ -188,6 +188,17 @@ impl EngineHandle {
             .await
     }
 
+    /// Where `thread_id`'s terminals open, or why they cannot now, as
+    /// [`oneiric_core::State::terminal_place`] says of the projection.
+    pub async fn terminal_place(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Result<oneiric_core::TerminalPlace, DecideError>, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.call(Request::TerminalPlace { thread_id, reply }, rx)
+            .await
+    }
+
     /// The folder git may change for `thread_id` now, or why not, as
     /// [`oneiric_core::git_folder`] says of the projection: what staging
     /// asks before it runs.

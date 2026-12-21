@@ -124,6 +124,106 @@ expression: json_schema()
         }
       },
       "type": "object"
+    },
+    "TerminalFolder": {
+      "description": "Where a terminal opens.",
+      "oneOf": [
+        {
+          "const": "worktree",
+          "description": "The thread's worktree, or its project's folder if it has none.",
+          "title": "Thread worktree",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "The project's own folder, which its other threads may use too.",
+          "title": "Project root",
+          "type": "string"
+        },
+        {
+          "const": "home",
+          "description": "Your home folder.",
+          "title": "Home",
+          "type": "string"
+        }
+      ]
+    },
+    "TerminalSettings": {
+      "description": "How terminals run. How they look is each client's own.",
+      "properties": {
+        "activateVenv": {
+          "default": true,
+          "description": "Looks for .venv, venv, .env and env in the start folder, and puts\nthe first that is a virtual environment on the PATH.",
+          "title": "Activate Python virtual environments",
+          "type": "boolean",
+          "x-oneiric-scope": "user"
+        },
+        "arguments": {
+          "default": [],
+          "description": "What the shell starts with, separated by spaces: --login for a login\nshell.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Arguments",
+          "type": "array",
+          "x-oneiric-scope": "machine"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Added to every terminal, run script and command Claude runs. Values\ncan use $ONEIRIC_WORKTREE, $ONEIRIC_ROOT and $ONEIRIC_PORT, which\noneiricd sets. Applies to what starts after it.",
+          "title": "Environment variables",
+          "type": "object",
+          "x-oneiric-control": "variables",
+          "x-oneiric-scope": "machine"
+        },
+        "loadDotEnv": {
+          "default": true,
+          "description": "Sets what the .env file in the project's folder does in each of its\nthreads' terminals and scripts, wherever they run. The file is only\nread.",
+          "title": "Load .env from the project root",
+          "type": "boolean",
+          "x-oneiric-scope": "user"
+        },
+        "restore": {
+          "default": true,
+          "description": "Reopens each thread's terminals with their scrollback. What was\nrunning does not start again, but for a terminal thread's own\ncommand.",
+          "title": "Restore terminals after a restart",
+          "type": "boolean",
+          "x-oneiric-scope": "user"
+        },
+        "scrollback": {
+          "default": 10000,
+          "description": "Lines kept per terminal; 0 turns it off. New terminals follow it.",
+          "format": "uint32",
+          "maximum": 100000,
+          "minimum": 0,
+          "title": "Scrollback",
+          "type": "integer",
+          "x-oneiric-scope": "user",
+          "x-oneiric-unit": "lines"
+        },
+        "shell": {
+          "default": null,
+          "description": "The shell new terminals run. Unset, the one your system gives you:\nPowerShell on Windows, your login shell elsewhere.",
+          "title": "Program",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-oneiric-control": "program",
+          "x-oneiric-scope": "machine"
+        },
+        "startIn": {
+          "$ref": "#/$defs/TerminalFolder",
+          "default": "worktree",
+          "description": "Where new terminals open. In the thread's worktree, commands never\ntouch another thread's files.",
+          "title": "Start in",
+          "x-oneiric-scope": "user"
+        }
+      },
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -147,6 +247,20 @@ expression: json_schema()
         }
       },
       "description": "The coding agents oneiricd runs, one group of settings each."
+    },
+    "terminal": {
+      "$ref": "#/$defs/TerminalSettings",
+      "default": {
+        "activateVenv": true,
+        "arguments": [],
+        "env": {},
+        "loadDotEnv": true,
+        "restore": true,
+        "scrollback": 10000,
+        "shell": null,
+        "startIn": "worktree"
+      },
+      "description": "The terminals oneiricd runs: a thread's own, and its scripts'."
     }
   },
   "title": "Settings",

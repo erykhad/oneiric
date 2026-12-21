@@ -11,6 +11,12 @@ expression: json_schema()
         "minimum": 0,
         "type": "integer"
       },
+      "TerminalId": {
+        "description": "A terminal's id on the wire: a bare number, allocated by the daemon and\nnever used again.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
       "ThreadId": {
         "description": "A thread's id on the wire: a bare number, allocated by the daemon,\nnever by clients.",
         "format": "uint64",
@@ -282,6 +288,40 @@ expression: json_schema()
               "type",
               "title",
               "project_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Start a thread whose agent is a program in a terminal (`claude`,\n`codex`), run in the user's shell in the thread's folder, or the\nshell alone when `command` is empty. It takes no messages; the user\ntypes into its terminal. With `worktree`, and in a project, it works\nin a git worktree of its own, as `create_thread_in_worktree`'s does.",
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "project_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ProjectId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "title": {
+                "type": "string"
+              },
+              "type": {
+                "const": "create_terminal_thread",
+                "type": "string"
+              },
+              "worktree": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "type",
+              "title",
+              "command"
             ],
             "type": "object"
           },
@@ -678,6 +718,64 @@ expression: json_schema()
           }
         ]
       },
+      "WireOpenTerminal": {
+        "description": "What to open a terminal for.",
+        "oneOf": [
+          {
+            "description": "The user's shell, with `typed` at its prompt, not yet run, if given.",
+            "properties": {
+              "open": {
+                "const": "shell",
+                "type": "string"
+              },
+              "typed": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "open"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The script `name` of the project (`oneiric.json`), in the terminal\nit last ran in, if that is still open.",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "open": {
+                "const": "script",
+                "type": "string"
+              }
+            },
+            "required": [
+              "open",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A command the agent ran, again: in the shell the agent runs its\ncommands in.",
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "open": {
+                "const": "agent_command",
+                "type": "string"
+              }
+            },
+            "required": [
+              "open",
+              "command"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WirePermissionMode": {
         "description": "A permission mode a thread is switched to from oneiric: the one an\naccepted plan leaves plan mode in, or accepting edits from \"always\nallow\".",
         "oneOf": [
@@ -1046,6 +1144,206 @@ expression: json_schema()
           "thread_id"
         ],
         "type": "object"
+      },
+      {
+        "description": "Follow thread `thread_id`'s terminals: the list and what each shows\nnow, then what changes. Terminals kept from before the daemon\nrestarted open again now. One thread at a time: another stops the\nlast; `null` stops following. The terminals run on either way.",
+        "properties": {
+          "thread_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": {
+            "const": "watch_terminals",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Open a terminal of `cols` by `rows` cells in thread `thread_id`'s\nworking folder, in a tab of its own or `beside` another. The reply\nis `terminal_opened`, `rejected` (no such thread, its folder is not\nthere, no such script) or `failed` (the shell could not start).",
+        "properties": {
+          "beside": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TerminalId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cols": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "open_terminal",
+            "type": "string"
+          },
+          "what": {
+            "$ref": "#/$defs/WireOpenTerminal"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "thread_id",
+          "what",
+          "cols",
+          "rows"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Type `text` into a terminal, as its keys and a paste send it. One\nthat has ended takes nothing. Nothing replies.",
+        "properties": {
+          "terminal_id": {
+            "$ref": "#/$defs/TerminalId"
+          },
+          "text": {
+            "type": "string"
+          },
+          "type": {
+            "const": "terminal_input",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "terminal_id",
+          "text"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "A terminal is shown in `cols` by `rows` cells now. Nothing replies;\nwhat the client already drew, its own emulator wraps again.",
+        "properties": {
+          "cols": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "terminal_id": {
+            "$ref": "#/$defs/TerminalId"
+          },
+          "type": {
+            "const": "resize_terminal",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "terminal_id",
+          "cols",
+          "rows"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Run what an ended terminal ran again, in its place. Nothing\nreplies but its new screen.",
+        "properties": {
+          "terminal_id": {
+            "$ref": "#/$defs/TerminalId"
+          },
+          "type": {
+            "const": "restart_terminal",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "terminal_id"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "End a terminal and what runs in it, and forget it. Nothing replies\nbut the list.",
+        "properties": {
+          "terminal_id": {
+            "$ref": "#/$defs/TerminalId"
+          },
+          "type": {
+            "const": "close_terminal",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "terminal_id"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Read the scripts thread `thread_id` can run. The reply is\n`scripts`.",
+        "properties": {
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "read_scripts",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Make sure the file the thread's scripts are in is there (with\n`oneiric.json`'s layout, and no script, if it was not), so the user\ncan edit it. The reply is `scripts_file`, `rejected` or `failed`.",
+        "properties": {
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "edit_scripts",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "thread_id"
+        ],
+        "type": "object"
       }
     ],
     "title": "ClientMessage"
@@ -1256,6 +1554,126 @@ expression: json_schema()
               }
             },
             "description": "The coding agents oneiricd runs, one group of settings each."
+          },
+          "terminal": {
+            "$ref": "#/$defs/TerminalSettings",
+            "default": {
+              "activateVenv": true,
+              "arguments": [],
+              "env": {},
+              "loadDotEnv": true,
+              "restore": true,
+              "scrollback": 10000,
+              "shell": null,
+              "startIn": "worktree"
+            },
+            "description": "The terminals oneiricd runs: a thread's own, and its scripts'."
+          }
+        },
+        "type": "object"
+      },
+      "TerminalFolder": {
+        "description": "Where a terminal opens.",
+        "oneOf": [
+          {
+            "const": "worktree",
+            "description": "The thread's worktree, or its project's folder if it has none.",
+            "title": "Thread worktree",
+            "type": "string"
+          },
+          {
+            "const": "project",
+            "description": "The project's own folder, which its other threads may use too.",
+            "title": "Project root",
+            "type": "string"
+          },
+          {
+            "const": "home",
+            "description": "Your home folder.",
+            "title": "Home",
+            "type": "string"
+          }
+        ]
+      },
+      "TerminalId": {
+        "description": "A terminal's id on the wire: a bare number, allocated by the daemon and\nnever used again.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "TerminalSettings": {
+        "description": "How terminals run. How they look is each client's own.",
+        "properties": {
+          "activateVenv": {
+            "default": true,
+            "description": "Looks for .venv, venv, .env and env in the start folder, and puts\nthe first that is a virtual environment on the PATH.",
+            "title": "Activate Python virtual environments",
+            "type": "boolean",
+            "x-oneiric-scope": "user"
+          },
+          "arguments": {
+            "default": [],
+            "description": "What the shell starts with, separated by spaces: --login for a login\nshell.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Arguments",
+            "type": "array",
+            "x-oneiric-scope": "machine"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Added to every terminal, run script and command Claude runs. Values\ncan use $ONEIRIC_WORKTREE, $ONEIRIC_ROOT and $ONEIRIC_PORT, which\noneiricd sets. Applies to what starts after it.",
+            "title": "Environment variables",
+            "type": "object",
+            "x-oneiric-control": "variables",
+            "x-oneiric-scope": "machine"
+          },
+          "loadDotEnv": {
+            "default": true,
+            "description": "Sets what the .env file in the project's folder does in each of its\nthreads' terminals and scripts, wherever they run. The file is only\nread.",
+            "title": "Load .env from the project root",
+            "type": "boolean",
+            "x-oneiric-scope": "user"
+          },
+          "restore": {
+            "default": true,
+            "description": "Reopens each thread's terminals with their scrollback. What was\nrunning does not start again, but for a terminal thread's own\ncommand.",
+            "title": "Restore terminals after a restart",
+            "type": "boolean",
+            "x-oneiric-scope": "user"
+          },
+          "scrollback": {
+            "default": 10000,
+            "description": "Lines kept per terminal; 0 turns it off. New terminals follow it.",
+            "format": "uint32",
+            "maximum": 100000,
+            "minimum": 0,
+            "title": "Scrollback",
+            "type": "integer",
+            "x-oneiric-scope": "user",
+            "x-oneiric-unit": "lines"
+          },
+          "shell": {
+            "default": null,
+            "description": "The shell new terminals run. Unset, the one your system gives you:\nPowerShell on Windows, your login shell elsewhere.",
+            "title": "Program",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-oneiric-control": "program",
+            "x-oneiric-scope": "machine"
+          },
+          "startIn": {
+            "$ref": "#/$defs/TerminalFolder",
+            "default": "worktree",
+            "description": "Where new terminals open. In the thread's worktree, commands never\ntouch another thread's files.",
+            "title": "Start in",
+            "x-oneiric-scope": "user"
           }
         },
         "type": "object"
@@ -1460,6 +1878,82 @@ expression: json_schema()
             },
             "required": [
               "plan_sent_back"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireBlock": {
+        "description": "A command run at a terminal's prompt.",
+        "properties": {
+          "command": {
+            "description": "As typed, if the shell said.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Its number in the terminal, never used again in it: its prompt's\ncells name it ([`PROMPT_LINK`]).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/$defs/WireBlockState"
+          }
+        },
+        "required": [
+          "id",
+          "state"
+        ],
+        "type": "object"
+      },
+      "WireBlockState": {
+        "description": "How far a command has got.",
+        "oneOf": [
+          {
+            "description": "The prompt waits for it.",
+            "properties": {
+              "state": {
+                "const": "prompt",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "running",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "It ended, with `exit_code` if the shell said.",
+            "properties": {
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "state": {
+                "const": "finished",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
             ],
             "type": "object"
           }
@@ -2787,6 +3281,22 @@ expression: json_schema()
           }
         ]
       },
+      "WireScript": {
+        "description": "A script of a project, from its `oneiric.json`.",
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "command"
+        ],
+        "type": "object"
+      },
       "WireSignIn": {
         "description": "What the provider's program says about its sign-in.",
         "oneOf": [
@@ -3108,6 +3618,168 @@ expression: json_schema()
         ],
         "type": "string"
       },
+      "WireTerminal": {
+        "description": "A terminal of a thread, but for what it shows.",
+        "properties": {
+          "folder": {
+            "description": "The folder the shell is in, as far as is known: an absolute path on\nthe daemon's machine.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WireTerminalKind"
+          },
+          "port": {
+            "description": "The port what runs in it serves on, by the local address it\nprinted.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "shell": {
+            "description": "The shell it runs, for people (`PowerShell`, `bash`).",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/$defs/WireTerminalState"
+          },
+          "tab": {
+            "description": "Terminals with the same number share a tab, side by side in the\norder they are listed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "terminal_id": {
+            "$ref": "#/$defs/TerminalId"
+          },
+          "title": {
+            "description": "The title the program in it gave it, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "terminal_id",
+          "tab",
+          "kind",
+          "shell",
+          "folder",
+          "state"
+        ],
+        "type": "object"
+      },
+      "WireTerminalKind": {
+        "description": "What a terminal is for.",
+        "oneOf": [
+          {
+            "description": "A shell to type into.",
+            "properties": {
+              "kind": {
+                "const": "shell",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "One command, a project's script or one run again: it ends when the\ncommand does, and stays to be read.",
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "command",
+                "type": "string"
+              },
+              "name": {
+                "description": "The script's name, or the command itself.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name",
+              "command"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The program that is its thread's agent (a terminal thread's own).",
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "agent",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "command"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WireTerminalState": {
+        "description": "Whether anything runs in a terminal.",
+        "oneOf": [
+          {
+            "description": "The shell waits at its prompt, or does not say what it does.",
+            "properties": {
+              "state": {
+                "const": "idle",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A command runs.",
+            "properties": {
+              "state": {
+                "const": "running",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The terminal's program ended, with `exit_code` if it is known.",
+            "properties": {
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "state": {
+                "const": "exited",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WireThread": {
         "description": "A thread as clients show it.",
         "properties": {
@@ -3196,6 +3868,13 @@ expression: json_schema()
           "status": {
             "$ref": "#/$defs/WireThreadStatus",
             "description": "What it is doing; left out while it is idle."
+          },
+          "terminal": {
+            "description": "The command its agent is, for a thread that runs one in a terminal\n(`create_terminal_thread`); empty for the user's shell alone. Left\nout for every other thread.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "thread_id": {
             "$ref": "#/$defs/ThreadId"
@@ -4626,6 +5305,178 @@ expression: json_schema()
           "request_id",
           "subject",
           "body"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The terminals of the thread a client follows, in the order they\nare shown, whenever that list or anything in it changes: it replaces\nthe last one.",
+        "properties": {
+          "terminals": {
+            "items": {
+              "$ref": "#/$defs/WireTerminal"
+            },
+            "type": "array"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "terminals",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "terminals"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "What a terminal shows, scrollback included, as text to draw on an\nempty emulator of `cols` by `rows` cells, with every command it\nremembers: it replaces what the client drew for it.",
+        "properties": {
+          "blocks": {
+            "items": {
+              "$ref": "#/$defs/WireBlock"
+            },
+            "type": "array"
+          },
+          "cols": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "terminal_id": {
+            "$ref": "#/$defs/TerminalId"
+          },
+          "text": {
+            "type": "string"
+          },
+          "type": {
+            "const": "terminal_screen",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "terminal_id",
+          "cols",
+          "rows",
+          "text"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "What a terminal wrote since, to draw on, and the commands that\nchanged with it, as they now are.",
+        "properties": {
+          "bell": {
+            "description": "Its program rang the bell. Left out while false.",
+            "type": "boolean"
+          },
+          "blocks": {
+            "items": {
+              "$ref": "#/$defs/WireBlock"
+            },
+            "type": "array"
+          },
+          "terminal_id": {
+            "$ref": "#/$defs/TerminalId"
+          },
+          "text": {
+            "type": "string"
+          },
+          "type": {
+            "const": "terminal_output",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "terminal_id",
+          "text"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The terminal an `open_terminal` opened (or, for a script, ran in\nagain).",
+        "properties": {
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "terminal_id": {
+            "$ref": "#/$defs/TerminalId"
+          },
+          "type": {
+            "const": "terminal_opened",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "terminal_id"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The scripts a `read_scripts` asked for, in the file's order.\n`problem` says why its file could not be used, if it could not.",
+        "properties": {
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scripts": {
+            "items": {
+              "$ref": "#/$defs/WireScript"
+            },
+            "type": "array"
+          },
+          "thread_id": {
+            "$ref": "#/$defs/ThreadId"
+          },
+          "type": {
+            "const": "scripts",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "thread_id",
+          "scripts"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "The file an `edit_scripts` made sure of: an absolute path on the\ndaemon's machine.",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "scripts_file",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "path"
         ],
         "type": "object"
       },

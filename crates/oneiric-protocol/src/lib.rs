@@ -88,6 +88,9 @@
 //! again whenever any of it changes. The daemon checks when first asked, when a provider's settings
 //! change, and when a client sends [`ClientMessage::CheckProviders`].
 //!
+//! A client that sends [`ClientMessage::WatchTerminals`] gets a thread's
+//! terminals and what they show, then what they write ([`terminal`]).
+//!
 //! Changes are additive within a [`PROTOCOL_VERSION`]; anything else bumps it.
 //! Version 1 is unreleased and may still change incompatibly.
 //! The JSON Schema from [`json_schema`] is the contract for non-Rust clients
@@ -99,6 +102,7 @@ use serde::{Deserialize, Serialize};
 pub mod git;
 pub mod providers;
 pub mod settings;
+pub mod terminal;
 pub mod transcript;
 pub mod usage;
 
@@ -221,6 +225,53 @@ pub enum ClientMessage {
     /// commits, and its turns with snapshots. The reply is
     /// `change_sources`.
     ReadChangeSources { thread_id: ThreadId },
+    /// Follow thread `thread_id`'s terminals: the list and what each shows
+    /// now, then what changes. Terminals kept from before the daemon
+    /// restarted open again now. One thread at a time: another stops the
+    /// last; `null` stops following. The terminals run on either way.
+    WatchTerminals { thread_id: Option<ThreadId> },
+    /// Open a terminal of `cols` by `rows` cells in thread `thread_id`'s
+    /// working folder, in a tab of its own or `beside` another. The reply
+    /// is `terminal_opened`, `rejected` (no such thread, its folder is not
+    /// there, no such script) or `failed` (the shell could not start).
+    OpenTerminal {
+        request_id: u64,
+        thread_id: ThreadId,
+        what: terminal::WireOpenTerminal,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        beside: Option<terminal::TerminalId>,
+        cols: u16,
+        rows: u16,
+    },
+    /// Type `text` into a terminal, as its keys and a paste send it. One
+    /// that has ended takes nothing. Nothing replies.
+    TerminalInput {
+        terminal_id: terminal::TerminalId,
+        text: String,
+    },
+    /// A terminal is shown in `cols` by `rows` cells now. Nothing replies;
+    /// what the client already drew, its own emulator wraps again.
+    ResizeTerminal {
+        terminal_id: terminal::TerminalId,
+        cols: u16,
+        rows: u16,
+    },
+    /// Run what an ended terminal ran again, in its place. Nothing
+    /// replies but its new screen.
+    RestartTerminal { terminal_id: terminal::TerminalId },
+    /// End a terminal and what runs in it, and forget it. Nothing replies
+    /// but the list.
+    CloseTerminal { terminal_id: terminal::TerminalId },
+    /// Read the scripts thread `thread_id` can run. The reply is
+    /// `scripts`.
+    ReadScripts { thread_id: ThreadId },
+    /// Make sure the file the thread's scripts are in is there (with
+    /// `oneiric.json`'s layout, and no script, if it was not), so the user
+    /// can edit it. The reply is `scripts_file`, `rejected` or `failed`.
+    EditScripts {
+        request_id: u64,
+        thread_id: ThreadId,
+    },
 }
 
 /// Messages the daemon sends to a client.
@@ -399,6 +450,52 @@ pub enum ServerMessage {
         subject: String,
         body: String,
     },
+    /// The terminals of the thread a client follows, in the order they
+    /// are shown, whenever that list or anything in it changes: it replaces
+    /// the last one.
+    Terminals {
+        thread_id: ThreadId,
+        terminals: Vec<terminal::WireTerminal>,
+    },
+    /// What a terminal shows, scrollback included, as text to draw on an
+    /// empty emulator of `cols` by `rows` cells, with every command it
+    /// remembers: it replaces what the client drew for it.
+    TerminalScreen {
+        terminal_id: terminal::TerminalId,
+        cols: u16,
+        rows: u16,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blocks: Vec<terminal::WireBlock>,
+    },
+    /// What a terminal wrote since, to draw on, and the commands that
+    /// changed with it, as they now are.
+    TerminalOutput {
+        terminal_id: terminal::TerminalId,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blocks: Vec<terminal::WireBlock>,
+        /// Its program rang the bell. Left out while false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bell: bool,
+    },
+    /// The terminal an `open_terminal` opened (or, for a script, ran in
+    /// again).
+    TerminalOpened {
+        request_id: u64,
+        terminal_id: terminal::TerminalId,
+    },
+    /// The scripts a `read_scripts` asked for, in the file's order.
+    /// `problem` says why its file could not be used, if it could not.
+    Scripts {
+        thread_id: ThreadId,
+        scripts: Vec<terminal::WireScript>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        problem: Option<String>,
+    },
+    /// The file an `edit_scripts` made sure of: an absolute path on the
+    /// daemon's machine.
+    ScriptsFile { request_id: u64, path: String },
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },
 }
@@ -431,6 +528,19 @@ pub enum WireCommand {
     CreateThreadInWorktree {
         title: String,
         project_id: ProjectId,
+    },
+    /// Start a thread whose agent is a program in a terminal (`claude`,
+    /// `codex`), run in the user's shell in the thread's folder, or the
+    /// shell alone when `command` is empty. It takes no messages; the user
+    /// types into its terminal. With `worktree`, and in a project, it works
+    /// in a git worktree of its own, as `create_thread_in_worktree`'s does.
+    CreateTerminalThread {
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        worktree: bool,
+        command: String,
     },
     RenameThread {
         thread_id: ThreadId,
@@ -784,6 +894,11 @@ pub struct WireThread {
     // Boxed, as `worktree`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<Box<git::WireGitRun>>,
+    /// The command its agent is, for a thread that runs one in a terminal
+    /// (`create_terminal_thread`); empty for the user's shell alone. Left
+    /// out for every other thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
 }
 
 /// A thread's own git worktree.
@@ -961,6 +1076,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            terminal: None,
         };
         let running = thread(WireThreadStatus::Running);
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"}}"#;
@@ -1023,6 +1139,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            terminal: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"needs_approval"},"approvals":[{"request_id":"r1","tool":"Bash","subject":"cargo test","requested_at_ms":5}]}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
@@ -1117,6 +1234,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            terminal: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"},"queue":[{"message_id":1,"text":"a","sending":true},{"message_id":2,"text":"b"}],"queue_paused":true}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
@@ -1184,6 +1302,63 @@ mod tests {
     }
 
     #[test]
+    fn terminal_messages_wire_format() {
+        use terminal::*;
+        let id = TerminalId::new(9);
+        for (message, json) in [
+            (
+                ClientMessage::OpenTerminal {
+                    request_id: 4,
+                    thread_id: ThreadId::new(7),
+                    what: WireOpenTerminal::Shell { typed: None },
+                    beside: None,
+                    cols: 80,
+                    rows: 24,
+                },
+                r#"{"type":"open_terminal","request_id":4,"thread_id":7,"what":{"open":"shell"},"cols":80,"rows":24}"#,
+            ),
+            (
+                ClientMessage::TerminalInput {
+                    terminal_id: id,
+                    text: "ls\r".into(),
+                },
+                r#"{"type":"terminal_input","terminal_id":9,"text":"ls\r"}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&message).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<ClientMessage>(json).unwrap(),
+                message
+            );
+        }
+        let output = ServerMessage::TerminalOutput {
+            terminal_id: id,
+            text: "\u{1b}[1mok".into(),
+            blocks: vec![WireBlock {
+                id: 1,
+                command: Some("ls".into()),
+                state: WireBlockState::Finished { exit_code: Some(0) },
+            }],
+            bell: false,
+        };
+        let json = r#"{"type":"terminal_output","terminal_id":9,"text":"\u001b[1mok","blocks":[{"id":1,"command":"ls","state":{"state":"finished","exit_code":0}}]}"#;
+        assert_eq!(serde_json::to_string(&output).unwrap(), json);
+        assert_eq!(serde_json::from_str::<ServerMessage>(json).unwrap(), output);
+        let terminal = WireTerminal {
+            terminal_id: id,
+            tab: 9,
+            kind: WireTerminalKind::Shell,
+            shell: "bash".into(),
+            title: None,
+            folder: "/work".into(),
+            state: WireTerminalState::Exited { exit_code: None },
+            port: None,
+        };
+        let json = r#"{"terminal_id":9,"tab":9,"kind":{"kind":"shell"},"shell":"bash","folder":"/work","state":{"state":"exited"}}"#;
+        assert_eq!(serde_json::to_string(&terminal).unwrap(), json);
+    }
+
+    #[test]
     fn stop_turn_wire_format() {
         let command = WireCommand::StopTurn {
             thread_id: ThreadId::new(7),
@@ -1224,6 +1399,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            terminal: None,
         };
         let json =
             r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;
@@ -1537,6 +1713,7 @@ mod tests {
             permission_mode: Some(WirePermissionMode::AcceptEdits),
             worktree: None,
             git: None,
+            terminal: None,
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"permission_mode":"accept_edits"}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);

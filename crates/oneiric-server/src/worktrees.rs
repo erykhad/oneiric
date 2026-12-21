@@ -22,7 +22,7 @@ use oneiric_git::Git;
 use oneiric_provider_claude::CommitDrafter;
 use tokio::sync::OwnedMutexGuard;
 
-use crate::ClaudeExecutor;
+use crate::{ClaudeExecutor, Terminals};
 
 /// Each thread's lock, while one of its worktree or snapshot effects runs.
 type Busy = Arc<Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>>;
@@ -35,6 +35,9 @@ pub struct DaemonExecutor {
     worktrees: PathBuf,
     /// What drafts a commit's message when the git button gives none.
     drafter: Arc<dyn CommitDrafter>,
+    /// Closed before a thread's worktree is removed, and what threads'
+    /// agents get their variables from.
+    terminals: Terminals,
     /// One lock per thread with a worktree effect running, so removing a
     /// thread's worktree waits for making it to end (a thread deleted
     /// while its worktree is made).
@@ -43,17 +46,23 @@ pub struct DaemonExecutor {
 
 impl DaemonExecutor {
     /// An executor that puts threads' worktrees under `worktrees` (an
-    /// absolute path), runs turns on `claude` and drafts commit messages
-    /// with `drafter`.
+    /// absolute path), runs turns on `claude`, drafts commit messages with
+    /// `drafter`, and closes a thread's `terminals` before removing its
+    /// worktree.
     pub fn new(
         claude: Option<ClaudeExecutor>,
         worktrees: PathBuf,
         drafter: Arc<dyn CommitDrafter>,
+        terminals: Terminals,
     ) -> Self {
+        if let Some(claude) = &claude {
+            claude.share_variables(terminals.clone());
+        }
         Self {
             claude,
             worktrees,
             drafter,
+            terminals,
             busy: Arc::default(),
         }
     }
@@ -128,8 +137,11 @@ impl Executor for DaemonExecutor {
                 let thread_id = *thread_id;
                 let held = self.hold(thread_id);
                 let busy = Arc::clone(&self.busy);
+                let terminals = self.terminals.clone();
                 Box::pin(async move {
                     let held = held.await;
+                    // Windows keeps a folder while a shell is in it.
+                    terminals.forget(thread_id);
                     let removed = tokio::task::spawn_blocking(move || removal.run()).await;
                     match removed {
                         Ok(Ok(())) => {}

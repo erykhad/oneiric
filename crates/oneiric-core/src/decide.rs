@@ -6,8 +6,8 @@
 use crate::{
     AlwaysAllow, ApprovalDecision, ApprovalOutcome, ApprovalRequest, Command, CurrentTurn, Effect,
     Event, GitAction, GitRun, PermissionMode, ProjectId, ProjectRoot, QueuedMessage, RequestKind,
-    State, Thread, ThreadId, Timestamp, TurnOutcome, TurnPoint, WorkingFolder, Worktree,
-    WorktreeState,
+    State, TerminalPlace, Thread, ThreadId, Timestamp, TurnOutcome, TurnPoint, WorkingFolder,
+    Worktree, WorktreeState,
 };
 
 /// How long after a usage limit's reset a turn that was waiting for it
@@ -81,6 +81,10 @@ pub enum DecideError {
     GitActionRunning(ThreadId),
     #[error("{0} is archived; unarchive it to run git in it")]
     Archived(ThreadId),
+    #[error("{0} runs a program in a terminal; type to it there")]
+    TerminalThread(ThreadId),
+    #[error("{0} is archived; unarchive it to open a terminal in it")]
+    ArchivedTerminals(ThreadId),
 }
 
 /// What a command commits: its events, and the effects to run once they
@@ -248,6 +252,33 @@ fn decide_command(
                     branch,
                 }],
             })
+        }
+        Command::CreateTerminalThread {
+            title,
+            project_id,
+            worktree,
+            command,
+        } => {
+            let create = match (project_id, worktree) {
+                (Some(project_id), true) => Command::CreateThreadInWorktree {
+                    title: title.clone(),
+                    project_id: *project_id,
+                },
+                // Only a project has a repository to make a worktree of.
+                _ => Command::CreateThread {
+                    title: title.clone(),
+                    project_id: *project_id,
+                },
+            };
+            let mut decision = decide(state, &create, ctx)?;
+            decision.events.insert(
+                1,
+                Event::TerminalThreadStarted {
+                    thread_id: ctx.next_thread_id,
+                    command: command.trim().to_owned(),
+                },
+            );
+            Ok(decision)
         }
         Command::RecordWorktree { thread_id, path } => {
             record_worktree(state, *thread_id, path, ctx)
@@ -756,6 +787,9 @@ fn send_message(
     if text.trim().is_empty() {
         return Err(DecideError::EmptyMessage);
     }
+    if thread.terminal.is_some() {
+        return Err(DecideError::TerminalThread(thread_id));
+    }
     if thread.turn.is_some() && hidden(state, thread) {
         return Err(DecideError::Archiving(thread_id));
     }
@@ -922,6 +956,36 @@ pub(crate) fn working_folder(state: &State, thread: &Thread) -> WorkingFolder {
     }
 }
 
+/// Where `thread_id`'s terminals open ([`State::terminal_place`]).
+pub(crate) fn terminal_place(
+    state: &State,
+    thread_id: ThreadId,
+) -> Result<TerminalPlace, DecideError> {
+    let thread = existing_thread(state, thread_id)?;
+    if hidden(state, thread) {
+        return Err(DecideError::ArchivedTerminals(thread_id));
+    }
+    worktree_there(thread)?;
+    Ok(TerminalPlace {
+        folder: working_folder(state, thread),
+        project: thread
+            .project_id
+            .and_then(|id| state.projects.get(&id))
+            .map(|project| project.root.clone()),
+        command: thread.terminal.clone(),
+    })
+}
+
+/// Nothing, unless `thread`'s worktree is still being made or could not
+/// be.
+fn worktree_there(thread: &Thread) -> Result<(), DecideError> {
+    match thread.worktree.as_ref().map(|worktree| &worktree.state) {
+        Some(WorktreeState::Creating) => Err(DecideError::WorktreeNotReady(thread.id)),
+        Some(WorktreeState::Failed { .. }) => Err(DecideError::WorktreeFailed(thread.id)),
+        Some(WorktreeState::Ready { .. }) | None => Ok(()),
+    }
+}
+
 /// Whether `thread` runs a git action.
 fn git_running(thread: &Thread) -> bool {
     thread.git.as_ref().is_some_and(GitRun::running)
@@ -937,17 +1001,7 @@ pub fn git_folder(state: &State, thread_id: ThreadId) -> Result<WorkingFolder, D
     if hidden(state, thread) {
         return Err(DecideError::Archived(thread_id));
     }
-    match &thread.worktree {
-        Some(Worktree {
-            state: WorktreeState::Creating,
-            ..
-        }) => return Err(DecideError::WorktreeNotReady(thread_id)),
-        Some(Worktree {
-            state: WorktreeState::Failed { .. },
-            ..
-        }) => return Err(DecideError::WorktreeFailed(thread_id)),
-        _ => {}
-    }
+    worktree_there(thread)?;
     let folder = working_folder(state, thread);
     if folder == WorkingFolder::Home {
         return Err(DecideError::NoRepository(thread_id));
@@ -4180,6 +4234,63 @@ mod tests {
             &in_worktree(1),
             2,
         )
+    }
+
+    #[test]
+    fn a_terminal_thread_runs_its_command_and_takes_no_messages() {
+        let state = after(&[create_project(&abs("work/app"))]);
+        let create = |project: Option<u64>, worktree| Command::CreateTerminalThread {
+            title: "codex".into(),
+            project_id: project.map(ProjectId::new),
+            worktree,
+            command: " codex ".into(),
+        };
+        let thread_id = ThreadId::new(2);
+        let started = Event::TerminalThreadStarted {
+            thread_id,
+            command: "codex".into(),
+        };
+        // In a worktree it is a worktree thread that also runs a command.
+        let mut plain = decide(&state, &in_worktree(1), ctx(2)).unwrap();
+        let decision = decide(&state, &create(Some(1), true), ctx(2)).unwrap();
+        assert_eq!(decision.effects, plain.effects);
+        plain.events.remove(0);
+        assert_eq!(decision.events[1], started);
+        assert_eq!(decision.events[2..], plain.events);
+
+        let making = applied(state.clone(), &create(Some(1), true), 2);
+        assert_eq!(
+            making.terminal_place(thread_id),
+            Err(DecideError::WorktreeNotReady(thread_id))
+        );
+        let ready = applied(making, &record_worktree(2, "wt"), 3);
+        let place = TerminalPlace {
+            folder: WorkingFolder::Worktree("wt".into()),
+            project: Some(ProjectRoot::from_stored(abs("work/app"))),
+            command: Some("codex".into()),
+        };
+        assert_eq!(ready.terminal_place(thread_id), Ok(place));
+        let message = Command::SendMessage {
+            thread_id,
+            text: "hi".into(),
+        };
+        assert_eq!(
+            decide(&ready, &message, ctx(3)),
+            Err(DecideError::TerminalThread(thread_id))
+        );
+
+        // With no project there is nothing to make a worktree of.
+        let home = applied(state, &create(None, true), 2);
+        assert_eq!(home.threads[&thread_id].worktree, None);
+        assert_eq!(
+            home.terminal_place(thread_id).unwrap().folder,
+            WorkingFolder::Home
+        );
+        let archived = applied(home, &Command::ArchiveThread { thread_id }, 3);
+        assert_eq!(
+            archived.terminal_place(thread_id),
+            Err(DecideError::ArchivedTerminals(thread_id))
+        );
     }
 
     #[test]

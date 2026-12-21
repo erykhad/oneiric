@@ -36,6 +36,8 @@ pub enum ShellKind {
 pub struct Start {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// It marks its prompts.
+    pub marks: bool,
 }
 
 impl ShellKind {
@@ -53,7 +55,7 @@ impl ShellKind {
     pub fn interactive(self, args: &[String], scripts: &Path) -> Start {
         let mut start = Start {
             args: args.to_vec(),
-            env: Vec::new(),
+            ..Start::default()
         };
         // Arguments that say what to run, or what to read first, are the
         // user's to choose: the shell runs as they say.
@@ -77,6 +79,7 @@ impl ShellKind {
                     start.args.push("-NoExit".into());
                     start.args.push("-Command".into());
                     start.args.push(POWERSHELL.into());
+                    start.marks = true;
                 }
             }
             Self::Bash => {
@@ -94,8 +97,12 @@ impl ShellKind {
                 // Long options come before short ones.
                 start.args.insert(0, file.to_string_lossy().into_owned());
                 start.args.insert(0, "--init-file".into());
+                start.marks = true;
             }
-            Self::Cmd => start.env.push(("PROMPT".into(), CMD_PROMPT.into())),
+            Self::Cmd => {
+                start.env.push(("PROMPT".into(), CMD_PROMPT.into()));
+                start.marks = true;
+            }
             Self::Other => {}
         }
         start
@@ -117,7 +124,7 @@ impl ShellKind {
         };
         Start {
             args,
-            env: Vec::new(),
+            ..Start::default()
         }
     }
 }

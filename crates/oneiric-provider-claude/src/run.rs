@@ -137,6 +137,9 @@ pub struct RunOptions {
     /// The mode set before the first turn (supervised unless the settings
     /// choose another; ADR 0008).
     pub permission_mode: PermissionMode,
+    /// Variables for it and the commands it runs: the user's own, from the
+    /// settings, and what oneiric tells every program of a thread.
+    pub variables: Vec<(String, String)>,
 }
 
 impl RunOptions {
@@ -173,11 +176,18 @@ impl RunOptions {
 
     /// The variables set for this run on top of the adapter's own.
     pub fn env(&self) -> Vec<(OsString, OsString)> {
+        // What the adapter itself sets for every claude is not the user's
+        // to change here: its protocol depends on it.
+        let mut env: Vec<(OsString, OsString)> = self
+            .variables
+            .iter()
+            .filter(|(name, _)| !crate::spawn::sets(name))
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect();
         if self.resume_interrupted_turn {
-            vec![(RESUME_INTERRUPTED_TURN.into(), "1".into())]
-        } else {
-            Vec::new()
+            env.push((RESUME_INTERRUPTED_TURN.into(), "1".into()));
         }
+        env
     }
 }
 
@@ -2111,6 +2121,13 @@ mod tests {
     #[test]
     fn only_a_run_resuming_an_interrupted_turn_sets_claudes_variable_for_it() {
         assert_eq!(RunOptions::default().env(), []);
+        let with_variables = RunOptions {
+            variables: [("EDITOR", "vi"), ("disable_autoupdater", "0")]
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .into(),
+            ..RunOptions::default()
+        };
+        assert_eq!(with_variables.env(), [("EDITOR".into(), "vi".into())]);
         let resuming = RunOptions {
             resume: Some("s".into()),
             resume_interrupted_turn: true,

@@ -23,7 +23,9 @@
 //! conversation, then each change. One that asks for a commit message for
 //! a thread gets it (or why there is none) when the user's `claude` has
 //! drafted it ([`oneiric_provider_claude::CommitDrafter`], ADR 0016), while
-//! everything else keeps arriving. The connection only translates frames; [`wire`] maps
+//! everything else keeps arriving. One that follows a thread's terminals
+//! gets their list and screens, then what they write ([`Terminals`], ADR
+//! 0020). The connection only translates frames; [`wire`] maps
 //! domain types to wire types.
 //!
 //! Effects run on [`DaemonExecutor`]: a thread's worktree through the
@@ -60,6 +62,7 @@ mod claude;
 mod commit;
 mod git_actions;
 mod git_status;
+mod terminals;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 mod transcript;
@@ -67,6 +70,7 @@ mod wire;
 mod worktrees;
 
 pub use claude::{ClaudeExecutor, IDLE_STOP_AFTER};
+pub use terminals::Terminals;
 pub use transcript::{LiveStreaming, StreamingFeed};
 pub use worktrees::DaemonExecutor;
 
@@ -78,6 +82,7 @@ struct Shared {
     settings: DaemonSettings,
     claude: ClaudeServices,
     streaming: StreamingFeed,
+    terminals: Terminals,
     /// Becomes `true` when the server shuts down.
     shutdown: watch::Receiver<bool>,
 }
@@ -186,6 +191,7 @@ pub async fn serve(
     settings: DaemonSettings,
     claude: ClaudeServices,
     streaming: StreamingFeed,
+    terminals: Terminals,
 ) -> std::io::Result<()> {
     serve_until(
         listener,
@@ -193,6 +199,7 @@ pub async fn serve(
         settings,
         claude,
         streaming,
+        terminals,
         std::future::pending(),
     )
     .await
@@ -207,14 +214,17 @@ pub async fn serve_until(
     settings: DaemonSettings,
     claude: ClaudeServices,
     streaming: StreamingFeed,
+    terminals: Terminals,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let (closing, closed) = watch::channel(false);
+    terminals.follow(engine.clone());
     let app = Router::new().route("/ws", get(upgrade)).with_state(Shared {
         engine,
         settings,
         claude,
         streaming,
+        terminals,
         shutdown: closed,
     });
     axum::serve(listener, app)
@@ -298,6 +308,9 @@ struct Connection {
     /// Changes and change sources being read for this client, each ending
     /// in its reply (ADR 0018).
     reads: JoinSet<ServerMessage>,
+    terminals: Terminals,
+    /// The thread whose terminals the client follows, if any.
+    following_terminals: Option<terminals::Following>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -371,6 +384,8 @@ impl Connection {
             drafts: JoinSet::new(),
             draft_requests: std::collections::HashMap::new(),
             reads: JoinSet::new(),
+            terminals: shared.terminals,
+            following_terminals: None,
             shutdown: shared.shutdown,
         }
     }
@@ -444,9 +459,15 @@ impl Connection {
                         Some(change) => {
                             self.send(&wire::change(&change)).await?;
                             self.thread_changed(&change);
+                            if let oneiric_engine::Change::ThreadUpserted { thread, .. } = &change {
+                                self.terminals_thread_changed(thread.id).await?;
+                            }
                         }
                         None => return Ok(()),
                     }
+                }
+                changes = terminals::changed(&mut self.following_terminals) => {
+                    self.terminals_changed(changes).await?;
                 }
                 Some(read) = self.git.finished.recv() => {
                     self.git_status_read(read).await?;
@@ -643,6 +664,51 @@ impl Connection {
                 self.reads
                     .spawn(async move { git_status::sources(&engine, thread_id).await });
                 Ok(())
+            }
+            Ok(ClientMessage::WatchTerminals { thread_id }) => {
+                self.follow_terminals(thread_id.map(wire::thread_from_wire))
+                    .await
+            }
+            Ok(ClientMessage::OpenTerminal {
+                request_id,
+                thread_id,
+                what,
+                beside,
+                cols,
+                rows,
+            }) => {
+                let thread_id = wire::thread_from_wire(thread_id);
+                let size = oneiric_pty::Size::new(cols, rows);
+                self.open_terminal(request_id, thread_id, what, beside, size)
+                    .await
+            }
+            Ok(ClientMessage::TerminalInput { terminal_id, text }) => {
+                self.terminal_input(terminal_id, text);
+                Ok(())
+            }
+            Ok(ClientMessage::ResizeTerminal {
+                terminal_id,
+                cols,
+                rows,
+            }) => {
+                self.resize_terminal(terminal_id, oneiric_pty::Size::new(cols, rows));
+                Ok(())
+            }
+            Ok(ClientMessage::RestartTerminal { terminal_id }) => {
+                self.restart_terminal(terminal_id).await
+            }
+            Ok(ClientMessage::CloseTerminal { terminal_id }) => {
+                self.close_terminal(terminal_id).await
+            }
+            Ok(ClientMessage::ReadScripts { thread_id }) => {
+                self.read_scripts(wire::thread_from_wire(thread_id)).await
+            }
+            Ok(ClientMessage::EditScripts {
+                request_id,
+                thread_id,
+            }) => {
+                self.edit_scripts(request_id, wire::thread_from_wire(thread_id))
+                    .await
             }
             Ok(ClientMessage::Hello { .. }) => {
                 self.send(&ServerMessage::Error {

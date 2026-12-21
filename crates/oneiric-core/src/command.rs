@@ -31,6 +31,17 @@ pub enum Command {
         title: String,
         project_id: ProjectId,
     },
+    /// Start a thread whose agent is a program in a terminal rather than a
+    /// provider (ADR 0020): `command` runs in the user's shell, or, when
+    /// it is empty, the shell alone. In a project it may work in a git
+    /// worktree of its own (`worktree`), as `CreateThreadInWorktree`'s
+    /// does.
+    CreateTerminalThread {
+        title: String,
+        project_id: Option<ProjectId>,
+        worktree: bool,
+        command: String,
+    },
     /// The thread's worktree is ready at `path` (an absolute path): what
     /// [`crate::Effect::CreateWorktree`] reports. The first queued message,
     /// if any, is sent.

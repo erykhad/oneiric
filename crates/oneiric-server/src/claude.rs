@@ -57,6 +57,7 @@ use serde_json::Map;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+use crate::terminals::Terminals;
 use crate::transcript::{self, LiveStreaming, StreamingFeed};
 
 /// How long a thread's `claude` may be idle (no turn, no background task)
@@ -92,6 +93,8 @@ struct Inner {
     streaming: StreamingFeed,
     threads: Mutex<HashMap<ThreadId, Slot>>,
     next_process: AtomicU64,
+    /// Where the variables a thread's programs get come from.
+    terminals: Mutex<Option<Terminals>>,
 }
 
 /// A thread's process, as far as routing goes.
@@ -165,8 +168,20 @@ impl ClaudeExecutor {
                 streaming: StreamingFeed::default(),
                 threads: Mutex::default(),
                 next_process: AtomicU64::new(1),
+                terminals: Mutex::default(),
             }),
         }
+    }
+
+    /// Give threads' `claude`s, and the commands they run, the variables
+    /// `terminals` gives everything else that runs in the thread
+    /// ([`Terminals::variables`]).
+    pub(crate) fn share_variables(&self, terminals: Terminals) {
+        *self
+            .inner
+            .terminals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(terminals);
     }
 }
 
@@ -478,7 +493,7 @@ impl Owner {
         mut self,
         mut messages: mpsc::UnboundedReceiver<Inbox>,
         previous: Option<watch::Receiver<bool>>,
-        options: RunOptions,
+        mut options: RunOptions,
     ) -> Option<Command> {
         if let Some(mut stopped) = previous {
             // A dropped sender means it is gone too.
@@ -491,6 +506,15 @@ impl Owner {
         };
         self.current = Some(first.turn);
         self.auto_resume = first.auto_resume;
+        let terminals = self
+            .inner
+            .terminals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(terminals) = terminals {
+            options.variables = terminals.variables(self.thread_id).await;
+        }
         let launched = tokio::select! {
             launched = self.inner.launcher.launch(options) => launched,
             () = self.ctx.stopping() => {

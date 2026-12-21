@@ -13,6 +13,7 @@
 //! those commands were committed shows in what the daemon sends on resume.
 
 use futures_util::{SinkExt, StreamExt};
+use oneiric_protocol::terminal::{TerminalId, WireOpenTerminal};
 use oneiric_protocol::{
     ClientMessage, PROTOCOL_VERSION, ServerMessage, ThreadId, WireCommand, WireMachine,
 };
@@ -87,6 +88,10 @@ pub enum Reply {
     /// The commit message drafted for a `draft_commit_message`: its first
     /// line and its body (empty if it has none). Nothing was committed.
     CommitMessageDraft { subject: String, body: String },
+    /// The terminal an `open_terminal` opened, or ran a script in again.
+    TerminalOpened(TerminalId),
+    /// The file an `edit_scripts` made sure of, on the daemon's machine.
+    ScriptsFile(String),
 }
 
 /// What arrives on a connection.
@@ -356,6 +361,94 @@ impl<K> Client<K> {
             .await
     }
 
+    /// Follow thread `thread_id`'s terminals (`None`: stop following):
+    /// they arrive as [`ServerMessage::Terminals`], each with a
+    /// [`ServerMessage::TerminalScreen`], then
+    /// [`ServerMessage::TerminalOutput`] as they write.
+    pub async fn watch_terminals(
+        &mut self,
+        thread_id: Option<ThreadId>,
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::WatchTerminals { thread_id })
+            .await
+    }
+
+    /// Open a terminal of `size` (columns and rows) in thread `thread_id`,
+    /// in a tab of its own or `beside` another. Its reply arrives as
+    /// [`Incoming::Reply`] with `key`: [`Reply::TerminalOpened`], or why it
+    /// did not open.
+    pub async fn open_terminal(
+        &mut self,
+        thread_id: ThreadId,
+        what: WireOpenTerminal,
+        beside: Option<TerminalId>,
+        size: (u16, u16),
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::OpenTerminal {
+            request_id,
+            thread_id,
+            what,
+            beside,
+            cols: size.0,
+            rows: size.1,
+        })
+        .await
+    }
+
+    /// Type `text` into a terminal.
+    pub async fn terminal_input(
+        &mut self,
+        terminal_id: TerminalId,
+        text: String,
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::TerminalInput { terminal_id, text })
+            .await
+    }
+
+    /// A terminal is shown at `size` (columns and rows) now.
+    pub async fn resize_terminal(
+        &mut self,
+        terminal_id: TerminalId,
+        size: (u16, u16),
+    ) -> Result<(), ClientError> {
+        self.send(&ClientMessage::ResizeTerminal {
+            terminal_id,
+            cols: size.0,
+            rows: size.1,
+        })
+        .await
+    }
+
+    /// Run what an ended terminal ran again.
+    pub async fn restart_terminal(&mut self, terminal_id: TerminalId) -> Result<(), ClientError> {
+        self.send(&ClientMessage::RestartTerminal { terminal_id })
+            .await
+    }
+
+    /// End a terminal, and forget it.
+    pub async fn close_terminal(&mut self, terminal_id: TerminalId) -> Result<(), ClientError> {
+        self.send(&ClientMessage::CloseTerminal { terminal_id })
+            .await
+    }
+
+    /// Read the scripts thread `thread_id` can run; they arrive as
+    /// [`ServerMessage::Scripts`].
+    pub async fn read_scripts(&mut self, thread_id: ThreadId) -> Result<(), ClientError> {
+        self.send(&ClientMessage::ReadScripts { thread_id }).await
+    }
+
+    /// Make sure the file thread `thread_id`'s scripts are in is there. Its
+    /// reply arrives as [`Incoming::Reply`] with `key`:
+    /// [`Reply::ScriptsFile`], or why there is none.
+    pub async fn edit_scripts(&mut self, thread_id: ThreadId, key: K) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::EditScripts {
+            request_id,
+            thread_id,
+        })
+        .await
+    }
+
     /// The keys of commands sent on this connection that got no reply, in
     /// the order they were sent: once the connection is lost, whether they
     /// were committed is not known here.
@@ -423,6 +516,14 @@ impl<K> Client<K> {
                     body: body.clone(),
                 },
             ),
+            ServerMessage::TerminalOpened {
+                request_id,
+                terminal_id,
+            } => (request_id, Reply::TerminalOpened(terminal_id)),
+            ServerMessage::ScriptsFile {
+                request_id,
+                ref path,
+            } => (request_id, Reply::ScriptsFile(path.clone())),
             other => return Incoming::Message(other),
         };
         match self.awaiting.iter().position(|(id, _)| *id == request_id) {

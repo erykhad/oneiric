@@ -48,6 +48,17 @@ pub(crate) fn command(command: WireCommand) -> Command {
                 project_id: project_id_from_wire(project_id),
             }
         }
+        WireCommand::CreateTerminalThread {
+            title,
+            project_id,
+            worktree,
+            command,
+        } => Command::CreateTerminalThread {
+            title,
+            project_id: project_id.map(project_id_from_wire),
+            worktree,
+            command,
+        },
         WireCommand::RenameThread { thread_id, title } => Command::RenameThread {
             thread_id: thread_id_from_wire(thread_id),
             title,
@@ -160,7 +171,7 @@ pub(crate) fn thread_from_wire(id: protocol::ThreadId) -> ThreadId {
     thread_id_from_wire(id)
 }
 
-fn thread_id_to_wire(id: ThreadId) -> protocol::ThreadId {
+pub(crate) fn thread_id_to_wire(id: ThreadId) -> protocol::ThreadId {
     protocol::ThreadId::new(id.get())
 }
 
@@ -226,6 +237,7 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
         permission_mode: thread.permission_mode.map(wire_permission_mode),
         worktree: thread.worktree.as_ref().map(|w| Box::new(worktree(w))),
         git: thread.git.as_ref().map(|run| Box::new(git_run(run))),
+        terminal: thread.terminal.clone(),
     }
 }
 
@@ -683,6 +695,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            terminal: None,
         };
         assert_eq!(
             change(&Change::ThreadUpserted {
@@ -706,6 +719,7 @@ mod tests {
                     permission_mode: None,
                     worktree: None,
                     git: None,
+                    terminal: None,
                 },
             }
         );
@@ -738,6 +752,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            terminal: None,
         };
         assert_eq!(
             thread(&waiting).status,

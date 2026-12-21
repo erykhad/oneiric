@@ -11,8 +11,12 @@
 //! with its own title and description, and whether choosing it is
 //! dangerous: `x-oneiric-danger`), and what control it takes
 //! (`x-oneiric-control`: `program` for a program to pick, `model` for one
-//! of the models its provider reports; a boolean is a switch)
+//! of the models its provider reports, `variables` for names with values;
+//! a boolean is a switch, a list of words a line of them, and a number has
+//! its unit in `x-oneiric-unit`)
 //! ([`definitions`]), so no client writes them out again.
+
+use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -25,6 +29,98 @@ pub struct Settings {
     pub log: LogSettings,
     /// The coding agents oneiricd runs, one group of settings each.
     pub providers: ProvidersSettings,
+    /// The terminals oneiricd runs: a thread's own, and its scripts'.
+    pub terminal: TerminalSettings,
+}
+
+/// How terminals run. How they look is each client's own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TerminalSettings {
+    /// The shell new terminals run. Unset, the one your system gives you:
+    /// PowerShell on Windows, your login shell elsewhere.
+    #[schemars(
+        title = "Program",
+        extend("x-oneiric-scope" = "machine", "x-oneiric-control" = "program")
+    )]
+    pub shell: Option<String>,
+    /// What the shell starts with, separated by spaces: --login for a login
+    /// shell.
+    #[schemars(title = "Arguments", extend("x-oneiric-scope" = "machine"))]
+    pub arguments: Vec<String>,
+    /// Where new terminals open. In the thread's worktree, commands never
+    /// touch another thread's files.
+    #[schemars(title = "Start in", extend("x-oneiric-scope" = "user"))]
+    pub start_in: TerminalFolder,
+    /// Looks for .venv, venv, .env and env in the start folder, and puts
+    /// the first that is a virtual environment on the PATH.
+    #[schemars(
+        title = "Activate Python virtual environments",
+        extend("x-oneiric-scope" = "user")
+    )]
+    pub activate_venv: bool,
+    /// Added to every terminal, run script and command Claude runs. Values
+    /// can use $ONEIRIC_WORKTREE, $ONEIRIC_ROOT and $ONEIRIC_PORT, which
+    /// oneiricd sets. Applies to what starts after it.
+    #[schemars(
+        title = "Environment variables",
+        extend("x-oneiric-scope" = "machine", "x-oneiric-control" = "variables")
+    )]
+    pub env: BTreeMap<String, String>,
+    /// Sets what the .env file in the project's folder does in each of its
+    /// threads' terminals and scripts, wherever they run. The file is only
+    /// read.
+    #[schemars(
+        title = "Load .env from the project root",
+        extend("x-oneiric-scope" = "user")
+    )]
+    pub load_dot_env: bool,
+    /// Lines kept per terminal; 0 turns it off. New terminals follow it.
+    #[schemars(
+        title = "Scrollback",
+        range(max = 100_000),
+        extend("x-oneiric-scope" = "user", "x-oneiric-unit" = "lines")
+    )]
+    pub scrollback: u32,
+    /// Reopens each thread's terminals with their scrollback. What was
+    /// running does not start again, but for a terminal thread's own
+    /// command.
+    #[schemars(
+        title = "Restore terminals after a restart",
+        extend("x-oneiric-scope" = "user")
+    )]
+    pub restore: bool,
+}
+
+impl Default for TerminalSettings {
+    fn default() -> Self {
+        Self {
+            shell: None,
+            arguments: Vec::new(),
+            start_in: TerminalFolder::default(),
+            activate_venv: true,
+            env: BTreeMap::new(),
+            load_dot_env: true,
+            scrollback: 10_000,
+            restore: true,
+        }
+    }
+}
+
+/// Where a terminal opens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum TerminalFolder {
+    /// The thread's worktree, or its project's folder if it has none.
+    #[default]
+    #[schemars(title = "Thread worktree")]
+    Worktree,
+    /// The project's own folder, which its other threads may use too.
+    #[schemars(title = "Project root")]
+    Project,
+    /// Your home folder.
+    #[schemars(title = "Home")]
+    Home,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -228,7 +324,7 @@ impl SettingChoice {
 }
 
 /// What control a setting takes, beyond its type.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum SettingControl {
     /// What its type and choices make of it.
     #[default]
@@ -241,6 +337,15 @@ pub enum SettingControl {
     Model,
     /// On or off: a setting whose value is a boolean.
     Switch,
+    /// A whole number, no more than `max`, of `unit` (`x-oneiric-unit`).
+    Number {
+        max: Option<u64>,
+        unit: Option<String>,
+    },
+    /// A list of words, written on one line.
+    Words,
+    /// Names, each with a value (`x-oneiric-control: variables`).
+    Variables,
 }
 
 /// Every setting, sorted by key: each property of [`json_schema`] that
@@ -291,10 +396,19 @@ fn walk(root: &serde_json::Value, node: &serde_json::Value, prefix: &str, found:
                 control: match property.get("x-oneiric-control").and_then(|v| v.as_str()) {
                     Some("program") => SettingControl::Program,
                     Some("model") => SettingControl::Model,
-                    _ if target.get("type").and_then(|v| v.as_str()) == Some("boolean") => {
-                        SettingControl::Switch
-                    }
-                    _ => SettingControl::Plain,
+                    Some("variables") => SettingControl::Variables,
+                    _ => match target.get("type").and_then(|v| v.as_str()) {
+                        Some("boolean") => SettingControl::Switch,
+                        Some("integer") => SettingControl::Number {
+                            max: target
+                                .get("maximum")
+                                .or_else(|| property.get("maximum"))
+                                .and_then(serde_json::Value::as_u64),
+                            unit: text(property, target, "x-oneiric-unit"),
+                        },
+                        Some("array") => SettingControl::Words,
+                        _ => SettingControl::Plain,
+                    },
                 },
                 key,
             }),
@@ -369,7 +483,28 @@ mod tests {
                 "providers.claude.model",
                 "providers.claude.path",
                 "providers.claude.permissionMode",
+                "terminal.activateVenv",
+                "terminal.arguments",
+                "terminal.env",
+                "terminal.loadDotEnv",
+                "terminal.restore",
+                "terminal.scrollback",
+                "terminal.shell",
+                "terminal.startIn",
             ]
+        );
+        let control = |key: &str| {
+            let found = definitions.iter().find(|def| def.key == key).unwrap();
+            found.control.clone()
+        };
+        assert_eq!(control("terminal.arguments"), SettingControl::Words);
+        assert_eq!(control("terminal.env"), SettingControl::Variables);
+        assert_eq!(
+            control("terminal.scrollback"),
+            SettingControl::Number {
+                max: Some(100_000),
+                unit: Some("lines".into()),
+            }
         );
         assert_eq!(
             definitions[0],
@@ -391,7 +526,7 @@ mod tests {
             (
                 auto_resume.title.as_str(),
                 auto_resume.scope,
-                auto_resume.control
+                auto_resume.control.clone()
             ),
             (
                 "Auto-resume after usage limit",
@@ -406,7 +541,7 @@ mod tests {
         assert!(model.choices.is_empty());
         let path = &definitions[3];
         assert_eq!(
-            (path.title.as_str(), path.scope, path.control),
+            (path.title.as_str(), path.scope, path.control.clone()),
             ("Claude path", Scope::Machine, SettingControl::Program)
         );
     }

@@ -144,7 +144,9 @@ impl Screen {
         let reports = Reports::default();
         let config = Config {
             scrolling_history: scrollback.min(MOST_SCROLLBACK),
-            kitty_keyboard: true,
+            // No client encodes keys that way, so programs are told it is not
+            // there.
+            kitty_keyboard: false,
             ..Config::default()
         };
         Self {
@@ -535,7 +537,9 @@ mod tests {
     fn client(text: &str) -> Term<VoidListener> {
         let config = Config {
             scrolling_history: 100,
-            kitty_keyboard: true,
+            // No client encodes keys that way, so programs are told it is not
+            // there.
+            kitty_keyboard: false,
             ..Config::default()
         };
         let mut term = Term::new(config, &SIZE, VoidListener);

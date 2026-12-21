@@ -1987,6 +1987,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            terminal: None,
         }
     }
 

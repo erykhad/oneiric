@@ -62,8 +62,10 @@ pub use file::{footprint, remove, restore, snapshot};
 /// git button's actions: the `git_action_started`, `git_step_done` and
 /// `git_action_ended` events and the `run_git_action` effect, which a
 /// build at 14 cannot read. 16 added turn snapshots: the `snapshot_turn`
-/// and `drop_snapshots` effects, which a build at 15 cannot read.
-pub const SCHEMA_VERSION: u32 = 16;
+/// and `drop_snapshots` effects, which a build at 15 cannot read. 17 added
+/// terminal threads (ADR 0020): the `terminal_thread_started` event, which
+/// a build at 16 cannot read.
+pub const SCHEMA_VERSION: u32 = 17;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

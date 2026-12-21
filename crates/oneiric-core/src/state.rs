@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    CurrentTurn, Event, GitRun, PendingApproval, PermissionMode, ProjectId, ProjectRoot,
-    QueuedMessage, ThreadId, ThreadStatus, Timestamp, TurnOutcome,
+    CurrentTurn, DecideError, Event, GitRun, PendingApproval, PermissionMode, ProjectId,
+    ProjectRoot, QueuedMessage, ThreadId, ThreadStatus, Timestamp, TurnOutcome, WorkingFolder,
 };
 
 /// Projection of all projects and threads, rebuilt by folding events.
@@ -96,6 +96,22 @@ pub struct Thread {
     pub worktree: Option<Worktree>,
     /// The git action it runs, or the last one it ran (ADR 0017).
     pub git: Option<GitRun>,
+    /// What it runs in a terminal, if that is its agent (ADR 0020): a
+    /// command, or nothing but the user's shell when it is empty. Such a
+    /// thread takes no messages and runs no turns.
+    pub terminal: Option<String>,
+}
+
+/// Where a thread's terminals open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalPlace {
+    /// The folder the thread works in.
+    pub folder: WorkingFolder,
+    /// Its project's folder, if it is in one: the same as `folder` unless
+    /// the thread has a worktree of its own.
+    pub project: Option<ProjectRoot>,
+    /// The thread's own command ([`Thread::terminal`]).
+    pub command: Option<String>,
 }
 
 impl Thread {
@@ -132,6 +148,12 @@ impl State {
     pub fn working_folder(&self, thread_id: ThreadId) -> Option<crate::WorkingFolder> {
         let thread = self.threads.get(&thread_id)?;
         Some(crate::decide::working_folder(self, thread))
+    }
+
+    /// Where thread `thread_id`'s terminals open, or why they cannot: it
+    /// does not exist, it is archived, or its worktree is not there.
+    pub fn terminal_place(&self, thread_id: ThreadId) -> Result<TerminalPlace, DecideError> {
+        crate::decide::terminal_place(self, thread_id)
     }
 
     fn git_mut(&mut self, thread_id: ThreadId) -> Option<&mut GitRun> {
@@ -197,6 +219,7 @@ impl State {
                         retryable: BTreeMap::new(),
                         worktree: None,
                         git: None,
+                        terminal: None,
                     },
                 );
                 if let Some(project) = project_id.and_then(|id| self.projects.get_mut(&id)) {
@@ -214,6 +237,11 @@ impl State {
                     {
                         project.new_threads_in_worktree = true;
                     }
+                }
+            }
+            Event::TerminalThreadStarted { thread_id, command } => {
+                if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.terminal = Some(command.clone());
                 }
             }
             Event::WorktreeCreated { thread_id, path } => {

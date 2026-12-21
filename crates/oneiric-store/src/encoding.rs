@@ -191,6 +191,10 @@ enum Stored {
         thread_id: u64,
         branch: String,
     },
+    TerminalThreadStarted {
+        thread_id: u64,
+        command: String,
+    },
     WorktreeCreated {
         thread_id: u64,
         path: String,
@@ -514,6 +518,10 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             thread_id: thread_id.get(),
             branch: branch.clone(),
         },
+        Event::TerminalThreadStarted { thread_id, command } => Stored::TerminalThreadStarted {
+            thread_id: thread_id.get(),
+            command: command.clone(),
+        },
         Event::WorktreeCreated { thread_id, path } => Stored::WorktreeCreated {
             thread_id: thread_id.get(),
             path: path.clone(),
@@ -779,6 +787,10 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
         Stored::WorktreeRequested { thread_id, branch } => Event::WorktreeRequested {
             thread_id: ThreadId::new(thread_id),
             branch,
+        },
+        Stored::TerminalThreadStarted { thread_id, command } => Event::TerminalThreadStarted {
+            thread_id: ThreadId::new(thread_id),
+            command,
         },
         Stored::WorktreeCreated { thread_id, path } => Event::WorktreeCreated {
             thread_id: ThreadId::new(thread_id),
@@ -1845,6 +1857,13 @@ mod tests {
                 r#"{"type":"worktree_requested","thread_id":3,"branch":"oneiric/thread-3"}"#,
             ),
             (
+                Event::TerminalThreadStarted {
+                    thread_id: ThreadId::new(3),
+                    command: "codex".into(),
+                },
+                r#"{"type":"terminal_thread_started","thread_id":3,"command":"codex"}"#,
+            ),
+            (
                 Event::WorktreeCreated {
                     thread_id: ThreadId::new(3),
                     path: "C:\\wt\\app\\thread-3".into(),
@@ -2008,6 +2027,7 @@ mod tests {
                 | Event::QueuedMessageSent { .. }
                 | Event::TranscriptRecorded { .. }
                 | Event::WorktreeRequested { .. }
+                | Event::TerminalThreadStarted { .. }
                 | Event::WorktreeCreated { .. }
                 | Event::WorktreeFailed { .. }
                 | Event::GitActionStarted { .. }
