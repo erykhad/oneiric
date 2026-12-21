@@ -97,6 +97,14 @@ pub struct Decision {
     pub effects: Vec<Effect>,
 }
 
+impl Decision {
+    /// Commit what `next` commits too, after this.
+    fn extend(&mut self, next: Decision) {
+        self.events.extend(next.events);
+        self.effects.extend(next.effects);
+    }
+}
+
 impl From<Vec<Event>> for Decision {
     /// Events, and no effect.
     fn from(events: Vec<Event>) -> Self {
@@ -924,15 +932,12 @@ fn send_queued_now(
         if git_running(thread) {
             return Err(DecideError::GitActionRunning(thread_id));
         }
-        let mut decision = start_turn(state, thread, &message.text, ctx);
-        decision.events.insert(
-            0,
-            Event::QueuedMessageSent {
-                thread_id,
-                message_id,
-            },
-        );
-        return Ok(decision);
+        return Ok(send_queued(
+            thread,
+            message,
+            working_folder(state, thread),
+            ctx,
+        ));
     };
     let mut events = vec![Event::QueuedMessageSteered {
         thread_id,
@@ -980,14 +985,13 @@ fn end_turn(
         return decision;
     }
     if let Some(message) = next {
-        decision.events.push(Event::QueuedMessageSent {
-            thread_id: thread.id,
-            message_id: message.id,
-        });
         // Ending a turn changes nothing the next one is started from.
-        let started = start_turn(state, thread, &message.text, ctx);
-        decision.events.extend(started.events);
-        decision.effects.extend(started.effects);
+        decision.extend(send_queued(
+            thread,
+            message,
+            working_folder(state, thread),
+            ctx,
+        ));
     }
     decision
 }
@@ -1137,13 +1141,12 @@ fn end_git_action(
     if let Some(message) =
         next.filter(|_| thread.turn.is_none() && !thread.reading_issue && !hidden(state, thread))
     {
-        decision.events.push(Event::QueuedMessageSent {
-            thread_id,
-            message_id: message.id,
-        });
-        let started = start_turn(state, thread, &message.text, ctx);
-        decision.events.extend(started.events);
-        decision.effects.extend(started.effects);
+        decision.extend(send_queued(
+            thread,
+            message,
+            working_folder(state, thread),
+            ctx,
+        ));
     }
     Ok(decision)
 }
@@ -1193,18 +1196,8 @@ fn end_worktree_setup(
         .first()
         .filter(|_| !thread.queue_paused && failure.is_none());
     if let Some(message) = next.filter(|_| thread.turn.is_none() && !hidden(state, thread)) {
-        decision.events.push(Event::QueuedMessageSent {
-            thread_id,
-            message_id: message.id,
-        });
-        let started = start_turn_in(
-            thread,
-            &message.text,
-            WorkingFolder::Worktree(path.clone()),
-            ctx,
-        );
-        decision.events.extend(started.events);
-        decision.effects.extend(started.effects);
+        let folder = WorkingFolder::Worktree(path.clone());
+        decision.extend(send_queued(thread, message, folder, ctx));
     }
     Ok(decision)
 }
@@ -1312,17 +1305,16 @@ fn seed_first_message(
     }]);
     let next = thread.queue.first().filter(|_| !thread.queue_paused);
     if let Some(message) = next.filter(|_| !git_running(thread) && !hidden(state, thread)) {
-        decision.events.push(Event::QueuedMessageSent {
-            thread_id,
-            message_id: message.id,
-        });
         let seeded = Thread {
             seed: Some(text.to_owned()),
             ..thread.clone()
         };
-        let started = start_turn(state, &seeded, &message.text, ctx);
-        decision.events.extend(started.events);
-        decision.effects.extend(started.effects);
+        decision.extend(send_queued(
+            &seeded,
+            message,
+            working_folder(state, thread),
+            ctx,
+        ));
     }
     Ok(decision)
 }
@@ -1353,18 +1345,8 @@ fn skip_setup(state: &State, thread: &Thread, ctx: DecideContext) -> Decision {
     if let Some(message) =
         next.filter(|_| thread.turn.is_none() && !git_running(thread) && !hidden(state, thread))
     {
-        decision.events.push(Event::QueuedMessageSent {
-            thread_id,
-            message_id: message.id,
-        });
-        let started = start_turn_in(
-            thread,
-            &message.text,
-            WorkingFolder::Worktree(path.clone()),
-            ctx,
-        );
-        decision.events.extend(started.events);
-        decision.effects.extend(started.effects);
+        let folder = WorkingFolder::Worktree(path.clone());
+        decision.extend(send_queued(thread, message, folder, ctx));
     }
     decision
 }
@@ -1404,18 +1386,8 @@ fn record_worktree(
     }]);
     let next = thread.queue.first().filter(|_| !thread.queue_paused);
     if let Some(message) = next.filter(|_| thread.turn.is_none() && !hidden(state, thread)) {
-        decision.events.push(Event::QueuedMessageSent {
-            thread_id,
-            message_id: message.id,
-        });
-        let started = start_turn_in(
-            thread,
-            &message.text,
-            WorkingFolder::Worktree(path.to_owned()),
-            ctx,
-        );
-        decision.events.extend(started.events);
-        decision.effects.extend(started.effects);
+        let folder = WorkingFolder::Worktree(path.to_owned());
+        decision.extend(send_queued(thread, message, folder, ctx));
     }
     Ok(decision)
 }
@@ -1463,6 +1435,22 @@ fn start_turn_in(
             model: thread.model.clone(),
         }],
     }
+}
+
+/// Take `message` out of `thread`'s queue and start the thread's next turn
+/// with it, in `folder`: what every way a queued message goes comes to.
+fn send_queued(
+    thread: &Thread,
+    message: &QueuedMessage,
+    folder: WorkingFolder,
+    ctx: DecideContext,
+) -> Decision {
+    let mut decision = Decision::from(vec![Event::QueuedMessageSent {
+        thread_id: thread.id,
+        message_id: message.id,
+    }]);
+    decision.extend(start_turn_in(thread, &message.text, folder, ctx));
+    decision
 }
 
 /// Thread `thread`'s queued message `message_id`, if it is queued.
