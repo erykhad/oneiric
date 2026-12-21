@@ -12,7 +12,7 @@
 //! `--claude` defaults to the native `claude` on `PATH` (never a `.cmd` or
 //! `.bat`); `--out` to `fixtures/claude-code`; no scenario means all of
 //! them but those recorded only when named (the usage-limit ones, which
-//! need the login at its usage limit). `--hide` adds a word to hide
+//! need the login at its usage limit, and `review-read-only`). `--hide` adds a word to hide
 //! besides this machine's identity (repeatable). `--rescrub` scrubs
 //! committed recordings again in place, after a scrubbing rule was added.
 //! `--joined` prints each streamed content block's joined text, one per

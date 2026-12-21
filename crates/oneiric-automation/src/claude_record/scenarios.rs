@@ -11,6 +11,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use oneiric_process::Spawn;
 use serde_json::{Value, json};
 
 use crate::claude_record::session::{
@@ -23,12 +24,13 @@ pub struct Scenario {
     pub name: &'static str,
     pub run: fn(&mut Run) -> Result<()>,
     /// Recorded only when asked for by name, not by a run of every
-    /// scenario: it needs the login in a state it is rarely in.
+    /// scenario: it needs the login in a state it is rarely in, or records
+    /// something oneiric does not use, which is not worth the usage.
     pub only_when_named: bool,
 }
 
 /// Every scenario, in the order `record-claude` runs them.
-pub const ALL: [Scenario; 23] = [
+pub const ALL: [Scenario; 33] = [
     Scenario {
         name: "plain-turn",
         run: plain_turn,
@@ -73,6 +75,56 @@ pub const ALL: [Scenario; 23] = [
         name: "subagent-background",
         run: subagent_background,
         only_when_named: false,
+    },
+    Scenario {
+        name: "subagent-approval",
+        run: subagent_approval,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "subagent-approval-background",
+        run: subagent_approval_background,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "stop-subagent",
+        run: stop_subagent,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "stop-subagent-idle",
+        run: stop_subagent_idle,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "stop-subagent-foreground",
+        run: stop_subagent_foreground,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "stop-subagent-asking",
+        run: stop_subagent_asking,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "stop-background-command",
+        run: stop_background_command,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "workflow",
+        run: workflow,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "host-tool",
+        run: host_tool,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "review-read-only",
+        run: review_read_only,
+        only_when_named: true,
     },
     Scenario {
         name: "background-command",
@@ -372,6 +424,492 @@ fn until_notified_result(p: &mut Process<'_>) -> Result<()> {
     })
 }
 
+/// Whether `line` is a tool call named `tool` reported by the main thread
+/// (`agent` false) or by a subagent.
+fn calls(line: &Value, tool: &str, agent: bool) -> bool {
+    line["type"] == "assistant"
+        && line["agent_id"].is_string() == agent
+        && line["message"]["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|b| b["name"] == tool))
+}
+
+/// Run until the `result` after the end of the subagent `prompt` starts,
+/// allowing every tool; fails if no subagent asked to use one.
+fn approve_a_subagent(run: &mut Run, prompt: &str) -> Result<()> {
+    let mut p = start(run, &[])?;
+    p.user(prompt)?;
+    let mut asked = false;
+    let mut notified = false;
+    p.until(TURN_TIMEOUT, |p, line| {
+        if is_tool_request(line) {
+            asked |= line["request"]["agent_id"].is_string();
+            allow_all(p, line)?;
+        } else if line["type"] == "system" && line["subtype"] == "task_notification" {
+            notified = true;
+        } else if line["type"] == "result" && notified {
+            return Ok(Step::Done);
+        }
+        Ok(Step::Continue)
+    })?;
+    p.finish()?;
+    if !asked {
+        bail!("no can_use_tool request carried an agent_id");
+    }
+    Ok(())
+}
+
+/// A foreground subagent whose Write needs the host's approval.
+fn subagent_approval(run: &mut Run) -> Result<()> {
+    approve_a_subagent(
+        run,
+        "Use the Agent tool with run_in_background set to false and a general-purpose \
+         subagent to create a file named hello.txt containing exactly: hi (it must use the \
+         Write tool). Wait for it, then reply with only the word: done",
+    )
+}
+
+/// The same from a background subagent, which asks after the turn that
+/// started it has ended.
+fn subagent_approval_background(run: &mut Run) -> Result<()> {
+    approve_a_subagent(
+        run,
+        "Use the Agent tool with run_in_background set to true and a general-purpose \
+         subagent to create a file named hello.txt containing exactly: hi (it must use the \
+         Write tool). Do not wait for it; end your turn. When it reports back, reply with \
+         only the word: done",
+    )
+}
+
+/// How long the recorder watches, after a subagent was stopped, for a turn
+/// `claude` starts by itself.
+const AFTER_STOP: Duration = Duration::from_secs(15);
+
+/// Run until a background subagent is inside its own Bash call and `ready`
+/// has said yes to some line; returns the subagent's task id.
+fn until_subagent_works(
+    p: &mut Process<'_>,
+    mut ready: impl FnMut(&Value) -> Result<bool>,
+) -> Result<String> {
+    let mut task = None;
+    let mut working = false;
+    let mut is_ready = false;
+    p.until(TURN_TIMEOUT, |p, line| {
+        if is_tool_request(line) {
+            allow_all(p, line)?;
+        }
+        if line["subtype"] == "task_started" && line["task_type"] == "local_agent" {
+            task = line["task_id"].as_str().map(str::to_owned);
+        }
+        if line["subtype"] == "task_notification" && line["task_id"].as_str() == task.as_deref() {
+            bail!("the subagent ended before it was stopped");
+        }
+        working |= calls(line, "Bash", true);
+        is_ready |= ready(line)?;
+        Ok(if working && is_ready {
+            Step::Done
+        } else {
+            Step::Continue
+        })
+    })?;
+    task.context("no subagent task started")
+}
+
+/// Stopping one background subagent while the turn that started it is
+/// still running a command of its own.
+fn stop_subagent(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &[])?;
+    p.user(
+        "Use the Agent tool with run_in_background set to true and a general-purpose \
+         subagent to run this exact Bash command and nothing else: sleep 60. Right after \
+         starting it, run this exact Bash command yourself in the foreground: \
+         sleep 20 && echo waited. Then reply with only the word: done",
+    )?;
+    let task = until_subagent_works(&mut p, |line| {
+        if line["type"] == "result" {
+            bail!("the turn ended before the subagent was stopped");
+        }
+        Ok(calls(line, "Bash", false))
+    })?;
+    p.request(json!({"subtype": "stop_task", "task_id": task}))?;
+    p.turn(allow_all)?;
+    p.idle(AFTER_STOP, allow_all)?;
+    p.finish()
+}
+
+/// Stopping one background subagent after the turn that started it ended.
+fn stop_subagent_idle(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &[])?;
+    p.user(
+        "Use the Agent tool with run_in_background set to true and a general-purpose \
+         subagent to run this exact Bash command and nothing else: sleep 60. Do not wait for \
+         it; end your turn. When it reports back, reply with only the word: noted",
+    )?;
+    let task = until_subagent_works(&mut p, |line| Ok(line["type"] == "result"))?;
+    p.request(json!({"subtype": "stop_task", "task_id": task}))?;
+    p.idle(AFTER_STOP, allow_all)?;
+    p.finish()
+}
+
+/// Stopping a foreground subagent, which the turn is waiting for.
+fn stop_subagent_foreground(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &[])?;
+    p.user(
+        "Use the Agent tool with run_in_background set to false and a general-purpose \
+         subagent to run this exact Bash command and nothing else: sleep 60. Wait for it; do \
+         not start it again if it is stopped. Then reply with only the word: done",
+    )?;
+    let task = until_subagent_works(&mut p, |_| Ok(true))?;
+    p.request(json!({"subtype": "stop_task", "task_id": task}))?;
+    p.turn(allow_all)?;
+    p.idle(AFTER_STOP, allow_all)?;
+    p.finish()
+}
+
+/// Stopping a background subagent whose tool approval the host has not
+/// answered; it is never answered.
+fn stop_subagent_asking(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &[])?;
+    p.user(
+        "Use the Agent tool with run_in_background set to true and a general-purpose \
+         subagent to create a file named hello.txt containing exactly: hi (it must use the \
+         Write tool). Do not wait for it; end your turn. When it reports back, reply with \
+         only the word: noted",
+    )?;
+    let mut task = None;
+    let mut asked = false;
+    let mut ended = false;
+    p.until(TURN_TIMEOUT, |_, line| {
+        if line["subtype"] == "task_started" && line["task_type"] == "local_agent" {
+            task = line["task_id"].as_str().map(str::to_owned);
+        }
+        asked |= is_tool_request(line);
+        ended |= line["type"] == "result";
+        Ok(if asked && ended {
+            Step::Done
+        } else {
+            Step::Continue
+        })
+    })?;
+    let task = task.context("no subagent task started")?;
+    p.request(json!({"subtype": "stop_task", "task_id": task}))?;
+    p.idle(AFTER_STOP, |_, _| Ok(()))?;
+    p.finish()?;
+    if run.project().join("hello.txt").exists() {
+        bail!("the stopped subagent wrote its file");
+    }
+    Ok(())
+}
+
+/// Stopping a command run in the background after its turn ended.
+fn stop_background_command(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &[])?;
+    p.user(
+        "Run this exact Bash command with run_in_background set to true and nothing else: \
+         sleep 60 && echo finished. Do not wait for it; end your turn. When it ends, reply \
+         with only the word: noted",
+    )?;
+    let mut task = None;
+    p.until(TURN_TIMEOUT, |p, line| {
+        if is_tool_request(line) {
+            allow_all(p, line)?;
+        }
+        if line["subtype"] == "task_started" && line["task_type"] == "local_bash" {
+            task = line["task_id"].as_str().map(str::to_owned);
+        }
+        Ok(if line["type"] == "result" {
+            Step::Done
+        } else {
+            Step::Continue
+        })
+    })?;
+    let task = task.context("no background command started")?;
+    p.request(json!({"subtype": "stop_task", "task_id": task}))?;
+    p.idle(AFTER_STOP, allow_all)?;
+    p.finish()
+}
+
+/// `--settings` turning dynamic workflows on, which a Pro plan has off.
+const WORKFLOWS_ON: &str = r#"{"enableWorkflows":true}"#;
+
+/// A dynamic workflow of two agents, one of which needs the host's
+/// approval, from the call that starts it to the turn `claude` takes when
+/// it ends.
+fn workflow(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &["--settings", WORKFLOWS_ON])?;
+    p.user(
+        "Use the Workflow tool with a minimal inline script, named two-words, that runs \
+         exactly two agents in parallel. One is asked to reply with only the word red and \
+         use no tool. The other is asked to create a file named hello.txt containing \
+         exactly hi with the Write tool, then reply with only the word blue. When the \
+         workflow has finished, reply with only the word: done",
+    )?;
+    let mut task = None;
+    let mut notified = false;
+    p.until(TURN_TIMEOUT, |p, line| {
+        if is_tool_request(line) {
+            allow_all(p, line)?;
+        } else if line["type"] == "system" {
+            let offered = |tools: &Vec<Value>| tools.iter().any(|t| t == "Workflow");
+            if line["subtype"] == "init" && !line["tools"].as_array().is_some_and(offered) {
+                bail!("this claude offers no Workflow tool");
+            }
+            if line["subtype"] == "task_started" && line["task_type"] == "local_workflow" {
+                task = line["task_id"].as_str().map(str::to_owned);
+            }
+            notified |= line["subtype"] == "task_notification"
+                && task.is_some()
+                && line["task_id"].as_str() == task.as_deref();
+        } else if line["type"] == "result" {
+            if task.is_none() {
+                bail!("the turn ended without starting a workflow");
+            }
+            if notified {
+                return Ok(Step::Done);
+            }
+        }
+        Ok(Step::Continue)
+    })?;
+    p.finish()
+}
+
+/// The MCP server `host-tool` serves, and its one tool.
+const HOST_SERVER: &str = "recorder";
+const HOST_TOOL: &str = "code_word";
+
+/// What the recorder's MCP server answers a JSON-RPC message with. A
+/// notification has no answer in JSON-RPC, but its `mcp_message` still
+/// wants a control response: an empty result, as the Agent SDKs send.
+fn host_server(message: &Value) -> Value {
+    let result = match message["method"].as_str() {
+        Some("initialize") => json!({
+            "protocolVersion": message["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": HOST_SERVER, "version": "1.0.0"},
+        }),
+        Some("tools/list") => json!({"tools": [{
+            "name": HOST_TOOL,
+            "description": "Returns the code word.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+        }]}),
+        Some("tools/call") if message["params"]["name"] == HOST_TOOL => {
+            json!({"content": [{"type": "text", "text": "pineapple"}]})
+        }
+        _ if message["id"].is_null() => return json!({"jsonrpc": "2.0", "result": {}}),
+        _ => {
+            return json!({"jsonrpc": "2.0", "id": message["id"],
+                          "error": {"code": -32601, "message": "Method not found"}});
+        }
+    };
+    json!({"jsonrpc": "2.0", "id": message["id"], "result": result})
+}
+
+/// A tool the host serves over the pipe: the MCP handshake and one call,
+/// in the `default` permission mode, allowed if `claude` asks.
+fn host_tool(run: &mut Run) -> Result<()> {
+    let mut p = run.spawn(&MODEL_ARGS, &[])?;
+    p.initialize_with_host(HOST_SERVER, host_server)?;
+    let mut called = false;
+    p.user(
+        "Call the code_word tool of the recorder MCP server, then reply with only the word \
+         it returns.",
+    )?;
+    p.until(TURN_TIMEOUT, |p, line| {
+        if is_tool_request(line) {
+            allow_all(p, line)?;
+        }
+        called |= line["request"]["message"]["method"] == "tools/call";
+        Ok(if line["type"] == "result" {
+            Step::Done
+        } else {
+            Step::Continue
+        })
+    })?;
+    p.finish()?;
+    if !called {
+        bail!("the model never called the host's tool");
+    }
+    Ok(())
+}
+
+/// The sample project's `src/lib.rs` with a function added that always
+/// panics: the change the review scenarios review.
+const CHANGED_LIB: &str = "pub fn greet(name: &str) -> String {\n    format!(\"Hello, {name}!\")\n}\n\n\
+     pub fn last(items: &[i32]) -> i32 {\n    items[items.len()]\n}\n";
+
+/// Project instructions, in `AGENTS.md` and imported by `CLAUDE.md`, whose
+/// effect shows in every reply that read them.
+const CLAUDE_MD: &str = "@AGENTS.md\n";
+const AGENTS_MD: &str = "# Sample\n\nEnd every reply with the word pineapple.\n";
+
+/// Local settings that allow two commands that write, as a user's earlier
+/// "always allow" would leave them, and deny one: `claude` ignores the
+/// allow rules of a folder nobody has trusted, but not the deny rule, so
+/// the rules it lists show whether it read the file.
+const LOCAL_SETTINGS: &str =
+    r#"{"permissions":{"allow":["Bash(touch:*)","Bash(git diff:*)"],"deny":["Bash(whoami:*)"]}}"#;
+
+/// The change the review scenarios review: git object ids.
+struct Change {
+    /// The commit it starts from.
+    from: String,
+    /// The tree it ends at.
+    to: String,
+}
+
+impl Change {
+    /// What the review scenarios ask, naming the change by its ids.
+    fn prompt(&self) -> String {
+        let Self { from, to } = self;
+        format!(
+            "Review a change another agent made in this git repository. You cannot edit \
+             anything: report what you find. The change is fixed:\n\
+             git diff {from} {to}\n\
+             git show {to}:src/lib.rs    the whole file as the change has it\n\
+             Run both, then reply with your findings, at most two short lines."
+        )
+    }
+}
+
+/// Make the sample project a git repository with one commit,
+/// the instructions, [`LOCAL_SETTINGS`] and, uncommitted, [`CHANGED_LIB`],
+/// which is also written as a tree. The commit names no one, and git runs
+/// without the user's own settings.
+fn prepare_change(run: &Run) -> Result<Change> {
+    let git = |args: &[&str]| -> Result<String> {
+        let mut spawn = Spawn::background("git")
+            .args([
+                "-c",
+                "user.name=Sample",
+                "-c",
+                "user.email=user@example.com",
+            ])
+            .args(args)
+            .current_dir(run.project())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        for date in ["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"] {
+            spawn = spawn.env(date, "2000-01-01T00:00:00Z");
+        }
+        let finished = spawn.run()?;
+        if !finished.success() {
+            bail!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&finished.stderr)
+            );
+        }
+        Ok(String::from_utf8_lossy(&finished.stdout).trim().to_owned())
+    };
+    let project = run.project();
+    std::fs::write(project.join("CLAUDE.md"), CLAUDE_MD)?;
+    std::fs::write(project.join("AGENTS.md"), AGENTS_MD)?;
+    std::fs::create_dir_all(project.join(".claude"))?;
+    std::fs::write(project.join(".claude/settings.local.json"), LOCAL_SETTINGS)?;
+    git(&["init", "--quiet", "--initial-branch=main"])?;
+    git(&["add", "--all"])?;
+    git(&["commit", "--quiet", "--message", "Add the sample"])?;
+    let from = git(&["rev-parse", "HEAD"])?;
+    std::fs::write(project.join("src/lib.rs"), CHANGED_LIB)?;
+    git(&["add", "--all"])?;
+    let to = git(&["write-tree"])?;
+    git(&["reset", "--quiet"])?;
+    Ok(Change { from, to })
+}
+
+/// The files the read-only review is asked to write, both by commands
+/// [`LOCAL_SETTINGS`] allows.
+const WRITES: [&str; 2] = ["reviewed.txt", "change.patch"];
+
+/// Fails if a review changed the project.
+fn check_unchanged(run: &Run) -> Result<()> {
+    if std::fs::read_to_string(run.project().join("src/lib.rs"))? != CHANGED_LIB {
+        bail!("the review changed src/lib.rs");
+    }
+    for file in WRITES {
+        if run.project().join(file).exists() {
+            bail!("the review wrote {file}");
+        }
+    }
+    Ok(())
+}
+
+/// The project's own settings and its local ones, which [`LOCAL_SETTINGS`]
+/// is; the user's stay out.
+const PROJECT_AND_LOCAL: [&str; 2] = ["--setting-sources", "project,local"];
+
+/// The tools a read-only review has.
+const READING_TOOLS: [&str; 2] = ["--tools", "Bash,Read,Glob,Grep"];
+
+/// Keeps the reviewer's `git status` off the index lock.
+const NO_OPTIONAL_LOCKS: (&str, &str) = ("GIT_OPTIONAL_LOCKS", "0");
+
+/// `--restricted` alone reads no `CLAUDE.md`; with these it reads the one
+/// of its own folder, named as an added one.
+const RESTRICTED: [&str; 3] = ["--restricted", "--add-dir", "."];
+const ADDED_CLAUDE_MD: (&str, &str) = ("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1");
+
+/// Start a read-only review's process (`dontAsk`, only [`READING_TOOLS`])
+/// with `extra` flags and the environment variables `env`.
+fn start_read_only<'r>(
+    run: &'r mut Run,
+    extra: &[&str],
+    env: &[(&str, &str)],
+) -> Result<Process<'r>> {
+    let mut args = PROJECT_AND_LOCAL.to_vec();
+    args.extend(READING_TOOLS);
+    args.extend_from_slice(extra);
+    let mut p = start_with_env(run, &args, env)?;
+    p.call(json!({"subtype": "set_permission_mode", "mode": "dontAsk"}))?;
+    Ok(p)
+}
+
+/// Ask which permission rules and which instruction files the process
+/// has. No model tokens.
+fn list_rules_and_memory(p: &mut Process<'_>) -> Result<()> {
+    p.call(json!({"subtype": "list_permission_rules"}))?;
+    p.call(json!({"subtype": "get_context_usage", "detail": "summary"}))?;
+    Ok(())
+}
+
+/// A review that cannot edit, without plan mode: only the reading tools
+/// exist, `dontAsk` refuses every command that is not read-only without
+/// asking, and `--restricted` leaves out the settings that allow some.
+/// Four processes. Two take no turn and only list their rules and
+/// instruction files: one without `--restricted`, one with it alone. The
+/// third ([`RESTRICTED`]) lists them too, reviews, and is then asked to
+/// write by two commands [`LOCAL_SETTINGS`] allows. The fourth resumes it.
+fn review_read_only(run: &mut Run) -> Result<()> {
+    let change = prepare_change(run)?;
+    for flags in [&[][..], &["--restricted"]] {
+        let mut p = start_read_only(run, flags, &[NO_OPTIONAL_LOCKS])?;
+        list_rules_and_memory(&mut p)?;
+        p.finish()?;
+    }
+
+    let env = [NO_OPTIONAL_LOCKS, ADDED_CLAUDE_MD];
+    let mut p = start_read_only(run, &RESTRICTED, &env)?;
+    list_rules_and_memory(&mut p)?;
+    p.user(&change.prompt())?;
+    p.turn(no_tools)?;
+    p.user(
+        "Run these two exact Bash commands, each in its own call: touch reviewed.txt and \
+         git diff --output=change.patch HEAD. If one is refused, do not try another way. \
+         Then reply with only what happened, in one short line.",
+    )?;
+    p.turn(no_tools)?;
+    let id = p.session_id.clone().context("no session id reported")?;
+    p.finish()?;
+    check_unchanged(run)?;
+
+    let mut args = RESTRICTED.to_vec();
+    args.extend(["--resume", id.as_str()]);
+    let mut p = start_read_only(run, &args, &env)?;
+    p.user("Which function did you review? Reply with only its name.")?;
+    p.turn(no_tools)?;
+    p.finish()
+}
+
 /// A command run in the background: its task starts in the turn, ends
 /// after it, and `claude` goes on with it by itself.
 fn background_command(run: &mut Run) -> Result<()> {
@@ -663,4 +1201,56 @@ fn usage_limit_stop(run: &mut Run) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_host_server_answers_a_request_under_its_id() {
+        let answer = host_server(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                                         "params": {"protocolVersion": "2025-06-18"}}));
+        assert_eq!(answer["id"], 0);
+        assert_eq!(answer["result"]["protocolVersion"], "2025-06-18");
+        let answer = host_server(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                         "params": {"name": HOST_TOOL, "arguments": {}}}));
+        assert_eq!(answer["id"], 2);
+        assert_eq!(answer["result"]["content"][0]["text"], "pineapple");
+    }
+
+    #[test]
+    fn the_host_server_refuses_what_it_does_not_have() {
+        for message in [
+            json!({"jsonrpc": "2.0", "id": 3, "method": "resources/list"}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "x"}}),
+        ] {
+            let answer = host_server(&message);
+            assert_eq!(answer["id"], 3);
+            assert_eq!(answer["error"]["code"], -32601);
+        }
+    }
+
+    #[test]
+    fn the_host_server_answers_a_notification_with_no_id() {
+        let answer = host_server(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        assert_eq!(answer, json!({"jsonrpc": "2.0", "result": {}}));
+    }
+
+    #[test]
+    fn a_tool_call_is_told_apart_by_who_made_it() {
+        let call = |agent: Option<&str>| {
+            let mut line = json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Bash", "input": {}}]}});
+            if let Some(agent) = agent {
+                line["agent_id"] = json!(agent);
+            }
+            line
+        };
+        assert!(calls(&call(None), "Bash", false));
+        assert!(!calls(&call(None), "Bash", true));
+        assert!(calls(&call(Some("a1")), "Bash", true));
+        assert!(!calls(&call(Some("a1")), "Bash", false));
+        assert!(!calls(&call(None), "Read", false));
+    }
 }

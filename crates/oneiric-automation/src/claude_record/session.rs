@@ -170,9 +170,15 @@ pub struct Process<'r> {
     events: Receiver<Event>,
     stdout_closed: bool,
     next_request: u32,
+    /// The MCP server the recorder is to this process, if any.
+    host: Option<Host>,
     /// The latest `session_id` the process reported.
     pub session_id: Option<String>,
 }
+
+/// An MCP server served over the control protocol (`sdkMcpServers`): what
+/// it answers one JSON-RPC message with.
+type Host = fn(&Value) -> Value;
 
 impl<'r> Process<'r> {
     /// Start `claude` in `dir` with [`BASE_ARGS`] and then `extra`, and the
@@ -258,6 +264,7 @@ impl<'r> Process<'r> {
             events,
             stdout_closed: false,
             next_request: 0,
+            host: None,
             session_id: None,
         })
     }
@@ -402,6 +409,7 @@ impl<'r> Process<'r> {
             let Some(line) = self.next(deadline)? else {
                 bail!("the process closed stdout");
             };
+            self.serve(&line)?;
             if handler(self, &line)? == Step::Done {
                 return Ok(());
             }
@@ -420,6 +428,7 @@ impl<'r> Process<'r> {
         loop {
             match self.next(deadline) {
                 Ok(Some(line)) => {
+                    self.serve(&line)?;
                     if handler(self, &line)? == Step::Done {
                         return Ok(true);
                     }
@@ -490,7 +499,7 @@ impl<'r> Process<'r> {
             // Its only error is reaching the deadline: the quiet period ended.
             match self.next(deadline) {
                 Ok(Some(line)) if is_tool_request(&line) => on_tool(self, &line)?,
-                Ok(Some(_)) => {}
+                Ok(Some(line)) => self.serve(&line)?,
                 Ok(None) | Err(_) => return Ok(()),
             }
         }
@@ -500,6 +509,26 @@ impl<'r> Process<'r> {
     /// Send `initialize` (no hooks) and wait for its response.
     pub fn initialize(&mut self) -> Result<Value> {
         self.call(json!({"subtype": "initialize", "hooks": null}))
+    }
+
+    /// Send `initialize` naming one MCP server the recorder serves itself,
+    /// and wait for its response. From here on every `mcp_message` the
+    /// process sends, those before that response included, is answered
+    /// with what `host` says.
+    pub fn initialize_with_host(&mut self, server: &str, host: Host) -> Result<Value> {
+        self.host = Some(host);
+        self.call(json!({"subtype": "initialize", "hooks": null, "sdkMcpServers": [server]}))
+    }
+
+    /// Answer `line` if it is an `mcp_message` for the server the recorder
+    /// is ([`Process::initialize_with_host`]).
+    fn serve(&mut self, line: &Value) -> Result<()> {
+        let Some(host) = self.host.filter(|_| is_mcp_message(line)) else {
+            return Ok(());
+        };
+        let id = request_id(line)?;
+        let answer = host(&line["request"]["message"]);
+        self.respond(&id, json!({"mcp_response": answer}))
     }
 
     /// End the process the way a host would: wait briefly for stragglers,
@@ -556,6 +585,11 @@ impl Drop for Process<'_> {
 /// Whether `line` is the CLI asking to use a tool.
 pub fn is_tool_request(line: &Value) -> bool {
     line["type"] == "control_request" && line["request"]["subtype"] == "can_use_tool"
+}
+
+/// Whether `line` is the CLI talking to an MCP server its host serves.
+fn is_mcp_message(line: &Value) -> bool {
+    line["type"] == "control_request" && line["request"]["subtype"] == "mcp_message"
 }
 
 fn is_response_to(line: &Value, id: &str) -> bool {
@@ -617,6 +651,7 @@ mod tests {
             events,
             stdout_closed: false,
             next_request: 0,
+            host: None,
             session_id: None,
         }
     }
