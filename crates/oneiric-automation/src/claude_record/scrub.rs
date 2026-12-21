@@ -18,11 +18,14 @@
 //!   form they take in JSON text (escaped once, and escaped twice for JSON
 //!   inside a JSON string), by fixed placeholders. Never inside a
 //!   placeholder, so a user named `user` leaves `<user>` alone.
+//! - What is left of the sample project's folder name where the CLI cut a
+//!   text off inside it (a workflow agent's `lastToolSummary`), so that the
+//!   whole name no longer matches: `sample-project`.
 //! - IANA time zone names (`Europe/Warsaw`, as a usage-limit message
 //!   gives the reset time in): `<timezone>`.
 //! - Identifiers found by shape (UUIDs, `toolu_`/`msg_`/`req_`/`srvtoolu_`
-//!   ids, hex tokens of 12 or more characters such as usage-scope keys and
-//!   pipe names, email addresses other than a few public ones): each
+//!   ids, workflow run ids (`wf_`), hex tokens of 12 or more characters
+//!   such as usage-scope keys and pipe names, email addresses other than a few public ones): each
 //!   distinct value gets a placeholder of the same shape, numbered in
 //!   order of first appearance in the file, so a session id or tool use id
 //!   still matches wherever it recurs. Placeholders are left alone, so
@@ -69,9 +72,10 @@ const SECRET_FIELDS: [(&str, &str); 2] = [
 /// Number fields whose value is replaced whatever it is: the account's
 /// usage and when its windows reset (`rate_limit_event`, `api_retry`'s
 /// `usage_limit`, a `get_usage` response). `null` is left alone.
-const SECRET_NUMBERS: [(&str, &str); 7] = [
+const SECRET_NUMBERS: [(&str, &str); 8] = [
     ("utilization", "0"),
     ("utilization_precise", "0"),
+    ("surpassedThreshold", "0"),
     ("resetsAt", FIXED_UNIX),
     ("resets_at", FIXED_UNIX),
     ("overageResetsAt", FIXED_UNIX),
@@ -84,6 +88,11 @@ const SECRET_NUMBERS: [(&str, &str); 7] = [
 /// names their skills, plugins and MCP servers (`skip_behaviors` should
 /// already leave it `null`).
 const SECRET_OBJECTS: [&str; 1] = ["behaviors"];
+
+/// What a recording's temporary folder is named, before its random part,
+/// and what the name becomes.
+pub const RECORDING_FOLDER: &str = "oneiric-claude-recording-";
+pub const RECORDING_FOLDER_PLACEHOLDER: &str = "sample-project";
 
 /// What an IANA time zone name becomes.
 pub const TIME_ZONE: &str = "<timezone>";
@@ -157,10 +166,12 @@ pub struct Scrubber {
     uuids: HashMap<String, String>,
     ids: HashMap<String, String>,
     hex: HashMap<String, String>,
+    workflows: HashMap<String, String>,
     /// The last number given to each kind of placeholder.
     last_uuid: u64,
     last_id: u64,
     last_hex: u64,
+    last_workflow: u64,
 }
 
 impl Scrubber {
@@ -217,6 +228,11 @@ impl Scrubber {
         for (_, rest, end) in id_tokens(text) {
             if let Ok(n) = text[rest..end].parse::<u64>() {
                 self.last_id = self.last_id.max(n);
+            }
+        }
+        for (start, end) in workflow_runs(text) {
+            if let Ok(n) = text[start + 3..end - 4].parse::<u64>() {
+                self.last_workflow = self.last_workflow.max(n);
             }
         }
         for (start, end) in alphanumeric_runs(text) {
@@ -377,6 +393,15 @@ impl Scrubber {
             let edits = literal_edits(&text, needle, placeholder, &protected);
             text = apply(&text, &edits, cuts);
         }
+        let edits: Vec<Edit> = prefixed(&text, RECORDING_FOLDER, |rest| Some(alphanumerics(rest)))
+            .into_iter()
+            .map(|(start, end)| Edit {
+                start,
+                end,
+                with: RECORDING_FOLDER_PLACEHOLDER.to_owned(),
+            })
+            .collect();
+        text = apply(&text, &edits, cuts);
         let edits: Vec<Edit> = time_zones(&text)
             .into_iter()
             .map(|(start, end)| Edit {
@@ -389,6 +414,8 @@ impl Scrubber {
         let edits = self.uuid_edits(&text);
         text = apply(&text, &edits, cuts);
         let edits = self.id_edits(&text);
+        text = apply(&text, &edits, cuts);
+        let edits = self.workflow_edits(&text);
         text = apply(&text, &edits, cuts);
         let edits = self.hex_edits(&text);
         text = apply(&text, &edits, cuts);
@@ -410,6 +437,27 @@ impl Scrubber {
                 .or_insert_with(|| {
                     *last += 1;
                     format!("{last:0>width$}")
+                })
+                .clone();
+            edits.push(Edit { start, end, with });
+        }
+        edits
+    }
+
+    /// Workflow run ids, numbered in the first of their two parts.
+    fn workflow_edits(&mut self, text: &str) -> Vec<Edit> {
+        let mut edits = Vec::new();
+        for (start, end) in workflow_runs(text) {
+            if is_placeholder_workflow(text, start, end) {
+                continue;
+            }
+            let last = &mut self.last_workflow;
+            let with = self
+                .workflows
+                .entry(text[start..end].to_owned())
+                .or_insert_with(|| {
+                    *last += 1;
+                    format!("wf_{last:08}-000")
                 })
                 .clone();
             edits.push(Edit { start, end, with });
@@ -507,6 +555,26 @@ fn id_tokens(text: &str) -> Vec<(usize, usize, usize)> {
 /// placeholder.
 fn is_placeholder_id(text: &str, rest: usize, end: usize) -> bool {
     text[rest..end].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Workflow run ids (`wf_1a2b3c4d-5e6`: eight hex digits, a dash, three)
+/// in `text`, as byte ranges. One may follow a `-`, as in the name of the
+/// script `claude` keeps for the run.
+fn workflow_runs(text: &str) -> Vec<(usize, usize)> {
+    prefixed(text, "wf_", |rest| {
+        let shaped = rest.len() >= 12
+            && rest[..12].iter().enumerate().all(|(i, b)| match i {
+                8 => *b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            });
+        (shaped && !rest.get(12).is_some_and(|b| is_word(*b))).then_some(12)
+    })
+}
+
+/// Whether the workflow run id at `start..end` is one [`Scrubber`] wrote.
+fn is_placeholder_workflow(text: &str, start: usize, end: usize) -> bool {
+    let id = &text[start..end];
+    id.ends_with("-000") && id[3..11].bytes().all(|b| b.is_ascii_digit())
 }
 
 /// One streamed content block in a recording: its delta lines, in order.
@@ -1003,7 +1071,7 @@ fn ipv4_addresses(text: &str) -> Vec<&str> {
 
 /// What a scrubbed recording must never contain, whoever recorded it: an
 /// email address other than a public one, a UUID or an Anthropic id that
-/// is not a placeholder, a hex token, a named user folder
+/// is not a placeholder, nor a workflow run id, a hex token, a named user folder
 /// (`C:\Users\<name>`, `/home/<name>`; a placeholder such as `<home>` or
 /// `<user>` is fine), a Windows default host name (`DESKTOP-XXXXXXX`), a
 /// Windows SID, an API key, a JWT, an IPv4 address other than loopback,
@@ -1048,6 +1116,11 @@ pub fn leaks(text: &str) -> Vec<String> {
             found.push(format!("an id: {}", &text[start..end]));
         }
     }
+    for (start, end) in workflow_runs(text) {
+        if !is_placeholder_workflow(text, start, end) {
+            found.push(format!("a workflow run id: {}", &text[start..end]));
+        }
+    }
     for (kind, needle, take) in SHAPES {
         for (start, end) in prefixed(text, needle, take) {
             found.push(format!("{kind}: {}", &text[start..end]));
@@ -1082,22 +1155,23 @@ const SHAPES: [(&str, &str, ShapeRest); 6] = [
     }),
     ("an API key", "sk-ant-", |_| Some(0)),
     ("a JWT", "eyJ", jwt_suffix),
-    ("a recording folder", "oneiric-claude-recording-", |rest| {
-        let len = rest
-            .iter()
-            .take_while(|b| b.is_ascii_alphanumeric())
-            .count();
+    ("a recording folder", RECORDING_FOLDER, |rest| {
+        let len = alphanumerics(rest);
         (len > 0).then_some(len)
     }),
 ];
 
+/// How many ASCII letters and digits `rest` starts with.
+fn alphanumerics(rest: &[u8]) -> usize {
+    rest.iter()
+        .take_while(|b| b.is_ascii_alphanumeric())
+        .count()
+}
+
 /// The rest of a Windows default host name: exactly seven ASCII letters
 /// and digits.
 fn host_suffix(rest: &[u8]) -> Option<usize> {
-    let len = rest
-        .iter()
-        .take_while(|b| b.is_ascii_alphanumeric())
-        .count();
+    let len = alphanumerics(rest);
     (len == 7).then_some(len)
 }
 
@@ -1209,6 +1283,55 @@ mod tests {
         assert_eq!(
             leaks(r#"{"p":"C:\\Users\\Ada\\x"}"#),
             ["a user folder: Ada"]
+        );
+    }
+
+    #[test]
+    fn a_folder_name_cut_short_is_replaced() {
+        let mut s = Scrubber::new();
+        s.literal(
+            r"C:\Users\Ada\Temp\oneiric-claude-recording-CxYz12",
+            "<project>",
+        );
+        s.literal(r"C:\Users\Ada", "<home>");
+        let scrubbed = s.line(
+            r#"{"whole":"C:\\Users\\Ada\\Temp\\oneiric-claude-recording-CxYz12\\a.txt","promptPreview":"in C:\\Users\\Ada\\Temp\\oneiric-claude-recording-C…"}"#,
+        );
+        assert_eq!(
+            scrubbed,
+            r#"{"whole":"<project>\\a.txt","promptPreview":"in <home>\\Temp\\sample-project…"}"#
+        );
+        assert!(leaks(&scrubbed).is_empty());
+    }
+
+    #[test]
+    fn workflow_run_ids_are_numbered_wherever_they_stand() {
+        let mut s = Scrubber::new();
+        let line = r#"{"runId":"wf_dc1a49d6-32a","scriptPath":"scripts\\two-words-wf_dc1a49d6-32a.js","other":"wf_00c0ffee-000"}"#;
+        assert_eq!(leaks(line).len(), 2, "{:?}", leaks(line));
+        let scrubbed = s.line(line);
+        assert_eq!(
+            scrubbed,
+            r#"{"runId":"wf_00000001-000","scriptPath":"scripts\\two-words-wf_00000001-000.js","other":"wf_00000002-000"}"#
+        );
+        assert!(leaks(&scrubbed).is_empty());
+        // Again, by a scrubber that starts from the scrubbed text.
+        let mut again = Scrubber::new();
+        again.seed(&scrubbed);
+        assert_eq!(again.line(&scrubbed), scrubbed);
+        assert_eq!(again.line("wf_dc1a49d6-32b"), "wf_00000003-000");
+        // Not that shape.
+        for text in ["wf_run", "wf_dc1a49d6-32abc", "xwf_dc1a49d6-32a"] {
+            assert_eq!(s.line(text), text);
+        }
+    }
+
+    #[test]
+    fn the_usage_threshold_passed_is_flattened() {
+        let mut s = Scrubber::new();
+        assert_eq!(
+            s.line(r#"{"status":"allowed_warning","surpassedThreshold":0.75}"#),
+            r#"{"status":"allowed_warning","surpassedThreshold":0}"#
         );
     }
 
