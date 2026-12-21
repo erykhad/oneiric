@@ -263,7 +263,7 @@ impl Git {
 
     /// `dir`'s working tree as a tree object: the user's index copied to
     /// a scratch index, every change staged into it, written.
-    fn working_tree(&self, dir: &Path) -> Result<String, GitError> {
+    pub(crate) fn working_tree(&self, dir: &Path) -> Result<String, GitError> {
         let scratch = Scratch::new(self, dir)?;
         let env = [("GIT_INDEX_FILE", scratch.path.as_os_str())];
         let copied = self
@@ -297,7 +297,7 @@ impl Git {
 
     /// The files that differ between the two trees `args` name (or one
     /// commit and its parent), with their kinds and line counts.
-    fn tree_changes(&self, dir: &Path, args: &[&str]) -> Result<FileChanges, GitError> {
+    pub(crate) fn tree_changes(&self, dir: &Path, args: &[&str]) -> Result<FileChanges, GitError> {
         let diff = |format: &'static str| -> Result<Vec<u8>, GitError> {
             let mut all: Vec<&OsStr> = ["diff-tree", "--no-commit-id", "-r", "-M", "-z", format]
                 .into_iter()

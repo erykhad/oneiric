@@ -22,11 +22,13 @@ use oneiric_process::{ResolveError, Spawn};
 
 mod actions;
 mod commits;
+mod review;
 mod snapshots;
 mod status;
 
 pub use actions::{Commit, Pushed};
 pub use commits::{Author, BranchCommit, BranchCommits, MAX_HISTORY};
+pub use review::{ReviewError, ReviewOf, ReviewRange};
 pub use snapshots::{FileChanges, MAX_BRANCHES, MAX_COMMITS, Sources, TurnPoint, turn_ref};
 pub use status::{
     ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Staging, Status, Upstream,
