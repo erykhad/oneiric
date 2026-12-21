@@ -168,6 +168,37 @@ async fn a_threads_own_model_starts_claude_and_a_later_choice_switches_it() {
     assert_eq!(launches[0].model.as_deref(), Some("haiku"));
 }
 
+/// A thread with no model of its own follows the setting with its next
+/// message, on the `claude` it has running too.
+#[tokio::test]
+async fn a_changed_model_setting_reaches_a_running_claude() {
+    let claude = FakeClaude::playing([Recorded::new("synthetic", "set-model-when-idle", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    let one = message(id, "Reply with exactly the word: one");
+    assert_eq!(send(&mut client, one).await, Reply::Accepted);
+    until_logged(&daemon, |events| turn_ends(events).len() == 1).await;
+
+    std::fs::write(
+        daemon.settings_file(),
+        r#"{ "providers": { "claude": { "model": "sonnet" } } }"#,
+    )
+    .unwrap();
+    daemon
+        .until_claude_config(|config| config.model.as_deref() == Some("sonnet"))
+        .await;
+    let two = message(id, "Reply with exactly the word: two");
+    assert_eq!(send(&mut client, two).await, Reply::Accepted);
+    // The recording goes on only once it is sent `set_model`.
+    until_logged(&daemon, |events| turn_ends(events).len() == 2).await;
+    assert_eq!(
+        turn_ends(&daemon.events())[1],
+        (TurnOutcome::Completed, Some("two".into()))
+    );
+    assert_eq!(claude.launches().len(), 1);
+}
+
 /// A model `claude` refuses fails the turn: it never runs on another one
 /// than the user chose.
 #[tokio::test]

@@ -2,6 +2,7 @@
 //! finding its default branch, finding a branch to check out, and the
 //! branches a user picks from.
 
+use std::ffi::OsStr;
 use std::path::Path;
 
 use crate::{Git, GitError};
@@ -37,7 +38,9 @@ impl Git {
     /// Whether the folder `dir` is in a git repository; an error if git
     /// could not say (the folder is gone, or git refuses its owner).
     pub fn is_repository(&self, dir: &Path) -> Result<bool, GitError> {
-        match self.run(dir, ["rev-parse", "--git-dir"]) {
+        // Its words are read, so in English whatever the user's language.
+        let english = [("LC_ALL", OsStr::new("C"))];
+        match self.run_env(dir, ["rev-parse", "--git-dir"], &english) {
             Ok(_) => Ok(true),
             Err(GitError::Failed(message)) if message.contains("not a git repository") => Ok(false),
             Err(err) => Err(err),
@@ -83,6 +86,20 @@ impl Git {
         Ok(())
     }
 
+    /// Whether the repository has fetched any branch of [`ORIGIN`]: none
+    /// before anything was pushed there.
+    pub fn origin_has_branches(&self, repo: &Path) -> Result<bool, GitError> {
+        let found = self.run(
+            repo,
+            [
+                "for-each-ref",
+                "--count=1",
+                &format!("refs/remotes/{ORIGIN}"),
+            ],
+        )?;
+        Ok(!found.iter().all(u8::is_ascii_whitespace))
+    }
+
     /// [`ORIGIN`]'s default branch as the repository last saw it
     /// (`origin/main`), without the network; `None` if it is not known
     /// (no `origin`, or it was added without a clone or `remote set-head`).
@@ -125,18 +142,18 @@ impl Git {
         match (fetched, local) {
             (true, false) => Ok(on_origin),
             (true, true) if self.is_within(repo, branch, &on_origin)? => Ok(on_origin),
-            (_, true) => Ok(branch.to_owned()),
+            // In full: a tag may have the same name.
+            (_, true) => Ok(format!("refs/heads/{branch}")),
             (false, false) => Err(no_branch(branch)),
         }
     }
 
     /// Make a worktree of the repository at `repo` at `path` that checks
     /// out `checkout`. `path`'s parent folders are made as needed; `path`
-    /// itself must not exist, and a branch must not be checked out
-    /// elsewhere, or git refuses. A new branch must be new, or hold
-    /// nothing `from` does not (what a retry finds when git made the
-    /// branch and the checkout then failed): it is then checked out as it
-    /// is. It copies nothing in: the files [`crate::WORKTREE_INCLUDE`]
+    /// itself must not exist, a new branch must be new, and an existing
+    /// one must not be checked out elsewhere, or git refuses. A new branch
+    /// git made before the checkout failed is deleted again, so a retry
+    /// finds none in its way. It copies nothing in: the files [`crate::WORKTREE_INCLUDE`]
     /// names are [`Git::copy_included`]'s.
     pub fn add_worktree(
         &self,
@@ -155,13 +172,16 @@ impl Git {
             Checkout::NewBranch { branch, from } => {
                 refuse_option(branch)?;
                 refuse_option(from)?;
-                if self.has_branch(repo, branch)? && self.is_within(repo, branch, from)? {
-                    self.run(repo, ["worktree", "add", &path, branch])?;
-                } else {
-                    self.run(
-                        repo,
-                        ["worktree", "add", "--no-track", "-b", branch, &path, from],
-                    )?;
+                let existed = self.has_branch(repo, branch)?;
+                let added = self.run(
+                    repo,
+                    ["worktree", "add", "--no-track", "-b", branch, &path, from],
+                );
+                if let Err(err) = added {
+                    if !existed && self.has_branch(repo, branch)? {
+                        self.delete_branch(repo, branch)?;
+                    }
+                    return Err(err);
                 }
             }
             Checkout::Existing { branch } => {
@@ -388,11 +408,10 @@ mod tests {
         assert_eq!(subject(&git, &work), "first", "the checkout is untouched");
     }
 
-    /// An issue's branch may be there already: left by an attempt whose
-    /// checkout failed (nothing of its own), it is taken up; with work of
-    /// its own, it is refused, never built on or reset.
+    /// A branch that was there before is the user's: refused, though it
+    /// has nothing of its own, never built on, reset or deleted.
     #[test]
-    fn a_new_branch_that_exists_is_taken_up_only_with_nothing_of_its_own() {
+    fn a_new_branch_must_be_new() {
         let Repos {
             git,
             work,
@@ -400,45 +419,64 @@ mod tests {
             _dir,
         } = repos();
         git.fetch_origin(&work).unwrap();
-        let new = |branch| Checkout::NewBranch {
-            branch,
+        run(&git, &work, &["branch", "418-csv"]);
+        let checkout = Checkout::NewBranch {
+            branch: "418-csv",
             from: "origin/main",
         };
-        run(&git, &work, &["branch", "418-csv"]);
-        let path = elsewhere.join("thread-7");
-        git.add_worktree(&work, &path, new("418-csv")).unwrap();
-        assert_eq!(
-            run(&git, &path, &["rev-parse", "--abbrev-ref", "HEAD"]),
-            "418-csv"
-        );
-        run(&git, &work, &["switch", "-q", "-c", "419-mine"]);
-        commit(&git, &work, "mine.txt", "my work");
-        run(&git, &work, &["switch", "-q", "main"]);
         let refused = git
-            .add_worktree(&work, &elsewhere.join("thread-8"), new("419-mine"))
+            .add_worktree(&work, &elsewhere.join("thread-7"), checkout)
             .unwrap_err();
         assert!(refused.to_string().contains("already exists"), "{refused}");
+        assert!(git.has_branch(&work, "418-csv").unwrap());
     }
 
-    /// A base branch is `origin`'s latest, though the local one is behind;
-    /// one with commits of its own is the base as it is.
+    /// A checkout that fails after git made the branch leaves none, so a
+    /// retry can make it.
     #[test]
-    fn a_base_branch_is_the_latest_that_has_the_users_own_commits() {
+    fn a_failed_checkout_leaves_no_branch() {
+        let Repos {
+            git,
+            work,
+            elsewhere,
+            _dir,
+        } = repos();
+        fs::write(work.join(".gitattributes"), "*.txt filter=broken\n").unwrap();
+        commit(&git, &work, "a.txt", "filtered");
+        run(&git, &work, &["config", "filter.broken.smudge", "exit 1"]);
+        run(&git, &work, &["config", "filter.broken.required", "true"]);
+        let path = elsewhere.join("thread-8");
+        let new = Checkout::NewBranch {
+            branch: "419-csv",
+            from: "HEAD",
+        };
+        git.add_worktree(&work, &path, new).unwrap_err();
+        assert!(!git.has_branch(&work, "419-csv").unwrap());
+        run(&git, &work, &["config", "--unset", "filter.broken.smudge"]);
+        run(&git, &work, &["config", "filter.broken.required", "false"]);
+        git.add_worktree(&work, &path, new).unwrap();
+        assert_eq!(subject(&git, &path), "filtered");
+    }
+
+    /// With an `origin` nothing was ever pushed to, there is no branch of
+    /// it to start from.
+    #[test]
+    fn an_origin_with_nothing_pushed_has_no_branches() {
         let Repos {
             git, work, _dir, ..
         } = repos();
-        git.fetch_origin_branch(&work, "main").unwrap();
-        assert_eq!(subject(&git, &work), "first", "the local one is behind");
-        assert_eq!(git.base_start(&work, "main").unwrap(), "origin/main");
-        assert_eq!(git.base_start(&work, "feature").unwrap(), "origin/feature");
-        commit(&git, &work, "mine.txt", "my work");
-        assert_eq!(git.base_start(&work, "main").unwrap(), "main");
-        run(&git, &work, &["branch", "local-only"]);
-        assert_eq!(git.base_start(&work, "local-only").unwrap(), "local-only");
-        assert_eq!(
-            git.base_start(&work, "nope").unwrap_err().to_string(),
-            "There is no branch nope here or on origin."
+        assert!(git.origin_has_branches(&work).unwrap());
+        run(&git, _dir.path(), &["init", "-q", "--bare", "empty.git"]);
+        run(&git, _dir.path(), &["init", "-q", "fresh"]);
+        let fresh = _dir.path().join("fresh");
+        let empty = _dir.path().join("empty.git");
+        run(
+            &git,
+            &fresh,
+            &["remote", "add", "origin", empty.to_str().unwrap()],
         );
+        git.fetch_origin(&fresh).unwrap();
+        assert!(!git.origin_has_branches(&fresh).unwrap());
     }
 
     #[test]

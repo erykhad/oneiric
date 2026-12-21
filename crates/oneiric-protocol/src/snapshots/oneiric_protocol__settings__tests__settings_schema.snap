@@ -57,7 +57,7 @@ expression: json_schema()
         },
         "model": {
           "default": null,
-          "description": "The model new threads start with, by the name claude gives it\n(opus, sonnet). Unset, claude picks its own default (your own Claude\nsettings may choose it). Applies the next time a thread's claude\nstarts.",
+          "description": "The model new threads start with, by the name claude gives it\n(opus, sonnet). Unset, claude picks its own default (your own Claude\nsettings may choose it). Applies with a thread's next message,\nunless the thread has a model of its own.",
           "title": "Default model",
           "type": [
             "string",

@@ -42,7 +42,7 @@ use oneiric_protocol::{
     ProjectId, ServerMessage, ThreadId, WireCommand, WireMachine, WireProject, WireThread,
 };
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingWrite};
-use oneiric_ui::view_model::start_from::StartPoints;
+use oneiric_ui::view_model::start_from::{NoStartPoints, StartPoints};
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -93,7 +93,7 @@ pub enum Update {
     /// if known, and what was found; or why nothing was.
     StartPoints {
         search: u64,
-        found: Result<StartPoints, String>,
+        found: Result<StartPoints, NoStartPoints>,
     },
     /// The daemon's settings, as they now are.
     Settings {
@@ -270,7 +270,12 @@ impl Origin {
             },
             Origin::Search(search) => Update::StartPoints {
                 search,
-                found: Err(problem(&outcome)),
+                found: Err(match outcome {
+                    CommandOutcome::NotSent(reason) | CommandOutcome::Unknown(reason) => {
+                        NoStartPoints::Unanswered(reason)
+                    }
+                    outcome => NoStartPoints::Refused(problem(&outcome)),
+                }),
             },
         }
     }

@@ -113,7 +113,7 @@ use crate::theme::{
     StyledTypography as _, TextSize,
 };
 use crate::view_model::cards::{PendingAsk, plan_answer};
-use crate::view_model::start_from::{StartList, StartPoints};
+use crate::view_model::start_from::{NoStartPoints, StartList, StartPoints};
 use crate::view_model::transcript::Row as TranscriptRow;
 use crate::view_model::{
     AgentKind, Center, CommandOutcome, ConnectionStatus, DELETE_THREAD_LABEL, DeletePrompt,
@@ -911,7 +911,7 @@ impl WorkspaceView {
     pub fn start_points(
         &mut self,
         search: u64,
-        found: Result<StartPoints, String>,
+        found: Result<StartPoints, NoStartPoints>,
         cx: &mut Context<Self>,
     ) {
         self.model.start_points(search, found);
@@ -1325,7 +1325,6 @@ impl WorkspaceView {
     /// Start a new thread in `group`, with the composer focused.
     fn start_draft(&mut self, group: Group, window: &mut Window, cx: &mut Context<Self>) {
         self.model.start_draft(group);
-        self.start_list = None;
         self.composer
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
@@ -1705,7 +1704,7 @@ impl WorkspaceView {
         )
     }
 
-    fn render_center(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Pane {
+    fn render_center(&mut self, window: &Window, cx: &mut Context<Self>) -> Pane {
         let notice = self.model.banner().map(|banner| {
             div().flex_none().px_5().pt_3().child(Notice::new(
                 Tag::new(

@@ -1313,7 +1313,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "List what a thread in project `project_id` can start its worktree\nfrom (ADR 0022): its branches, or its open pull requests or issues\non GitHub (through the user's `gh`), whose names or titles match\n`query` (all, when empty), at most 20. The reply is\n`start_points`, `rejected` (no such project) or `failed` (git or\n`gh` could not list them: not a repository, not on GitHub, not\nsigned in, …, in `reason`). Each reply answers its own request; a\nclient typing a search keeps only the latest's.",
+        "description": "List what a thread in project `project_id` can start its worktree\nfrom (ADR 0022): its branches, or its open pull requests or issues\non GitHub (through the user's `gh`), whose names or titles match\n`query` (all, when empty), at most 20. The reply is\n`start_points` (with `no_repository` when the project's folder has\nnone), `rejected` (no such project) or `failed` (git or `gh` could\nnot list them: not on GitHub, not signed in, …, in `reason`). Each reply answers its own request; a\nclient typing a search keeps only the latest's.",
         "properties": {
           "kind": {
             "$ref": "#/$defs/WireStartKind"
@@ -1402,7 +1402,7 @@ expression: json_schema()
           },
           "model": {
             "default": null,
-            "description": "The model new threads start with, by the name claude gives it\n(opus, sonnet). Unset, claude picks its own default (your own Claude\nsettings may choose it). Applies the next time a thread's claude\nstarts.",
+            "description": "The model new threads start with, by the name claude gives it\n(opus, sonnet). Unset, claude picks its own default (your own Claude\nsettings may choose it). Applies with a thread's next message,\nunless the thread has a model of its own.",
             "title": "Default model",
             "type": [
               "string",

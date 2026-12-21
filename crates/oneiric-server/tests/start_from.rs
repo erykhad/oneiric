@@ -457,3 +457,37 @@ async fn a_project_with_no_git_has_nothing_to_start_from() {
         );
     }
 }
+
+/// An issue's branch that is there already is the user's: the thread's
+/// worktree fails, and deleting the thread leaves the branch.
+#[tokio::test]
+async fn an_issues_branch_that_was_there_is_refused_and_never_deleted() {
+    let folder = tempfile::tempdir().unwrap();
+    let app = repositories(folder.path());
+    git(&app, &["branch", "418-csv-export-breaks-on-emoji"]);
+    let daemon = TestDaemon::start_with_github(github()).await;
+    let mut client = connect(&daemon).await;
+    project(&mut client, &app).await;
+    let issue = WireStartFrom::Issue {
+        number: 418,
+        title: "CSV export breaks on emoji".into(),
+        seed: true,
+        base: None,
+    };
+    let id = start(&mut client, issue).await;
+    let row = until_made(&mut client, id).await;
+    assert!(
+        matches!(&row.worktree.as_ref().unwrap().status, WireWorktreeStatus::Failed { message, .. }
+            if message.contains("already exists")),
+        "{row:?}"
+    );
+    let delete = WireCommand::DeleteThread { thread_id: id };
+    assert_eq!(send(&mut client, delete).await, Reply::Accepted);
+    // Fetching for another worktree gives the removal time to run.
+    let other = start(&mut client, WireStartFrom::DefaultBranch).await;
+    until_made(&mut client, other).await;
+    assert_eq!(
+        git_out(&app, &["branch", "--list", "418-*"]),
+        "418-csv-export-breaks-on-emoji"
+    );
+}

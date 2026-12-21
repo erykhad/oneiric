@@ -77,6 +77,16 @@ pub struct StartPoints {
     pub points: Vec<WireStartPoint>,
 }
 
+/// Why a search has no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoStartPoints {
+    /// It never reached the daemon, or its reply was lost with the
+    /// connection: nothing is known.
+    Unanswered(String),
+    /// The daemon could not find any, in its words.
+    Refused(String),
+}
+
 /// The base branch while the daemon has not said which is the default.
 const DEFAULT_BASE: &str = "Default branch";
 /// The issue picker with nothing picked, and the row that unpicks one.
@@ -103,6 +113,10 @@ pub struct StartPicker {
     /// The last search id given, to either list, so an answer finds its
     /// own.
     last_search: u64,
+    /// Which draft this is for, counted up by [`Self::reset`].
+    draft: u64,
+    /// The draft's first search was sent, and not lost.
+    asked: bool,
     issues: Found,
     bases: Found,
     /// Where a new branch starts by default (`origin/main`), once the
@@ -120,8 +134,14 @@ impl StartPicker {
     pub fn reset(&mut self) {
         *self = Self {
             last_search: self.last_search,
+            draft: self.draft + 1,
             ..Self::default()
         };
+    }
+
+    /// Which draft this is for: another number once the draft changed.
+    pub fn draft(&self) -> u64 {
+        self.draft
     }
 
     fn found_in(&self, list: StartList) -> &Found {
@@ -141,23 +161,32 @@ impl StartPicker {
     /// `list` opens, with an empty search: the search to send at once.
     /// What it found before stays until the answer.
     pub fn open(&mut self, list: StartList) -> StartSearch {
+        self.found_in_mut(list).query.clear();
+        self.search_now(list)
+    }
+
+    /// A new search in `list` for what is typed in it.
+    fn search_now(&mut self, list: StartList) -> StartSearch {
         self.last_search += 1;
         let search = self.last_search;
         let found = self.found_in_mut(list);
-        found.query.clear();
         found.search = search;
         found.loading = true;
         StartSearch {
             id: search,
             kind: list.kind(),
-            query: String::new(),
+            query: found.query.clone(),
         }
     }
 
-    /// The search that says which branch is the default, for the base
-    /// picker's label; `None` once it was sent.
+    /// The search that says whether there is a repository and which branch
+    /// is its default; `None` once it was sent, unless it was lost.
     pub fn first_search(&mut self) -> Option<StartSearch> {
-        (self.bases.search == 0).then(|| self.open(StartList::Bases))
+        if self.asked {
+            return None;
+        }
+        self.asked = true;
+        Some(self.search_now(StartList::Bases))
     }
 
     /// `list`'s search is now `query`; returns its id, to send with
@@ -188,7 +217,7 @@ impl StartPicker {
     /// What the daemon found for search `search`, or why it found
     /// nothing. `false` for an answer to an earlier search, which is
     /// dropped.
-    pub fn found(&mut self, search: u64, answer: Result<StartPoints, String>) -> bool {
+    pub fn found(&mut self, search: u64, answer: Result<StartPoints, NoStartPoints>) -> bool {
         let Some(list) = [StartList::Issues, StartList::Bases]
             .into_iter()
             .find(|list| self.found_in(*list).search == search)
@@ -205,7 +234,14 @@ impl StartPicker {
                     self.default_base = base;
                 }
             }
-            Err(problem) => {
+            Err(NoStartPoints::Unanswered(problem)) => {
+                found.points.clear();
+                found.problem = Some(problem);
+                if list == StartList::Bases {
+                    self.asked = false;
+                }
+            }
+            Err(NoStartPoints::Refused(problem)) => {
                 found.points.clear();
                 found.problem = Some(problem);
             }
@@ -371,7 +407,7 @@ mod tests {
         }
     }
 
-    fn ok(base: Option<&str>, points: Vec<WireStartPoint>) -> Result<StartPoints, String> {
+    fn ok(base: Option<&str>, points: Vec<WireStartPoint>) -> Result<StartPoints, NoStartPoints> {
         Ok(StartPoints {
             no_repository: false,
             base: base.map(str::to_owned),
@@ -516,6 +552,21 @@ mod tests {
         assert_eq!(picker.label(StartList::Bases), "origin/main");
     }
 
+    /// A first search lost with the connection is asked again, for what is
+    /// typed by then; one the daemon answered is not.
+    #[test]
+    fn a_first_search_that_was_lost_is_asked_again() {
+        let mut picker = StartPicker::default();
+        let lost = picker.first_search().unwrap();
+        picker.found(lost.id, Err(NoStartPoints::Unanswered("offline".into())));
+        assert_eq!(picker.problem(StartList::Bases), Some("offline"));
+        picker.set_query(StartList::Bases, "rel");
+        let again = picker.first_search().unwrap();
+        assert_eq!(again.query, "rel");
+        picker.found(again.id, Err(NoStartPoints::Refused("gone".into())));
+        assert_eq!(picker.first_search(), None);
+    }
+
     #[test]
     fn a_search_typed_over_is_not_sent() {
         let mut picker = StartPicker::default();
@@ -536,7 +587,7 @@ mod tests {
         let mut picker = StartPicker::default();
         let search = picker.open(StartList::Issues);
         let why = "This project's origin is not on GitHub.";
-        picker.found(search.id, Err(why.into()));
+        picker.found(search.id, Err(NoStartPoints::Refused(why.into())));
         assert_eq!(picker.empty_text(StartList::Issues), why);
         assert_eq!(picker.problem(StartList::Issues), Some(why));
         let search = picker.open(StartList::Issues);

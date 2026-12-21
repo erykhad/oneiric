@@ -252,9 +252,9 @@ pub enum ClientMessage {
     /// from (ADR 0022): its branches, or its open pull requests or issues
     /// on GitHub (through the user's `gh`), whose names or titles match
     /// `query` (all, when empty), at most 20. The reply is
-    /// `start_points`, `rejected` (no such project) or `failed` (git or
-    /// `gh` could not list them: not a repository, not on GitHub, not
-    /// signed in, …, in `reason`). Each reply answers its own request; a
+    /// `start_points` (with `no_repository` when the project's folder has
+    /// none), `rejected` (no such project) or `failed` (git or `gh` could
+    /// not list them: not on GitHub, not signed in, …, in `reason`). Each reply answers its own request; a
     /// client typing a search keeps only the latest's.
     FindStartPoints {
         request_id: u64,

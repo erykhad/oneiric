@@ -124,7 +124,7 @@ pub(crate) fn check_out(
 
 /// Where a new branch starts: `origin`'s default branch after a fetch, as
 /// last fetched if the fetch fails, or the current commit with no
-/// `origin`.
+/// `origin`, or one nothing was pushed to yet.
 fn default_start(git: &Git, repo: &Path) -> Result<String, oneiric_git::GitError> {
     if !git.has_origin(repo)? {
         return Ok("HEAD".to_owned());
@@ -132,7 +132,16 @@ fn default_start(git: &Git, repo: &Path) -> Result<String, oneiric_git::GitError
     if let Err(err) = git.fetch_origin(repo) {
         tracing::warn!(repo = %repo.display(), %err, "could not fetch origin; branching from what was last fetched");
     }
-    git.find_origin_default(repo)
+    // Nothing was pushed to it yet: as with none.
+    if !git.origin_has_branches(repo)? {
+        return Ok("HEAD".to_owned());
+    }
+    git.find_origin_default(repo).map_err(|err| {
+        tracing::warn!(repo = %repo.display(), %err, "origin's default branch is not known");
+        oneiric_git::GitError::Failed(format!(
+            "{ORIGIN}'s default branch is not known; pick a base branch. {err}"
+        ))
+    })
 }
 
 /// Where a new branch from the branch `base` starts: `origin`'s latest,

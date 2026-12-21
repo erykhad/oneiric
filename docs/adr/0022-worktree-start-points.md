@@ -75,7 +75,9 @@ reaches GitHub through the user's own `gh`.
   says so (`start_points`' `no_repository`) when a draft asks where a new
   branch starts, and the client hides the three; it never works it out
   from an error's words.
-- **Deleting a thread deletes only a branch it made.** The
+- **Deleting a thread deletes only a branch it made.** An issue's branch
+  that is there already is refused, not taken up, so it is never deleted;
+  one git made before a checkout failed is deleted at once. The
   `remove_worktree` effect's `branch` is absent for a branch or pull
   request the thread checked out: it was there before the thread.
 - **Listing what to start from is a query.** `find_start_points` (a
@@ -115,15 +117,18 @@ reaches GitHub through the user's own `gh`.
 
 - Schema 18: `worktree_requested`'s `start`, `create_worktree`'s `from`, the
   `first_message_seeded` and `issue_requested` events, the `read_issue`
-  effect and a `remove_worktree` with no `branch`;
+  effect, `thread_model_set` and a turn's `model`, and a
+  `remove_worktree` with no `branch`;
   a build at 17 refuses the log. What was stored before reads as the
   current commit.
 - Protocol 1 gains `create_thread_in_worktree`'s `start` (left out: the
-  current commit), `create_thread`'s `issue`, `find_start_points`, `start_points` and the thread
-  row's `seed`, additively.
+  current commit), `create_thread`'s `issue`, `find_start_points`,
+  `start_points` (with `no_repository`) and the thread row's `seed`; and
+  for a thread's own model both commands' `model`, `set_thread_model` and
+  the row's `model`, all additively.
 - The new-thread screen's worktree starts from the default branch's
   latest by default, not the checkout's current commit.
 - Renaming a branch after the first message (the board's "Claude may
-  rename it"), the setup script, pull requests from forks, starting from
+  rename it"), pull requests from forks, starting from
   the sidebar's issues and pull requests, and trackers other than GitHub
   come later.

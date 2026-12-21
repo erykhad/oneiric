@@ -1,9 +1,10 @@
 //! The daemon's executor: [`DaemonExecutor`] runs [`Effect::CreateWorktree`],
-//! [`Effect::RemoveWorktree`], [`Effect::RunGitAction`] and the turn
-//! snapshots ([`Effect::SnapshotTurn`], [`Effect::DropSnapshots`], ADR 0018)
-//! itself, through the user's `git` (`oneiric-git`) and, for an issue a
-//! worktree starts from, their `gh` (`oneiric-github`), and hands every
-//! other effect, a thread's turns, to the Claude provider's executor. A new
+//! [`Effect::RemoveWorktree`], [`Effect::ReadIssue`],
+//! [`Effect::RunGitAction`] and the turn snapshots
+//! ([`Effect::SnapshotTurn`], [`Effect::DropSnapshots`], ADR 0018) itself,
+//! through the user's `git` (`oneiric-git`) and, for an issue a thread
+//! starts from, their `gh` (`oneiric-github`), and hands every other
+//! effect, a thread's turns, to the Claude provider's executor. A new
 //! worktree's setup script runs as part of making it ([`setup`], ADR 0021).
 //!
 //! A thread's worktree goes in the daemon's worktrees folder (the state

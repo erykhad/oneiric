@@ -48,6 +48,10 @@ const SEARCH_PAUSE: Duration = Duration::from_millis(300);
 /// The picker open now: its search field and highlighted row.
 pub(super) struct OpenStartList {
     list: StartList,
+    /// The draft it is for ([`StartPicker::draft`]).
+    ///
+    /// [`StartPicker::draft`]: crate::view_model::start_from::StartPicker::draft
+    draft: u64,
     state: Entity<CommandState>,
 }
 
@@ -199,7 +203,8 @@ impl WorkspaceView {
         // The popover a click opened took focus itself, before there was a
         // field to give it to.
         state.update(cx, |state, cx| state.focus(window, cx));
-        self.start_list = Some(OpenStartList { list, state });
+        let draft = self.model.start_picker().draft();
+        self.start_list = Some(OpenStartList { list, draft, state });
         cx.notify();
     }
 
@@ -228,6 +233,14 @@ impl WorkspaceView {
             self.composer.update(cx, |input, cx| {
                 input.set_placeholder(placeholder, window, cx)
             });
+        }
+        let draft = self.model.start_picker().draft();
+        if self
+            .start_list
+            .as_ref()
+            .is_some_and(|open| open.draft != draft)
+        {
+            self.start_list = None;
         }
         if let Some(open) = &self.start_list {
             let loading = self.model.start_picker().loading(open.list);

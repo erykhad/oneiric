@@ -150,8 +150,8 @@ the project's folder has no git repository, so they are not offered.
 A thread keeps its own model, picked in the composer (`create_thread`'s
 `model`, `set_thread_model`), or follows `providers.claude.model`. Each
 turn's effect carries it: a `claude` started for the turn gets `--model`,
-and one already running is switched with `set_model` before the turn's
-message. If `claude` refuses, the turn fails rather than run on another
+and one already running on another model (the thread's own or the setting
+changed) is switched with `set_model` before the turn's message. If `claude` refuses, the turn fails rather than run on another
 model.
 
 A thread's git status is observed, not logged

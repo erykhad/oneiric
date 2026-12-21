@@ -130,8 +130,8 @@ pub struct Thread {
     pub worktree: Option<Worktree>,
     /// The git action it runs, or the last one it ran (ADR 0017).
     pub git: Option<GitRun>,
-    /// What goes before the first message the user sends (the issue its
-    /// worktree started from), until its first turn starts (ADR 0022).
+    /// What goes before the first message the user sends (the issue it
+    /// started from), until its first turn starts (ADR 0022).
     pub seed: Option<String>,
     /// Whether the issue it starts from is still being read into its
     /// `seed`; its messages wait meanwhile.

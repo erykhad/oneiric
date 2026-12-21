@@ -52,7 +52,9 @@ use super::cards::PendingAsk;
 use super::changes::{ChangesModel, ChangesRequest};
 use super::commits;
 use super::model_choice::{self, ModelChoice};
-use super::start_from::{StartList, StartPick, StartPicker, StartPoints, StartSearch};
+use super::start_from::{
+    NoStartPoints, StartList, StartPick, StartPicker, StartPoints, StartSearch,
+};
 use super::subagents::SubagentsModel;
 use super::transcript::{Actions, Row as TranscriptRow, TranscriptModel};
 use super::usage::UsageMeter;
@@ -970,12 +972,19 @@ impl WorkspaceModel {
     /// sidebar goes back from the archive to the projects, where the new
     /// thread will be.
     pub fn start_draft(&mut self, group: Group) {
+        self.show_draft(group);
+        self.archived_open = false;
+        self.rebuild();
+    }
+
+    /// Show a new draft in `group`, with nothing chosen: every way to a
+    /// draft goes through here, so none keeps what was picked for another
+    /// one, whose project may be another.
+    fn show_draft(&mut self, group: Group) {
         self.selection = Selection::Draft(group);
         self.draft_worktree = None;
         self.start.reset();
         self.draft_model = None;
-        self.archived_open = false;
-        self.rebuild();
     }
 
     /// Choose whether the draft's thread works in a worktree of its own
@@ -1018,8 +1027,12 @@ impl WorkspaceModel {
 
     /// The search that says whether a new draft's project has a git
     /// repository and where a new branch starts in it, once
-    /// (`find_start_points` for its project).
+    /// (`find_start_points` for its project); not while there is no
+    /// connection to ask it on.
     pub fn first_start_search(&mut self) -> Option<(ProjectId, StartSearch)> {
+        if self.status != ConnectionStatus::Connected {
+            return None;
+        }
         let project = self.draft_project()?;
         Some((project, self.start.first_search()?))
     }
@@ -1048,19 +1061,21 @@ impl WorkspaceModel {
     }
 
     /// What the daemon found for the picker's search `search`.
-    pub fn start_points(&mut self, search: u64, found: Result<StartPoints, String>) {
-        let no_repository = found.as_ref().ok().map(|found| found.no_repository);
+    pub fn start_points(&mut self, search: u64, found: Result<StartPoints, NoStartPoints>) {
+        let answered = found.is_ok();
+        let repository = match &found {
+            Ok(found) => Some(!found.no_repository),
+            // Not known: they are offered, and their lists say why.
+            Err(NoStartPoints::Refused(_)) => Some(true),
+            Err(NoStartPoints::Unanswered(_)) => None,
+        };
         if self.start.found(search, found)
-            && let Some(project) = self.draft_project()
+            && let (Some(project), Some(repository)) = (self.draft_project(), repository)
         {
-            match no_repository {
-                Some(none) => {
-                    self.repositories.insert(project, !none);
-                }
-                // Not known: they are offered, and their lists say why.
-                None => {
-                    self.repositories.entry(project).or_insert(true);
-                }
+            if answered {
+                self.repositories.insert(project, repository);
+            } else {
+                self.repositories.entry(project).or_insert(repository);
             }
         }
     }
@@ -1191,8 +1206,14 @@ impl WorkspaceModel {
         let pending = Pending::Thread {
             title: title.to_owned(),
             draft: group,
+            issue: self.start.issue().cloned(),
         };
         let submitted = self.submit(pending, command);
+        // It goes with the text, so a second Enter starts no second thread
+        // from it.
+        if submitted.is_some() {
+            self.start.pick(StartPick::NoIssue);
+        }
         if submitted.is_some() && self.archived_open {
             self.archived_open = false;
             self.rebuild();
@@ -1801,8 +1822,18 @@ impl WorkspaceModel {
         }
         self.notice = Some(outcome);
         match pending? {
-            Pending::Thread { title, .. } if composer.is_empty() && !title.is_empty() => {
-                Some(Restore::Composer(title))
+            Pending::Thread {
+                title,
+                draft,
+                issue,
+            } => {
+                if self.selection == Selection::Draft(draft)
+                    && self.start.issue().is_none()
+                    && let Some(issue) = issue
+                {
+                    self.start.pick(StartPick::Issue(issue));
+                }
+                (composer.is_empty() && !title.is_empty()).then_some(Restore::Composer(title))
             }
             Pending::Message { text } if composer.is_empty() && !text.is_empty() => {
                 Some(Restore::Message(text))
@@ -2017,7 +2048,10 @@ impl WorkspaceModel {
             };
             let before = listed.as_deref().unwrap_or(&self.entries);
             let next = sidebar::neighbour(before, id, shown);
-            self.selection = next.map_or(Selection::Draft(group), Selection::Thread);
+            match next {
+                Some(thread) => self.selection = Selection::Thread(thread),
+                None => self.show_draft(group),
+            }
         }
         self.rebuild();
     }
@@ -2095,7 +2129,7 @@ impl WorkspaceModel {
                 .is_none_or(|id| self.project(id).is_some_and(|project| !project.archived)),
         };
         if !selection_exists {
-            self.selection = Selection::Draft(Group::NoProject);
+            self.show_draft(Group::NoProject);
         }
         if let Some(target) = self.renaming
             && self.name_of(target).is_none()
@@ -2563,7 +2597,7 @@ mod tests {
         }
     }
 
-    fn repository() -> Result<StartPoints, String> {
+    fn repository() -> Result<StartPoints, NoStartPoints> {
         Ok(StartPoints {
             base: Some("origin/main".into()),
             ..StartPoints::default()
@@ -2608,7 +2642,10 @@ mod tests {
         // Asked and not answered, they are offered, and say why.
         model.start_draft(Group::Project(ProjectId::new(2)));
         let (_, asked) = model.first_start_search().unwrap();
-        model.start_points(asked.id, Err("the folder is gone".into()));
+        model.start_points(
+            asked.id,
+            Err(NoStartPoints::Refused("the folder is gone".into())),
+        );
         assert!(model.draft_has_repository());
     }
 
@@ -2690,6 +2727,60 @@ mod tests {
             !model.draft_ready(""),
             "the last draft's issue went with it"
         );
+    }
+
+    /// Sent once, the issue leaves the draft as its text does, so a second
+    /// Enter starts no second thread from it; refused, it comes back.
+    #[test]
+    fn a_sent_issue_leaves_the_draft_and_comes_back_if_it_failed() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.start_draft(Group::Project(ProjectId::new(1)));
+        pick_issue_418(&mut model);
+        let (id, _) = model.submit_create_thread("").unwrap();
+        assert!(!model.draft_ready(""));
+        model.command_outcome(id, CommandOutcome::Rejected("no".into()), "");
+        assert_eq!(model.start_picker().issue().unwrap().number, 418);
+    }
+
+    /// A draft the window falls back to (its last thread was archived, its
+    /// project deleted) keeps nothing picked for the draft before it.
+    #[test]
+    fn a_draft_fallen_back_to_keeps_no_pick_of_another() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.set_providers(&[claude_with_models()]);
+        model.start_draft(Group::Project(ProjectId::new(1)));
+        model.set_draft_worktree(true);
+        model.choose_model("opus");
+        pick_issue_418(&mut model);
+        model.remove_project(ProjectId::new(1));
+        assert_eq!(model.selection(), Selection::Draft(Group::NoProject));
+        assert_eq!(model.start_picker().issue(), None);
+        assert_eq!(model.model_choice().unwrap().label, "Default");
+
+        // Thread 3 is project 2's only one: archived, a draft there.
+        model.start_draft(Group::NoProject);
+        let before = model.start_picker().draft();
+        model.select_thread(ThreadId::new(3));
+        let row = archived(thread(3, Some(2), "t"), |t| t.archived_at_ms = Some(1));
+        model.upsert_thread(&row);
+        if let Selection::Draft(_) = model.selection() {
+            assert_ne!(model.start_picker().draft(), before);
+        }
+    }
+
+    /// While the daemon is away a draft asks nothing, and asks once it is
+    /// back: a question lost with the connection says nothing of git.
+    #[test]
+    fn a_draft_asks_for_its_repository_once_connected() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.start_draft(Group::Project(ProjectId::new(1)));
+        let (_, lost) = model.first_start_search().unwrap();
+        model.set_status(ConnectionStatus::Disconnected("gone".into()));
+        model.start_points(lost.id, Err(NoStartPoints::Unanswered("gone".into())));
+        assert!(!model.draft_has_repository());
+        assert_eq!(model.first_start_search(), None);
+        model.set_status(ConnectionStatus::Connected);
+        assert!(model.first_start_search().is_some());
     }
 
     fn claude_with_models() -> WireProviderStatus {

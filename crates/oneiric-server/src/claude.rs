@@ -369,7 +369,6 @@ impl ClaudeExecutor {
     ) -> EffectFuture {
         let process = self.inner.next_process.fetch_add(1, Ordering::Relaxed);
         let (inbox, messages) = mpsc::unbounded_channel();
-        let told_model = first.model.clone();
         // The receiver is alive: this cannot fail.
         let _ = inbox.send(Inbox::Turn(first));
         threads.insert(
@@ -391,7 +390,7 @@ impl ClaudeExecutor {
             streamed_at: None,
             auto_resume: None,
             told_auto_resume: options.auto_resume.unwrap_or(true),
-            told_model,
+            told_model: Some(running_model(options.model.as_deref())),
             reopened: false,
         };
         Box::pin(owner.own(messages, previous, options))
@@ -483,8 +482,9 @@ struct Owner {
     auto_resume: Option<bool>,
     /// What `claude` was last told of auto-resume.
     told_auto_resume: bool,
-    /// The thread's own model `claude` runs: the one it started with, or
-    /// was last switched to (`None`: the setting's as it started).
+    /// The model `claude` runs: the one it started with, or was last
+    /// switched to; `None` while that is not known (it did not answer a
+    /// switch).
     told_model: Option<String>,
     /// The process was reopened to re-run an interrupted turn, which
     /// `claude` has not begun yet.
@@ -567,7 +567,7 @@ impl Owner {
                     match inbox {
                         None => return self.exited(run, &mut messages).await,
                         Some(Inbox::Turn(message)) => {
-                            idle_since = None;
+                            let idle_before = idle_since.take();
                             self.current = Some(message.turn);
                             let Some(text) = message.text else { continue };
                             if let Err(reason) = self.tell_model(&mut run, message.model).await {
@@ -578,7 +578,7 @@ impl Owner {
                                 {
                                     tracing::warn!(thread = %self.thread_id, %err, "could not record a turn's end");
                                 }
-                                idle_since = Some(Instant::now());
+                                idle_since = idle_before;
                                 continue;
                             }
                             if run.send(&text).is_err() {
@@ -679,27 +679,29 @@ impl Owner {
         }
     }
 
-    /// Switch `claude` to the thread's own `model` (`None`: the setting's)
-    /// before its next turn, if that is not the one it runs; or why it did
-    /// not switch.
+    /// Switch `claude` to the thread's own `model` (`None`: the setting's,
+    /// as it is now) before its next turn, if that is not the one it runs;
+    /// or why it did not switch.
     async fn tell_model(&mut self, run: &mut Run, model: Option<String>) -> Result<(), String> {
-        if model == self.told_model {
+        let model = model.or_else(|| self.inner.config.borrow().model.clone());
+        let model = running_model(model.as_deref());
+        if self.told_model.as_ref() == Some(&model) {
             return Ok(());
         }
-        let to = model
-            .clone()
-            .or_else(|| self.inner.config.borrow().model.clone())
-            .unwrap_or_else(|| DEFAULT_MODEL.to_owned());
-        match tokio::time::timeout(TURN_END_GRACE, run.set_model(&to)).await {
+        match tokio::time::timeout(TURN_END_GRACE, run.set_model(&model)).await {
             Ok(Ok(())) => {
-                tracing::info!(thread = %self.thread_id, model = %to, "model changed");
-                self.told_model = model;
+                tracing::info!(thread = %self.thread_id, %model, "model changed");
+                self.told_model = Some(model);
                 Ok(())
             }
-            Ok(Err(err)) => Err(format!("Claude did not switch to the model {to}: {err}")),
-            Err(_) => Err(format!(
-                "Claude did not answer the switch to the model {to}."
-            )),
+            Ok(Err(err)) => Err(format!("Claude did not switch to the model {model}: {err}")),
+            Err(_) => {
+                // It may still take it: the next turn says which again.
+                self.told_model = None;
+                Err(format!(
+                    "Claude did not answer the switch to the model {model}."
+                ))
+            }
         }
     }
 
@@ -1006,6 +1008,12 @@ impl Owner {
             usage: None,
         })
     }
+}
+
+/// The name of the model a `claude` started or switched with `model` runs:
+/// [`DEFAULT_MODEL`], its own pick, when none was named.
+fn running_model(model: Option<&str>) -> String {
+    model.unwrap_or(DEFAULT_MODEL).to_owned()
 }
 
 /// Where a thread's `claude` runs: its project's root or its worktree, or

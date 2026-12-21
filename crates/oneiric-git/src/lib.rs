@@ -633,7 +633,10 @@ mod tests {
         let elsewhere = tempfile::tempdir().unwrap();
         let path = elsewhere.path().join("wt");
         assert!(!git.is_worktree(repo.path(), &path).unwrap());
-        add_worktree(&git, repo.path(), &path, "oneiric/thread-6").unwrap();
+        let checkout = Checkout::Existing {
+            branch: "oneiric/thread-6",
+        };
+        git.add_worktree(repo.path(), &path, checkout).unwrap();
         assert_eq!(branch_of(&git, &path), "oneiric/thread-6");
         assert!(git.is_worktree(repo.path(), &path).unwrap());
         assert!(!git.is_worktree(repo.path(), elsewhere.path()).unwrap());

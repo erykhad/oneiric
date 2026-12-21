@@ -2,6 +2,7 @@
 //! arrived yet, each under the [`SubmissionId`] its outcome comes back with.
 
 use oneiric_protocol::ThreadId;
+use oneiric_protocol::start::WireIssueRef;
 
 use super::{Group, Target};
 use crate::view_model::SubmissionId;
@@ -10,9 +11,14 @@ use crate::view_model::SubmissionId;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Pending {
     /// A new thread, written in a draft in `draft`: its title goes back
-    /// in the composer if it fails, and if it goes through the thread is
-    /// opened in the draft's place, unless the draft was left.
-    Thread { title: String, draft: Group },
+    /// in the composer and the issue picked back in its picker if it
+    /// fails, and if it goes through the thread is opened in the draft's
+    /// place, unless the draft was left.
+    Thread {
+        title: String,
+        draft: Group,
+        issue: Option<WireIssueRef>,
+    },
     /// A message to the selected thread: it goes back in the thread's
     /// composer if it fails.
     Message { text: String },
@@ -144,6 +150,7 @@ mod tests {
         let thread = Pending::Thread {
             title: "a".into(),
             draft: Group::NoProject,
+            issue: None,
         };
         let first = submissions.start(thread.clone());
         let second = submissions.start(Pending::Project);
