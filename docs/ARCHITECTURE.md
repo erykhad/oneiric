@@ -134,15 +134,25 @@ executor runs once any creation has ended: `git worktree remove --force`,
 folder; it reports nothing. Archiving keeps the worktree.
 
 What the worktree starts from (`docs/adr/0022-worktree-start-points.md`)
-is the thread's start point: the current commit, the default branch's
-latest, an existing branch, an open pull request or an issue. Core
-records it and names the branch; the executor fetches `origin` and
-branches from its default branch, or fetches and checks out the branch
-or pull request's head tracking `origin`, and for an issue reads it
-through `gh` (`oneiric-github`) to go before the thread's first message
-(its seed). A branch the thread checked out is not deleted with it. The
-new-thread screen lists what to start from with `find_start_points`, a
-query answered from git and `gh` as the user types.
+is the thread's start point: the current commit, the latest of the
+default branch or another base branch, an existing branch, an open pull
+request or an issue. Core records it and names the branch; the executor
+fetches `origin` and branches from the base, or fetches and checks out
+the branch or pull request's head tracking `origin`, and for an issue
+reads it through `gh` (`oneiric-github`) to go before the thread's first
+message (its seed). A branch the thread checked out is not deleted with
+it. A thread in the project's own checkout can start from an issue too:
+`Effect::ReadIssue` reads it, and messages wait until it has. The
+composer's pickers list issues and branches with `find_start_points`, a
+query answered from git and `gh` as the user types, which also says when
+the project's folder has no git repository, so they are not offered.
+
+A thread keeps its own model, picked in the composer (`create_thread`'s
+`model`, `set_thread_model`), or follows `providers.claude.model`. Each
+turn's effect carries it: a `claude` started for the turn gets `--model`,
+and one already running is switched with `set_model` before the turn's
+message. If `claude` refuses, the turn fails rather than run on another
+model.
 
 A thread's git status is observed, not logged
 (`docs/adr/0015-git-status.md`): a connection that follows a thread

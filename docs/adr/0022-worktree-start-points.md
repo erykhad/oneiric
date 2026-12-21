@@ -1,4 +1,4 @@
-# 0022: A thread's worktree starts from the default branch's latest, a branch, a pull request or an issue
+# 0022: A thread starts from the default branch's latest, another branch, a pull request or an issue
 
 Status: accepted (2026-12-20)
 
@@ -18,15 +18,20 @@ reaches GitHub through the user's own `gh`.
 
 - **Core records what the worktree starts from.** `StartFrom` is the
   current commit (ADR 0014's, and every worktree asked for before this),
-  the default branch, a branch by name, a pull request (its number and
-  head branch) or an issue (its number, title and whether it goes in the
-  first message). `CreateThreadInWorktree` carries it, `WorktreeRequested`
+  the default branch, another base branch by name, an existing branch by
+  name, a pull request (its number and head branch) or an issue (its
+  number, title, whether it goes in the first message, and its base branch
+  if not the default). `CreateThreadInWorktree` carries it, `WorktreeRequested`
   records it, `Effect::CreateWorktree` takes it to the executor. Core
   names the branch: `oneiric/thread-<id>` for a new one, the branch
   itself for a branch or a pull request, and for an issue its number then
   its title's words, lower case, joined by `-`, cut at a word within 32
   characters (`418-csv-export-breaks-on-emoji`), `gh issue develop`'s
   form. A branch or pull request with no name is refused.
+- **A base branch is not the branch itself.** `StartFrom::BaseBranch`
+  makes the thread's own branch from another branch's latest: `origin`'s
+  after a fetch, unless the local branch has commits of its own, which
+  then is the base as it is. `StartFrom::Branch` checks the branch out.
 - **The daemon does the git, in the worktree effect.** For a new branch
   or an issue it fetches `origin`, finds `origin`'s default branch
   (`refs/remotes/origin/HEAD`, else `git remote set-head origin --auto`)
@@ -43,15 +48,33 @@ reaches GitHub through the user's own `gh`.
   checked out elsewhere, in its own words.
 - **The issue goes with the first message, from the daemon.** For an
   issue asked to go in the first message, the effect reads it through
-  `gh issue view` (title, address, description) and reports it with the
-  worktree (`RecordWorktree`'s `seed`). If a message was queued while the
-  worktree was made, the issue goes before it in that first turn;
-  otherwise `FirstMessageSeeded` keeps it on the thread (`seed`, on the
-  wire row too) and it goes before the first message the user sends,
-  then is gone. If `gh` cannot read it, the first message names the issue
+  `gh issue view` (title, address, description) and reports it once git
+  made the worktree (`StartWorktreeCopy`'s `seed`), so a retry of the
+  copies or the setup script (ADR 0021) keeps it. `FirstMessageSeeded`
+  keeps it on the thread (`seed`, on the wire row too) and it goes before
+  the first message the user sends (one queued meanwhile, say), then is
+  gone. If `gh` cannot read it, the first message names the issue
   by number and title. The composer says "Sent with your first message:
   Issue #418: …". Putting it in the composer to edit was rejected: the
   composer is one line, and an issue's description is not.
+- **An issue does not need a worktree.** `CreateThread` takes an `issue`
+  too: the thread works in the project's own checkout, on the branch it is
+  on, and `Effect::ReadIssue` reads the issue after the commit and reports
+  `SeedFirstMessage`. A message sent sooner waits in the queue, as one
+  does for a worktree. Interrupted, the first message names the issue.
+- **The composer holds the choices, not a form.** The new-thread screen
+  has no tabs or fields: the issue is a searchable list in the input box,
+  beside the model; under the box, a menu chooses the current checkout or
+  a new worktree, and for a worktree a searchable list at the row's end
+  chooses the base branch (`origin`'s default until changed). An issue
+  picked names the thread when no title is typed, and always goes in the
+  first message. Starting on an existing branch or a pull request's head
+  has no control here; the daemon takes both.
+- **No git, nothing to choose.** A project whose folder is in no git
+  repository has no worktree, base branch or issue to offer. The daemon
+  says so (`start_points`' `no_repository`) when a draft asks where a new
+  branch starts, and the client hides the three; it never works it out
+  from an error's words.
 - **Deleting a thread deletes only a branch it made.** The
   `remove_worktree` effect's `branch` is absent for a branch or pull
   request the thread checked out: it was there before the thread.
@@ -90,12 +113,13 @@ reaches GitHub through the user's own `gh`.
 
 ## Consequences
 
-- Schema 18: `worktree_requested`'s and `create_worktree`'s `start`, the
-  `first_message_seeded` event and a `remove_worktree` with no `branch`;
+- Schema 18: `worktree_requested`'s `start`, `create_worktree`'s `from`, the
+  `first_message_seeded` and `issue_requested` events, the `read_issue`
+  effect and a `remove_worktree` with no `branch`;
   a build at 17 refuses the log. What was stored before reads as the
   current commit.
 - Protocol 1 gains `create_thread_in_worktree`'s `start` (left out: the
-  current commit), `find_start_points`, `start_points` and the thread
+  current commit), `create_thread`'s `issue`, `find_start_points`, `start_points` and the thread
   row's `seed`, additively.
 - The new-thread screen's worktree starts from the default branch's
   latest by default, not the checkout's current commit.

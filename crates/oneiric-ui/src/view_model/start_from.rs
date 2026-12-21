@@ -1,60 +1,37 @@
-//! What a new thread's own worktree starts from (ADR 0022; the canvas's
-//! Git & GitHub page, board 1): a new branch from the default branch, an
-//! existing branch, an open pull request or an issue, picked from what the
-//! daemon finds as the user types.
+//! What a new thread starts from (ADR 0022), as its composer's pickers
+//! offer it: an issue of its project's repository, in the input box, and
+//! the base branch of its worktree's new branch, under it.
 //!
-//! The daemon does the finding and names each branch; this model keeps
-//! the tab, the search, what was found for the latest search (earlier
-//! answers are dropped) and what is picked, and says what the new thread
-//! starts from.
+//! The daemon does the finding as the user types; this model keeps each
+//! picker's search, what was found for its latest search (earlier answers
+//! are dropped) and what is picked, and says what the new thread starts
+//! from.
 
-use oneiric_protocol::start::{WireStartFrom, WireStartKind, WireStartPoint};
+use oneiric_protocol::start::{WireIssueRef, WireStartFrom, WireStartKind, WireStartPoint};
 
-/// The picker's tabs, in the board's order.
+/// The two searchable pickers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum StartTab {
-    /// A new branch from the default branch's latest.
-    NewBranch,
-    Branch,
-    PullRequest,
-    Issue,
+pub enum StartList {
+    /// An open issue of the project's GitHub repository.
+    Issues,
+    /// The branch a worktree's new branch starts from.
+    Bases,
 }
 
-impl StartTab {
-    pub const ALL: [StartTab; 4] = [
-        StartTab::NewBranch,
-        StartTab::Branch,
-        StartTab::PullRequest,
-        StartTab::Issue,
-    ];
-
-    pub fn label(self) -> &'static str {
+impl StartList {
+    /// What its search field says while empty.
+    pub fn placeholder(self) -> &'static str {
         match self {
-            StartTab::NewBranch => "New branch",
-            StartTab::Branch => "Existing branch",
-            StartTab::PullRequest => "Pull request",
-            StartTab::Issue => "Issue",
+            StartList::Issues => "Search open issues",
+            StartList::Bases => "Search branches",
         }
     }
 
-    /// What its search field says while empty; `None` for the tab with no
-    /// search.
-    pub fn placeholder(self) -> Option<&'static str> {
-        match self {
-            StartTab::NewBranch => None,
-            StartTab::Branch => Some("Search branches"),
-            StartTab::PullRequest => Some("Search open pull requests on GitHub"),
-            StartTab::Issue => Some("Search open issues on GitHub"),
-        }
-    }
-
-    /// What the daemon is asked to find for it. The new-branch tab asks
-    /// for branches only to learn where a new branch starts.
+    /// What the daemon is asked to find for it.
     fn kind(self) -> WireStartKind {
         match self {
-            StartTab::NewBranch | StartTab::Branch => WireStartKind::Branch,
-            StartTab::PullRequest => WireStartKind::PullRequest,
-            StartTab::Issue => WireStartKind::Issue,
+            StartList::Issues => WireStartKind::Issue,
+            StartList::Bases => WireStartKind::Branch,
         }
     }
 }
@@ -67,342 +44,312 @@ pub struct StartSearch {
     pub query: String,
 }
 
-/// One row of the picker's list, in the words to show.
+/// What a row of a picker picks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartPick {
+    NoIssue,
+    Issue(WireIssueRef),
+    DefaultBase,
+    Base(String),
+}
+
+/// One row of a picker's list, in the words to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartRow {
-    /// What it is: a branch, a pull request or an issue.
-    pub kind: WireStartKind,
-    /// `#12345` for an issue or pull request; `None` for a branch.
+    pub pick: StartPick,
+    /// `#12345` for an issue.
     pub number: Option<String>,
-    /// The issue's or pull request's title, or the branch's name.
+    /// The issue's title or the branch's name.
     pub label: String,
-    /// What it is or where it is: `GitHub`, the head branch, `origin`.
-    pub meta: String,
-    pub selected: bool,
-    /// It can be picked (a pull request from a fork cannot, yet).
-    pub enabled: bool,
+    /// Where a branch is, or that it is the default; empty for an issue.
+    pub note: &'static str,
+    /// It is what is picked now.
+    pub checked: bool,
 }
 
-/// The fields under the list: where the worktree starts and on what
-/// branch, each with a line under it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StartSummary {
-    /// A new branch: from `from`, named `branch` (`None` until the thread
-    /// has an id; the daemon names it).
-    NewBranch {
-        from: String,
-        from_note: &'static str,
-        branch: Option<String>,
-        branch_note: &'static str,
-    },
-    /// An existing branch, checked out as it is.
-    CheckOut { branch: String, note: &'static str },
-    /// Nothing is picked yet.
-    Nothing,
+/// What the daemon found for a search.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartPoints {
+    /// The project's folder has no git repository, so nothing is offered.
+    pub no_repository: bool,
+    /// Where a new branch starts by default, if known.
+    pub base: Option<String>,
+    pub points: Vec<WireStartPoint>,
 }
 
-/// Where a new branch starts when the daemon did not say.
-const ORIGIN_DEFAULT: &str = "origin's default branch";
+/// The base branch while the daemon has not said which is the default.
+const DEFAULT_BASE: &str = "Default branch";
+/// The issue picker with nothing picked, and the row that unpicks one.
+const ISSUE_LABEL: &str = "Issue";
+const NO_ISSUE: &str = "No issue";
 
-/// The picker's state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartPicker {
-    tab: StartTab,
+/// One picker's search and what was found for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Found {
     query: String,
-    /// The latest search's id; answers to earlier ones are dropped.
+    /// The latest search's id (0: none yet); answers to earlier ones are
+    /// dropped.
     search: u64,
-    /// A search was sent and has not been answered.
+    /// The latest search has not been answered.
     loading: bool,
     points: Vec<WireStartPoint>,
-    /// Where a new branch starts (`origin/main`), once the daemon said.
-    base: Option<String>,
-    selected: Option<usize>,
     /// Why nothing could be found, in the daemon's words.
     problem: Option<String>,
-    /// Put the picked issue in the first message (board 1's box, on by
-    /// default).
-    seed: bool,
 }
 
-impl Default for StartPicker {
-    fn default() -> Self {
-        Self {
-            tab: StartTab::NewBranch,
-            query: String::new(),
-            search: 0,
-            loading: false,
-            points: Vec::new(),
-            base: None,
-            selected: None,
-            problem: None,
-            seed: true,
-        }
-    }
+/// The pickers' state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartPicker {
+    /// The last search id given, to either list, so an answer finds its
+    /// own.
+    last_search: u64,
+    issues: Found,
+    bases: Found,
+    /// Where a new branch starts by default (`origin/main`), once the
+    /// daemon said.
+    default_base: Option<String>,
+    issue: Option<WireIssueRef>,
+    /// The base branch picked; `None`: the default.
+    base: Option<String>,
 }
 
 impl StartPicker {
-    pub fn tab(&self) -> StartTab {
-        self.tab
+    /// Nothing picked or searched for, for another draft. Search ids go
+    /// on, so an answer meant for the last draft (of another project,
+    /// say) is dropped.
+    pub fn reset(&mut self) {
+        *self = Self {
+            last_search: self.last_search,
+            ..Self::default()
+        };
     }
 
-    pub fn query(&self) -> &str {
-        &self.query
-    }
-
-    pub fn loading(&self) -> bool {
-        self.loading
-    }
-
-    pub fn problem(&self) -> Option<&str> {
-        self.problem.as_deref()
-    }
-
-    pub fn seed(&self) -> bool {
-        self.seed
-    }
-
-    /// Show `tab`, with an empty search, and return the search to send at
-    /// once.
-    pub fn select_tab(&mut self, tab: StartTab) -> StartSearch {
-        self.tab = tab;
-        self.query.clear();
-        self.points.clear();
-        self.selected = None;
-        self.next_search()
-    }
-
-    /// The search for where a new branch starts, the first time the
-    /// picker is shown; `None` once it has searched.
-    pub fn first_search(&mut self) -> Option<StartSearch> {
-        (self.search == 0).then(|| self.select_tab(self.tab))
-    }
-
-    /// The search is now `query`; returns its generation, to send with
-    /// [`Self::search_for`] once typing pauses.
-    pub fn set_query(&mut self, query: &str) -> u64 {
-        if query != self.query {
-            self.query = query.to_owned();
-            self.search += 1;
+    fn found_in(&self, list: StartList) -> &Found {
+        match list {
+            StartList::Issues => &self.issues,
+            StartList::Bases => &self.bases,
         }
-        self.search
     }
 
-    /// The search to send for generation `search`, if the query has not
-    /// changed since; `None` if it has (a later one is coming).
-    pub fn search_for(&mut self, search: u64) -> Option<StartSearch> {
-        (search == self.search).then(|| self.send())
+    fn found_in_mut(&mut self, list: StartList) -> &mut Found {
+        match list {
+            StartList::Issues => &mut self.issues,
+            StartList::Bases => &mut self.bases,
+        }
     }
 
-    fn next_search(&mut self) -> StartSearch {
-        self.search += 1;
-        self.send()
-    }
-
-    fn send(&mut self) -> StartSearch {
-        self.loading = true;
+    /// `list` opens, with an empty search: the search to send at once.
+    /// What it found before stays until the answer.
+    pub fn open(&mut self, list: StartList) -> StartSearch {
+        self.last_search += 1;
+        let search = self.last_search;
+        let found = self.found_in_mut(list);
+        found.query.clear();
+        found.search = search;
+        found.loading = true;
         StartSearch {
-            id: self.search,
-            kind: self.tab.kind(),
-            query: self.query.clone(),
+            id: search,
+            kind: list.kind(),
+            query: String::new(),
         }
+    }
+
+    /// The search that says which branch is the default, for the base
+    /// picker's label; `None` once it was sent.
+    pub fn first_search(&mut self) -> Option<StartSearch> {
+        (self.bases.search == 0).then(|| self.open(StartList::Bases))
+    }
+
+    /// `list`'s search is now `query`; returns its id, to send with
+    /// [`Self::search_for`] once typing pauses.
+    pub fn set_query(&mut self, list: StartList, query: &str) -> u64 {
+        if self.found_in(list).query != query {
+            self.last_search += 1;
+            let search = self.last_search;
+            let found = self.found_in_mut(list);
+            found.query = query.to_owned();
+            found.search = search;
+            found.loading = true;
+        }
+        self.found_in(list).search
+    }
+
+    /// The search to send for id `search`, if `list`'s query has not
+    /// changed since; `None` if it has (a later one is coming).
+    pub fn search_for(&self, list: StartList, search: u64) -> Option<StartSearch> {
+        let found = self.found_in(list);
+        (search == found.search).then(|| StartSearch {
+            id: search,
+            kind: list.kind(),
+            query: found.query.clone(),
+        })
     }
 
     /// What the daemon found for search `search`, or why it found
-    /// nothing; an answer to an earlier search is dropped. What was
-    /// picked stays picked if it was found again.
-    pub fn found(
-        &mut self,
-        search: u64,
-        found: Result<(Option<String>, Vec<WireStartPoint>), String>,
-    ) {
-        if search != self.search {
-            return;
-        }
-        self.loading = false;
-        match found {
-            Ok((base, points)) => {
+    /// nothing. `false` for an answer to an earlier search, which is
+    /// dropped.
+    pub fn found(&mut self, search: u64, answer: Result<StartPoints, String>) -> bool {
+        let Some(list) = [StartList::Issues, StartList::Bases]
+            .into_iter()
+            .find(|list| self.found_in(*list).search == search)
+        else {
+            return false;
+        };
+        let found = self.found_in_mut(list);
+        found.loading = false;
+        match answer {
+            Ok(StartPoints { base, points, .. }) => {
+                found.points = points;
+                found.problem = None;
                 if base.is_some() {
-                    self.base = base;
+                    self.default_base = base;
                 }
-                let picked = self.picked().cloned();
-                self.points = if self.tab == StartTab::NewBranch {
-                    Vec::new()
-                } else {
-                    points
-                };
-                self.selected =
-                    picked.and_then(|picked| self.points.iter().position(|point| *point == picked));
-                self.problem = None;
             }
             Err(problem) => {
-                self.points.clear();
-                self.selected = None;
-                self.problem = Some(problem);
+                found.points.clear();
+                found.problem = Some(problem);
             }
         }
+        true
     }
 
-    /// Pick row `index`, if it can be picked.
-    pub fn select(&mut self, index: usize) {
-        if self.points.get(index).is_some_and(can_pick) {
-            self.selected = Some(index);
+    /// Whether `list` waits for its latest search's answer.
+    pub fn loading(&self, list: StartList) -> bool {
+        self.found_in(list).loading
+    }
+
+    /// `list`'s rows: first the one that goes back to none (an issue is
+    /// picked) or to the default branch, while nothing is searched for,
+    /// then what was found.
+    pub fn rows(&self, list: StartList) -> Vec<StartRow> {
+        let found = self.found_in(list);
+        let searching = !found.query.trim().is_empty();
+        let mut rows = Vec::new();
+        match list {
+            StartList::Issues if self.issue.is_some() && !searching => rows.push(StartRow {
+                pick: StartPick::NoIssue,
+                number: None,
+                label: NO_ISSUE.to_owned(),
+                note: "",
+                checked: false,
+            }),
+            StartList::Bases if !searching => rows.push(StartRow {
+                pick: StartPick::DefaultBase,
+                number: None,
+                label: self.default_base().to_owned(),
+                note: "default",
+                checked: self.base.is_none(),
+            }),
+            StartList::Issues | StartList::Bases => {}
         }
-    }
-
-    pub fn set_seed(&mut self, seed: bool) {
-        self.seed = seed;
-    }
-
-    fn picked(&self) -> Option<&WireStartPoint> {
-        self.points.get(self.selected?)
-    }
-
-    /// The list's rows.
-    pub fn rows(&self) -> Vec<StartRow> {
-        self.points
-            .iter()
-            .enumerate()
-            .map(|(index, point)| {
-                let (kind, number, label, meta) = match point {
-                    WireStartPoint::Branch { name, local } => (
-                        WireStartKind::Branch,
-                        None,
-                        name.clone(),
-                        if *local { "local" } else { "origin" }.to_owned(),
-                    ),
-                    WireStartPoint::PullRequest {
-                        number,
-                        title,
-                        branch,
-                        from_fork,
-                    } => (
-                        WireStartKind::PullRequest,
-                        Some(format!("#{number}")),
-                        title.clone(),
-                        if *from_fork {
-                            "From a fork".to_owned()
-                        } else {
-                            branch.clone()
-                        },
-                    ),
-                    WireStartPoint::Issue { number, title, .. } => (
-                        WireStartKind::Issue,
-                        Some(format!("#{number}")),
-                        title.clone(),
-                        "GitHub".to_owned(),
-                    ),
+        rows.extend(found.points.iter().filter_map(|point| match point {
+            WireStartPoint::Issue { number, title, .. } => {
+                let issue = WireIssueRef {
+                    number: *number,
+                    title: title.clone(),
                 };
-                StartRow {
-                    kind,
-                    number,
-                    label,
-                    meta,
-                    selected: self.selected == Some(index),
-                    enabled: can_pick(point),
-                }
-            })
-            .collect()
+                Some(StartRow {
+                    checked: self.issue.as_ref().is_some_and(|i| i.number == *number),
+                    pick: StartPick::Issue(issue),
+                    number: Some(format!("#{number}")),
+                    label: title.clone(),
+                    note: "",
+                })
+            }
+            WireStartPoint::Branch { name, local } => Some(StartRow {
+                checked: self.base.as_ref() == Some(name),
+                pick: StartPick::Base(name.clone()),
+                number: None,
+                label: name.clone(),
+                note: if *local { "local" } else { "origin" },
+            }),
+            // Neither list asks for pull requests.
+            WireStartPoint::PullRequest { .. } => None,
+        }));
+        rows
     }
 
-    /// What the list says when it has no rows; `None` while it has some.
-    pub fn empty_text(&self) -> Option<String> {
-        if !self.points.is_empty() || self.tab == StartTab::NewBranch {
-            return None;
-        }
-        Some(match (&self.problem, self.loading) {
+    /// What `list` says when it has no rows.
+    pub fn empty_text(&self, list: StartList) -> String {
+        match (&self.found_in(list).problem, list) {
             (Some(problem), _) => problem.clone(),
-            (None, true) => "Searching…".to_owned(),
-            (None, false) => match self.tab {
-                StartTab::Branch => "No branch matches.",
-                StartTab::PullRequest => "No open pull request matches.",
-                StartTab::Issue | StartTab::NewBranch => "No open issue matches.",
-            }
-            .to_owned(),
-        })
+            (None, StartList::Issues) => "No open issue matches.".to_owned(),
+            (None, StartList::Bases) => "No branch matches.".to_owned(),
+        }
     }
 
-    /// The fields under the list.
-    pub fn summary(&self) -> StartSummary {
-        let from = || {
-            self.base
+    /// Why `list` could not be searched, in the daemon's words: said under
+    /// the rows it keeps.
+    pub fn problem(&self, list: StartList) -> Option<&str> {
+        self.found_in(list).problem.as_deref()
+    }
+
+    pub fn pick(&mut self, pick: StartPick) {
+        match pick {
+            StartPick::NoIssue => self.issue = None,
+            StartPick::Issue(issue) => self.issue = Some(issue),
+            StartPick::DefaultBase => self.base = None,
+            StartPick::Base(name) => self.base = Some(name),
+        }
+    }
+
+    /// The issue picked, if any.
+    pub fn issue(&self) -> Option<&WireIssueRef> {
+        self.issue.as_ref()
+    }
+
+    /// What `list`'s button says: the issue's number or "Issue"; the base
+    /// branch.
+    pub fn label(&self, list: StartList) -> String {
+        match list {
+            StartList::Issues => match &self.issue {
+                Some(issue) => format!("#{}", issue.number),
+                None => ISSUE_LABEL.to_owned(),
+            },
+            StartList::Bases => self
+                .base
                 .clone()
-                .unwrap_or_else(|| ORIGIN_DEFAULT.to_owned())
-        };
-        let from_note = "Fetched from origin when the thread starts";
-        match (self.tab, self.picked()) {
-            (StartTab::NewBranch, _) => StartSummary::NewBranch {
-                from: from(),
-                from_note,
-                branch: None,
-                branch_note: "Named after the thread.",
-            },
-            (StartTab::Issue, Some(WireStartPoint::Issue { branch, .. })) => {
-                StartSummary::NewBranch {
-                    from: from(),
-                    from_note,
-                    branch: Some(branch.clone()),
-                    branch_note: "Named after the issue.",
-                }
+                .unwrap_or_else(|| self.default_base().to_owned()),
+        }
+    }
+
+    /// What `list`'s button says when pointed at.
+    pub fn tooltip(&self, list: StartList) -> String {
+        match (list, &self.issue) {
+            (StartList::Issues, Some(issue)) => {
+                format!("Issue #{}: {}", issue.number, issue.title)
             }
-            (_, Some(WireStartPoint::PullRequest { branch, .. })) => StartSummary::CheckOut {
-                branch: branch.clone(),
-                note: "Its head branch: pushing updates the pull request.",
-            },
-            (_, Some(WireStartPoint::Branch { name, .. })) => StartSummary::CheckOut {
-                branch: name.clone(),
-                note: "The branch itself, fetched from origin first.",
-            },
-            _ => StartSummary::Nothing,
-        }
-    }
-
-    /// Whether the box that puts the issue in the first message shows.
-    pub fn offers_seed(&self) -> bool {
-        self.tab == StartTab::Issue
-    }
-
-    /// What the new thread starts from; `None` while its tab needs a pick.
-    pub fn start(&self) -> Option<WireStartFrom> {
-        if self.tab == StartTab::NewBranch {
-            return Some(WireStartFrom::DefaultBranch);
-        }
-        Some(match self.picked()? {
-            WireStartPoint::Branch { name, .. } => WireStartFrom::Branch { name: name.clone() },
-            WireStartPoint::PullRequest { number, branch, .. } => WireStartFrom::PullRequest {
-                number: *number,
-                branch: branch.clone(),
-            },
-            WireStartPoint::Issue { number, title, .. } => WireStartFrom::Issue {
-                base: None,
-                number: *number,
-                title: title.clone(),
-                seed: self.seed,
-            },
-        })
-    }
-
-    /// The new thread's title when none is typed: the picked issue's or
-    /// pull request's.
-    pub fn title(&self) -> Option<String> {
-        match self.picked()? {
-            WireStartPoint::PullRequest { title, .. } | WireStartPoint::Issue { title, .. } => {
-                Some(title.clone())
+            (StartList::Issues, None) => "Start from an issue".to_owned(),
+            (StartList::Bases, Some(issue)) => {
+                format!(
+                    "The branch issue #{}'s new branch starts from",
+                    issue.number
+                )
             }
-            WireStartPoint::Branch { .. } => None,
+            (StartList::Bases, None) => {
+                "The branch the worktree's new branch starts from".to_owned()
+            }
         }
     }
-}
 
-/// Whether `point` can be picked: a pull request from a fork cannot yet
-/// (its head is not on `origin`).
-fn can_pick(point: &WireStartPoint) -> bool {
-    !matches!(
-        point,
-        WireStartPoint::PullRequest {
-            from_fork: true,
-            ..
+    fn default_base(&self) -> &str {
+        self.default_base.as_deref().unwrap_or(DEFAULT_BASE)
+    }
+
+    /// What a new worktree starts from: a new branch, named after the
+    /// issue if one is picked, from the base.
+    pub fn worktree_start(&self) -> WireStartFrom {
+        match (&self.issue, &self.base) {
+            (Some(issue), base) => WireStartFrom::Issue {
+                number: issue.number,
+                title: issue.title.clone(),
+                seed: true,
+                base: base.clone(),
+            },
+            (None, Some(name)) => WireStartFrom::BaseBranch { name: name.clone() },
+            (None, None) => WireStartFrom::DefaultBranch,
         }
-    )
+    }
 }
 
 #[cfg(test)]
@@ -417,157 +364,187 @@ mod tests {
         }
     }
 
-    fn pull(number: u64, from_fork: bool) -> WireStartPoint {
-        WireStartPoint::PullRequest {
-            number,
-            title: format!("PR {number}"),
-            branch: format!("pr-{number}"),
-            from_fork,
+    fn branch(name: &str, local: bool) -> WireStartPoint {
+        WireStartPoint::Branch {
+            name: name.into(),
+            local,
         }
     }
 
-    #[test]
-    fn a_new_branch_starts_from_the_default_branch_with_nothing_to_pick() {
-        let mut picker = StartPicker::default();
-        assert_eq!(picker.start(), Some(WireStartFrom::DefaultBranch));
-        let search = picker.select_tab(StartTab::NewBranch);
-        assert_eq!(search.kind, WireStartKind::Branch);
-        picker.found(
-            search.id,
-            Ok((
-                Some("origin/main".into()),
-                vec![WireStartPoint::Branch {
-                    name: "main".into(),
-                    local: true,
-                }],
-            )),
-        );
-        assert!(picker.rows().is_empty(), "only where it starts is wanted");
-        assert_eq!(picker.empty_text(), None);
-        assert_eq!(
-            picker.summary(),
-            StartSummary::NewBranch {
-                from: "origin/main".into(),
-                from_note: "Fetched from origin when the thread starts",
-                branch: None,
-                branch_note: "Named after the thread.",
-            }
-        );
+    fn ok(base: Option<&str>, points: Vec<WireStartPoint>) -> Result<StartPoints, String> {
+        Ok(StartPoints {
+            no_repository: false,
+            base: base.map(str::to_owned),
+            points,
+        })
+    }
+
+    fn labels(picker: &StartPicker, list: StartList) -> Vec<(String, &'static str, bool)> {
+        picker
+            .rows(list)
+            .into_iter()
+            .map(|row| (row.label, row.note, row.checked))
+            .collect()
     }
 
     #[test]
-    fn an_issue_is_picked_from_the_latest_search_and_names_the_branch() {
+    fn a_new_branch_starts_from_the_default_branch_until_another_is_picked() {
         let mut picker = StartPicker::default();
-        let first = picker.select_tab(StartTab::Issue);
+        assert_eq!(picker.label(StartList::Bases), "Default branch");
+        let search = picker.first_search().unwrap();
+        assert_eq!(search.kind, WireStartKind::Branch);
+        assert_eq!(picker.first_search(), None, "once");
+        picker.found(
+            search.id,
+            ok(
+                Some("origin/main"),
+                vec![branch("main", true), branch("release/2", false)],
+            ),
+        );
+        assert_eq!(picker.label(StartList::Bases), "origin/main");
+        assert_eq!(picker.worktree_start(), WireStartFrom::DefaultBranch);
+        assert_eq!(
+            labels(&picker, StartList::Bases),
+            [
+                ("origin/main".to_owned(), "default", true),
+                ("main".to_owned(), "local", false),
+                ("release/2".to_owned(), "origin", false),
+            ]
+        );
+        picker.pick(StartPick::Base("release/2".into()));
+        assert_eq!(picker.label(StartList::Bases), "release/2");
+        assert_eq!(
+            picker.worktree_start(),
+            WireStartFrom::BaseBranch {
+                name: "release/2".into()
+            }
+        );
+        // A search lists only what it found; the pick stays.
+        let typed = picker.set_query(StartList::Bases, "mai");
+        picker.found(typed, ok(None, vec![branch("main", true)]));
+        assert_eq!(
+            labels(&picker, StartList::Bases),
+            [("main".to_owned(), "local", false)]
+        );
+        assert_eq!(picker.label(StartList::Bases), "release/2");
+        picker.pick(StartPick::DefaultBase);
+        assert_eq!(picker.worktree_start(), WireStartFrom::DefaultBranch);
+    }
+
+    #[test]
+    fn an_issue_is_picked_from_the_latest_search_and_can_be_unpicked() {
+        let mut picker = StartPicker::default();
+        let first = picker.open(StartList::Issues);
         assert_eq!(
             (first.kind, first.query.as_str()),
             (WireStartKind::Issue, "")
         );
-        assert_eq!(picker.start(), None, "nothing picked yet");
-        assert_eq!(picker.empty_text().as_deref(), Some("Searching…"));
-        let typed = picker.set_query("csv");
+        assert!(picker.loading(StartList::Issues));
+        let typed = picker.set_query(StartList::Issues, "csv");
         // An answer to the empty search, overtaken by typing, is dropped.
-        picker.found(first.id, Ok((None, vec![issue(1, "Old")])));
-        assert!(picker.rows().is_empty());
-        let search = picker.search_for(typed).unwrap();
+        picker.found(first.id, ok(None, vec![issue(1, "Old")]));
+        assert!(picker.rows(StartList::Issues).is_empty());
+        assert!(picker.loading(StartList::Issues));
+        let search = picker.search_for(StartList::Issues, typed).unwrap();
         assert_eq!(search.query, "csv");
         picker.found(
             search.id,
-            Ok((None, vec![issue(12345, "CSV export breaks on emoji")])),
+            ok(None, vec![issue(12345, "CSV export breaks on emoji")]),
         );
-        picker.select(0);
+        assert!(!picker.loading(StartList::Issues));
+        let rows = picker.rows(StartList::Issues);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].number.as_deref(), Some("#12345"));
+        assert_eq!(picker.label(StartList::Issues), "Issue");
+
+        picker.pick(rows[0].pick.clone());
+        assert_eq!(picker.label(StartList::Issues), "#12345");
         assert_eq!(
-            picker.rows(),
-            [StartRow {
-                kind: WireStartKind::Issue,
-                number: Some("#12345".into()),
-                label: "CSV export breaks on emoji".into(),
-                meta: "GitHub".into(),
-                selected: true,
-                enabled: true,
-            }]
+            picker.tooltip(StartList::Issues),
+            "Issue #12345: CSV export breaks on emoji"
         );
         assert_eq!(
-            picker.start(),
-            Some(WireStartFrom::Issue {
-                base: None,
+            picker.worktree_start(),
+            WireStartFrom::Issue {
                 number: 12345,
                 title: "CSV export breaks on emoji".into(),
                 seed: true,
-            })
+                base: None,
+            }
         );
+        picker.pick(StartPick::Base("release/2".into()));
         assert!(matches!(
-            picker.summary(),
-            StartSummary::NewBranch { branch: Some(b), branch_note: "Named after the issue.", .. }
-                if b == "12345-branch"
+            picker.worktree_start(),
+            WireStartFrom::Issue { base: Some(base), .. } if base == "release/2"
         ));
-        picker.set_seed(false);
-        assert!(matches!(
-            picker.start(),
-            Some(WireStartFrom::Issue { seed: false, .. })
-        ));
-        assert_eq!(
-            picker.title().as_deref(),
-            Some("CSV export breaks on emoji")
-        );
+
+        // Opened again, it starts from an empty search and offers to
+        // unpick it.
+        picker.open(StartList::Issues);
+        let rows = picker.rows(StartList::Issues);
+        assert_eq!(rows[0].pick, StartPick::NoIssue);
+        assert!(rows[1].checked);
+        picker.pick(StartPick::NoIssue);
+        assert_eq!(picker.issue(), None);
+    }
+
+    #[test]
+    fn each_pickers_answer_is_its_own() {
+        let mut picker = StartPicker::default();
+        let bases = picker.first_search().unwrap();
+        let issues = picker.open(StartList::Issues);
+        assert_ne!(bases.id, issues.id);
+        picker.found(issues.id, ok(None, vec![issue(12345, "CSV")]));
+        picker.found(bases.id, ok(None, vec![branch("main", true)]));
+        assert_eq!(labels(&picker, StartList::Issues).len(), 1);
+        assert_eq!(labels(&picker, StartList::Bases).len(), 2);
+    }
+
+    /// An answer for a draft that was left is not taken for the next
+    /// one's: its project may be another.
+    #[test]
+    fn a_new_draft_takes_no_answer_meant_for_the_last() {
+        let mut picker = StartPicker::default();
+        let old = picker.first_search().unwrap();
+        picker.pick(StartPick::Base("release/2".into()));
+        picker.reset();
+        assert_eq!(picker.worktree_start(), WireStartFrom::DefaultBranch);
+        let new = picker.first_search().unwrap();
+        picker.found(old.id, ok(Some("origin/old"), Vec::new()));
+        assert_eq!(picker.label(StartList::Bases), "Default branch");
+        picker.found(new.id, ok(Some("origin/main"), Vec::new()));
+        assert_eq!(picker.label(StartList::Bases), "origin/main");
     }
 
     #[test]
     fn a_search_typed_over_is_not_sent() {
         let mut picker = StartPicker::default();
-        picker.select_tab(StartTab::Branch);
-        let first = picker.set_query("f");
-        let second = picker.set_query("fe");
-        assert_eq!(picker.search_for(first), None);
-        assert!(picker.search_for(second).is_some());
+        picker.open(StartList::Bases);
+        let first = picker.set_query(StartList::Bases, "f");
+        let second = picker.set_query(StartList::Bases, "fe");
+        assert_eq!(picker.search_for(StartList::Bases, first), None);
+        assert!(picker.search_for(StartList::Bases, second).is_some());
         assert_eq!(
-            picker.set_query("fe"),
+            picker.set_query(StartList::Bases, "fe"),
             second,
             "the same query is no new search"
         );
     }
 
     #[test]
-    fn a_pull_request_checks_out_its_head_and_one_from_a_fork_cannot_be_picked() {
-        let mut picker = StartPicker::default();
-        let search = picker.select_tab(StartTab::PullRequest);
-        picker.found(search.id, Ok((None, vec![pull(7, true), pull(131, false)])));
-        picker.select(0);
-        assert_eq!(picker.start(), None);
-        assert!(!picker.rows()[0].enabled);
-        assert_eq!(picker.rows()[0].meta, "From a fork");
-        picker.select(1);
-        assert_eq!(
-            picker.start(),
-            Some(WireStartFrom::PullRequest {
-                number: 131,
-                branch: "pr-131".into(),
-            })
-        );
-        assert!(
-            matches!(picker.summary(), StartSummary::CheckOut { branch, .. } if branch == "pr-131")
-        );
-        // Found again by a later search, it stays picked.
-        let again = picker.set_query("PR");
-        let again = picker.search_for(again).unwrap();
-        picker.found(again.id, Ok((None, vec![pull(131, false)])));
-        assert!(picker.rows()[0].selected);
-    }
-
-    #[test]
     fn what_could_not_be_found_says_why() {
         let mut picker = StartPicker::default();
-        let search = picker.select_tab(StartTab::Issue);
-        picker.found(
-            search.id,
-            Err("This project's origin is not on GitHub.".into()),
-        );
+        let search = picker.open(StartList::Issues);
+        let why = "This project's origin is not on GitHub.";
+        picker.found(search.id, Err(why.into()));
+        assert_eq!(picker.empty_text(StartList::Issues), why);
+        assert_eq!(picker.problem(StartList::Issues), Some(why));
+        let search = picker.open(StartList::Issues);
+        picker.found(search.id, ok(None, Vec::new()));
         assert_eq!(
-            picker.empty_text().as_deref(),
-            Some("This project's origin is not on GitHub.")
+            picker.empty_text(StartList::Issues),
+            "No open issue matches."
         );
-        let search = picker.select_tab(StartTab::Branch);
-        picker.found(search.id, Ok((None, Vec::new())));
-        assert_eq!(picker.empty_text().as_deref(), Some("No branch matches."));
+        assert_eq!(picker.problem(StartList::Issues), None);
     }
 }

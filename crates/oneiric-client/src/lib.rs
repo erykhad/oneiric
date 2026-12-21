@@ -90,6 +90,8 @@ pub enum Reply {
     /// What a `find_start_points` found, and where a new branch starts,
     /// if known. Nothing was committed.
     StartPoints {
+        /// The project's folder has no git repository to start from.
+        no_repository: bool,
         base: Option<String>,
         points: Vec<oneiric_protocol::start::WireStartPoint>,
     },
@@ -466,10 +468,12 @@ impl<K> Client<K> {
             ServerMessage::StartPoints {
                 request_id,
                 ref base,
+                no_repository,
                 ref points,
             } => (
                 request_id,
                 Reply::StartPoints {
+                    no_repository,
                     base: base.clone(),
                     points: points.clone(),
                 },

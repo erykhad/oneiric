@@ -26,6 +26,8 @@ pub(super) enum Pending {
     Stop,
     /// A thread's choice of auto-resume: nothing to put back.
     AutoResume,
+    /// A thread's choice of model: nothing to put back.
+    Model,
     /// A change to the selected thread's queue: nothing to put back.
     Queue,
     /// A git action from the git button: nothing to put back.

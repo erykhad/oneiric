@@ -447,12 +447,17 @@ pub enum ServerMessage {
     },
     /// What a `find_start_points` found, best match first. `base` is
     /// where a new branch starts (`origin/main`), when the project knows
-    /// `origin`'s default branch without asking it.
+    /// `origin`'s default branch without asking it. `no_repository` (left
+    /// out when false): the project's folder is in no git repository, or
+    /// git is not installed, so it has nothing to start from and no
+    /// worktree can be made of it.
     StartPoints {
         request_id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base: Option<String>,
         points: Vec<start::WireStartPoint>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_repository: bool,
     },
     /// The connection is about to close; the client should reconnect and resume.
     Error { message: String },
@@ -1481,6 +1486,7 @@ mod tests {
                     local: true,
                 },
             ],
+            no_repository: false,
         };
         let json = r#"{"type":"start_points","request_id":5,"base":"origin/main","points":[{"kind":"issue","number":418,"title":"CSV export breaks on emoji","branch":"418-csv-export-breaks-on-emoji"},{"kind":"branch","name":"main","local":true}]}"#;
         assert_eq!(serde_json::to_string(&found).unwrap(), json);

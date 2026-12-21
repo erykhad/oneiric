@@ -174,6 +174,22 @@ async fn github_repo(git: &Git, repo: &Path) -> Result<Repo, String> {
     Repo::from_remote_url(&url).ok_or_else(|| format!("This project's {ORIGIN} is not on GitHub."))
 }
 
+/// What a project can start from, as the reply says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Points {
+    base: Option<String>,
+    points: Vec<WireStartPoint>,
+    no_repository: bool,
+}
+
+impl Points {
+    const NO_REPOSITORY: Self = Self {
+        base: None,
+        points: Vec::new(),
+        no_repository: true,
+    };
+}
+
 /// Why there are no start points, as the reply says it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NoPoints {
@@ -183,16 +199,29 @@ pub(crate) enum NoPoints {
 
 /// What project folder `root` (`None`: there is no such project) can
 /// start from, of `kind`, matching `query`; with where a new branch
-/// starts, if known without asking `origin`.
+/// starts, if known without asking `origin`. Without a repository (or
+/// git) there is nothing to start from.
 pub(crate) async fn find(
     root: Option<ProjectRoot>,
     kind: WireStartKind,
     query: String,
     gh: Arc<dyn Gh>,
-) -> Result<(Option<String>, Vec<WireStartPoint>), NoPoints> {
+) -> Result<Points, NoPoints> {
     let root = root.ok_or_else(|| NoPoints::Rejected("There is no such project.".into()))?;
     let repo = PathBuf::from(root.as_str());
-    let git = Git::find().map_err(|err| NoPoints::Failed(err.to_string()))?;
+    let Ok(git) = Git::find() else {
+        return Ok(Points::NO_REPOSITORY);
+    };
+    let is_repository = {
+        let (git, repo) = (git.clone(), repo.clone());
+        tokio::task::spawn_blocking(move || git.is_repository(&repo))
+            .await
+            .map_err(|err| NoPoints::Failed(format!("asking git did not finish: {err}")))?
+            .map_err(|err| NoPoints::Failed(err.to_string()))?
+    };
+    if !is_repository {
+        return Ok(Points::NO_REPOSITORY);
+    }
     let base = {
         let (git, repo) = (git.clone(), repo.clone());
         tokio::task::spawn_blocking(move || git.origin_default(&repo))
@@ -243,19 +272,25 @@ pub(crate) async fn find(
                 .collect()
         }
     };
-    Ok((base, points))
+    Ok(Points {
+        base,
+        points,
+        no_repository: false,
+    })
 }
 
 /// The reply to request `request_id`.
-pub(crate) fn reply(
-    request_id: u64,
-    found: Result<(Option<String>, Vec<WireStartPoint>), NoPoints>,
-) -> ServerMessage {
+pub(crate) fn reply(request_id: u64, found: Result<Points, NoPoints>) -> ServerMessage {
     match found {
-        Ok((base, points)) => ServerMessage::StartPoints {
+        Ok(Points {
+            base,
+            points,
+            no_repository,
+        }) => ServerMessage::StartPoints {
             request_id,
             base,
             points,
+            no_repository,
         },
         Err(NoPoints::Rejected(reason)) => ServerMessage::Rejected { request_id, reason },
         Err(NoPoints::Failed(reason)) => ServerMessage::Failed { request_id, reason },

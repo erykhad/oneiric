@@ -33,7 +33,7 @@ use oneiric_protocol::git::{
 };
 use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{SettingStatus, Settings};
-use oneiric_protocol::start::{WireStartKind, WireStartPoint};
+use oneiric_protocol::start::WireStartKind;
 use oneiric_protocol::transcript::{
     TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
 };
@@ -42,6 +42,7 @@ use oneiric_protocol::{
     ProjectId, ServerMessage, ThreadId, WireCommand, WireMachine, WireProject, WireThread,
 };
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingWrite};
+use oneiric_ui::view_model::start_from::StartPoints;
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -92,7 +93,7 @@ pub enum Update {
     /// if known, and what was found; or why nothing was.
     StartPoints {
         search: u64,
-        found: Result<(Option<String>, Vec<WireStartPoint>), String>,
+        found: Result<StartPoints, String>,
     },
     /// The daemon's settings, as they now are.
     Settings {
@@ -283,9 +284,20 @@ impl Origin {
                     draft: Ok((subject, body)),
                 }
             }
-            (Origin::Search(search), Reply::StartPoints { base, points }) => Update::StartPoints {
+            (
+                Origin::Search(search),
+                Reply::StartPoints {
+                    no_repository,
+                    base,
+                    points,
+                },
+            ) => Update::StartPoints {
                 search,
-                found: Ok((base, points)),
+                found: Ok(StartPoints {
+                    no_repository,
+                    base,
+                    points,
+                }),
             },
             (origin, reply) => origin.outcome(outcome(reply)),
         }

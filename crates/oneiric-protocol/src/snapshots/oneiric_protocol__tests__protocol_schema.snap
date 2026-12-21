@@ -5571,13 +5571,16 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "What a `find_start_points` found, best match first. `base` is\nwhere a new branch starts (`origin/main`), when the project knows\n`origin`'s default branch without asking it.",
+        "description": "What a `find_start_points` found, best match first. `base` is\nwhere a new branch starts (`origin/main`), when the project knows\n`origin`'s default branch without asking it. `no_repository` (left\nout when false): the project's folder is in no git repository, or\ngit is not installed, so it has nothing to start from and no\nworktree can be made of it.",
         "properties": {
           "base": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "no_repository": {
+            "type": "boolean"
           },
           "points": {
             "items": {

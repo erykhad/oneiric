@@ -214,6 +214,7 @@ async fn a_thread_starts_from_an_issue_on_origins_latest_default_branch() {
     assert_eq!(
         find(&mut client, WireStartKind::Issue, "csv").await,
         Reply::StartPoints {
+            no_repository: false,
             base: Some("origin/main".into()),
             points: vec![WireStartPoint::Issue {
                 number: 418,
@@ -352,6 +353,7 @@ async fn a_thread_starts_from_a_pull_requests_head_and_leaves_it_when_deleted() 
     assert_eq!(
         find(&mut client, WireStartKind::PullRequest, "").await,
         Reply::StartPoints {
+            no_repository: false,
             base: Some("origin/main".into()),
             points: vec![WireStartPoint::PullRequest {
                 number: 131,
@@ -434,4 +436,24 @@ async fn branches_are_listed_and_an_unknown_project_is_refused() {
         reply(&mut client).await,
         Reply::Rejected("There is no such project.".into())
     );
+}
+
+/// A project whose folder has no git says so, for the client to offer no
+/// worktree and no issue.
+#[tokio::test]
+async fn a_project_with_no_git_has_nothing_to_start_from() {
+    let folder = tempfile::tempdir().unwrap();
+    let daemon = TestDaemon::start_with_github(github()).await;
+    let mut client = connect(&daemon).await;
+    project(&mut client, folder.path()).await;
+    for kind in [WireStartKind::Branch, WireStartKind::Issue] {
+        assert_eq!(
+            find(&mut client, kind, "").await,
+            Reply::StartPoints {
+                no_repository: true,
+                base: None,
+                points: Vec::new(),
+            }
+        );
+    }
 }

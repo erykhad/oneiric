@@ -105,11 +105,16 @@
   removes it, uncommitted changes included, and the branch if the thread
   made it; archiving keeps it.
 - **Start point**: what a thread's worktree starts from (ADR 0022): the
-  current commit, the default branch's latest (fetched from `origin`), an
-  existing branch, an open pull request's head, or an issue.
+  current commit, the latest of the default branch or another base branch
+  (fetched from `origin`), an existing branch, an open pull request's
+  head, or an issue.
+- **Base branch**: the branch a worktree's new branch starts from; the
+  thread never works on it.
 - **Seed (thread's)**: what goes before the first message the user sends
-  a thread: the issue its worktree started from, read through `gh`
-  (ADR 0022).
+  a thread: the issue it started from, read through `gh` (ADR 0022).
+- **Model (thread's)**: the model a thread's provider runs, picked in its
+  composer by the name the provider lists it under; a thread with none of
+  its own follows the user's setting. It changes with the next turn.
 - **Git status (thread's)**: what git says of a thread's working folder
   now: its branch, how far it is from its upstream, and each file that
   differs from the last commit (modified, added, deleted, renamed,

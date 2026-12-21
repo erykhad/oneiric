@@ -17,6 +17,7 @@ use gpui::{
 };
 use gpui_component::Root;
 use oneiric_protocol::git::WireChangesSource;
+use oneiric_protocol::start::WireStartKind;
 use oneiric_protocol::{ThreadId, WireCommand};
 
 use crate::elements::frame_root;
@@ -29,6 +30,7 @@ use crate::views::{WorkspaceEvent, WorkspaceView};
 pub struct Recorder {
     sent: Rc<RefCell<Vec<(SubmissionId, WireCommand)>>>,
     reads: Rc<RefCell<Vec<(ThreadId, WireChangesSource)>>>,
+    searches: Rc<RefCell<Vec<(u64, WireStartKind, String)>>>,
 }
 
 impl Recorder {
@@ -42,8 +44,23 @@ impl Recorder {
             WorkspaceEvent::ReadChanges {
                 thread_id, source, ..
             } => self.reads.borrow_mut().push((*thread_id, source.clone())),
+            WorkspaceEvent::FindStartPoints {
+                search,
+                kind,
+                query,
+                ..
+            } => self
+                .searches
+                .borrow_mut()
+                .push((*search, *kind, query.clone())),
             _ => {}
         }
+    }
+
+    /// What a draft's pickers asked to find: each search's id, kind and
+    /// query.
+    pub fn searches(&self) -> Vec<(u64, WireStartKind, String)> {
+        self.searches.borrow().clone()
     }
 
     /// The sources whose changes were asked for, and for which thread.

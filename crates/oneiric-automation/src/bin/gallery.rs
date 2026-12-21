@@ -7,7 +7,8 @@
 //!             thread-running, thread-needs-approval,
 //!             project-renaming, thread-renaming, sidebar-archived,
 //!             delete-project, delete-thread,
-//!             composer-in-project,
+//!             composer-in-project, draft-checkout, draft-worktree, draft-issues,
+//!             draft-bases, draft-no-git, thread-seeded,
 //!             composer-typed, composer-rejected, composer-not-sent,
 //!             settings, settings-modified, settings-overridden, settings-problems,
 //!             settings-disconnected, settings-search, settings-appearance,
@@ -63,6 +64,7 @@ use gpui::{
 };
 use gpui_component::Root;
 use oneiric_protocol::settings::{LogLevel, SettingOverride};
+use oneiric_protocol::start::{WireIssueRef, WireStartKind, WireStartPoint};
 use oneiric_protocol::usage::WireUsageStatus;
 use oneiric_protocol::{
     ProjectId, ThreadId, WireProject, WireSetupFailure, WireSetupStep, WireSetupStepKind,
@@ -72,10 +74,11 @@ use oneiric_ui::clock::unix_now_ms;
 use oneiric_ui::view_model::settings::{
     ClientPreferences, SETTINGS_CHANGED, SectionId, SettingsChange, SettingsModel,
 };
+use oneiric_ui::view_model::start_from::{StartList, StartPick, StartPoints};
 use oneiric_ui::view_model::usage;
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, Group, Target, WorkspaceModel};
-use oneiric_ui::views::WorkspaceView;
 use oneiric_ui::views::settings::{SETTINGS_WINDOW, SettingsView};
+use oneiric_ui::views::{WorkspaceEvent, WorkspaceView};
 use std::path::PathBuf;
 
 const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without-threads, workspace-long, workspace-collapsed, \
@@ -184,6 +187,9 @@ enum Component {
     Deleting(Box<WorkspaceModel>, Target),
     /// The workspace over a model, with the command palette open.
     Palette(Box<WorkspaceModel>),
+    /// The workspace over a draft, what it searches for found at once,
+    /// with one of its pickers' lists open, if any.
+    Draft(Box<WorkspaceModel>, Option<StartList>),
     /// The workspace over a model, its conversation scrolled to the top.
     ScrolledUp(Box<WorkspaceModel>),
     /// The settings window over a model, with text in its search box, on
@@ -256,6 +262,9 @@ fn component(name: &str) -> Option<Component> {
         )),
         "conversation-jump" => WorkspaceModel::fixture_conversation("conversation-history")
             .map(|model| Component::ScrolledUp(Box::new(model))),
+        "draft-checkout" | "draft-worktree" | "draft-issues" | "draft-bases" | "draft-no-git" => {
+            draft(name).map(|(model, list)| Component::Draft(Box::new(model), list))
+        }
         "command-palette" => Some(Component::Palette(Box::new(
             WorkspaceModel::fixture_with_projects(),
         ))),
@@ -320,36 +329,21 @@ fn settings_fixture(component: &str) -> Option<SettingsModel> {
 /// its setup as the daemon would have checked it.
 fn providers_fixture(component: &str) -> Option<SettingsModel> {
     use oneiric_protocol::providers::{
-        WireFoundBy, WireMissing, WireModel, WireProgram, WireProviderStatus, WireSignIn,
-        WireVersion,
+        WireFoundBy, WireMissing, WireProgram, WireProviderStatus, WireSignIn, WireVersion,
     };
     use oneiric_protocol::settings::{ClaudePermissionMode, ClaudeSettings};
     use oneiric_protocol::usage::WireProvider;
 
-    // The models 2.1.352 lists, when it was asked.
     let status = |program, sign_in| {
         let asked =
             matches!(program, WireProgram::Found { .. }) && !matches!(sign_in, WireSignIn::Unknown);
-        let models = [
-            ("default", "Default (recommended)"),
-            ("opus", "Opus"),
-            ("fable", "Fable"),
-            ("sonnet", "Sonnet"),
-            ("haiku", "Haiku"),
-        ]
-        .map(|(value, label)| WireModel {
-            value: value.into(),
-            label: label.into(),
-            description: None,
-            default: value == "default",
-        });
         WireProviderStatus {
             provider: WireProvider::Claude,
             checking: false,
             checked_at_ms: Some(1),
             program,
             sign_in,
-            models: if asked { models.into() } else { Vec::new() },
+            models: if asked { claude_models() } else { Vec::new() },
         }
     };
     let found = |path: &str, found_by, version| WireProgram::Found {
@@ -535,62 +529,111 @@ fn setup_steps(
     }
 }
 
-/// A draft in its own worktree with the start picker on board 1's tabs:
-/// a new branch, an issue picked, or a pull request picked.
-fn start_from(component: &str) -> WorkspaceModel {
-    use oneiric_protocol::start::WireStartPoint;
-    use oneiric_ui::view_model::start_from::StartTab;
-    let mut model = WorkspaceModel::fixture_with_projects();
-    model.start_draft(Group::Project(ProjectId::new(1)));
-    model.set_draft_worktree(true);
-    if let Some((_, first)) = model.first_start_search() {
-        model.start_points(first.id, Ok((Some("origin/main".into()), Vec::new())));
-    }
-    let (tab, points) = match component {
-        "start-from-issue" => (
-            StartTab::Issue,
-            vec![
-                WireStartPoint::Issue {
-                    number: 418,
-                    title: "CSV export breaks on emoji".into(),
-                    branch: "418-csv-export-breaks-on-emoji".into(),
-                },
-                WireStartPoint::Issue {
-                    number: 421,
-                    title: "Retry failed exports with backoff".into(),
-                    branch: "421-retry-failed-exports-with".into(),
-                },
-                WireStartPoint::Issue {
-                    number: 140,
-                    title: "Docs: rate limits for /api/export".into(),
-                    branch: "140-docs-rate-limits-for-api-export".into(),
-                },
-            ],
-        ),
-        "start-from-pull-request" => (
-            StartTab::PullRequest,
-            vec![
-                WireStartPoint::PullRequest {
-                    number: 131,
-                    title: "Rate-limit /api/export".into(),
-                    branch: "eng-412-rate-limit".into(),
-                    from_fork: false,
-                },
-                WireStartPoint::PullRequest {
-                    number: 128,
-                    title: "Fix CSV encoding".into(),
-                    branch: "patch-1".into(),
-                    from_fork: true,
-                },
-            ],
-        ),
-        _ => return model,
+/// A draft in a project with the composer's pickers (ADR 0022): in the
+/// current checkout, in a new worktree with an issue picked, with the
+/// issue or base branch list open (returned), or in a project with no git,
+/// which has none of them.
+fn draft(component: &str) -> Option<(WorkspaceModel, Option<StartList>)> {
+    let open = match component {
+        "draft-issues" => Some(StartList::Issues),
+        "draft-bases" => Some(StartList::Bases),
+        "draft-checkout" | "draft-worktree" | "draft-no-git" => None,
+        _ => return None,
     };
-    if let Some((_, search)) = model.select_start_tab(tab) {
-        model.start_points(search.id, Ok((None, points)));
+    let mut model = WorkspaceModel::fixture_with_projects();
+    model.set_providers(&[claude_with_models()]);
+    model.set_model_setting(Some("opus".into()));
+    model.start_draft(Group::Project(ProjectId::new(1)));
+    model.set_draft_worktree(component != "draft-checkout");
+    if component == "draft-no-git"
+        && let Some((_, first)) = model.first_start_search()
+    {
+        let none = StartPoints {
+            no_repository: true,
+            ..StartPoints::default()
+        };
+        model.start_points(first.id, Ok(none));
     }
-    model.select_start(0);
-    model
+    if matches!(component, "draft-worktree" | "draft-issues") {
+        model.pick_start(StartPick::Issue(WireIssueRef {
+            number: 418,
+            title: "CSV export breaks on emoji".into(),
+        }));
+    }
+    Some((model, open))
+}
+
+/// What the daemon would find in a draft's project.
+fn start_points(kind: WireStartKind) -> StartPoints {
+    let points = match kind {
+        WireStartKind::Branch => [
+            ("main", true),
+            ("release/2.4", true),
+            ("eng-412-rate-limit", false),
+        ]
+        .map(|(name, local)| WireStartPoint::Branch {
+            name: name.into(),
+            local,
+        })
+        .into(),
+        WireStartKind::Issue => [
+            (418, "CSV export breaks on emoji"),
+            (421, "Retry failed exports with backoff"),
+            (
+                140,
+                "Docs: rate limits for /api/export, and what a client sees past them",
+            ),
+        ]
+        .map(|(number, title)| WireStartPoint::Issue {
+            number,
+            title: title.into(),
+            branch: String::new(),
+        })
+        .into(),
+        WireStartKind::PullRequest => Vec::new(),
+    };
+    StartPoints {
+        no_repository: false,
+        base: Some("origin/main".into()),
+        points,
+    }
+}
+
+/// Claude as the daemon reports it, with the models 2.1.352 lists.
+fn claude_with_models() -> oneiric_protocol::providers::WireProviderStatus {
+    use oneiric_protocol::providers::{WireFoundBy, WireProgram, WireSignIn, WireVersion};
+    oneiric_protocol::providers::WireProviderStatus {
+        provider: oneiric_protocol::usage::WireProvider::Claude,
+        checking: false,
+        checked_at_ms: Some(1),
+        program: WireProgram::Found {
+            path: "claude".into(),
+            found_by: WireFoundBy::InstallFolder,
+            version: WireVersion::Tested {
+                version: "2.1.352".into(),
+            },
+        },
+        sign_in: WireSignIn::Unknown,
+        models: claude_models(),
+    }
+}
+
+/// The models 2.1.352 lists, when it was asked.
+fn claude_models() -> Vec<oneiric_protocol::providers::WireModel> {
+    [
+        ("default", "Default (recommended)"),
+        ("opus", "Opus"),
+        ("fable", "Fable"),
+        ("sonnet", "Sonnet"),
+        ("haiku", "Haiku"),
+    ]
+    .map(|(value, label)| oneiric_protocol::providers::WireModel {
+        value: value.into(),
+        label: label.into(),
+        description: None,
+        default: value == "default",
+    })
+    .into()
 }
 
 fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
@@ -774,11 +817,9 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
             model.set_draft_worktree(true);
             Some((model, "Port the sidebar's project groups"))
         }
-        "start-from-new-branch" | "start-from-issue" | "start-from-pull-request" => {
-            Some((start_from(component), ""))
-        }
         "thread-seeded" => {
             let mut model = WorkspaceModel::fixture_with_projects();
+            model.set_providers(&[claude_with_models()]);
             model.upsert_thread(&WireThread {
                 model: None,
                 thread_id: ThreadId::new(40),
@@ -865,6 +906,7 @@ fn main() {
                 | Component::Renaming(..)
                 | Component::Deleting(..)
                 | Component::Palette(..)
+                | Component::Draft(..)
                 | Component::ScrolledUp(..) => size(px(1200.0), px(720.0)),
                 // Tall enough for its settings and both lists.
                 Component::Settings(_, _, Some(SectionId::SourceControl)) => {
@@ -886,9 +928,12 @@ fn main() {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    // A dialog slides in: capture it once it is still.
-                    let settle =
-                        matches!(component, Component::Deleting(..) | Component::Palette(..));
+                    // A dialog slides in, and a list opens once the window
+                    // is drawn: capture it once it is still.
+                    let settle = matches!(
+                        component,
+                        Component::Deleting(..) | Component::Palette(..) | Component::Draft(..)
+                    );
                     if let Some(path) = out {
                         if settle {
                             window
@@ -945,6 +990,31 @@ fn main() {
                                 asking.update(cx, |view, cx| {
                                     view.confirm_delete(target, window, cx);
                                 });
+                            });
+                            cx.new(|cx| Root::new(view, window, cx))
+                        }
+                        Component::Draft(model, list) => {
+                            let view = cx.new(|cx| {
+                                let view = WorkspaceView::new(*model, window, cx);
+                                // What it asks to find is found at once.
+                                cx.subscribe_self(|view: &mut WorkspaceView, event, cx| {
+                                    if let WorkspaceEvent::FindStartPoints {
+                                        search, kind, ..
+                                    } = event
+                                    {
+                                        view.start_points(*search, Ok(start_points(*kind)), cx);
+                                    }
+                                })
+                                .detach();
+                                view
+                            });
+                            let opening = view.clone();
+                            window.defer(cx, move |window, cx| {
+                                if let Some(list) = list {
+                                    opening.update(cx, |view, cx| {
+                                        view.open_start_list(list, window, cx);
+                                    });
+                                }
                             });
                             cx.new(|cx| Root::new(view, window, cx))
                         }

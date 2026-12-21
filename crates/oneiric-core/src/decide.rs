@@ -6220,7 +6220,7 @@ mod tests {
             repo: ProjectRoot::from_stored(abs("work/app")),
             issue: issue(),
         };
-        assert_eq!(decision.effects, [read.clone()]);
+        assert_eq!(decision.effects, std::slice::from_ref(&read));
         assert_eq!(
             read.interrupted(),
             seed_first_message("Issue #418: CSV export breaks on emoji"),

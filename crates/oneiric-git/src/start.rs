@@ -34,6 +34,16 @@ pub struct BranchRef {
 }
 
 impl Git {
+    /// Whether the folder `dir` is in a git repository; an error if git
+    /// could not say (the folder is gone, or git refuses its owner).
+    pub fn is_repository(&self, dir: &Path) -> Result<bool, GitError> {
+        match self.run(dir, ["rev-parse", "--git-dir"]) {
+            Ok(_) => Ok(true),
+            Err(GitError::Failed(message)) if message.contains("not a git repository") => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Whether the repository at `repo` has a remote named [`ORIGIN`].
     pub fn has_origin(&self, repo: &Path) -> Result<bool, GitError> {
         self.has_remote(repo, ORIGIN)
@@ -429,6 +439,17 @@ mod tests {
             git.base_start(&work, "nope").unwrap_err().to_string(),
             "There is no branch nope here or on origin."
         );
+    }
+
+    #[test]
+    fn a_folder_with_no_git_is_no_repository() {
+        let Repos {
+            git, work, _dir, ..
+        } = repos();
+        assert!(git.is_repository(&work).unwrap());
+        let plain = tempfile::tempdir().unwrap();
+        assert!(!git.is_repository(plain.path()).unwrap());
+        assert!(git.is_repository(&plain.path().join("gone")).is_err());
     }
 
     #[test]
