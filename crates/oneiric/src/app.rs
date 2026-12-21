@@ -14,6 +14,7 @@ use gpui::{
 use gpui_component::Root;
 use oneiric_ui::elements::frame_root;
 use oneiric_ui::theme;
+use oneiric_ui::view_model::pull_request_panel::PullRequestRequest;
 use oneiric_ui::view_model::settings::{SettingsChange, SettingsModel};
 use oneiric_ui::view_model::{CommandOutcome, ConnectionStatus, ThemeId, WorkspaceModel};
 use oneiric_ui::views::settings::{
@@ -406,6 +407,13 @@ impl AppView {
             Update::PullRequests { thread_id, list } => self
                 .workspace
                 .update(cx, |view, cx| view.pull_requests(thread_id, list, cx)),
+            Update::PullRequestActed {
+                thread_id,
+                number,
+                outcome,
+            } => self.workspace.update(cx, |view, cx| {
+                view.pull_request_acted(thread_id, number, outcome, cx);
+            }),
             Update::PullRequest {
                 thread_id,
                 number,
@@ -465,6 +473,22 @@ impl AppView {
                 self.commands.draft_commit_message(*thread_id);
             }
             WorkspaceEvent::RefreshPullRequests => self.commands.refresh_pull_requests(),
+            WorkspaceEvent::ActOnPullRequest(PullRequestRequest {
+                thread_id,
+                number,
+                action,
+            }) => {
+                let (thread_id, number) = (*thread_id, *number);
+                if let Err(reason) =
+                    self.commands
+                        .act_on_pull_request(thread_id, number, action.clone())
+                {
+                    workspace.update(cx, |view, cx| {
+                        let outcome = CommandOutcome::NotSent(reason);
+                        view.pull_request_acted(thread_id, number, outcome, cx);
+                    });
+                }
+            }
             WorkspaceEvent::ReadTranscript { thread_id, before } => {
                 self.commands.read_transcript(*thread_id, *before);
             }

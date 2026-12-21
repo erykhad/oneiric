@@ -52,8 +52,8 @@
 //!   the window and a "More" menu. Or the subagents (`subagents`): the
 //!   selected thread's subagents and background commands, a subagent
 //!   opening to its conversation. Or the pull requests (`pull_requests`):
-//!   the selected thread's, its stack as a tree, one opening to its
-//!   overview as on GitHub.
+//!   the selected thread's by state, one opening to its overview as on
+//!   GitHub, with a comment box and the merge button at its foot.
 //! - Status bar: while the sidebar is collapsed, the button that brings it
 //!   back; the problem the notice names, in its tone; and at its end a
 //!   button per panel, the subagents' (with how many run), the pull
@@ -70,6 +70,7 @@ pub mod settings;
 use crate::view_model::auto_resume::{
     self, AUTO_RESUME_HEADING, AUTO_RESUME_LABEL, AutoResumeChoice, AutoResumeOption,
 };
+use crate::view_model::pull_request_panel::{OverviewItem, PullRequestRequest, PullRequestTab};
 mod setup;
 mod subagents;
 use gpui::{
@@ -164,6 +165,9 @@ pub enum WorkspaceEvent {
     /// Read the pull requests again now: every thread's, and the Pull
     /// requests panel's own.
     RefreshPullRequests,
+    /// Comment on, merge or close a pull request of a thread's; what
+    /// became of it arrives through [`WorkspaceView::pull_request_acted`].
+    ActOnPullRequest(PullRequestRequest),
 }
 
 actions!(
@@ -531,10 +535,13 @@ pub struct WorkspaceView {
     /// The subagent those rows are of.
     subagent_shown: Option<(ThreadId, String)>,
     /// The open pull request's overview, a list whose blocks differ in
-    /// height; its blocks as last drawn; and which pull request they are.
+    /// height; its blocks as last drawn; and which pull request they are,
+    /// in which of its tabs.
     pull_request_list: ListState,
-    pull_request_rows: Vec<crate::view_model::pull_request_panel::OverviewItem>,
-    pull_request_shown: Option<u64>,
+    pull_request_rows: Vec<OverviewItem>,
+    pull_request_shown: Option<(u64, PullRequestTab)>,
+    /// The comment box under it.
+    pull_request_comment: pull_requests::CommentBox,
 }
 
 /// The title bar's open menu ([`MenuBar::open`]): the popup that shows its
@@ -639,6 +646,7 @@ impl WorkspaceView {
             pull_request_list: ListState::new(0, ListAlignment::Top, px(400.)),
             pull_request_rows: Vec::new(),
             pull_request_shown: None,
+            pull_request_comment: pull_requests::CommentBox::new(window, cx),
             _ticks: cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(AGE_TICK).await;
@@ -767,6 +775,27 @@ impl WorkspaceView {
             .pull_request_panel_mut()
             .set_view(thread_id, number, view);
         cx.notify();
+    }
+
+    /// What became of what was asked of pull request `number` of a
+    /// thread's ([`WorkspaceEvent::ActOnPullRequest`]).
+    pub fn pull_request_acted(
+        &mut self,
+        thread_id: ThreadId,
+        number: u64,
+        outcome: CommandOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .pull_request_panel_mut()
+            .acted((thread_id, number), outcome);
+        cx.notify();
+    }
+
+    /// What the open pull request's comment box holds, for tests and
+    /// automation.
+    pub fn pull_request_comment_text(&self, cx: &App) -> String {
+        self.pull_request_comment.text(cx)
     }
 
     /// The followed thread's tasks came.
@@ -1909,7 +1938,7 @@ impl WorkspaceView {
     fn render_right(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Pane {
         match self.model.right_panel() {
             RightPanel::Subagents => return self.render_subagents(cx),
-            RightPanel::PullRequests => return self.render_pull_requests(cx),
+            RightPanel::PullRequests => return self.render_pull_requests(window, cx),
             RightPanel::Review => {}
         }
         let open = self.model.right_tab();
@@ -1931,6 +1960,21 @@ impl WorkspaceView {
                     RightTab::History => tabs,
                 }
             });
+        let (full_screen, more) = self.panel_buttons(cx);
+        let body = match open {
+            _ if self.model.selected_thread().is_none() => {
+                EmptyState::new(open.placeholder()).into_any_element()
+            }
+            RightTab::Changes => self.render_changes(window, cx),
+            RightTab::History => self.render_commits(cx),
+        };
+        Pane::new().body(tabs.end(full_screen).end(more)).body(body)
+    }
+
+    /// What every panel of the right pane ends its header with: the button
+    /// that lets the pane fill the window (or gives the rest back) and the
+    /// "More" menu.
+    fn panel_buttons(&self, cx: &mut Context<Self>) -> (IconButton, AnyElement) {
         let full_screen = self.model.full_screen_toggle();
         let full_screen_icon = match full_screen {
             FullScreenToggle::Enter => MAXIMIZE_ICON,
@@ -1958,14 +2002,7 @@ impl WorkspaceView {
                 }),
             )
         });
-        let body = match open {
-            _ if self.model.selected_thread().is_none() => {
-                EmptyState::new(open.placeholder()).into_any_element()
-            }
-            RightTab::Changes => self.render_changes(window, cx),
-            RightTab::History => self.render_commits(cx),
-        };
-        Pane::new().body(tabs.end(toggle).end(more)).body(body)
+        (toggle, more.into_any_element())
     }
 
     fn toggle_right_panel_full_screen(&mut self, cx: &mut Context<Self>) {

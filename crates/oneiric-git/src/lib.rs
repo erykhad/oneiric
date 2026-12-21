@@ -29,7 +29,7 @@ mod status;
 
 pub use actions::{Commit, Pushed};
 pub use commits::{Author, BranchCommit, BranchCommits, MAX_HISTORY};
-pub use push_target::PushTarget;
+pub use push_target::{PushTarget, WorktreeTargets};
 pub use snapshots::{FileChanges, MAX_BRANCHES, MAX_COMMITS, Sources, TurnPoint, turn_ref};
 pub use status::{
     ChangeKind, ChangedFile, LineCounts, MAX_FILES, RepoStatus, Staging, Status, Upstream,

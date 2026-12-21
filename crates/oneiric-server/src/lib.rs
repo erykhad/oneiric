@@ -27,10 +27,11 @@
 //! whether the user's `gh` is installed and signed in and every thread's
 //! pull request, at once and after every change ([`github`]: one query
 //! for every thread, every minute while anyone watches, and when a client
-//! asks; ADR 0020). One that follows a thread's pull requests gets them,
-//! with the stack they sit in, and the one it opens in full, read for it
-//! alone ([`pull_requests`]: at once, every minute while it follows them,
-//! and when it refreshes; ADR 0022). The connection only translates
+//! asks; ADR 0020). One that follows a thread's pull requests gets
+//! those of the branches it works on, and the one it opens in full, read
+//! for it alone ([`pull_requests`]: at once, every minute while it follows
+//! them, and when it refreshes), and can comment on one, merge it or close
+//! it (ADR 0022). The connection only translates
 //! frames; [`wire`] maps
 //! domain types to wire types.
 //!
@@ -308,6 +309,10 @@ struct Connection {
     /// What the follower reads, to send on.
     pull_requests_read: mpsc::UnboundedSender<ServerMessage>,
     pull_requests_reads: mpsc::UnboundedReceiver<ServerMessage>,
+    /// Replies to what the client did to pull requests, each from a task
+    /// of its own that outlives the connection.
+    pull_request_done: mpsc::UnboundedSender<ServerMessage>,
+    pull_request_dones: mpsc::UnboundedReceiver<ServerMessage>,
     streaming_feed: StreamingFeed,
     /// The thread whose transcript the client follows, if any.
     transcript: Option<Following>,
@@ -380,6 +385,7 @@ struct FollowingSubagent {
 impl Connection {
     fn new(socket: WebSocket, shared: Shared) -> Self {
         let (pull_requests_read, pull_requests_reads) = mpsc::unbounded_channel();
+        let (pull_request_done, pull_request_dones) = mpsc::unbounded_channel();
         Self {
             socket,
             engine: shared.engine,
@@ -396,6 +402,8 @@ impl Connection {
             pull_requests: None,
             pull_requests_read,
             pull_requests_reads,
+            pull_request_done,
+            pull_request_dones,
             streaming_feed: shared.streaming,
             transcript: None,
             subagent: None,
@@ -490,6 +498,11 @@ impl Connection {
                 }
                 Some(read) = self.git.finished.recv() => {
                     self.git_status_read(read).await?;
+                }
+                Some(reply) = self.pull_request_dones.recv() => {
+                    self.send(&reply).await?;
+                    // Done or refused, the client sees how it now stands.
+                    self.refresh_pull_requests();
                 }
                 Some(read) = self.pull_requests_reads.recv() => {
                     if self
@@ -616,10 +629,36 @@ impl Connection {
                 self.send_github().await
             }
             Ok(ClientMessage::RefreshPullRequests) => {
-                self.github_feed.refresh();
-                if let Some(following) = &self.pull_requests {
-                    following.refresh();
-                }
+                self.refresh_pull_requests();
+                Ok(())
+            }
+            Ok(ClientMessage::ActOnPullRequest {
+                request_id,
+                thread_id,
+                number,
+                action,
+            }) => {
+                let acting = pull_requests::act(
+                    self.github_feed.clone(),
+                    self.engine.clone(),
+                    request_id,
+                    wire::thread_from_wire(thread_id),
+                    number,
+                    action,
+                );
+                let done = self.pull_request_done.clone();
+                // Not tied to the connection: a merge GitHub is making is
+                // not cut off because the window closed.
+                tokio::spawn(async move {
+                    let reply = tokio::spawn(acting).await.unwrap_or_else(|err| {
+                        tracing::error!(%err, "acting on a pull request did not finish");
+                        ServerMessage::Failed {
+                            request_id,
+                            reason: "it did not finish".into(),
+                        }
+                    });
+                    let _ = done.send(reply);
+                });
                 Ok(())
             }
             Ok(ClientMessage::WatchPullRequests { thread_id, number }) => {
@@ -739,6 +778,15 @@ impl Connection {
                 })
                 .await
             }
+        }
+    }
+
+    /// Read every thread's pull request again now, and what the client
+    /// follows of the Pull requests panel.
+    fn refresh_pull_requests(&self) {
+        self.github_feed.refresh();
+        if let Some(following) = &self.pull_requests {
+            following.refresh();
         }
     }
 

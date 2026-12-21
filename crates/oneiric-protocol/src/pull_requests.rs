@@ -1,6 +1,7 @@
 //! The Pull requests panel (ADR 0022): the pull requests of the thread a
-//! client shows (its branch's own, and the stack its open one sits in),
-//! and the one pull request it opens, as GitHub's own page shows it.
+//! client shows, opened from the branches it works on, the one pull
+//! request it opens, as GitHub's own page shows it, and what the client
+//! does to it ([`WirePullRequestAction`]).
 //!
 //! The daemon reads them through the user's `gh` for one connection only
 //! while it follows them (`watch_pull_requests`): at once, then every
@@ -11,54 +12,43 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::ThreadId;
+use crate::git::WireChangedFile;
 use crate::github::{WireChecks, WirePullRequestState, WireReviewDecision};
 
-/// A thread's pull requests, as the panel lists them.
+/// A thread's pull requests, as the panel lists them: those opened from
+/// the branches it works on. For a thread with its own worktree these are
+/// all the branches checked out there so far; for one in its project's
+/// folder, which other threads share, the branch checked out now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WirePullRequestList {
-    /// Where the thread's branch is pushed on GitHub; left out when it is
-    /// not (no project, no git, no upstream on github.com, a detached
-    /// head), and then the lists are empty.
+    /// The GitHub repository its branches are pushed to; left out when
+    /// they are not (no project, no git, no remote on github.com, a
+    /// detached head), and then the list is empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<WireGithubBranch>,
-    /// The branch's open pull request with those under it (each merging
-    /// into the branch of the one before, down to the default branch) and
-    /// those built on it, as a tree in depth-first order: a pull request's
-    /// children follow it, one `depth` deeper. Empty when the branch has
-    /// no open pull request.
-    pub stack: Vec<WireStackedPullRequest>,
-    /// The branch's other pull requests, merged or closed, newest first.
-    pub earlier: Vec<WirePullRequestSummary>,
+    pub repository: Option<WireGithubRepository>,
+    /// Newest first, open, merged and closed alike.
+    pub pull_requests: Vec<WireListedPullRequest>,
     /// When they were last read, in milliseconds since the Unix epoch;
     /// `null` before they have been.
     pub read_at_ms: Option<u64>,
-    /// The last read failed, and why, for people; the lists are as read at
+    /// The last read failed, and why, for people; the list is as read at
     /// `read_at_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
 }
 
-/// A branch on GitHub.
+/// A repository on GitHub.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct WireGithubBranch {
+pub struct WireGithubRepository {
     pub owner: String,
     pub name: String,
-    pub branch: String,
 }
 
-/// A pull request in a stack.
+/// A pull request of the thread's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct WireStackedPullRequest {
-    /// 0 for one merging into the repository's default branch (or the
-    /// lowest one found), one more for each pull request under it.
-    pub depth: u32,
-    /// It is the thread's own branch's.
-    pub own: bool,
-    /// The thread whose branch it is, if another thread the daemon knows
-    /// has it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread_id: Option<ThreadId>,
+pub struct WireListedPullRequest {
+    /// Its branch is the one checked out where the thread works.
+    pub checked_out: bool,
     pub pull_request: WirePullRequestSummary,
 }
 
@@ -119,12 +109,25 @@ pub struct WirePullRequestOverview {
     pub deletions: u64,
     pub changed_files: u64,
     pub commits: u64,
+    /// How many comments it has, its reviews' included, as GitHub counts
+    /// them.
+    pub comments: u64,
     pub base_branch: String,
     pub head_branch: String,
+    /// The stack it sits in, while it is open and not alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<WirePullRequestStack>,
     /// Whether it merges into its base cleanly; left out while GitHub
     /// works it out, and once it is merged or closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mergeable: Option<bool>,
+    /// How it may be merged; left out once it is merged or closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merging: Option<WireMerging>,
+    /// How many of its review threads are not resolved, and the logins
+    /// that started them, each once.
+    pub unresolved_threads: u32,
+    pub unresolved_from: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<WireReviewDecision>,
     /// Who reviewed it (each one's latest verdict), then who is asked to.
@@ -141,10 +144,138 @@ pub struct WirePullRequestOverview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks: Option<WireChecks>,
     pub check_runs: Vec<WireCheck>,
+    /// Its commits, oldest first: the newest hundred.
+    pub commit_log: Vec<WirePullRequestCommit>,
+    /// The files it changes against its base: the first hundred.
+    pub files: Vec<WireChangedFile>,
     /// Its timeline, oldest first: the newest hundred items.
     pub activity: Vec<WireActivity>,
     /// Older timeline items were left out (GitHub's page shows them).
     pub earlier_activity: bool,
+}
+
+/// Open pull requests, each merging into the branch of the one before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WirePullRequestStack {
+    /// The branch the lowest merges into.
+    pub base: String,
+    /// From the lowest up, the pull request the stack is for among them.
+    pub pull_requests: Vec<WireStackedPullRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireStackedPullRequest {
+    pub number: u64,
+    pub title: String,
+}
+
+/// How an open pull request may be merged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireMerging {
+    /// Its newest commit: what a merge names, so one pushed since the
+    /// client read it is not merged unseen.
+    pub head_oid: String,
+    /// Why it cannot be merged now; left out when it can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<WireMergeBlock>,
+    /// The methods its repository allows, the user's own default first.
+    pub methods: Vec<WireMergeMethod>,
+    pub when_ready: WireMergeWhenReady,
+}
+
+/// Why a pull request cannot be merged now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum WireMergeBlock {
+    /// The user may not write to its repository.
+    NotPermitted,
+    Draft,
+    /// Pull request `number`, which it is based on, merges first.
+    StackedOn {
+        number: u64,
+    },
+    Conflicts,
+    /// Its branch must be brought up to date with its base first.
+    Behind,
+    /// Its repository's rules (reviews, checks) are not met.
+    Requirements,
+    /// GitHub has not worked it out yet; the daemon asks again soon.
+    Checking,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireMergeMethod {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+/// Whether GitHub merges a pull request by itself once it can
+/// (auto-merge).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WireMergeWhenReady {
+    On,
+    Off,
+    /// Its repository does not allow it.
+    NotAllowed,
+    /// There is nothing to wait for, or the user may not ask for it.
+    Unavailable,
+}
+
+/// What a client does to a pull request, on the user's GitHub login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WirePullRequestAction {
+    /// Comment `body`, in GitHub's Markdown, on its conversation. A blank
+    /// one is refused.
+    Comment { body: String },
+    /// Close it without merging, commenting `body` first unless it is
+    /// blank.
+    Close { body: String },
+    /// Merge it now; refused if `head_oid` (its `merging`'s) is no longer
+    /// its newest commit.
+    Merge {
+        method: WireMergeMethod,
+        head_oid: String,
+    },
+    /// Have GitHub merge it by itself once it can.
+    MergeWhenReady {
+        method: WireMergeMethod,
+        head_oid: String,
+    },
+    /// Do not have GitHub merge it by itself after all.
+    CancelMergeWhenReady,
+}
+
+/// A commit of a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WirePullRequestCommit {
+    /// The author's login, else the name in the commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<u64>,
+    pub oid: String,
+    pub short_oid: String,
+    pub headline: String,
+}
+
+/// A thread a review started on a line of a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireReviewThread {
+    pub path: String,
+    /// Its line in the file now; left out once the line is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+    pub resolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Its first comment, in GitHub's Markdown.
+    pub body: String,
+    /// How many comments follow the first.
+    pub replies: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -229,18 +360,12 @@ pub enum WireActivity {
         body: String,
         /// How many inline comments it has.
         comments: u32,
+        /// The threads it started.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        threads: Vec<WireReviewThread>,
         url: String,
     },
-    Commit {
-        /// The author's login, else the name in the commit.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        author: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        at_ms: Option<u64>,
-        oid: String,
-        short_oid: String,
-        headline: String,
-    },
+    Commit(WirePullRequestCommit),
     ReviewRequested {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<String>,

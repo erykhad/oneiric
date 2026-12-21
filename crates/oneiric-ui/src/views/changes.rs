@@ -429,7 +429,7 @@ fn folder(name: String, depth: usize, cx: &App) -> AnyElement {
 /// A file's row, as Zed's status entry: its kind's mark, its name, its
 /// folder, its line counts; its whole path and kind in a tooltip. A
 /// deleted file is struck through, its folder dimmed, as Zed has it.
-fn file_row(
+pub(super) fn file_row(
     index: usize,
     file: FileRow,
     busy: bool,

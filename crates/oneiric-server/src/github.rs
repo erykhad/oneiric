@@ -161,23 +161,9 @@ impl GithubFeed {
     }
 
     /// What the monitor runs, for the Pull requests panel's reads (ADR
-    /// 0019), which go through the same `gh` at the same cadence.
+    /// 0022), which go through the same `gh` at the same cadence.
     pub(crate) fn services(&self) -> &GithubServices {
         &self.services
-    }
-
-    /// The thread whose branch is `head`, as the monitor last read the
-    /// threads' pull requests (so only one whose branch has a pull
-    /// request, and only while some client watches GitHub); the lowest
-    /// id if threads share the branch.
-    pub(crate) fn thread_on(&self, head: &Head) -> Option<ThreadId> {
-        self.shared
-            .latest
-            .borrow()
-            .pull_requests
-            .iter()
-            .find(|(_, (on, _))| on == head)
-            .map(|(thread_id, _)| *thread_id)
     }
 
     /// Check `gh` and read the pull requests again now (once the round
@@ -353,6 +339,59 @@ pub(crate) fn folder_dir(folder: &WorkingFolder) -> Option<PathBuf> {
         WorkingFolder::Project(root) => Some(PathBuf::from(root.as_str())),
         WorkingFolder::Worktree(path) => Some(PathBuf::from(path)),
     }
+}
+
+/// The GitHub branches a thread works on, for its Pull requests panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ThreadBranches {
+    pub(crate) repo: Repo,
+    /// The one checked out now, if it is pushed to `repo`.
+    pub(crate) current: Option<String>,
+    /// Newest first, the current one among them.
+    pub(crate) branches: Vec<String>,
+}
+
+/// The GitHub branches the thread in `folder` works on: in a worktree of
+/// its own, every branch it has had checked out there; in its project's
+/// folder, whose history every thread shares, the one checked out now.
+/// `None` when none is on GitHub.
+pub(crate) fn thread_branches(git: &Git, folder: &WorkingFolder) -> Option<ThreadBranches> {
+    let dir = folder_dir(folder)?;
+    if !matches!(folder, WorkingFolder::Worktree(_)) {
+        let head = head_of(git, &dir)?;
+        return Some(ThreadBranches {
+            repo: head.repo,
+            current: Some(head.branch.clone()),
+            branches: vec![head.branch],
+        });
+    }
+    let worked = git
+        .worktree_push_targets(&dir)
+        .inspect_err(|err| {
+            tracing::debug!(%err, dir = %dir.display(), "could not read a worktree's branches");
+        })
+        .ok()?;
+    let mut heads = worked.targets.iter().map(|target| {
+        Repo::from_remote_url(&target.remote_url)
+            .map(|repo| Head::new(repo, target.remote_branch.clone()))
+    });
+    let first = heads.next()?;
+    let current = first.clone().filter(|_| worked.current);
+    let heads: Vec<Head> = std::iter::once(first).chain(heads).flatten().collect();
+    // One repository a thread: its newest branch's. A branch pushed
+    // elsewhere (a fork) is left out.
+    let repo = heads.first()?.repo.clone();
+    let mut branches: Vec<String> = Vec::new();
+    for head in heads {
+        if head.repo == repo && !branches.contains(&head.branch) {
+            branches.push(head.branch);
+        }
+    }
+    Some(ThreadBranches {
+        repo,
+        current: current.map(|head| head.branch),
+        branches,
+    })
 }
 
 /// The GitHub branch the branch checked out in `dir` is pushed to, if it

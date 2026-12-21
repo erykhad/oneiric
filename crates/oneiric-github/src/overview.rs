@@ -3,17 +3,23 @@
 //! pull request open in the Pull requests panel (ADR 0022).
 //!
 //! One query, by number, costs one point (checked against GitHub when it
-//! was written). Its activity is the newest [`ACTIVITY`] items of its
+//! was written). With the pull request come its repository's merge
+//! settings, which say how it may be merged, and its newest open pull
+//! requests, from which its stack is worked out ([`crate::Stack`]). Its activity is the newest [`ACTIVITY`] items of its
 //! timeline that the panel shows (comments, reviews, commits, review
 //! requests and its merging, closing and reopening), oldest first;
 //! [`PullOverview::earlier_activity`] says whether older ones were left out.
 
 use serde::Deserialize;
 
+use crate::actions::MergeMethod;
 use crate::pulls::{Checks, PrState, QueryError, Review};
 use crate::remote::Repo;
 use crate::run::Gh;
-use crate::stack::{Count, GraphqlError, Login, checks, first_error, pr_state, review};
+use crate::stack::{OPEN_PULLS, OpenPull, Stack, stack_of};
+use crate::thread_pulls::{
+    BranchRef, Count, GraphqlError, Login, checks, first_error, pr_state, review,
+};
 use crate::time::timestamp_ms;
 
 /// How many timeline items, newest first, are read.
@@ -22,6 +28,11 @@ pub const ACTIVITY: usize = 100;
 const CHECKS: usize = 100;
 /// How many reviewers, assignees, labels and closing issues are read.
 const PEOPLE: usize = 20;
+/// How many commits, newest first, and how many changed files are read.
+const COMMITS: usize = 100;
+const FILES: usize = 100;
+/// How many review threads are read.
+const THREADS: usize = 100;
 
 /// One pull request, in full.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,11 +47,22 @@ pub struct PullOverview {
     pub deletions: u64,
     pub changed_files: u64,
     pub commits: u64,
+    /// How many comments it has, its reviews' included, as GitHub counts
+    /// them.
+    pub comments: u64,
     pub base_branch: String,
     pub head_branch: String,
+    /// The stack it sits in, while it is open and not alone.
+    pub stack: Option<Stack>,
     /// Whether it merges cleanly; `None` while GitHub works it out or once
     /// it is merged or closed.
     pub mergeable: Option<bool>,
+    /// How it may be merged; `None` once it is merged or closed.
+    pub merging: Option<Merging>,
+    /// How many of its review threads are not resolved, and who started
+    /// them, each once.
+    pub unresolved_threads: u32,
+    pub unresolved_from: Vec<String>,
     pub review: Option<Review>,
     /// Who reviewed it (each one's latest verdict) and who is asked to.
     pub reviewers: Vec<Reviewer>,
@@ -54,10 +76,96 @@ pub struct PullOverview {
     /// Its head commit's checks, rolled up; `None` with no checks.
     pub checks: Option<Checks>,
     pub check_runs: Vec<Check>,
+    /// Its commits, oldest first: the newest hundred.
+    pub commit_log: Vec<Commit>,
+    /// The files it changes: the first hundred.
+    pub files: Vec<ChangedFile>,
     /// Its timeline, oldest first.
     pub activity: Vec<Activity>,
     /// Older timeline items were left out.
     pub earlier_activity: bool,
+}
+
+/// How an open pull request may be merged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Merging {
+    /// Its newest commit, which a merge names.
+    pub head_oid: String,
+    /// Why it cannot be merged now; `None` when it can.
+    pub blocked: Option<MergeBlock>,
+    /// The methods its repository allows, the user's own default first.
+    pub methods: Vec<MergeMethod>,
+    pub when_ready: WhenReady,
+}
+
+/// Why a pull request cannot be merged now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeBlock {
+    /// The user may not write to its repository.
+    NotPermitted,
+    Draft,
+    /// The pull request it is based on merges first.
+    StackedOn(u64),
+    Conflicts,
+    /// Its branch must be brought up to date with its base first.
+    Behind,
+    /// Its repository's rules (reviews, checks) are not met.
+    Requirements,
+    /// GitHub has not worked it out yet.
+    Checking,
+}
+
+/// Whether GitHub merges it by itself once it can (auto-merge).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhenReady {
+    On,
+    Off,
+    /// Its repository does not allow auto-merge.
+    NotAllowed,
+    /// It has nothing to wait for, or the user may not ask for it.
+    Unavailable,
+}
+
+/// A commit of the pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit {
+    /// The author's login, else the name in the commit.
+    pub author: Option<String>,
+    pub at_ms: Option<u64>,
+    pub oid: String,
+    pub short_oid: String,
+    pub headline: String,
+}
+
+/// A file the pull request changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedFile {
+    pub path: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub change: FileChange,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileChange {
+    Added,
+    Deleted,
+    Modified,
+    Renamed,
+}
+
+/// A thread a review started on a line of a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewThread {
+    pub path: String,
+    /// Its line in the file now; `None` once the line is gone.
+    pub line: Option<u64>,
+    pub resolved: bool,
+    pub author: Option<String>,
+    /// Its first comment, in GitHub's Markdown.
+    pub body: String,
+    /// How many comments follow the first.
+    pub replies: u32,
 }
 
 /// A reviewer and where they stand.
@@ -130,16 +238,11 @@ pub enum Activity {
         body: String,
         /// How many inline comments it has.
         comments: u32,
+        /// The threads it started.
+        threads: Vec<ReviewThread>,
         url: String,
     },
-    Commit {
-        /// The author's login, else the name in the commit.
-        author: Option<String>,
-        at_ms: Option<u64>,
-        oid: String,
-        short_oid: String,
-        headline: String,
-    },
+    Commit(Commit),
     ReviewRequested {
         actor: Option<String>,
         at_ms: Option<u64>,
@@ -185,9 +288,19 @@ pub async fn pull_request_overview(
 fn query() -> String {
     format!(
         "query($o: String!, $n: String!, $number: Int!) {{ rateLimit {{ cost remaining resetAt }} \
-         repository(owner: $o, name: $n) {{ pullRequest(number: $number) {{ \
-         number title url state isDraft createdAt author {{ login }} body \
-         additions deletions changedFiles baseRefName headRefName mergeable reviewDecision \
+         repository(owner: $o, name: $n) {{ defaultBranchRef {{ name }} \
+         mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed autoMergeAllowed \
+         viewerDefaultMergeMethod viewerPermission \
+         open: pullRequests(states: OPEN, first: {OPEN_PULLS}, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ \
+         nodes {{ number title baseRefName headRefName isCrossRepository }} }} \
+         pullRequest(number: $number) {{ \
+         number title url state isDraft createdAt author {{ login }} body totalCommentsCount \
+         additions deletions changedFiles baseRefName headRefName headRefOid mergeable mergeStateStatus reviewDecision \
+         autoMergeRequest {{ enabledAt }} viewerCanEnableAutoMerge \
+         log: commits(last: {COMMITS}) {{ nodes {{ commit {{ ...line }} }} }} \
+         files(first: {FILES}) {{ nodes {{ path additions deletions changeType }} }} \
+         reviewThreads(first: {THREADS}) {{ nodes {{ isResolved path line comments(first: 1) {{ totalCount \
+         nodes {{ author {{ login }} body pullRequestReview {{ id }} }} }} }} }} \
          reviewRequests(first: {PEOPLE}) {{ nodes {{ requestedReviewer {{ __typename \
          ... on User {{ login }} ... on Team {{ name }} ... on Mannequin {{ login }} ... on Bot {{ login }} }} }} }} \
          latestOpinionatedReviews(first: {PEOPLE}) {{ nodes {{ author {{ login }} state }} }} \
@@ -201,13 +314,14 @@ fn query() -> String {
          timelineItems(last: {ACTIVITY}, itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW, PULL_REQUEST_COMMIT, \
          REVIEW_REQUESTED_EVENT, READY_FOR_REVIEW_EVENT, MERGED_EVENT, CLOSED_EVENT, REOPENED_EVENT]) {{ pageInfo {{ hasPreviousPage }} nodes {{ __typename \
          ... on IssueComment {{ author {{ login }} createdAt body url }} \
-         ... on PullRequestReview {{ author {{ login }} state submittedAt createdAt body url comments {{ totalCount }} }} \
-         ... on PullRequestCommit {{ commit {{ oid abbreviatedOid messageHeadline committedDate author {{ user {{ login }} name }} }} }} \
+         ... on PullRequestReview {{ id author {{ login }} state submittedAt createdAt body url comments {{ totalCount }} }} \
+         ... on PullRequestCommit {{ commit {{ ...line }} }} \
          ... on ReviewRequestedEvent {{ actor {{ login }} createdAt requestedReviewer {{ __typename ... on User {{ login }} ... on Team {{ name }} }} }} \
          ... on ReadyForReviewEvent {{ actor {{ login }} createdAt }} \
          ... on MergedEvent {{ actor {{ login }} createdAt mergeRefName }} \
          ... on ClosedEvent {{ actor {{ login }} createdAt }} \
-         ... on ReopenedEvent {{ actor {{ login }} createdAt }} }} }} }} }} }}"
+         ... on ReopenedEvent {{ actor {{ login }} createdAt }} }} }} }} }} }} \
+         fragment line on Commit {{ oid abbreviatedOid messageHeadline committedDate author {{ user {{ login }} name }} }}"
     )
 }
 
@@ -238,7 +352,18 @@ pub(crate) fn read(stdout: &str) -> Result<Option<PullOverview>, String> {
     let Some(repository) = data.repository else {
         return Err(first_error(answer.errors));
     };
-    Ok(repository.pull_request.map(Node::into_overview))
+    let open: Vec<OpenPull> = repository
+        .open
+        .map(Nodes::into_iter)
+        .into_iter()
+        .flatten()
+        .collect();
+    let default_branch = repository.default_branch_ref.map(|branch| branch.name);
+    let rules = repository.rules;
+    Ok(repository.pull_request.map(|node| {
+        let stack = stack_of(node.number, &open, default_branch.as_deref());
+        node.into_overview(stack, &rules)
+    }))
 }
 
 #[derive(Deserialize)]
@@ -257,6 +382,56 @@ struct Data {
 #[serde(rename_all = "camelCase")]
 struct Repository {
     pull_request: Option<Node>,
+    open: Option<Nodes<OpenPull>>,
+    default_branch_ref: Option<BranchRef>,
+    #[serde(flatten)]
+    rules: MergeRules,
+}
+
+/// How the repository lets the user merge.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MergeRules {
+    #[serde(default)]
+    merge_commit_allowed: bool,
+    #[serde(default)]
+    squash_merge_allowed: bool,
+    #[serde(default)]
+    rebase_merge_allowed: bool,
+    #[serde(default)]
+    auto_merge_allowed: bool,
+    viewer_default_merge_method: Option<String>,
+    viewer_permission: Option<String>,
+}
+
+impl MergeRules {
+    /// The methods allowed, the user's own default first.
+    fn methods(&self) -> Vec<MergeMethod> {
+        let default = match self.viewer_default_merge_method.as_deref() {
+            Some("SQUASH") => Some(MergeMethod::Squash),
+            Some("MERGE") => Some(MergeMethod::Merge),
+            Some("REBASE") => Some(MergeMethod::Rebase),
+            _ => None,
+        };
+        let mut methods: Vec<MergeMethod> = [
+            (self.squash_merge_allowed, MergeMethod::Squash),
+            (self.merge_commit_allowed, MergeMethod::Merge),
+            (self.rebase_merge_allowed, MergeMethod::Rebase),
+        ]
+        .into_iter()
+        .filter_map(|(allowed, method)| allowed.then_some(method))
+        .collect();
+        // Stable: the others keep their order.
+        methods.sort_by_key(|method| Some(*method) != default);
+        methods
+    }
+
+    fn may_merge(&self) -> bool {
+        matches!(
+            self.viewer_permission.as_deref(),
+            Some("ADMIN" | "MAINTAIN" | "WRITE")
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -292,7 +467,18 @@ struct Node {
     changed_files: u64,
     base_ref_name: String,
     head_ref_name: String,
+    #[serde(default)]
+    head_ref_oid: String,
+    #[serde(default)]
+    total_comments_count: Option<u64>,
     mergeable: Option<String>,
+    merge_state_status: Option<String>,
+    auto_merge_request: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    viewer_can_enable_auto_merge: bool,
+    log: Option<Nodes<LoggedCommit>>,
+    files: Option<Nodes<FileNode>>,
+    review_threads: Option<Nodes<ThreadNode>>,
     review_decision: Option<String>,
     review_requests: Option<Nodes<ReviewRequest>>,
     latest_opinionated_reviews: Option<Nodes<LatestReview>>,
@@ -346,6 +532,56 @@ struct IssueNode {
     number: u64,
     title: String,
     url: String,
+}
+
+#[derive(Deserialize)]
+struct LoggedCommit {
+    commit: TimelineCommit,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileNode {
+    path: String,
+    #[serde(default)]
+    additions: u64,
+    #[serde(default)]
+    deletions: u64,
+    #[serde(default)]
+    change_type: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadNode {
+    #[serde(default)]
+    is_resolved: bool,
+    path: String,
+    line: Option<u64>,
+    comments: Option<ThreadComments>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadComments {
+    #[serde(default)]
+    total_count: u32,
+    #[serde(default = "Vec::new")]
+    nodes: Vec<Option<ThreadComment>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadComment {
+    author: Option<Login>,
+    #[serde(default)]
+    body: String,
+    pull_request_review: Option<ReviewId>,
+}
+
+#[derive(Deserialize)]
+struct ReviewId {
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -438,6 +674,8 @@ enum Item {
     },
     #[serde(rename_all = "camelCase")]
     PullRequestReview {
+        #[serde(default)]
+        id: String,
         author: Option<Login>,
         state: String,
         submitted_at: Option<String>,
@@ -540,9 +778,129 @@ fn status_state(state: &str) -> CheckState {
     }
 }
 
+fn file_change(change: &str) -> FileChange {
+    match change {
+        "ADDED" | "COPIED" => FileChange::Added,
+        "DELETED" => FileChange::Deleted,
+        "RENAMED" => FileChange::Renamed,
+        _ => FileChange::Modified,
+    }
+}
+
+impl TimelineCommit {
+    fn into_commit(self) -> Commit {
+        Commit {
+            author: self
+                .author
+                .and_then(|author| login(author.user).or(author.name)),
+            at_ms: at(self.committed_date.as_deref()),
+            oid: self.oid,
+            short_oid: self.abbreviated_oid,
+            headline: self.message_headline,
+        }
+    }
+}
+
+impl ThreadNode {
+    /// The review that started it, and the thread.
+    fn into_thread(self) -> (Option<String>, ReviewThread) {
+        let (total, first) = match self.comments {
+            Some(comments) => (
+                comments.total_count,
+                comments.nodes.into_iter().flatten().next(),
+            ),
+            None => (0, None),
+        };
+        let (review, author, body) = match first {
+            Some(first) => (
+                first.pull_request_review.map(|review| review.id),
+                login(first.author),
+                first.body,
+            ),
+            None => (None, None, String::new()),
+        };
+        let thread = ReviewThread {
+            path: self.path,
+            line: self.line,
+            resolved: self.is_resolved,
+            author,
+            body,
+            replies: total.saturating_sub(1),
+        };
+        (review, thread)
+    }
+}
+
 impl Node {
-    fn into_overview(self) -> PullOverview {
+    /// How it may be merged under `rules`; `None` once it is merged or
+    /// closed.
+    fn merging(
+        &self,
+        state: PrState,
+        stack: Option<&Stack>,
+        rules: &MergeRules,
+    ) -> Option<Merging> {
+        if !matches!(state, PrState::Open | PrState::Draft) {
+            return None;
+        }
+        let under = stack.and_then(|stack| stack.under(self.number));
+        let methods = rules.methods();
+        let blocked = if !rules.may_merge() || methods.is_empty() {
+            Some(MergeBlock::NotPermitted)
+        } else if state == PrState::Draft {
+            Some(MergeBlock::Draft)
+        } else if let Some(under) = under {
+            Some(MergeBlock::StackedOn(under.number))
+        } else {
+            match self.merge_state_status.as_deref() {
+                // Unstable: a check that is not required fails or runs.
+                Some("CLEAN" | "HAS_HOOKS" | "UNSTABLE") => None,
+                Some("DIRTY") => Some(MergeBlock::Conflicts),
+                Some("BEHIND") => Some(MergeBlock::Behind),
+                Some("BLOCKED") => Some(MergeBlock::Requirements),
+                Some("DRAFT") => Some(MergeBlock::Draft),
+                _ => Some(MergeBlock::Checking),
+            }
+        };
+        let when_ready = if self.auto_merge_request.is_some() {
+            WhenReady::On
+        } else if !rules.auto_merge_allowed {
+            WhenReady::NotAllowed
+        } else if self.viewer_can_enable_auto_merge && under.is_none() {
+            WhenReady::Off
+        } else {
+            // One based on another would merge into that one's branch
+            // without waiting for it.
+            WhenReady::Unavailable
+        };
+        Some(Merging {
+            head_oid: self.head_ref_oid.clone(),
+            blocked,
+            methods,
+            when_ready,
+        })
+    }
+
+    fn into_overview(self, stack: Option<Stack>, rules: &MergeRules) -> PullOverview {
         let state = pr_state(&self.state, self.is_draft);
+        let merging = self.merging(state, stack.as_ref(), rules);
+        let mut threads: Vec<(Option<String>, ReviewThread)> = self
+            .review_threads
+            .map(Nodes::into_iter)
+            .into_iter()
+            .flatten()
+            .map(ThreadNode::into_thread)
+            .collect();
+        let mut unresolved_threads = 0;
+        let mut unresolved_from: Vec<String> = Vec::new();
+        for (_, thread) in threads.iter().filter(|(_, thread)| !thread.resolved) {
+            unresolved_threads += 1;
+            if let Some(author) = &thread.author
+                && !unresolved_from.contains(author)
+            {
+                unresolved_from.push(author.clone());
+            }
+        }
         let mut reviewers: Vec<Reviewer> = self
             .latest_opinionated_reviews
             .map(Nodes::into_iter)
@@ -601,7 +959,7 @@ impl Node {
                     .nodes
                     .into_iter()
                     .flatten()
-                    .filter_map(Item::into_activity)
+                    .filter_map(|item| item.into_activity(&mut threads))
                     .collect();
                 (
                     activity,
@@ -623,8 +981,32 @@ impl Node {
             deletions: self.deletions,
             changed_files: self.changed_files,
             commits,
+            comments: self.total_comments_count.unwrap_or_default(),
             base_branch: self.base_ref_name,
             head_branch: self.head_ref_name,
+            stack,
+            merging,
+            unresolved_threads,
+            unresolved_from,
+            commit_log: self
+                .log
+                .map(Nodes::into_iter)
+                .into_iter()
+                .flatten()
+                .map(|logged| logged.commit.into_commit())
+                .collect(),
+            files: self
+                .files
+                .map(Nodes::into_iter)
+                .into_iter()
+                .flatten()
+                .map(|file| ChangedFile {
+                    path: file.path,
+                    additions: file.additions,
+                    deletions: file.deletions,
+                    change: file_change(&file.change_type),
+                })
+                .collect(),
             mergeable: match (state, self.mergeable.as_deref()) {
                 (PrState::Open | PrState::Draft, Some("MERGEABLE")) => Some(true),
                 (PrState::Open | PrState::Draft, Some("CONFLICTING")) => Some(false),
@@ -709,7 +1091,8 @@ impl Context {
 }
 
 impl Item {
-    fn into_activity(self) -> Option<Activity> {
+    /// The item; a review takes those of `threads` it started.
+    fn into_activity(self, threads: &mut Vec<(Option<String>, ReviewThread)>) -> Option<Activity> {
         Some(match self {
             Self::IssueComment {
                 author,
@@ -723,6 +1106,7 @@ impl Item {
                 url,
             },
             Self::PullRequestReview {
+                id,
                 author,
                 state,
                 submitted_at,
@@ -735,24 +1119,21 @@ impl Item {
                 if state == "PENDING" {
                     return None;
                 }
+                let started = threads
+                    .extract_if(.., |(review, _)| review.as_deref() == Some(id.as_str()))
+                    .map(|(_, thread)| thread)
+                    .collect();
                 Activity::Review {
                     author: login(author),
                     at_ms: at(submitted_at.or(created_at).as_deref()),
                     verdict: verdict(&state),
                     body,
                     comments: comments.map_or(0, |comments| comments.total_count),
+                    threads: started,
                     url,
                 }
             }
-            Self::PullRequestCommit { commit } => Activity::Commit {
-                author: commit
-                    .author
-                    .and_then(|author| login(author.user).or(author.name)),
-                at_ms: at(commit.committed_date.as_deref()),
-                oid: commit.oid,
-                short_oid: commit.abbreviated_oid,
-                headline: commit.message_headline,
-            },
+            Self::PullRequestCommit { commit } => Activity::Commit(commit.into_commit()),
             Self::ReviewRequestedEvent {
                 actor,
                 created_at,
@@ -793,15 +1174,17 @@ mod tests {
     use super::*;
 
     /// Recorded from GitHub through gh 2.106.0 with this query's shape
-    /// (2026-12-20): erykhad/oneiric#68, open, with three passing checks.
-    const OPEN_WITH_CHECKS: &str = include_str!("../fixtures/graphql-pull-request-checks.json");
-    /// The same day: erykhad/oneiric#11, merged, with a review among its
-    /// commits.
+    /// (2026-12-21): erykhad/oneiric#75, open, stacked on #73, with three
+    /// passing checks.
+    const OPEN_AND_STACKED: &str = include_str!("../fixtures/graphql-pull-request-stacked.json");
+    /// The same day: erykhad/oneiric#11, merged, with a review and its
+    /// threads among its commits.
     const MERGED_REVIEWED: &str = include_str!("../fixtures/graphql-pull-request-reviewed.json");
     /// Written by hand in GitHub's shape, for what the recordings lack:
     /// reviewers, a team, labels, a milestone, a closing issue, failing
-    /// and running checks and a commit status, a pending review, a cut
-    /// timeline and a timeline item this crate does not know.
+    /// and running checks and a commit status, unresolved threads, unmet
+    /// merge requirements, a pending review, a cut timeline and a timeline
+    /// item this crate does not know.
     const PEOPLE_AND_CHECKS: &str = include_str!("../fixtures/graphql-pull-request-people.json");
 
     #[test]
@@ -816,20 +1199,19 @@ mod tests {
 
     #[test]
     fn an_open_pull_request_comes_with_its_checks_and_links() {
-        let pull = read(OPEN_WITH_CHECKS).unwrap().unwrap();
+        let pull = read(OPEN_AND_STACKED).unwrap().unwrap();
         assert_eq!(
             (pull.number, pull.state, pull.mergeable),
-            (68, PrState::Open, Some(true))
+            (75, PrState::Open, Some(false))
         );
         assert_eq!(pull.author.as_deref(), Some("erykhad"));
         assert_eq!(
             (pull.base_branch.as_str(), pull.head_branch.as_str()),
-            ("main", "t3/git-button")
+            ("t3/github-foundation", "t3/pr-panel")
         );
-        assert_eq!(
-            (pull.additions, pull.deletions, pull.changed_files),
-            (3691, 53, 52)
-        );
+        assert_eq!((pull.changed_files, pull.files.len()), (65, 65));
+        assert_eq!((pull.commits, pull.commit_log.len()), (2, 2));
+        assert_eq!(pull.commit_log[1].short_oid, "1b8ae58");
         assert_eq!(pull.checks, Some(Checks::Passing));
         let names: Vec<&str> = pull
             .check_runs
@@ -850,7 +1232,111 @@ mod tests {
         );
         assert!(pull.body.starts_with("## Summary"), "{}", pull.body);
         assert!(
-            matches!(pull.activity.first(), Some(Activity::Commit { short_oid, .. }) if short_oid == "f895f2b")
+            matches!(pull.activity.first(), Some(Activity::Commit(commit)) if commit.short_oid == "751c6fa")
+        );
+    }
+
+    /// The pull request it is based on merges first, whatever else GitHub
+    /// says of it.
+    #[test]
+    fn a_stacked_pull_request_waits_for_the_one_under_it() {
+        let pull = read(OPEN_AND_STACKED).unwrap().unwrap();
+        let stack = pull.stack.unwrap();
+        assert_eq!(stack.base, "main");
+        let numbers: Vec<u64> = stack.pulls.iter().map(|pull| pull.number).collect();
+        assert_eq!(numbers, [73, 75]);
+        assert_eq!(
+            pull.merging,
+            Some(Merging {
+                head_oid: "1b8ae58cf58f7997f78e8d61e3b7a1743c33a2b4".into(),
+                blocked: Some(MergeBlock::StackedOn(73)),
+                methods: vec![MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase],
+                when_ready: WhenReady::NotAllowed,
+            })
+        );
+    }
+
+    /// What GitHub says of the pull request, and what it means for a
+    /// merge.
+    #[test]
+    fn whether_it_can_be_merged_follows_githubs_merge_state() {
+        let merging = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut answer: serde_json::Value = serde_json::from_str(PEOPLE_AND_CHECKS).unwrap();
+            change(&mut answer["data"]["repository"]);
+            read(&answer.to_string()).unwrap().unwrap().merging
+        };
+        let blocked = |state: &str| {
+            merging(&|repository| repository["pullRequest"]["mergeStateStatus"] = state.into())
+                .unwrap()
+                .blocked
+        };
+        assert_eq!(blocked("CLEAN"), None);
+        assert_eq!(
+            blocked("UNSTABLE"),
+            None,
+            "only a check that is not required"
+        );
+        assert_eq!(blocked("BLOCKED"), Some(MergeBlock::Requirements));
+        assert_eq!(blocked("DIRTY"), Some(MergeBlock::Conflicts));
+        assert_eq!(blocked("BEHIND"), Some(MergeBlock::Behind));
+        assert_eq!(blocked("UNKNOWN"), Some(MergeBlock::Checking));
+
+        let as_is = merging(&|_| {}).unwrap();
+        assert_eq!(as_is.methods, [MergeMethod::Merge, MergeMethod::Squash]);
+        assert_eq!(as_is.when_ready, WhenReady::Off);
+        let reader = merging(&|repository| repository["viewerPermission"] = "READ".into());
+        assert_eq!(reader.unwrap().blocked, Some(MergeBlock::NotPermitted));
+        let draft = merging(&|repository| repository["pullRequest"]["isDraft"] = true.into());
+        assert_eq!(draft.unwrap().blocked, Some(MergeBlock::Draft));
+        let waiting = merging(&|repository| {
+            repository["pullRequest"]["autoMergeRequest"] =
+                serde_json::json!({ "enabledAt": "2026-12-20T00:28:16Z" });
+        });
+        assert_eq!(waiting.unwrap().when_ready, WhenReady::On);
+        let closed = merging(&|repository| repository["pullRequest"]["state"] = "CLOSED".into());
+        assert_eq!(closed, None);
+    }
+
+    /// A thread sits under the review that started it.
+    #[test]
+    fn review_threads_come_with_their_review_and_the_unresolved_are_counted() {
+        let pull = read(PEOPLE_AND_CHECKS).unwrap().unwrap();
+        assert_eq!(pull.unresolved_threads, 2);
+        assert_eq!(pull.unresolved_from, ["ana-r"]);
+        let Activity::Review { threads, .. } = &pull.activity[1] else {
+            panic!("expected the review, got {:?}", pull.activity[1]);
+        };
+        let threads: Vec<(&str, Option<u64>, u32, bool)> = threads
+            .iter()
+            .map(|thread| {
+                (
+                    thread.path.as_str(),
+                    thread.line,
+                    thread.replies,
+                    thread.resolved,
+                )
+            })
+            .collect();
+        assert_eq!(
+            threads,
+            [
+                ("src/export.ts", Some(21), 2, false),
+                ("src/rateLimit.ts", None, 0, false)
+            ]
+        );
+        assert_eq!(pull.comments, 4);
+        let files: Vec<(FileChange, u64)> = pull
+            .files
+            .iter()
+            .map(|file| (file.change, file.additions))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                (FileChange::Modified, 3),
+                (FileChange::Added, 134),
+                (FileChange::Renamed, 0)
+            ]
         );
     }
 
@@ -858,6 +1344,7 @@ mod tests {
     fn a_merged_pull_request_comes_with_its_activity_in_order() {
         let pull = read(MERGED_REVIEWED).unwrap().unwrap();
         assert_eq!((pull.state, pull.mergeable), (PrState::Merged, None));
+        assert_eq!((pull.merging, pull.stack), (None, None));
         assert!(!pull.earlier_activity);
         let kinds: Vec<&str> = pull
             .activity
@@ -865,7 +1352,7 @@ mod tests {
             .map(|item| match item {
                 Activity::Comment { .. } => "comment",
                 Activity::Review { .. } => "review",
-                Activity::Commit { .. } => "commit",
+                Activity::Commit(_) => "commit",
                 Activity::Merged { .. } => "merged",
                 Activity::Closed { .. } => "closed",
                 _ => "other",
@@ -882,8 +1369,9 @@ mod tests {
                     author,
                     verdict,
                     body,
+                    threads,
                     ..
-                } => Some((author, verdict, body)),
+                } => Some((author, verdict, body, threads.len())),
                 _ => None,
             })
             .unwrap();
@@ -892,11 +1380,13 @@ mod tests {
             (Some("erykhad"), Verdict::Commented)
         );
         assert!(!review.2.is_empty());
+        assert_eq!(review.3, 6, "every thread is the one review's");
         let times: Vec<u64> = pull
             .activity
             .iter()
             .filter_map(|item| match item {
-                Activity::Commit { at_ms, .. } | Activity::Merged { at_ms, .. } => *at_ms,
+                Activity::Commit(commit) => commit.at_ms,
+                Activity::Merged { at_ms, .. } => *at_ms,
                 _ => None,
             })
             .collect();
@@ -910,7 +1400,7 @@ mod tests {
     fn people_labels_and_issues_are_read_and_a_request_after_a_review_stands() {
         let answer = PEOPLE_AND_CHECKS;
         let pull = read(answer).unwrap().unwrap();
-        assert_eq!(pull.mergeable, Some(false));
+        assert_eq!(pull.mergeable, Some(true));
         assert_eq!(
             pull.reviewers,
             [
@@ -954,12 +1444,12 @@ mod tests {
         );
         assert_eq!(
             pull.activity.len(),
-            2,
+            3,
             "a pending review and an unknown item are left out"
         );
         assert!(pull.earlier_activity);
         assert!(
-            matches!(&pull.activity[1], Activity::ReviewRequested { reviewer: Some(team), .. } if team == "backend")
+            matches!(&pull.activity[2], Activity::ReviewRequested { reviewer: Some(team), .. } if team == "backend")
         );
     }
 

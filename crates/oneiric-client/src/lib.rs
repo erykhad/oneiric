@@ -282,8 +282,29 @@ impl<K> Client<K> {
         self.send(&ClientMessage::RefreshPullRequests).await
     }
 
+    /// Do `action` to pull request `number` of thread `thread_id`'s
+    /// repository. Its reply arrives as [`Incoming::Reply`] with `key`:
+    /// [`Reply::Accepted`] once GitHub has done it, else
+    /// [`Reply::Rejected`] or [`Reply::Failed`] with why not. Other
+    /// messages keep arriving meanwhile.
+    pub async fn act_on_pull_request(
+        &mut self,
+        thread_id: ThreadId,
+        number: u64,
+        action: oneiric_protocol::pull_requests::WirePullRequestAction,
+        key: K,
+    ) -> Result<(), ClientError> {
+        self.request(key, |request_id| ClientMessage::ActOnPullRequest {
+            request_id,
+            thread_id,
+            number,
+            action,
+        })
+        .await
+    }
+
     /// Follow thread `thread_id`'s pull requests (`None`: stop), and pull
-    /// request `number` of its branch's repository: they arrive as
+    /// request `number` of its branches' repository: they arrive as
     /// [`ServerMessage::PullRequests`] and [`ServerMessage::PullRequest`]
     /// at once, every minute and after
     /// [`Client::refresh_pull_requests`].

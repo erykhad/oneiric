@@ -19,6 +19,18 @@ pub struct PushTarget {
     pub remote_url: String,
 }
 
+/// Where the branches that worked in a worktree are pushed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreeTargets {
+    /// Newest first.
+    pub targets: Vec<PushTarget>,
+    /// The first is the branch checked out now.
+    pub current: bool,
+}
+
+/// The most branches a worktree is said to have had checked out.
+const MAX_BRANCHES: usize = 20;
+
 impl Git {
     /// Where the branch checked out in `dir` is pushed; `None` when the
     /// head is detached or there is no remote to push to. Two git calls,
@@ -26,11 +38,57 @@ impl Git {
     /// request monitor: the branch, then every remote's URL and every
     /// branch's upstream from the configuration at once.
     pub fn push_target(&self, dir: &Path) -> Result<Option<PushTarget>, GitError> {
+        let Some(branch) = self.checked_out(dir)? else {
+            return Ok(None);
+        };
+        Ok(self.remotes(dir).target(&branch))
+    }
+
+    /// Where each branch that worked in worktree `dir` is pushed, newest
+    /// first, those with nowhere to go left out; and whether the first is
+    /// the one checked out. The branches are read from the worktree's own
+    /// `HEAD` log, which git keeps apart from every other worktree's:
+    /// each branch switched to or from, and each name one had before it
+    /// was renamed. Only for a worktree one thread has to itself: a shared
+    /// checkout's log holds everybody's branches.
+    pub fn worktree_push_targets(&self, dir: &Path) -> Result<WorktreeTargets, GitError> {
+        let current = self.checked_out(dir)?;
+        // Fails with no log (`core.logAllRefUpdates` off, no commit yet).
+        let log = self
+            .run(dir, ["log", "--walk-reflogs", "--format=%gs", "HEAD", "--"])
+            .unwrap_or_default();
+        let log = String::from_utf8_lossy(&log);
+        let mut branches: Vec<&str> = current.as_deref().into_iter().collect();
+        for name in log.lines().flat_map(branches_in) {
+            if branches.len() == MAX_BRANCHES {
+                break;
+            }
+            if !branches.contains(&name) {
+                branches.push(name);
+            }
+        }
+        let remotes = self.remotes(dir);
+        let targets: Vec<PushTarget> = branches
+            .into_iter()
+            .filter_map(|branch| remotes.target(branch))
+            .collect();
+        Ok(WorktreeTargets {
+            current: targets
+                .first()
+                .is_some_and(|target| Some(&target.branch) == current.as_ref()),
+            targets,
+        })
+    }
+
+    /// The branch checked out in `dir`; `None` when the head is detached.
+    fn checked_out(&self, dir: &Path) -> Result<Option<String>, GitError> {
         let out = self.run(dir, ["rev-parse", "--abbrev-ref", "HEAD"])?;
         let branch = String::from_utf8_lossy(&out).trim().to_owned();
-        if branch.is_empty() || branch == "HEAD" {
-            return Ok(None);
-        }
+        Ok((!branch.is_empty() && branch != "HEAD").then_some(branch))
+    }
+
+    /// `dir`'s remotes and its branches' upstreams, as configured.
+    fn remotes(&self, dir: &Path) -> Remotes {
         // Exits 1 when nothing matches: no remote, no upstream.
         let config = self
             .run(
@@ -43,44 +101,83 @@ impl Git {
                 ],
             )
             .unwrap_or_default();
-        let config = String::from_utf8_lossy(&config);
-        let entries: Vec<(&str, &str)> = config
-            .split('\0')
-            .filter_map(|entry| entry.split_once('\n'))
-            .collect();
-        let value = |key: &str| {
-            entries
-                .iter()
-                .rev()
-                .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                .map(|(_, v)| *v)
-        };
-        let remotes: Vec<&str> = entries
+        Remotes {
+            entries: String::from_utf8_lossy(&config)
+                .split('\0')
+                .filter_map(|entry| entry.split_once('\n'))
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect(),
+        }
+    }
+}
+
+/// The branches one line of a `HEAD` log names, the newer first: "checkout:
+/// moving from A to B" and "Branch: renamed refs/heads/A to refs/heads/B".
+/// What is not a branch's name (a commit, `HEAD~1`) is left out.
+fn branches_in(line: &str) -> impl Iterator<Item = &str> {
+    let pair = if let Some(moved) = line.strip_prefix("checkout: moving from ") {
+        moved.split_once(" to ")
+    } else if let Some(renamed) = line.strip_prefix("Branch: renamed ") {
+        renamed.split_once(" to ").and_then(|(from, to)| {
+            Some((
+                from.strip_prefix("refs/heads/")?,
+                to.strip_prefix("refs/heads/")?,
+            ))
+        })
+    } else {
+        None
+    };
+    pair.into_iter()
+        .flat_map(|(from, to)| [to, from])
+        .filter(|name| {
+            let commit = name.len() >= 40 && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+            !commit && *name != "HEAD" && !name.contains(['~', '^', ':', '@', ' '])
+        })
+}
+
+/// A repository's remotes and its branches' upstreams: the configuration's
+/// `remote.*.url`, `branch.*.remote` and `branch.*.merge`.
+struct Remotes {
+    entries: Vec<(String, String)>,
+}
+
+impl Remotes {
+    fn value(&self, key: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Where `branch` is pushed: to its upstream, else to `origin` or the
+    /// only remote under its own name.
+    fn target(&self, branch: &str) -> Option<PushTarget> {
+        let remotes: Vec<&str> = self
+            .entries
             .iter()
             .filter_map(|(key, _)| key.strip_prefix("remote.")?.strip_suffix(".url"))
             .collect();
-        let remote = match value(&format!("branch.{branch}.remote")) {
+        let remote = match self.value(&format!("branch.{branch}.remote")) {
             Some(remote) => remote,
             None if remotes.contains(&"origin") => "origin",
             None => match remotes[..] {
                 [only] => only,
-                _ => return Ok(None),
+                _ => return None,
             },
         };
-        let Some(remote_url) = value(&format!("remote.{remote}.url")) else {
-            // Tracking a local branch (`.`), or a remote with no URL.
-            return Ok(None);
-        };
-        let remote_branch = value(&format!("branch.{branch}.merge"))
+        // None when it tracks a local branch (`.`), or a remote with no URL.
+        let remote_url = self.value(&format!("remote.{remote}.url"))?;
+        let remote_branch = self
+            .value(&format!("branch.{branch}.merge"))
             .and_then(|merge| merge.strip_prefix("refs/heads/"))
             .filter(|name| !name.is_empty())
-            .unwrap_or(&branch)
-            .to_owned();
-        Ok(Some(PushTarget {
+            .unwrap_or(branch);
+        Some(PushTarget {
+            branch: branch.to_owned(),
+            remote_branch: remote_branch.to_owned(),
             remote_url: remote_url.to_owned(),
-            remote_branch,
-            branch,
-        }))
+        })
     }
 }
 
@@ -172,6 +269,76 @@ mod tests {
             .unwrap();
         git.run(work, ["switch", "-q", "--detach"]).unwrap();
         assert_eq!(git.push_target(work).unwrap(), None, "detached");
+    }
+
+    /// A worktree's own log tells its branches from the repository's
+    /// others: made on one, renamed, switched to a second, never the main
+    /// checkout's.
+    #[test]
+    fn a_worktrees_branches_are_those_it_has_had_checked_out() {
+        let git = Git::find().unwrap();
+        let dir = repo(&git);
+        let work = dir.path();
+        git.run(work, ["remote", "add", "origin", "https://github.com/o/n"])
+            .unwrap();
+        git.run(work, ["switch", "-q", "-c", "someone-elses"])
+            .unwrap();
+        let trees = tempfile::tempdir().unwrap();
+        let tree = trees.path().join("thread-7");
+        git.run(
+            work,
+            [
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "oneiric/thread-7",
+                tree.to_str().unwrap(),
+                "main",
+            ],
+        )
+        .unwrap();
+        let names = |targets: &WorktreeTargets| -> Vec<String> {
+            targets
+                .targets
+                .iter()
+                .map(|target| target.remote_branch.clone())
+                .collect()
+        };
+        let targets = git.worktree_push_targets(&tree).unwrap();
+        assert_eq!(names(&targets), ["oneiric/thread-7"]);
+        assert!(targets.current);
+
+        git.run(&tree, ["branch", "-m", "rate-limit"]).unwrap();
+        git.run(&tree, ["switch", "-q", "-c", "rate-limit-reports"])
+            .unwrap();
+        let targets = git.worktree_push_targets(&tree).unwrap();
+        assert_eq!(
+            names(&targets),
+            ["rate-limit-reports", "rate-limit", "oneiric/thread-7"]
+        );
+        assert!(targets.current);
+
+        git.run(&tree, ["switch", "-q", "--detach"]).unwrap();
+        let targets = git.worktree_push_targets(&tree).unwrap();
+        assert_eq!(names(&targets)[0], "rate-limit-reports");
+        assert!(!targets.current, "detached: none is checked out");
+    }
+
+    #[test]
+    fn a_head_logs_lines_name_branches_and_nothing_else() {
+        let named = |line| branches_in(line).collect::<Vec<_>>();
+        assert_eq!(named("checkout: moving from main to a/b"), ["a/b", "main"]);
+        assert_eq!(
+            named("Branch: renamed refs/heads/old to refs/heads/new"),
+            ["new", "old"]
+        );
+        assert_eq!(
+            named("checkout: moving from 1b8ae58cf58f7997f78e8d61e3b7a1743c33a2b4 to topic"),
+            ["topic"]
+        );
+        assert_eq!(named("checkout: moving from topic to HEAD~1"), ["topic"]);
+        assert!(named("commit: moving from a to b").is_empty());
     }
 
     #[test]

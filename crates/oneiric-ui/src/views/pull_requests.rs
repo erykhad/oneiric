@@ -1,45 +1,58 @@
 //! The Pull requests panel, as the design canvas's Git & GitHub boards 5
 //! and 6 draw it: the selected thread's pull requests under a header that
-//! names the panel ("Pull requests · this thread") with a refresh button;
-//! the stack as a tree (each pull request indented under the one it
-//! builds on, joined by a line, the thread's own selected), then the
-//! branch's closed ones, each a two-line row; and one pull request opened
-//! from its row, with a back chevron and a link to GitHub: its state,
-//! author and branches, its place in the stack, its details (reviewers,
-//! assignees, labels, milestone, issues), its description as Markdown,
-//! the Merge box with each check and its link, and its activity.
+//! names the panel ("Pull requests this thread"), each a two-line row
+//! under its state's title (Open, Closed, Merged), the one checked out
+//! selected; and one pull request opened from its row, under a back
+//! chevron and its title: its state, number (a link to GitHub), author and
+//! branches, its stack, and its tabs. Conversation has its details
+//! (reviewers, assignees, labels, milestone, issue), its description as
+//! Markdown, what a merge waits for and its activity; Commits and Changes
+//! list its commits and files. At its foot, always in sight, a comment
+//! box and the merge bar ("Merge when ready" and the merge button). Both
+//! headers end as the review's does, with the full-screen button and
+//! "More".
 //!
-//! Later slices' actions have their places here and no controls yet: the
-//! header's "New" (open a pull request), the Merge box's buttons, the
-//! description's Edit, and the activity's comment box and review actions.
+//! Left out until something is behind them: the header's "New", the
+//! details' add buttons, the description's Edit, replying to and
+//! resolving review threads, and drafting or fixing with Claude.
 //!
 //! The view only draws rows; what each says comes from
 //! [`crate::view_model::pull_request_panel`].
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement,
-    Pixels, Role, StatefulInteractiveElement as _, Styled, div, list, prelude::FluentBuilder as _,
-    px, relative, size, svg,
+    Anchor, AnyElement, App, AppContext as _, Context, ElementId, Entity, HighlightStyle,
+    InteractiveElement as _, IntoElement, ParentElement, Pixels, Role,
+    StatefulInteractiveElement as _, Styled, StyledText, Subscription, Window, div, list, px, rems,
+    size, svg,
 };
-use gpui_component::text::TextView;
-use gpui_component::{Icon, v_virtual_list};
+use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::switch::Switch;
+use gpui_component::text::{TextView, TextViewStyle};
+use gpui_component::tooltip::Tooltip;
+use gpui_component::{Disableable as _, Icon, Sizable as _, v_virtual_list};
 
-use super::WorkspaceView;
-use crate::components::{Bar, EmptyState, IconButton, Pane};
+use super::{WorkspaceEvent, WorkspaceView, changes};
+use crate::components::{Bar, EmptyState, IconButton, MenuTrigger, Pane, SplitButton, TriggerFace};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
-    ActiveColors as _, Color, HEADING_WEIGHT, IconSize, Radius, RowHeight, StyledTypography as _,
-    TextSize,
+    ActiveColors as _, Color, ControlSize, HEADING_WEIGHT, IconSize, Radius, RowHeight,
+    StyledTypography as _, TextSize,
 };
 use crate::view_model::Tone;
 use crate::view_model::pull_request_panel::{
-    ActivityDetail, ActivityRow, BACK_LABEL, CheckRow, Chip, ChipKind, ListBody, ListRow, MetaIcon,
-    MetaPart, OPEN_ON_GITHUB_LABEL, OverviewHeader, OverviewItem, PULL_REQUESTS_LABEL, PullRow,
-    REFRESH_LABEL, THIS_THREAD_LABEL,
+    ActivityMark, ActivityRow, BACK_LABEL, CHECKED_OUT_LABEL, CLOSE_LABEL,
+    CLOSE_WITH_COMMENT_LABEL, COMMENT_LABEL, COMMENT_PLACEHOLDER, CheckRow, Chip, ChipKind,
+    CommentBar, CommitRow, ListBody, ListRow, MERGE_WHEN_READY_LABEL, METHOD_LABEL, MergeBar,
+    MergeRow, MergeRowClick, MetaIcon, MetaPart, OPEN_ON_GITHUB_LABEL, OverviewHeader,
+    OverviewItem, PULL_REQUESTS_LABEL, PullRequestKey, PullRequestRequest, PullRow, REFRESH_LABEL,
+    Standing, THIS_THREAD_LABEL, ThreadCard,
 };
 
 pub(super) const PULL_REQUEST_ICON: &str = "icons/git-pull-request.svg";
 const GIT_BRANCH_ICON: &str = "icons/git-branch.svg";
+const STACK_ICON: &str = "icons/git-merge.svg";
 const CHEVRON_LEFT_ICON: &str = "icons/chevron-left.svg";
 const REFRESH_ICON: &str = "icons/refresh-cw.svg";
 const EXTERNAL_LINK_ICON: &str = "icons/external-link.svg";
@@ -47,24 +60,81 @@ const CHECK_ICON: &str = "icons/check.svg";
 const X_ICON: &str = "icons/x.svg";
 const SPINNER_ICON: &str = "icons/loader-circle.svg";
 const COMMENT_ICON: &str = "icons/message-square.svg";
-/// A section's title row: 28 tall, its text at the foot, as board 5's.
-const SECTION_HEIGHT: Pixels = px(28.);
+const MAXIMIZE_ICON: &str = "icons/maximize-2.svg";
+const MINIMIZE_ICON: &str = "icons/minimize-2.svg";
+const COMMENT_MENU_LABEL: &str = "More comment actions";
+const MERGE_MENU_LABEL: &str = "Merge method";
+const EXPAND_LABEL: &str = "Expand comment editor";
+const COLLAPSE_LABEL: &str = "Collapse comment editor";
+/// A state's title in the list: 28 tall, its text at the foot (board 5).
+const LIST_SECTION_HEIGHT: Pixels = px(28.);
+/// A section's title in the overview: 34 tall (board 6).
+const SECTION_HEIGHT: Pixels = px(34.);
 /// A pull request's row: 7 + 20 + 18 + 7, as board 5's.
 const PULL_ROW_HEIGHT: Pixels = px(52.);
-/// How far each level of the stack's tree is indented, and where its
-/// line is drawn within that.
-const TREE_INDENT: f32 = 18.;
-const TREE_LINE: f32 = 7.;
-/// A row's left padding at the tree's root.
-const ROW_LEFT: f32 = 14.;
-/// The detail rows' label column.
-const DETAIL_LABEL_WIDTH: Pixels = px(88.);
-/// An avatar's side in the overview.
-const AVATAR: Pixels = px(18.);
+/// Both boards' left inset, and a row's right one.
+const LEFT: Pixels = px(14.);
+const RIGHT: Pixels = px(12.);
+/// A detail's row, and its label's column.
+const DETAIL_HEIGHT: Pixels = px(34.);
+const DETAIL_LABEL_WIDTH: Pixels = px(74.);
+/// A line of the Merge section, and its icon's column.
+const MERGE_ROW_HEIGHT: Pixels = px(28.);
+const MERGE_MARK_WIDTH: Pixels = px(14.);
+/// An avatar's side, and its initial's size.
+const AVATAR: Pixels = px(16.);
+const AVATAR_TEXT: Pixels = px(9.);
+/// The comment editor: two lines and its padding, or expanded.
+const COMMENT_HEIGHT: Pixels = px(48.);
+const COMMENT_HEIGHT_EXPANDED: Pixels = px(220.);
+
+/// The comment box's field, and whose comment it holds.
+pub(super) struct CommentBox {
+    input: Entity<TextareaState>,
+    on: Option<PullRequestKey>,
+    expanded: bool,
+    _changed: Subscription,
+}
+
+impl CommentBox {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<WorkspaceView>) -> Self {
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(2)
+                .placeholder(COMMENT_PLACEHOLDER)
+        });
+        // The Comment button is dimmed while it is blank.
+        let changed = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                cx.notify();
+            }
+        });
+        Self {
+            input,
+            on: None,
+            expanded: false,
+            _changed: changed,
+        }
+    }
+
+    pub(super) fn text(&self, cx: &App) -> String {
+        self.input.read(cx).value().to_string()
+    }
+
+    fn set_text(&self, text: &str, window: &mut Window, cx: &mut App) {
+        self.input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+    }
+}
 
 impl WorkspaceView {
     /// The Pull requests panel: the open pull request, or the thread's.
-    pub(super) fn render_pull_requests(&mut self, cx: &mut Context<Self>) -> Pane {
+    pub(super) fn render_pull_requests(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Pane {
+        self.follow_comment_box(window, cx);
         if self.model.pull_request_panel().opened().is_some() {
             return self.render_open_pull_request(cx);
         }
@@ -73,30 +143,36 @@ impl WorkspaceView {
             Icon::empty().path(REFRESH_ICON),
         )
         .on_click(cx.listener(|_this, _, _window, cx| {
-            cx.emit(super::WorkspaceEvent::RefreshPullRequests);
+            cx.emit(WorkspaceEvent::RefreshPullRequests);
         }));
-        // The board's "New" (open a pull request) goes here, beside
-        // refresh, with the slice that opens pull requests.
+        let (full_screen, more) = self.panel_buttons(cx);
+        // Board 5's "New" goes after refresh, with the slice that opens
+        // pull requests.
         let header = Bar::header()
             .title(PULL_REQUESTS_LABEL)
-            .meta(THIS_THREAD_LABEL)
-            .end(refresh);
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(cx.colors().color(Color::Placeholder))
+                    .child(THIS_THREAD_LABEL),
+            )
+            .end(refresh)
+            .end(full_screen)
+            .end(more);
         let pane = Pane::new().header(header);
-        let titles = self.thread_titles();
-        let body = self
-            .model
-            .pull_request_panel()
-            .body(self.model.now_ms(), |id| titles.get(&id).cloned());
-        let rows = match body {
+        let rows = match self.model.pull_request_panel().body(self.model.now_ms()) {
             ListBody::Empty(text) => {
                 return pane.body(EmptyState::new(text).size(TextSize::Ui));
             }
-            ListBody::Rows(rows) => rows,
+            // Built once a render, for the sizes and the rows drawn.
+            ListBody::Rows(rows) => std::rc::Rc::new(rows),
         };
         let sizes = rows
             .iter()
             .map(|row| match row {
-                ListRow::Section { .. } | ListRow::Problem(_) => size(px(0.), SECTION_HEIGHT),
+                ListRow::Section { .. } | ListRow::Problem(_) => size(px(0.), LIST_SECTION_HEIGHT),
                 ListRow::Pull(_) => size(px(0.), PULL_ROW_HEIGHT),
             })
             .collect::<Vec<_>>();
@@ -112,20 +188,12 @@ impl WorkspaceView {
                         cx.entity(),
                         "pull-request-rows",
                         std::rc::Rc::new(sizes),
-                        move |this, range: std::ops::Range<usize>, _window, cx| {
-                            let titles = this.thread_titles();
-                            let body = this
-                                .model
-                                .pull_request_panel()
-                                .body(this.model.now_ms(), |id| titles.get(&id).cloned());
-                            let ListBody::Rows(rows) = body else {
-                                return Vec::new();
-                            };
+                        move |_this, range: std::ops::Range<usize>, _window, cx| {
                             range
                                 .filter_map(|index| {
                                     Some(match rows.get(index)?.clone() {
-                                        ListRow::Section { title, note, count } => {
-                                            section(title, note.map(str::to_owned), Some(count), cx)
+                                        ListRow::Section { title, count } => {
+                                            list_section(title, count, cx)
                                         }
                                         ListRow::Pull(pull) => pull_row(pull, cx),
                                         ListRow::Problem(text) => problem(text, cx),
@@ -148,22 +216,16 @@ impl WorkspaceView {
         )
     }
 
-    /// Every thread's title, by id, for "from “Redis client”".
-    fn thread_titles(&self) -> std::collections::HashMap<oneiric_protocol::ThreadId, String> {
-        self.model
-            .threads()
-            .iter()
-            .map(|thread| (thread.id, thread.title.clone()))
-            .collect()
-    }
-
-    /// The open pull request: a back chevron and its title, a link to
-    /// GitHub, then its overview in a list whose blocks differ in height.
+    /// The open pull request: a back chevron and its title, its overview in
+    /// a list whose blocks differ in height, then the comment box and the
+    /// merge bar, which stay in sight.
     fn render_open_pull_request(&mut self, cx: &mut Context<Self>) -> Pane {
         self.sync_pull_request();
-        let panel = self.model.pull_request_panel();
-        let title = panel.open_title().unwrap_or_default();
-        let url = panel.open_url();
+        let title = self
+            .model
+            .pull_request_panel()
+            .open_title()
+            .unwrap_or_default();
         let back = IconButton::new(
             Tag::new(selector::PULL_REQUEST_BACK, Role::Button, BACK_LABEL),
             Icon::empty().path(CHEVRON_LEFT_ICON),
@@ -172,183 +234,428 @@ impl WorkspaceView {
             this.model.pull_request_panel_mut().back();
             cx.notify();
         }));
-        let mut bar = Bar::header().child(
-            div()
-                .ml(px(-6.))
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(back)
-                .child(
-                    svg()
-                        .flex_none()
-                        .path(PULL_REQUEST_ICON)
-                        .size(IconSize::Small.px())
-                        .text_color(cx.colors().color(Color::Muted)),
+        let (full_screen, more) = self.panel_buttons(cx);
+        let bar = Bar::header()
+            .child(
+                div()
+                    .ml(px(-6.))
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(back)
+                    .child(div().min_w_0().truncate().child(title)),
+            )
+            .end(full_screen)
+            .end(more);
+        let overview = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                list(
+                    self.pull_request_list.clone(),
+                    cx.processor(|this, index: usize, _window, cx| {
+                        match this.pull_request_rows.get(index).cloned() {
+                            Some(item) => overview_item(item, cx),
+                            None => div().into_any_element(),
+                        }
+                    }),
                 )
-                .child(div().min_w_0().truncate().child(title)),
-        );
-        if let Some(url) = url {
-            bar = bar.end(
-                IconButton::new(
-                    Tag::new(
-                        selector::PULL_REQUEST_ON_GITHUB,
-                        Role::Button,
-                        OPEN_ON_GITHUB_LABEL,
-                    ),
-                    Icon::empty().path(EXTERNAL_LINK_ICON),
-                )
-                .on_click(move |_, _, cx| cx.open_url(&url)),
-            );
-        }
-        let body = if self.pull_request_rows.is_empty() {
-            div().flex_1().into_any_element()
-        } else {
-            div()
                 .flex_1()
-                .min_h_0()
+                .min_h_0(),
+            )
+            .tagged(Tag::new(
+                selector::PULL_REQUEST_OVERVIEW,
+                Role::List,
+                "Pull request",
+            ))
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col();
+        let panel = self.model.pull_request_panel();
+        let (comment, merge) = (panel.comment_bar(), panel.merge_bar());
+        let problem = panel.action_problem().map(|text| {
+            let colors = cx.colors();
+            div()
+                .flex_none()
+                .px(LEFT)
+                .py_1p5()
+                .border_t_1()
+                .border_color(colors.border)
+                .typography(TextSize::Meta, cx)
+                .text_color(colors.tone(Tone::Error))
+                .line_clamp(4)
+                .child(text.to_owned())
+        });
+        Pane::new().header(bar).body(overview).footer(
+            div()
+                .flex_none()
                 .flex()
                 .flex_col()
-                .child(
-                    list(
-                        self.pull_request_list.clone(),
-                        cx.processor(|this, index: usize, _window, cx| {
-                            match this.pull_request_rows.get(index).cloned() {
-                                Some(item) => overview_item(item, cx),
-                                None => div().into_any_element(),
-                            }
-                        }),
-                    )
-                    .flex_1()
-                    .min_h_0(),
-                )
-                .tagged(Tag::new(
-                    selector::PULL_REQUEST_OVERVIEW,
-                    Role::List,
-                    "Pull request",
-                ))
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .into_any_element()
-        };
-        Pane::new()
-            .header(bar)
-            .body(div().flex_1().min_h_0().flex().flex_col().child(body))
+                .children(problem)
+                .children(comment.map(|bar| self.render_comment_box(bar, cx)))
+                .children(merge.map(|bar| self.render_merge_bar(bar, cx))),
+        )
     }
 
     /// Bring the open pull request's list up to date with its blocks;
-    /// another pull request starts at its top.
+    /// another pull request, or another of its tabs, starts at its top.
     fn sync_pull_request(&mut self) {
-        let opened = self.model.pull_request_panel().opened();
-        let items = self
-            .model
-            .pull_request_panel()
-            .overview(self.model.now_ms());
-        if opened != self.pull_request_shown || items.len() != self.pull_request_rows.len() {
-            self.pull_request_shown = opened;
+        let panel = self.model.pull_request_panel();
+        let shown = panel.opened().map(|number| (number, panel.tab()));
+        let items = panel.overview(self.model.now_ms());
+        if shown != self.pull_request_shown {
+            self.pull_request_shown = shown;
             self.pull_request_list.reset(items.len());
         } else if items != self.pull_request_rows {
-            // A read every minute: measure again where it stands.
-            self.pull_request_list.splice(0..items.len(), items.len());
+            // A read, or a fold: only what differs is measured again, so
+            // the list stays where it is scrolled.
+            let old = &self.pull_request_rows;
+            let same = |a: &OverviewItem, b: &OverviewItem| a == b;
+            let start = old
+                .iter()
+                .zip(&items)
+                .take_while(|(a, b)| same(a, b))
+                .count();
+            let end = old[start..]
+                .iter()
+                .rev()
+                .zip(items[start..].iter().rev())
+                .take_while(|(a, b)| same(a, b))
+                .count();
+            self.pull_request_list
+                .splice(start..old.len() - end, items.len() - end - start);
         }
         self.pull_request_rows = items;
     }
+
+    /// Keep the comment box on the pull request open: its own text for
+    /// each, and empty once GitHub has taken what it held.
+    fn follow_comment_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.model.pull_request_panel().open_key();
+        if self.pull_request_comment.on != open {
+            let text = self.pull_request_comment.text(cx);
+            let panel = self.model.pull_request_panel_mut();
+            if let Some(was) = self.pull_request_comment.on {
+                panel.keep_draft(was, text);
+            }
+            let text = open.map_or_else(String::new, |key| panel.draft(key).to_owned());
+            self.pull_request_comment.on = open;
+            self.pull_request_comment.expanded = false;
+            self.pull_request_comment.set_text(&text, window, cx);
+        }
+        if let Some(key) = open
+            && let Some(sent) = self.model.pull_request_panel_mut().take_sent(key)
+            && self.pull_request_comment.text(cx).trim() == sent
+        {
+            self.pull_request_comment.set_text("", window, cx);
+            self.pull_request_comment.expanded = false;
+        }
+    }
+
+    /// Ask the daemon for what the panel says to, if anything.
+    fn act_on_pull_request(&mut self, request: Option<PullRequestRequest>, cx: &mut Context<Self>) {
+        if let Some(request) = request {
+            cx.emit(WorkspaceEvent::ActOnPullRequest(request));
+        }
+        cx.notify();
+    }
+
+    /// Board 6's comment box, built as the commit box is: the field with
+    /// the expand button beside it, then the Comment split button.
+    fn render_comment_box(&self, bar: CommentBar, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.colors().clone();
+        let expanded = self.pull_request_comment.expanded;
+        let blank = self.pull_request_comment.text(cx).trim().is_empty();
+        let field = div()
+            .size_full()
+            .child(
+                Textarea::new(&self.pull_request_comment.input)
+                    .appearance(false)
+                    .small()
+                    .h_full()
+                    .typography(TextSize::Ui, cx),
+            )
+            .tagged(Tag::new(
+                selector::PULL_REQUEST_COMMENT_INPUT,
+                Role::TextInput,
+                COMMENT_PLACEHOLDER,
+            ))
+            // The tag's wrapper is what the row lays out.
+            .flex_1()
+            .min_w_0()
+            .h_full();
+        let expand = IconButton::new(
+            Tag::new(
+                selector::PULL_REQUEST_COMMENT_EXPAND,
+                Role::Button,
+                if expanded {
+                    COLLAPSE_LABEL
+                } else {
+                    EXPAND_LABEL
+                },
+            ),
+            Icon::empty().path(if expanded {
+                MINIMIZE_ICON
+            } else {
+                MAXIMIZE_ICON
+            }),
+        )
+        .on_click(cx.listener(|this, _, _window, cx| {
+            this.pull_request_comment.expanded = !this.pull_request_comment.expanded;
+            cx.notify();
+        }));
+        let view = cx.entity().downgrade();
+        let close_label = if blank {
+            CLOSE_LABEL
+        } else {
+            CLOSE_WITH_COMMENT_LABEL
+        };
+        let (can_comment, can_close) = (bar.free && !blank, bar.free && bar.can_close);
+        let menu = MenuTrigger::new(
+            Tag::new(
+                selector::PULL_REQUEST_COMMENT_MENU,
+                Role::Button,
+                COMMENT_MENU_LABEL,
+            ),
+            TriggerFace::SplitEnd,
+        )
+        .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+            let (comment, close) = (view.clone(), view.clone());
+            menu.item(
+                PopupMenuItem::new(COMMENT_LABEL)
+                    .disabled(!can_comment)
+                    .on_click(move |_, _, cx| {
+                        let _ = comment.update(cx, |this, cx| this.comment_on_pull_request(cx));
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(close_label)
+                    .disabled(!can_close)
+                    .on_click(move |_, _, cx| {
+                        let _ = close.update(cx, |this, cx| {
+                            let text = this.pull_request_comment.text(cx);
+                            let request = this.model.pull_request_panel_mut().close(&text);
+                            this.act_on_pull_request(request, cx);
+                        });
+                    }),
+            )
+        });
+        let comment = SplitButton::new(
+            Tag::new(selector::PULL_REQUEST_COMMENT, Role::Button, bar.label),
+            menu,
+        )
+        .disabled(!can_comment)
+        .on_click(cx.listener(|this, _, _window, cx| this.comment_on_pull_request(cx)));
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(colors.surface_raised)
+            .border_t_1()
+            .border_color(colors.border)
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .pt_1p5()
+                    .pl_1()
+                    .pr_1p5()
+                    .h(if expanded {
+                        COMMENT_HEIGHT_EXPANDED
+                    } else {
+                        COMMENT_HEIGHT
+                    })
+                    .child(field)
+                    .child(div().flex_none().child(expand)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .pt_1()
+                    .px_2()
+                    .pb_2()
+                    .child(comment),
+            )
+            .into_any_element()
+    }
+
+    fn comment_on_pull_request(&mut self, cx: &mut Context<Self>) {
+        let text = self.pull_request_comment.text(cx);
+        let request = self.model.pull_request_panel_mut().comment(&text);
+        self.act_on_pull_request(request, cx);
+    }
+
+    /// Board 6's merge bar: "Merge when ready" and the merge button, whose
+    /// menu picks the method.
+    fn render_merge_bar(&self, bar: MergeBar, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.colors().clone();
+        let mut switch = Switch::new("pull-request-merge-when-ready")
+            .small()
+            .checked(bar.when_ready)
+            .disabled(bar.when_ready_locked.is_some())
+            .on_click(cx.listener(|this, on: &bool, _window, cx| {
+                let request = this
+                    .model
+                    .pull_request_panel_mut()
+                    .set_merge_when_ready(*on);
+                this.act_on_pull_request(request, cx);
+            }));
+        if let Some(why) = bar.when_ready_locked {
+            switch = switch.tooltip(why);
+        }
+        let when_ready = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .typography(TextSize::Meta, cx)
+            .text_color(colors.color(Color::Secondary))
+            .child(switch.tagged_switch())
+            .child(div().min_w_0().truncate().child(MERGE_WHEN_READY_LABEL));
+        let view = cx.entity().downgrade();
+        let methods = bar.methods.clone();
+        let menu = MenuTrigger::new(
+            Tag::new(
+                selector::PULL_REQUEST_MERGE_MENU,
+                Role::Button,
+                MERGE_MENU_LABEL,
+            ),
+            TriggerFace::FilledEnd,
+        )
+        .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+            menu = menu.label(METHOD_LABEL);
+            for (method, label, picked) in methods.clone() {
+                let view = view.clone();
+                menu = menu.item(PopupMenuItem::new(label).checked(picked).on_click(
+                    move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.model.pull_request_panel_mut().choose_method(method);
+                            cx.notify();
+                        });
+                    },
+                ));
+            }
+            menu
+        });
+        let mut merge = SplitButton::new(
+            Tag::new(selector::PULL_REQUEST_MERGE, Role::Button, bar.label),
+            menu,
+        )
+        .fill(Tone::Success)
+        .disabled(bar.blocked.is_some())
+        .on_click(cx.listener(|this, _, _window, cx| {
+            let request = this.model.pull_request_panel_mut().merge();
+            this.act_on_pull_request(request, cx);
+        }));
+        if let Some(why) = bar.blocked {
+            merge = merge.tooltip(why);
+        }
+        div()
+            .flex_none()
+            .px_3()
+            .py_2p5()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .border_t_1()
+            .border_color(colors.border)
+            .child(when_ready.min_w_0())
+            .child(merge)
+            .into_any_element()
+    }
 }
 
-/// A section's title, what it says on the right, and its count: "Stack
-/// merges bottom-up · 3", as board 5's.
-fn section(
-    title: &'static str,
-    note: Option<String>,
-    count: Option<usize>,
-    cx: &App,
-) -> AnyElement {
-    let colors = cx.colors();
-    let mut row = div()
-        .h(SECTION_HEIGHT)
-        .pl(px(ROW_LEFT))
-        .pr_3()
+/// The "Merge when ready" switch, named for the accessibility tree.
+trait TaggedSwitch {
+    fn tagged_switch(self) -> AnyElement;
+}
+
+impl TaggedSwitch for Switch {
+    fn tagged_switch(self) -> AnyElement {
+        div()
+            .flex_none()
+            .child(self)
+            .tagged(Tag::new(
+                selector::PULL_REQUEST_MERGE_WHEN_READY,
+                Role::Switch,
+                MERGE_WHEN_READY_LABEL,
+            ))
+            .flex_none()
+            .into_any_element()
+    }
+}
+
+/// A state's title and how many pull requests are in it: "Open 2".
+fn list_section(title: &'static str, count: usize, cx: &App) -> AnyElement {
+    div()
+        .h(LIST_SECTION_HEIGHT)
+        .pl(LEFT)
+        .pr(RIGHT)
         .pb_1()
         .flex()
         .items_end()
         .gap_1p5()
         .typography(TextSize::Meta, cx)
-        .text_color(colors.color(Color::Muted))
-        .child(div().flex_1().child(title));
-    if let Some(note) = note {
-        row = row.child(div().text_color(colors.color(Color::Secondary)).child(note));
-        if count.is_some() {
-            row = row.child(div().text_color(colors.color(Color::Disabled)).child("·"));
-        }
-    }
-    row.children(count.map(|count| div().child(count.to_string())))
+        .text_color(cx.colors().color(Color::Placeholder))
+        .child(div().flex_1().child(title))
+        .child(count.to_string())
         .into_any_element()
 }
 
 /// A line saying why what is shown may be out of date.
 fn problem(text: String, cx: &App) -> AnyElement {
-    let colors = cx.colors();
     div()
-        .min_h(SECTION_HEIGHT)
-        .pl(px(ROW_LEFT))
-        .pr_3()
+        .min_h(LIST_SECTION_HEIGHT)
+        .pl(LEFT)
+        .pr(RIGHT)
         .flex()
         .items_center()
         .typography(TextSize::Meta, cx)
-        .text_color(colors.tone(Tone::Warning))
+        .text_color(cx.colors().tone(Tone::Warning))
         .child(div().min_w_0().truncate().child(text))
         .into_any_element()
 }
 
 /// A pull request's row: its state's icon, its title and number over who
-/// opened it and how it stands, indented by its depth in the stack with
-/// a line to the one it builds on; the thread's own selected.
+/// opened it and how it stands; the one checked out selected.
 fn pull_row(pull: PullRow, cx: &mut Context<WorkspaceView>) -> AnyElement {
     let colors = cx.colors();
-    let depth = pull.depth as f32;
-    let left = ROW_LEFT + TREE_INDENT * depth;
-    let line = colors.border_strong;
-    // The line to the row it builds on: down from the row above, then
-    // across to this row's icon.
-    let connector = if pull.depth > 0 {
-        let x = ROW_LEFT + TREE_INDENT * (depth - 1.) + TREE_LINE;
-        vec![
-            div()
-                .absolute()
-                .left(px(x))
-                .top(px(0.))
-                .h(relative(0.5))
-                .w(px(1.))
-                .bg(line),
-            div()
-                .absolute()
-                .left(px(x))
-                .top(relative(0.5))
-                .w(px(TREE_INDENT - TREE_LINE - 2.))
-                .h(px(1.))
-                .bg(line),
-        ]
-    } else {
-        Vec::new()
-    };
     let number = pull.number;
-    let meta = meta_line(pull.meta, cx);
+    let checked_out = pull.checked_out.then(|| {
+        div()
+            .flex_none()
+            .typography(TextSize::Hint, cx)
+            .text_color(colors.tone(Tone::Accent))
+            .child(CHECKED_OUT_LABEL)
+    });
+    let meta = div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .typography(TextSize::Meta, cx)
+        .text_color(colors.color(Color::Muted))
+        .children(pull.meta.into_iter().map(|part| meta_part(part, cx)))
+        .children(checked_out);
     div()
         .id(ElementId::Name(selector::pull_request(number).into()))
-        .relative()
         .h(PULL_ROW_HEIGHT)
-        .pl(px(left))
-        .pr_3()
+        .pl(LEFT)
+        .pr(RIGHT)
         .py(px(7.))
         .flex()
         .gap(px(10.))
-        .when(pull.own, |row| row.bg(colors.element_selected))
+        .when(pull.checked_out, |row| row.bg(colors.element_selected))
         .hover(|style| style.bg(colors.ghost_element_hover))
         .cursor_pointer()
-        .children(connector)
         .child(
             div()
                 .flex_none()
@@ -361,7 +668,11 @@ fn pull_row(pull: PullRow, cx: &mut Context<WorkspaceView>) -> AnyElement {
                     svg()
                         .path(PULL_REQUEST_ICON)
                         .size(IconSize::Small.px())
-                        .text_color(colors.tone(pull.tone)),
+                        .text_color(
+                            // A draft is grey, as the canvas draws it.
+                            pull.tone
+                                .map_or(colors.color(Color::Disabled), |tone| colors.tone(tone)),
+                        ),
                 ),
         )
         .child(
@@ -388,7 +699,7 @@ fn pull_row(pull: PullRow, cx: &mut Context<WorkspaceView>) -> AnyElement {
                             div()
                                 .flex_none()
                                 .typography(TextSize::Meta, cx)
-                                .text_color(colors.color(Color::Muted))
+                                .text_color(colors.color(Color::Placeholder))
                                 .child(pull.number_label),
                         ),
                 )
@@ -406,81 +717,89 @@ fn pull_row(pull: PullRow, cx: &mut Context<WorkspaceView>) -> AnyElement {
         .into_any_element()
 }
 
-fn meta_icon(icon: MetaIcon) -> &'static str {
+fn icon_path(icon: MetaIcon) -> &'static str {
     match icon {
         MetaIcon::Check => CHECK_ICON,
         MetaIcon::Cross => X_ICON,
         MetaIcon::Pending => SPINNER_ICON,
         MetaIcon::Comment => COMMENT_ICON,
+        MetaIcon::Stack => STACK_ICON,
     }
 }
 
-/// A row's second line: its parts, 10 apart, each with its icon and tone.
-fn meta_line(parts: Vec<MetaPart>, cx: &App) -> AnyElement {
+/// A part of a row's second line: its icon and text, each in its tone.
+fn meta_part(part: MetaPart, cx: &App) -> AnyElement {
     let colors = cx.colors();
-    let mut line = div()
-        .min_w_0()
+    let quiet = colors.color(Color::Muted);
+    div()
+        .flex_none()
         .flex()
         .items_center()
-        .gap(px(10.))
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .typography(TextSize::Meta, cx)
-        .text_color(colors.color(Color::Secondary));
-    for part in parts {
-        let tone = part.tone.map(|tone| colors.tone(tone));
-        let mut piece = div().flex_none().flex().items_center().gap_1();
-        if let Some(icon) = part.icon {
-            piece = piece.child(
-                svg()
-                    .path(meta_icon(icon))
-                    .size(px(11.))
-                    .text_color(tone.unwrap_or(colors.color(Color::Secondary))),
-            );
-        }
-        let piece = piece.child(part.text);
-        line = line.child(match tone {
-            Some(tone) => piece.text_color(tone),
-            None => piece,
-        });
-    }
-    line.into_any_element()
+        .gap_1()
+        .text_color(part.tone.map_or(quiet, |tone| colors.tone(tone)))
+        .children(part.icon.map(|(icon, tone)| {
+            svg()
+                .path(icon_path(icon))
+                .size(px(11.))
+                .text_color(tone.map_or(quiet, |tone| colors.tone(tone)))
+        }))
+        .child(part.text)
+        .into_any_element()
 }
 
 /// One block of the open pull request, as wide as the panel.
 fn overview_item(item: OverviewItem, cx: &mut Context<WorkspaceView>) -> AnyElement {
+    let block = match item {
+        OverviewItem::Header(header) => overview_header(header, cx),
+        OverviewItem::Section { title, line } => section(title, line, cx),
+        OverviewItem::Detail { label, values } => detail(label, values, cx),
+        OverviewItem::Markdown { key, text } => div()
+            .px(LEFT)
+            .pt(px(2.))
+            .pb_3()
+            .child(markdown(key, text, cx))
+            .into_any_element(),
+        OverviewItem::Note(text) => div()
+            .px(LEFT)
+            .pt(px(2.))
+            .pb_3()
+            .typography(TextSize::Meta, cx)
+            .text_color(cx.colors().color(Color::Muted))
+            .child(text)
+            .into_any_element(),
+        OverviewItem::Merge(row) => merge_row(row, cx),
+        OverviewItem::Check(check) => check_row(check, cx),
+        OverviewItem::Activity(row) => activity_row(row, cx),
+        OverviewItem::Commit(commit) => commit_row(commit, cx),
+        // Nothing to stage: `busy` never matters.
+        OverviewItem::File(index, file) => changes::file_row(index, file, false, cx),
+        OverviewItem::Gap => div().h_2().into_any_element(),
+        OverviewItem::Problem(text) => div().py_1().child(problem(text, cx)).into_any_element(),
+    };
     div()
         .w_full()
         .flex()
         .flex_col()
-        .child(overview_block(item, cx))
+        .child(block)
         .into_any_element()
 }
 
-fn overview_block(item: OverviewItem, cx: &mut Context<WorkspaceView>) -> AnyElement {
-    match item {
-        OverviewItem::Header(header) => overview_header(header, cx),
-        OverviewItem::Section { title, note } => div()
-            .pt_2()
-            .child(section(title, note, None, cx))
-            .into_any_element(),
-        OverviewItem::Detail { label, values } => detail(label, values, cx),
-        OverviewItem::Markdown { key, text } => markdown(key, text, cx),
-        OverviewItem::Note(text) => {
-            let colors = cx.colors();
-            div()
-                .px(px(ROW_LEFT))
-                .py_1()
-                .typography(TextSize::Meta, cx)
-                .text_color(colors.color(Color::Muted))
-                .child(text)
-                .into_any_element()
-        }
-        OverviewItem::Check(check) => check_row(check, cx),
-        OverviewItem::Merge { tone, text, state } => merge_row(tone, text, state, cx),
-        OverviewItem::Activity(row) => activity_row(row, cx),
-        OverviewItem::Problem(text) => div().py_1().child(problem(text, cx)).into_any_element(),
-    }
+/// A section's title, muted at the foot of its 34px, a line over it.
+fn section(title: &'static str, line: bool, cx: &App) -> AnyElement {
+    let colors = cx.colors();
+    div()
+        .h(SECTION_HEIGHT)
+        .px(LEFT)
+        .pb_1p5()
+        .flex()
+        .items_end()
+        .when(line, |section| {
+            section.border_t_1().border_color(colors.border)
+        })
+        .typography(TextSize::Meta, cx)
+        .text_color(colors.color(Color::Placeholder))
+        .child(title)
+        .into_any_element()
 }
 
 /// A person's initial in a circle.
@@ -495,120 +814,219 @@ fn avatar(initial: String, cx: &App) -> AnyElement {
         .justify_center()
         .bg(colors.avatar_background)
         .text_color(colors.text)
-        .typography(TextSize::Hint, cx)
+        .text_size(AVATAR_TEXT)
+        .line_height(AVATAR)
         .font_weight(HEADING_WEIGHT)
         .child(initial)
         .into_any_element()
 }
 
-/// The open pull request's head: its state, number, who opened it when
-/// and what it changes; its branches; its place in the stack.
-fn overview_header(header: OverviewHeader, cx: &App) -> AnyElement {
-    let colors = cx.colors();
+/// The block over the open pull request's sections: its state, number
+/// (which opens it on GitHub), who opened it when and what it changes; its
+/// branches; its stack; its tabs.
+fn overview_header(header: OverviewHeader, cx: &mut Context<WorkspaceView>) -> AnyElement {
+    let colors = cx.colors().clone();
     let (word, tone) = header.state;
+    let tone = tone.map_or(colors.color(Color::Muted), |tone| colors.tone(tone));
     let state = div()
         .flex_none()
         .h(px(20.))
-        .px_2()
+        .px(px(7.))
         .flex()
         .items_center()
         .gap_1()
         .rounded(Radius::Full.px())
-        .bg(colors.tone(tone).opacity(0.18))
-        .text_color(colors.tone(tone))
-        .typography(TextSize::Meta, cx)
-        .child(
-            svg()
-                .path(PULL_REQUEST_ICON)
-                .size(px(12.))
-                .text_color(colors.tone(tone)),
-        )
+        .bg(tone.opacity(0.13))
+        .text_color(tone)
+        .child(svg().path(PULL_REQUEST_ICON).size(px(11.)).text_color(tone))
         .child(word);
+    let (url, text) = (header.url, colors.text);
+    let number = div()
+        .id(selector::PULL_REQUEST_ON_GITHUB)
+        .flex_none()
+        .text_color(colors.color(Color::Placeholder))
+        .cursor_pointer()
+        .hover(move |style| style.text_color(text).underline())
+        .tooltip(|window, cx| Tooltip::new(OPEN_ON_GITHUB_LABEL).build(window, cx))
+        .on_click(move |_, _, cx| cx.open_url(&url))
+        .child(header.number_label)
+        .tagged(Tag::new(
+            selector::PULL_REQUEST_ON_GITHUB,
+            Role::Link,
+            OPEN_ON_GITHUB_LABEL,
+        ))
+        .flex_none();
     let first = div()
         .flex()
         .items_center()
         .gap_2()
-        .typography(TextSize::Meta, cx)
         .text_color(colors.color(Color::Muted))
         .child(state)
-        .child(div().flex_none().child(header.number_label))
+        .child(number)
         .child(avatar(header.initial, cx))
-        .child(div().min_w_0().truncate().child(header.opened))
-        .child(div().flex_1())
+        .child(div().flex_1().min_w_0().truncate().child(header.opened))
         .child(
             div()
                 .flex_none()
-                .text_color(colors.tone(Tone::Added))
-                .child(header.additions),
-        )
-        .child(
-            div()
-                .flex_none()
-                .text_color(colors.tone(Tone::Deleted))
-                .child(header.deletions),
+                .flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_color(colors.tone(Tone::Added))
+                        .child(header.additions),
+                )
+                .child(
+                    div()
+                        .text_color(colors.tone(Tone::Deleted))
+                        .child(header.deletions),
+                ),
         );
+    let branch = |name: String| {
+        div()
+            .min_w_0()
+            .truncate()
+            .typography(TextSize::CodeSmall, cx)
+            .child(name)
+    };
     let branches = div()
+        .mt_1p5()
         .flex()
         .items_center()
-        .gap_1p5()
-        .typography(TextSize::CodeSmall, cx)
-        .text_color(colors.color(Color::Secondary))
-        .child(
-            svg()
-                .flex_none()
-                .path(GIT_BRANCH_ICON)
-                .size(px(12.))
-                .text_color(colors.color(Color::Muted)),
-        )
-        .child(div().min_w_0().truncate().child(header.branches));
-    let stack = header.stack.map(|stack| {
+        .gap_1()
+        .text_color(colors.color(Color::Muted))
+        .child(branch(header.head_branch))
+        .child(div().flex_none().child("→"))
+        .child(branch(header.base_branch));
+    let stack = (!header.stack.is_empty()).then(|| {
+        let mut line = div()
+            .mt_2()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(2.))
+            .text_color(colors.color(Color::Placeholder))
+            .child(
+                svg()
+                    .flex_none()
+                    .path(STACK_ICON)
+                    .size(px(12.))
+                    .text_color(colors.color(Color::Placeholder)),
+            )
+            .child(div().mr_1().child("Stack"));
+        for (index, step) in header.stack.into_iter().enumerate() {
+            if index > 0 {
+                line = line.child(div().text_color(colors.color(Color::Disabled)).child("←"));
+            }
+            let chip = div()
+                .h(px(20.))
+                .px_1p5()
+                .flex()
+                .items_center()
+                .rounded(Radius::Control.px())
+                .text_color(colors.color(Color::Muted))
+                .when(step.current, |chip| {
+                    chip.bg(colors.element_selected).text_color(colors.text)
+                })
+                .child(step.label);
+            line = line.child(match step.pull {
+                Some((number, title)) if !step.current => {
+                    let (hover, label) = (colors.ghost_element_hover, title.clone());
+                    let selector = selector::pull_request_step(number);
+                    chip.id(ElementId::Name(selector.clone().into()))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover).text_color(text))
+                        .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.model.pull_request_panel_mut().open(number);
+                            cx.notify();
+                        }))
+                        .tagged(Tag::new(selector, Role::Button, label))
+                        .into_any_element()
+                }
+                _ => chip.into_any_element(),
+            });
+        }
+        line
+    });
+    let tabs = header.tabs.into_iter().map(|(tab, count, open)| {
+        let selector = selector::pull_request_tab(tab.label());
+        let hover = colors.element_selected;
         div()
+            .id(ElementId::Name(selector.clone().into()))
+            .h(ControlSize::Small.height())
             .flex()
             .items_center()
-            .gap_1p5()
-            .typography(TextSize::Meta, cx)
-            .text_color(colors.color(Color::Secondary))
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(colors.color(Color::Muted))
-                    .child("Stack"),
-            )
-            .child(div().min_w_0().truncate().child(stack))
+            .justify_center()
+            .gap(px(5.))
+            .rounded(Radius::Control.px())
+            .whitespace_nowrap()
+            .map(|item| {
+                if open {
+                    item.bg(colors.element_filled).text_color(text)
+                } else {
+                    item.text_color(colors.color(Color::Muted))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover).text_color(text))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.model.pull_request_panel_mut().select_tab(tab);
+                            cx.notify();
+                        }))
+                }
+            })
+            .child(tab.label())
+            .children(count.map(|count| count.to_string()))
+            .tagged(Tag::new(selector, Role::Tab, tab.label()))
+            // The tag's wrapper is what the row lays out: it shares the
+            // width.
+            .flex_1()
+            .min_w_0()
     });
-    div()
-        .px(px(ROW_LEFT))
-        .pt_3()
-        .pb_2()
+    let tabs = div()
+        .mt_2p5()
+        .p(px(2.))
         .flex()
-        .flex_col()
-        .gap_1p5()
+        .gap(px(2.))
+        .rounded(Radius::Block.px())
+        .bg(colors.window_background)
+        .children(tabs.collect::<Vec<_>>());
+    div()
+        .px(LEFT)
+        .py_2p5()
         .border_b_1()
         .border_color(colors.border)
-        .child(
-            div()
-                .typography(TextSize::Prose, cx)
-                .font_weight(HEADING_WEIGHT)
-                .text_color(colors.text)
-                .child(header.title),
-        )
+        .typography(TextSize::Meta, cx)
         .child(first)
         .child(branches)
         .children(stack)
+        .child(tabs)
         .into_any_element()
 }
 
 /// A detail's label and its values, wrapping.
 fn detail(label: &'static str, values: Vec<Chip>, cx: &App) -> AnyElement {
     let colors = cx.colors();
+    let quiet = colors.color(Color::Placeholder);
     let values = values.into_iter().map(|chip| match chip.kind {
         ChipKind::Person { initial, verdict } => div()
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(5.))
             .child(avatar(initial, cx))
-            .child(div().text_color(colors.text).child(chip.text))
-            .children(verdict.map(|(tone, word)| div().text_color(colors.tone(tone)).child(word)))
+            .child(chip.text)
+            .children(verdict.map(|standing| {
+                match standing {
+                    Standing::Approved => svg()
+                        .path(CHECK_ICON)
+                        .size(px(11.))
+                        .text_color(colors.tone(Tone::Success))
+                        .into_any_element(),
+                    Standing::Word(word, tone) => div()
+                        .typography(TextSize::Meta, cx)
+                        .text_color(tone.map_or(quiet, |tone| colors.tone(tone)))
+                        .child(word)
+                        .into_any_element(),
+                }
+            }))
             .into_any_element(),
         ChipKind::Label(tone) => div()
             .h(px(20.))
@@ -619,6 +1037,7 @@ fn detail(label: &'static str, values: Vec<Chip>, cx: &App) -> AnyElement {
             .rounded(Radius::Full.px())
             .border_1()
             .border_color(colors.border_strong)
+            .typography(TextSize::Meta, cx)
             .text_color(colors.color(Color::Secondary))
             .child(
                 div()
@@ -629,25 +1048,27 @@ fn detail(label: &'static str, values: Vec<Chip>, cx: &App) -> AnyElement {
             )
             .child(chip.text)
             .into_any_element(),
-        ChipKind::Text(tone) => div()
-            .text_color(tone.map_or(colors.color(Color::Secondary), |tone| colors.tone(tone)))
+        ChipKind::Text => div().min_w_0().child(chip.text).into_any_element(),
+        ChipKind::Aside => div()
+            .typography(TextSize::Meta, cx)
+            .text_color(quiet)
             .child(chip.text)
             .into_any_element(),
     });
     div()
-        .px(px(ROW_LEFT))
-        .py(px(4.))
+        .min_h(DETAIL_HEIGHT)
+        .px(LEFT)
+        .py(px(5.))
         .flex()
-        .items_start()
-        .gap_2()
-        .typography(TextSize::Meta, cx)
+        .items_center()
+        .gap(px(10.))
+        .typography(TextSize::Ui, cx)
+        .text_color(colors.text)
         .child(
             div()
                 .flex_none()
                 .w(DETAIL_LABEL_WIDTH)
-                .h(px(20.))
-                .flex()
-                .items_center()
+                .typography(TextSize::Meta, cx)
                 .text_color(colors.color(Color::Muted))
                 .child(label),
         )
@@ -655,70 +1076,159 @@ fn detail(label: &'static str, values: Vec<Chip>, cx: &App) -> AnyElement {
             div()
                 .flex_1()
                 .min_w_0()
-                .min_h(px(20.))
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap_x_3()
-                .gap_y_1()
+                .gap_1p5()
                 .children(values),
         )
         .into_any_element()
 }
 
-/// Markdown, rendered as the conversation renders a reply.
+/// Markdown at the panel's own size: 13/20, its headings only heavier.
 fn markdown(key: String, text: String, cx: &App) -> AnyElement {
-    let colors = cx.colors();
     div()
-        .px(px(ROW_LEFT))
-        .py_1()
-        .typography(TextSize::Prose, cx)
-        .text_color(colors.color(Color::Default))
-        .child(TextView::markdown(ElementId::Name(key.into()), text))
+        .typography(TextSize::Ui, cx)
+        .text_color(cx.colors().text)
+        .child(
+            TextView::markdown(ElementId::Name(key.into()), text).style(
+                TextViewStyle::default()
+                    .paragraph_gap(rems(0.5))
+                    .heading_font_size(|_, _| TextSize::Ui.size()),
+            ),
+        )
         .into_any_element()
 }
 
-/// A check: its state's icon, its name and group, its state; it opens its
-/// details on GitHub.
+/// A line of the Merge section: its mark, what it is about, how it
+/// stands. A click lists the checks, or opens the pull request it names.
+fn merge_row(row: MergeRow, cx: &mut Context<WorkspaceView>) -> AnyElement {
+    let colors = cx.colors();
+    let tone = colors.tone(row.tone);
+    let mark = match row.icon {
+        Some(icon) => svg()
+            .path(icon_path(icon))
+            .size(px(13.))
+            .text_color(tone)
+            .into_any_element(),
+        None => div().size_2().rounded_full().bg(tone).into_any_element(),
+    };
+    let line = div()
+        .h(MERGE_ROW_HEIGHT)
+        .pl(LEFT)
+        .pr(RIGHT)
+        .flex()
+        .items_center()
+        .gap_2()
+        .typography(TextSize::Ui, cx)
+        .text_color(colors.text)
+        .child(
+            div()
+                .flex_none()
+                .w(MERGE_MARK_WIDTH)
+                .flex()
+                .justify_center()
+                .child(mark),
+        )
+        .child(div().flex_none().child(row.title.clone()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(colors.color(Color::Muted))
+                .child(row.detail),
+        )
+        .child(
+            div()
+                .flex_none()
+                .typography(TextSize::Meta, cx)
+                .text_color(
+                    row.state_tone
+                        .map_or(colors.color(Color::Muted), |tone| colors.tone(tone)),
+                )
+                .child(row.state),
+        );
+    let Some(click) = row.click else {
+        return line.into_any_element();
+    };
+    let (selector, label) = match click {
+        MergeRowClick::ToggleChecks => (
+            selector::PULL_REQUEST_CHECKS.to_owned(),
+            "Show or hide each check".to_owned(),
+        ),
+        MergeRowClick::Open(number) => (
+            format!("{}-first", selector::pull_request_step(number)),
+            format!("Open {}", row.title),
+        ),
+    };
+    let tooltip = label.clone();
+    let hover = colors.ghost_element_hover;
+    line.id(ElementId::Name(selector.clone().into()))
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            let panel = this.model.pull_request_panel_mut();
+            match click {
+                MergeRowClick::ToggleChecks => panel.toggle_checks(),
+                MergeRowClick::Open(number) => panel.open(number),
+            }
+            cx.notify();
+        }))
+        .tagged(Tag::new(selector, Role::Button, label))
+        .into_any_element()
+}
+
+/// A check, in from the checks' line: its state's icon, its name and
+/// group, its state; it opens its details on GitHub.
 fn check_row(check: CheckRow, cx: &App) -> AnyElement {
     let colors = cx.colors();
     let tone = colors.tone(check.tone);
-    let name = check.name.clone();
     let row = div()
-        .id(ElementId::Name(format!("check-{name}").into()))
+        .id(ElementId::Name(
+            // Two runs of one check differ in where their details are.
+            format!(
+                "check-{}-{}",
+                check.name,
+                check.url.as_deref().unwrap_or("")
+            )
+            .into(),
+        ))
         .h(RowHeight::List.height())
-        .px(px(ROW_LEFT))
+        .pl(LEFT + MERGE_MARK_WIDTH + px(8.))
+        .pr(RIGHT)
         .flex()
         .items_center()
         .gap_2()
         .typography(TextSize::Meta, cx)
-        .hover(|style| style.bg(colors.ghost_element_hover))
         .child(
             svg()
                 .flex_none()
-                .path(meta_icon(check.icon))
-                .size(px(12.))
+                .path(icon_path(check.icon))
+                .size(px(11.))
                 .text_color(tone),
         )
         .child(div().flex_none().text_color(colors.text).child(check.name))
-        .children(check.group.map(|group| {
+        .child(
             div()
+                .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_color(colors.color(Color::Muted))
-                .child(group)
-        }))
-        .child(div().flex_1())
+                .text_color(colors.color(Color::Placeholder))
+                .children(check.group),
+        )
         .child(div().flex_none().text_color(tone).child(check.state));
     match check.url {
         Some(url) => row
             .cursor_pointer()
+            .hover(|style| style.bg(colors.ghost_element_hover))
             .child(
                 svg()
                     .flex_none()
                     .path(EXTERNAL_LINK_ICON)
                     .size(px(11.))
-                    .text_color(colors.color(Color::Muted)),
+                    .text_color(colors.color(Color::Placeholder)),
             )
             .on_click(move |_, _, cx| cx.open_url(&url))
             .into_any_element(),
@@ -726,142 +1236,221 @@ fn check_row(check: CheckRow, cx: &App) -> AnyElement {
     }
 }
 
-/// A line of the Merge box: a dot in its tone, what it says, its state.
-fn merge_row(tone: Tone, text: String, state: String, cx: &App) -> AnyElement {
+/// `who` in the text's colour, then the rest in the line's own.
+fn named(who: &str, rest: &str, who_color: gpui::Hsla) -> StyledText {
+    StyledText::new(format!("{who} {rest}")).with_highlights([(
+        0..who.len(),
+        HighlightStyle {
+            color: Some(who_color),
+            ..HighlightStyle::default()
+        },
+    )])
+}
+
+/// An item of the activity: its mark, who did what when, then the commits,
+/// the text or the review threads it holds.
+fn activity_row(row: ActivityRow, cx: &App) -> AnyElement {
     let colors = cx.colors();
-    div()
-        .h(RowHeight::List.height())
-        .px(px(ROW_LEFT))
+    let mark = match row.mark {
+        ActivityMark::Person(initial) => avatar(initial, cx),
+        ActivityMark::Commits => svg()
+            .path(GIT_BRANCH_ICON)
+            .size(px(13.))
+            .text_color(colors.color(Color::Placeholder))
+            .into_any_element(),
+        ActivityMark::State(tone) => svg()
+            .path(PULL_REQUEST_ICON)
+            .size(px(13.))
+            .text_color(tone.map_or(colors.color(Color::Muted), |tone| colors.tone(tone)))
+            .into_any_element(),
+    };
+    let headline = div()
         .flex()
-        .items_center()
-        .gap_2()
+        .gap_1p5()
+        .text_color(colors.color(Color::Muted))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(named(&row.actor, &row.action, colors.text)),
+        )
+        .children(row.age.map(|age| {
+            div()
+                .flex_none()
+                .text_color(colors.color(Color::Placeholder))
+                .child(age)
+        }));
+    let commits = (!row.commits.is_empty()).then(|| {
+        div()
+            .flex()
+            .flex_col()
+            .children(row.commits.into_iter().map(|(oid, headline)| {
+                div()
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_none()
+                            .typography(TextSize::CodeSmall, cx)
+                            .text_color(colors.color(Color::Placeholder))
+                            .child(oid),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(colors.color(Color::Secondary))
+                            .child(headline),
+                    )
+            }))
+    });
+    let body = row.body.map(|body| {
+        div()
+            .px(px(10.))
+            .py_1p5()
+            .rounded(Radius::Block.px())
+            .border_1()
+            .border_color(colors.border)
+            .child(markdown(format!("{}-body", row.key), body, cx))
+    });
+    let resolved = row.resolved.map(|resolved| {
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .text_color(colors.color(Color::Muted))
+            .child(
+                svg()
+                    .flex_none()
+                    .path(CHECK_ICON)
+                    .size(px(11.))
+                    .text_color(colors.tone(Tone::Success)),
+            )
+            .child(resolved)
+    });
+    div()
+        .px(LEFT)
+        .py_1p5()
+        .flex()
+        .gap(px(10.))
         .typography(TextSize::Meta, cx)
         .child(
             div()
                 .flex_none()
-                .size(px(6.))
-                .rounded_full()
-                .bg(colors.tone(tone)),
+                .w(AVATAR)
+                .h(px(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(mark),
         )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .text_color(colors.text)
-                .child(text),
-        )
-        .child(
-            div()
-                .flex_none()
-                .text_color(colors.color(Color::Muted))
-                .child(state),
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(headline)
+                .children(commits)
+                .children(body)
+                .children(row.threads.into_iter().map(|card| thread_card(card, cx)))
+                .children(resolved),
         )
         .into_any_element()
 }
 
-/// An item of the activity: who, what, when, then its commits or body.
-fn activity_row(row: ActivityRow, cx: &App) -> AnyElement {
+/// A review thread: where it is and how it stands, over what it says.
+fn thread_card(card: ThreadCard, cx: &App) -> AnyElement {
     let colors = cx.colors();
-    let marker = match row.initial {
-        Some(initial) => avatar(initial, cx),
-        None => div()
-            .flex_none()
-            .size(AVATAR)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div().size(px(8.)).rounded_full().bg(row
-                    .tone
-                    .map_or(colors.color(Color::Muted), |tone| colors.tone(tone))),
-            )
-            .into_any_element(),
-    };
-    let action_color = row
-        .tone
-        .map_or(colors.color(Color::Secondary), |tone| colors.tone(tone));
-    let headline = div()
-        .flex()
-        .items_center()
-        .gap_1p5()
-        .typography(TextSize::Meta, cx)
-        .child(marker)
-        .child(
-            div()
-                .flex_none()
-                .font_weight(HEADING_WEIGHT)
-                .text_color(colors.text)
-                .child(row.actor),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_color(action_color)
-                .child(row.action),
-        )
-        .child(div().flex_1())
-        .children(row.age.map(|age| {
-            div()
-                .flex_none()
-                .text_color(colors.color(Color::Muted))
-                .child(age)
-        }));
-    let detail = match row.detail {
-        ActivityDetail::None => None,
-        ActivityDetail::Commits(commits) => Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .children(commits.into_iter().map(|(oid, headline)| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .typography(TextSize::Meta, cx)
-                        .child(
-                            div()
-                                .flex_none()
-                                .typography(TextSize::CodeSmall, cx)
-                                .text_color(colors.color(Color::Muted))
-                                .child(oid),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(colors.color(Color::Secondary))
-                                .child(headline),
-                        )
-                }))
-                .into_any_element(),
-        ),
-        ActivityDetail::Markdown(body) => Some(
-            div()
-                .px_3()
-                .py_2()
-                .rounded(Radius::Block.px())
-                .border_1()
-                .border_color(colors.border_variant)
-                .bg(colors.surface_raised)
-                .typography(TextSize::Prose, cx)
-                .text_color(colors.color(Color::Default))
-                .child(TextView::markdown(
-                    ElementId::Name(format!("{}-body", row.key).into()),
-                    body,
-                ))
-                .into_any_element(),
-        ),
-    };
     div()
-        .px(px(ROW_LEFT))
-        .py(px(6.))
+        .rounded(Radius::Block.px())
+        .border_1()
+        .border_color(colors.border)
+        .child(
+            div()
+                .h(px(26.))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .border_b_1()
+                .border_color(colors.border)
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(colors.tone(Tone::Warning)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .typography(TextSize::CodeSmall, cx)
+                        .text_color(colors.color(Color::Secondary))
+                        .child(card.place),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(colors.color(Color::Placeholder))
+                        .child(card.note),
+                ),
+        )
+        .child(
+            div()
+                .px_2()
+                .py_1p5()
+                .line_clamp(3)
+                .text_color(colors.text)
+                .child(named(
+                    &card.author,
+                    &card.text,
+                    colors.color(Color::Secondary),
+                )),
+        )
+        .into_any_element()
+}
+
+/// A commit in the Commits tab, laid out as the History tab's: its
+/// headline over who made it, how long ago and its short hash.
+fn commit_row(commit: CommitRow, cx: &App) -> AnyElement {
+    let colors = cx.colors();
+    let dot = || div().flex_none().opacity(0.5).child("•");
+    div()
+        .pl(LEFT)
+        .pr(RIGHT)
+        .py_1()
         .flex()
         .flex_col()
-        .gap_1p5()
-        .child(headline)
-        .children(detail.map(|detail| div().pl(AVATAR + px(6.)).child(detail)))
+        .gap_0p5()
+        .child(
+            div()
+                .truncate()
+                .typography(TextSize::Ui, cx)
+                .text_color(colors.text)
+                .child(commit.headline),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .typography(TextSize::Meta, cx)
+                .text_color(colors.color(Color::Muted))
+                .child(avatar(commit.initial, cx))
+                .child(div().min_w_0().truncate().child(commit.author))
+                .children(
+                    commit
+                        .age
+                        .map(|age| div().flex_none().flex().gap_1p5().child(dot()).child(age)),
+                )
+                .child(dot())
+                .child(div().flex_none().child(commit.short_oid)),
+        )
         .into_any_element()
 }

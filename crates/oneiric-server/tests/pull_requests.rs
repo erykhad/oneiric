@@ -14,18 +14,17 @@ use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_process::{Spawn, resolve_program};
-use oneiric_protocol::github::{WireChecks, WirePullRequestState};
+use oneiric_protocol::github::WireChecks;
 use oneiric_protocol::pull_requests::{
-    WireActivity, WireCheckState, WirePullRequestList, WirePullRequestView,
+    WireActivity, WireCheckState, WireMergeBlock, WireMergeMethod, WirePullRequestAction,
+    WirePullRequestList, WirePullRequestView,
 };
-use oneiric_protocol::{ProjectId, ServerMessage, ThreadId, WireCommand};
-use oneiric_server::test_support::{
-    FAKE_GITHUB_INTERVAL, FakeGh, PrState, PullRequest, TestDaemon, recorded,
-};
+use oneiric_protocol::{ProjectId, ServerMessage, ThreadId, WireCommand, WireWorktreeStatus};
+use oneiric_server::test_support::{FAKE_GITHUB_INTERVAL, FakeGh, TestDaemon, recorded};
 
-/// The branch the recorded answers are for, in the repository they are
-/// from.
-const BRANCH: &str = "t3/github-foundation";
+/// The newest branch the recorded answers are for (the other is
+/// `t3/git-button`), in the repository they are from.
+const BRANCH: &str = "t3/pr-panel";
 const REMOTE: &str = "https://github.com/erykhad/oneiric";
 
 async fn connect(daemon: &TestDaemon) -> Client<()> {
@@ -124,49 +123,77 @@ async fn view_of(client: &mut Client<()>, thread: ThreadId, number: u64) -> Wire
     .await
 }
 
+fn numbers(list: &WirePullRequestList) -> Vec<(u64, bool)> {
+    list.pull_requests
+        .iter()
+        .map(|listed| (listed.pull_request.number, listed.checked_out))
+        .collect()
+}
+
 fn recorded_gh() -> FakeGh {
     let gh = FakeGh::signed_in("erykhad");
-    gh.set_branch_answer(
-        "erykhad",
-        "oneiric",
-        BRANCH,
-        recorded::BRANCH_GITHUB_FOUNDATION,
-    );
-    gh.set_overview_answer("erykhad", "oneiric", 68, recorded::OVERVIEW_68);
+    gh.set_branch_answer("erykhad", "oneiric", BRANCH, recorded::THREAD_PULL_REQUESTS);
+    gh.set_overview_answer("erykhad", "oneiric", 75, recorded::OVERVIEW_75);
     gh
 }
 
+/// A thread in a worktree of its own shows the pull requests of every
+/// branch that has worked there, and nobody else's: not the project
+/// checkout's branch, nor the one its pull request is stacked on.
 #[tokio::test]
-async fn a_threads_pull_requests_come_as_a_stack_and_one_opens_in_full() {
+async fn a_worktree_threads_pull_requests_are_its_own_branches() {
     let folder = tempfile::tempdir().unwrap();
-    let ours = repository(folder.path(), "ours", REMOTE, BRANCH);
-    // Another thread works on the branch #73 builds on.
-    let below = repository(folder.path(), "below", REMOTE, "t3/git-button");
+    let root = repository(folder.path(), "app", REMOTE, "someone-elses");
     let gh = recorded_gh();
-    gh.set_pull_request(
-        "erykhad",
-        "oneiric",
-        "t3/git-button",
-        Some(PullRequest {
-            number: 68,
-            title: "Add the git button".into(),
-            url: "https://github.com/erykhad/oneiric/pull/68".into(),
-            state: PrState::Open,
-            review: None,
-            checks: None,
-            base_branch: "main".into(),
-        }),
-    );
     let daemon = TestDaemon::start_with_github(gh.clone()).await;
     let mut client = connect(&daemon).await;
-    let thread = thread_in(&mut client, &ours, 1).await;
-    let thread_below = thread_in(&mut client, &below, 2).await;
-    client.watch_github().await.unwrap();
-    until(&mut client, |message| match message {
-        ServerMessage::Github(github) if !github.pull_requests.is_empty() => Some(()),
+    let project = WireCommand::CreateProject {
+        root: root.to_str().unwrap().to_owned(),
+        name: None,
+    };
+    assert_eq!(send(&mut client, project).await, Reply::Accepted);
+    let thread = WireCommand::CreateThreadInWorktree {
+        title: "t".into(),
+        project_id: ProjectId::new(1),
+    };
+    let Reply::Created(thread) = send(&mut client, thread).await else {
+        panic!("expected the created thread");
+    };
+    let worktree = until(&mut client, |message| match message {
+        ServerMessage::ThreadUpserted { thread: row, .. } if row.thread_id == thread => {
+            match row.worktree?.status {
+                WireWorktreeStatus::Ready { path } => Some(PathBuf::from(path)),
+                _ => None,
+            }
+        }
         _ => None,
     })
     .await;
+    // Its agent named the branch, then started a second one on it.
+    git(&worktree, &["branch", "-m", "t3/git-button"]);
+    git(&worktree, &["switch", "-q", "-c", BRANCH]);
+
+    client
+        .watch_pull_requests(Some(thread), None)
+        .await
+        .unwrap();
+    let list = list_of(&mut client, thread).await;
+    assert_eq!(numbers(&list), [(75, true), (68, false)]);
+    let first = format!("oneiric/thread-{}", thread.get());
+    assert_eq!(
+        gh.panel_branches(),
+        [BRANCH, "t3/git-button", first.as_str()]
+    );
+}
+
+#[tokio::test]
+async fn a_threads_pull_requests_are_followed_and_one_opens_in_full() {
+    let folder = tempfile::tempdir().unwrap();
+    let ours = repository(folder.path(), "ours", REMOTE, BRANCH);
+    let gh = recorded_gh();
+    let daemon = TestDaemon::start_with_github(gh.clone()).await;
+    let mut client = connect(&daemon).await;
+    let thread = thread_in(&mut client, &ours, 1).await;
 
     client
         .watch_pull_requests(Some(thread), None)
@@ -174,51 +201,36 @@ async fn a_threads_pull_requests_come_as_a_stack_and_one_opens_in_full() {
         .unwrap();
     let list = list_of(&mut client, thread).await;
     assert_eq!(list.problem, None);
-    let branch = list.branch.unwrap();
+    let repository = list.repository.unwrap();
     assert_eq!(
-        (
-            branch.owner.as_str(),
-            branch.name.as_str(),
-            branch.branch.as_str()
-        ),
-        ("erykhad", "oneiric", BRANCH)
+        (repository.owner.as_str(), repository.name.as_str()),
+        ("erykhad", "oneiric")
     );
-    let stack: Vec<(u32, u64, bool, Option<ThreadId>)> = list
-        .stack
-        .iter()
-        .map(|stacked| {
-            (
-                stacked.depth,
-                stacked.pull_request.number,
-                stacked.own,
-                stacked.thread_id,
-            )
-        })
-        .collect();
-    assert_eq!(
-        stack,
-        [(0, 68, false, Some(thread_below)), (1, 73, true, None)]
-    );
+    // The project's folder is shared, so only the branch checked out is
+    // the thread's.
+    assert_eq!(gh.panel_branches(), [BRANCH]);
     assert!(list.read_at_ms.is_some());
     assert_eq!(gh.panel_queries(), (1, 0), "one query for the list");
 
-    // Opening #68 reads it alone, in full.
+    // Opening #75 reads it alone, in full, with the stack it sits in.
     client
-        .watch_pull_requests(Some(thread), Some(68))
+        .watch_pull_requests(Some(thread), Some(75))
         .await
         .unwrap();
-    let view = view_of(&mut client, thread, 68).await;
+    let view = view_of(&mut client, thread, 75).await;
     let pull = view.pull_request.unwrap();
     assert_eq!(
-        (pull.number, pull.state, pull.checks, pull.mergeable),
-        (
-            68,
-            WirePullRequestState::Open,
-            Some(WireChecks::Passing),
-            Some(true)
-        )
+        (pull.number, pull.checks, pull.mergeable),
+        (75, Some(WireChecks::Passing), Some(false))
     );
-    assert_eq!(pull.check_runs.len(), 3);
+    let stack = pull.stack.unwrap();
+    let stacked: Vec<u64> = stack.pull_requests.iter().map(|pull| pull.number).collect();
+    assert_eq!((stack.base.as_str(), stacked), ("main", vec![73, 75]));
+    assert_eq!(
+        pull.merging.unwrap().blocked,
+        Some(WireMergeBlock::StackedOn { number: 73 })
+    );
+    assert_eq!((pull.commit_log.len(), pull.files.len()), (2, 65));
     assert!(
         pull.check_runs
             .iter()
@@ -226,7 +238,7 @@ async fn a_threads_pull_requests_come_as_a_stack_and_one_opens_in_full() {
     );
     assert!(matches!(
         pull.activity.first(),
-        Some(WireActivity::Commit { .. })
+        Some(WireActivity::Commit(_))
     ));
     let (lists, overviews) = gh.panel_queries();
     assert_eq!(overviews, 1);
@@ -234,7 +246,7 @@ async fn a_threads_pull_requests_come_as_a_stack_and_one_opens_in_full() {
 
     // It keeps being read while followed, list and pull request alike.
     list_of(&mut client, thread).await;
-    view_of(&mut client, thread, 68).await;
+    view_of(&mut client, thread, 75).await;
     assert!(gh.panel_queries().1 >= 2);
 
     // Not followed, nothing more is read.
@@ -259,16 +271,23 @@ async fn a_branch_not_on_github_asks_github_nothing() {
     let mut client = connect(&daemon).await;
     let thread = thread_in(&mut client, &elsewhere, 1).await;
     client
-        .watch_pull_requests(Some(thread), Some(68))
+        .watch_pull_requests(Some(thread), Some(75))
         .await
         .unwrap();
     let list = list_of(&mut client, thread).await;
-    assert_eq!(list.branch, None);
-    assert!(list.stack.is_empty() && list.earlier.is_empty());
-    let view = view_of(&mut client, thread, 68).await;
+    assert_eq!(list.repository, None);
+    assert!(list.pull_requests.is_empty());
+    let view = view_of(&mut client, thread, 75).await;
     assert_eq!(view.pull_request, None);
     assert!(view.problem.is_some());
     assert_eq!(gh.panel_queries(), (0, 0));
+
+    let merge = WirePullRequestAction::CancelMergeWhenReady;
+    assert_eq!(
+        act(&mut client, thread, merge).await,
+        Reply::Rejected("This thread's branch is not on GitHub.".into())
+    );
+    assert!(gh.actions().is_empty());
 }
 
 #[tokio::test]
@@ -284,7 +303,7 @@ async fn a_failed_read_keeps_what_was_read_and_says_why() {
         .await
         .unwrap();
     let list = list_of(&mut client, thread).await;
-    assert_eq!(list.stack.len(), 2);
+    assert_eq!(list.pull_requests.len(), 2);
     let missing = view_of(&mut client, thread, 999).await;
     assert_eq!(missing.pull_request, None);
     assert_eq!(
@@ -302,5 +321,77 @@ async fn a_failed_read_keeps_what_was_read_and_says_why() {
         list.problem.as_deref(),
         Some("error connecting to api.github.com")
     );
-    assert_eq!(list.stack.len(), 2, "what was read stays");
+    assert_eq!(list.pull_requests.len(), 2, "what was read stays");
+}
+
+/// Do `action` to #75 and wait for its reply.
+async fn act(client: &mut Client<()>, thread: ThreadId, action: WirePullRequestAction) -> Reply {
+    client
+        .act_on_pull_request(thread, 75, action, ())
+        .await
+        .unwrap();
+    loop {
+        if let Incoming::Reply((), reply) = client.next_message().await.unwrap() {
+            return reply;
+        }
+    }
+}
+
+/// What the client does to a pull request goes through `gh pr`, and its
+/// reply says whether GitHub did it.
+#[tokio::test]
+async fn a_pull_request_is_commented_on_and_merged_through_gh() {
+    let folder = tempfile::tempdir().unwrap();
+    let ours = repository(folder.path(), "ours", REMOTE, BRANCH);
+    let gh = recorded_gh();
+    let daemon = TestDaemon::start_with_github(gh.clone()).await;
+    let mut client = connect(&daemon).await;
+    let thread = thread_in(&mut client, &ours, 1).await;
+
+    let blank = WirePullRequestAction::Comment { body: " \n".into() };
+    assert!(matches!(
+        act(&mut client, thread, blank).await,
+        Reply::Rejected(_)
+    ));
+    assert!(gh.actions().is_empty());
+
+    let comment = WirePullRequestAction::Comment {
+        body: "Looks good".into(),
+    };
+    assert_eq!(act(&mut client, thread, comment).await, Reply::Accepted);
+    let merge = WirePullRequestAction::Merge {
+        method: WireMergeMethod::Squash,
+        head_oid: "1b8ae58c".into(),
+    };
+    assert_eq!(
+        act(&mut client, thread, merge.clone()).await,
+        Reply::Accepted
+    );
+    let calls: Vec<(String, String)> = gh
+        .actions()
+        .into_iter()
+        .map(|(args, input)| (args.join(" "), input))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (
+                "pr comment 75 --repo erykhad/oneiric --body-file -".to_owned(),
+                "Looks good".to_owned()
+            ),
+            (
+                "pr merge 75 --repo erykhad/oneiric --squash --match-head-commit 1b8ae58c"
+                    .to_owned(),
+                String::new()
+            ),
+        ]
+    );
+
+    gh.set_failing(Some(
+        "Head branch was modified. Review and try the merge again.",
+    ));
+    assert_eq!(
+        act(&mut client, thread, merge).await,
+        Reply::Failed("Head branch was modified. Review and try the merge again.".into())
+    );
 }

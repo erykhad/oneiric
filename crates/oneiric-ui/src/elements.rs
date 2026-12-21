@@ -239,13 +239,32 @@ pub mod selector {
 
     /// The status bar's button that shows the Pull requests panel; the
     /// panel's list (virtualized), its refresh button; the open pull
-    /// request's back button, its link to GitHub and its overview.
+    /// request's back button, its number (which links to GitHub), its
+    /// overview, its checks' line, its comment box and its merge bar.
     pub const PULL_REQUESTS_TOGGLE: &str = "pull-requests-toggle";
     pub const PULL_REQUESTS: &str = "pull-requests";
     pub const PULL_REQUESTS_REFRESH: &str = "pull-requests-refresh";
     pub const PULL_REQUEST_BACK: &str = "pull-request-back";
     pub const PULL_REQUEST_ON_GITHUB: &str = "pull-request-on-github";
     pub const PULL_REQUEST_OVERVIEW: &str = "pull-request-overview";
+    pub const PULL_REQUEST_CHECKS: &str = "pull-request-checks";
+    pub const PULL_REQUEST_COMMENT_INPUT: &str = "pull-request-comment-input";
+    pub const PULL_REQUEST_COMMENT_EXPAND: &str = "pull-request-comment-expand";
+    pub const PULL_REQUEST_COMMENT: &str = "pull-request-comment";
+    pub const PULL_REQUEST_COMMENT_MENU: &str = "pull-request-comment-menu";
+    pub const PULL_REQUEST_MERGE: &str = "pull-request-merge";
+    pub const PULL_REQUEST_MERGE_MENU: &str = "pull-request-merge-menu";
+    pub const PULL_REQUEST_MERGE_WHEN_READY: &str = "pull-request-merge-when-ready";
+
+    /// A tab of the open pull request, by its label.
+    pub fn pull_request_tab(label: &str) -> String {
+        format!("pull-request-tab-{}", label.to_lowercase())
+    }
+
+    /// A pull request in the open one's stack, by its number.
+    pub fn pull_request_step(number: u64) -> String {
+        format!("pull-request-step-{number}")
+    }
 
     /// A pull request's row in the Pull requests panel, by its number.
     pub fn pull_request(number: u64) -> String {

@@ -33,7 +33,8 @@
 //!             changes-list, changes-tree, changes-base, changes-clean, changes-not-a-repository, changes-many,
 //!             changes-git-running, changes-git-failed,
 //!             history-commits, history-empty, history-many,
-//!             pull-requests-list, pull-request-open, pull-request-merged,
+//!             pull-requests-list, pull-request-open, pull-request-ready,
+//!             pull-request-commits, pull-request-changes, pull-request-merged,
 //!             pull-requests-not-on-github,
 //!             pull-requests-loading
 //! ```
@@ -117,7 +118,8 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           changes-list, changes-tree, changes-base, changes-clean, changes-not-a-repository, changes-many, \
                           changes-git-running, changes-git-failed, \
                           history-commits, history-empty, history-many, \
-                          pull-requests-list, pull-request-open, pull-request-merged, \
+                          pull-requests-list, pull-request-open, pull-request-ready, \
+                          pull-request-commits, pull-request-changes, pull-request-merged, \
                           pull-requests-not-on-github, pull-requests-loading";
 
 /// The Source Control section (its settings, git and GitHub as the daemon
@@ -762,6 +764,7 @@ fn main() {
             "usage: gallery <component> [--out file.png]; components: {COMPONENTS}"
         ));
     };
+    let tall = name.starts_with("pull-request-");
     gpui_platform::application()
         .with_assets(oneiric_ui::assets::Assets)
         .run(move |cx: &mut App| {
@@ -771,6 +774,8 @@ fn main() {
             // As the app sets them, so the title bar shows its menus.
             cx.set_menus(oneiric_ui::views::app_menus());
             let window_size = match component {
+                // As tall as board 6, so all of a pull request shows.
+                Component::Workspace(..) if tall => size(px(1200.0), px(1326.0)),
                 Component::Workspace(..)
                 | Component::Renaming(..)
                 | Component::Deleting(..)

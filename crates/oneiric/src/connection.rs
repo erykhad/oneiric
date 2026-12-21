@@ -32,7 +32,9 @@ use oneiric_protocol::git::{
     WireChangeSources, WireChangesSource, WireGitStatus, WireSourceChanges,
 };
 use oneiric_protocol::providers::WireProviderStatus;
-use oneiric_protocol::pull_requests::{WirePullRequestList, WirePullRequestView};
+use oneiric_protocol::pull_requests::{
+    WirePullRequestAction, WirePullRequestList, WirePullRequestView,
+};
 use oneiric_protocol::settings::{SettingStatus, Settings};
 use oneiric_protocol::transcript::{
     TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
@@ -178,6 +180,13 @@ pub enum Update {
         thread_id: ThreadId,
         list: WirePullRequestList,
     },
+    /// What became of the action on pull request `number`
+    /// ([`CommandSender::act_on_pull_request`]).
+    PullRequestActed {
+        thread_id: ThreadId,
+        number: u64,
+        outcome: CommandOutcome,
+    },
     /// The pull request the panel has open, as just read.
     PullRequest {
         thread_id: ThreadId,
@@ -195,6 +204,12 @@ enum Submission {
     CheckProviders,
     /// Read the pull requests again; nothing replies but them.
     RefreshPullRequests,
+    /// Do this to a pull request of this thread's repository.
+    ActOnPullRequest {
+        thread_id: ThreadId,
+        number: u64,
+        action: WirePullRequestAction,
+    },
     /// Stage or unstage these paths of this thread's folder; nothing
     /// replies but the status.
     StageFiles {
@@ -237,6 +252,8 @@ enum Origin {
     Setting(SubmissionId),
     /// A commit message drafted for this thread.
     Draft(ThreadId),
+    /// Something done to this pull request of this thread's.
+    PullRequest(ThreadId, u64),
 }
 
 impl Submission {
@@ -246,6 +263,9 @@ impl Submission {
             Submission::Command(id, _) => Some(Origin::Command(*id)),
             Submission::Setting(id, _) => Some(Origin::Setting(*id)),
             Submission::DraftCommitMessage(thread_id) => Some(Origin::Draft(*thread_id)),
+            Submission::ActOnPullRequest {
+                thread_id, number, ..
+            } => Some(Origin::PullRequest(*thread_id, *number)),
             Submission::CheckProviders
             | Submission::RefreshPullRequests
             | Submission::StageFiles { .. }
@@ -268,6 +288,11 @@ impl Origin {
             Origin::Draft(thread_id) => Update::CommitDraft {
                 thread_id,
                 draft: Err(problem(&outcome)),
+            },
+            Origin::PullRequest(thread_id, number) => Update::PullRequestActed {
+                thread_id,
+                number,
+                outcome,
             },
         }
     }
@@ -314,6 +339,21 @@ impl CommandSender {
     /// [`Update::PullRequest`]. Dropped while not connected.
     pub fn refresh_pull_requests(&self) {
         let _ = self.submit(Submission::RefreshPullRequests);
+    }
+
+    /// Do `action` to pull request `number` of `thread_id`'s repository;
+    /// what became of it arrives as [`Update::PullRequestActed`].
+    pub fn act_on_pull_request(
+        &self,
+        thread_id: ThreadId,
+        number: u64,
+        action: WirePullRequestAction,
+    ) -> Result<(), String> {
+        self.submit(Submission::ActOnPullRequest {
+            thread_id,
+            number,
+            action,
+        })
     }
 
     /// Read `thread_id`'s changes from `source`; they arrive as
@@ -689,6 +729,16 @@ async fn serve(
                     }
                     Submission::CheckProviders => client.check_providers().await,
                     Submission::RefreshPullRequests => client.refresh_pull_requests().await,
+                    Submission::ActOnPullRequest {
+                        thread_id,
+                        number,
+                        action,
+                    } => {
+                        let origin = Origin::PullRequest(thread_id, number);
+                        client
+                            .act_on_pull_request(thread_id, number, action, origin)
+                            .await
+                    }
                     Submission::StageFiles {
                         thread_id,
                         paths,

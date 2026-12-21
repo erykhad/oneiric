@@ -3,9 +3,10 @@
 //! remote points at ([`Repo::from_remote_url`]), and the pull request of
 //! every branch asked about in one batched GraphQL query
 //! ([`pull_requests`]); and, on demand for the Pull requests panel
-//! (ADR 0022), one branch's pull requests with the stack they sit in
-//! ([`branch_pull_requests`]) and one pull request in full
-//! ([`pull_request_overview`]).
+//! (ADR 0022), the pull requests of the branches a thread works on
+//! ([`thread_pull_requests`]) and one pull request in full with the stack
+//! it sits in ([`pull_request_overview`]), and what the panel does to it
+//! ([`act_on_pull_request`]).
 //!
 //! oneiric stores no GitHub token and makes no request of its own: every
 //! call is the user's `gh`, on their login, so GitHub sees what the user's
@@ -15,6 +16,7 @@
 //! Every call runs `gh` through `oneiric-process`, finding it on `PATH`
 //! each time, and kills it after [`GH_TIMEOUT`].
 
+mod actions;
 mod auth;
 mod overview;
 mod pulls;
@@ -23,11 +25,14 @@ mod run;
 mod stack;
 #[cfg(feature = "test-support")]
 pub mod testing;
+mod thread_pulls;
 mod time;
 
+pub use actions::{MergeMethod, PullAction, act_on_pull_request};
 pub use auth::{GhCheck, SignIn, check};
 pub use overview::{
-    ACTIVITY, Activity, Check, CheckState, IssueRef, Label, PullOverview, Reviewer, Verdict,
+    ACTIVITY, Activity, ChangedFile, Check, CheckState, Commit, FileChange, IssueRef, Label,
+    MergeBlock, Merging, PullOverview, ReviewThread, Reviewer, Verdict, WhenReady,
     pull_request_overview,
 };
 pub use pulls::{
@@ -35,4 +40,5 @@ pub use pulls::{
 };
 pub use remote::{GITHUB_HOST, Repo};
 pub use run::{GH_TIMEOUT, Gh, Ran, RunError, Running, UsersGh};
-pub use stack::{BranchPulls, OPEN_PULLS, PullSummary, Stacked, branch_pull_requests};
+pub use stack::{OPEN_PULLS, Stack, StackedPull};
+pub use thread_pulls::{PullSummary, thread_pull_requests};
