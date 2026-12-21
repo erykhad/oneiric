@@ -82,10 +82,9 @@ pub fn git_card(git: &WireGitProgram, checking: bool) -> StatusCard {
         WireGitProgram::Unchecked => unchecked(checking),
         WireGitProgram::Missing { .. } => (
             "Not found".to_owned(),
-            Some(Tone::Error),
-            vec![CardLine::toned(
+            None,
+            vec![CardLine::muted(
                 "No git on PATH. Install Git to use worktrees.",
-                Tone::Error,
             )],
         ),
         WireGitProgram::Found { path, version } => {
@@ -231,7 +230,7 @@ mod tests {
         );
         assert_eq!(
             (missing.headline.as_str(), missing.tone),
-            ("Not found", Some(Tone::Error))
+            ("Not found", None)
         );
         let checking = git_card(&WireGitProgram::Unchecked, true);
         assert_eq!(

@@ -47,8 +47,8 @@ pub enum SettingsEvent {
 pub const TITLE: &str = "Settings";
 
 /// Git's and GitHub's cards' marks.
-const GIT_ICON: &str = "icons/git-branch.svg";
-const GITHUB_ICON: &str = "icons/git-pull-request.svg";
+const GIT_ICON: &str = "icons/brand-git.svg";
+const GITHUB_ICON: &str = "icons/brand-github.svg";
 
 actions!(settings, [CloseSettings, FocusSearch]);
 
