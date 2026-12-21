@@ -12,20 +12,20 @@
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
     KeyBinding, ParentElement, PathPromptOptions, Pixels, Render, Role, SharedString, Size, Styled,
-    Subscription, Window, WindowControlArea, actions, div, prelude::*, px,
+    Subscription, Window, WindowControlArea, actions, div, prelude::*, px, svg,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::switch::Switch;
 use gpui_component::{Disableable as _, Icon, Sizable as _};
 
-use crate::components::{AgentMark, IconButton, TRAFFIC_LIGHTS, WindowCaptions};
+use crate::components::{AgentMark, TRAFFIC_LIGHTS, WindowCaptions};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
     ActiveColors as _, BarHeight, ControlSize, HEADING_WEIGHT, IconSize, OneiricColors, Radius,
     RowHeight, StyledTypography as _, TextSize, active_theme, colors_of,
 };
-use crate::view_model::settings::providers::{ProviderCard, ProviderList};
-use crate::view_model::settings::source_control::{SourceControl, ToolList, ToolRow};
+use crate::view_model::settings::card::{CardList, CardMark, StatusCard};
+use crate::view_model::settings::source_control::SourceControl;
 use crate::view_model::settings::{
     ChoiceOption, ClientPreferences, Page, PathValue, Row, RowControl, SectionId, SectionItem,
     SettingsChange, SettingsModel, ThemeOption,
@@ -46,9 +46,9 @@ pub enum SettingsEvent {
 
 pub const TITLE: &str = "Settings";
 
-/// The Source Control section's refresh button.
-const REFRESH_ICON: &str = "icons/refresh-cw.svg";
-const REFRESH_LABEL: &str = "Check git and GitHub again";
+/// Git's and GitHub's cards' marks.
+const GIT_ICON: &str = "icons/git-branch.svg";
+const GITHUB_ICON: &str = "icons/git-pull-request.svg";
 
 actions!(settings, [CloseSettings, FocusSearch]);
 
@@ -465,14 +465,9 @@ impl SettingsView {
             .into_iter()
             .map(|row| self.row(row, colors, cx))
             .collect();
-        let providers: Vec<AnyElement> = match providers {
-            None => Vec::new(),
-            Some(ProviderList::Cards(cards)) => cards
-                .into_iter()
-                .map(|card| self.provider_card(card, colors, cx))
-                .collect(),
-            Some(ProviderList::Placeholder(why)) => vec![providers_placeholder(why, colors, cx)],
-        };
+        let providers: Vec<AnyElement> = providers
+            .map(|list| self.cards(list, selector::SETTINGS_PROVIDERS, colors, cx))
+            .unwrap_or_default();
         // Source Control: its settings under "Repositories", then what
         // the daemon found.
         let repositories = source_control
@@ -516,39 +511,89 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// A provider's setup: its mark, name and where it stands, with Check
-    /// again, and the lines under it, as the model words them.
-    fn provider_card(
+    /// A list of cards, or why there is none (tagged `placeholder`).
+    fn cards(
         &self,
-        card: ProviderCard,
+        list: CardList,
+        placeholder: &'static str,
+        colors: &OneiricColors,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        match list {
+            CardList::Cards(cards) => cards
+                .into_iter()
+                .map(|card| self.status_card(card, colors, cx))
+                .collect(),
+            CardList::Placeholder(why) => vec![cards_placeholder(why, placeholder, colors, cx)],
+        }
+    }
+
+    /// A program's setup, a provider's or git's or GitHub's, all drawn
+    /// alike: its mark, name and where it stands, with Check again, and
+    /// the lines under it, as the model words them.
+    fn status_card(
+        &self,
+        card: StatusCard,
         colors: &OneiricColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let (status, check) = match card.mark {
+            CardMark::Provider(_) => (
+                selector::settings_provider(card.id),
+                selector::settings_provider_check(card.id),
+            ),
+            CardMark::Git | CardMark::Github => (
+                selector::settings_source_control(card.id),
+                selector::settings_source_control_check(card.id),
+            ),
+        };
+        let provider = matches!(card.mark, CardMark::Provider(_));
         let check = tinted_button(
-            selector::settings_provider_check(card.id),
+            check,
             card.check_label,
             card.can_check,
-            cx.listener(|this, _, _, cx| this.check_providers(cx)),
+            cx.listener(move |this, _, _, cx| {
+                if provider {
+                    this.check_providers(cx);
+                } else {
+                    this.refresh_source_control(cx);
+                }
+            }),
             colors,
             cx,
         );
-        let mark = match card.provider {
-            WireProvider::Claude => AgentMark::new(AgentKind::ClaudeCode),
+        let icon = |path: &'static str| {
+            svg()
+                .flex_none()
+                .path(path)
+                .size(IconSize::Small.px())
+                .text_color(colors.text)
+                .into_any_element()
         };
+        let mark = match card.mark {
+            CardMark::Provider(WireProvider::Claude) => {
+                AgentMark::new(AgentKind::ClaudeCode).into_any_element()
+            }
+            CardMark::Git => icon(GIT_ICON),
+            CardMark::Github => icon(GITHUB_ICON),
+        };
+        let tone = card
+            .tone
+            .map_or(colors.text_muted, |tone| colors.tone(tone));
         let header = div()
             .flex()
             .items_center()
             .gap_2()
             .child(mark)
             .child(div().typography(TextSize::Ui, cx).child(card.name))
-            .child(dot(colors.tone(card.tone)))
+            .child(dot(tone))
             .child(
                 div()
                     .typography(TextSize::Ui, cx)
-                    .text_color(colors.tone(card.tone))
+                    .text_color(tone)
                     .child(card.headline.clone())
                     .tagged(Tag::new(
-                        selector::settings_provider(card.id),
+                        status,
                         Role::Status,
                         format!("{}: {}", card.name, card.headline),
                     )),
@@ -577,34 +622,27 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// The Source Control section's lists: version control, with the
-    /// refresh button, and source control providers.
+    /// The Source Control section's lists, each under its heading.
     fn source_control(
         &self,
         found: SourceControl,
         colors: &OneiricColors,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let refresh = IconButton::new(
-            Tag::new(
-                selector::SETTINGS_SOURCE_CONTROL_REFRESH,
-                Role::Button,
-                REFRESH_LABEL,
-            ),
-            Icon::empty().path(REFRESH_ICON),
-        )
-        .icon_size(IconSize::XSmall)
-        .disabled(!found.can_refresh)
-        .on_click(cx.listener(|this, _, _, cx| this.refresh_source_control(cx)));
-        let mut elements = vec![
-            group_heading("Version control", colors, cx)
-                .child(div().flex_1())
-                .child(refresh)
-                .into_any_element(),
-        ];
-        elements.extend(tool_list(found.version_control, colors, cx));
+        let mut elements = vec![group_heading("Version control", colors, cx).into_any_element()];
+        elements.extend(self.cards(
+            found.version_control,
+            selector::SETTINGS_SOURCE_CONTROL,
+            colors,
+            cx,
+        ));
         elements.push(group_heading("Source control providers", colors, cx).into_any_element());
-        elements.extend(tool_list(found.providers, colors, cx));
+        elements.extend(self.cards(
+            found.providers,
+            selector::SETTINGS_SOURCE_CONTROL,
+            colors,
+            cx,
+        ));
         elements
     }
 
@@ -1127,9 +1165,14 @@ fn client_preferences(cx: &App) -> ClientPreferences {
     }
 }
 
-/// Why the Providers section has no list, as Zed draws an empty panel:
-/// one muted line, centred.
-fn providers_placeholder(why: &'static str, colors: &OneiricColors, cx: &App) -> AnyElement {
+/// Why a list of cards is empty, as Zed draws an empty panel: one muted
+/// line, centred, tagged `selector`.
+fn cards_placeholder(
+    why: &'static str,
+    selector: &'static str,
+    colors: &OneiricColors,
+    cx: &App,
+) -> AnyElement {
     div()
         .flex()
         .justify_center()
@@ -1139,7 +1182,7 @@ fn providers_placeholder(why: &'static str, colors: &OneiricColors, cx: &App) ->
         .typography(TextSize::Ui, cx)
         .text_color(colors.text_muted)
         .child(why)
-        .tagged(Tag::new(selector::SETTINGS_PROVIDERS, Role::Status, why))
+        .tagged(Tag::new(selector, Role::Status, why))
         .into_any_element()
 }
 
@@ -1156,91 +1199,6 @@ fn group_heading(label: &'static str, colors: &OneiricColors, cx: &App) -> gpui:
         .font_weight(HEADING_WEIGHT)
         .text_color(colors.text_muted)
         .child(label)
-}
-
-/// A Source Control list: a row per program, or why there is none.
-fn tool_list(list: ToolList, colors: &OneiricColors, cx: &App) -> Vec<AnyElement> {
-    match list {
-        ToolList::Rows(rows) => rows
-            .into_iter()
-            .map(|row| tool_row(row, colors, cx))
-            .collect(),
-        ToolList::Placeholder(why) => vec![
-            div()
-                .flex()
-                .justify_center()
-                .py_6()
-                .border_t_1()
-                .border_color(colors.border)
-                .typography(TextSize::Ui, cx)
-                .text_color(colors.text_muted)
-                .child(why)
-                .into_any_element(),
-        ],
-    }
-}
-
-/// A program: its status dot, its name and version (in the code font) and,
-/// under them, where it stands.
-fn tool_row(row: ToolRow, colors: &OneiricColors, cx: &App) -> AnyElement {
-    let tone = |tone: Option<crate::view_model::Tone>| {
-        tone.map_or(colors.text_muted, |tone| colors.tone(tone))
-    };
-    let title = div()
-        .flex()
-        .items_baseline()
-        .gap_2()
-        .child(
-            div()
-                .typography(TextSize::Ui, cx)
-                .text_color(colors.text)
-                .child(row.name),
-        )
-        .when_some(row.version, |title, version| {
-            title.child(
-                div()
-                    .typography(TextSize::CodeSmall, cx)
-                    .text_color(colors.text_muted)
-                    .child(version),
-            )
-        });
-    let label = format!("{}: {}", row.name, row.status);
-    div()
-        .flex()
-        .items_center()
-        .gap_3()
-        .py_3()
-        .border_t_1()
-        .border_color(colors.border)
-        .child(dot(tone(row.dot)))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .min_w_0()
-                .child(title)
-                .child(
-                    div()
-                        .typography(TextSize::Meta, cx)
-                        .text_color(tone(row.status_tone))
-                        .child(row.status),
-                )
-                .when_some(row.warning, |column, warning| {
-                    column.child(
-                        div()
-                            .typography(TextSize::Meta, cx)
-                            .text_color(colors.tone(crate::view_model::Tone::Warning))
-                            .child(warning),
-                    )
-                }),
-        )
-        .tagged(Tag::new(
-            selector::settings_source_control(row.id),
-            Role::Status,
-            label,
-        ))
-        .into_any_element()
 }
 
 /// The widest a path well grows before it truncates.

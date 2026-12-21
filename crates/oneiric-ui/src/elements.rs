@@ -123,8 +123,8 @@ pub mod selector {
     pub const SETTINGS_NOTICE: &str = "settings-notice";
     /// What the Providers section says when it has no list.
     pub const SETTINGS_PROVIDERS: &str = "settings-providers";
-    /// The Source Control section's refresh button.
-    pub const SETTINGS_SOURCE_CONTROL_REFRESH: &str = "settings-source-control-refresh";
+    /// The Source Control section's lists, while they wait for the daemon.
+    pub const SETTINGS_SOURCE_CONTROL: &str = "settings-source-control";
 
     pub fn thread_row(id: ThreadId) -> String {
         format!("thread-row-{}", id.get())
@@ -377,9 +377,15 @@ pub mod selector {
         format!("settings-provider-check-{id}")
     }
 
-    /// A program (`git`, `github`) in the Source Control section.
+    /// The card of a program (`git`, `github`) in the Source Control
+    /// section.
     pub fn settings_source_control(id: &str) -> String {
         format!("settings-source-control-{id}")
+    }
+
+    /// A Source Control card's Check again button.
+    pub fn settings_source_control_check(id: &str) -> String {
+        format!("settings-source-control-check-{id}")
     }
 }
 

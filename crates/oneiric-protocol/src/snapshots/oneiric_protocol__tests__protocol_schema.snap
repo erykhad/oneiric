@@ -1166,14 +1166,14 @@ expression: json_schema()
         "properties": {
           "confirmDefaultBranchCommit": {
             "default": true,
-            "description": "The git button asks before it commits on the repository's default\nbranch in a project's own folder, offering to move the changes to\na branch of the thread's own first.",
+            "description": "Ask before the git button commits to the default branch in a\nproject's own folder.",
             "title": "Confirm before committing to the default branch",
             "type": "boolean",
             "x-oneiric-scope": "user"
           },
           "setupScript": {
             "default": null,
-            "description": "Runs in each new worktree, after the files listed in\n.worktreeinclude are copied in: a command such as pnpm install,\nrun by cmd on Windows and sh elsewhere, for at most 15 minutes.\nMessages wait until it ends. If it fails, the thread says so and\ncan still run. Unset, nothing runs.",
+            "description": "A command, such as pnpm install, run in each new worktree once its\n.worktreeinclude files are copied in. Messages wait until it ends.",
             "title": "Setup script",
             "type": [
               "string",

@@ -35,10 +35,11 @@ use oneiric_protocol::usage::WireProvider;
 
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, ThemeId, Tone};
 
+pub mod card;
 pub mod providers;
 pub mod source_control;
 
-use providers::ProviderList;
+use card::CardList;
 use source_control::SourceControl;
 
 pub use oneiric_protocol::settings::Scope;
@@ -132,8 +133,7 @@ pub const SECTIONS: &[SectionDef] = &[
     SectionDef {
         id: SectionId::SourceControl,
         label: "Source Control",
-        intro: "The repositories threads work in, the version control oneiricd drives, and \
-                where it reads pull requests from.",
+        intro: "How threads use git, and where pull requests come from.",
         keys: &["git.setupScript", "git.confirmDefaultBranchCommit"],
     },
     SectionDef {
@@ -370,7 +370,7 @@ pub struct Page {
     pub notice: Option<String>,
     /// The providers the daemon has, with their setup, or why there is no
     /// list, above the rows; `None` on every page but Providers.
-    pub providers: Option<ProviderList>,
+    pub providers: Option<CardList>,
     /// The version control and source control providers the daemon
     /// found, under the rows; `None` on every page but Source Control.
     pub source_control: Option<SourceControl>,
@@ -479,8 +479,7 @@ impl SettingsModel {
     /// while it cannot be asked: not connected, nothing heard yet, or a
     /// check runs.
     pub fn refresh_source_control(&self) -> Option<SettingsChange> {
-        source_control::source_control(self.github.as_ref(), &self.status)
-            .can_refresh
+        source_control::can_check(self.github.as_ref(), &self.status)
             .then_some(SettingsChange::CheckProviders)
     }
 
@@ -1174,6 +1173,24 @@ mod tests {
         page(model, SectionId::SourceControl, "").rows
     }
 
+    /// Every description in the Source Control section is short: one or
+    /// two sentences.
+    #[test]
+    fn the_source_control_sections_descriptions_are_short() {
+        let model = SettingsModel::fixture_with_git(GitSettings::default());
+        let page = page(&model, SectionId::SourceControl, "");
+        let texts = std::iter::once(page.intro.clone())
+            .chain(page.rows.iter().map(|row| row.description.clone()));
+        for text in texts {
+            let sentences = text.matches(". ").count() + 1;
+            assert!(
+                sentences <= 2 && text.len() <= 140,
+                "too long ({sentences} sentences, {} chars): {text}",
+                text.len()
+            );
+        }
+    }
+
     /// The Source Control section's settings: the setup script, typed as
     /// a command, and the default-branch guard's switch, on by default.
     #[test]
@@ -1593,7 +1610,7 @@ mod tests {
     /// The headlines of the cards a page lists.
     fn headlines(page: &Page) -> Vec<String> {
         match &page.providers {
-            Some(ProviderList::Cards(cards)) => cards.iter().map(|c| c.headline.clone()).collect(),
+            Some(CardList::Cards(cards)) => cards.iter().map(|c| c.headline.clone()).collect(),
             other => panic!("expected cards, got {other:?}"),
         }
     }
@@ -1667,7 +1684,7 @@ mod tests {
         model.show_providers(Vec::new());
         assert_eq!(
             page(&model, SectionId::Providers, "").providers,
-            Some(ProviderList::Placeholder("oneiricd has no providers."))
+            Some(CardList::Placeholder("oneiricd has no providers."))
         );
 
         model.show_providers(vec![claude(false, "Claude Max")]);
@@ -1675,7 +1692,7 @@ mod tests {
         let disconnected = page(&model, SectionId::Providers, "");
         assert_eq!(
             disconnected.providers,
-            Some(ProviderList::Placeholder(
+            Some(CardList::Placeholder(
                 "Not connected to oneiricd. Its providers show once it is."
             ))
         );
@@ -1688,9 +1705,7 @@ mod tests {
         model.set_status(ConnectionStatus::Connected);
         assert_eq!(
             page(&model, SectionId::Providers, "").providers,
-            Some(ProviderList::Placeholder(
-                "Asking oneiricd for its providers…"
-            ))
+            Some(CardList::Placeholder("Asking oneiricd for its providers…"))
         );
     }
 
@@ -1722,7 +1737,6 @@ mod tests {
     /// Source Control, whose refresh checks them again.
     #[test]
     fn git_and_github_show_under_source_control_not_providers() {
-        use source_control::ToolList;
         let mut model =
             SettingsModel::fixture_with_provider(None, Some(claude(false, "Claude Pro")));
         model.show_github(github_sent(false));
@@ -1732,9 +1746,9 @@ mod tests {
 
         let page = page(&model, SectionId::SourceControl, "");
         let shown = page.source_control.expect("the source control lists");
-        let names = |list: &ToolList| match list {
-            ToolList::Rows(rows) => rows.iter().map(|row| row.name).collect::<Vec<_>>(),
-            ToolList::Placeholder(why) => panic!("{why}"),
+        let names = |list: &CardList| match list {
+            CardList::Cards(cards) => cards.iter().map(|card| card.name).collect::<Vec<_>>(),
+            CardList::Placeholder(why) => panic!("{why}"),
         };
         assert_eq!(names(&shown.version_control), ["Git"]);
         assert_eq!(names(&shown.providers), ["GitHub"]);

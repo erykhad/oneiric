@@ -811,13 +811,15 @@ auto-resume after a usage limit, a switch (gpui-component's), as every
 boolean setting is. Providers are the coding agents only. Source Control
 comes next: under "Repositories" the git settings (the worktree setup
 script, typed as a command, ADR 0021; and whether the git button asks
-before committing on the default branch); under "Version control" the
-user's `git` (a status dot, `git version …` in the code font, Available
-or Not found) with a refresh button (`check_providers`, which checks `gh`
-and `git` too); and under "Source control providers" GitHub (the user's
-`gh`: its version, Authenticated as whom, or, muted, Not signed in and to
-run `gh auth login`), worded by `view_model::settings::source_control`
-from the daemon's `github` message, which carries the `git` check. The title,
+before committing on the default branch); under "Version control" a
+card for the user's `git` (Available or Not found, its version and
+place); and under "Source control providers" one for GitHub (the user's
+`gh`: Authenticated as whom, or, muted, Not signed in and to run `gh auth
+login`; its version and place). They are the provider cards' shape
+(`view_model::settings::card::StatusCard`, drawn by one view), worded by
+`view_model::settings::source_control` from the daemon's `github`
+message, which carries the `git` check; their Check again is
+`check_providers`, which checks `gh` and `git` too. The title,
 description, scope, choices (each with its title, description and
 `x-oneiric-danger`) and the control a setting takes (`x-oneiric-control`:
 `program`, `model`, `command`; a boolean is a switch) come from the settings schema (`oneiric_protocol::settings::definitions`); the window

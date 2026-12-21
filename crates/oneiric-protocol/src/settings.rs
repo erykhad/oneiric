@@ -33,19 +33,15 @@ pub struct Settings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GitSettings {
-    /// Runs in each new worktree, after the files listed in
-    /// .worktreeinclude are copied in: a command such as pnpm install,
-    /// run by cmd on Windows and sh elsewhere, for at most 15 minutes.
-    /// Messages wait until it ends. If it fails, the thread says so and
-    /// can still run. Unset, nothing runs.
+    /// A command, such as pnpm install, run in each new worktree once its
+    /// .worktreeinclude files are copied in. Messages wait until it ends.
     #[schemars(
         title = "Setup script",
         extend("x-oneiric-scope" = "user", "x-oneiric-control" = "command")
     )]
     pub setup_script: Option<String>,
-    /// The git button asks before it commits on the repository's default
-    /// branch in a project's own folder, offering to move the changes to
-    /// a branch of the thread's own first.
+    /// Ask before the git button commits to the default branch in a
+    /// project's own folder.
     #[schemars(
         title = "Confirm before committing to the default branch",
         extend("x-oneiric-scope" = "user")
