@@ -12,7 +12,9 @@
 
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use oneiric_protocol::ThreadId;
-use oneiric_protocol::pull_requests::{WireMergeMethod, WirePullRequestAction};
+use oneiric_protocol::pull_requests::{
+    WireGithubRepository, WireMergeMethod, WirePullRequestAction,
+};
 use oneiric_ui::elements::selector;
 use oneiric_ui::test_support::{click, open};
 use oneiric_ui::view_model::pull_request_panel::PullRequestRequest;
@@ -20,6 +22,13 @@ use oneiric_ui::view_model::{CommandOutcome, WorkspaceModel};
 use oneiric_ui::views::WorkspaceView;
 
 const THREAD: ThreadId = ThreadId::new(4);
+
+fn repository() -> WireGithubRepository {
+    WireGithubRepository {
+        owner: "acme".into(),
+        name: "web".into(),
+    }
+}
 
 fn panel(name: &str) -> WorkspaceModel {
     WorkspaceModel::fixture_pull_requests(name).unwrap()
@@ -72,6 +81,7 @@ fn a_comment_is_sent_and_leaves_the_box_once_github_has_it(cx: &mut TestAppConte
     click(cx, selector::PULL_REQUEST_COMMENT);
     let request = PullRequestRequest {
         thread_id: THREAD,
+        repository: repository(),
         number: 31,
         action: WirePullRequestAction::Comment {
             body: "Looks good".into(),
@@ -115,6 +125,7 @@ fn the_merge_button_merges_the_commit_shown(cx: &mut TestAppContext) {
     click(cx, selector::PULL_REQUEST_MERGE);
     let request = PullRequestRequest {
         thread_id: THREAD,
+        repository: repository(),
         number: 31,
         action: WirePullRequestAction::Merge {
             method: WireMergeMethod::Squash,

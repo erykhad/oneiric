@@ -16,8 +16,8 @@ use oneiric_client::{Client, Incoming, Reply, Resume};
 use oneiric_process::{Spawn, resolve_program};
 use oneiric_protocol::github::WireChecks;
 use oneiric_protocol::pull_requests::{
-    WireActivity, WireCheckState, WireMergeBlock, WireMergeMethod, WirePullRequestAction,
-    WirePullRequestList, WirePullRequestView,
+    WireActivity, WireCheckState, WireGithubRepository, WireMergeBlock, WireMergeMethod,
+    WirePullRequestAction, WirePullRequestList, WirePullRequestView,
 };
 use oneiric_protocol::{ProjectId, ServerMessage, ThreadId, WireCommand, WireWorktreeStatus};
 use oneiric_server::test_support::{FAKE_GITHUB_INTERVAL, FakeGh, TestDaemon, recorded};
@@ -228,7 +228,10 @@ async fn a_threads_pull_requests_are_followed_and_one_opens_in_full() {
     assert_eq!((stack.base.as_str(), stacked), ("main", vec![73, 75]));
     assert_eq!(
         pull.merging.unwrap().blocked,
-        Some(WireMergeBlock::StackedOn { number: 73 })
+        Some(WireMergeBlock::StackedOn {
+            number: 73,
+            mergeable: false
+        })
     );
     assert_eq!((pull.commit_log.len(), pull.files.len()), (2, 65));
     assert!(
@@ -240,9 +243,7 @@ async fn a_threads_pull_requests_are_followed_and_one_opens_in_full() {
         pull.activity.first(),
         Some(WireActivity::Commit(_))
     ));
-    let (lists, overviews) = gh.panel_queries();
-    assert_eq!(overviews, 1);
-    assert!(lists <= 2, "opening one does not read the list again");
+    assert_eq!(gh.panel_queries().1, 1, "one query for the pull request");
 
     // It keeps being read while followed, list and pull request alike.
     list_of(&mut client, thread).await;
@@ -326,8 +327,22 @@ async fn a_failed_read_keeps_what_was_read_and_says_why() {
 
 /// Do `action` to #75 and wait for its reply.
 async fn act(client: &mut Client<()>, thread: ThreadId, action: WirePullRequestAction) -> Reply {
+    act_in(client, thread, "erykhad", action).await
+}
+
+/// Do `action` to #75 of `<owner>/oneiric` and wait for its reply.
+async fn act_in(
+    client: &mut Client<()>,
+    thread: ThreadId,
+    owner: &str,
+    action: WirePullRequestAction,
+) -> Reply {
+    let repository = WireGithubRepository {
+        owner: owner.into(),
+        name: "oneiric".into(),
+    };
     client
-        .act_on_pull_request(thread, 75, action, ())
+        .act_on_pull_request(thread, repository, 75, action, ())
         .await
         .unwrap();
     loop {
@@ -353,6 +368,12 @@ async fn a_pull_request_is_commented_on_and_merged_through_gh() {
         act(&mut client, thread, blank).await,
         Reply::Rejected(_)
     ));
+    // Its branch went to another repository since the client read #75.
+    let elsewhere = WirePullRequestAction::Comment { body: "Hi".into() };
+    assert_eq!(
+        act_in(&mut client, thread, "someone", elsewhere).await,
+        Reply::Rejected("This thread's branch is no longer in someone/oneiric.".into())
+    );
     assert!(gh.actions().is_empty());
 
     let comment = WirePullRequestAction::Comment {

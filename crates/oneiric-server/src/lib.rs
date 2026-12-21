@@ -307,8 +307,8 @@ struct Connection {
     /// The pull requests the client follows (`watch_pull_requests`).
     pull_requests: Option<pull_requests::Following>,
     /// What the follower reads, to send on.
-    pull_requests_read: mpsc::UnboundedSender<ServerMessage>,
-    pull_requests_reads: mpsc::UnboundedReceiver<ServerMessage>,
+    pull_requests_read: mpsc::UnboundedSender<pull_requests::Read>,
+    pull_requests_reads: mpsc::UnboundedReceiver<pull_requests::Read>,
     /// Replies to what the client did to pull requests, each from a task
     /// of its own that outlives the connection.
     pull_request_done: mpsc::UnboundedSender<ServerMessage>,
@@ -502,7 +502,10 @@ impl Connection {
                 Some(reply) = self.pull_request_dones.recv() => {
                     self.send(&reply).await?;
                     // Done or refused, the client sees how it now stands.
-                    self.refresh_pull_requests();
+                    self.github_feed.refresh();
+                    if let Some(following) = &self.pull_requests {
+                        following.acted();
+                    }
                 }
                 Some(read) = self.pull_requests_reads.recv() => {
                     if self
@@ -510,7 +513,7 @@ impl Connection {
                         .as_ref()
                         .is_some_and(|following| following.current(&read))
                     {
-                        self.send(&read).await?;
+                        self.send(&read.message).await?;
                     }
                 }
             }
@@ -629,12 +632,16 @@ impl Connection {
                 self.send_github().await
             }
             Ok(ClientMessage::RefreshPullRequests) => {
-                self.refresh_pull_requests();
+                self.github_feed.refresh();
+                if let Some(following) = &self.pull_requests {
+                    following.refresh();
+                }
                 Ok(())
             }
             Ok(ClientMessage::ActOnPullRequest {
                 request_id,
                 thread_id,
+                repository,
                 number,
                 action,
             }) => {
@@ -642,9 +649,12 @@ impl Connection {
                     self.github_feed.clone(),
                     self.engine.clone(),
                     request_id,
-                    wire::thread_from_wire(thread_id),
-                    number,
-                    action,
+                    pull_requests::Act {
+                        thread_id: wire::thread_from_wire(thread_id),
+                        repository,
+                        number,
+                        action,
+                    },
                 );
                 let done = self.pull_request_done.clone();
                 // Not tied to the connection: a merge GitHub is making is
@@ -778,15 +788,6 @@ impl Connection {
                 })
                 .await
             }
-        }
-    }
-
-    /// Read every thread's pull request again now, and what the client
-    /// follows of the Pull requests panel.
-    fn refresh_pull_requests(&self) {
-        self.github_feed.refresh();
-        if let Some(following) = &self.pull_requests {
-            following.refresh();
         }
     }
 

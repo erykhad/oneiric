@@ -46,8 +46,8 @@ use crate::view_model::pull_request_panel::{
     CLOSE_WITH_COMMENT_LABEL, COMMENT_LABEL, COMMENT_PLACEHOLDER, CheckRow, Chip, ChipKind,
     CommentBar, CommitRow, ListBody, ListRow, MERGE_WHEN_READY_LABEL, METHOD_LABEL, MergeBar,
     MergeRow, MergeRowClick, MetaIcon, MetaPart, OPEN_ON_GITHUB_LABEL, OverviewHeader,
-    OverviewItem, PULL_REQUESTS_LABEL, PullRequestKey, PullRequestRequest, PullRow, REFRESH_LABEL,
-    Standing, THIS_THREAD_LABEL, ThreadCard,
+    OverviewItem, PULL_REQUESTS_LABEL, PullRequestRequest, PullRow, REFRESH_LABEL, Standing,
+    THIS_THREAD_LABEL, ThreadCard,
 };
 
 pub(super) const PULL_REQUEST_ICON: &str = "icons/git-pull-request.svg";
@@ -88,10 +88,10 @@ const AVATAR_TEXT: Pixels = px(9.);
 const COMMENT_HEIGHT: Pixels = px(48.);
 const COMMENT_HEIGHT_EXPANDED: Pixels = px(220.);
 
-/// The comment box's field, and whose comment it holds.
+/// The comment box's field. Whose comment it holds is the model's to say
+/// ([`crate::view_model::pull_request_panel::PullRequestPanel::follow_box`]).
 pub(super) struct CommentBox {
     input: Entity<TextareaState>,
-    on: Option<PullRequestKey>,
     expanded: bool,
     _changed: Subscription,
 }
@@ -111,7 +111,6 @@ impl CommentBox {
         });
         Self {
             input,
-            on: None,
             expanded: false,
             _changed: changed,
         }
@@ -314,17 +313,12 @@ impl WorkspaceView {
             // A read, or a fold: only what differs is measured again, so
             // the list stays where it is scrolled.
             let old = &self.pull_request_rows;
-            let same = |a: &OverviewItem, b: &OverviewItem| a == b;
-            let start = old
-                .iter()
-                .zip(&items)
-                .take_while(|(a, b)| same(a, b))
-                .count();
+            let start = old.iter().zip(&items).take_while(|(a, b)| a == b).count();
             let end = old[start..]
                 .iter()
                 .rev()
                 .zip(items[start..].iter().rev())
-                .take_while(|(a, b)| same(a, b))
+                .take_while(|(a, b)| a == b)
                 .count();
             self.pull_request_list
                 .splice(start..old.len() - end, items.len() - end - start);
@@ -332,26 +326,11 @@ impl WorkspaceView {
         self.pull_request_rows = items;
     }
 
-    /// Keep the comment box on the pull request open: its own text for
-    /// each, and empty once GitHub has taken what it held.
+    /// Keep the comment box on the pull request open.
     fn follow_comment_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let open = self.model.pull_request_panel().open_key();
-        if self.pull_request_comment.on != open {
-            let text = self.pull_request_comment.text(cx);
-            let panel = self.model.pull_request_panel_mut();
-            if let Some(was) = self.pull_request_comment.on {
-                panel.keep_draft(was, text);
-            }
-            let text = open.map_or_else(String::new, |key| panel.draft(key).to_owned());
-            self.pull_request_comment.on = open;
-            self.pull_request_comment.expanded = false;
+        let text = self.pull_request_comment.text(cx);
+        if let Some(text) = self.model.pull_request_panel_mut().follow_box(&text) {
             self.pull_request_comment.set_text(&text, window, cx);
-        }
-        if let Some(key) = open
-            && let Some(sent) = self.model.pull_request_panel_mut().take_sent(key)
-            && self.pull_request_comment.text(cx).trim() == sent
-        {
-            self.pull_request_comment.set_text("", window, cx);
             self.pull_request_comment.expanded = false;
         }
     }
@@ -491,8 +470,13 @@ impl WorkspaceView {
         self.act_on_pull_request(request, cx);
     }
 
+    fn merge_pull_request(&mut self, anyway: bool, cx: &mut Context<Self>) {
+        let request = self.model.pull_request_panel_mut().merge(anyway);
+        self.act_on_pull_request(request, cx);
+    }
+
     /// Board 6's merge bar: "Merge when ready" and the merge button, whose
-    /// menu picks the method.
+    /// menu picks the method, and merges one that should wait anyway.
     fn render_merge_bar(&self, bar: MergeBar, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.colors().clone();
         let mut switch = Switch::new("pull-request-merge-when-ready")
@@ -518,7 +502,7 @@ impl WorkspaceView {
             .child(switch.tagged_switch())
             .child(div().min_w_0().truncate().child(MERGE_WHEN_READY_LABEL));
         let view = cx.entity().downgrade();
-        let methods = bar.methods.clone();
+        let (methods, anyway) = (bar.methods.clone(), bar.anyway.clone());
         let menu = MenuTrigger::new(
             Tag::new(
                 selector::PULL_REQUEST_MERGE_MENU,
@@ -528,6 +512,14 @@ impl WorkspaceView {
             TriggerFace::FilledEnd,
         )
         .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+            if let Some(label) = anyway.clone() {
+                let view = view.clone();
+                menu = menu
+                    .item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| this.merge_pull_request(true, cx));
+                    }))
+                    .separator();
+            }
             menu = menu.label(METHOD_LABEL);
             for (method, label, picked) in methods.clone() {
                 let view = view.clone();
@@ -548,10 +540,7 @@ impl WorkspaceView {
         )
         .fill(Tone::Success)
         .disabled(bar.blocked.is_some())
-        .on_click(cx.listener(|this, _, _window, cx| {
-            let request = this.model.pull_request_panel_mut().merge();
-            this.act_on_pull_request(request, cx);
-        }));
+        .on_click(cx.listener(|this, _, _window, cx| this.merge_pull_request(false, cx)));
         if let Some(why) = bar.blocked {
             merge = merge.tooltip(why);
         }
@@ -594,6 +583,7 @@ impl TaggedSwitch for Switch {
 /// A state's title and how many pull requests are in it: "Open 2".
 fn list_section(title: &'static str, count: usize, cx: &App) -> AnyElement {
     div()
+        .w_full()
         .h(LIST_SECTION_HEIGHT)
         .pl(LEFT)
         .pr(RIGHT)
@@ -611,6 +601,7 @@ fn list_section(title: &'static str, count: usize, cx: &App) -> AnyElement {
 /// A line saying why what is shown may be out of date.
 fn problem(text: String, cx: &App) -> AnyElement {
     div()
+        .w_full()
         .min_h(LIST_SECTION_HEIGHT)
         .pl(LEFT)
         .pr(RIGHT)
@@ -1209,7 +1200,14 @@ fn check_row(check: CheckRow, cx: &App) -> AnyElement {
                 .size(px(11.))
                 .text_color(tone),
         )
-        .child(div().flex_none().text_color(colors.text).child(check.name))
+        .child(
+            // Before the group, a long name (a matrix job's) is cut.
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(colors.text)
+                .child(check.name),
+        )
         .child(
             div()
                 .flex_1()

@@ -48,19 +48,22 @@ pub(crate) struct OpenPull {
     pub(crate) is_cross_repository: bool,
 }
 
-/// The stack open pull request `number` sits in among the repository's
-/// `open` ones (newest first); `None` when it stands alone.
+/// The stack the open pull request `ours` sits in among the repository's
+/// `open` ones (newest first; it may be older than those); `None` when it
+/// stands alone.
 pub(crate) fn stack_of(
-    number: u64,
+    ours: &OpenPull,
     open: &[OpenPull],
     default_branch: Option<&str>,
 ) -> Option<Stack> {
+    if ours.is_cross_repository {
+        return None;
+    }
     // A fork's branch is not one of the repository's, whatever its name.
     let open: Vec<&OpenPull> = open
         .iter()
         .filter(|pull| !pull.is_cross_repository)
         .collect();
-    let ours = *open.iter().find(|pull| pull.number == number)?;
     let mut stack = vec![ours];
     // Down to the default branch, or as far as open ones go. A pull
     // request already in it would be a cycle.
@@ -126,14 +129,14 @@ mod tests {
             pull(129, "main", "eng-410"),
         ];
         assert_eq!(
-            numbers(stack_of(131, &open, Some("main"))),
+            numbers(stack_of(&open[3], &open, Some("main"))),
             ("main".into(), vec![129, 131, 134, 135])
         );
         assert_eq!(
-            numbers(stack_of(140, &open, Some("main"))),
+            numbers(stack_of(&open[0], &open, Some("main"))),
             ("main".into(), vec![129, 131, 140])
         );
-        assert_eq!(stack_of(130, &open, Some("main")), None, "alone");
+        assert_eq!(stack_of(&open[4], &open, Some("main")), None, "alone");
     }
 
     #[test]
@@ -143,18 +146,28 @@ mod tests {
             pull(131, "eng-410", "eng-412"),
         ];
         assert_eq!(
-            numbers(stack_of(134, &open, Some("main"))),
+            numbers(stack_of(&open[0], &open, Some("main"))),
             ("eng-410".into(), vec![131, 134])
         );
-        assert_eq!(stack_of(99, &open, Some("main")), None, "not open");
+    }
+
+    /// Opened before the newest ones GitHub was asked for, it still waits
+    /// for the one it is based on.
+    #[test]
+    fn one_older_than_the_open_ones_read_still_stacks() {
+        let open = [pull(131, "main", "eng-412")];
+        assert_eq!(
+            numbers(stack_of(&pull(7, "eng-412", "old"), &open, Some("main"))),
+            ("main".into(), vec![131, 7])
+        );
     }
 
     #[test]
     fn a_cycle_and_a_forks_branch_do_not_stack() {
         let cycle = [pull(1, "b", "a"), pull(2, "a", "b")];
-        assert_eq!(numbers(stack_of(1, &cycle, Some("main"))).1, [2, 1]);
+        assert_eq!(numbers(stack_of(&cycle[0], &cycle, Some("main"))).1, [2, 1]);
         let mut fork = pull(2, "main", "a");
         fork.is_cross_repository = true;
-        assert_eq!(stack_of(1, &[pull(1, "a", "b"), fork], Some("main")), None);
+        assert_eq!(stack_of(&pull(1, "a", "b"), &[fork], Some("main")), None);
     }
 }

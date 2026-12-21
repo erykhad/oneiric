@@ -22,9 +22,9 @@ use std::collections::BTreeMap;
 use oneiric_protocol::ThreadId;
 use oneiric_protocol::github::{WireChecks, WirePullRequestState, WireReviewDecision};
 use oneiric_protocol::pull_requests::{
-    WireActivity, WireCheck, WireCheckState, WireMergeBlock, WireMergeMethod, WireMergeWhenReady,
-    WirePullRequestAction, WirePullRequestList, WirePullRequestOverview, WirePullRequestSummary,
-    WirePullRequestView, WireReviewThread, WireVerdict,
+    WireActivity, WireCheck, WireCheckState, WireGithubRepository, WireMergeBlock, WireMergeMethod,
+    WireMergeWhenReady, WirePullRequestAction, WirePullRequestList, WirePullRequestOverview,
+    WirePullRequestSummary, WirePullRequestView, WireReviewThread, WireVerdict,
 };
 
 use super::changes::{FileRow, listed_file};
@@ -362,6 +362,9 @@ pub struct MergeBar {
     pub blocked: Option<String>,
     /// The methods to pick from, with the one picked.
     pub methods: Vec<(WireMergeMethod, &'static str, bool)>,
+    /// "Merge into eng-410 anyway": another should merge first, but GitHub
+    /// would merge this one now.
+    pub anyway: Option<String>,
 }
 
 /// The comment box's buttons.
@@ -376,10 +379,11 @@ pub struct CommentBar {
 }
 
 /// What to ask of the daemon: `action` on pull request `number` of
-/// `thread_id`'s.
+/// `repository`, `thread_id`'s.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequestRequest {
     pub thread_id: ThreadId,
+    pub repository: WireGithubRepository,
     pub number: u64,
     pub action: WirePullRequestAction,
 }
@@ -394,9 +398,13 @@ struct Acts {
     running: BTreeMap<PullRequestKey, Running>,
     /// Why the last action failed.
     problems: BTreeMap<PullRequestKey, String>,
+    /// Comments being written on pull requests the box is not on.
     drafts: BTreeMap<PullRequestKey, String>,
-    /// Comments GitHub took, for the box still showing them.
-    sent: BTreeMap<PullRequestKey, String>,
+    /// The pull request whose comment the box holds.
+    boxed: Option<PullRequestKey>,
+    /// The comment GitHub took while the box held it, until the box is
+    /// next looked at.
+    sent: Option<String>,
 }
 
 /// An action on its way.
@@ -521,7 +529,12 @@ impl PullRequestPanel {
             return ListBody::Empty(LOADING_LABEL.to_owned());
         };
         if list.repository.is_none() {
-            return ListBody::Empty(NOT_ON_GITHUB_LABEL.to_owned());
+            // Not on GitHub, unless git could not say.
+            return ListBody::Empty(
+                list.problem
+                    .clone()
+                    .unwrap_or_else(|| NOT_ON_GITHUB_LABEL.to_owned()),
+            );
         }
         if list.pull_requests.is_empty() {
             return ListBody::Empty(match &list.problem {
@@ -845,10 +858,12 @@ impl PullRequestPanel {
                     kind: ChipKind::Text,
                 })
                 .collect();
-            values.push(Chip {
-                text: "closes on merge".to_owned(),
-                kind: ChipKind::Aside,
-            });
+            if pull.merging.is_some() {
+                values.push(Chip {
+                    text: "closes on merge".to_owned(),
+                    kind: ChipKind::Aside,
+                });
+            }
             items.push(OverviewItem::Detail {
                 label: if pull.closing_issues.len() == 1 {
                     "Issue"
@@ -914,7 +929,7 @@ impl PullRequestPanel {
             Some(WireReviewDecision::Approved) | None => {}
         }
         match merging.blocked {
-            Some(WireMergeBlock::StackedOn { number }) => rows.push(MergeRow {
+            Some(WireMergeBlock::StackedOn { number, .. }) => rows.push(MergeRow {
                 state_tone: None,
                 click: Some(MergeRowClick::Open(number)),
                 ..line(
@@ -1106,7 +1121,8 @@ impl PullRequestPanel {
     /// The merge bar; `None` until it is read and once it is merged or
     /// closed.
     pub fn merge_bar(&self) -> Option<MergeBar> {
-        let merging = self.read()?.merging.as_ref()?;
+        let pull = self.read()?;
+        let merging = pull.merging.as_ref()?;
         let running = self.running();
         let method = self.merge_method()?;
         let merges = matches!(running, Some(WirePullRequestAction::Merge { .. }));
@@ -1142,7 +1158,7 @@ impl PullRequestPanel {
                         "You cannot merge into this repository".to_owned()
                     }
                     WireMergeBlock::Draft => "A draft cannot be merged".to_owned(),
-                    WireMergeBlock::StackedOn { number } => format!("#{number} merges first"),
+                    WireMergeBlock::StackedOn { number, .. } => format!("#{number} merges first"),
                     WireMergeBlock::Conflicts => "It has conflicts with its base".to_owned(),
                     WireMergeBlock::Behind => "Its branch is behind its base".to_owned(),
                     WireMergeBlock::Requirements => {
@@ -1165,6 +1181,15 @@ impl PullRequestPanel {
                     (*choice, label, *choice == method)
                 })
                 .collect(),
+            anyway: (running.is_none()
+                && matches!(
+                    merging.blocked,
+                    Some(WireMergeBlock::StackedOn {
+                        mergeable: true,
+                        ..
+                    })
+                ))
+            .then(|| format!("Merge into {} anyway", pull.base_branch)),
         })
     }
 
@@ -1212,11 +1237,16 @@ impl PullRequestPanel {
         self.method = Some(method);
     }
 
-    /// Merge the open pull request, if it can be: what to ask for.
-    pub fn merge(&mut self) -> Option<PullRequestRequest> {
+    /// Merge the open pull request, if it can be: what to ask for. With
+    /// `anyway`, also when only the one it is based on should go first.
+    pub fn merge(&mut self, anyway: bool) -> Option<PullRequestRequest> {
         let merging = self.read()?.merging.as_ref()?;
-        if merging.blocked.is_some() {
-            return None;
+        match merging.blocked {
+            None => {}
+            Some(WireMergeBlock::StackedOn {
+                mergeable: true, ..
+            }) if anyway => {}
+            Some(_) => return None,
         }
         let action = WirePullRequestAction::Merge {
             method: self.merge_method()?,
@@ -1261,6 +1291,7 @@ impl PullRequestPanel {
     /// another does.
     fn start(&mut self, action: WirePullRequestAction) -> Option<PullRequestRequest> {
         let key = self.open_key()?;
+        let repository = self.read()?.repository.clone();
         if self.acts.running.contains_key(&key) {
             return None;
         }
@@ -1274,6 +1305,7 @@ impl PullRequestPanel {
         );
         Some(PullRequestRequest {
             thread_id: key.0,
+            repository,
             number: key.1,
             action,
         })
@@ -1305,9 +1337,14 @@ impl PullRequestPanel {
             &running.action
         {
             let body = body.clone();
-            if self.open_key() == Some(key) {
-                self.acts.sent.insert(key, body);
-            } else if self.draft(key).trim() == body {
+            if self.acts.boxed == Some(key) {
+                self.acts.sent = Some(body);
+            } else if self
+                .acts
+                .drafts
+                .get(&key)
+                .is_some_and(|draft| draft.trim() == body)
+            {
                 self.acts.drafts.remove(&key);
             }
         }
@@ -1317,24 +1354,28 @@ impl PullRequestPanel {
         }
     }
 
-    /// The comment GitHub just took from pull request `key`'s box, once.
-    pub fn take_sent(&mut self, key: PullRequestKey) -> Option<String> {
-        self.acts.sent.remove(&key)
-    }
-
-    /// The comment being written on pull request `key`.
-    pub fn draft(&self, key: PullRequestKey) -> &str {
-        self.acts.drafts.get(&key).map_or("", String::as_str)
-    }
-
-    /// Keep `text` as the comment being written on `key` while another
-    /// pull request shows.
-    pub fn keep_draft(&mut self, key: PullRequestKey, text: String) {
-        if text.trim().is_empty() {
-            self.acts.drafts.remove(&key);
-        } else {
-            self.acts.drafts.insert(key, text);
+    /// Keep the comment box, which holds `text`, on the pull request open:
+    /// what it should hold instead, if anything. Each pull request has its
+    /// own comment, kept while others show; one GitHub has taken leaves the
+    /// box, whether or not the box was in sight then.
+    pub fn follow_box(&mut self, text: &str) -> Option<String> {
+        let sent = self.acts.sent.take();
+        let taken = sent.is_some_and(|sent| sent == text.trim());
+        let open = self.open_key();
+        if self.acts.boxed == open {
+            return taken.then(String::new);
         }
+        if let Some(was) = self.acts.boxed
+            && !taken
+            && !text.trim().is_empty()
+        {
+            self.acts.drafts.insert(was, text.to_owned());
+        }
+        self.acts.boxed = open;
+        Some(
+            open.and_then(|key| self.acts.drafts.remove(&key))
+                .unwrap_or_default(),
+        )
     }
 }
 
@@ -1555,7 +1596,7 @@ fn check_row(check: &WireCheck) -> CheckRow {
 /// tests: two open pull requests from its worktree's branches (the newer a
 /// draft built on the one checked out), a closed one and a merged one.
 pub fn fixture(thread: ThreadId, now: u64) -> PullRequestPanel {
-    use oneiric_protocol::pull_requests::{WireGithubRepository, WireListedPullRequest};
+    use oneiric_protocol::pull_requests::WireListedPullRequest;
     let hour = 3_600_000;
     let pull = |number: u64, title: &str, state, author: &str, base: &str, head: &str| {
         WirePullRequestSummary {
@@ -1713,6 +1754,10 @@ pub fn fixture_open(thread: ThreadId, now: u64) -> PullRequestPanel {
         31,
         WirePullRequestView {
             pull_request: Some(WirePullRequestOverview {
+                repository: WireGithubRepository {
+                    owner: "acme".into(),
+                    name: "web".into(),
+                },
                 number: 31,
                 title: "Rate-limit /api/export".into(),
                 url: "https://github.com/acme/web/pull/31".into(),
@@ -1737,7 +1782,10 @@ pub fn fixture_open(thread: ThreadId, now: u64) -> PullRequestPanel {
                 mergeable: Some(true),
                 merging: Some(WireMerging {
                     head_oid: "8d2b771e0c0f4b1f9b3c1c0d5a7e6f4b2a190817".into(),
-                    blocked: Some(WireMergeBlock::StackedOn { number: 29 }),
+                    blocked: Some(WireMergeBlock::StackedOn {
+                        number: 29,
+                        mergeable: true,
+                    }),
                     methods: vec![
                         WireMergeMethod::Squash,
                         WireMergeMethod::Merge,
@@ -1856,7 +1904,10 @@ pub fn fixture_ready(thread: ThreadId, now: u64) -> PullRequestPanel {
         }
     });
     panel.toggle_checks();
-    panel.keep_draft((thread, 31), "Merging this before the reports one.".into());
+    panel
+        .acts
+        .drafts
+        .insert((thread, 31), "Merging this before the reports one.".into());
     panel
 }
 
@@ -2235,13 +2286,14 @@ mod tests {
         let blocked = fixture_open(THREAD, NOW).merge_bar().unwrap();
         assert_eq!(blocked.label, "Squash and merge");
         assert_eq!(blocked.blocked.as_deref(), Some("#29 merges first"));
-        assert!(fixture_open(THREAD, NOW).merge().is_none());
+        assert!(fixture_open(THREAD, NOW).merge(false).is_none());
 
         let mut panel = fixture_ready(THREAD, NOW);
         assert_eq!(panel.merge_bar().unwrap().blocked, None);
         panel.choose_method(WireMergeMethod::Rebase);
         assert_eq!(panel.merge_bar().unwrap().label, "Rebase and merge");
-        let request = panel.merge().unwrap();
+        assert_eq!(panel.merge_bar().unwrap().anyway, None, "nothing to skip");
+        let request = panel.merge(false).unwrap();
         assert_eq!((request.thread_id, request.number), (THREAD, 31));
         assert_eq!(
             request.action,
@@ -2251,7 +2303,7 @@ mod tests {
             }
         );
         assert_eq!(panel.merge_bar().unwrap().label, "Merging…");
-        assert!(panel.merge().is_none(), "one at a time");
+        assert!(panel.merge(false).is_none(), "one at a time");
         assert!(panel.comment("Hi").is_none());
 
         // Done, it waits for the read that shows it merged.
@@ -2264,17 +2316,38 @@ mod tests {
         assert!(!panel.comment_bar().unwrap().can_close);
     }
 
+    /// The one under it may be a branch that lives on (a release's), so
+    /// going first is offered, by name, where GitHub would allow it.
+    #[test]
+    fn one_that_should_wait_can_be_merged_into_its_base_anyway() {
+        let mut panel = fixture_open(THREAD, NOW);
+        assert_eq!(
+            panel.merge_bar().unwrap().anyway.as_deref(),
+            Some("Merge into eng-410-redis-client anyway")
+        );
+        assert!(panel.merge(true).is_some());
+
+        let mut conflicts = fixture_with(THREAD, NOW, |pull| {
+            pull.merging.as_mut().unwrap().blocked = Some(WireMergeBlock::StackedOn {
+                number: 29,
+                mergeable: false,
+            });
+        });
+        assert_eq!(conflicts.merge_bar().unwrap().anyway, None);
+        assert_eq!(conflicts.merge(true), None);
+    }
+
     #[test]
     fn a_refused_merge_says_why_until_the_next_try() {
         let mut panel = fixture_ready(THREAD, NOW);
-        panel.merge().unwrap();
+        panel.merge(false).unwrap();
         panel.acted(
             (THREAD, 31),
             CommandOutcome::Failed("Head branch was modified".into()),
         );
         assert_eq!(panel.action_problem(), Some("Head branch was modified"));
         assert_eq!(panel.merge_bar().unwrap().label, "Squash and merge");
-        panel.merge().unwrap();
+        panel.merge(false).unwrap();
         assert_eq!(panel.action_problem(), None);
     }
 
@@ -2299,6 +2372,7 @@ mod tests {
     fn a_comment_leaves_the_box_only_once_github_has_it() {
         let key = (THREAD, 31);
         let mut panel = fixture_open(THREAD, NOW);
+        assert_eq!(panel.follow_box("").as_deref(), Some(""));
         assert_eq!(panel.comment("  \n"), None);
         let request = panel.comment(" Looks good ").unwrap();
         assert_eq!(
@@ -2307,23 +2381,58 @@ mod tests {
                 body: "Looks good".into()
             }
         );
+        assert_eq!(request.repository.name, "web");
         assert_eq!(panel.comment_bar().unwrap().label, "Commenting…");
         panel.acted(key, CommandOutcome::Failed("offline".into()));
-        assert_eq!(panel.take_sent(key), None);
+        assert_eq!(panel.follow_box(" Looks good "), None, "it stays");
 
         panel.comment("Looks good").unwrap();
         panel.acted(key, CommandOutcome::Accepted);
-        assert_eq!(panel.take_sent(key).as_deref(), Some("Looks good"));
-        assert_eq!(panel.take_sent(key), None);
+        assert_eq!(panel.follow_box("Looks good").as_deref(), Some(""));
 
-        // Sent, then another thread shown before GitHub answered.
+        // What was typed since is not what was sent.
+        panel.set_view(THREAD, 31, fixture_open(THREAD, NOW).view.unwrap().1);
+        panel.comment("Looks good").unwrap();
+        panel.acted(key, CommandOutcome::Accepted);
+        assert_eq!(panel.follow_box("Looks good, but"), None);
+    }
+
+    /// Each pull request keeps its own comment while others show, and one
+    /// sent does not come back, whenever GitHub answered.
+    #[test]
+    fn a_comment_follows_its_pull_request_until_it_is_sent() {
+        let key = (THREAD, 31);
+        let elsewhere = Some(ThreadId::new(2));
+        let back = |panel: &mut PullRequestPanel| {
+            panel.show(Some(THREAD));
+            panel.open(31);
+        };
         let mut panel = fixture_open(THREAD, NOW);
+        panel.follow_box("");
+        panel.show(elsewhere);
+        assert_eq!(panel.follow_box("Half a thought").as_deref(), Some(""));
+        back(&mut panel);
+        assert_eq!(panel.follow_box("").as_deref(), Some("Half a thought"));
+
+        // Answered after the box moved on.
+        let mut panel = fixture_open(THREAD, NOW);
+        panel.follow_box("");
         panel.comment("Looks good").unwrap();
-        panel.keep_draft(key, "Looks good".into());
-        panel.show(Some(ThreadId::new(2)));
-        assert_eq!(panel.draft(key), "Looks good");
+        panel.show(elsewhere);
+        panel.follow_box("Looks good");
         panel.acted(key, CommandOutcome::Accepted);
-        assert_eq!(panel.draft(key), "");
+        back(&mut panel);
+        assert_eq!(panel.follow_box("").as_deref(), Some(""));
+
+        // Answered while another panel hid the box, still holding it.
+        let mut panel = fixture_open(THREAD, NOW);
+        panel.follow_box("");
+        panel.comment("Looks good").unwrap();
+        panel.show(elsewhere);
+        panel.acted(key, CommandOutcome::Accepted);
+        assert_eq!(panel.follow_box("Looks good").as_deref(), Some(""));
+        back(&mut panel);
+        assert_eq!(panel.follow_box("").as_deref(), Some(""));
     }
 
     #[test]

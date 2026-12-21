@@ -32,9 +32,7 @@ use oneiric_protocol::git::{
     WireChangeSources, WireChangesSource, WireGitStatus, WireSourceChanges,
 };
 use oneiric_protocol::providers::WireProviderStatus;
-use oneiric_protocol::pull_requests::{
-    WirePullRequestAction, WirePullRequestList, WirePullRequestView,
-};
+use oneiric_protocol::pull_requests::{WirePullRequestList, WirePullRequestView};
 use oneiric_protocol::settings::{SettingStatus, Settings};
 use oneiric_protocol::transcript::{
     TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
@@ -43,6 +41,7 @@ use oneiric_protocol::usage::WireUsage;
 use oneiric_protocol::{
     ProjectId, ServerMessage, ThreadId, WireCommand, WireMachine, WireProject, WireThread,
 };
+use oneiric_ui::view_model::pull_request_panel::PullRequestRequest;
 use oneiric_ui::view_model::settings::{SETTINGS_CHANGED, SettingWrite};
 use oneiric_ui::view_model::{CommandOutcome, NOT_CONNECTED, SubmissionId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -204,12 +203,8 @@ enum Submission {
     CheckProviders,
     /// Read the pull requests again; nothing replies but them.
     RefreshPullRequests,
-    /// Do this to a pull request of this thread's repository.
-    ActOnPullRequest {
-        thread_id: ThreadId,
-        number: u64,
-        action: WirePullRequestAction,
-    },
+    /// Do this to a pull request.
+    ActOnPullRequest(PullRequestRequest),
     /// Stage or unstage these paths of this thread's folder; nothing
     /// replies but the status.
     StageFiles {
@@ -263,9 +258,9 @@ impl Submission {
             Submission::Command(id, _) => Some(Origin::Command(*id)),
             Submission::Setting(id, _) => Some(Origin::Setting(*id)),
             Submission::DraftCommitMessage(thread_id) => Some(Origin::Draft(*thread_id)),
-            Submission::ActOnPullRequest {
-                thread_id, number, ..
-            } => Some(Origin::PullRequest(*thread_id, *number)),
+            Submission::ActOnPullRequest(request) => {
+                Some(Origin::PullRequest(request.thread_id, request.number))
+            }
             Submission::CheckProviders
             | Submission::RefreshPullRequests
             | Submission::StageFiles { .. }
@@ -341,19 +336,10 @@ impl CommandSender {
         let _ = self.submit(Submission::RefreshPullRequests);
     }
 
-    /// Do `action` to pull request `number` of `thread_id`'s repository;
-    /// what became of it arrives as [`Update::PullRequestActed`].
-    pub fn act_on_pull_request(
-        &self,
-        thread_id: ThreadId,
-        number: u64,
-        action: WirePullRequestAction,
-    ) -> Result<(), String> {
-        self.submit(Submission::ActOnPullRequest {
-            thread_id,
-            number,
-            action,
-        })
+    /// Do what `request` says to a pull request; what became of it
+    /// arrives as [`Update::PullRequestActed`].
+    pub fn act_on_pull_request(&self, request: PullRequestRequest) -> Result<(), String> {
+        self.submit(Submission::ActOnPullRequest(request))
     }
 
     /// Read `thread_id`'s changes from `source`; they arrive as
@@ -729,14 +715,16 @@ async fn serve(
                     }
                     Submission::CheckProviders => client.check_providers().await,
                     Submission::RefreshPullRequests => client.refresh_pull_requests().await,
-                    Submission::ActOnPullRequest {
-                        thread_id,
-                        number,
-                        action,
-                    } => {
+                    Submission::ActOnPullRequest(request) => {
+                        let PullRequestRequest {
+                            thread_id,
+                            repository,
+                            number,
+                            action,
+                        } = request;
                         let origin = Origin::PullRequest(thread_id, number);
                         client
-                            .act_on_pull_request(thread_id, number, action, origin)
+                            .act_on_pull_request(thread_id, repository, number, action, origin)
                             .await
                     }
                     Submission::StageFiles {

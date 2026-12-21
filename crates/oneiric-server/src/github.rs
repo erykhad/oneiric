@@ -34,7 +34,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use oneiric_core::{ThreadId, WorkingFolder};
 use oneiric_engine::{EngineError, EngineHandle};
-use oneiric_git::Git;
+use oneiric_git::{Git, GitError, WorktreeTargets};
 use oneiric_github::{Checks, GhCheck, Head, PrState, PullRequest, Repo, Review, SignIn};
 use oneiric_protocol::git::WireGitProgram;
 use oneiric_protocol::github::{
@@ -354,23 +354,31 @@ pub(crate) struct ThreadBranches {
 /// The GitHub branches the thread in `folder` works on: in a worktree of
 /// its own, every branch it has had checked out there; in its project's
 /// folder, whose history every thread shares, the one checked out now.
-/// `None` when none is on GitHub.
-pub(crate) fn thread_branches(git: &Git, folder: &WorkingFolder) -> Option<ThreadBranches> {
-    let dir = folder_dir(folder)?;
-    if !matches!(folder, WorkingFolder::Worktree(_)) {
-        let head = head_of(git, &dir)?;
-        return Some(ThreadBranches {
-            repo: head.repo,
-            current: Some(head.branch.clone()),
-            branches: vec![head.branch],
-        });
+/// `Ok(None)` when none is on GitHub, or there is no repository; why, when
+/// git could not say.
+pub(crate) fn thread_branches(
+    git: &Git,
+    folder: &WorkingFolder,
+) -> Result<Option<ThreadBranches>, String> {
+    let Some(dir) = folder_dir(folder) else {
+        return Ok(None);
+    };
+    let worked = match folder {
+        WorkingFolder::Worktree(_) => git.worktree_push_targets(&dir),
+        _ => git.push_target(&dir).map(|target| WorktreeTargets {
+            current: target.is_some(),
+            targets: target.into_iter().collect(),
+        }),
+    };
+    match worked {
+        Ok(worked) => Ok(on_github(&worked)),
+        Err(GitError::Failed(message)) if message.contains("not a git repository") => Ok(None),
+        Err(err) => Err(err.to_string()),
     }
-    let worked = git
-        .worktree_push_targets(&dir)
-        .inspect_err(|err| {
-            tracing::debug!(%err, dir = %dir.display(), "could not read a worktree's branches");
-        })
-        .ok()?;
+}
+
+/// The GitHub branches `worked` go to, in one repository.
+fn on_github(worked: &WorktreeTargets) -> Option<ThreadBranches> {
     let mut heads = worked.targets.iter().map(|target| {
         Repo::from_remote_url(&target.remote_url)
             .map(|repo| Head::new(repo, target.remote_branch.clone()))

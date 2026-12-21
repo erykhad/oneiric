@@ -104,8 +104,13 @@ pub enum MergeBlock {
     /// The user may not write to its repository.
     NotPermitted,
     Draft,
-    /// The pull request it is based on merges first.
-    StackedOn(u64),
+    /// Pull request `number`, which it is based on, merges first: merged
+    /// before it, this one goes into that one's branch. GitHub would let
+    /// it if `mergeable`.
+    StackedOn {
+        number: u64,
+        mergeable: bool,
+    },
     Conflicts,
     /// Its branch must be brought up to date with its base first.
     Behind,
@@ -295,7 +300,7 @@ fn query() -> String {
          nodes {{ number title baseRefName headRefName isCrossRepository }} }} \
          pullRequest(number: $number) {{ \
          number title url state isDraft createdAt author {{ login }} body totalCommentsCount \
-         additions deletions changedFiles baseRefName headRefName headRefOid mergeable mergeStateStatus reviewDecision \
+         additions deletions changedFiles baseRefName headRefName isCrossRepository headRefOid mergeable mergeStateStatus reviewDecision \
          autoMergeRequest {{ enabledAt }} viewerCanEnableAutoMerge \
          log: commits(last: {COMMITS}) {{ nodes {{ commit {{ ...line }} }} }} \
          files(first: {FILES}) {{ nodes {{ path additions deletions changeType }} }} \
@@ -316,7 +321,8 @@ fn query() -> String {
          ... on IssueComment {{ author {{ login }} createdAt body url }} \
          ... on PullRequestReview {{ id author {{ login }} state submittedAt createdAt body url comments {{ totalCount }} }} \
          ... on PullRequestCommit {{ commit {{ ...line }} }} \
-         ... on ReviewRequestedEvent {{ actor {{ login }} createdAt requestedReviewer {{ __typename ... on User {{ login }} ... on Team {{ name }} }} }} \
+         ... on ReviewRequestedEvent {{ actor {{ login }} createdAt requestedReviewer {{ __typename \
+         ... on User {{ login }} ... on Team {{ name }} ... on Mannequin {{ login }} ... on Bot {{ login }} }} }} \
          ... on ReadyForReviewEvent {{ actor {{ login }} createdAt }} \
          ... on MergedEvent {{ actor {{ login }} createdAt mergeRefName }} \
          ... on ClosedEvent {{ actor {{ login }} createdAt }} \
@@ -361,7 +367,9 @@ pub(crate) fn read(stdout: &str) -> Result<Option<PullOverview>, String> {
     let default_branch = repository.default_branch_ref.map(|branch| branch.name);
     let rules = repository.rules;
     Ok(repository.pull_request.map(|node| {
-        let stack = stack_of(node.number, &open, default_branch.as_deref());
+        let stack = node
+            .as_open()
+            .and_then(|ours| stack_of(&ours, &open, default_branch.as_deref()));
         node.into_overview(stack, &rules)
     }))
 }
@@ -455,6 +463,8 @@ struct Node {
     state: String,
     #[serde(default)]
     is_draft: bool,
+    #[serde(default)]
+    is_cross_repository: bool,
     created_at: Option<String>,
     author: Option<Login>,
     #[serde(default)]
@@ -832,6 +842,17 @@ impl ThreadNode {
 }
 
 impl Node {
+    /// It as its stack needs it; `None` once it is merged or closed.
+    fn as_open(&self) -> Option<OpenPull> {
+        (self.state == "OPEN").then(|| OpenPull {
+            number: self.number,
+            title: self.title.clone(),
+            base_ref_name: self.base_ref_name.clone(),
+            head_ref_name: self.head_ref_name.clone(),
+            is_cross_repository: self.is_cross_repository,
+        })
+    }
+
     /// How it may be merged under `rules`; `None` once it is merged or
     /// closed.
     fn merging(
@@ -849,10 +870,8 @@ impl Node {
             Some(MergeBlock::NotPermitted)
         } else if state == PrState::Draft {
             Some(MergeBlock::Draft)
-        } else if let Some(under) = under {
-            Some(MergeBlock::StackedOn(under.number))
         } else {
-            match self.merge_state_status.as_deref() {
+            let blocked = match self.merge_state_status.as_deref() {
                 // Unstable: a check that is not required fails or runs.
                 Some("CLEAN" | "HAS_HOOKS" | "UNSTABLE") => None,
                 Some("DIRTY") => Some(MergeBlock::Conflicts),
@@ -860,6 +879,13 @@ impl Node {
                 Some("BLOCKED") => Some(MergeBlock::Requirements),
                 Some("DRAFT") => Some(MergeBlock::Draft),
                 _ => Some(MergeBlock::Checking),
+            };
+            match under {
+                Some(under) => Some(MergeBlock::StackedOn {
+                    number: under.number,
+                    mergeable: blocked.is_none(),
+                }),
+                None => blocked,
             }
         };
         let when_ready = if self.auto_merge_request.is_some() {
@@ -1249,7 +1275,11 @@ mod tests {
             pull.merging,
             Some(Merging {
                 head_oid: "1b8ae58cf58f7997f78e8d61e3b7a1743c33a2b4".into(),
-                blocked: Some(MergeBlock::StackedOn(73)),
+                blocked: Some(MergeBlock::StackedOn {
+                    number: 73,
+                    // It has conflicts besides.
+                    mergeable: false,
+                }),
                 methods: vec![MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase],
                 when_ready: WhenReady::NotAllowed,
             })

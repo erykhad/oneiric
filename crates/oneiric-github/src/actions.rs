@@ -33,8 +33,9 @@ impl MergeMethod {
 pub enum PullAction {
     /// Comment `body` (GitHub's Markdown) on its conversation.
     Comment { body: String },
-    /// Close it without merging, commenting `body` first unless it is
-    /// blank.
+    /// Close it without merging, then comment `body` unless it is blank.
+    /// In that order, so trying again after a refusal never comments
+    /// twice.
     Close { body: String },
     /// Merge it now, if `head_oid` is still its newest commit.
     Merge {
@@ -84,10 +85,12 @@ pub async fn act_on_pull_request(
     match action {
         PullAction::Comment { body } => said(comment(body).await),
         PullAction::Close { body } => {
-            if !body.trim().is_empty() {
-                said(comment(body).await)?;
+            said(run("close", Vec::new(), String::new()).await)?;
+            if body.trim().is_empty() {
+                return Ok(());
             }
-            said(run("close", Vec::new(), String::new()).await)
+            said(comment(body).await)
+                .map_err(|reason| format!("It is closed, but without the comment: {reason}"))
         }
         PullAction::Merge { method, head_oid } => said(merge(method, head_oid, false).await),
         PullAction::MergeWhenReady { method, head_oid } => {
@@ -101,7 +104,13 @@ pub async fn act_on_pull_request(
 
 /// Why `gh` failed, if it did.
 fn said(ran: Result<Ran, RunError>) -> Result<(), String> {
-    let ran = ran.map_err(|err| err.to_string())?;
+    let ran = ran.map_err(|err| match err {
+        // It was killed, perhaps after GitHub had done it.
+        RunError::TimedOut(_) => {
+            format!("{err}. It may have gone through: look before trying again.")
+        }
+        err => err.to_string(),
+    })?;
     if ran.success {
         return Ok(());
     }
@@ -198,7 +207,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closing_comments_first_and_only_with_something_to_say() {
+    async fn closing_comes_first_and_comments_only_with_something_to_say() {
         let gh = Recorder::default();
         gh.did(PullAction::Close { body: " ".into() })
             .await
@@ -214,10 +223,10 @@ mod tests {
             .into_iter()
             .filter_map(|(args, _)| args.split(' ').nth(1).map(str::to_owned))
             .collect();
-        assert_eq!(commands, ["close", "comment", "close"]);
+        assert_eq!(commands, ["close", "close", "comment"]);
     }
 
-    /// A comment GitHub refused does not close the pull request.
+    /// One GitHub would not close gets no comment either.
     #[tokio::test]
     async fn a_refusal_comes_back_in_ghs_words() {
         let said = "GraphQL: Head branch was modified (mergePullRequest)";

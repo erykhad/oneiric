@@ -282,14 +282,15 @@ impl<K> Client<K> {
         self.send(&ClientMessage::RefreshPullRequests).await
     }
 
-    /// Do `action` to pull request `number` of thread `thread_id`'s
-    /// repository. Its reply arrives as [`Incoming::Reply`] with `key`:
+    /// Do `action` to pull request `number` of `repository`, thread
+    /// `thread_id`'s. Its reply arrives as [`Incoming::Reply`] with `key`:
     /// [`Reply::Accepted`] once GitHub has done it, else
     /// [`Reply::Rejected`] or [`Reply::Failed`] with why not. Other
     /// messages keep arriving meanwhile.
     pub async fn act_on_pull_request(
         &mut self,
         thread_id: ThreadId,
+        repository: oneiric_protocol::pull_requests::WireGithubRepository,
         number: u64,
         action: oneiric_protocol::pull_requests::WirePullRequestAction,
         key: K,
@@ -297,6 +298,7 @@ impl<K> Client<K> {
         self.request(key, |request_id| ClientMessage::ActOnPullRequest {
             request_id,
             thread_id,
+            repository,
             number,
             action,
         })

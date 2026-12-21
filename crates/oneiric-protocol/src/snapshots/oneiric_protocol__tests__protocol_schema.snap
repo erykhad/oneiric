@@ -712,6 +712,22 @@ expression: json_schema()
           }
         ]
       },
+      "WireGithubRepository": {
+        "description": "A repository on GitHub.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner",
+          "name"
+        ],
+        "type": "object"
+      },
       "WireMergeMethod": {
         "enum": [
           "merge",
@@ -756,7 +772,7 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Close it without merging, commenting `body` first unless it is\nblank.",
+            "description": "Close it without merging, then comment `body` unless it is blank.",
             "properties": {
               "body": {
                 "type": "string"
@@ -1004,7 +1020,7 @@ expression: json_schema()
         "type": "object"
       },
       {
-        "description": "Do `action` to pull request `number` of the repository thread\n`thread_id`'s branches are pushed to, through the user's own `gh`.\nDone on GitHub at once and not logged (ADR 0022). The reply is\n`accepted` once GitHub has done it, `rejected` (a blank comment, a\nthread whose branches are not on GitHub) or `failed` (GitHub\nrefused, or `gh` could not ask it, in its own words); the pull\nrequests are read again either way. It goes on if the client goes\naway: one that lost its connection reads the pull request to see\nwhat became of it.",
+        "description": "Do `action` to pull request `number` of `repository`, the one\nthread `thread_id`'s branches are pushed to, through the user's own\n`gh`.\nDone on GitHub at once and not logged (ADR 0022). The reply is\n`accepted` once GitHub has done it, `rejected` (a blank comment, a\nthread whose branches are not on GitHub, or by now go to another\nrepository) or `failed` (GitHub\nrefused, or `gh` could not ask it, in its own words); the pull\nrequests are read again either way. It goes on if the client goes\naway: one that lost its connection reads the pull request to see\nwhat became of it.",
         "properties": {
           "action": {
             "$ref": "#/$defs/WirePullRequestAction"
@@ -1013,6 +1029,9 @@ expression: json_schema()
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "repository": {
+            "$ref": "#/$defs/WireGithubRepository"
           },
           "request_id": {
             "format": "uint64",
@@ -1031,6 +1050,7 @@ expression: json_schema()
           "type",
           "request_id",
           "thread_id",
+          "repository",
           "number",
           "action"
         ],
@@ -3225,7 +3245,7 @@ expression: json_schema()
         "type": "object"
       },
       "WireMergeBlock": {
-        "description": "Why a pull request cannot be merged now.",
+        "description": "Why a pull request should not or cannot be merged now.",
         "oneOf": [
           {
             "description": "The user may not write to its repository.",
@@ -3253,8 +3273,11 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Pull request `number`, which it is based on, merges first.",
+            "description": "Pull request `number`, which it is based on, should merge first:\nmerged before it, this one goes into that one's branch. With\n`mergeable`, GitHub lets it all the same.",
             "properties": {
+              "mergeable": {
+                "type": "boolean"
+              },
               "number": {
                 "format": "uint64",
                 "minimum": 0,
@@ -3267,7 +3290,8 @@ expression: json_schema()
             },
             "required": [
               "reason",
-              "number"
+              "number",
+              "mergeable"
             ],
             "type": "object"
           },
@@ -3899,6 +3923,10 @@ expression: json_schema()
             "minimum": 0,
             "type": "integer"
           },
+          "repository": {
+            "$ref": "#/$defs/WireGithubRepository",
+            "description": "The repository it is in, which an action on it names."
+          },
           "review": {
             "anyOf": [
               {
@@ -3950,6 +3978,7 @@ expression: json_schema()
           }
         },
         "required": [
+          "repository",
           "number",
           "title",
           "url",

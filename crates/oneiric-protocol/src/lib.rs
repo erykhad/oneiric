@@ -184,11 +184,13 @@ pub enum ClientMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         number: Option<u64>,
     },
-    /// Do `action` to pull request `number` of the repository thread
-    /// `thread_id`'s branches are pushed to, through the user's own `gh`.
+    /// Do `action` to pull request `number` of `repository`, the one
+    /// thread `thread_id`'s branches are pushed to, through the user's own
+    /// `gh`.
     /// Done on GitHub at once and not logged (ADR 0022). The reply is
     /// `accepted` once GitHub has done it, `rejected` (a blank comment, a
-    /// thread whose branches are not on GitHub) or `failed` (GitHub
+    /// thread whose branches are not on GitHub, or by now go to another
+    /// repository) or `failed` (GitHub
     /// refused, or `gh` could not ask it, in its own words); the pull
     /// requests are read again either way. It goes on if the client goes
     /// away: one that lost its connection reads the pull request to see
@@ -196,6 +198,7 @@ pub enum ClientMessage {
     ActOnPullRequest {
         request_id: u64,
         thread_id: ThreadId,
+        repository: pull_requests::WireGithubRepository,
         number: u64,
         action: pull_requests::WirePullRequestAction,
     },
@@ -1563,11 +1566,14 @@ mod tests {
         let act = |action| ClientMessage::ActOnPullRequest {
             request_id: 5,
             thread_id: ThreadId::new(7),
+            repository: pull_requests::WireGithubRepository {
+                owner: "o".into(),
+                name: "n".into(),
+            },
             number: 131,
             action,
         };
-        let head =
-            r#"{"type":"act_on_pull_request","request_id":5,"thread_id":7,"number":131,"action":"#;
+        let head = r#"{"type":"act_on_pull_request","request_id":5,"thread_id":7,"repository":{"owner":"o","name":"n"},"number":131,"action":"#;
         for (action, json) in [
             (
                 WirePullRequestAction::Comment { body: "Hi".into() },
@@ -1594,8 +1600,12 @@ mod tests {
             );
         }
         assert_eq!(
-            serde_json::to_string(&WireMergeBlock::StackedOn { number: 129 }).unwrap(),
-            r#"{"reason":"stacked_on","number":129}"#
+            serde_json::to_string(&WireMergeBlock::StackedOn {
+                number: 129,
+                mergeable: true
+            })
+            .unwrap(),
+            r#"{"reason":"stacked_on","number":129,"mergeable":true}"#
         );
     }
 

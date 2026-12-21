@@ -33,7 +33,10 @@ unless they are the thread's too.
   branch switched to or from, and each name one had before a rename; the
   newest twenty), and nothing new is recorded. For a thread in its
   project's folder, whose log every thread and the user share, only the
-  branch checked out now. Pull requests from forks, from branches pushed to
+  branch checked out now. A branch being rebased counts as checked out,
+  though the head is detached meanwhile, and a branch goes where its
+  upstream says unless that is only what it was started from (`git switch
+  -c topic origin/main`; its own log says so). Pull requests from forks, from branches pushed to
   another repository than the newest one's, and from the default branch
   (which every branch's log starts at) while it is not checked out are left
   out. The client groups them by state: open, closed, merged. Others in a
@@ -70,13 +73,18 @@ unless they are the thread's too.
   without write access, as a draft, before the pull request it is based
   on, with conflicts, behind its base where the repository minds, or with
   its rules unmet; `mergeStateStatus` says the last three. A failing check
-  the repository does not require does not block it, as on GitHub.
+  the repository does not require does not block it, as on GitHub. GitHub
+  itself would merge one before the one it is based on, into that one's
+  branch; that is right when the branch is a long-lived one (a release's),
+  so the merge button's menu offers it, naming the branch.
 - **Actions run `gh pr`, unlogged.** `act_on_pull_request { request_id,
-  thread_id, number, action }` comments (the text on standard input),
-  closes, merges by a method the repository allows, or turns GitHub's
-  auto-merge on or off ("Merge when ready"). A merge names the commit the
-  client saw (`--match-head-commit`), so one pushed since is not merged
-  unseen. The reply is `accepted`, or `rejected` or `failed` with `gh`'s
+  thread_id, repository, number, action }` comments (the text on standard
+  input), closes (then comments, so trying again never comments twice),
+  merges by a method the repository allows, or turns GitHub's auto-merge on
+  or off ("Merge when ready"). It names the repository the client saw, so
+  a number is never acted on in another one the folder has moved to, and a
+  merge names the commit (`--match-head-commit`), so one pushed since is
+  not merged unseen. A read begun before an action ends is not sent on. The reply is `accepted`, or `rejected` or `failed` with `gh`'s
   own words. GitHub is the record, as for what is read: no event, no table,
   no retry. An action goes on if its client goes away, whose next read
   shows what became of it.

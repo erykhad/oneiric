@@ -13,19 +13,22 @@
 //! the client refreshes or has acted on one. Opening another pull request
 //! reads only it. While GitHub works out whether the open one merges, it
 //! is read again sooner, a few times. A failed read keeps what was read
-//! before, with the reason. Dropping the follower stops its task.
+//! before, with the reason. After an action, a read begun before it is not
+//! sent on: it may show the pull request as it was. Dropping the follower
+//! stops its task.
 //!
 //! Like the threads' pull requests (ADR 0020) these are observed, not
 //! recorded: no event, no table.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use oneiric_core::ThreadId;
 use oneiric_engine::EngineHandle;
 use oneiric_git::Git;
 use oneiric_github::{
     Activity, ChangedFile, Check, CheckState, Commit, FileChange, MergeBlock, MergeMethod, Merging,
-    PullAction, PullOverview, PullSummary, ReviewThread, Verdict, WhenReady,
+    PullAction, PullOverview, PullSummary, Repo, ReviewThread, Verdict, WhenReady,
 };
 use oneiric_protocol::ServerMessage;
 use oneiric_protocol::git::{WireChangeKind, WireChangedFile, WireStaging};
@@ -40,7 +43,9 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::github::{GithubFeed, ThreadBranches, checks, pr_state, review, thread_branches};
+use crate::github::{
+    GithubFeed, GithubServices, ThreadBranches, checks, pr_state, review, thread_branches,
+};
 
 /// How many times in a row the open pull request is read again sooner
 /// because GitHub had not worked out whether it merges, and how much of
@@ -48,12 +53,20 @@ use crate::github::{GithubFeed, ThreadBranches, checks, pr_state, review, thread
 const RECHECKS: u32 = 3;
 const RECHECK_SHARE: u32 = 12;
 
+/// What a follower read, and which of its rounds of reads began it.
+pub(crate) struct Read {
+    round: u64,
+    pub(crate) message: ServerMessage,
+}
+
 /// The pull requests a connection follows, read in a task of their own
 /// that ends when this is dropped.
 pub(crate) struct Following {
     pub(crate) thread_id: ThreadId,
     number: watch::Sender<Option<u64>>,
     refresh: Arc<Notify>,
+    /// How many times what is read was made out of date by an action.
+    round: Arc<AtomicU64>,
     task: JoinHandle<()>,
 }
 
@@ -79,11 +92,21 @@ impl Following {
         self.refresh.notify_one();
     }
 
-    /// Whether `message` is about what is followed now: one read before a
-    /// change may still arrive after it.
-    pub(crate) fn current(&self, message: &ServerMessage) -> bool {
+    /// The same after an action on a pull request: what is being read now
+    /// may not show it, and does not count.
+    pub(crate) fn acted(&self) {
+        self.round.fetch_add(1, Ordering::SeqCst);
+        self.refresh();
+    }
+
+    /// Whether `read` is about what is followed now, as it now is: one
+    /// read before a change may still arrive after it.
+    pub(crate) fn current(&self, read: &Read) -> bool {
+        if read.round != self.round.load(Ordering::SeqCst) {
+            return false;
+        }
         let thread = oneiric_protocol::ThreadId::new(self.thread_id.get());
-        match message {
+        match &read.message {
             ServerMessage::PullRequests { thread_id, .. } => *thread_id == thread,
             ServerMessage::PullRequest {
                 thread_id, number, ..
@@ -100,22 +123,25 @@ pub(crate) fn follow(
     engine: EngineHandle,
     thread_id: ThreadId,
     number: Option<u64>,
-    out: mpsc::UnboundedSender<ServerMessage>,
+    out: mpsc::UnboundedSender<Read>,
 ) -> Following {
     let (number_sender, numbers) = watch::channel(number);
     let refresh = Arc::new(Notify::new());
+    let round = Arc::new(AtomicU64::new(0));
     let task = tokio::spawn(run(
         feed,
         engine,
         thread_id,
         numbers,
         Arc::clone(&refresh),
+        Arc::clone(&round),
         out,
     ));
     Following {
         thread_id,
         number: number_sender,
         refresh,
+        round,
         task,
     }
 }
@@ -126,7 +152,8 @@ async fn run(
     thread_id: ThreadId,
     mut numbers: watch::Receiver<Option<u64>>,
     refresh: Arc<Notify>,
-    out: mpsc::UnboundedSender<ServerMessage>,
+    rounds: Arc<AtomicU64>,
+    out: mpsc::UnboundedSender<Read>,
 ) {
     let services = feed.services().clone();
     let wire_thread = oneiric_protocol::ThreadId::new(thread_id.get());
@@ -143,58 +170,27 @@ async fn run(
     // When the next round is due: a pull request opened meanwhile does
     // not put it off.
     let mut next = Instant::now();
-    let mut rechecks = 0;
+    let mut rechecks = Rechecks::default();
     loop {
+        let round = rounds.load(Ordering::SeqCst);
         if read_list {
             next = Instant::now() + services.interval;
-            branches = match branches_of(&engine, thread_id).await {
-                Ok(branches) => branches,
+            match branches_of(&engine, thread_id).await {
+                Ok(Ok(read)) => {
+                    branches = read;
+                    read_thread(&services, branches.as_ref(), &mut list).await;
+                }
+                // What was read stays, and the open pull request is read
+                // from the repository it was in.
+                Ok(Err(reason)) => list.problem = Some(reason),
                 // The engine stopped: so does the daemon.
                 Err(()) => return,
-            };
-            list.repository = branches.as_ref().map(|branches| WireGithubRepository {
-                owner: branches.repo.owner.clone(),
-                name: branches.repo.name.clone(),
-            });
-            match &branches {
-                None => {
-                    list.pull_requests.clear();
-                    list.problem = None;
-                    list.read_at_ms = Some((services.now_ms)());
-                }
-                Some(branches) => {
-                    match oneiric_github::thread_pull_requests(
-                        services.gh.as_ref(),
-                        &branches.repo,
-                        &branches.branches,
-                        branches.current.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(pulls) => {
-                            list.pull_requests = pulls
-                                .iter()
-                                .map(|pull| WireListedPullRequest {
-                                    checked_out: branches.current.as_ref()
-                                        == Some(&pull.head_branch),
-                                    pull_request: summary(pull),
-                                })
-                                .collect();
-                            list.problem = None;
-                            list.read_at_ms = Some((services.now_ms)());
-                        }
-                        Err(err) => {
-                            tracing::debug!(%err, "reading a thread's pull requests failed");
-                            list.problem = Some(err.to_string());
-                        }
-                    }
-                }
             }
             let message = ServerMessage::PullRequests {
                 thread_id: wire_thread,
                 list: list.clone(),
             };
-            if out.send(message).is_err() {
+            if out.send(Read { round, message }).is_err() {
                 return;
             }
         }
@@ -203,7 +199,7 @@ async fn run(
             let mut shown = match view.take() {
                 Some((was, shown)) if was == number => shown,
                 _ => {
-                    rechecks = 0;
+                    rechecks = Rechecks::default();
                     WirePullRequestView {
                         pull_request: None,
                         read_at_ms: None,
@@ -214,14 +210,18 @@ async fn run(
             match &branches {
                 None => {
                     shown.pull_request = None;
-                    shown.problem = Some("This thread's branch is not on GitHub.".into());
+                    shown.problem = Some(
+                        list.problem
+                            .clone()
+                            .unwrap_or_else(|| NOT_ON_GITHUB.to_owned()),
+                    );
                 }
                 Some(ThreadBranches { repo, .. }) => {
                     match oneiric_github::pull_request_overview(services.gh.as_ref(), repo, number)
                         .await
                     {
                         Ok(Some(pull)) => {
-                            shown.pull_request = Some(overview(&pull));
+                            shown.pull_request = Some(overview(repo, &pull));
                             shown.problem = None;
                             shown.read_at_ms = Some((services.now_ms)());
                         }
@@ -245,20 +245,15 @@ async fn run(
                 number,
                 view: Box::new(shown.clone()),
             };
-            if out.send(message).is_err() {
+            if out.send(Read { round, message }).is_err() {
                 return;
             }
             view = Some((number, shown));
         }
-        let checking = view.as_ref().is_some_and(|(_, view)| is_checking(view));
-        let recheck = checking && rechecks < RECHECKS;
-        if !checking {
-            rechecks = 0;
-        }
+        let recheck = rechecks.due(view.as_ref().is_some_and(|(_, view)| is_checking(view)));
         tokio::select! {
             () = tokio::time::sleep_until(next) => read_list = true,
             () = tokio::time::sleep(services.interval / RECHECK_SHARE), if recheck => {
-                rechecks += 1;
                 read_list = false;
             }
             () = refresh.notified() => read_list = true,
@@ -269,6 +264,63 @@ async fn run(
                 read_list = false;
             }
         }
+    }
+}
+
+const NOT_ON_GITHUB: &str = "This thread's branch is not on GitHub.";
+
+/// Read the pull requests of `branches` into `list`; a failed read keeps
+/// what was there, with the reason.
+async fn read_thread(
+    services: &GithubServices,
+    branches: Option<&ThreadBranches>,
+    list: &mut WirePullRequestList,
+) {
+    let Some(branches) = branches else {
+        list.repository = None;
+        list.pull_requests.clear();
+        list.problem = None;
+        list.read_at_ms = Some((services.now_ms)());
+        return;
+    };
+    list.repository = Some(repository(&branches.repo));
+    let read = oneiric_github::thread_pull_requests(
+        services.gh.as_ref(),
+        &branches.repo,
+        &branches.branches,
+        branches.current.as_deref(),
+    )
+    .await;
+    match read {
+        Ok(pulls) => {
+            list.pull_requests = pulls
+                .iter()
+                .map(|pull| WireListedPullRequest {
+                    checked_out: branches.current.as_ref() == Some(&pull.head_branch),
+                    pull_request: summary(pull),
+                })
+                .collect();
+            list.problem = None;
+            list.read_at_ms = Some((services.now_ms)());
+        }
+        Err(err) => {
+            tracing::debug!(%err, "reading a thread's pull requests failed");
+            list.problem = Some(err.to_string());
+        }
+    }
+}
+
+/// How often in a row the open pull request was read again because GitHub
+/// was still working out whether it merges.
+#[derive(Debug, Default)]
+struct Rechecks(u32);
+
+impl Rechecks {
+    /// Whether to read it again soon, now that GitHub is still working it
+    /// out (`checking`) or no longer is.
+    fn due(&mut self, checking: bool) -> bool {
+        self.0 = if checking { self.0 + 1 } else { 0 };
+        checking && self.0 <= RECHECKS
     }
 }
 
@@ -283,36 +335,54 @@ fn is_checking(view: &WirePullRequestView) -> bool {
             .is_some_and(|merging| merging.blocked == Some(WireMergeBlock::Checking))
 }
 
-/// The GitHub branches `thread_id` works on, if any are; `Err` once the
-/// engine has stopped.
+/// The GitHub branches `thread_id` works on, if any are, or why git could
+/// not say; `Err` once the engine has stopped.
 async fn branches_of(
     engine: &EngineHandle,
     thread_id: ThreadId,
-) -> Result<Option<ThreadBranches>, ()> {
+) -> Result<Result<Option<ThreadBranches>, String>, ()> {
     let Some(folder) = engine.working_folder(thread_id).await.map_err(|_| ())? else {
-        return Ok(None);
+        return Ok(Ok(None));
     };
     // Git blocks until it exits.
-    let branches = tokio::task::spawn_blocking(move || {
-        let git = Git::find().ok()?;
+    let read = tokio::task::spawn_blocking(move || {
+        let git = Git::find().map_err(|err| err.to_string())?;
         thread_branches(&git, &folder)
-    })
-    .await
-    .ok()
-    .flatten();
-    Ok(branches)
+    });
+    Ok(read.await.unwrap_or_else(|err| Err(err.to_string())))
 }
 
-/// Do `action` to pull request `number` of the repository `thread_id`'s
-/// branches are pushed to, and return the reply to `request_id`.
+fn repository(repo: &Repo) -> WireGithubRepository {
+    WireGithubRepository {
+        owner: repo.owner.clone(),
+        name: repo.name.clone(),
+    }
+}
+
+/// What a client does to a pull request, and where.
+pub(crate) struct Act {
+    pub(crate) thread_id: ThreadId,
+    pub(crate) repository: WireGithubRepository,
+    pub(crate) number: u64,
+    pub(crate) action: WirePullRequestAction,
+}
+
+/// Do what `act` says, and return the reply to `request_id`. Refused when
+/// the thread's branches are not pushed to the repository it names: its
+/// folder has moved to another since the client read the pull request,
+/// where the number is somebody else's.
 pub(crate) async fn act(
     feed: GithubFeed,
     engine: EngineHandle,
     request_id: u64,
-    thread_id: ThreadId,
-    number: u64,
-    action: WirePullRequestAction,
+    act: Act,
 ) -> ServerMessage {
+    let Act {
+        thread_id,
+        repository: named,
+        number,
+        action,
+    } = act;
     let rejected = |reason: &str| ServerMessage::Rejected {
         request_id,
         reason: reason.to_owned(),
@@ -321,10 +391,17 @@ pub(crate) async fn act(
         return rejected("A comment needs some text.");
     }
     let branches = match branches_of(&engine, thread_id).await {
-        Ok(Some(branches)) => branches,
-        Ok(None) => return rejected("This thread's branch is not on GitHub."),
+        Ok(Ok(Some(branches))) => branches,
+        Ok(Ok(None)) => return rejected(NOT_ON_GITHUB),
+        Ok(Err(reason)) => return ServerMessage::Failed { request_id, reason },
         Err(()) => return rejected("The daemon is stopping."),
     };
+    if repository(&branches.repo) != named {
+        return rejected(&format!(
+            "This thread's branch is no longer in {}/{}.",
+            named.owner, named.name
+        ));
+    }
     let done = oneiric_github::act_on_pull_request(
         feed.services().gh.as_ref(),
         &branches.repo,
@@ -377,7 +454,9 @@ fn merging(merging: &Merging) -> WireMerging {
         blocked: merging.blocked.map(|block| match block {
             MergeBlock::NotPermitted => WireMergeBlock::NotPermitted,
             MergeBlock::Draft => WireMergeBlock::Draft,
-            MergeBlock::StackedOn(number) => WireMergeBlock::StackedOn { number },
+            MergeBlock::StackedOn { number, mergeable } => {
+                WireMergeBlock::StackedOn { number, mergeable }
+            }
             MergeBlock::Conflicts => WireMergeBlock::Conflicts,
             MergeBlock::Behind => WireMergeBlock::Behind,
             MergeBlock::Requirements => WireMergeBlock::Requirements,
@@ -529,8 +608,9 @@ fn activity(item: &Activity) -> WireActivity {
     }
 }
 
-fn overview(pull: &PullOverview) -> WirePullRequestOverview {
+fn overview(repo: &Repo, pull: &PullOverview) -> WirePullRequestOverview {
     WirePullRequestOverview {
+        repository: repository(repo),
         number: pull.number,
         title: pull.title.clone(),
         url: pull.url.clone(),
@@ -594,5 +674,21 @@ fn overview(pull: &PullOverview) -> WirePullRequestOverview {
         files: pull.files.iter().map(file).collect(),
         activity: pull.activity.iter().map(activity).collect(),
         earlier_activity: pull.earlier_activity,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GitHub gets a few seconds to work a merge out, then the next
+    /// minute's read asks; a new push starts the count again.
+    #[test]
+    fn a_pull_request_being_checked_is_read_again_a_few_times() {
+        let mut rechecks = Rechecks::default();
+        let due: Vec<bool> = (0..5).map(|_| rechecks.due(true)).collect();
+        assert_eq!(due, [true, true, true, false, false]);
+        assert!(!rechecks.due(false));
+        assert!(rechecks.due(true));
     }
 }

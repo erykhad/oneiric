@@ -97,6 +97,8 @@ pub struct WirePullRequestView {
 /// A pull request in full.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WirePullRequestOverview {
+    /// The repository it is in, which an action on it names.
+    pub repository: WireGithubRepository,
     pub number: u64,
     pub title: String,
     pub url: String,
@@ -183,16 +185,19 @@ pub struct WireMerging {
     pub when_ready: WireMergeWhenReady,
 }
 
-/// Why a pull request cannot be merged now.
+/// Why a pull request should not or cannot be merged now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum WireMergeBlock {
     /// The user may not write to its repository.
     NotPermitted,
     Draft,
-    /// Pull request `number`, which it is based on, merges first.
+    /// Pull request `number`, which it is based on, should merge first:
+    /// merged before it, this one goes into that one's branch. With
+    /// `mergeable`, GitHub lets it all the same.
     StackedOn {
         number: u64,
+        mergeable: bool,
     },
     Conflicts,
     /// Its branch must be brought up to date with its base first.
@@ -231,8 +236,7 @@ pub enum WirePullRequestAction {
     /// Comment `body`, in GitHub's Markdown, on its conversation. A blank
     /// one is refused.
     Comment { body: String },
-    /// Close it without merging, commenting `body` first unless it is
-    /// blank.
+    /// Close it without merging, then comment `body` unless it is blank.
     Close { body: String },
     /// Merge it now; refused if `head_oid` (its `merging`'s) is no longer
     /// its newest commit.

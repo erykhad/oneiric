@@ -1036,8 +1036,8 @@ connection that shows it, not by the monitor:
   `pull_request_overview` (one point each), which also works out its
   stack and whether it can be merged. A failed read keeps what came
   before, with the reason.
-- **Acting.** `act_on_pull_request { request_id, thread_id, number,
-  action }` comments on it, closes it, merges it or turns auto-merge on or
+- **Acting.** `act_on_pull_request { request_id, thread_id, repository,
+  number, action }` comments on it, closes it, merges it or turns auto-merge on or
   off, through `gh pr` in a task that outlives the connection. Replied to
   as a command is; not logged.
 - **Wire.** `pull_requests { thread_id, list }` and `pull_request

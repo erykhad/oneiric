@@ -12,7 +12,8 @@ pub struct PushTarget {
     /// The branch checked out.
     pub branch: String,
     /// Its name on the remote: its upstream's, else the same name (where
-    /// a first push puts it).
+    /// a first push puts it), as while its upstream is only what it was
+    /// started from.
     pub remote_branch: String,
     /// The URL of the remote it is pushed to, as configured: its
     /// upstream's, else `origin` or the only remote.
@@ -36,12 +37,13 @@ impl Git {
     /// head is detached or there is no remote to push to. Two git calls,
     /// since it is read for every thread on every round of the pull
     /// request monitor: the branch, then every remote's URL and every
-    /// branch's upstream from the configuration at once.
+    /// branch's upstream from the configuration at once (a third when its
+    /// upstream has another name).
     pub fn push_target(&self, dir: &Path) -> Result<Option<PushTarget>, GitError> {
         let Some(branch) = self.checked_out(dir)? else {
             return Ok(None);
         };
-        Ok(self.remotes(dir).target(&branch))
+        Ok(self.target(dir, &self.remotes(dir), &branch))
     }
 
     /// Where each branch that worked in worktree `dir` is pushed, newest
@@ -70,7 +72,7 @@ impl Git {
         let remotes = self.remotes(dir);
         let targets: Vec<PushTarget> = branches
             .into_iter()
-            .filter_map(|branch| remotes.target(branch))
+            .filter_map(|branch| self.target(dir, &remotes, branch))
             .collect();
         Ok(WorktreeTargets {
             current: targets
@@ -80,11 +82,68 @@ impl Git {
         })
     }
 
-    /// The branch checked out in `dir`; `None` when the head is detached.
+    /// The branch checked out in `dir`, or the one being rebased there,
+    /// which detaches the head until it ends; `None` when the head is
+    /// detached for good.
     fn checked_out(&self, dir: &Path) -> Result<Option<String>, GitError> {
-        let out = self.run(dir, ["rev-parse", "--abbrev-ref", "HEAD"])?;
-        let branch = String::from_utf8_lossy(&out).trim().to_owned();
-        Ok((!branch.is_empty() && branch != "HEAD").then_some(branch))
+        // Exits 1 when the head is detached.
+        let head = self.run_with(
+            dir,
+            ["symbolic-ref", "--short", "-q", "HEAD"],
+            &[],
+            None,
+            &[0, 1],
+        )?;
+        let branch = String::from_utf8_lossy(&head).trim().to_owned();
+        if !branch.is_empty() {
+            return Ok(Some(branch));
+        }
+        let files = self.run(
+            dir,
+            [
+                "rev-parse",
+                "--git-path",
+                "rebase-merge/head-name",
+                "--git-path",
+                "rebase-apply/head-name",
+            ],
+        )?;
+        Ok(String::from_utf8_lossy(&files)
+            .lines()
+            .filter_map(|file| std::fs::read_to_string(dir.join(file.trim())).ok())
+            .find_map(|name| Some(name.trim().strip_prefix("refs/heads/")?.to_owned())))
+    }
+
+    /// Where `branch` is pushed. Git makes the branch a new one starts
+    /// from its upstream (`git switch -c topic origin/main`), and pushing
+    /// it by name leaves that be: such an upstream says where it started,
+    /// not where it goes.
+    fn target(&self, dir: &Path, remotes: &Remotes, branch: &str) -> Option<PushTarget> {
+        let mut target = remotes.target(branch)?;
+        if target.remote_branch != branch
+            && self
+                .started_from(dir, branch)
+                .is_some_and(|from| from.ends_with(&format!("/{}", target.remote_branch)))
+        {
+            branch.clone_into(&mut target.remote_branch);
+        }
+        Some(target)
+    }
+
+    /// What `branch` was made from, as its own log's oldest entry says.
+    fn started_from(&self, dir: &Path, branch: &str) -> Option<String> {
+        let name = format!("refs/heads/{branch}");
+        let log = self
+            .run(
+                dir,
+                ["log", "--walk-reflogs", "--format=%gs", name.as_str(), "--"],
+            )
+            .ok()?;
+        String::from_utf8_lossy(&log)
+            .lines()
+            .last()?
+            .strip_prefix("branch: Created from ")
+            .map(str::to_owned)
     }
 
     /// `dir`'s remotes and its branches' upstreams, as configured.
@@ -269,6 +328,60 @@ mod tests {
             .unwrap();
         git.run(work, ["switch", "-q", "--detach"]).unwrap();
         assert_eq!(git.push_target(work).unwrap(), None, "detached");
+    }
+
+    /// `git switch -c topic origin/main` makes `main` its upstream, and
+    /// `git push origin topic` leaves that so.
+    #[test]
+    fn a_branch_started_from_a_remote_one_goes_under_its_own_name() {
+        let git = Git::find().unwrap();
+        let dir = repo(&git);
+        let work = dir.path();
+        let remote = tempfile::tempdir().unwrap();
+        let bare = remote.path().join("origin.git");
+        let bare = bare.to_str().unwrap();
+        git.run(work, ["init", "-q", "--bare", "-b", "main", bare])
+            .unwrap();
+        git.run(work, ["remote", "add", "origin", bare]).unwrap();
+        git.run(work, ["push", "-q", "origin", "main"]).unwrap();
+        git.run(work, ["switch", "-q", "-c", "topic", "origin/main"])
+            .unwrap();
+        git.run(work, ["push", "-q", "origin", "topic"]).unwrap();
+        let target = git.push_target(work).unwrap().unwrap();
+        assert_eq!(target.remote_branch, "topic");
+        // Told where to go, it goes there.
+        git.run(work, ["push", "-q", "-u", "origin", "topic:renamed"])
+            .unwrap();
+        let target = git.push_target(work).unwrap().unwrap();
+        assert_eq!(target.remote_branch, "renamed");
+    }
+
+    /// A rebase that stops on a conflict detaches the head, but the branch
+    /// is still the one worked on.
+    #[test]
+    fn a_branch_being_rebased_is_still_the_one_checked_out() {
+        let git = Git::find().unwrap();
+        let dir = repo(&git);
+        let work = dir.path();
+        git.run(work, ["remote", "add", "origin", "https://github.com/o/n"])
+            .unwrap();
+        let commit = |text: &str| {
+            fs::write(work.join("README.md"), text).unwrap();
+            git.run(work, ["commit", "-q", "-a", "-m", text]).unwrap();
+        };
+        git.run(work, ["switch", "-q", "-c", "topic"]).unwrap();
+        commit("theirs");
+        git.run(work, ["switch", "-q", "main"]).unwrap();
+        commit("ours");
+        git.run(work, ["switch", "-q", "topic"]).unwrap();
+        assert!(git.run(work, ["rebase", "main"]).is_err(), "it conflicts");
+        assert_eq!(
+            git.push_target(work).unwrap().unwrap().remote_branch,
+            "topic"
+        );
+        let targets = git.worktree_push_targets(work).unwrap();
+        assert_eq!(targets.targets[0].branch, "topic");
+        assert!(targets.current);
     }
 
     /// A worktree's own log tells its branches from the repository's
