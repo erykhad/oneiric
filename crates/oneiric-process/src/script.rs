@@ -34,7 +34,7 @@ pub struct Script {
 }
 
 /// How a script ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScriptEnd {
     /// The shell exited with this code (`None`: ended by a signal).
     /// Anything it left running was stopped.
@@ -43,6 +43,9 @@ pub enum ScriptEnd {
     TimedOut,
     /// The caller cancelled it, and it was stopped.
     Cancelled,
+    /// It started, but could no longer be waited for, or what it left
+    /// running could not be stopped, for this reason.
+    Lost(String),
 }
 
 /// What became of a script.
@@ -94,7 +97,8 @@ impl Script {
 
     /// Run it to its end, blocking: until the shell exits, the time limit
     /// passes, or `cancelled` is set. Whatever is still running then is
-    /// killed, the whole tree. Fails only if the shell cannot start.
+    /// killed, the whole tree. Fails only if the shell cannot start: an
+    /// error once it runs is [`ScriptEnd::Lost`], with what it printed.
     pub fn run(self, cancelled: &AtomicBool) -> io::Result<ScriptRun> {
         let mut tree = shell(&self.line)?
             .current_dir(&self.dir)
@@ -113,9 +117,11 @@ impl Script {
         .map(|pipe| read_into(pipe, Arc::clone(&output)))
         .collect();
         let deadline = Instant::now() + self.limit;
-        let end = loop {
-            if let Some(status) = tree.try_wait()? {
-                break ScriptEnd::Exited(status.code());
+        let mut end = loop {
+            match tree.try_wait() {
+                Ok(Some(status)) => break ScriptEnd::Exited(status.code()),
+                Ok(None) => {}
+                Err(err) => break ScriptEnd::Lost(format!("waiting for it failed: {err}")),
             }
             if cancelled.load(Ordering::SeqCst) {
                 break ScriptEnd::Cancelled;
@@ -127,9 +133,19 @@ impl Script {
         };
         // What it left running (or all of it, stopped early) goes, which
         // also closes the pipes the readers wait on.
-        tree.kill()?;
-        for reader in readers {
-            let _ = reader.join();
+        match tree.kill() {
+            Ok(_) => {
+                for reader in readers {
+                    let _ = reader.join();
+                }
+            }
+            // Something may still hold the pipes: the readers are left to
+            // end with it, and what they read so far is kept.
+            Err(err) => {
+                if !matches!(end, ScriptEnd::Lost(_)) {
+                    end = ScriptEnd::Lost(format!("stopping what it left running failed: {err}"));
+                }
+            }
         }
         let output = output.lock().unwrap_or_else(PoisonError::into_inner).text();
         Ok(ScriptRun { end, output })

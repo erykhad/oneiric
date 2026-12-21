@@ -1072,7 +1072,8 @@ impl WorkspaceModel {
     }
 
     /// The selected thread's worktree setup, over its composer, while the
-    /// daemon lists its steps (ADR 0021); `None` once it is ready.
+    /// daemon lists its steps (ADR 0021); `None` once it is ready with no
+    /// failed setup script.
     pub fn setup_steps(&self) -> Option<SetupSteps> {
         let thread_id = self.selected_thread()?;
         let worktree = self.thread(thread_id)?.worktree.as_ref()?;
@@ -1975,12 +1976,15 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
 }
 
 /// Whether deleting `thread` removes a worktree of its own: one ready or
-/// still being made. One that failed left nothing to lose.
+/// still being made, or one git made before copying files into it
+/// failed. One git could not make left nothing to lose.
 fn has_worktree(thread: &ThreadRow) -> bool {
-    thread
-        .worktree
-        .as_ref()
-        .is_some_and(|worktree| !matches!(worktree.status, WireWorktreeStatus::Failed { .. }))
+    thread.worktree.as_ref().is_some_and(|worktree| {
+        !matches!(
+            worktree.status,
+            WireWorktreeStatus::Failed { path: None, .. }
+        )
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -2492,13 +2496,44 @@ mod tests {
         assert_eq!(
             row_for(
                 WireWorktreeStatus::Failed {
-                    message: "m".into()
+                    message: "m".into(),
+                    path: None,
                 },
                 None
             ),
             Some(RowStatus {
                 label: "Worktree failed".into(),
                 tone: Tone::Error,
+            })
+        );
+        // While its files are copied in, the row says so, as its step does.
+        let copying = WireWorktree {
+            branch: "b".into(),
+            status: WireWorktreeStatus::Creating,
+            setup_failure: None,
+            setup: Some(WireWorktreeSetup {
+                steps: vec![
+                    WireSetupStep {
+                        step: WireSetupStepKind::CreateWorktree,
+                        state: WireSetupStepState::Done,
+                        failure: None,
+                    },
+                    WireSetupStep {
+                        step: WireSetupStepKind::CopyFiles,
+                        state: WireSetupStepState::Running,
+                        failure: None,
+                    },
+                ],
+                script: None,
+                can_retry: false,
+                can_skip: false,
+            }),
+        };
+        assert_eq!(
+            RowStatus::of_worktree(&copying),
+            Some(RowStatus {
+                label: "Copying files…".into(),
+                tone: Tone::Accent,
             })
         );
     }
@@ -4606,6 +4641,7 @@ mod tests {
             4,
             WireWorktreeStatus::Failed {
                 message: "fatal".into(),
+                path: None,
             },
         ));
         assert_eq!(
@@ -4615,6 +4651,21 @@ mod tests {
                 .body,
             "\u{201c}Fix login\u{201d} and its history will be deleted; the project \
              \u{201c}oneiric\u{201d} stays. This cannot be undone."
+        );
+        // Git made it before copying files in failed: it goes too.
+        model.upsert_thread(&with(
+            4,
+            WireWorktreeStatus::Failed {
+                message: "copying .env failed".into(),
+                path: Some("C:\\wt\\oneiric\\thread-4".into()),
+            },
+        ));
+        assert!(
+            model
+                .delete_prompt(Target::Thread(ThreadId::new(4)))
+                .unwrap()
+                .body
+                .contains("Its worktree and branch oneiric/thread-4 go too,")
         );
         let mut alone = WorkspaceModel::fixture_with_projects();
         alone.upsert_thread(&archived(thread(2, Some(2), "Only"), |t| {

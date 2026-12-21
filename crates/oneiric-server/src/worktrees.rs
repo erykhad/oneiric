@@ -293,9 +293,9 @@ fn worktree_path(worktrees: &Path, repo: &ProjectRoot, thread_id: ThreadId) -> P
 /// step `start` names (ADR 0021): `git worktree add`, reported with
 /// [`Command::StartWorktreeCopy`]; copying the files `.worktreeinclude`
 /// names; then the setup script, reported with
-/// [`Command::StartWorktreeSetup`], or none, with
-/// [`Command::RecordWorktree`]. A step that fails ends it with
-/// [`Command::FailWorktree`].
+/// [`Command::StartWorktreeSetup`] (unless `start` is the script: the
+/// retry recorded its start), or none, with [`Command::RecordWorktree`].
+/// A step that fails ends it with [`Command::FailWorktree`].
 struct Making {
     thread_id: ThreadId,
     /// Where this executor makes it.
@@ -337,11 +337,12 @@ impl Making {
                 return fail(message);
             }
         }
+        // Deleted meanwhile: there is nothing to report to.
+        if cancelled.load(Ordering::SeqCst) {
+            return None;
+        }
         let shown = path.to_string_lossy().into_owned();
-        let Some(script) = self
-            .setup_script
-            .filter(|_| !cancelled.load(Ordering::SeqCst))
-        else {
+        let Some(script) = self.setup_script else {
             return Some(Command::RecordWorktree {
                 thread_id,
                 path: shown,
@@ -385,9 +386,26 @@ async fn blocking(
 }
 
 /// Make the worktree, or say why it could not be made, for the thread.
+/// What an earlier attempt left (one interrupted, or whose checkout
+/// failed) is taken up: a worktree git already made there is kept, a
+/// folder git does not know (this executor's own, in its worktrees
+/// folder) is deleted first, and a branch git made is checked out.
 fn add(repo: &Path, path: &Path, branch: &str) -> Result<(), String> {
     let git = Git::find().map_err(|err| err.to_string())?;
-    git.make_worktree(repo, path, branch).map_err(|err| {
+    let made = || -> Result<(), oneiric_git::GitError> {
+        if path.exists() {
+            if git.is_worktree(repo, path)? {
+                return Ok(());
+            }
+            std::fs::remove_dir_all(path).map_err(|source| oneiric_git::GitError::Copy {
+                path: path.to_owned(),
+                source,
+            })?;
+            git.remove_worktree(repo, path)?;
+        }
+        git.make_worktree(repo, path, branch)
+    };
+    made().map_err(|err| {
         tracing::warn!(repo = %repo.display(), %err, "could not make a worktree");
         err.to_string()
     })
@@ -550,6 +568,39 @@ mod tests {
             Path::new("wt"),
             &Path::new("wt").join("app").join("t")
         ));
+    }
+
+    /// What an interrupted attempt left is taken up on retry: a branch git
+    /// made, a folder it does not know, a worktree it made.
+    #[test]
+    fn making_a_worktree_again_takes_up_what_an_earlier_attempt_left() {
+        let repo = tempfile::tempdir().unwrap();
+        let git = Git::find().unwrap();
+        let root = repo.path();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "t@example.com"],
+            &["config", "user.name", "T"],
+            &["commit", "-q", "--allow-empty", "-m", "first"],
+            &["branch", "oneiric/thread-2"],
+        ] {
+            assert!(
+                oneiric_process::Spawn::background(git.program())
+                    .current_dir(root)
+                    .args(args.iter().copied())
+                    .run()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("app").join("thread-2");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("half.txt"), "left").unwrap();
+        add(root, &path, "oneiric/thread-2").unwrap();
+        assert!(git.is_worktree(root, &path).unwrap());
+        assert!(!path.join("half.txt").exists());
+        add(root, &path, "oneiric/thread-2").unwrap();
     }
 
     /// A recorded path outside the folder (a log edited by hand, or a

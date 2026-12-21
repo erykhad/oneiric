@@ -172,7 +172,8 @@ async fn a_worktree_of_a_folder_that_is_not_a_repository_fails_on_the_row() {
         )
     })
     .await;
-    let Some(WireWorktreeStatus::Failed { message }) = row.worktree.map(|worktree| worktree.status)
+    let Some(WireWorktreeStatus::Failed { message, .. }) =
+        row.worktree.map(|worktree| worktree.status)
     else {
         unreachable!()
     };
@@ -542,9 +543,11 @@ async fn a_worktree_that_could_not_be_made_is_made_on_retry() {
     assert!(message.contains("not a git repository"), "{message}");
     assert!(setup.can_retry && !setup.can_skip);
 
-    // The folder becomes a repository, then the user retries.
+    // The folder becomes a repository, then the user retries. A branch
+    // left by an earlier attempt (git made it, then failed) is taken up.
     std::fs::remove_dir(&root).unwrap();
     let root = repository(folder.path());
+    git(&root, &["branch", &format!("oneiric/thread-{}", id.get())]);
     let retry = WireCommand::RetryWorktreeSetup { thread_id: id };
     assert_eq!(send(&mut client, retry).await, Reply::Accepted);
     let done = until_row(&mut client, id, |row| {

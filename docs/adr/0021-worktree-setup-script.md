@@ -39,11 +39,14 @@ turn installing dependencies, or fails on their absence.
   `can_skip`) until the worktree is ready with no failure; the desktop
   app lists them over the composer and draws nothing it works out
   itself. The composer's worktree hint shows only once the steps are
-  gone, and the sidebar row keeps its short status ("Making worktree…",
-  "Setting up…", "Setup failed", "Worktree failed").
+  gone, and the sidebar row keeps its short status, named after the
+  running step ("Making worktree…", "Copying files…", "Setting up…"),
+  or "Setup failed", "Worktree failed".
 - **A failed step can be retried** (`RetryWorktree`, wire
   `retry_worktree_setup`), from where it failed: `git worktree add` again
-  if git could not make it, the copies again (in the worktree git made)
+  if git could not make it (taking up what an interrupted attempt left:
+  a worktree git made is kept, a folder git does not know is deleted, a
+  branch git made is checked out rather than made again), the copies again (in the worktree git made)
   if they failed, the script again (as the settings give it now, without
   copying over files the user may have changed) if it failed. The retry
   is an event (`WorktreeRetried`, with the script) and asks for
@@ -152,7 +155,10 @@ turn installing dependencies, or fails on their absence.
   (and `worktree_requested`'s `setup_script`); a build at 16 refuses the
   log.
 - Protocol 1 gains, additively, the worktree's `setting_up` state, its
-  `setup_failure` and `setup` (steps, script, `can_retry`, `can_skip`),
+  `setup_failure` and `setup` (steps, script, `can_retry`, `can_skip`;
+  Retry is not offered for a script while a git action runs), a failed
+  worktree's `path` when git made it (so deleting the thread says its
+  folder and branch go),
   the `retry_worktree_setup` and `skip_worktree_setup` commands, and the
   `git` settings group (`setupScript`, `confirmDefaultBranchCommit`).
 - The settings window's Source Control section lists, under

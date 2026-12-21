@@ -113,8 +113,8 @@ pub(crate) async fn run(
         }
     };
     let failure = match ran {
+        Ok(Ok(ran)) if ran.success() => None,
         Ok(Ok(ran)) => match ran.end {
-            ScriptEnd::Exited(Some(0)) => None,
             ScriptEnd::Cancelled if !stopping => return None,
             end => Some(SetupFailure {
                 message: failed(end),
@@ -146,6 +146,7 @@ fn failed(end: ScriptEnd) -> String {
             SETUP_LIMIT.as_secs() / 60
         ),
         ScriptEnd::Cancelled => "The daemon stopped before the setup script finished.".into(),
+        ScriptEnd::Lost(reason) => format!("The setup script ran, but {reason}."),
     }
 }
 
@@ -162,6 +163,10 @@ mod tests {
         assert_eq!(
             failed(ScriptEnd::TimedOut),
             "The setup script ran longer than 15 minutes and was stopped."
+        );
+        assert_eq!(
+            failed(ScriptEnd::Lost("waiting for it failed: denied".into())),
+            "The setup script ran, but waiting for it failed: denied."
         );
     }
 

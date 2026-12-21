@@ -835,7 +835,8 @@ pub struct WireWorktree {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_failure: Option<WireSetupFailure>,
     /// Its setup as steps, to show above the thread's composer while it
-    /// is made and set up, or a step failed; left out once it is ready.
+    /// is made and set up, or a step failed; left out once it is ready
+    /// with no failed setup script.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<WireWorktreeSetup>,
 }
@@ -911,8 +912,13 @@ pub enum WireWorktreeStatus {
     /// thread's agent works.
     Ready { path: String },
     /// It could not be made, for the reason `message`; the thread takes no
-    /// message.
-    Failed { message: String },
+    /// message. `path` is where git made it, when only copying files into
+    /// it failed: deleting the thread removes that folder and its branch.
+    Failed {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
 }
 
 /// A tool call the agent asks to run, waiting for the user's answer, in

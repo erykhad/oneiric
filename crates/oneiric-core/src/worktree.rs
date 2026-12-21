@@ -3,7 +3,7 @@
 //! files copied in and its setup script run, and where making it starts
 //! again when the user retries a step that failed.
 
-use crate::{SetupFailure, Worktree, WorktreeState};
+use crate::{GitRun, SetupFailure, Thread, Worktree, WorktreeState};
 
 /// Where [`crate::Effect::CreateWorktree`] starts: from the beginning, or
 /// again at the step that failed.
@@ -106,6 +106,18 @@ impl Worktree {
     /// ([`crate::Command::SkipWorktreeSetup`]).
     pub fn can_skip(&self) -> bool {
         matches!(self.state, WorktreeState::Ready { .. }) && self.setup_failure.is_some()
+    }
+}
+
+impl Thread {
+    /// Whether the user can retry its worktree's failed setup step now
+    /// ([`crate::Command::RetryWorktree`]): a step failed, and, for the
+    /// script, no git action runs in the worktree.
+    pub fn can_retry_setup(&self) -> bool {
+        self.worktree.as_ref().is_some_and(|worktree| {
+            worktree.can_retry()
+                && !(worktree.can_skip() && self.git.as_ref().is_some_and(GitRun::running))
+        })
     }
 }
 

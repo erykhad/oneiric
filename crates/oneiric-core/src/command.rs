@@ -80,8 +80,9 @@ pub enum Command {
         thread_id: ThreadId,
         failure: Option<SetupFailure>,
     },
-    /// The thread's worktree could not be made, for the reason `message`.
-    /// While its setup script runs, the setup failed for that reason
+    /// The thread's worktree could not be made, or the files its
+    /// `.worktreeinclude` names could not be copied in, for the reason
+    /// `message`. While its setup script runs, the setup failed for that reason
     /// instead (a daemon that stopped meanwhile).
     FailWorktree {
         thread_id: ThreadId,

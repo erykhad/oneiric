@@ -235,7 +235,10 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
         auto_resume: thread.auto_resume,
         retry_turns: thread.retryable.keys().copied().collect(),
         permission_mode: thread.permission_mode.map(wire_permission_mode),
-        worktree: thread.worktree.as_ref().map(|w| Box::new(worktree(w))),
+        worktree: thread
+            .worktree
+            .as_ref()
+            .map(|w| Box::new(worktree(w, thread))),
         git: thread.git.as_ref().map(|run| Box::new(git_run(run))),
     }
 }
@@ -299,7 +302,7 @@ pub(crate) fn git_run(run: &GitRun) -> WireGitRun {
     }
 }
 
-fn worktree(worktree: &Worktree) -> WireWorktree {
+fn worktree(worktree: &Worktree, thread: &Thread) -> WireWorktree {
     WireWorktree {
         branch: worktree.branch.clone(),
         status: match &worktree.state {
@@ -311,12 +314,13 @@ fn worktree(worktree: &Worktree) -> WireWorktree {
                 script: script.clone(),
             },
             WorktreeState::Ready { path } => WireWorktreeStatus::Ready { path: path.clone() },
-            WorktreeState::Failed { message, .. } => WireWorktreeStatus::Failed {
+            WorktreeState::Failed { message, path } => WireWorktreeStatus::Failed {
                 message: message.clone(),
+                path: path.clone(),
             },
         },
         setup_failure: worktree.setup_failure.as_ref().map(setup_failure),
-        setup: worktree_setup(worktree),
+        setup: worktree_setup(worktree, thread),
     }
 }
 
@@ -328,7 +332,7 @@ fn setup_failure(failure: &SetupFailure) -> protocol::WireSetupFailure {
 }
 
 /// `worktree`'s setup steps, while there are any to show (ADR 0021).
-fn worktree_setup(worktree: &Worktree) -> Option<protocol::WireWorktreeSetup> {
+fn worktree_setup(worktree: &Worktree, thread: &Thread) -> Option<protocol::WireWorktreeSetup> {
     let steps = worktree.setup_steps();
     if steps.is_empty() {
         return None;
@@ -360,7 +364,7 @@ fn worktree_setup(worktree: &Worktree) -> Option<protocol::WireWorktreeSetup> {
             WorktreeState::SettingUp { script, .. } => Some(script.clone()),
             _ => worktree.setup_script.clone(),
         },
-        can_retry: worktree.can_retry(),
+        can_retry: thread.can_retry_setup(),
         can_skip: worktree.can_skip(),
     })
 }

@@ -586,6 +586,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
                 WireWorktreeStatus::Failed {
                     message: "fatal: not a git repository (or any of the parent directories): .git"
                         .into(),
+                    path: None,
                 },
                 Some(setup_steps(
                     &[

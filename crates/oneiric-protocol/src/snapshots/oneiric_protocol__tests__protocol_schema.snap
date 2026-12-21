@@ -4409,7 +4409,7 @@ expression: json_schema()
                 "type": "null"
               }
             ],
-            "description": "Its setup as steps, to show above the thread's composer while it\nis made and set up, or a step failed; left out once it is ready."
+            "description": "Its setup as steps, to show above the thread's composer while it\nis made and set up, or a step failed; left out once it is ready\nwith no failed setup script."
           },
           "setup_failure": {
             "anyOf": [
@@ -4520,10 +4520,16 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "It could not be made, for the reason `message`; the thread takes no\nmessage.",
+            "description": "It could not be made, for the reason `message`; the thread takes no\nmessage. `path` is where git made it, when only copying files into\nit failed: deleting the thread removes that folder and its branch.",
             "properties": {
               "message": {
                 "type": "string"
+              },
+              "path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "state": {
                 "const": "failed",

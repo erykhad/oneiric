@@ -233,6 +233,7 @@ fn decide_command(
             let title = validated_title(title)?;
             let thread_id = ctx.next_thread_id;
             let branch = crate::thread_branch(thread_id);
+            let setup_script = setup_script_of(setup_script.as_deref());
             Ok(Decision {
                 events: vec![
                     Event::ThreadCreated {
@@ -251,7 +252,7 @@ fn decide_command(
                     thread_id,
                     repo: project.root.clone(),
                     branch,
-                    setup_script: setup_script.clone(),
+                    setup_script,
                     start: WorktreeStart::Add,
                 }],
             })
@@ -1175,10 +1176,7 @@ fn retry_worktree(
     ) else {
         return Ok(Decision::default());
     };
-    let setup_script = setup_script
-        .map(str::trim)
-        .filter(|script| !script.is_empty())
-        .map(str::to_owned);
+    let setup_script = setup_script_of(setup_script);
     let start = match (&worktree.state, &worktree.setup_failure) {
         (WorktreeState::Failed { path: None, .. }, _) => WorktreeStart::Add,
         (
@@ -1211,6 +1209,14 @@ fn retry_worktree(
             start,
         }],
     })
+}
+
+/// `script` as a setup script: trimmed, and none if blank.
+fn setup_script_of(script: Option<&str>) -> Option<String> {
+    script
+        .map(str::trim)
+        .filter(|script| !script.is_empty())
+        .map(str::to_owned)
 }
 
 /// Go on without `thread`'s failed setup script (ADR 0021): clear the
@@ -4870,6 +4876,26 @@ mod tests {
                 start: WorktreeStart::Add,
             }]
         );
+        let blank = decide(
+            &state,
+            &Command::CreateThreadInWorktree {
+                title: "t".into(),
+                project_id: ProjectId::new(1),
+                setup_script: Some("  ".into()),
+            },
+            ctx(2),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                &blank.effects[..],
+                [Effect::CreateWorktree {
+                    setup_script: None,
+                    ..
+                }]
+            ),
+            "a blank script is none: {blank:?}"
+        );
         let state = thread_with_setup_script();
         assert_eq!(worktree_of(&state).setup_script.as_deref(), Some("pnpm i"));
         let path = abs("wt/app/thread-2");
@@ -5018,6 +5044,33 @@ mod tests {
         let effect = decision.effects[0].clone();
         let state = applied(state, &effect.interrupted(), 8);
         assert!(worktree_of(&state).setup_failure.is_some());
+    }
+
+    /// While a git action runs in the worktree, its failed script cannot
+    /// be retried, so Retry is not offered; going on without it still is.
+    #[test]
+    fn a_failed_script_is_not_offered_for_retry_while_git_runs() {
+        let path = abs("wt/app/thread-2");
+        let state = applied(thread_with_setup_script(), &start_setup(2, &path), 3);
+        let state = applied(state, &end_setup(2, Some("exit code 1")), 4);
+        assert!(state.threads[&ThreadId::new(2)].can_retry_setup());
+        let state = applied(
+            state,
+            &Command::RunGitAction {
+                thread_id: ThreadId::new(2),
+                action: GitAction::Pull,
+                message: None,
+                new_branch: false,
+            },
+            5,
+        );
+        let thread = &state.threads[&ThreadId::new(2)];
+        assert!(!thread.can_retry_setup());
+        assert!(thread.worktree.as_ref().unwrap().can_skip());
+        assert_eq!(
+            decide(&state, &retry_worktree(2, Some("pnpm i")), ctx(6)),
+            Err(DecideError::GitActionRunning(ThreadId::new(2)))
+        );
     }
 
     /// Going on without a failed setup script clears it and sends what

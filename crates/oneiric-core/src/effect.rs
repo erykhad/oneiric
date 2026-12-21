@@ -86,7 +86,8 @@ pub enum Effect {
     /// reports [`Command::StartWorktreeSetup`] instead of
     /// `RecordWorktree`, runs the script there, and reports
     /// [`Command::EndWorktreeSetup`] (ADR 0021). A retry `start`s at the
-    /// step that failed, reporting from there on.
+    /// step that failed, reporting from there on; a retried script's start
+    /// is not reported, as the retry recorded it.
     CreateWorktree {
         thread_id: ThreadId,
         repo: ProjectRoot,

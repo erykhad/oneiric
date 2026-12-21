@@ -114,9 +114,19 @@ impl SetupSteps {
     }
 }
 
-/// The last [`OUTPUT_LINES`] non-blank-ended lines of `output`.
+/// The last [`OUTPUT_LINES`] lines of `output`, its blank end left out.
+/// A line a progress bar redrew with carriage returns is what it showed
+/// last.
 fn tail(output: &str) -> Vec<String> {
-    let lines: Vec<&str> = output.trim_end().lines().collect();
+    let lines: Vec<&str> = output
+        .trim_end()
+        .lines()
+        .map(|line| {
+            line.rsplit('\r')
+                .find(|part| !part.is_empty())
+                .unwrap_or("")
+        })
+        .collect();
     lines[lines.len().saturating_sub(OUTPUT_LINES)..]
         .iter()
         .map(|line| (*line).to_owned())
@@ -222,6 +232,10 @@ mod tests {
         let error = shown.steps[2].error.clone().unwrap();
         assert_eq!(error.message, "The setup script exited with code 1.");
         assert_eq!(error.output, output[3..]);
+        assert_eq!(
+            tail("Progress: 10%\rProgress: 90%\rProgress: 100%\r\nERR missing"),
+            ["Progress: 100%", "ERR missing"]
+        );
         assert!(shown.can_retry && shown.can_skip && shown.waiting);
     }
 

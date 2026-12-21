@@ -58,6 +58,10 @@ impl RowStatus {
     /// made or set up, or failed; nothing once it is ready.
     pub fn of_worktree(worktree: &WireWorktree) -> Option<Self> {
         let (label, tone) = match (&worktree.status, &worktree.setup_failure) {
+            // Git made it; its files are being copied in.
+            (WireWorktreeStatus::Creating, _) if copying(worktree) => {
+                ("Copying files…", Tone::Accent)
+            }
             (WireWorktreeStatus::Creating, _) => ("Making worktree…", Tone::Accent),
             (WireWorktreeStatus::SettingUp { .. }, _) => ("Setting up…", Tone::Accent),
             (WireWorktreeStatus::Ready { .. }, Some(_)) => ("Setup failed", Tone::Warning),
@@ -355,4 +359,14 @@ pub(super) fn neighbour(
                 .chain(entries[start..position].iter().rev())
                 .find_map(thread)
         })
+}
+
+/// Whether `worktree`'s running setup step is copying its files in.
+fn copying(worktree: &WireWorktree) -> bool {
+    worktree.setup.as_ref().is_some_and(|setup| {
+        setup.steps.iter().any(|step| {
+            step.step == oneiric_protocol::WireSetupStepKind::CopyFiles
+                && step.state == oneiric_protocol::WireSetupStepState::Running
+        })
+    })
 }

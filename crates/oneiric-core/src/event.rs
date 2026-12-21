@@ -208,9 +208,11 @@ pub enum Event {
         thread_id: ThreadId,
         path: String,
     },
-    /// The thread's worktree was made at `path`, and the user's setup
-    /// script `script` runs in it (ADR 0021). Committed instead of [`Event::WorktreeCreated`] when there
-    /// is a script; messages wait until it ends.
+    /// The thread's worktree was made at `path`, its files copied in, and
+    /// the user's setup script `script` runs in it (ADR 0021). Committed
+    /// instead of [`Event::WorktreeCreated`] when there is a script (a
+    /// retried script starts with [`Event::WorktreeRetried`] instead);
+    /// messages wait until it ends.
     WorktreeSetupStarted {
         thread_id: ThreadId,
         path: String,
@@ -222,7 +224,9 @@ pub enum Event {
         thread_id: ThreadId,
         failure: Option<SetupFailure>,
     },
-    /// The thread's worktree could not be made, for the reason `message`.
+    /// The thread's worktree could not be made, or the files its
+    /// `.worktreeinclude` names could not be copied in, for the reason
+    /// `message`.
     WorktreeFailed {
         thread_id: ThreadId,
         message: String,
