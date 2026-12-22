@@ -1461,7 +1461,7 @@ mod tests {
     use oneiric_core::{
         AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, FileChange, GitAction, GitStep,
         ItemKind, PermissionMode, Question, QuestionOption, RequestKind, StartFrom, TaskEnded,
-        TaskStarted, TaskStatus, ToolCall, ToolKind, ToolStatus, TranscriptItem,
+        TaskKind, TaskStarted, TaskStatus, ToolCall, ToolKind, ToolStatus, TranscriptItem,
     };
 
     /// Every event variant and exactly the JSON it is stored as. A failure
@@ -1966,6 +1966,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     item: TranscriptItem {
+                        model: None,
                         parent: None,
                         kind: ItemKind::Text {
                             text: "Done.".into(),
@@ -1979,6 +1980,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     item: TranscriptItem {
+                        model: None,
                         parent: None,
                         kind: ItemKind::Thinking {
                             text: None,
@@ -1993,6 +1995,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     item: TranscriptItem {
+                        model: None,
                         parent: None,
                         kind: ItemKind::ToolCall(ToolCall {
                             id: "toolu_1".into(),
@@ -2015,6 +2018,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     item: TranscriptItem {
+                        model: None,
                         parent: Some("toolu_0".into()),
                         kind: ItemKind::ToolResult {
                             id: "toolu_1".into(),
@@ -2030,12 +2034,13 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     item: TranscriptItem {
+                        model: None,
                         parent: None,
                         kind: ItemKind::TaskStarted(TaskStarted {
                             task_id: "k1".into(),
                             tool_id: Some("toolu_0".into()),
                             description: "Count files".into(),
-                            agent: true,
+                            kind: TaskKind::Subagent,
                             background: true,
                             agent_type: None,
                             prompt: None,
@@ -2050,6 +2055,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     item: TranscriptItem {
+                        model: None,
                         parent: None,
                         kind: ItemKind::TaskEnded(TaskEnded {
                             task_id: "k1".into(),
@@ -2068,12 +2074,13 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     item: TranscriptItem {
+                        model: None,
                         parent: None,
                         kind: ItemKind::TaskStarted(TaskStarted {
                             task_id: "k2".into(),
                             tool_id: Some("toolu_2".into()),
                             description: "Audit routes".into(),
-                            agent: true,
+                            kind: TaskKind::Subagent,
                             background: false,
                             agent_type: Some("general-purpose".into()),
                             prompt: Some("Check each route".into()),
@@ -2087,7 +2094,73 @@ mod tests {
                 Event::TranscriptRecorded {
                     thread_id: ThreadId::new(3),
                     turn: 1,
+                    item: TranscriptItem::main(ItemKind::TaskStarted(TaskStarted {
+                        task_id: "w1".into(),
+                        tool_id: Some("toolu_3".into()),
+                        description: "Run two agents".into(),
+                        kind: TaskKind::Workflow {
+                            name: Some("red-blue".into()),
+                        },
+                        background: true,
+                        agent_type: None,
+                        prompt: None,
+                        started_at: None,
+                    })),
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"kind":"task_started","task_id":"w1","tool_id":"toolu_3","description":"Run two agents","agent":false,"workflow":{"name":"red-blue"},"background":true}}"#,
+            ),
+            (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    item: TranscriptItem::main(ItemKind::TaskStarted(TaskStarted {
+                        task_id: "w2".into(),
+                        tool_id: None,
+                        description: "Run".into(),
+                        kind: TaskKind::Workflow { name: None },
+                        background: true,
+                        agent_type: None,
+                        prompt: None,
+                        started_at: None,
+                    })),
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"kind":"task_started","task_id":"w2","description":"Run","agent":false,"workflow":{},"background":true}}"#,
+            ),
+            (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    item: TranscriptItem::main(ItemKind::TaskStarted(TaskStarted {
+                        task_id: "c1".into(),
+                        tool_id: None,
+                        description: "pnpm dev".into(),
+                        kind: TaskKind::Command,
+                        background: true,
+                        agent_type: None,
+                        prompt: None,
+                        started_at: None,
+                    })),
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"kind":"task_started","task_id":"c1","description":"pnpm dev","agent":false,"background":true}}"#,
+            ),
+            (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
                     item: TranscriptItem {
+                        parent: Some("toolu_0".into()),
+                        model: Some("claude-haiku-5-5".into()),
+                        kind: ItemKind::Text { text: "2".into() },
+                    },
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"parent":"toolu_0","model":"claude-haiku-5-5","kind":"text","text":"2"}}"#,
+            ),
+            (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    item: TranscriptItem {
+                        model: None,
                         parent: None,
                         kind: ItemKind::TaskEnded(TaskEnded {
                             task_id: "k2".into(),
@@ -2441,7 +2514,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 88);
+        assert_eq!(pinned().len(), 92);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as

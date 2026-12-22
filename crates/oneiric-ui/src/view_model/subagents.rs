@@ -8,7 +8,7 @@
 //! and is doing; this model keeps the list and changes it is sent, in
 //! order, and lays them out: running tasks first, in the order they
 //! started, then the finished ones, the latest first. A background
-//! command shows only its status: it does not open. What is open in a
+//! command or a workflow shows only its status: it does not open. What is open in a
 //! subagent's conversation is this window's own state.
 
 use std::collections::HashSet;
@@ -52,7 +52,7 @@ pub struct TaskRow {
     pub state: TaskRowState,
     /// The line under the title, its parts in their tones.
     pub meta: Vec<(String, Option<Tone>)>,
-    /// A subagent opens to its conversation; a command does not.
+    /// A subagent opens to its conversation; no other task does.
     pub opens: bool,
 }
 
@@ -203,7 +203,7 @@ impl SubagentsModel {
     }
 
     /// Open subagent `task_id`: its conversation is asked for
-    /// ([`Self::opened`]). A command, or a task the list does not have,
+    /// ([`Self::opened`]). Any other task, or one the list does not have,
     /// does not open.
     pub fn open(&mut self, task_id: &str) {
         let opens = self
@@ -422,7 +422,7 @@ fn task_row(task: &WireTask, now_ms: u64) -> TaskRow {
         code: command,
         state,
         meta,
-        opens: !command,
+        opens: task.kind == WireTaskKind::Subagent,
     }
 }
 
@@ -485,6 +485,8 @@ fn running_verb(kind: WireToolKind, tool: &str) -> String {
 pub fn fixture_tasks(now_ms: u64) -> Vec<WireTask> {
     use oneiric_protocol::transcript::WireTaskActivity;
     let task = |task_id: &str, description: &str, kind: WireTaskKind| WireTask {
+        model: None,
+        workflow_name: None,
         task_id: task_id.into(),
         kind,
         description: description.into(),

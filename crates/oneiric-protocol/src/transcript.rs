@@ -8,8 +8,8 @@
 //! An entry's index in its turn never changes: a change names the one
 //! entry it added or changed ([`TranscriptChange`]).
 //!
-//! A thread's tasks ([`WireTask`]) are the subagents and background
-//! commands its turns started, each as the daemon says it stands; a
+//! A thread's tasks ([`WireTask`]) are the subagents, background commands
+//! and workflows its turns started, each as the daemon says it stands; a
 //! subagent's own conversation is entries like a turn's, whose indexes
 //! never change either.
 
@@ -271,8 +271,8 @@ pub struct WireStreaming {
     pub text: String,
 }
 
-/// A subagent or a background command a thread's turn started, as it
-/// stands.
+/// A subagent, a background command or a workflow a thread's turn
+/// started, as it stands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireTask {
     /// The agent's id for it.
@@ -283,6 +283,13 @@ pub struct WireTask {
     /// A subagent's type (`general-purpose`), if the agent said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_type: Option<String>,
+    /// The model its subagent runs, as the agent names it
+    /// (`claude-haiku-5-5`), once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// A workflow's name, if the agent said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_name: Option<String>,
     /// It runs in the background: its turn may end before it does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
@@ -325,6 +332,9 @@ pub enum WireTaskKind {
     Subagent,
     /// A command run in the background: only its status is shown.
     Command,
+    /// A script that starts agents of its own: only its name
+    /// (`workflow_name`) and status are shown.
+    Workflow,
 }
 
 /// A running subagent's latest tool call.

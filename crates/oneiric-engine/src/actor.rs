@@ -22,7 +22,8 @@ use crate::{Change, Clock, CommittedEvent, EngineError};
 
 pub(crate) enum Request {
     Execute {
-        command: Command,
+        // Boxed: a command is far larger than any other request.
+        command: Box<Command>,
         reply: oneshot::Sender<Result<Vec<CommittedEvent>, EngineError>>,
     },
     CatchUp {
