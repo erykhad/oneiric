@@ -93,6 +93,7 @@ fn the_clock_shows_the_archive_and_its_rows_unarchive(cx: &mut TestAppContext) {
         worktree: None,
         git: None,
         seed: None,
+        ..WireThread::default()
     };
     cx.update(|window, cx| view.update(cx, |view, cx| view.upsert_thread(&archived, window, cx)));
     cx.run_until_parked();
@@ -190,6 +191,7 @@ fn with_everything_archived_the_placeholder_shows(cx: &mut TestAppContext) {
         worktree: None,
         git: None,
         seed: None,
+        ..WireThread::default()
     };
     cx.update(|window, cx| view.update(cx, |view, cx| view.upsert_thread(&archived, window, cx)));
     cx.run_until_parked();
@@ -229,6 +231,7 @@ fn clicking_an_archived_thread_opens_it_in_the_projects(cx: &mut TestAppContext)
         worktree: None,
         git: None,
         seed: None,
+        ..WireThread::default()
     };
     cx.update(|window, cx| view.update(cx, |view, cx| view.upsert_thread(&archived, window, cx)));
     cx.run_until_parked();
@@ -301,6 +304,7 @@ fn a_thread_in_the_archive_deletes_from_its_row(cx: &mut TestAppContext) {
     assert_eq!(
         recorder.sent(),
         [WireCommand::DeleteThread {
+            child_ids: Vec::new(),
             thread_id: ThreadId::new(3)
         }]
     );

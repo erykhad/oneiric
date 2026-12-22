@@ -95,6 +95,20 @@ impl GitRun {
     }
 }
 
+/// Whose changes are looked at (ADR 0018): what a review reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangesSource {
+    /// The working tree against the last commit.
+    Uncommitted,
+    /// What differs from where the checked-out branch left `branch`, up to
+    /// the working tree.
+    Base { branch: String },
+    /// What commit `sha` changed.
+    Commit { sha: String },
+    /// What the thread's turn `turn` changed.
+    Turn { turn: u64 },
+}
+
 /// Which end of a turn a snapshot of the thread's working tree is taken
 /// at (ADR 0018).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

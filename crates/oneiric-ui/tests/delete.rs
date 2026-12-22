@@ -78,6 +78,7 @@ fn del_on_the_selected_thread_deletes_it_once_confirmed(cx: &mut TestAppContext)
     assert_eq!(
         recorder.sent(),
         [WireCommand::DeleteThread {
+            child_ids: Vec::new(),
             thread_id: ThreadId::new(3)
         }]
     );
@@ -129,6 +130,7 @@ fn del_asks_again_after_a_cancel(cx: &mut TestAppContext) {
     assert_eq!(
         recorder.sent(),
         [WireCommand::DeleteThread {
+            child_ids: Vec::new(),
             thread_id: ThreadId::new(3)
         }]
     );
@@ -148,6 +150,7 @@ fn tab_then_enter_deletes(cx: &mut TestAppContext) {
     assert_eq!(
         recorder.sent(),
         [WireCommand::DeleteThread {
+            child_ids: Vec::new(),
             thread_id: ThreadId::new(3)
         }]
     );

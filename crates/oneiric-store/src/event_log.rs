@@ -460,6 +460,7 @@ pub(crate) mod fixtures {
     /// A thread in no project, created at 10 ms.
     pub(crate) fn created(id: u64) -> Event {
         Event::ThreadCreated {
+            parent: None,
             thread_id: ThreadId::new(id),
             project_id: None,
             title: format!("thread {id}"),
@@ -575,6 +576,43 @@ mod tests {
             }
             other => panic!("expected NewerSchema, got {:?}", other.map(|_| ())),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A log from a build at 18 opens and reads as it did, and is then at
+    /// 19, which that build refuses (the test above).
+    #[test]
+    fn a_database_from_schema_18_reads_as_it_did() {
+        let dir = temp_dir("schema-18");
+        let path = dir.join("state.sqlite");
+        drop(Store::open(&path).unwrap());
+        {
+            #[allow(clippy::disallowed_methods)]
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", 18).unwrap();
+            for payload in [
+                r#"{"type":"thread_created","thread_id":1,"title":"Add export","created_at":1}"#,
+                r#"{"type":"turn_started","thread_id":1,"turn":1,"text":"add it","started_at":2}"#,
+                r#"{"type":"message_queued","thread_id":1,"message_id":1,"text":"and test it"}"#,
+                r#"{"type":"approval_requested","thread_id":1,"turn":1,"request_id":"r1","tool":"Bash","subject":"ls","requested_at":3}"#,
+            ] {
+                conn.execute(
+                    "INSERT INTO events (recorded_at, payload, thread_id) VALUES (1, ?1, 1)",
+                    params![payload],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 19);
+        let state = store.load_state().unwrap();
+        let thread = &state.threads[&ThreadId::new(1)];
+        assert_eq!((&thread.parent, thread.reported), (&None, false));
+        assert_eq!(thread.queue[0].origin, oneiric_core::MessageOrigin::User);
+        let turn = thread.turn.as_ref().unwrap();
+        assert_eq!(turn.origin, oneiric_core::MessageOrigin::User);
+        assert_eq!(turn.approvals[0].request.asked_by, None);
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

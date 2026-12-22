@@ -388,7 +388,10 @@ async fn a_thread_starts_from_a_pull_requests_head_and_leaves_it_when_deleted() 
         "origin/fix-csv"
     );
 
-    let delete = WireCommand::DeleteThread { thread_id: id };
+    let delete = WireCommand::DeleteThread {
+        child_ids: Vec::new(),
+        thread_id: id,
+    };
     assert_eq!(send(&mut client, delete).await, Reply::Accepted);
     let gone = async {
         while path.exists() {
@@ -481,7 +484,10 @@ async fn an_issues_branch_that_was_there_is_refused_and_never_deleted() {
             if message.contains("already exists")),
         "{row:?}"
     );
-    let delete = WireCommand::DeleteThread { thread_id: id };
+    let delete = WireCommand::DeleteThread {
+        child_ids: Vec::new(),
+        thread_id: id,
+    };
     assert_eq!(send(&mut client, delete).await, Reply::Accepted);
     // Fetching for another worktree gives the removal time to run.
     let other = start(&mut client, WireStartFrom::DefaultBranch).await;

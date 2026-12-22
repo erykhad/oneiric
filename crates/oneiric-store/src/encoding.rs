@@ -14,14 +14,15 @@
 //! restores the snapshot instead of migrating down).
 
 use oneiric_core::{
-    AlwaysAllow, ApprovalRequest, Asker, Effect, Event, IssueRef, PermissionMode, ProjectId,
-    ProjectRoot, SetupFailure, ThreadId, Timestamp, TurnOutcome, TurnPoint, TurnUsage,
+    AlwaysAllow, ApprovalRequest, Asker, Effect, Event, IssueRef, Parent, PermissionMode,
+    ProjectId, ProjectRoot, SetupFailure, ThreadId, Timestamp, TurnOutcome, TurnPoint, TurnUsage,
     WorkingFolder, WorktreeStart,
 };
 use serde::{Deserialize, Serialize};
 
 mod approval;
 mod git;
+mod review;
 mod start;
 mod transcript;
 
@@ -30,6 +31,7 @@ use approval::{
     StoredRequestKind,
 };
 use git::{StoredGitAction, StoredGitStep};
+use review::{StoredOrigin, StoredParent, origin_of, stored_origin};
 use start::{StoredStart, start_of, stored_start};
 use transcript::StoredItem;
 
@@ -57,6 +59,10 @@ enum Stored {
         title: String,
         /// Milliseconds since the Unix epoch.
         created_at: u64,
+        /// The thread it was started for; absent for none (and in every
+        /// row written before schema 19).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<StoredParent>,
     },
     ThreadRenamed {
         thread_id: u64,
@@ -90,6 +96,10 @@ enum Stored {
         /// Absent when the provider began the turn itself.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+        /// Who the message is from; absent for the user (and in every row
+        /// written before schema 19).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<StoredOrigin>,
         /// Milliseconds since the Unix epoch.
         started_at: u64,
     },
@@ -180,6 +190,9 @@ enum Stored {
         thread_id: u64,
         message_id: u64,
         text: String,
+        /// As `turn_started`'s.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<StoredOrigin>,
     },
     QueuedMessageEdited {
         thread_id: u64,
@@ -408,11 +421,13 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             project_id,
             title,
             created_at,
+            parent,
         } => Stored::ThreadCreated {
             thread_id: thread_id.get(),
             project_id: project_id.map(ProjectId::get),
             title: title.clone(),
             created_at: created_at.as_millis(),
+            parent: parent.as_ref().map(StoredParent::from),
         },
         Event::ThreadRenamed { thread_id, title } => Stored::ThreadRenamed {
             thread_id: thread_id.get(),
@@ -448,11 +463,13 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             thread_id,
             turn,
             text,
+            origin,
             started_at,
         } => Stored::TurnStarted {
             thread_id: thread_id.get(),
             turn: *turn,
             text: text.clone(),
+            origin: stored_origin(origin),
             started_at: started_at.as_millis(),
         },
         Event::ThreadModelSet { thread_id, model } => Stored::ThreadModelSet {
@@ -547,10 +564,12 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             thread_id,
             message_id,
             text,
+            origin,
         } => Stored::MessageQueued {
             thread_id: thread_id.get(),
             message_id: *message_id,
             text: text.clone(),
+            origin: stored_origin(origin),
         },
         Event::QueuedMessageEdited {
             thread_id,
@@ -717,11 +736,13 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             project_id,
             title,
             created_at,
+            parent,
         } => Event::ThreadCreated {
             thread_id: ThreadId::new(thread_id),
             project_id: project_id.map(ProjectId::new),
             title,
             created_at: Timestamp::from_millis(created_at),
+            parent: parent.map(Parent::from),
         },
         Stored::ThreadRenamed { thread_id, title } => Event::ThreadRenamed {
             thread_id: ThreadId::new(thread_id),
@@ -757,11 +778,13 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             thread_id,
             turn,
             text,
+            origin,
             started_at,
         } => Event::TurnStarted {
             thread_id: ThreadId::new(thread_id),
             turn,
             text,
+            origin: origin_of(origin),
             started_at: Timestamp::from_millis(started_at),
         },
         Stored::ThreadModelSet { thread_id, model } => Event::ThreadModelSet {
@@ -868,10 +891,12 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             thread_id,
             message_id,
             text,
+            origin,
         } => Event::MessageQueued {
             thread_id: ThreadId::new(thread_id),
             message_id,
             text,
+            origin: origin_of(origin),
         },
         Stored::QueuedMessageEdited {
             thread_id,
@@ -1467,9 +1492,10 @@ fn folder_of(project_root: Option<String>, worktree: Option<String>) -> WorkingF
 mod tests {
     use super::*;
     use oneiric_core::{
-        AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, FileChange, GitAction, GitStep,
-        ItemKind, PermissionMode, Question, QuestionOption, RequestKind, StartFrom, TaskEnded,
-        TaskKind, TaskStarted, TaskStatus, ToolCall, ToolKind, ToolStatus, TranscriptItem,
+        AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, ChangesSource, ChildRole,
+        FileChange, GitAction, GitStep, ItemKind, MessageOrigin, PermissionMode, Question,
+        QuestionOption, RequestKind, StartFrom, TaskEnded, TaskKind, TaskStarted, TaskStatus,
+        ToolCall, ToolKind, ToolStatus, TranscriptItem,
     };
 
     /// Every event variant and exactly the JSON it is stored as. A failure
@@ -1494,6 +1520,7 @@ mod tests {
             ),
             (
                 Event::ThreadCreated {
+                    parent: None,
                     thread_id: ThreadId::new(1),
                     project_id: None,
                     title: "Fix login".into(),
@@ -1503,12 +1530,77 @@ mod tests {
             ),
             (
                 Event::ThreadCreated {
+                    parent: None,
                     thread_id: ThreadId::new(4),
                     project_id: Some(ProjectId::new(2)),
                     title: "Fix login".into(),
                     created_at: Timestamp::from_millis(1_000),
                 },
                 r#"{"type":"thread_created","thread_id":4,"project_id":2,"title":"Fix login","created_at":1000}"#,
+            ),
+            (
+                Event::ThreadCreated {
+                    thread_id: ThreadId::new(5),
+                    project_id: Some(ProjectId::new(2)),
+                    title: "Review: Fix login".into(),
+                    created_at: Timestamp::from_millis(1_000),
+                    parent: Some(Parent {
+                        thread_id: ThreadId::new(4),
+                        role: ChildRole::Review {
+                            source: ChangesSource::Uncommitted,
+                        },
+                    }),
+                },
+                r#"{"type":"thread_created","thread_id":5,"project_id":2,"title":"Review: Fix login","created_at":1000,"parent":{"thread_id":4,"role":"review","source":{"kind":"uncommitted"}}}"#,
+            ),
+            (
+                Event::ThreadCreated {
+                    thread_id: ThreadId::new(5),
+                    project_id: Some(ProjectId::new(2)),
+                    title: "Review: Fix login".into(),
+                    created_at: Timestamp::from_millis(1_000),
+                    parent: Some(Parent {
+                        thread_id: ThreadId::new(4),
+                        role: ChildRole::Review {
+                            source: ChangesSource::Base {
+                                branch: "main".into(),
+                            },
+                        },
+                    }),
+                },
+                r#"{"type":"thread_created","thread_id":5,"project_id":2,"title":"Review: Fix login","created_at":1000,"parent":{"thread_id":4,"role":"review","source":{"kind":"base","branch":"main"}}}"#,
+            ),
+            (
+                Event::ThreadCreated {
+                    thread_id: ThreadId::new(5),
+                    project_id: Some(ProjectId::new(2)),
+                    title: "Review: Fix login".into(),
+                    created_at: Timestamp::from_millis(1_000),
+                    parent: Some(Parent {
+                        thread_id: ThreadId::new(4),
+                        role: ChildRole::Review {
+                            source: ChangesSource::Commit {
+                                sha: "1a2b3c4".into(),
+                            },
+                        },
+                    }),
+                },
+                r#"{"type":"thread_created","thread_id":5,"project_id":2,"title":"Review: Fix login","created_at":1000,"parent":{"thread_id":4,"role":"review","source":{"kind":"commit","sha":"1a2b3c4"}}}"#,
+            ),
+            (
+                Event::ThreadCreated {
+                    thread_id: ThreadId::new(5),
+                    project_id: Some(ProjectId::new(2)),
+                    title: "Review: Fix login".into(),
+                    created_at: Timestamp::from_millis(1_000),
+                    parent: Some(Parent {
+                        thread_id: ThreadId::new(4),
+                        role: ChildRole::Review {
+                            source: ChangesSource::Turn { turn: 3 },
+                        },
+                    }),
+                },
+                r#"{"type":"thread_created","thread_id":5,"project_id":2,"title":"Review: Fix login","created_at":1000,"parent":{"thread_id":4,"role":"review","source":{"kind":"turn","turn":3}}}"#,
             ),
             (
                 Event::ThreadRenamed {
@@ -1557,6 +1649,7 @@ mod tests {
             ),
             (
                 Event::TurnStarted {
+                    origin: MessageOrigin::User,
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     text: Some("Reply with: hello".into()),
@@ -1566,12 +1659,36 @@ mod tests {
             ),
             (
                 Event::TurnStarted {
+                    origin: MessageOrigin::User,
                     thread_id: ThreadId::new(3),
                     turn: 2,
                     text: None,
                     started_at: Timestamp::from_millis(2_000),
                 },
                 r#"{"type":"turn_started","thread_id":3,"turn":2,"started_at":2000}"#,
+            ),
+            (
+                Event::TurnStarted {
+                    thread_id: ThreadId::new(5),
+                    turn: 1,
+                    text: Some("Review it".into()),
+                    origin: MessageOrigin::Brief,
+                    started_at: Timestamp::from_millis(2_000),
+                },
+                r#"{"type":"turn_started","thread_id":5,"turn":1,"text":"Review it","origin":{"kind":"brief"},"started_at":2000}"#,
+            ),
+            (
+                Event::TurnStarted {
+                    thread_id: ThreadId::new(4),
+                    turn: 2,
+                    text: Some("It drops the header.".into()),
+                    origin: MessageOrigin::Review {
+                        thread_id: ThreadId::new(5),
+                        title: "Review: Fix login".into(),
+                    },
+                    started_at: Timestamp::from_millis(2_000),
+                },
+                r#"{"type":"turn_started","thread_id":4,"turn":2,"text":"It drops the header.","origin":{"kind":"review","thread_id":5,"title":"Review: Fix login"},"started_at":2000}"#,
             ),
             (
                 Event::ProviderSessionStarted {
@@ -1986,11 +2103,24 @@ mod tests {
             ),
             (
                 Event::MessageQueued {
+                    origin: MessageOrigin::User,
                     thread_id: ThreadId::new(3),
                     message_id: 3,
                     text: "Also add a test".into(),
                 },
                 r#"{"type":"message_queued","thread_id":3,"message_id":3,"text":"Also add a test"}"#,
+            ),
+            (
+                Event::MessageQueued {
+                    thread_id: ThreadId::new(4),
+                    message_id: 1,
+                    text: "It drops the header.".into(),
+                    origin: MessageOrigin::Review {
+                        thread_id: ThreadId::new(5),
+                        title: "Review: Fix login".into(),
+                    },
+                },
+                r#"{"type":"message_queued","thread_id":4,"message_id":1,"text":"It drops the header.","origin":{"kind":"review","thread_id":5,"title":"Review: Fix login"}}"#,
             ),
             (
                 Event::QueuedMessageEdited {
@@ -2597,7 +2727,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 95);
+        assert_eq!(pinned().len(), 102);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as

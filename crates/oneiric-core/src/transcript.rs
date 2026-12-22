@@ -10,7 +10,10 @@
 //! or changed in place, so an entry's index in its turn never changes and
 //! a client can take a change to one entry on its own.
 
-use crate::{ApprovalOutcome, ApprovalRequest, Event, GitRun, Timestamp, TurnOutcome, TurnUsage};
+use crate::{
+    ApprovalOutcome, ApprovalRequest, Event, GitRun, MessageOrigin, Timestamp, TurnOutcome,
+    TurnUsage,
+};
 
 /// One finished piece of a turn, as the provider's adapter worked it out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,8 +253,11 @@ pub struct TurnEnding {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnTranscript {
     pub turn: u64,
-    /// The user's message; `None` for a turn the provider began itself.
+    /// The message it was sent; `None` for a turn the provider began
+    /// itself.
     pub prompt: Option<String>,
+    /// Who the message is from ([`MessageOrigin::User`] with none).
+    pub origin: MessageOrigin,
     pub started_at: Timestamp,
     /// The user asked to stop it.
     pub stop_requested: bool,
@@ -275,10 +281,16 @@ pub enum Changed {
 
 impl TurnTranscript {
     /// The transcript a turn starts with, from its `TurnStarted` event.
-    pub fn started(turn: u64, prompt: Option<String>, started_at: Timestamp) -> Self {
+    pub fn started(
+        turn: u64,
+        prompt: Option<String>,
+        origin: MessageOrigin,
+        started_at: Timestamp,
+    ) -> Self {
         Self {
             turn,
             prompt,
+            origin,
             started_at,
             stop_requested: false,
             ending: None,
@@ -638,11 +650,17 @@ pub fn fold_turns<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<TurnTr
         if let Event::TurnStarted {
             turn,
             text,
+            origin,
             started_at,
             ..
         } = event
         {
-            turns.push(TurnTranscript::started(*turn, text.clone(), *started_at));
+            turns.push(TurnTranscript::started(
+                *turn,
+                text.clone(),
+                origin.clone(),
+                *started_at,
+            ));
         } else if let Some(last) = turns.last_mut() {
             last.apply(event, &tasks);
         }
@@ -663,6 +681,7 @@ mod tests {
 
     fn started(turn: u64, text: Option<&str>) -> Event {
         Event::TurnStarted {
+            origin: MessageOrigin::User,
             thread_id: THREAD,
             turn,
             text: text.map(str::to_owned),
@@ -736,7 +755,7 @@ mod tests {
 
     #[test]
     fn a_result_changes_its_calls_entry_in_place() {
-        let mut turn = TurnTranscript::started(1, None, at(0));
+        let mut turn = TurnTranscript::started(1, None, MessageOrigin::User, at(0));
         let tasks = TaskNames::default();
         assert_eq!(
             turn.apply(&item(1, call("t1", ToolKind::Read, "a.rs")), &tasks),

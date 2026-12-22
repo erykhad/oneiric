@@ -376,6 +376,7 @@ mod tests {
         assert_eq!(
             second[0].event,
             Event::ThreadCreated {
+                parent: None,
                 thread_id: ThreadId::new(2),
                 project_id: None,
                 title: "b".into(),

@@ -40,6 +40,7 @@ impl WorkspaceModel {
                 worktree: None,
                 git: None,
                 seed: None,
+                ..WireThread::default()
             })
             .collect();
         model.show_snapshot(&[], &threads);
@@ -77,6 +78,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         };
         model.show_snapshot(
             &[
@@ -134,6 +136,7 @@ impl WorkspaceModel {
             queue: (1..)
                 .zip(queued)
                 .map(|(message_id, text)| WireQueuedMessage {
+                    origin: oneiric_protocol::WireMessageOrigin::User,
                     message_id,
                     text: (*text).to_owned(),
                     sending: false,
@@ -152,6 +155,7 @@ impl WorkspaceModel {
             })),
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model.select_thread(ThreadId::new(4));
         model
@@ -187,6 +191,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model.upsert_thread(&WireThread {
             model: None,
@@ -205,6 +210,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model.toggle_archived();
         model
@@ -238,6 +244,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model.upsert_thread(&WireThread {
             model: None,
@@ -258,6 +265,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model.upsert_thread(&WireThread {
             model: None,
@@ -276,6 +284,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model.upsert_thread(&WireThread {
             model: None,
@@ -294,6 +303,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -332,6 +342,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -347,6 +358,7 @@ impl WorkspaceModel {
     pub fn fixture_with_queue(sending: bool, paused: bool) -> Self {
         let mut model = Self::fixture_with_turns();
         let queued = |id: u64, text: &str, sending| WireQueuedMessage {
+            origin: oneiric_protocol::WireMessageOrigin::User,
             message_id: id,
             text: text.into(),
             sending,
@@ -380,6 +392,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model
     }
@@ -440,6 +453,7 @@ mod conversation {
     ) -> WireTurn {
         WireTurn {
             header: WireTurnHeader {
+                origin: oneiric_protocol::WireMessageOrigin::User,
                 turn: number,
                 prompt: prompt.map(str::to_owned),
                 started_at_ms,
@@ -1017,11 +1031,13 @@ impl WorkspaceModel {
                 status = WireThreadStatus::Running;
                 queue = vec![
                     WireQueuedMessage {
+                        origin: oneiric_protocol::WireMessageOrigin::User,
                         message_id: 1,
                         text: "Also add a test for a burst of 20 requests".into(),
                         sending: false,
                     },
                     WireQueuedMessage {
+                        origin: oneiric_protocol::WireMessageOrigin::User,
                         message_id: 2,
                         text: "Use the same key format for /api/reports".into(),
                         sending: false,
@@ -1372,6 +1388,7 @@ impl WorkspaceModel {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         });
         model.set_now(now);
         model.select_thread(thread_id);

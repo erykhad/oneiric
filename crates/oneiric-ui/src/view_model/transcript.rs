@@ -1125,6 +1125,7 @@ mod tests {
 
     fn header(turn: u64, prompt: Option<&str>, ended: Option<WireTurnOutcome>) -> WireTurnHeader {
         WireTurnHeader {
+            origin: oneiric_protocol::WireMessageOrigin::User,
             turn,
             prompt: prompt.map(str::to_owned),
             started_at_ms: 10_000,

@@ -1280,7 +1280,10 @@ mod tests {
             .unwrap();
         assert!(!executor.inner.lock().is_empty());
         engine
-            .execute(Command::DeleteThread { thread_id })
+            .execute(Command::DeleteThread {
+                child_ids: Vec::new(),
+                thread_id,
+            })
             .await
             .unwrap();
         let stopped = async {

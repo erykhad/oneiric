@@ -404,12 +404,14 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
         let mut all = vec![
             Event::ThreadCreated {
+                parent: None,
                 thread_id: THREAD,
                 project_id: None,
                 title: "t".into(),
                 created_at: at(0),
             },
             Event::TurnStarted {
+                origin: oneiric_core::MessageOrigin::User,
                 thread_id: THREAD,
                 turn: 1,
                 text: Some("count".into()),

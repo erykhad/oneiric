@@ -562,6 +562,7 @@ mod tests {
     async fn delete_thread(engine: &EngineHandle, id: u64) {
         engine
             .execute(Command::DeleteThread {
+                child_ids: Vec::new(),
                 thread_id: ThreadId::new(id),
             })
             .await

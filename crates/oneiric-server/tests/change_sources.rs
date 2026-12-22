@@ -221,7 +221,10 @@ async fn each_source_reads_its_own_changes() {
 
     let refs = |root: &Path| git(root, &["for-each-ref", "refs/oneiric/"]);
     assert_eq!(refs(&root).lines().count(), 2, "start and end");
-    let delete = WireCommand::DeleteThread { thread_id: thread };
+    let delete = WireCommand::DeleteThread {
+        child_ids: Vec::new(),
+        thread_id: thread,
+    };
     assert_eq!(send(&mut client, delete).await, Reply::Accepted);
     for _ in 0..100 {
         if refs(&root).is_empty() {

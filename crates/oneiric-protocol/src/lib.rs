@@ -578,9 +578,14 @@ pub enum WireCommand {
         thread_ids: Vec<ThreadId>,
     },
     /// Delete a thread; deleting it again is accepted and changes nothing.
-    /// Its agent, if running, is stopped.
+    /// Its agent, if running, is stopped. `child_ids` are the threads
+    /// started for it (rows whose `parent` names it) that the user was
+    /// shown when they confirmed it; left out when there are none. Nothing
+    /// starts one yet, so nothing is checked.
     DeleteThread {
         thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        child_ids: Vec<ThreadId>,
     },
     /// Send `text` to the thread's agent, starting a turn: its row's
     /// `status` goes to `running` and back to `idle` when the turn ends.
@@ -785,7 +790,18 @@ impl ProjectId {
 /// A thread's id on the wire: a bare number, allocated by the daemon,
 /// never by clients.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[serde(transparent)]
 pub struct ThreadId(u64);
@@ -831,7 +847,8 @@ pub struct WireProject {
 }
 
 /// A thread as clients show it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+// The default is an idle thread with nothing set, for tests and fixtures.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireThread {
     pub thread_id: ThreadId,
     /// The project the thread belongs to; `null` for none.
@@ -893,6 +910,74 @@ pub struct WireThread {
     /// out once that turn has started, or if it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<String>,
+    /// The thread it was started for, and what it does for it; left out if
+    /// it was started for none.
+    // Boxed, as `worktree`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Box<WireParent>>,
+}
+
+/// The thread another was started for. A thread's children are the rows
+/// whose `parent` names it: nothing on its own row repeats them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireParent {
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub role: WireChildRole,
+}
+
+/// What a thread does for its parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum WireChildRole {
+    /// Reviews the parent's changes from `source` (a `turn` is one of the
+    /// parent's), and reports what it found to it once. `review` says how
+    /// that stands.
+    Review {
+        source: git::WireChangesSource,
+        review: WireReviewState,
+    },
+}
+
+/// How a review stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WireReviewState {
+    /// It has not reported, and a turn of it runs: the row's `status` says
+    /// if that waits for an approval or a usage limit.
+    Running,
+    /// Its findings went to its parent, whatever it does afterwards.
+    Reported,
+    /// Its last turn failed, or ended without findings: why.
+    Failed { message: String },
+    /// Its last turn was stopped: by the user (`by_user`), or because the
+    /// daemon stopped.
+    Stopped { by_user: bool },
+    /// A plan's usage limit stopped its last turn; it resets at
+    /// `resets_at_ms` if known.
+    UsageLimited {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at_ms: Option<u64>,
+    },
+}
+
+/// Who a message is from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireMessageOrigin {
+    #[default]
+    User,
+    /// The daemon wrote it: what a review is asked.
+    Brief,
+    /// A review's findings. `title` is what the review was called when it
+    /// reported; it may have been renamed or deleted since.
+    Review { thread_id: ThreadId, title: String },
+}
+
+impl WireMessageOrigin {
+    pub fn is_user(&self) -> bool {
+        *self == Self::User
+    }
 }
 
 /// A thread's own git worktree.
@@ -1049,6 +1134,9 @@ pub struct WireQueuedMessage {
     pub message_id: u64,
     /// The message, as typed.
     pub text: String,
+    /// Who it is from; left out for the user.
+    #[serde(default, skip_serializing_if = "WireMessageOrigin::is_user")]
+    pub origin: WireMessageOrigin,
     /// It is being sent now: the running turn is being stopped, and it
     /// goes once that turn has ended. Left out while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1171,6 +1259,7 @@ mod tests {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         };
         let running = thread(WireThreadStatus::Running);
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"}}"#;
@@ -1236,10 +1325,135 @@ mod tests {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"needs_approval"},"approvals":[{"request_id":"r1","tool":"Bash","subject":"cargo test","requested_at_ms":5}]}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
         assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
+    }
+
+    /// A review's row names the thread it was started for, what it reads
+    /// there and how it stands.
+    #[test]
+    fn a_reviews_row_names_its_parent() {
+        let row = |source, review| WireThread {
+            thread_id: ThreadId::new(9),
+            title: "t".into(),
+            parent: Some(Box::new(WireParent {
+                thread_id: ThreadId::new(7),
+                role: WireChildRole::Review { source, review },
+            })),
+            ..WireThread::default()
+        };
+        for (thread, parent) in [
+            (
+                row(
+                    git::WireChangesSource::Uncommitted,
+                    WireReviewState::Running,
+                ),
+                r#"{"thread_id":7,"role":"review","source":{"kind":"uncommitted"},"review":{"state":"running"}}"#,
+            ),
+            (
+                row(
+                    git::WireChangesSource::Base {
+                        branch: "main".into(),
+                    },
+                    WireReviewState::Reported,
+                ),
+                r#"{"thread_id":7,"role":"review","source":{"kind":"base","branch":"main"},"review":{"state":"reported"}}"#,
+            ),
+            (
+                row(
+                    git::WireChangesSource::Turn { turn: 3 },
+                    WireReviewState::Failed {
+                        message: "It ended without findings.".into(),
+                    },
+                ),
+                r#"{"thread_id":7,"role":"review","source":{"kind":"turn","turn":3},"review":{"state":"failed","message":"It ended without findings."}}"#,
+            ),
+            (
+                row(
+                    git::WireChangesSource::Uncommitted,
+                    WireReviewState::Stopped { by_user: true },
+                ),
+                r#"{"thread_id":7,"role":"review","source":{"kind":"uncommitted"},"review":{"state":"stopped","by_user":true}}"#,
+            ),
+            (
+                row(
+                    git::WireChangesSource::Uncommitted,
+                    WireReviewState::UsageLimited { resets_at_ms: None },
+                ),
+                r#"{"thread_id":7,"role":"review","source":{"kind":"uncommitted"},"review":{"state":"usage_limited"}}"#,
+            ),
+        ] {
+            let json = format!(
+                r#"{{"thread_id":9,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"parent":{parent}}}"#
+            );
+            assert_eq!(serde_json::to_string(&thread).unwrap(), json);
+            assert_eq!(serde_json::from_str::<WireThread>(&json).unwrap(), thread);
+        }
+    }
+
+    /// A message says who it is from, unless it is the user's.
+    #[test]
+    fn a_message_not_from_the_user_says_so() {
+        let queued = |origin| WireQueuedMessage {
+            message_id: 1,
+            text: "x".into(),
+            origin,
+            sending: false,
+        };
+        for (message, json) in [
+            (
+                queued(WireMessageOrigin::User),
+                r#"{"message_id":1,"text":"x"}"#,
+            ),
+            (
+                queued(WireMessageOrigin::Brief),
+                r#"{"message_id":1,"text":"x","origin":{"kind":"brief"}}"#,
+            ),
+            (
+                queued(WireMessageOrigin::Review {
+                    thread_id: ThreadId::new(9),
+                    title: "Review: Add export".into(),
+                }),
+                r#"{"message_id":1,"text":"x","origin":{"kind":"review","thread_id":9,"title":"Review: Add export"}}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&message).unwrap(), json);
+            assert_eq!(
+                serde_json::from_str::<WireQueuedMessage>(json).unwrap(),
+                message
+            );
+        }
+        let header = transcript::WireTurnHeader {
+            turn: 2,
+            prompt: Some("x".into()),
+            origin: WireMessageOrigin::Brief,
+            started_at_ms: 5,
+            ending: None,
+        };
+        let json = r#"{"turn":2,"prompt":"x","origin":{"kind":"brief"},"started_at_ms":5}"#;
+        assert_eq!(serde_json::to_string(&header).unwrap(), json);
+    }
+
+    /// Deleting a thread names the threads started for it, if any.
+    #[test]
+    fn delete_thread_wire_format() {
+        for (child_ids, json) in [
+            (vec![], r#"{"type":"delete_thread","thread_id":7}"#),
+            (
+                vec![ThreadId::new(9)],
+                r#"{"type":"delete_thread","thread_id":7,"child_ids":[9]}"#,
+            ),
+        ] {
+            let command = WireCommand::DeleteThread {
+                thread_id: ThreadId::new(7),
+                child_ids,
+            };
+            assert_eq!(serde_json::to_string(&command).unwrap(), json);
+            assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+        }
     }
 
     /// A request a subagent makes says which; one it does not know has
@@ -1350,11 +1564,13 @@ mod tests {
             status: WireThreadStatus::Running,
             queue: vec![
                 WireQueuedMessage {
+                    origin: WireMessageOrigin::User,
                     message_id: 1,
                     text: "a".into(),
                     sending: true,
                 },
                 WireQueuedMessage {
+                    origin: WireMessageOrigin::User,
                     message_id: 2,
                     text: "b".into(),
                     sending: false,
@@ -1368,6 +1584,7 @@ mod tests {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"status":{"state":"running"},"queue":[{"message_id":1,"text":"a","sending":true},{"message_id":2,"text":"b"}],"queue_paused":true}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);
@@ -1598,6 +1815,7 @@ mod tests {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         };
         let json =
             r#"{"thread_id":7,"project_id":3,"title":"t","created_at_ms":0,"archived_at_ms":null}"#;
@@ -1774,6 +1992,7 @@ mod tests {
             seq: 30,
             turns: vec![WireTurn {
                 header: WireTurnHeader {
+                    origin: WireMessageOrigin::User,
                     turn: 2,
                     prompt: Some("run the tests".into()),
                     started_at_ms: 1_000,
@@ -1810,6 +2029,7 @@ mod tests {
             seq: 31,
             change: Box::new(TranscriptChange {
                 turn: WireTurnHeader {
+                    origin: WireMessageOrigin::User,
                     turn: 3,
                     prompt: None,
                     started_at_ms: 3_000,
@@ -2014,6 +2234,7 @@ mod tests {
             worktree: None,
             git: None,
             seed: None,
+            ..WireThread::default()
         };
         let json = r#"{"thread_id":7,"project_id":null,"title":"t","created_at_ms":0,"archived_at_ms":null,"permission_mode":"accept_edits"}"#;
         assert_eq!(serde_json::to_string(&thread).unwrap(), json);

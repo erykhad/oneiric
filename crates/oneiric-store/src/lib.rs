@@ -79,8 +79,10 @@ pub use file::{footprint, remove, restore, snapshot};
 /// subagents, as optional fields a build at 18 would ignore (showing a
 /// workflow as a command): a workflow's name in a task's start, and the
 /// model that wrote a subagent's piece, in `transcript_recorded`, and the
-/// subagent that asks (`asked_by`) in `approval_requested`; what was stored
-/// before reads as it did.
+/// subagent that asks (`asked_by`) in `approval_requested`; and, for a
+/// review in a thread of its own, the thread it was started for (`parent`)
+/// in `thread_created` and who a message is from (`origin`) in
+/// `turn_started` and `message_queued`; what was stored before reads as it did.
 pub const SCHEMA_VERSION: u32 = 19;
 
 #[cfg(feature = "test-support")]

@@ -65,6 +65,7 @@ mod tests {
 
     fn queued(id: u64, text: &str, sending: bool) -> WireQueuedMessage {
         WireQueuedMessage {
+            origin: oneiric_protocol::WireMessageOrigin::User,
             message_id: id,
             text: text.into(),
             sending,

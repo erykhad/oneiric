@@ -189,6 +189,7 @@ fn header(header: &TurnHeader) -> WireTurnHeader {
     WireTurnHeader {
         turn: header.turn,
         prompt: header.prompt.clone(),
+        origin: super::message_origin(&header.origin),
         started_at_ms: header.started_at.as_millis(),
         ending: header
             .ending
@@ -349,6 +350,21 @@ mod tests {
         });
         let json = r#"{"kind":"approval","request_id":"r1","tool":"Write","subject":"hello.txt","asked_by":{"agent_id":"a1","agent_type":"general-purpose","description":"Audit routes","workflow":"red-blue"}}"#;
         assert_eq!(serde_json::to_string(&sent).unwrap(), json);
+    }
+
+    /// A turn's header says who its message is from.
+    #[test]
+    fn a_turn_says_who_its_message_is_from() {
+        let turn = TurnTranscript::started(
+            1,
+            Some("Review it".into()),
+            oneiric_core::MessageOrigin::Brief,
+            Timestamp::from_millis(5),
+        );
+        assert_eq!(
+            self::turn(&turn).header.origin,
+            oneiric_protocol::WireMessageOrigin::Brief
+        );
     }
 
     /// A task keeps its kind on the wire, with a workflow's name and a

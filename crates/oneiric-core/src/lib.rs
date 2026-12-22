@@ -37,6 +37,7 @@ mod effect;
 mod event;
 mod git;
 mod ids;
+mod review;
 mod root;
 mod start;
 mod state;
@@ -55,8 +56,9 @@ pub use decide::{
 };
 pub use effect::Effect;
 pub use event::{Event, Subject};
-pub use git::{GitAction, GitRun, GitRunState, GitStep, TurnPoint, thread_branch};
+pub use git::{ChangesSource, GitAction, GitRun, GitRunState, GitStep, TurnPoint, thread_branch};
 pub use ids::{ProjectId, ThreadId, Timestamp};
+pub use review::{ChildRole, Parent, ReviewState};
 pub use root::ProjectRoot;
 pub use start::{IssueRef, StartFrom, issue_branch};
 pub use state::{Project, SetupFailure, State, Thread, Worktree, WorktreeState};
@@ -66,5 +68,8 @@ pub use transcript::{
     TaskNames, TaskStarted, TaskStatus, ToolCall, ToolKind, ToolStatus, TranscriptItem, TurnEnding,
     TurnTranscript, fold_turns, turn_of,
 };
-pub use turn::{CurrentTurn, QueuedMessage, ThreadStatus, TurnOutcome, TurnUsage, WorkingFolder};
+pub use turn::{
+    CurrentTurn, MessageOrigin, QueuedMessage, Sent, ThreadStatus, TurnOutcome, TurnUsage,
+    WorkingFolder,
+};
 pub use worktree::{SetupStep, SetupStepKind, SetupStepState, WorktreeStart};

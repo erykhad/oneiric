@@ -793,6 +793,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
                 worktree: None,
                 git: None,
                 seed: None,
+                ..WireThread::default()
             });
             Some((model, ""))
         }
@@ -849,6 +850,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
                      Exporting a name with an emoji in it fails with a 500."
                         .into(),
                 ),
+                ..WireThread::default()
             });
             model.select_thread(ThreadId::new(40));
             Some((model, ""))

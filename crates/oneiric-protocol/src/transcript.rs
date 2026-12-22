@@ -16,9 +16,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{WireAnswer, WireAsker, WirePermissionMode, WireRequestKind};
+use crate::{WireAnswer, WireAsker, WireMessageOrigin, WirePermissionMode, WireRequestKind};
 
-/// One turn of a thread: the user's message, what the agent showed, and
+/// One turn of a thread: the message it was sent, what the agent showed, and
 /// how it ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireTurn {
@@ -32,10 +32,13 @@ pub struct WireTurn {
 pub struct WireTurnHeader {
     /// Its number in the thread, from 1.
     pub turn: u64,
-    /// The user's message; left out for a turn the agent began itself
-    /// (going on with a background task that ended).
+    /// The message it was sent; left out for a turn the agent began
+    /// itself (going on with a background task that ended).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Who the message is from; left out for the user.
+    #[serde(default, skip_serializing_if = "WireMessageOrigin::is_user")]
+    pub origin: WireMessageOrigin,
     pub started_at_ms: u64,
     /// How it ended; left out while it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
