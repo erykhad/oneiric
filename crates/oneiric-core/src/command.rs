@@ -153,7 +153,8 @@ pub enum Command {
         project_id: ProjectId,
     },
     /// Hide a thread until it is unarchived, at once. Its queue is
-    /// cleared; a running turn goes on, and the thread is fully archived
+    /// cleared, but for reviews' findings, which wait for the user to
+    /// unarchive it and go on; its reviews are left alone; a running turn goes on, and the thread is fully archived
     /// when it ends, unless the turn waits for an approval (nobody can
     /// answer it now): that is cancelled and the turn stopped, as it is
     /// for an approval asked later.
@@ -186,7 +187,7 @@ pub enum Command {
         thread_id: ThreadId,
         text: String,
     },
-    /// Change the text of a queued message.
+    /// Change the text of a queued message, which must be the user's own.
     EditQueuedMessage {
         thread_id: ThreadId,
         message_id: u64,
@@ -320,7 +321,10 @@ pub enum Command {
         tool: String,
         reason: String,
     },
-    /// The turn ended.
+    /// The turn ended. The first turn of a review to complete with a
+    /// `reply` reports it: in the same commit it becomes the parent's next
+    /// turn, or joins the parent's queue while the parent is at work, its
+    /// queue is paused or it is archived.
     EndTurn {
         thread_id: ThreadId,
         turn: u64,

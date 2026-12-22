@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    CurrentTurn, Event, GitRun, Parent, PendingApproval, PermissionMode, ProjectId, ProjectRoot,
-    QueuedMessage, Sent, StartFrom, ThreadId, ThreadStatus, Timestamp, TurnOutcome,
+    CurrentTurn, Event, GitRun, MessageOrigin, Parent, PendingApproval, PermissionMode, ProjectId,
+    ProjectRoot, QueuedMessage, Sent, StartFrom, ThreadId, ThreadStatus, Timestamp, TurnOutcome,
 };
 
 /// Projection of all projects and threads, rebuilt by folding events.
@@ -98,13 +98,15 @@ pub struct Thread {
     pub turn: Option<CurrentTurn>,
     /// How the last turn ended, until the next one starts.
     pub last_outcome: Option<TurnOutcome>,
-    /// Messages sent while a turn ran, in the order they go.
+    /// Messages sent while a turn ran, and reviews' findings that came
+    /// then, in the order they go.
     pub queue: Vec<QueuedMessage>,
     /// How many messages were ever queued; the next is number
     /// `queued + 1`.
     pub queued: u64,
     /// Whether the queue waits for the user: a turn that did not
-    /// complete, or a stop, pauses it, and sending a message resumes it.
+    /// complete, a stop, or hiding a thread that findings wait in pauses
+    /// it, and the user sending a message or retrying a turn resumes it.
     pub queue_paused: bool,
     /// The provider session its next provider process resumes, once one
     /// is known.
@@ -132,7 +134,7 @@ pub struct Thread {
     /// The git action it runs, or the last one it ran (ADR 0017).
     pub git: Option<GitRun>,
     /// What goes before the first message the user sends (the issue it
-    /// started from), until its first turn starts (ADR 0022).
+    /// started from), until that message starts a turn (ADR 0022).
     pub seed: Option<String>,
     /// Whether the issue it starts from is still being read into its
     /// `seed`; its messages wait meanwhile.
@@ -166,6 +168,17 @@ impl Thread {
                 resets_at: *resets_at,
             },
             Some(_) => ThreadStatus::Running,
+        }
+    }
+}
+
+impl Thread {
+    /// As it is hidden: findings still in its queue wait for the user, as
+    /// those that come while it is hidden do. (The user's own messages
+    /// were cleared.)
+    fn pause_findings(&mut self) {
+        if self.queue.iter().any(QueuedMessage::is_findings) {
+            self.queue_paused = true;
         }
     }
 }
@@ -448,6 +461,11 @@ impl State {
                 if let Some(project) = self.projects.get_mut(project_id) {
                     project.archived_at = Some(*archived_at);
                 }
+                for thread in self.threads.values_mut() {
+                    if thread.project_id == Some(*project_id) {
+                        thread.pause_findings();
+                    }
+                }
             }
             Event::ProjectUnarchived { project_id } => {
                 if let Some(project) = self.projects.get_mut(project_id) {
@@ -460,6 +478,7 @@ impl State {
             } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.archived_at = Some(*archived_at);
+                    thread.pause_findings();
                 }
             }
             Event::ThreadUnarchived { thread_id } => {
@@ -487,9 +506,14 @@ impl State {
                     if let Some(worktree) = thread.worktree.as_mut() {
                         worktree.setup_failure = None;
                     }
-                    // The first message is sent: the seed was for it.
-                    thread.seed = None;
-                    // A message the user sent resumes the queue.
+                    // The user's first message is sent: the seed was for
+                    // it.
+                    if text.is_some() && *origin == MessageOrigin::User {
+                        thread.seed = None;
+                    }
+                    // A message the user sent resumes the queue. Findings
+                    // start a turn only where it is not paused, or by the
+                    // user's hand.
                     if text.is_some() {
                         thread.queue_paused = false;
                     }
@@ -557,6 +581,8 @@ impl State {
             Event::TurnRetried { thread_id, turn } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.retryable.remove(turn);
+                    // The user goes on, whoever the message is from.
+                    thread.queue_paused = false;
                 }
             }
             Event::TurnStopRequested { thread_id, turn } => {
@@ -573,9 +599,19 @@ impl State {
                 text,
                 origin,
             } => {
+                let hidden = self
+                    .threads
+                    .get(thread_id)
+                    .is_some_and(|thread| crate::decide::hidden(self, thread));
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.queued = thread.queued.max(*message_id);
-                    thread.queue_paused = false;
+                    // The user's message resumes the queue; no other does,
+                    // and in a hidden thread it waits for the user.
+                    if *origin == MessageOrigin::User {
+                        thread.queue_paused = false;
+                    } else if hidden {
+                        thread.queue_paused = true;
+                    }
                     thread.queue.push(QueuedMessage {
                         id: *message_id,
                         text: text.clone(),
@@ -622,11 +658,16 @@ impl State {
                 thread_id,
                 turn,
                 outcome,
+                reply,
                 ..
             } => {
+                let reports = self.threads.get(thread_id).is_some_and(|thread| {
+                    crate::review::findings(self, thread, outcome, reply.as_deref()).is_some()
+                });
                 if let Some(thread) = self.threads.get_mut(thread_id)
                     && let Some(current) = thread.turn.take_if(|t| t.turn == *turn)
                 {
+                    thread.reported |= reports;
                     // A failure, or an interruption the user did not ask
                     // for (the daemon stopped), can be retried.
                     let retry = match outcome {

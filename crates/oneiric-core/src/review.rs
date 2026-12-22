@@ -3,7 +3,10 @@
 //! its parent's changes and reports what it found once. How a review
 //! stands ([`ReviewState`]) is worked out from its own thread.
 
-use crate::decide::{existing_thread, git_folder, model_of, start_turn};
+use crate::decide::{
+    busy, existing_thread, git_folder, hidden, message_queued, model_of, start_turn,
+    worktree_failed,
+};
 use crate::{
     ChangesSource, DecideContext, DecideError, Decision, Event, MessageOrigin, State, Thread,
     ThreadId, Timestamp, TurnOutcome,
@@ -149,6 +152,47 @@ pub(crate) fn start(
     Ok(decision)
 }
 
+/// The findings `thread` reports when its running turn ends with
+/// `outcome` and the final message `reply`, and the thread they go to:
+/// what the first turn of a review to complete with any text says. `None`
+/// for any other end, and for a thread that is no review. A decision and
+/// the projection ([`State::apply`]) both ask this of the state before the
+/// end, so a review has reported exactly when its findings were sent.
+pub(crate) fn findings<'a>(
+    state: &'a State,
+    thread: &Thread,
+    outcome: &TurnOutcome,
+    reply: Option<&'a str>,
+) -> Option<(&'a Thread, &'a str)> {
+    let reports = thread.is_review() && !thread.reported && *outcome == TurnOutcome::Completed;
+    let text = reply.filter(|text| reports && !text.trim().is_empty())?;
+    Some((parent(state, thread)?, text))
+}
+
+/// What the end of `thread`'s turn commits on its parent, if `thread` is a
+/// review with [`findings`] to report: the parent's next turn, or, while
+/// it is at work, hidden or its queue waits for the user, a message at the
+/// end of its queue, which findings never resume.
+pub(crate) fn report(
+    state: &State,
+    thread: &Thread,
+    outcome: &TurnOutcome,
+    reply: Option<&str>,
+    ctx: DecideContext,
+) -> Decision {
+    let Some((parent, text)) = findings(state, thread, outcome, reply) else {
+        return Decision::default();
+    };
+    let origin = MessageOrigin::Review {
+        thread_id: thread.id,
+        title: thread.title.clone(),
+    };
+    if busy(parent) || parent.queue_paused || hidden(state, parent) || worktree_failed(parent) {
+        return vec![message_queued(parent, text, &origin)].into();
+    }
+    start_turn(state, parent, text, &origin, ctx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,11 +323,32 @@ mod tests {
     const SECOND: ThreadId = ThreadId::new(4);
     const BRIEF: &str = "Review the changes";
 
-    /// A log and the state it folds to.
+    /// A log and the state it folds to. Every commit is checked: a review
+    /// has reported if and only if its findings are on its parent, no
+    /// message is stuck in a thread that could send it, and the log folds
+    /// to the state the next command is decided against.
     #[derive(Clone, Default)]
     struct Log {
         events: Vec<Event>,
         state: State,
+    }
+
+    /// The reviews whose findings `events` queue or start a turn with.
+    fn reports(events: &[Event]) -> Vec<ThreadId> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::MessageQueued {
+                    origin: MessageOrigin::Review { thread_id, .. },
+                    ..
+                }
+                | Event::TurnStarted {
+                    origin: MessageOrigin::Review { thread_id, .. },
+                    ..
+                } => Some(*thread_id),
+                _ => None,
+            })
+            .collect()
     }
 
     impl Log {
@@ -300,11 +365,71 @@ mod tests {
         #[track_caller]
         fn run(&mut self, command: &Command) -> Decision {
             let decision = self.decide(command).unwrap();
-            for event in &decision.events {
+            let before = reports(&self.events);
+            self.record(&decision.events);
+            let new = |ids: Vec<ThreadId>| -> Vec<ThreadId> {
+                ids.into_iter().filter(|id| !before.contains(id)).collect()
+            };
+            assert_eq!(
+                new(self.reported()),
+                new(reports(&decision.events)),
+                "the reviews that say they reported, and those that did"
+            );
+            for thread in self.state.threads.values() {
+                if thread.turn.is_some() {
+                    continue;
+                }
+                assert!(
+                    thread.queue.iter().all(|message| !message.sending),
+                    "a message is on its way after no turn: {thread:?}"
+                );
+                assert!(
+                    thread.queue.is_empty() || thread.queue_paused || busy(thread),
+                    "a quiet thread's queue waits for nobody: {thread:?}"
+                );
+            }
+            decision
+        }
+
+        fn record(&mut self, events: &[Event]) {
+            for event in events {
                 self.state.apply(event);
             }
-            self.events.extend(decision.events.iter().cloned());
-            decision
+            self.events.extend(events.iter().cloned());
+            let mut folded = State::default();
+            for event in &self.events {
+                folded.apply(event);
+            }
+            assert_eq!(folded, self.state);
+        }
+
+        /// The reviews that say they reported.
+        fn reported(&self) -> Vec<ThreadId> {
+            let threads = self.state.threads.values();
+            threads.filter(|t| t.reported).map(|t| t.id).collect()
+        }
+
+        /// End the turn `thread_id` runs.
+        #[track_caller]
+        fn end(&mut self, thread_id: ThreadId, outcome: TurnOutcome) -> Decision {
+            self.run(&end(self, thread_id, outcome, None))
+        }
+
+        /// The turn `review` runs completes with `text`.
+        #[track_caller]
+        fn finds(&mut self, review: ThreadId, text: &str) -> Decision {
+            self.run(&end(self, review, TurnOutcome::Completed, Some(text)))
+        }
+
+        /// The parent's queue, as texts.
+        fn queue(&self) -> Vec<&str> {
+            let queue = &self.thread(PARENT).queue;
+            queue.iter().map(|message| message.text.as_str()).collect()
+        }
+
+        /// What the parent's running turn was started with.
+        fn asked(&self) -> Option<&str> {
+            self.thread(PARENT).turn.as_ref()?.text.as_deref()
         }
 
         #[track_caller]
@@ -405,22 +530,51 @@ mod tests {
         }
     }
 
+    fn tool_request(id: &str, always: Option<AlwaysAllow>) -> ApprovalRequest {
+        ApprovalRequest {
+            request_id: id.into(),
+            tool: "Edit".into(),
+            subject: "a.rs".into(),
+            description: None,
+            tool_call: None,
+            asked_by: None,
+            kind: RequestKind::Tool,
+            always,
+        }
+    }
+
+    /// The parent in its worktree, whose setup script failed and runs
+    /// again, with a review of it running.
+    fn setting_up_again() -> Log {
+        let mut log = in_worktree();
+        log.record(&[
+            Event::WorktreeSetupStarted {
+                thread_id: PARENT,
+                path: worktree(),
+                script: "pnpm i".into(),
+            },
+            Event::WorktreeSetupEnded {
+                thread_id: PARENT,
+                failure: Some(crate::SetupFailure {
+                    message: "exited with code 1".into(),
+                    output: String::new(),
+                }),
+            },
+        ]);
+        log.then(&start_review(PARENT))
+            .then(&Command::RetryWorktree {
+                thread_id: PARENT,
+                setup_script: Some("pnpm i".into()),
+            })
+    }
+
     /// The parent's approval that has it accept edits from then on.
     fn accept_edits(log: Log) -> Log {
         log.then(&send(PARENT, "go"))
             .then(&Command::RequestApproval {
                 thread_id: PARENT,
                 turn: 1,
-                request: ApprovalRequest {
-                    request_id: "r1".into(),
-                    tool: "Edit".into(),
-                    subject: "a.rs".into(),
-                    description: None,
-                    tool_call: None,
-                    asked_by: None,
-                    kind: RequestKind::Tool,
-                    always: Some(AlwaysAllow::AcceptEdits),
-                },
+                request: tool_request("r1", Some(AlwaysAllow::AcceptEdits)),
             })
             .then(&Command::ResolveApproval {
                 thread_id: PARENT,
@@ -478,7 +632,7 @@ mod tests {
     #[test]
     fn a_review_runs_as_its_parent_does_when_it_starts() {
         let mut log = accept_edits(in_worktree());
-        log.run(&end(&log.clone(), PARENT, TurnOutcome::Completed, None));
+        log.end(PARENT, TurnOutcome::Completed);
         log.run(&Command::SetAutoResume {
             thread_id: PARENT,
             auto_resume: Some(false),
@@ -523,7 +677,7 @@ mod tests {
             thread_id: PARENT,
             model: None,
         });
-        log.run(&end(&log.clone(), FIRST, TurnOutcome::Interrupted, None));
+        log.end(FIRST, TurnOutcome::Interrupted);
         assert_eq!(
             ran(&log.run(&send(FIRST, "go on"))),
             (folder, Some(false), edits, Some("opus".into()))
@@ -647,7 +801,7 @@ mod tests {
     #[test]
     fn git_does_not_run_in_a_review() {
         let mut log = in_checkout().then(&start_review(PARENT));
-        log.run(&end(&log.clone(), FIRST, TurnOutcome::Interrupted, None));
+        log.end(FIRST, TurnOutcome::Interrupted);
         assert_eq!(
             git_folder(&log.state, FIRST),
             Err(DecideError::ReviewThread(FIRST))
@@ -666,34 +820,527 @@ mod tests {
     #[test]
     fn a_review_stays_in_the_parents_worktree_while_its_setup_runs_again() {
         let folder = Some(WorkingFolder::Worktree(worktree()));
-        let mut log = in_worktree();
-        // As a failed setup leaves it.
-        for event in [
-            Event::WorktreeSetupStarted {
-                thread_id: PARENT,
-                path: worktree(),
-                script: "pnpm i".into(),
-            },
-            Event::WorktreeSetupEnded {
-                thread_id: PARENT,
-                failure: Some(crate::SetupFailure {
-                    message: "exited with code 1".into(),
-                    output: String::new(),
-                }),
-            },
-        ] {
-            log.state.apply(&event);
-        }
-        let log = log
-            .then(&start_review(PARENT))
-            .then(&Command::RetryWorktree {
-                thread_id: PARENT,
-                setup_script: Some("pnpm i".into()),
-            });
+        let log = setting_up_again();
         assert!(matches!(
             &log.thread(PARENT).worktree,
             Some(worktree) if matches!(worktree.state, crate::WorktreeState::SettingUp { .. })
         ));
         assert_eq!(log.state.working_folder(FIRST), folder);
+    }
+
+    // Reporting.
+
+    const FINDINGS: &str = "a.rs:3 drops the header";
+
+    fn origin(review: ThreadId) -> MessageOrigin {
+        MessageOrigin::Review {
+            thread_id: review,
+            title: "Review: Add export".into(),
+        }
+    }
+
+    fn failed() -> TurnOutcome {
+        TurnOutcome::Failed {
+            message: "x".into(),
+        }
+    }
+
+    const LIMITED: TurnOutcome = TurnOutcome::UsageLimited { resets_at: None };
+    const STOP: Command = Command::StopTurn { thread_id: PARENT };
+
+    fn send_now(message_id: u64) -> Command {
+        Command::SendQueuedMessageNow {
+            thread_id: PARENT,
+            message_id,
+        }
+    }
+
+    fn end_git() -> Command {
+        Command::EndGitAction {
+            thread_id: PARENT,
+            failure: None,
+        }
+    }
+
+    /// The parent in its checkout, with one review running.
+    fn reviewed() -> Log {
+        in_checkout().then(&start_review(PARENT))
+    }
+
+    /// An idle parent goes on with the findings by itself, in the commit
+    /// that ends the review: its next turn, in its own session, mode and
+    /// model. The log keeps the findings as the review wrote them; the
+    /// provider is told whose they are.
+    #[test]
+    fn findings_start_the_idle_parents_next_turn_in_the_commit_that_ends_the_review() {
+        let mut log = accept_edits(in_worktree());
+        log.run(&Command::RecordProviderSession {
+            thread_id: PARENT,
+            session_id: "s1".into(),
+        });
+        log.end(PARENT, TurnOutcome::Completed);
+        log.run(&start_review(PARENT));
+        let ended_at = at(log.events.len() as u64 + 1);
+        let decision = log.finds(FIRST, FINDINGS);
+        assert_eq!(
+            decision,
+            Decision {
+                events: vec![
+                    Event::TurnEnded {
+                        thread_id: FIRST,
+                        turn: 1,
+                        outcome: TurnOutcome::Completed,
+                        reply: Some(FINDINGS.into()),
+                        usage: None,
+                        ended_at,
+                    },
+                    Event::TurnStarted {
+                        thread_id: PARENT,
+                        turn: 2,
+                        text: Some(FINDINGS.into()),
+                        origin: origin(FIRST),
+                        started_at: ended_at,
+                    },
+                ],
+                effects: vec![Effect::RunTurn {
+                    thread_id: PARENT,
+                    turn: 2,
+                    text: origin(FIRST).for_provider(FINDINGS),
+                    folder: WorkingFolder::Worktree(worktree()),
+                    resume: Some("s1".into()),
+                    auto_resume: None,
+                    permission_mode: Some(PermissionMode::AcceptEdits),
+                    model: Some("opus".into()),
+                }],
+            }
+        );
+        assert_eq!(
+            log.thread(FIRST).review_state(),
+            Some(ReviewState::Reported)
+        );
+        // The turn they start ends like any other, and starts no review.
+        let threads = log.state.threads.len();
+        log.end(PARENT, TurnOutcome::Completed);
+        assert_eq!(log.state.threads.len(), threads);
+        assert_eq!(log.thread(PARENT).turn, None);
+    }
+
+    /// Every state a parent can be in when findings arrive that is not
+    /// idle: they go at the end of its queue, nothing starts, and a queue
+    /// that waits for the user still does.
+    #[test]
+    fn findings_wait_in_the_queue_of_a_parent_that_cannot_take_them_now() {
+        let running = || reviewed().then(&send(PARENT, "hi"));
+        let stopped = |outcome| {
+            let mut log = running().then(&STOP);
+            log.end(PARENT, outcome);
+            log
+        };
+        let ended = |outcome| {
+            let mut log = running();
+            log.end(PARENT, outcome);
+            log
+        };
+        let archive = Command::ArchiveThread { thread_id: PARENT };
+        let archive_project = Command::ArchiveProject {
+            project_id: ProjectId::new(1),
+        };
+        let limit = Command::WaitForUsageLimit {
+            thread_id: PARENT,
+            turn: 1,
+            resets_at: None,
+        };
+        let by_itself = Command::StartProviderTurn { thread_id: PARENT };
+        let ask = Command::RequestApproval {
+            thread_id: PARENT,
+            turn: 1,
+            request: tool_request("r1", None),
+        };
+        let mut reading = reviewed();
+        reading.record(&[Event::IssueRequested {
+            thread_id: PARENT,
+            issue: crate::IssueRef {
+                number: 1,
+                title: "t".into(),
+            },
+        }]);
+
+        // The parent's state, whether its queue is paused afterwards, and
+        // what was in it before.
+        let cases: Vec<(&str, Log, bool, &[&str])> = vec![
+            ("running", running(), false, &[]),
+            (
+                "running, a message waiting",
+                running().then(&send(PARENT, "then this")),
+                false,
+                &["then this"],
+            ),
+            ("waiting for an answer", running().then(&ask), false, &[]),
+            ("waiting for a limit", running().then(&limit), false, &[]),
+            ("stopping", running().then(&STOP), true, &[]),
+            (
+                "steering",
+                running().then(&send(PARENT, "do this")).then(&send_now(1)),
+                true,
+                &["do this"],
+            ),
+            ("stopped", stopped(TurnOutcome::Interrupted), true, &[]),
+            (
+                "stopped as it completed",
+                stopped(TurnOutcome::Completed),
+                true,
+                &[],
+            ),
+            (
+                "stopped, then going on by itself",
+                stopped(TurnOutcome::Interrupted).then(&by_itself),
+                true,
+                &[],
+            ),
+            (
+                "cut off by the daemon",
+                ended(TurnOutcome::Interrupted),
+                true,
+                &[],
+            ),
+            ("failed", ended(failed()), true, &[]),
+            ("at its limit", ended(LIMITED), true, &[]),
+            ("running git", reviewed().then(&run_git()), false, &[]),
+            (
+                "failed, and running git",
+                ended(failed()).then(&run_git()),
+                true,
+                &[],
+            ),
+            ("setting up again", setting_up_again(), false, &[]),
+            ("reading its issue", reading, false, &[]),
+            ("archived", reviewed().then(&archive), true, &[]),
+            (
+                "archived, its turn going on",
+                running().then(&archive),
+                true,
+                &[],
+            ),
+            (
+                "in an archived project",
+                reviewed().then(&archive_project),
+                true,
+                &[],
+            ),
+        ];
+        for (state, mut log, paused, before) in cases {
+            let turns = log.thread(PARENT).turns;
+            let message_id = log.thread(PARENT).queued + 1;
+            let decision = log.finds(FIRST, FINDINGS);
+            assert_eq!(
+                decision.events[1..],
+                [Event::MessageQueued {
+                    thread_id: PARENT,
+                    message_id,
+                    text: FINDINGS.into(),
+                    origin: origin(FIRST),
+                }],
+                "{state}"
+            );
+            assert_eq!(decision.effects, [], "{state}: nothing is started");
+            let parent = log.thread(PARENT);
+            assert_eq!(parent.queue_paused, paused, "{state}");
+            assert_eq!(parent.turns, turns, "{state}");
+            assert_eq!(log.queue(), [before, &[FINDINGS]].concat(), "{state}");
+        }
+    }
+
+    /// Findings that wait only for the parent's work go as it ends.
+    #[test]
+    fn waiting_findings_go_when_what_the_parent_does_ends() {
+        let mut turn = reviewed().then(&send(PARENT, "hi"));
+        turn.finds(FIRST, FINDINGS);
+        turn.end(PARENT, TurnOutcome::Completed);
+        assert_eq!(turn.asked(), Some(FINDINGS));
+
+        let mut git = reviewed().then(&run_git());
+        git.finds(FIRST, FINDINGS);
+        git.run(&end_git());
+        assert_eq!(git.asked(), Some(FINDINGS));
+
+        let mut setup = setting_up_again();
+        setup.finds(FIRST, FINDINGS);
+        setup.run(&Command::EndWorktreeSetup {
+            thread_id: PARENT,
+            failure: None,
+        });
+        assert_eq!(setup.asked(), Some(FINDINGS));
+    }
+
+    /// The message the user steers with goes first, and the findings that
+    /// arrived meanwhile after it.
+    #[test]
+    fn findings_that_arrive_while_the_user_steers_go_after_the_users_message() {
+        let mut log = reviewed()
+            .then(&send(PARENT, "hi"))
+            .then(&send(PARENT, "do this"))
+            .then(&send_now(1));
+        log.finds(FIRST, FINDINGS);
+        log.end(PARENT, TurnOutcome::Interrupted);
+        assert_eq!(log.asked(), Some("do this"));
+        assert_eq!(log.queue(), [FINDINGS]);
+        log.end(PARENT, TurnOutcome::Completed);
+        assert_eq!(log.asked(), Some(FINDINGS));
+    }
+
+    /// Findings never undo the user's stop: the parent stays stopped until
+    /// the user goes on, and then they come after what the user says.
+    #[test]
+    fn a_stopped_parent_stays_stopped_until_the_user_goes_on() {
+        let mut log = reviewed().then(&send(PARENT, "hi")).then(&STOP);
+        log.finds(FIRST, FINDINGS);
+        log.end(PARENT, TurnOutcome::Interrupted);
+        assert_eq!(log.asked(), None);
+
+        let sent = log.clone().then(&send_now(1));
+        assert_eq!(sent.asked(), Some(FINDINGS));
+
+        log.run(&send(PARENT, "go on"));
+        assert_eq!(log.asked(), Some("go on"));
+        log.end(PARENT, TurnOutcome::Completed);
+        assert_eq!(log.asked(), Some(FINDINGS));
+    }
+
+    /// Each review reports on its own: the first to end starts a turn, and
+    /// the second waits for it; both wait while the parent works.
+    #[test]
+    fn two_reviews_that_end_together_each_get_a_turn() {
+        let both = reviewed().then(&start_review(PARENT));
+        let mut idle = both.clone();
+        idle.finds(SECOND, "second");
+        idle.finds(FIRST, "first");
+        assert_eq!(idle.asked(), Some("second"));
+        assert_eq!(idle.queue(), ["first"]);
+        idle.end(PARENT, TurnOutcome::Completed);
+        assert_eq!(idle.asked(), Some("first"));
+
+        let mut working = both.then(&send(PARENT, "hi"));
+        working.finds(FIRST, "first");
+        working.finds(SECOND, "second");
+        assert_eq!(working.queue(), ["first", "second"]);
+        for expected in ["first", "second"] {
+            working.end(PARENT, TurnOutcome::Completed);
+            assert_eq!(working.asked(), Some(expected));
+        }
+        assert_eq!(working.reported(), [FIRST, SECOND]);
+    }
+
+    /// A review that ends any other way reports nothing and wakes nobody.
+    #[test]
+    fn a_review_without_findings_reports_nothing() {
+        let stop = Command::StopTurn { thread_id: FIRST };
+        for (mut log, outcome, reply) in [
+            (reviewed(), failed(), Some(FINDINGS)),
+            (reviewed(), LIMITED, Some(FINDINGS)),
+            (reviewed(), TurnOutcome::Interrupted, Some(FINDINGS)),
+            (reviewed().then(&stop), TurnOutcome::Interrupted, None),
+            (reviewed(), TurnOutcome::Completed, None),
+            (reviewed(), TurnOutcome::Completed, Some(" \n")),
+        ] {
+            let decision = log.run(&end(&log, FIRST, outcome, reply));
+            assert_eq!(reports(&decision.events), []);
+            assert_eq!(log.reported(), []);
+            let parent = log.thread(PARENT);
+            assert_eq!((parent.turns, parent.queue.len()), (0, 0));
+        }
+        let cut_off = reviewed().then(&Command::EndInterruptedTurn { thread_id: FIRST });
+        assert_eq!(cut_off.reported(), []);
+    }
+
+    /// The end of any thread's turn that is no review's reports nothing.
+    #[test]
+    fn only_a_review_reports() {
+        let mut log = in_checkout().then(&send(PARENT, "hi"));
+        let decision = log.finds(PARENT, "done");
+        assert_eq!(decision.events.len(), 1);
+        assert_eq!(log.reported(), []);
+    }
+
+    /// A review reports when a turn of it first completes with findings,
+    /// whether the user retried it or wrote in it, and never again.
+    #[test]
+    fn a_review_that_goes_on_reports_once() {
+        let mut retried = reviewed()
+            .then(&Command::EndInterruptedTurn { thread_id: FIRST })
+            .then(&Command::RetryTurn {
+                thread_id: FIRST,
+                turn: 1,
+            });
+        let again = retried.thread(FIRST).turn.clone().unwrap();
+        assert_eq!(again.text.as_deref(), Some(BRIEF));
+        assert_eq!(again.origin, MessageOrigin::Brief);
+        retried.finds(FIRST, FINDINGS);
+        assert_eq!(retried.asked(), Some(FINDINGS));
+
+        let mut written_in = reviewed().then(&Command::StopTurn { thread_id: FIRST });
+        written_in.end(FIRST, TurnOutcome::Interrupted);
+        written_in.run(&send(FIRST, "just the tests"));
+        written_in.finds(FIRST, "no test covers it");
+        assert_eq!(written_in.asked(), Some("no test covers it"));
+        written_in.end(PARENT, TurnOutcome::Completed);
+        written_in.run(&send(FIRST, "why?"));
+        let answer = written_in.finds(FIRST, "because");
+        assert_eq!(reports(&answer.events), []);
+        assert_eq!(written_in.thread(PARENT).turn, None);
+    }
+
+    /// The first message the user sends still goes after the issue the
+    /// thread started from; findings that come sooner go without it.
+    #[test]
+    fn findings_leave_the_seed_for_the_users_first_message() {
+        let mut log = reviewed();
+        log.record(&[Event::FirstMessageSeeded {
+            thread_id: PARENT,
+            text: "Issue #1".into(),
+        }]);
+        log.finds(FIRST, FINDINGS);
+        assert_eq!(log.asked(), Some(FINDINGS));
+        log.end(PARENT, TurnOutcome::Completed);
+        log.run(&send(PARENT, "fix it"));
+        assert_eq!(log.asked(), Some("Issue #1\n\nfix it"));
+        log.end(PARENT, TurnOutcome::Completed);
+        log.run(&send(PARENT, "more"));
+        assert_eq!(log.asked(), Some("more"));
+    }
+
+    /// Findings are the review's words: they can be sent now or removed,
+    /// not changed.
+    #[test]
+    fn waiting_findings_are_not_edited() {
+        let mut log = reviewed().then(&send(PARENT, "hi"));
+        log.finds(FIRST, FINDINGS);
+        let edit = Command::EditQueuedMessage {
+            thread_id: PARENT,
+            message_id: 1,
+            text: "nothing found".into(),
+        };
+        assert_eq!(
+            log.decide(&edit),
+            Err(DecideError::FindingsNotEditable { message_id: 1 })
+        );
+        log.run(&Command::RemoveQueuedMessage {
+            thread_id: PARENT,
+            message_id: 1,
+        });
+        assert_eq!(log.queue(), [""; 0]);
+    }
+
+    /// Retrying a turn findings started sends them again as findings, and
+    /// resumes a paused queue as any retry does.
+    #[test]
+    fn a_retried_turn_sends_its_findings_again_as_findings() {
+        let mut log = reviewed();
+        log.finds(FIRST, FINDINGS);
+        // Deleting the review changes nothing on its parent.
+        log.run(&Command::DeleteThread {
+            thread_id: FIRST,
+            child_ids: Vec::new(),
+        });
+        log.run(&Command::EndInterruptedTurn { thread_id: PARENT });
+        let retry = Command::RetryTurn {
+            thread_id: PARENT,
+            turn: 1,
+        };
+        let framed = origin(FIRST).for_provider(FINDINGS);
+
+        let idle = log.clone().run(&retry);
+        assert!(
+            matches!(&idle.effects[..], [Effect::RunTurn { text, .. }] if *text == framed),
+            "{idle:?}"
+        );
+
+        // While git runs it waits, and goes by itself after: the user
+        // asked for it.
+        let mut waiting = log.then(&run_git()).then(&retry);
+        assert!(!waiting.thread(PARENT).queue_paused);
+        let gone = waiting.run(&end_git());
+        assert!(
+            matches!(&gone.effects[..], [Effect::RunTurn { text, .. }] if *text == framed),
+            "{gone:?}"
+        );
+        assert_eq!(
+            waiting.thread(PARENT).turn.as_ref().unwrap().origin,
+            origin(FIRST)
+        );
+    }
+
+    /// Archiving a thread clears what the user queued, not findings: they
+    /// are there, paused, when it comes back. One the user had sent on its
+    /// way waits again.
+    #[test]
+    fn archiving_a_thread_keeps_waiting_findings() {
+        let unarchive = Command::UnarchiveThread { thread_id: PARENT };
+        for archive in [
+            Command::ArchiveThread { thread_id: PARENT },
+            Command::ArchiveProject {
+                project_id: ProjectId::new(1),
+            },
+        ] {
+            let mut waiting = reviewed()
+                .then(&start_review(PARENT))
+                .then(&send(PARENT, "hi"))
+                .then(&send(PARENT, "then this"));
+            waiting.finds(FIRST, "first");
+            waiting.finds(SECOND, "second");
+            let steered = waiting.clone().then(&send_now(2));
+            for (mut log, kept) in [
+                (waiting, ["first", "second"]),
+                (steered, ["second", "first"]),
+            ] {
+                log.run(&archive);
+                assert_eq!(log.queue(), kept);
+                // Its turn ends hidden and sends nothing, so nothing can be
+                // put on its way meanwhile.
+                let message_id = log.thread(PARENT).queue[0].id;
+                assert_eq!(
+                    log.decide(&send_now(message_id)),
+                    Err(DecideError::Archiving(PARENT))
+                );
+                log.end(PARENT, TurnOutcome::Completed);
+                log.run(&unarchive);
+                let parent = log.thread(PARENT);
+                assert_eq!((parent.queue_paused, parent.turns), (true, 1));
+                assert_eq!(log.queue(), kept);
+                assert!(parent.queue.iter().all(|m| m.origin != MessageOrigin::User));
+            }
+        }
+    }
+
+    /// Archiving either leaves the other alone, and an archived review
+    /// still reports.
+    #[test]
+    fn an_archived_review_still_reports() {
+        let mut log = reviewed().then(&Command::ArchiveThread { thread_id: FIRST });
+        assert_eq!(log.thread(PARENT).archived_at, None);
+        log.finds(FIRST, FINDINGS);
+        assert_eq!(log.asked(), Some(FINDINGS));
+
+        let parent = reviewed().then(&Command::ArchiveThread { thread_id: PARENT });
+        assert_eq!(parent.thread(FIRST).archived_at, None);
+        assert!(parent.thread(FIRST).turn.is_some());
+    }
+
+    /// Findings keep the title the review had when it reported.
+    #[test]
+    fn findings_name_the_review_as_it_was_called() {
+        let rename = |title: &str| Command::RenameThread {
+            thread_id: FIRST,
+            title: title.into(),
+        };
+        let mut log = reviewed().then(&rename("Second look"));
+        log.finds(FIRST, FINDINGS);
+        log.run(&rename("x"));
+        assert_eq!(
+            log.thread(PARENT).turn.as_ref().unwrap().origin,
+            MessageOrigin::Review {
+                thread_id: FIRST,
+                title: "Second look".into(),
+            }
+        );
     }
 }

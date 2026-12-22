@@ -91,6 +91,8 @@ pub enum DecideError {
     ReviewOfReview(ThreadId),
     #[error("{0} is a review; git runs in the thread it reviews")]
     ReviewThread(ThreadId),
+    #[error("queued message {message_id} is not the user's; it can be sent or removed, not edited")]
+    FindingsNotEditable { message_id: u64 },
 }
 
 /// What a command commits: its events, and the effects to run once they
@@ -492,6 +494,11 @@ fn decide_command(
             text,
         } => {
             let message = waiting_message(state, *thread_id, *message_id)?;
+            if message.origin != MessageOrigin::User {
+                return Err(DecideError::FindingsNotEditable {
+                    message_id: *message_id,
+                });
+            }
             if text.trim().is_empty() {
                 return Err(DecideError::EmptyMessage);
             }
@@ -859,7 +866,12 @@ fn decide_command(
                 usage: *usage,
                 ended_at: ctx.now,
             });
-            Ok(end_turn(state, thread, events, &outcome, ctx))
+            let mut decision = end_turn(state, thread, events, &outcome, ctx);
+            // A review's findings go in the commit that ends its turn, so
+            // they are neither lost nor sent twice.
+            let reported = review::report(state, thread, &outcome, reply.as_deref(), ctx);
+            decision.extend(reported);
+            Ok(decision)
         }
         Command::NoteSnapshotMissed { .. } => Ok(Decision::default()),
         Command::EndInterruptedTurn { thread_id } => {
@@ -894,6 +906,12 @@ fn decide_command(
     }
 }
 
+/// Whether `thread` is doing what a message waits for: a turn runs, its
+/// worktree is still being made, its issue still being read, or git runs.
+pub(crate) fn busy(thread: &Thread) -> bool {
+    thread.turn.is_some() || preparing(thread) || thread.reading_issue || git_running(thread)
+}
+
 /// Send `text`, from `origin`, to the thread: start its next turn with it,
 /// or, while a turn runs, queue it.
 fn send_message(
@@ -912,27 +930,35 @@ fn send_message(
     if thread.turn.is_some() && hidden(state, thread) {
         return Err(DecideError::Archiving(thread_id));
     }
-    if matches!(
+    if worktree_failed(thread) {
+        return Err(DecideError::WorktreeFailed(thread_id));
+    }
+    if busy(thread) {
+        return Ok(vec![message_queued(thread, text, origin)].into());
+    }
+    Ok(start_turn(state, thread, text, origin, ctx))
+}
+
+/// `text`, from `origin`, joins the end of `thread`'s queue.
+pub(crate) fn message_queued(thread: &Thread, text: &str, origin: &MessageOrigin) -> Event {
+    Event::MessageQueued {
+        thread_id: thread.id,
+        message_id: thread.queued + 1,
+        text: text.to_owned(),
+        origin: origin.clone(),
+    }
+}
+
+/// Whether `thread`'s worktree could not be made, so it has nowhere to
+/// run.
+pub(crate) fn worktree_failed(thread: &Thread) -> bool {
+    matches!(
         thread.worktree,
         Some(Worktree {
             state: WorktreeState::Failed { .. },
             ..
         })
-    ) {
-        return Err(DecideError::WorktreeFailed(thread_id));
-    }
-    // A turn running, a worktree still being made, its issue still being
-    // read or git running: it waits its turn.
-    if thread.turn.is_some() || preparing(thread) || thread.reading_issue || git_running(thread) {
-        return Ok(vec![Event::MessageQueued {
-            thread_id,
-            message_id: thread.queued + 1,
-            text: text.to_owned(),
-            origin: origin.clone(),
-        }]
-        .into());
-    }
-    Ok(start_turn(state, thread, text, origin, ctx))
+    )
 }
 
 /// Send queued message `message_id` now: at once if no turn runs; else
@@ -973,6 +999,11 @@ fn send_queued_now(
             ctx,
         ));
     };
+    // Its turn ends hidden, which sends nothing: findings that waited
+    // when it was archived wait on.
+    if hidden(state, thread) {
+        return Err(DecideError::Archiving(thread_id));
+    }
     let mut events = vec![Event::QueuedMessageSteered {
         thread_id,
         message_id,
@@ -1013,8 +1044,8 @@ fn end_turn(
         .find(|message| message.sending)
         .or_else(|| thread.queue.first().filter(|_| !paused));
     let mut decision = Decision::from(ended);
-    // An archived thread is fully archived now: nothing more is sent (its
-    // queue was cleared when it was hidden).
+    // An archived thread is fully archived now: nothing more is sent (the
+    // user's messages were cleared when it was hidden, and findings wait).
     if hidden(state, thread) {
         return decision;
     }
@@ -1102,19 +1133,11 @@ pub fn git_folder(state: &State, thread_id: ThreadId) -> Result<WorkingFolder, D
     if hidden(state, thread) {
         return Err(DecideError::Archived(thread_id));
     }
-    match &thread.worktree {
-        Some(Worktree {
-            state:
-                WorktreeState::Creating
-                | WorktreeState::Copying { .. }
-                | WorktreeState::SettingUp { .. },
-            ..
-        }) => return Err(DecideError::WorktreeNotReady(thread_id)),
-        Some(Worktree {
-            state: WorktreeState::Failed { .. },
-            ..
-        }) => return Err(DecideError::WorktreeFailed(thread_id)),
-        _ => {}
+    if preparing(thread) {
+        return Err(DecideError::WorktreeNotReady(thread_id));
+    }
+    if worktree_failed(thread) {
+        return Err(DecideError::WorktreeFailed(thread_id));
     }
     let folder = working_folder(state, thread);
     if folder == WorkingFolder::Home {
@@ -1450,8 +1473,11 @@ pub(crate) fn start_turn(
     start_turn_in(thread, text, origin, working_folder(state, thread), ctx)
 }
 
-/// [`start_turn`] in `folder`. The thread's first turn carries its seed
-/// (the issue it started from) before `text` (ADR 0022).
+/// [`start_turn`] in `folder`. The first message from the user carries the
+/// thread's seed (the issue it started from) before `text` (ADR 0022);
+/// a review's findings that come sooner leave it. The event keeps the
+/// message as it is, and the provider is told whose it is
+/// ([`MessageOrigin::for_provider`]).
 fn start_turn_in(
     thread: &Thread,
     text: &str,
@@ -1462,7 +1488,8 @@ fn start_turn_in(
     let thread_id = thread.id;
     let turn = thread.turns + 1;
     let seeded;
-    let text = match thread.seed.as_deref().filter(|_| thread.turns == 0) {
+    let seed = thread.seed.as_deref();
+    let text = match seed.filter(|_| *origin == MessageOrigin::User) {
         Some(seed) => {
             seeded = format!("{seed}\n\n{text}");
             seeded.as_str()
@@ -1480,7 +1507,7 @@ fn start_turn_in(
         effects: vec![Effect::RunTurn {
             thread_id,
             turn,
-            text: text.to_owned(),
+            text: origin.for_provider(text),
             folder,
             resume: thread.provider_session.clone(),
             auto_resume: thread.auto_resume,
@@ -1702,7 +1729,7 @@ fn remove_worktree(state: &State, thread: &Thread) -> Option<Effect> {
 }
 
 /// Whether `thread` is hidden: archived, or in an archived project.
-fn hidden(state: &State, thread: &Thread) -> bool {
+pub(crate) fn hidden(state: &State, thread: &Thread) -> bool {
     thread.archived_at.is_some()
         || thread
             .project_id
@@ -1711,8 +1738,9 @@ fn hidden(state: &State, thread: &Thread) -> bool {
 }
 
 /// What hiding `thread` (archiving it or its project) commits before it
-/// is hidden: its queue cleared and, if its turn waits for approvals
-/// nobody will see, those cancelled (claude told no) and the turn stopped.
+/// is hidden: its queue cleared of what the user queued and, if its turn
+/// waits for approvals nobody will see, those cancelled (claude told no)
+/// and the turn stopped.
 /// A running turn otherwise goes on; the thread is fully archived when
 /// it ends.
 fn hide(thread: &Thread) -> Decision {
@@ -1740,11 +1768,28 @@ fn hide(thread: &Thread) -> Decision {
     decision
 }
 
-/// Every message in `thread`'s queue taken out unsent, one on its way
-/// too (archiving).
+/// Every message the user queued in `thread` taken out unsent, one on its
+/// way too (archiving). A review's findings stay, to be there when the
+/// thread comes back: the review reports only once. One on its way waits
+/// again, at the end, as its turn's end will not send it.
 fn clear_queue(thread: &Thread) -> Vec<Event> {
     let thread_id = thread.id;
     let mut events = Vec::new();
+    if thread.queue.iter().any(QueuedMessage::is_findings) {
+        for message in &thread.queue {
+            if message.is_findings() && !message.sending {
+                continue;
+            }
+            events.push(Event::QueuedMessageRemoved {
+                thread_id,
+                message_id: message.id,
+            });
+            if message.is_findings() {
+                events.push(message_queued(thread, &message.text, &message.origin));
+            }
+        }
+        return events;
+    }
     if thread.queue.iter().any(|message| !message.sending) {
         events.push(Event::QueueCleared { thread_id });
     }

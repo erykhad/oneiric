@@ -80,7 +80,9 @@ pub enum Event {
     },
     /// The thread's own permission mode is now `mode`: the user accepted
     /// a plan in it, or chose to always allow edits. Its provider is
-    /// switched with the answer, and every later start sets it again.
+    /// switched with the answer, and every later start sets it again. Or
+    /// it is a review, committed with its [`Event::ThreadCreated`]: its
+    /// parent's own mode as the review starts.
     PermissionModeSet {
         thread_id: ThreadId,
         mode: PermissionMode,
@@ -141,6 +143,8 @@ pub enum Event {
     },
     /// The user sent `text` while a turn ran: it waits in the thread's
     /// queue as message number `message_id`, and a paused queue resumes.
+    /// Or a review reported while its parent could not take the findings
+    /// (`origin` says so): they wait the same way, and resume nothing.
     MessageQueued {
         thread_id: ThreadId,
         message_id: u64,
@@ -225,8 +229,8 @@ pub enum Event {
     WorktreeSetupSkipped {
         thread_id: ThreadId,
     },
-    /// The issue the thread started from was read as `text`: it goes before what the user sends first, in the
-    /// thread's first turn (ADR 0022).
+    /// The issue the thread started from was read as `text`: it goes
+    /// before what the user sends first, in the same turn (ADR 0022).
     FirstMessageSeeded {
         thread_id: ThreadId,
         text: String,
@@ -281,7 +285,8 @@ pub enum Event {
         failure: Option<String>,
     },
     /// The turn ended, with the provider's final reply and what it used
-    /// when it said.
+    /// when it said. The first of a review's to complete with a reply is
+    /// its report, which goes to its parent in the same commit.
     TurnEnded {
         thread_id: ThreadId,
         turn: u64,
