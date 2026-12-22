@@ -51,22 +51,31 @@
 //!   Zed's History tab lists them (`commits`); after them, a button that lets the pane fill
 //!   the window and a "More" menu. Or the subagents (`subagents`): the
 //!   selected thread's subagents and background commands, a subagent
-//!   opening to its conversation.
+//!   opening to its conversation. Or the pull requests (`pull_requests`):
+//!   the selected thread's by state, one opening to its overview as on
+//!   GitHub, with a comment box and the merge button at its foot.
 //! - Status bar: while the sidebar is collapsed, the button that brings it
 //!   back; the problem the notice names, in its tone; and at its end a
-//!   button per panel, the subagents' (with how many run) then the
-//!   review's, each showing its panel or hiding the pane while it shows
-//!   it.
+//!   button per panel, the subagents' (with how many run), the pull
+//!   requests', then the review's, each showing its panel or hiding the
+//!   pane while it shows it.
 
 mod cards;
 mod changes;
 mod commits;
 mod conversation;
 mod git;
+mod pull_requests;
 pub mod settings;
+mod start_from;
 use crate::view_model::auto_resume::{
     self, AUTO_RESUME_HEADING, AUTO_RESUME_LABEL, AutoResumeChoice, AutoResumeOption,
 };
+use crate::view_model::pull_request_panel::editing::OptionsRequest;
+use crate::view_model::pull_request_panel::{
+    Followed, OverviewItem, PullRequestKey, PullRequestRequest, PullRequestTab,
+};
+mod setup;
 mod subagents;
 use gpui::{
     Action, Anchor, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
@@ -89,6 +98,7 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{
     Icon, IconName, Sizable as _, VirtualListScrollHandle, WindowExt as _, v_virtual_list,
 };
+use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::transcript::{
     TranscriptChange, WireEntry, WireEntryAt, WireStreaming, WireTask, WireTurn,
 };
@@ -110,12 +120,13 @@ use crate::theme::{
     StyledTypography as _, TextSize,
 };
 use crate::view_model::cards::{PendingAsk, plan_answer};
+use crate::view_model::start_from::{NoStartPoints, StartList, StartPoints};
 use crate::view_model::transcript::Row as TranscriptRow;
 use crate::view_model::{
-    Center, CommandOutcome, ConnectionStatus, DELETE_THREAD_LABEL, DeletePrompt, EDIT_MENU,
-    FullScreenToggle, Group, MESSAGE_PLACEHOLDER, MenuBar, NEW_THREAD_LABEL, QueueList, Restore,
-    RightPanel, RightTab, RowMenu, SidebarBody, SidebarEntry, SubmissionId, Target, WorkspaceModel,
-    composer_ready,
+    AgentKind, Center, CommandOutcome, ConnectionStatus, DELETE_THREAD_LABEL, DeletePrompt,
+    EDIT_MENU, FullScreenToggle, Group, MESSAGE_PLACEHOLDER, MenuBar, NEW_THREAD_LABEL, QueueList,
+    Restore, RightPanel, RightTab, RowMenu, SidebarBody, SidebarEntry, SubmissionId,
+    TITLE_PLACEHOLDER, Target, WorkspaceModel, composer_ready,
 };
 
 /// What the workspace asks of its owner. Views never talk to the daemon:
@@ -157,6 +168,25 @@ pub enum WorkspaceEvent {
     /// for the commit message editor. It arrives through
     /// [`WorkspaceView::commit_draft`].
     DraftCommitMessage { thread_id: ThreadId },
+    /// Read the pull requests again now: every thread's, and the Pull
+    /// requests panel's own.
+    RefreshPullRequests,
+    /// Comment on, edit, review, merge or close a pull request of a
+    /// thread's; what
+    /// became of it arrives through [`WorkspaceView::pull_request_acted`].
+    ActOnPullRequest(PullRequestRequest),
+    /// Read what a detail of a pull request can be set to; it arrives
+    /// through [`WorkspaceView::pull_request_options`].
+    ReadPullRequestOptions(OptionsRequest),
+    /// Ask the daemon what a draft in `project_id` can start from (ADR
+    /// 0022). What it finds arrives through
+    /// [`WorkspaceView::start_points`] under `search`.
+    FindStartPoints {
+        search: u64,
+        project_id: ProjectId,
+        kind: oneiric_protocol::start::WireStartKind,
+        query: String,
+    },
 }
 
 actions!(
@@ -371,7 +401,6 @@ const DELETE_DIALOG_WIDTH: Pixels = px(420.);
 const ARCHIVED_LABEL: &str = "Archived";
 /// The account menu's item that opens the settings window.
 const SETTINGS_ITEM: &str = "Settings…";
-const COMPOSER_PLACEHOLDER: &str = "New thread title";
 const SEND_MESSAGE_LABEL: &str = "Send message";
 /// The button that takes the send button's place while the thread runs.
 const STOP_TURN_LABEL: &str = "Stop";
@@ -492,6 +521,12 @@ pub struct WorkspaceView {
     message_placeholder: &'static str,
     /// The field in the row being renamed; one rename at a time.
     rename: Entity<InputState>,
+    /// The draft's issue or base branch list, while one is open.
+    start_list: Option<start_from::OpenStartList>,
+    /// The search waiting for typing to pause; replaced on every change.
+    _start_search_timer: Task<()>,
+    /// The placeholder the draft's composer was last given.
+    draft_placeholder: SharedString,
     /// Focused when a sidebar row is clicked, so F2 reaches the workspace.
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -523,6 +558,20 @@ pub struct WorkspaceView {
     subagent_rows: Vec<TranscriptRow>,
     /// The subagent those rows are of.
     subagent_shown: Option<(ThreadId, String)>,
+    /// The open pull request's overview, a list whose blocks differ in
+    /// height; its blocks as last drawn; and which pull request they are,
+    /// in which of its tabs.
+    pull_request_list: ListState,
+    pull_request_rows: Vec<OverviewItem>,
+    pull_request_shown: Option<(u64, PullRequestTab)>,
+    /// What the blocks were last laid out of: the panel's revision, and the
+    /// time.
+    pull_request_drawn: Option<(u64, u64)>,
+    /// The comment box under it.
+    pull_request_comment: pull_requests::CommentBox,
+    /// The field for what is written in place, and the open detail's list.
+    pull_request_editor: pull_requests::InlineEditor,
+    pull_request_picker: Option<Entity<CommandState>>,
 }
 
 /// The title bar's open menu ([`MenuBar::open`]): the popup that shows its
@@ -549,7 +598,7 @@ impl WorkspaceView {
         let now = unix_now_ms();
         model.set_now(now);
         model.set_utc_offset(utc_offset_ms(now));
-        let composer = cx.new(|cx| InputState::new(window, cx).placeholder(COMPOSER_PLACEHOLDER));
+        let composer = cx.new(|cx| InputState::new(window, cx).placeholder(TITLE_PLACEHOLDER));
         let message = cx.new(|cx| InputState::new(window, cx).placeholder(MESSAGE_PLACEHOLDER));
         let rename = cx.new(|cx| InputState::new(window, cx));
         let subscriptions = vec![
@@ -593,6 +642,9 @@ impl WorkspaceView {
             mode_menu: None,
             message_placeholder: MESSAGE_PLACEHOLDER,
             rename,
+            start_list: None,
+            _start_search_timer: Task::ready(()),
+            draft_placeholder: TITLE_PLACEHOLDER.into(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
             sidebar_scroll: VirtualListScrollHandle::new(),
@@ -624,6 +676,26 @@ impl WorkspaceView {
             },
             subagent_rows: Vec::new(),
             subagent_shown: None,
+            pull_request_list: {
+                let list = ListState::new(0, ListAlignment::Top, px(400.));
+                let view = cx.entity().downgrade();
+                list.set_scroll_handler(move |event, _window, cx| {
+                    let (view, end) = (view.clone(), event.visible_range.end);
+                    // The list is still scrolling while it tells.
+                    cx.defer(move |cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.close_scrolled_detail_picker(end, cx);
+                        });
+                    });
+                });
+                list
+            },
+            pull_request_rows: Vec::new(),
+            pull_request_shown: None,
+            pull_request_drawn: None,
+            pull_request_comment: pull_requests::CommentBox::new(window, cx),
+            pull_request_editor: pull_requests::InlineEditor::new(window, cx),
+            pull_request_picker: None,
             _ticks: cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(AGE_TICK).await;
@@ -719,6 +791,89 @@ impl WorkspaceView {
     /// followed yet; see [`WorkspaceModel::follow_subagent`].
     pub fn follow_subagent(&mut self) -> Option<Option<(ThreadId, String)>> {
         self.model.follow_subagent()
+    }
+
+    /// Follow the Pull requests panel's thread and open pull request, if
+    /// that changed; see [`WorkspaceModel::follow_pull_requests`].
+    pub fn follow_pull_requests(&mut self) -> Option<Followed> {
+        self.model.follow_pull_requests()
+    }
+
+    /// A thread's pull requests came, for the Pull requests panel.
+    pub fn pull_requests(
+        &mut self,
+        thread_id: ThreadId,
+        list: oneiric_protocol::pull_requests::WirePullRequestList,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .pull_request_panel_mut()
+            .set_list(thread_id, list);
+        cx.notify();
+    }
+
+    /// One pull request of a thread came, for the Pull requests panel.
+    pub fn pull_request(
+        &mut self,
+        thread_id: ThreadId,
+        number: u64,
+        view: oneiric_protocol::pull_requests::WirePullRequestView,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .pull_request_panel_mut()
+            .set_view(thread_id, number, view);
+        cx.notify();
+    }
+
+    /// What the open pull request changes came, for its Changes tab.
+    pub fn pull_request_changes(
+        &mut self,
+        thread_id: ThreadId,
+        number: u64,
+        changes: oneiric_protocol::pull_requests::WirePullRequestChanges,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .pull_request_panel_mut()
+            .set_changes(thread_id, number, changes);
+        cx.notify();
+    }
+
+    /// What became of request `id` ([`WorkspaceEvent::ActOnPullRequest`]),
+    /// on pull request `key`.
+    pub fn pull_request_acted(
+        &mut self,
+        key: PullRequestKey,
+        id: u64,
+        outcome: CommandOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.pull_request_panel_mut().acted(key, id, outcome);
+        cx.notify();
+    }
+
+    /// What request `id` ([`WorkspaceEvent::ReadPullRequestOptions`]) can
+    /// be set to, or why that is not known.
+    pub fn pull_request_options(
+        &mut self,
+        id: u64,
+        options: Result<oneiric_protocol::pull_requests::WireDetailOptions, CommandOutcome>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // An answer for a list closed since says nothing of the one open.
+        let open = self.model.pull_request_panel_mut().set_options(id, options);
+        if let Some(picker) = self.pull_request_picker.as_ref().filter(|_| open) {
+            picker.update(cx, |picker, cx| picker.set_loading(false, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// What the open pull request's comment box holds, for tests and
+    /// automation.
+    pub fn pull_request_comment_text(&self, cx: &App) -> String {
+        self.pull_request_comment.text(cx)
     }
 
     /// The followed thread's tasks came.
@@ -874,6 +1029,50 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// GitHub as the daemon last read it: each thread's pull request, for
+    /// the sidebar.
+    pub fn set_github(
+        &mut self,
+        github: &oneiric_protocol::github::WireGithub,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.set_github(github);
+        cx.notify();
+    }
+
+    /// What the daemon found for the draft's pickers' search `search`, or
+    /// why it found nothing.
+    pub fn start_points(
+        &mut self,
+        search: u64,
+        found: Result<StartPoints, NoStartPoints>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.start_points(search, found);
+        cx.notify();
+    }
+
+    /// The providers as the daemon last checked them, for the composer's
+    /// model picker.
+    pub fn set_providers(&mut self, providers: &[WireProviderStatus], cx: &mut Context<Self>) {
+        self.model.set_providers(providers);
+        cx.notify();
+    }
+
+    /// What a thread with no model of its own runs: the daemon's
+    /// `providers.claude.model`, as it last sent it.
+    pub fn set_model_setting(&mut self, model: Option<String>, cx: &mut Context<Self>) {
+        self.model.set_model_setting(model);
+        cx.notify();
+    }
+
+    /// Choose the model named `value` for the draft or the selected
+    /// thread.
+    fn choose_model(&mut self, value: &str, cx: &mut Context<Self>) {
+        let submitted = self.model.choose_model(value);
+        self.emit_submitted(submitted, cx);
+    }
+
     /// The plan usage the daemon sent, for the status bar's meter.
     pub fn set_usage(&mut self, usage: WireUsage, cx: &mut Context<Self>) {
         self.model.set_usage(Some(usage));
@@ -1010,6 +1209,13 @@ impl WorkspaceView {
     /// daemon's `providers.claude.autoResume`, as it last sent it.
     pub fn set_auto_resume_setting(&mut self, on: Option<bool>, cx: &mut Context<Self>) {
         self.model.set_auto_resume_setting(on);
+        cx.notify();
+    }
+
+    /// Whether the git button asks before committing on the default
+    /// branch: the daemon's `git.confirmDefaultBranchCommit`.
+    pub fn set_commit_guard_setting(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.model.set_commit_guard_setting(on);
         cx.notify();
     }
 
@@ -1509,6 +1715,24 @@ impl WorkspaceView {
         }))
     }
 
+    /// The status bar's button that shows the Pull requests panel (or
+    /// hides the pane while it shows it).
+    fn pull_requests_toggle(&self, cx: &mut Context<Self>) -> IconButton {
+        IconButton::new(
+            Tag::new(
+                selector::PULL_REQUESTS_TOGGLE,
+                Role::Button,
+                crate::view_model::pull_request_panel::PULL_REQUESTS_LABEL,
+            ),
+            Icon::empty().path(pull_requests::PULL_REQUEST_ICON),
+        )
+        .toggle_state(self.model.shows_panel(RightPanel::PullRequests))
+        .on_click(cx.listener(|this, _, _window, cx| {
+            this.model.toggle_panel(RightPanel::PullRequests);
+            cx.notify();
+        }))
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Pane {
         let add_project = |id: &'static str, cx: &mut Context<Self>| {
             IconButton::new(
@@ -1669,6 +1893,16 @@ impl WorkspaceView {
                                 .flex_col()
                                 .gap_2()
                                 .children(self.render_approvals(cx))
+                                // The issue the thread started from goes
+                                // with its first message (ADR 0022).
+                                .children(self.model.seed_note().map(|note| {
+                                    div()
+                                        .px_1()
+                                        .truncate()
+                                        .typography(TextSize::Meta, cx)
+                                        .text_color(cx.colors().color(Color::Muted))
+                                        .child(note)
+                                }))
                                 .child(self.render_composer(ComposerKind::Message, window, cx)),
                         ),
                 ),
@@ -1709,14 +1943,16 @@ impl WorkspaceView {
     /// and where the thread will be, then the composer, together a little
     /// above the middle of the pane.
     fn render_draft(
-        &self,
+        &mut self,
         project: String,
         root: Option<String>,
         worktree: Option<bool>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let work_in = worktree.map(|worktree| self.render_work_in(worktree, cx));
+        self.ask_for_repository(cx);
+        // Offered only where git has a repository to offer them from.
+        let worktree = worktree.filter(|_| self.model.draft_has_repository());
         let colors = cx.colors();
         let place = div()
             .flex()
@@ -1763,59 +1999,11 @@ impl WorkspaceView {
                                 .gap_2p5()
                                 .mb(DRAFT_HEADING_GAP)
                                 .child(div().typography(TextSize::Title, cx).child(DRAFT_HEADING))
-                                .child(place)
-                                .children(work_in),
+                                .child(place),
                         )
-                        .child(self.render_composer(ComposerKind::Draft, window, cx)),
+                        .child(self.render_composer(ComposerKind::Draft { worktree }, window, cx)),
                 ),
             )
-    }
-
-    /// Where a draft's thread works (board 1's "Work in"): the project's
-    /// own checkout, or a git worktree of its own; `worktree` is the
-    /// choice now.
-    fn render_work_in(&self, worktree: bool, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.colors();
-        let option = |selector: &'static str, label: &'static str, value: bool| {
-            let selected = worktree == value;
-            div()
-                .id(selector)
-                .h(ControlSize::Small.height())
-                .px_2p5()
-                .flex()
-                .items_center()
-                .rounded(Radius::Control.px())
-                .typography(TextSize::Meta, cx)
-                .text_color(if selected {
-                    colors.text
-                } else {
-                    colors.text_muted
-                })
-                .when(selected, |item| item.bg(colors.element_filled))
-                .when(!selected, |item| {
-                    item.cursor_pointer()
-                        .hover(|style| style.bg(colors.element_selected).text_color(colors.text))
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.model.set_draft_worktree(value);
-                            cx.notify();
-                        }))
-                })
-                .child(label)
-                .tagged(Tag::new(selector, Role::RadioButton, label))
-        };
-        div()
-            .flex()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded(Radius::Block.px())
-            .bg(colors.window_background)
-            .child(option(
-                selector::DRAFT_LOCAL_CHECKOUT,
-                "Local checkout",
-                false,
-            ))
-            .child(option(selector::DRAFT_OWN_WORKTREE, "Own worktree", true))
-            .into_any_element()
     }
 
     /// The right pane: its tabs, Changes and History. Changes shows the
@@ -1823,8 +2011,10 @@ impl WorkspaceView {
     /// (`commits`); with no thread selected they say they have
     /// nothing yet, as Zed's empty panels do.
     fn render_right(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Pane {
-        if self.model.right_panel() == RightPanel::Subagents {
-            return self.render_subagents(cx);
+        match self.model.right_panel() {
+            RightPanel::Subagents => return self.render_subagents(cx),
+            RightPanel::PullRequests => return self.render_pull_requests(window, cx),
+            RightPanel::Review => {}
         }
         let open = self.model.right_tab();
         let changed = self
@@ -1845,6 +2035,21 @@ impl WorkspaceView {
                     RightTab::History => tabs,
                 }
             });
+        let (full_screen, more) = self.panel_buttons(cx);
+        let body = match open {
+            _ if self.model.selected_thread().is_none() => {
+                EmptyState::new(open.placeholder()).into_any_element()
+            }
+            RightTab::Changes => self.render_changes(window, cx),
+            RightTab::History => self.render_commits(cx),
+        };
+        Pane::new().body(tabs.end(full_screen).end(more)).body(body)
+    }
+
+    /// What every panel of the right pane ends its header with: the button
+    /// that lets the pane fill the window (or gives the rest back) and the
+    /// "More" menu.
+    fn panel_buttons(&self, cx: &mut Context<Self>) -> (IconButton, AnyElement) {
         let full_screen = self.model.full_screen_toggle();
         let full_screen_icon = match full_screen {
             FullScreenToggle::Enter => MAXIMIZE_ICON,
@@ -1872,14 +2077,7 @@ impl WorkspaceView {
                 }),
             )
         });
-        let body = match open {
-            _ if self.model.selected_thread().is_none() => {
-                EmptyState::new(open.placeholder()).into_any_element()
-            }
-            RightTab::Changes => self.render_changes(window, cx),
-            RightTab::History => self.render_commits(cx),
-        };
-        Pane::new().body(tabs.end(toggle).end(more)).body(body)
+        (toggle, more.into_any_element())
     }
 
     fn toggle_right_panel_full_screen(&mut self, cx: &mut Context<Self>) {
@@ -1929,6 +2127,7 @@ impl WorkspaceView {
             None => bar,
         };
         bar.end(self.subagents_toggle(cx))
+            .end(self.pull_requests_toggle(cx))
             .end(self.right_panel_toggle(cx))
     }
 
@@ -2036,23 +2235,38 @@ impl WorkspaceView {
     }
 
     /// The composer: a raised box with the field over a toolbar that sends
-    /// it, its edge in the accent while it has focus; under it, which key
-    /// sends.
+    /// it, its edge in the accent while it has focus; in the toolbar, the
+    /// issue a project's draft starts from and the model. Under it, where
+    /// a project's draft works and from which branch; for the rest, which
+    /// key sends.
     fn render_composer(
         &self,
         kind: ComposerKind,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        // A new worktree's setup, over the composer, while it lists steps.
+        let setup = match kind {
+            ComposerKind::Message => self.model.setup_steps(),
+            ComposerKind::Draft { .. } => None,
+        }
+        .map(|steps| setup::setup_steps(steps, cx));
+        let model = self.render_model_picker(cx);
+        // What a draft with a git repository starts from, and where.
+        let (issue, place) = match kind {
+            ComposerKind::Draft {
+                worktree: Some(worktree),
+            } => (
+                Some(self.render_start_list(StartList::Issues, cx)),
+                Some(self.render_draft_place(worktree, cx)),
+            ),
+            ComposerKind::Draft { worktree: None } | ComposerKind::Message => (None, None),
+        };
         let colors = cx.colors();
         let (input, input_tag, send_tag) = match kind {
-            ComposerKind::Draft => (
+            ComposerKind::Draft { .. } => (
                 &self.composer,
-                Tag::new(
-                    selector::COMPOSER_INPUT,
-                    Role::TextInput,
-                    COMPOSER_PLACEHOLDER,
-                ),
+                Tag::new(selector::COMPOSER_INPUT, Role::TextInput, TITLE_PLACEHOLDER),
                 Tag::new(selector::NEW_THREAD_BUTTON, Role::Button, NEW_THREAD_LABEL),
             ),
             ComposerKind::Message => (
@@ -2070,7 +2284,10 @@ impl WorkspaceView {
             ),
         };
         let composer = input.read(cx);
-        let ready = composer_ready(&composer.value());
+        let ready = match kind {
+            ComposerKind::Draft { .. } => self.model.draft_ready(&composer.value()),
+            ComposerKind::Message => composer_ready(&composer.value()),
+        };
         let focused = composer.focus_handle(cx).is_focused(window);
         // While the thread runs a turn, Stop takes Send's place (Enter
         // still sends what is typed).
@@ -2087,7 +2304,7 @@ impl WorkspaceView {
             SendButton::new(send_tag, Icon::empty().path(SEND_ICON))
                 .ready(ready)
                 .on_click(cx.listener(move |this, _, window, cx| match kind {
-                    ComposerKind::Draft => this.submit(window, cx),
+                    ComposerKind::Draft { .. } => this.submit(window, cx),
                     ComposerKind::Message => this.submit_message(window, cx),
                 }))
                 .into_any_element()
@@ -2147,7 +2364,10 @@ impl WorkspaceView {
             .px(COMPOSER_TOOLBAR_X)
             .flex()
             .items_center()
+            .gap_0p5()
+            .children(issue)
             .children(mode)
+            .children(model)
             .child(div().flex_1())
             .child(send);
         let hint = div()
@@ -2176,11 +2396,6 @@ impl WorkspaceView {
                             .id(selector::WORKTREE_HINT)
                             .min_w_0()
                             .truncate()
-                            .when(hint.failed, |label| {
-                                label.text_color(
-                                    colors.color(Color::Tone(crate::view_model::Tone::Error)),
-                                )
-                            })
                             .child(hint.text.clone())
                             .tooltip(move |window, cx| {
                                 Tooltip::new(tooltip.clone()).build(window, cx)
@@ -2190,11 +2405,14 @@ impl WorkspaceView {
             );
         let queue = match kind {
             ComposerKind::Message => self.model.selected_queue(),
-            ComposerKind::Draft => None,
+            ComposerKind::Draft { .. } => None,
         };
         div()
             .flex()
             .flex_col()
+            .when_some(setup, |composer, steps| {
+                composer.child(div().pb_2().child(steps))
+            })
             .child(
                 div()
                     .rounded(Radius::Surface.px())
@@ -2212,7 +2430,48 @@ impl WorkspaceView {
                     .child(field)
                     .child(toolbar),
             )
-            .child(hint)
+            .child(place.unwrap_or_else(|| hint.into_any_element()))
+    }
+
+    /// The model the thread runs, on a button that opens the models to
+    /// choose from; nothing while none are known.
+    fn render_model_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let choice = self.model.model_choice()?;
+        let view = cx.entity().downgrade();
+        let trigger = MenuTrigger::new(
+            Tag::new(
+                selector::MODEL_PICKER,
+                Role::Button,
+                format!("Model: {}", choice.label),
+            ),
+            TriggerFace::Picker,
+        )
+        .text(choice.label)
+        .leading(AgentMark::new(AgentKind::ClaudeCode));
+        Some(
+            trigger
+                .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                    choice.options.iter().fold(
+                        menu.check_side(gpui_component::Side::Right),
+                        |menu, option| {
+                            let view = view.clone();
+                            let value = option.value.clone();
+                            menu.item(
+                                described_item(
+                                    option.label.clone(),
+                                    option.description.clone().map(Into::into),
+                                )
+                                .checked(option.checked)
+                                .on_click(move |_, _, cx| {
+                                    let _ =
+                                        view.update(cx, |this, cx| this.choose_model(&value, cx));
+                                }),
+                            )
+                        },
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     /// The selected thread's queue, at the top of its composer's box, as
@@ -2344,7 +2603,12 @@ impl WorkspaceView {
 /// title, or the selected thread's, whose text is a message to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ComposerKind {
-    Draft,
+    Draft {
+        /// Whether the thread is to work in a new worktree; `None` with
+        /// no git repository (in no project, say), which has neither that
+        /// nor issues to offer.
+        worktree: Option<bool>,
+    },
     Message,
 }
 
@@ -2685,27 +2949,37 @@ fn auto_resume_items(
         .min_w(px(280.));
     for option in options {
         let choose = choose.clone();
-        let (title, description, choice) = (option.title, option.description, option.choice);
-        let item = PopupMenuItem::element(move |_, cx| {
-            let colors = cx.colors();
-            div()
-                .flex()
-                .flex_col()
-                .py_0p5()
-                .child(div().typography(TextSize::Ui, cx).child(title))
-                .child(
-                    div()
-                        .typography(TextSize::Meta, cx)
-                        .text_color(colors.color(Color::Muted))
-                        .child(description.clone()),
-                )
-        })
-        .accessibility_label(title)
-        .checked(option.checked)
-        .on_click(move |_, _, cx| choose(choice, cx));
+        let choice = option.choice;
+        let item = described_item(option.title, Some(option.description.into()))
+            .checked(option.checked)
+            .on_click(move |_, _, cx| choose(choice, cx));
         menu = menu.item(item);
     }
     menu
+}
+
+/// A menu item of `title` with what it means under it, muted.
+fn described_item(
+    title: impl Into<SharedString>,
+    description: Option<SharedString>,
+) -> PopupMenuItem {
+    let title = title.into();
+    let shown = title.clone();
+    PopupMenuItem::element(move |_, cx| {
+        let colors = cx.colors();
+        div()
+            .flex()
+            .flex_col()
+            .py_0p5()
+            .child(div().typography(TextSize::Ui, cx).child(shown.clone()))
+            .children(description.clone().map(|description| {
+                div()
+                    .typography(TextSize::Meta, cx)
+                    .text_color(colors.color(Color::Muted))
+                    .child(description)
+            }))
+    })
+    .accessibility_label(title)
 }
 
 /// The auto-resume menu drawn open, for the gallery
@@ -2784,6 +3058,7 @@ fn row_menu(
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_message_placeholder(window, cx);
+        self.sync_start_pickers(window, cx);
         // The projects and the archive share the list: one does not keep
         // where the other was scrolled to.
         if self.model.archived_open() != self.sidebar_shows_archive {

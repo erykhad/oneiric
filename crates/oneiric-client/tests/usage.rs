@@ -134,6 +134,8 @@ async fn a_client_that_does_not_watch_the_usage_gets_none() {
     writer
         .send_command(
             WireCommand::CreateThread {
+                issue: None,
+                model: None,
                 title: "after".into(),
                 project_id: None,
             },

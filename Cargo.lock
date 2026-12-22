@@ -4589,6 +4589,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "oneiric-github"
+version = "0.0.0"
+dependencies = [
+ "jiff 1.1.1",
+ "oneiric-github",
+ "oneiric-process",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "oneiric-install"
 version = "0.0.0"
 dependencies = [
@@ -4656,6 +4670,7 @@ dependencies = [
  "oneiric-core",
  "oneiric-engine",
  "oneiric-git",
+ "oneiric-github",
  "oneiric-install",
  "oneiric-loopback",
  "oneiric-process",

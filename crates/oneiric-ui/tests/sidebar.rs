@@ -41,6 +41,8 @@ fn plus_on_a_project_starts_a_thread_in_it(cx: &mut TestAppContext) {
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
+            issue: None,
+            model: None,
             title: "Port the sidebar".into(),
             project_id: Some(ProjectId::new(2)),
         }]

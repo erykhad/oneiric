@@ -4,8 +4,10 @@
 //! wires the engine and the server as `oneiricd` does, with a settings
 //! file of its own in a temporary directory ([`TestDaemon::settings_file`]),
 //! and the plan usage read from a [`FakeUsage`] and Claude's setup from a
-//! [`FakeStatus`], never from the real `claude`. By default it runs no
-//! effects and drafts no commit message (as with no `claude` installed);
+//! [`FakeStatus`], never from the real `claude`, and GitHub from a
+//! [`FakeGh`] (by default one that is not installed), never the real
+//! `gh`. By default it runs no effects and drafts no commit message (as
+//! with no `claude` installed);
 //! one started with [`TestDaemon::start_on_disk_with_claude`] runs turns
 //! on a fake `claude` that plays recordings ([`FakeClaude`]) and drafts
 //! with it.
@@ -21,6 +23,8 @@ use std::time::Duration;
 
 use oneiric_core::Timestamp;
 use oneiric_engine::{Clock, EngineHandle};
+pub use oneiric_github::testing::{FakeGh, recorded};
+pub use oneiric_github::{Checks, IssueText, OpenPull, PrState, PullRequest, Review};
 use oneiric_protocol::settings::SettingOverride;
 pub use oneiric_provider_claude::testing::{
     Drafted, FakeClaude, NOT_LOGGED_IN_OUTPUT, Recorded, draft_output,
@@ -51,6 +55,10 @@ impl Clock for FixedClock {
 /// How often a test daemon reads a [`FakeUsage`] while a client watches:
 /// quickly, so a test sees a change without waiting minutes.
 pub const FAKE_USAGE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How often a test daemon reads its [`FakeGh`]'s pull requests while a
+/// client watches: quickly, so a test sees a change without asking.
+pub const FAKE_GITHUB_INTERVAL: Duration = Duration::from_millis(200);
 
 /// The test daemon's time, in milliseconds since the Unix epoch: every
 /// event and every usage read is at this instant.
@@ -176,6 +184,8 @@ pub struct TestDaemon {
     drafter: Arc<dyn CommitDrafter>,
     /// The settings for Claude its executor follows, once it has one.
     claude_config: Option<oneiric_provider_claude::ConfigFeed>,
+    /// What reads GitHub; kept across restarts.
+    github: crate::GithubServices,
 }
 
 struct Running {
@@ -207,6 +217,17 @@ impl TestDaemon {
         let store = Store::open_in_memory().expect("in-memory store");
         let usage = FakeUsage::new(PlanUsage::unavailable());
         Self::start_full(store, Vec::new(), usage, status).await
+    }
+
+    /// An in-memory daemon whose GitHub is `gh`'s, read every
+    /// [`FAKE_GITHUB_INTERVAL`] while a client watches.
+    pub async fn start_with_github(gh: FakeGh) -> Self {
+        let mut daemon = Self::start().await;
+        daemon.github = github_services(gh);
+        // Started again with the fake in place, on a fresh in-memory log.
+        let store = Store::open_in_memory().expect("in-memory store");
+        daemon.run_again(store).await;
+        daemon
     }
 
     /// An in-memory daemon where `overrides` outrank its settings file, as
@@ -263,16 +284,19 @@ impl TestDaemon {
             providers,
             drafter: Arc::new(NoClaude),
             claude_config: None,
+            github: github_services(FakeGh::not_installed()),
         };
         daemon.running = Running::serve(
             listener,
             store,
             daemon.daemon_settings(),
             daemon.claude_services(),
+            daemon.github.clone(),
             crate::DaemonExecutor::new(
                 None,
                 daemon.worktrees.path().to_owned(),
                 daemon.drafter.clone(),
+                Arc::clone(&daemon.github.gh),
             ),
         );
         daemon
@@ -332,6 +356,22 @@ impl TestDaemon {
             .expect("the settings are followed");
     }
 
+    /// Wait (up to 10 s) until the settings the daemon follows satisfy
+    /// `done`: a change to the settings file has reached it.
+    pub async fn until_settings(
+        &self,
+        done: impl Fn(&oneiric_protocol::settings::Settings) -> bool,
+    ) {
+        let mut settings = self.settings.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            settings.wait_for(|loaded| done(&loaded.settings)),
+        )
+        .await
+        .expect("the settings never changed so")
+        .expect("the settings are followed");
+    }
+
     pub fn url(&self) -> String {
         format!("ws://{}/ws", self.addr)
     }
@@ -386,10 +426,12 @@ impl TestDaemon {
             store,
             self.daemon_settings(),
             self.claude_services(),
+            self.github.clone(),
             crate::DaemonExecutor::new(
                 self.executor.clone(),
                 self.worktrees.path().to_owned(),
                 self.drafter.clone(),
+                Arc::clone(&self.github.gh),
             ),
         );
     }
@@ -410,6 +452,7 @@ impl Running {
         store: Store,
         settings: crate::DaemonSettings,
         claude: crate::ClaudeServices,
+        github: crate::GithubServices,
         executor: crate::DaemonExecutor,
     ) -> Self {
         let clock = FixedClock(Timestamp::from_millis(FIXED_NOW_MS));
@@ -421,8 +464,10 @@ impl Running {
             let shutdown = async move {
                 let _ = stopped.await;
             };
-            let _ =
-                crate::serve_until(listener, served, settings, claude, streaming, shutdown).await;
+            let _ = crate::serve_until(
+                listener, served, settings, claude, github, streaming, shutdown,
+            )
+            .await;
         });
         Self {
             task,
@@ -439,6 +484,16 @@ impl Running {
         if let Some(engine) = self.engine.take() {
             engine.shutdown().await;
         }
+    }
+}
+
+/// A test daemon's GitHub: `gh`, read every [`FAKE_GITHUB_INTERVAL`], at
+/// the daemon's fixed time.
+fn github_services(gh: FakeGh) -> crate::GithubServices {
+    crate::GithubServices {
+        gh: Arc::new(gh),
+        interval: FAKE_GITHUB_INTERVAL,
+        now_ms: || FIXED_NOW_MS,
     }
 }
 

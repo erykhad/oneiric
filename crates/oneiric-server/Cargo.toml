@@ -29,13 +29,15 @@ tempfile = { workspace = true, optional = true }
 oneiric-settings.workspace = true
 whoami.workspace = true
 oneiric-git.workspace = true
+oneiric-github.workspace = true
+oneiric-process.workspace = true
 
 [features]
 # An in-process daemon (test_support::TestDaemon), optionally running turns
 # on a fake claude, for tests in this and other crates. Enable it only from
 # [dev-dependencies] or another crate's test-support feature, never in a
 # shipped build.
-test-support = ["dep:tempfile", "oneiric-provider-claude/test-support"]
+test-support = ["dep:tempfile", "oneiric-provider-claude/test-support", "oneiric-github/test-support"]
 
 [lints]
 workspace = true

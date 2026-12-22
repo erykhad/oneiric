@@ -57,7 +57,7 @@ expression: json_schema()
         },
         "model": {
           "default": null,
-          "description": "The model new threads start with, by the name claude gives it\n(opus, sonnet). Unset, claude picks its own default (your own Claude\nsettings may choose it). Applies the next time a thread's claude\nstarts.",
+          "description": "The model new threads start with, by the name claude gives it\n(opus, sonnet). Unset, claude picks its own default (your own Claude\nsettings may choose it). Applies with a thread's next message,\nunless the thread has a model of its own.",
           "title": "Default model",
           "type": [
             "string",
@@ -82,6 +82,29 @@ expression: json_schema()
           "default": "default",
           "description": "Which tool calls need your approval. Applies the next time a\nthread's claude starts (a new thread, or one resumed after it was\nidle), until threads keep a mode of their own.",
           "title": "Default permission mode",
+          "x-oneiric-scope": "user"
+        }
+      },
+      "type": "object"
+    },
+    "GitSettings": {
+      "properties": {
+        "confirmDefaultBranchCommit": {
+          "default": true,
+          "description": "Ask before the git button commits to the default branch in a\nproject's own folder.",
+          "title": "Confirm before committing to the default branch",
+          "type": "boolean",
+          "x-oneiric-scope": "user"
+        },
+        "setupScript": {
+          "default": null,
+          "description": "A command, such as pnpm install, run in each new worktree once its\n.worktreeinclude files are copied in. Messages wait until it ends.",
+          "title": "Setup script",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-oneiric-control": "command",
           "x-oneiric-scope": "user"
         }
       },
@@ -129,6 +152,14 @@ expression: json_schema()
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "Every setting, as all layers add up to.",
   "properties": {
+    "git": {
+      "$ref": "#/$defs/GitSettings",
+      "default": {
+        "confirmDefaultBranchCommit": true,
+        "setupScript": null
+      },
+      "description": "Git: threads' worktrees and the git button."
+    },
     "log": {
       "$ref": "#/$defs/LogSettings",
       "default": {

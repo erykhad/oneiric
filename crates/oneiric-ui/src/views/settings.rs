@@ -12,7 +12,7 @@
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
     KeyBinding, ParentElement, PathPromptOptions, Pixels, Render, Role, SharedString, Size, Styled,
-    Subscription, Window, WindowControlArea, actions, div, prelude::*, px,
+    Subscription, Window, WindowControlArea, actions, div, prelude::*, px, svg,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::switch::Switch;
@@ -24,12 +24,14 @@ use crate::theme::{
     ActiveColors as _, BarHeight, ControlSize, HEADING_WEIGHT, IconSize, OneiricColors, Radius,
     RowHeight, StyledTypography as _, TextSize, active_theme, colors_of,
 };
-use crate::view_model::settings::providers::{ProviderCard, ProviderList};
+use crate::view_model::settings::card::{CardList, CardMark, StatusCard};
+use crate::view_model::settings::source_control::SourceControl;
 use crate::view_model::settings::{
     ChoiceOption, ClientPreferences, Page, PathValue, Row, RowControl, SectionId, SectionItem,
     SettingsChange, SettingsModel, ThemeOption,
 };
 use crate::view_model::{AgentKind, CommandOutcome, SubmissionId};
+use oneiric_protocol::settings::{SettingControl, definitions};
 use oneiric_protocol::usage::WireProvider;
 
 /// What the settings window asks of its owner, which sends changes to the
@@ -43,6 +45,10 @@ pub enum SettingsEvent {
 }
 
 pub const TITLE: &str = "Settings";
+
+/// Git's and GitHub's cards' marks.
+const GIT_ICON: &str = "icons/brand-git.svg";
+const GITHUB_ICON: &str = "icons/brand-github.svg";
 
 actions!(settings, [CloseSettings, FocusSearch]);
 
@@ -79,6 +85,8 @@ pub const SETTINGS_WINDOW_MIN: Size<Pixels> = Size {
 };
 
 const SEARCH_PLACEHOLDER: &str = "Search settings";
+/// What an empty command field says.
+const NOT_SET: &str = "Not set";
 /// The Change… button's label, and the file dialog's button.
 const CHANGE_LABEL: &str = "Change…";
 const CHOOSE_PROGRAM: &str = "Choose";
@@ -92,6 +100,9 @@ const CONTENT_WIDTH: Pixels = px(720.);
 pub struct SettingsView {
     model: Entity<SettingsModel>,
     search: Entity<InputState>,
+    /// The text field of each command setting, by key: what is typed is
+    /// sent on Enter or when the field loses focus.
+    fields: Vec<(String, Entity<InputState>)>,
     section: SectionId,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -108,20 +119,89 @@ impl Focusable for SettingsView {
 impl SettingsView {
     pub fn new(model: Entity<SettingsModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(SEARCH_PLACEHOLDER));
-        let subscriptions = vec![
-            cx.observe(&model, |_, _, cx| cx.notify()),
+        let mut subscriptions = vec![
+            // A field being typed in keeps what is typed; the others show
+            // what the daemon sent.
+            cx.observe_in(&model, window, |this, _, window, cx| {
+                this.sync_fields(window, cx);
+                cx.notify();
+            }),
             cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
                     cx.notify();
                 }
             }),
         ];
-        Self {
+        let fields: Vec<(String, Entity<InputState>)> = definitions()
+            .into_iter()
+            .filter(|def| def.control == SettingControl::Command)
+            .map(|def| {
+                let field = cx.new(|cx| InputState::new(window, cx).placeholder(NOT_SET));
+                (def.key, field)
+            })
+            .collect();
+        for (key, field) in &fields {
+            let key = key.clone();
+            subscriptions.push(cx.subscribe_in(
+                field,
+                window,
+                move |this, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                        this.commit_field(&key, cx);
+                    }
+                },
+            ));
+        }
+        let mut view = Self {
             model,
             search,
+            fields,
             section: SectionId::default(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
+        };
+        view.sync_fields(window, cx);
+        view
+    }
+
+    fn field(&self, key: &str) -> Option<&Entity<InputState>> {
+        self.fields
+            .iter()
+            .find(|(field_key, _)| field_key == key)
+            .map(|(_, field)| field)
+    }
+
+    /// Show in each field not being typed in what its setting holds.
+    fn sync_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = client_preferences(cx);
+        for (key, field) in &self.fields {
+            if field.read(cx).focus_handle(cx).is_focused(window) {
+                continue;
+            }
+            let value = match self.model.read(cx).row_control(key, current) {
+                Some(RowControl::Command(PathValue::Set(line))) => line,
+                _ => String::new(),
+            };
+            if field.read(cx).value().as_ref() != value {
+                field.update(cx, |field, cx| field.set_value(value, window, cx));
+            }
+        }
+    }
+
+    /// Send what the field at `key` holds, if it changed.
+    fn commit_field(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(text) = self
+            .field(key)
+            .map(|field| field.read(cx).value().to_string())
+        else {
+            return;
+        };
+        let change = self.model.update(cx, |model, cx| {
+            cx.notify();
+            model.set_text(key, &text)
+        });
+        if let Some(change) = change {
+            cx.emit(SettingsEvent::Change(change));
         }
     }
 
@@ -194,6 +274,12 @@ impl SettingsView {
             let _ = this.update(cx, |this, cx| this.choose(&key, &path, cx));
         })
         .detach();
+    }
+
+    fn refresh_source_control(&mut self, cx: &mut Context<Self>) {
+        if let Some(change) = self.model.read(cx).refresh_source_control() {
+            cx.emit(SettingsEvent::Change(change));
+        }
     }
 
     fn check_providers(&mut self, cx: &mut Context<Self>) {
@@ -355,6 +441,7 @@ impl SettingsView {
             problems,
             notice,
             providers,
+            source_control,
             rows,
         } = model.page(self.section, query, client_preferences(cx));
         let header = div()
@@ -378,14 +465,17 @@ impl SettingsView {
             .into_iter()
             .map(|row| self.row(row, colors, cx))
             .collect();
-        let providers: Vec<AnyElement> = match providers {
-            None => Vec::new(),
-            Some(ProviderList::Cards(cards)) => cards
-                .into_iter()
-                .map(|card| self.provider_card(card, colors, cx))
-                .collect(),
-            Some(ProviderList::Placeholder(why)) => vec![providers_placeholder(why, colors, cx)],
-        };
+        let providers: Vec<AnyElement> = providers
+            .map(|list| self.cards(list, selector::SETTINGS_PROVIDERS, colors, cx))
+            .unwrap_or_default();
+        // Source Control: its settings under "Repositories", then what
+        // the daemon found.
+        let repositories = source_control
+            .as_ref()
+            .map(|_| group_heading("Repositories", colors, cx).into_any_element());
+        let found = source_control
+            .map(|found| self.source_control(found, colors, cx))
+            .unwrap_or_default();
         div()
             .id("settings-content")
             .flex_1()
@@ -414,44 +504,96 @@ impl SettingsView {
                         )
                     })
                     .children(providers)
-                    .children(rows),
+                    .children(repositories)
+                    .children(rows)
+                    .children(found),
             )
             .into_any_element()
     }
 
-    /// A provider's setup: its mark, name and where it stands, with Check
-    /// again, and the lines under it, as the model words them.
-    fn provider_card(
+    /// A list of cards, or why there is none (tagged `placeholder`).
+    fn cards(
         &self,
-        card: ProviderCard,
+        list: CardList,
+        placeholder: &'static str,
+        colors: &OneiricColors,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        match list {
+            CardList::Cards(cards) => cards
+                .into_iter()
+                .map(|card| self.status_card(card, colors, cx))
+                .collect(),
+            CardList::Placeholder(why) => vec![cards_placeholder(why, placeholder, colors, cx)],
+        }
+    }
+
+    /// A program's setup, a provider's or git's or GitHub's, all drawn
+    /// alike: its mark, name and where it stands, with Check again, and
+    /// the lines under it, as the model words them.
+    fn status_card(
+        &self,
+        card: StatusCard,
         colors: &OneiricColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let (status, check) = match card.mark {
+            CardMark::Provider(_) => (
+                selector::settings_provider(card.id),
+                selector::settings_provider_check(card.id),
+            ),
+            CardMark::Git | CardMark::Github => (
+                selector::settings_source_control(card.id),
+                selector::settings_source_control_check(card.id),
+            ),
+        };
+        let provider = matches!(card.mark, CardMark::Provider(_));
         let check = tinted_button(
-            selector::settings_provider_check(card.id),
+            check,
             card.check_label,
             card.can_check,
-            cx.listener(|this, _, _, cx| this.check_providers(cx)),
+            cx.listener(move |this, _, _, cx| {
+                if provider {
+                    this.check_providers(cx);
+                } else {
+                    this.refresh_source_control(cx);
+                }
+            }),
             colors,
             cx,
         );
-        let mark = match card.provider {
-            WireProvider::Claude => AgentMark::new(AgentKind::ClaudeCode),
+        let icon = |path: &'static str| {
+            svg()
+                .flex_none()
+                .path(path)
+                .size(IconSize::Small.px())
+                .text_color(colors.text)
+                .into_any_element()
         };
+        let mark = match card.mark {
+            CardMark::Provider(WireProvider::Claude) => {
+                AgentMark::new(AgentKind::ClaudeCode).into_any_element()
+            }
+            CardMark::Git => icon(GIT_ICON),
+            CardMark::Github => icon(GITHUB_ICON),
+        };
+        let tone = card
+            .tone
+            .map_or(colors.text_muted, |tone| colors.tone(tone));
         let header = div()
             .flex()
             .items_center()
             .gap_2()
             .child(mark)
             .child(div().typography(TextSize::Ui, cx).child(card.name))
-            .child(dot(colors.tone(card.tone)))
+            .child(dot(tone))
             .child(
                 div()
                     .typography(TextSize::Ui, cx)
-                    .text_color(colors.tone(card.tone))
+                    .text_color(tone)
                     .child(card.headline.clone())
                     .tagged(Tag::new(
-                        selector::settings_provider(card.id),
+                        status,
                         Role::Status,
                         format!("{}: {}", card.name, card.headline),
                     )),
@@ -480,6 +622,30 @@ impl SettingsView {
             .into_any_element()
     }
 
+    /// The Source Control section's lists, each under its heading.
+    fn source_control(
+        &self,
+        found: SourceControl,
+        colors: &OneiricColors,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut elements = vec![group_heading("Version control", colors, cx).into_any_element()];
+        elements.extend(self.cards(
+            found.version_control,
+            selector::SETTINGS_VERSION_CONTROL,
+            colors,
+            cx,
+        ));
+        elements.push(group_heading("Source control providers", colors, cx).into_any_element());
+        elements.extend(self.cards(
+            found.providers,
+            selector::SETTINGS_SOURCE_CONTROL_PROVIDERS,
+            colors,
+            cx,
+        ));
+        elements
+    }
+
     /// A row: its text and Reset, and its control: a choice beside them,
     /// or the theme cards under them, across the row.
     fn row(&self, row: Row, colors: &OneiricColors, cx: &mut Context<Self>) -> AnyElement {
@@ -497,6 +663,7 @@ impl SettingsView {
                 Some(self.switch(&row.key, &row.title, *on, row.enabled, cx)),
                 None,
             ),
+            RowControl::Command(_) => (None, self.command_field(&row, colors, cx)),
             RowControl::Note(text) => (
                 Some(
                     div()
@@ -619,6 +786,30 @@ impl SettingsView {
             .child(well)
             .child(change)
             .into_any_element()
+    }
+
+    /// A command setting's field, across the row under its text, in the
+    /// code font: what is typed is sent on Enter or on leaving it.
+    fn command_field(
+        &self,
+        row: &Row,
+        colors: &OneiricColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let field = self.field(&row.key)?;
+        let selector = selector::settings_field(&row.key);
+        Some(
+            div()
+                .typography(TextSize::CodeSmall, cx)
+                .text_color(colors.text)
+                .child(
+                    Input::new(field)
+                        .with_size(gpui_component::Size::Small)
+                        .disabled(!row.enabled)
+                        .tagged(Tag::new(selector, Role::TextInput, row.title.clone())),
+                )
+                .into_any_element(),
+        )
     }
 
     /// A card per theme, each drawing a small window in its own colours.
@@ -974,9 +1165,14 @@ fn client_preferences(cx: &App) -> ClientPreferences {
     }
 }
 
-/// Why the Providers section has no list, as Zed draws an empty panel:
-/// one muted line, centred.
-fn providers_placeholder(why: &'static str, colors: &OneiricColors, cx: &App) -> AnyElement {
+/// Why a list of cards is empty, as Zed draws an empty panel: one muted
+/// line, centred, tagged `selector`.
+fn cards_placeholder(
+    why: &'static str,
+    selector: &'static str,
+    colors: &OneiricColors,
+    cx: &App,
+) -> AnyElement {
     div()
         .flex()
         .justify_center()
@@ -986,8 +1182,23 @@ fn providers_placeholder(why: &'static str, colors: &OneiricColors, cx: &App) ->
         .typography(TextSize::Ui, cx)
         .text_color(colors.text_muted)
         .child(why)
-        .tagged(Tag::new(selector::SETTINGS_PROVIDERS, Role::Status, why))
+        .tagged(Tag::new(selector, Role::Status, why))
         .into_any_element()
+}
+
+/// A group's heading within a section, as Zed's settings head theirs:
+/// small, muted, above its rows.
+fn group_heading(label: &'static str, colors: &OneiricColors, cx: &App) -> gpui::Div {
+    div()
+        .h(ControlSize::Field.height())
+        .mt_5()
+        .mb_1()
+        .flex()
+        .items_center()
+        .typography(TextSize::Meta, cx)
+        .font_weight(HEADING_WEIGHT)
+        .text_color(colors.text_muted)
+        .child(label)
 }
 
 /// The widest a path well grows before it truncates.

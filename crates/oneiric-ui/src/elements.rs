@@ -55,10 +55,13 @@ pub mod selector {
     pub const STOP_TURN_BUTTON: &str = "stop-turn-button";
     /// The selected thread's own permission mode, on its composer.
     pub const MODE_CHIP: &str = "mode-chip";
-    /// A draft's choice of where its thread works: the project's checkout,
-    /// or a worktree of its own.
-    pub const DRAFT_LOCAL_CHECKOUT: &str = "draft-local-checkout";
-    pub const DRAFT_OWN_WORKTREE: &str = "draft-own-worktree";
+    /// The composer's pickers: the model, and for a draft in a project the
+    /// issue it starts from, where it works (its checkout or a new
+    /// worktree) and its new branch's base (ADR 0022).
+    pub const MODEL_PICKER: &str = "model-picker";
+    pub const DRAFT_ISSUE: &str = "draft-issue";
+    pub const DRAFT_PLACE: &str = "draft-place";
+    pub const DRAFT_BASE: &str = "draft-base";
     /// The selected thread's worktree, at the end of its composer's hint.
     pub const WORKTREE_HINT: &str = "worktree-hint";
     pub const STATUS_LINE: &str = "status-line";
@@ -123,6 +126,12 @@ pub mod selector {
     pub const SETTINGS_NOTICE: &str = "settings-notice";
     /// What the Providers section says when it has no list.
     pub const SETTINGS_PROVIDERS: &str = "settings-providers";
+    /// The Source Control section's version control list, while it waits
+    /// for the daemon.
+    pub const SETTINGS_VERSION_CONTROL: &str = "settings-version-control";
+    /// The Source Control section's source control providers list, while
+    /// it waits for the daemon.
+    pub const SETTINGS_SOURCE_CONTROL_PROVIDERS: &str = "settings-source-control-providers";
 
     pub fn thread_row(id: ThreadId) -> String {
         format!("thread-row-{}", id.get())
@@ -160,6 +169,11 @@ pub mod selector {
     /// The queue over the selected thread's composer, its Clear All, and
     /// each queued message's row and buttons, by its number in the queue.
     pub const QUEUE_LIST: &str = "queue-list";
+    /// The new worktree's setup over the selected thread's composer, and
+    /// its buttons for a failed step.
+    pub const SETUP_STEPS: &str = "setup-steps";
+    pub const RETRY_SETUP_BUTTON: &str = "retry-setup-button";
+    pub const SKIP_SETUP_BUTTON: &str = "skip-setup-button";
     pub const CLEAR_QUEUE_BUTTON: &str = "clear-queue-button";
 
     /// The selected thread's conversation, a virtualized list.
@@ -225,6 +239,107 @@ pub mod selector {
     /// The open subagent's back button, and its conversation.
     pub const SUBAGENT_BACK: &str = "subagent-back";
     pub const SUBAGENT_CONVERSATION: &str = "subagent-conversation";
+
+    /// The status bar's button that shows the Pull requests panel; the
+    /// panel's list (virtualized), its refresh button; the open pull
+    /// request's back button, its number (which links to GitHub), its
+    /// overview, its checks' line, its comment box and its merge bar.
+    pub const PULL_REQUESTS_TOGGLE: &str = "pull-requests-toggle";
+    pub const PULL_REQUESTS: &str = "pull-requests";
+    pub const PULL_REQUESTS_REFRESH: &str = "pull-requests-refresh";
+    pub const PULL_REQUEST_BACK: &str = "pull-request-back";
+    pub const PULL_REQUEST_ON_GITHUB: &str = "pull-request-on-github";
+    pub const PULL_REQUEST_OVERVIEW: &str = "pull-request-overview";
+    pub const PULL_REQUEST_CHECKS: &str = "pull-request-checks";
+    pub const PULL_REQUEST_COMMENT_INPUT: &str = "pull-request-comment-input";
+    pub const PULL_REQUEST_COMMENT_EXPAND: &str = "pull-request-comment-expand";
+    pub const PULL_REQUEST_COMMENT: &str = "pull-request-comment";
+    pub const PULL_REQUEST_COMMENT_MENU: &str = "pull-request-comment-menu";
+    pub const PULL_REQUEST_MERGE: &str = "pull-request-merge";
+    pub const PULL_REQUEST_MERGE_MENU: &str = "pull-request-merge-menu";
+    pub const PULL_REQUEST_MERGE_WHEN_READY: &str = "pull-request-merge-when-ready";
+
+    /// Refreshing the open pull request; editing its description; the field
+    /// text is written in, and its buttons.
+    pub const PULL_REQUEST_REFRESH: &str = "pull-request-refresh";
+    pub const PULL_REQUEST_DESCRIBE: &str = "pull-request-describe";
+    pub const PULL_REQUEST_EDITOR: &str = "pull-request-editor";
+    pub const PULL_REQUEST_EDITOR_SAVE: &str = "pull-request-editor-save";
+    pub const PULL_REQUEST_EDITOR_ALSO: &str = "pull-request-editor-also";
+    pub const PULL_REQUEST_EDITOR_CANCEL: &str = "pull-request-editor-cancel";
+    /// The Changes tab's "Files", and the review: its main button, the
+    /// others, its summary and throwing it away.
+    pub const PULL_REQUEST_FILES: &str = "pull-request-files";
+    pub const PULL_REQUEST_REVIEW: &str = "pull-request-review";
+    pub const PULL_REQUEST_REVIEW_MENU: &str = "pull-request-review-menu";
+    pub const PULL_REQUEST_REVIEW_SUMMARY: &str = "pull-request-review-summary";
+    pub const PULL_REQUEST_REVIEW_DISCARD: &str = "pull-request-review-discard";
+
+    /// The button that opens a detail's list.
+    pub fn pull_request_detail(field: oneiric_protocol::pull_requests::WireDetailField) -> String {
+        format!("pull-request-detail-{field:?}").to_lowercase()
+    }
+
+    /// Answering an item of the activity that has no thread, by its key.
+    pub fn activity_reply(key: &str) -> String {
+        format!("{key}-reply")
+    }
+
+    /// A review thread's buttons, by its id: answer it, resolve it, fold it
+    /// or not, show it in the Changes tab.
+    pub fn thread_reply(id: &str) -> String {
+        format!("thread-{id}-reply")
+    }
+
+    pub fn thread_resolve(id: &str) -> String {
+        format!("thread-{id}-resolve")
+    }
+
+    pub fn thread_fold(id: &str) -> String {
+        format!("thread-{id}-fold")
+    }
+
+    pub fn thread_in_changes(id: &str) -> String {
+        format!("thread-{id}-in-changes")
+    }
+
+    /// Changing a comment of a review not yet submitted, by its id.
+    pub fn review_comment_edit(id: &str) -> String {
+        format!("review-comment-{id}-edit")
+    }
+
+    pub fn review_comment_delete(id: &str) -> String {
+        format!("review-comment-{id}-delete")
+    }
+
+    /// A file in the Changes tab, by its place, and its viewed mark.
+    pub fn pull_request_file(index: usize) -> String {
+        format!("pull-request-file-{index}")
+    }
+
+    pub fn pull_request_file_viewed(index: usize) -> String {
+        format!("pull-request-file-{index}-viewed")
+    }
+
+    /// A diff line's number, by its file, hunk and place.
+    pub fn diff_line(file: usize, hunk: usize, line: usize) -> String {
+        format!("diff-line-{file}-{hunk}-{line}")
+    }
+
+    /// A tab of the open pull request, by its label.
+    pub fn pull_request_tab(label: &str) -> String {
+        format!("pull-request-tab-{}", label.to_lowercase())
+    }
+
+    /// A pull request in the open one's stack, by its number.
+    pub fn pull_request_step(number: u64) -> String {
+        format!("pull-request-step-{number}")
+    }
+
+    /// A pull request's row in the Pull requests panel, by its number.
+    pub fn pull_request(number: u64) -> String {
+        format!("pull-request-{number}")
+    }
 
     /// The Changes tab's list of files, a virtualized list.
     pub const CHANGES: &str = "changes";
@@ -360,6 +475,11 @@ pub mod selector {
         format!("settings-change-{key}")
     }
 
+    /// The text field of a command setting (`git.setupScript`).
+    pub fn settings_field(key: &str) -> String {
+        format!("settings-field-{key}")
+    }
+
     /// The card of a provider (`claude`) in the Providers section.
     pub fn settings_provider(id: &str) -> String {
         format!("settings-provider-{id}")
@@ -368,6 +488,17 @@ pub mod selector {
     /// A provider's Check again button.
     pub fn settings_provider_check(id: &str) -> String {
         format!("settings-provider-check-{id}")
+    }
+
+    /// The card of a program (`git`, `github`) in the Source Control
+    /// section.
+    pub fn settings_source_control(id: &str) -> String {
+        format!("settings-source-control-{id}")
+    }
+
+    /// A Source Control card's Check again button.
+    pub fn settings_source_control_check(id: &str) -> String {
+        format!("settings-source-control-check-{id}")
     }
 }
 

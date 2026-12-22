@@ -55,6 +55,7 @@ fn deny_answers_it_and_the_card_goes_when_the_row_says_so(cx: &mut TestAppContex
             view.command_outcome(id, CommandOutcome::Accepted, window, cx);
             view.upsert_thread(
                 &WireThread {
+                    model: None,
                     thread_id: ThreadId::new(THREAD),
                     project_id: Some(ProjectId::new(1)),
                     title: "Projects and threads in the sidebar".into(),
@@ -69,6 +70,7 @@ fn deny_answers_it_and_the_card_goes_when_the_row_says_so(cx: &mut TestAppContex
                     permission_mode: None,
                     worktree: None,
                     git: None,
+                    seed: None,
                 },
                 window,
                 cx,

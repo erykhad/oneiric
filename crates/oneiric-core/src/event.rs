@@ -2,8 +2,9 @@
 //! the [`Subject`] each one changes.
 
 use crate::{
-    ApprovalOutcome, ApprovalRequest, GitAction, GitStep, PermissionMode, ProjectId, ProjectRoot,
-    ThreadId, Timestamp, TranscriptItem, TurnOutcome, TurnUsage,
+    ApprovalOutcome, ApprovalRequest, GitAction, GitStep, IssueRef, PermissionMode, ProjectId,
+    ProjectRoot, SetupFailure, StartFrom, ThreadId, Timestamp, TranscriptItem, TurnOutcome,
+    TurnUsage,
 };
 
 /// A fact that happened. Events are never rejected once committed.
@@ -60,6 +61,20 @@ pub enum Event {
     AutoResumeSet {
         thread_id: ThreadId,
         auto_resume: Option<bool>,
+    },
+    /// The model the thread's provider runs is now `model`, by the name
+    /// the provider gives it, or `None` to follow the user's setting
+    /// (`providers.claude.model`). It takes effect with its next turn.
+    ThreadModelSet {
+        thread_id: ThreadId,
+        model: Option<String>,
+    },
+    /// The thread, working in its project's own checkout, starts from
+    /// `issue`, which is being read to go before its first message (ADR
+    /// 0022): messages wait until [`Event::FirstMessageSeeded`].
+    IssueRequested {
+        thread_id: ThreadId,
+        issue: IssueRef,
     },
     /// The thread's own permission mode is now `mode`: the user accepted
     /// a plan in it, or chose to always allow edits. Its provider is
@@ -176,19 +191,65 @@ pub enum Event {
         turn: u64,
         item: TranscriptItem,
     },
-    /// The thread asked for a git worktree of its project, on a new
-    /// branch `branch`, to run in (ADR 0014). It is committed with the
-    /// thread's [`Event::ThreadCreated`].
+    /// The thread asked for a git worktree of its project, on the branch
+    /// `branch`, to run in (ADR 0014), starting from `start` (ADR 0022).
+    /// It is committed with the thread's [`Event::ThreadCreated`].
+    /// `setup_script` is the setup script the settings gave then, to run
+    /// once it is made (ADR 0021).
     WorktreeRequested {
         thread_id: ThreadId,
         branch: String,
+        start: StartFrom,
+        setup_script: Option<String>,
+    },
+    /// `git worktree add` made the thread's worktree at `path`; the files
+    /// its `.worktreeinclude` names are being copied in (ADR 0021).
+    WorktreeCopyStarted {
+        thread_id: ThreadId,
+        path: String,
+    },
+    /// The user retried the step of setting up the thread's worktree that
+    /// failed (ADR 0021): making it, copying files into it, or its setup
+    /// script, now `setup_script` as the settings give it.
+    WorktreeRetried {
+        thread_id: ThreadId,
+        setup_script: Option<String>,
+    },
+    /// The user went on without the thread's failed setup script (ADR
+    /// 0021): its failure is cleared and its queue resumes.
+    WorktreeSetupSkipped {
+        thread_id: ThreadId,
+    },
+    /// The issue the thread started from was read as `text`: it goes before what the user sends first, in the
+    /// thread's first turn (ADR 0022).
+    FirstMessageSeeded {
+        thread_id: ThreadId,
+        text: String,
     },
     /// The thread's worktree is ready, at `path`.
     WorktreeCreated {
         thread_id: ThreadId,
         path: String,
     },
-    /// The thread's worktree could not be made, for the reason `message`.
+    /// The thread's worktree was made at `path`, its files copied in, and
+    /// the user's setup script `script` runs in it (ADR 0021). Committed
+    /// instead of [`Event::WorktreeCreated`] when there is a script (a
+    /// retried script starts with [`Event::WorktreeRetried`] instead);
+    /// messages wait until it ends.
+    WorktreeSetupStarted {
+        thread_id: ThreadId,
+        path: String,
+        script: String,
+    },
+    /// The thread's setup script ended: the worktree is ready, with why
+    /// the script failed if it did.
+    WorktreeSetupEnded {
+        thread_id: ThreadId,
+        failure: Option<SetupFailure>,
+    },
+    /// The thread's worktree could not be made, or the files its
+    /// `.worktreeinclude` names could not be copied in, for the reason
+    /// `message`.
     WorktreeFailed {
         thread_id: ThreadId,
         message: String,
@@ -248,6 +309,8 @@ impl Event {
             | Self::ThreadUnarchived { thread_id }
             | Self::ThreadDeleted { thread_id }
             | Self::AutoResumeSet { thread_id, .. }
+            | Self::ThreadModelSet { thread_id, .. }
+            | Self::IssueRequested { thread_id, .. }
             | Self::PermissionModeSet { thread_id, .. }
             | Self::TurnStarted { thread_id, .. }
             | Self::ProviderSessionStarted { thread_id, .. }
@@ -267,6 +330,12 @@ impl Event {
             | Self::TranscriptRecorded { thread_id, .. }
             | Self::WorktreeRequested { thread_id, .. }
             | Self::WorktreeCreated { thread_id, .. }
+            | Self::WorktreeCopyStarted { thread_id, .. }
+            | Self::WorktreeRetried { thread_id, .. }
+            | Self::WorktreeSetupSkipped { thread_id }
+            | Self::WorktreeSetupStarted { thread_id, .. }
+            | Self::WorktreeSetupEnded { thread_id, .. }
+            | Self::FirstMessageSeeded { thread_id, .. }
             | Self::WorktreeFailed { thread_id, .. }
             | Self::GitActionStarted { thread_id, .. }
             | Self::GitStepDone { thread_id, .. }

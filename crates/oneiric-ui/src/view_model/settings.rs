@@ -14,7 +14,9 @@
 //!
 //! The Providers section also shows each provider's setup as the daemon
 //! checked it ([`providers`]), above the provider's settings, and asks the
-//! daemon to check again.
+//! daemon to check again. Providers are the coding agents only; the Source
+//! Control section shows the user's `git` and GitHub's `gh` as the daemon
+//! checked them ([`source_control`]), under the git settings.
 //!
 //! The window also shows this app's client preferences, which are not
 //! settings (ADR 0006: appearance belongs to the client): today the theme.
@@ -23,18 +25,22 @@
 //! or changes them, so each lives in one place. Each one's row, choices and
 //! reset are its [`ClientPreference`] variant's.
 
+use oneiric_protocol::github::WireGithub;
 use oneiric_protocol::providers::WireProviderStatus;
 use oneiric_protocol::settings::{
-    ClaudeSettings, LogLevel, SettingControl, SettingDefinition, SettingOverride, SettingStatus,
-    Settings, definitions,
+    ClaudeSettings, GitSettings, LogLevel, SettingControl, SettingDefinition, SettingOverride,
+    SettingStatus, Settings, definitions,
 };
 use oneiric_protocol::usage::WireProvider;
 
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, ThemeId, Tone};
 
+pub mod card;
 pub mod providers;
+pub mod source_control;
 
-use providers::ProviderList;
+use card::CardList;
+use source_control::SourceControl;
 
 pub use oneiric_protocol::settings::Scope;
 
@@ -80,6 +86,7 @@ pub enum SectionId {
     /// The window opens on it.
     #[default]
     Providers,
+    SourceControl,
     Logging,
     Appearance,
 }
@@ -89,6 +96,7 @@ impl SectionId {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Providers => "providers",
+            Self::SourceControl => "source-control",
             Self::Logging => "logging",
             Self::Appearance => "appearance",
         }
@@ -121,6 +129,12 @@ pub const SECTIONS: &[SectionDef] = &[
             "providers.claude.permissionMode",
             "providers.claude.autoResume",
         ],
+    },
+    SectionDef {
+        id: SectionId::SourceControl,
+        label: "Source Control",
+        intro: "How threads use git, and where pull requests come from.",
+        keys: &["git.setupScript", "git.confirmDefaultBranchCommit"],
     },
     SectionDef {
         id: SectionId::Logging,
@@ -317,6 +331,8 @@ pub enum RowControl {
     Theme(Vec<ThemeOption>),
     /// A program's path, chosen with a file dialog.
     Path(PathValue),
+    /// A command line, typed in a field ([`SettingsModel::set_text`]).
+    Command(PathValue),
     /// On or off; `None` until the daemon has sent its settings.
     Switch(Option<bool>),
     /// Nothing to choose from yet: what the setting holds, or why there
@@ -332,7 +348,7 @@ pub struct ChoiceNote {
     pub danger: bool,
 }
 
-/// What a path setting holds, as far as this window knows.
+/// What a path or command setting holds, as far as this window knows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathValue {
     /// The daemon has not sent its settings (not connected).
@@ -354,7 +370,10 @@ pub struct Page {
     pub notice: Option<String>,
     /// The providers the daemon has, with their setup, or why there is no
     /// list, above the rows; `None` on every page but Providers.
-    pub providers: Option<ProviderList>,
+    pub providers: Option<CardList>,
+    /// The version control and source control providers the daemon
+    /// found, under the rows; `None` on every page but Source Control.
+    pub source_control: Option<SourceControl>,
     pub rows: Vec<Row>,
 }
 
@@ -386,6 +405,9 @@ pub struct SettingsModel {
     /// Each provider's setup, as the daemon last sent it on this
     /// connection.
     providers: Option<Vec<WireProviderStatus>>,
+    /// GitHub (and the user's `git`) as the daemon last sent it on this
+    /// connection, for the Source Control section.
+    github: Option<WireGithub>,
     next_submission: u64,
 }
 
@@ -399,6 +421,7 @@ impl Default for SettingsModel {
             notice: None,
             theme_notice: None,
             providers: None,
+            github: None,
             next_submission: 1,
         }
     }
@@ -415,6 +438,7 @@ impl SettingsModel {
             self.shown = None;
             self.pending = None;
             self.providers = None;
+            self.github = None;
         }
         self.status = status;
     }
@@ -442,6 +466,21 @@ impl SettingsModel {
     /// them: the whole list, which replaces the last.
     pub fn show_providers(&mut self, providers: Vec<WireProviderStatus>) {
         self.providers = Some(providers);
+    }
+
+    /// GitHub (and the user's `git`) as the daemon sent it, for the
+    /// Source Control section.
+    pub fn show_github(&mut self, github: WireGithub) {
+        self.github = Some(github);
+    }
+
+    /// The change that asks the daemon to check `git` and `gh` again (with
+    /// the providers: `check_providers` checks every program); `None`
+    /// while it cannot be asked: not connected, nothing heard yet, or a
+    /// check runs.
+    pub fn refresh_source_control(&self) -> Option<SettingsChange> {
+        source_control::can_check(self.github.as_ref(), &self.status)
+            .then_some(SettingsChange::CheckProviders)
     }
 
     /// The change that asks the daemon to check the providers again;
@@ -553,8 +592,17 @@ impl SettingsModel {
                 .filter_map(|key| self.row(key, None, current))
                 .collect();
             let mut page = self.page_of(section.label.to_owned(), section.intro.to_owned(), rows);
-            if section.id == SectionId::Providers {
-                page.providers = Some(providers::list(self.providers.as_deref(), &self.status));
+            match section.id {
+                SectionId::Providers => {
+                    page.providers = Some(providers::list(self.providers.as_deref(), &self.status));
+                }
+                SectionId::SourceControl => {
+                    page.source_control = Some(source_control::source_control(
+                        self.github.as_ref(),
+                        &self.status,
+                    ));
+                }
+                SectionId::Logging | SectionId::Appearance => {}
             }
             return page;
         }
@@ -614,8 +662,15 @@ impl SettingsModel {
             problems,
             notice: (!notices.is_empty()).then(|| notices.join("\n")),
             providers: None,
+            source_control: None,
             rows,
         }
+    }
+
+    /// The control of the row at `key`, with `current` client preferences
+    /// in effect; `None` for a key that is no row.
+    pub fn row_control(&self, key: &str, current: ClientPreferences) -> Option<RowControl> {
+        self.row(key, None, current).map(|row| row.control)
     }
 
     /// The row at `key`, a client preference or a setting the schema
@@ -639,6 +694,11 @@ impl SettingsModel {
                 (Some(_), Some(path)) => PathValue::Set(path.to_owned()),
             }),
             SettingControl::Model => self.model_control(key, value),
+            SettingControl::Command => RowControl::Command(match (&self.shown, value) {
+                (None, _) => PathValue::Unknown,
+                (Some(_), None) => PathValue::Unset,
+                (Some(_), Some(line)) => PathValue::Set(line.to_owned()),
+            }),
             SettingControl::Switch => RowControl::Switch(
                 self.value_of(key)
                     .and_then(serde_json::Value::as_bool)
@@ -771,6 +831,20 @@ impl SettingsModel {
         self.write(key, Some(serde_json::Value::String(value.to_owned())))
     }
 
+    /// The change for the text typed into the field at `key`, trimmed;
+    /// blank resets the setting. `None` if it already holds that, or
+    /// nothing can be sent now.
+    pub fn set_text(&mut self, key: &str, text: &str) -> Option<SettingsChange> {
+        let text = text.trim();
+        if text.is_empty() {
+            return self.reset(key, ClientPreferences::default());
+        }
+        if self.can_change() && self.value_of(key).and_then(|v| v.as_str()) == Some(text) {
+            return None;
+        }
+        self.write(key, Some(serde_json::Value::String(text.to_owned())))
+    }
+
     /// The change for turning the switch at `key` to `on`; `None` if it
     /// is already so, or nothing can be sent now.
     pub fn set_switch(&mut self, key: &str, on: bool) -> Option<SettingsChange> {
@@ -853,6 +927,36 @@ impl SettingsModel {
         };
         status(&mut level_status);
         model.show(settings, "v1".into(), vec![level_status], file_problems);
+        model
+    }
+
+    /// [`Self::fixture`] at the default level, with the Git settings as
+    /// `git` has them (each set in the file unless at its default); for
+    /// the gallery and tests.
+    pub fn fixture_with_git(git: GitSettings) -> Self {
+        let mut model = Self::default();
+        model.set_status(ConnectionStatus::Connected);
+        let defaults = GitSettings::default();
+        let set = [
+            ("git.setupScript", git.setup_script != defaults.setup_script),
+            (
+                "git.confirmDefaultBranchCommit",
+                git.confirm_default_branch_commit != defaults.confirm_default_branch_commit,
+            ),
+        ];
+        let settings = Settings {
+            git,
+            ..Settings::default()
+        };
+        let status = set
+            .map(|(key, set_in_file)| SettingStatus {
+                key: key.to_owned(),
+                set_in_file,
+                problems: Vec::new(),
+                overridden_by: None,
+            })
+            .into();
+        model.show(settings, "v1".into(), status, Vec::new());
         model
     }
 
@@ -944,6 +1048,7 @@ mod tests {
             RowControl::Choice(options) => options,
             RowControl::Theme(_)
             | RowControl::Path(_)
+            | RowControl::Command(_)
             | RowControl::Note(_)
             | RowControl::Switch(_) => {
                 panic!("{} is no choice", row.key)
@@ -956,6 +1061,7 @@ mod tests {
             RowControl::Theme(options) => options,
             RowControl::Choice(_)
             | RowControl::Path(_)
+            | RowControl::Command(_)
             | RowControl::Note(_)
             | RowControl::Switch(_) => {
                 panic!("{} is no theme", row.key)
@@ -1061,6 +1167,96 @@ mod tests {
         assert_eq!(labels, ["Error", "Warn", "Info", "Debug", "Trace"]);
         assert!(row.modified);
         assert!(row.enabled);
+    }
+
+    fn git_rows(model: &SettingsModel) -> Vec<Row> {
+        page(model, SectionId::SourceControl, "").rows
+    }
+
+    /// Every description in the Source Control section is short: one or
+    /// two sentences.
+    #[test]
+    fn the_source_control_sections_descriptions_are_short() {
+        let model = SettingsModel::fixture_with_git(GitSettings::default());
+        let page = page(&model, SectionId::SourceControl, "");
+        let texts = std::iter::once(page.intro.clone())
+            .chain(page.rows.iter().map(|row| row.description.clone()));
+        for text in texts {
+            let sentences = text.matches(". ").count() + 1;
+            assert!(
+                sentences <= 2 && text.len() <= 140,
+                "too long ({sentences} sentences, {} chars): {text}",
+                text.len()
+            );
+        }
+    }
+
+    /// The Source Control section's settings: the setup script, typed as
+    /// a command, and the default-branch guard's switch, on by default.
+    #[test]
+    fn the_git_section_has_the_setup_script_and_the_guard() {
+        let model = SettingsModel::fixture_with_git(GitSettings::default());
+        let page = page(&model, SectionId::SourceControl, "");
+        assert_eq!(page.title, "Source Control");
+        let rows = page.rows;
+        assert_eq!(
+            rows.iter().map(|row| row.key.as_str()).collect::<Vec<_>>(),
+            ["git.setupScript", "git.confirmDefaultBranchCommit"]
+        );
+        assert_eq!(rows[0].title, "Setup script");
+        assert!(rows[0].description.contains(".worktreeinclude"));
+        assert_eq!(rows[0].control, RowControl::Command(PathValue::Unset));
+        assert!(!rows[0].modified);
+        assert_eq!(rows[1].control, RowControl::Switch(Some(true)));
+
+        let model = SettingsModel::fixture_with_git(GitSettings {
+            setup_script: Some("pnpm i".into()),
+            confirm_default_branch_commit: false,
+        });
+        let rows = git_rows(&model);
+        assert_eq!(
+            rows[0].control,
+            RowControl::Command(PathValue::Set("pnpm i".into()))
+        );
+        assert!(rows[0].modified);
+        assert_eq!(rows[1].control, RowControl::Switch(Some(false)));
+        assert!(
+            SettingsModel::default()
+                .page(SectionId::SourceControl, "", ClientPreferences::default())
+                .rows
+                .iter()
+                .any(|row| row.control == RowControl::Command(PathValue::Unknown))
+        );
+    }
+
+    /// Text typed into the setup script is written as typed, trimmed; a
+    /// blank one resets it, so nothing runs.
+    #[test]
+    fn a_typed_setup_script_is_written_and_a_blank_one_reset() {
+        let mut model = SettingsModel::fixture_with_git(GitSettings::default());
+        let (_, write) = write_of(model.set_text("git.setupScript", "  pnpm i \n").unwrap());
+        assert_eq!(
+            write,
+            SettingWrite {
+                key: "git.setupScript".into(),
+                value: Some(serde_json::Value::String("pnpm i".into())),
+                expected_version: "v1".into(),
+            }
+        );
+        let mut model = SettingsModel::fixture_with_git(GitSettings {
+            setup_script: Some("pnpm i".into()),
+            ..GitSettings::default()
+        });
+        assert_eq!(
+            model.set_text("git.setupScript", "pnpm i"),
+            None,
+            "unchanged"
+        );
+        let (_, write) = write_of(model.set_text("git.setupScript", "  ").unwrap());
+        assert_eq!(write.value, None);
+        // Blank and not set: nothing to do.
+        let mut model = SettingsModel::fixture_with_git(GitSettings::default());
+        assert_eq!(model.set_text("git.setupScript", ""), None);
     }
 
     #[test]
@@ -1414,7 +1610,7 @@ mod tests {
     /// The headlines of the cards a page lists.
     fn headlines(page: &Page) -> Vec<String> {
         match &page.providers {
-            Some(ProviderList::Cards(cards)) => cards.iter().map(|c| c.headline.clone()).collect(),
+            Some(CardList::Cards(cards)) => cards.iter().map(|c| c.headline.clone()).collect(),
             other => panic!("expected cards, got {other:?}"),
         }
     }
@@ -1488,7 +1684,7 @@ mod tests {
         model.show_providers(Vec::new());
         assert_eq!(
             page(&model, SectionId::Providers, "").providers,
-            Some(ProviderList::Placeholder("oneiricd has no providers."))
+            Some(CardList::Placeholder("oneiricd has no providers."))
         );
 
         model.show_providers(vec![claude(false, "Claude Max")]);
@@ -1496,7 +1692,7 @@ mod tests {
         let disconnected = page(&model, SectionId::Providers, "");
         assert_eq!(
             disconnected.providers,
-            Some(ProviderList::Placeholder(
+            Some(CardList::Placeholder(
                 "Not connected to oneiricd. Its providers show once it is."
             ))
         );
@@ -1509,10 +1705,62 @@ mod tests {
         model.set_status(ConnectionStatus::Connected);
         assert_eq!(
             page(&model, SectionId::Providers, "").providers,
-            Some(ProviderList::Placeholder(
-                "Asking oneiricd for its providers…"
-            ))
+            Some(CardList::Placeholder("Asking oneiricd for its providers…"))
         );
+    }
+
+    fn github_sent(checking: bool) -> WireGithub {
+        use oneiric_protocol::git::WireGitProgram;
+        use oneiric_protocol::github::{WireGhCli, WireGhSignIn};
+        WireGithub {
+            checking,
+            checked_at_ms: Some(1),
+            cli: WireGhCli::Found {
+                path: "gh".into(),
+                version: Some("2.106.0".into()),
+                sign_in: WireGhSignIn::SignedIn {
+                    login: "octocat".into(),
+                },
+            },
+            git: WireGitProgram::Found {
+                path: "git".into(),
+                version: Some("2.47.1".into()),
+            },
+            pull_requests: Vec::new(),
+            read_at_ms: None,
+            stale: false,
+            problem: None,
+        }
+    }
+
+    /// Providers are the coding agents only: GitHub and git show under
+    /// Source Control, whose refresh checks them again.
+    #[test]
+    fn git_and_github_show_under_source_control_not_providers() {
+        let mut model =
+            SettingsModel::fixture_with_provider(None, Some(claude(false, "Claude Pro")));
+        model.show_github(github_sent(false));
+        let providers = page(&model, SectionId::Providers, "");
+        assert_eq!(headlines(&providers), ["Ready · Claude Pro"]);
+        assert_eq!(providers.source_control, None);
+
+        let page = page(&model, SectionId::SourceControl, "");
+        let shown = page.source_control.expect("the source control lists");
+        let names = |list: &CardList| match list {
+            CardList::Cards(cards) => cards.iter().map(|card| card.name).collect::<Vec<_>>(),
+            CardList::Placeholder(why) => panic!("{why}"),
+        };
+        assert_eq!(names(&shown.version_control), ["Git"]);
+        assert_eq!(names(&shown.providers), ["GitHub"]);
+        assert_eq!(page.providers, None);
+        assert_eq!(
+            model.refresh_source_control(),
+            Some(SettingsChange::CheckProviders)
+        );
+        model.show_github(github_sent(true));
+        assert_eq!(model.refresh_source_control(), None, "a check runs");
+        model.set_status(ConnectionStatus::Disconnected("gone".into()));
+        assert_eq!(model.refresh_source_control(), None);
     }
 
     #[test]

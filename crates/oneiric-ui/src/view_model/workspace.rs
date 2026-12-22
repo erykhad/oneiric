@@ -33,10 +33,12 @@
 //! modules of their own. Fixtures for the gallery and tests are in
 //! `fixtures`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use oneiric_protocol::git::{WireChangesSource, WireGitRun};
-use oneiric_protocol::usage::WireUsage;
+use oneiric_protocol::github::{WireGithub, WirePullRequest};
+use oneiric_protocol::providers::{WireModel, WireProviderStatus};
+use oneiric_protocol::usage::{WireProvider, WireUsage};
 use oneiric_protocol::{
     ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireMachine,
     WirePermissionMode, WireProject, WireQueuedMessage, WireThread, WireThreadStatus, WireWorktree,
@@ -49,11 +51,18 @@ use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
 use super::cards::PendingAsk;
 use super::changes::{ChangesModel, ChangesRequest};
 use super::commits;
+use super::model_choice::{self, ModelChoice};
+use super::pull_request_panel::{Followed, PullRequestPanel};
+use super::start_from::{
+    NoStartPoints, StartList, StartPick, StartPicker, StartPoints, StartSearch,
+};
 use super::subagents::SubagentsModel;
 use super::transcript::{Actions, Row as TranscriptRow, TranscriptModel};
 use super::usage::UsageMeter;
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, composer_ready};
 
+/// The draft's composer's placeholder while it takes a title.
+pub const TITLE_PLACEHOLDER: &str = "New thread title";
 /// The selected thread's composer's placeholder, as the design labels it.
 pub const MESSAGE_PLACEHOLDER: &str = "Message";
 
@@ -61,15 +70,20 @@ mod approvals;
 mod fixtures;
 mod git;
 pub use self::fixtures::{
-    CHANGES_FIXTURES, CONVERSATION_FIXTURES, HISTORY_FIXTURES, SUBAGENTS_FIXTURES,
+    CHANGES_FIXTURES, CONVERSATION_FIXTURES, GITHUB_FIXTURES, HISTORY_FIXTURES,
+    PULL_REQUESTS_FIXTURES, SUBAGENTS_FIXTURES,
 };
 mod queue;
+mod setup;
 mod sidebar;
 mod status;
 mod submissions;
 
 pub use self::approvals::{ALLOW_ALL_EDITS_LABEL, ALWAYS_ALLOW_LABEL, AlwaysButton, ApprovalCard};
 pub use self::queue::{QUEUE_PLACEHOLDER, QueueEntry, QueueList};
+pub use self::setup::{
+    RETRY_SETUP_LABEL, SKIP_SETUP_LABEL, SetupStepRow, SetupSteps, StepError, StepState,
+};
 pub use self::sidebar::{RowStatus, SidebarEntry};
 pub use self::status::Banner;
 
@@ -120,17 +134,20 @@ pub struct ThreadRow {
     pub worktree: Option<WireWorktree>,
     /// The git action it runs, or ran last.
     pub git: Option<WireGitRun>,
+    /// The model it keeps as its own.
+    pub model: Option<String>,
+    /// What goes before the first message sent to it (an issue it
+    /// started from), until its first turn.
+    pub seed: Option<String>,
 }
 
-/// What a thread's composer says about its worktree, at the end of its
-/// hint line (the design's "eng-412 · worktree").
+/// What a thread's composer says about its ready worktree, at the end of
+/// its hint line (the design's "eng-412 · worktree").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeHint {
     pub text: String,
-    /// The worktree's folder, or what it waits for, or why it failed.
+    /// The worktree's folder.
     pub tooltip: String,
-    /// It could not be made: shown as an error.
-    pub failed: bool,
 }
 
 /// The chip on a thread's composer that says the permission mode it keeps
@@ -229,8 +246,8 @@ pub enum Center {
     Thread { title: String, project: String },
     /// A new thread in `project` (its name), to be run in `root` (`None`
     /// for no project). The composer is shown. `worktree` is whether it is
-    /// to work in a git worktree of its own; `None` for no project, which
-    /// has no repository to make one of.
+    /// to work in a git worktree of its own; `None` for no project, or one
+    /// with no git repository to make one of.
     Draft {
         project: String,
         root: Option<String>,
@@ -239,13 +256,14 @@ pub enum Center {
 }
 
 /// What the right pane shows, as Zed's dock shows one panel at a time:
-/// the review (Changes and History) or the subagents. Each has a button
-/// at the status bar's end that shows it, or hides the pane while it is
-/// shown.
+/// the review (Changes and History), the subagents, or the pull requests.
+/// Each has a button at the status bar's end that shows it, or hides the
+/// pane while it is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RightPanel {
     Review,
     Subagents,
+    PullRequests,
 }
 
 /// The right pane's tabs: a thread's changes, and its history.
@@ -413,6 +431,19 @@ pub struct WorkspaceModel {
     /// The draft's choice of a worktree, once the user made one; until
     /// then it is its project's last choice.
     draft_worktree: Option<bool>,
+    /// What the draft starts from: an issue, and its worktree's base
+    /// branch (ADR 0022).
+    start: StartPicker,
+    /// Whether each project's folder has a git repository, as the daemon
+    /// last said when a draft in it asked.
+    repositories: HashMap<ProjectId, bool>,
+    /// The draft's choice of a model, once the user made one.
+    draft_model: Option<String>,
+    /// The models the provider's program offers, as the daemon last sent
+    /// them.
+    models: Vec<WireModel>,
+    /// The user's `providers.claude.model`, as the daemon last sent it.
+    model_setting: Option<String>,
     /// The row whose name is being edited, if any: one at a time.
     renaming: Option<Target>,
     /// A thread this window created, to select when its row arrives (the
@@ -441,9 +472,15 @@ pub struct WorkspaceModel {
     machine: Option<WireMachine>,
     /// The plan usage the daemon last sent, for the usage meter.
     usage: Option<WireUsage>,
+    /// Each thread's pull request, as the daemon last read it through the
+    /// user's `gh` (ADR 0020).
+    pull_requests: HashMap<ThreadId, WirePullRequest>,
     /// `providers.claude.autoResume` as the daemon last sent it, for what
     /// following the setting means.
     auto_resume_setting: Option<bool>,
+    /// The `git.confirmDefaultBranchCommit` setting: whether the git
+    /// button asks before committing on the default branch.
+    commit_guard_setting: bool,
     /// The time the sidebar's and the History tab's ages are worked out
     /// at, in milliseconds since the Unix epoch, as the view last said
     /// ([`Self::set_now`]).
@@ -467,6 +504,14 @@ pub struct WorkspaceModel {
     commit_box: CommitBoxState,
     /// The subagent the daemon was last asked to follow.
     subagent_followed: Option<(ThreadId, String)>,
+    /// That thread's pull requests, for the Pull requests panel.
+    pull_request_panel: PullRequestPanel,
+    /// The thread and pull request the daemon was last asked to follow
+    /// for the panel.
+    pull_requests_followed: Followed,
+    /// Counts what may have changed in the panel, so its rows are laid out
+    /// only then.
+    pull_request_revision: u64,
 }
 
 impl Default for WorkspaceModel {
@@ -478,6 +523,11 @@ impl Default for WorkspaceModel {
             archived_open: false,
             selection: Selection::Draft(Group::NoProject),
             draft_worktree: None,
+            start: StartPicker::default(),
+            repositories: HashMap::new(),
+            draft_model: None,
+            models: Vec::new(),
+            model_setting: None,
             renaming: None,
             opening: None,
             opened: None,
@@ -493,7 +543,9 @@ impl Default for WorkspaceModel {
             submissions: Submissions::default(),
             machine: None,
             usage: None,
+            pull_requests: HashMap::new(),
             auto_resume_setting: None,
+            commit_guard_setting: true,
             now_ms: 0,
             utc_offset_ms: 0,
             transcript: TranscriptModel::default(),
@@ -503,6 +555,9 @@ impl Default for WorkspaceModel {
             commit_draft: None,
             commit_box: CommitBoxState::default(),
             subagent_followed: None,
+            pull_request_panel: PullRequestPanel::default(),
+            pull_requests_followed: Followed::default(),
+            pull_request_revision: 0,
         }
     }
 }
@@ -555,6 +610,7 @@ impl WorkspaceModel {
         self.transcript.show(selected);
         self.subagents.show(selected);
         self.changes.show(selected);
+        self.pull_request_panel_mut().show(selected);
         Some(selected)
     }
 
@@ -612,6 +668,46 @@ impl WorkspaceModel {
         Some(open)
     }
 
+    /// The selected thread's pull requests, for the Pull requests panel.
+    pub fn pull_request_panel(&self) -> &PullRequestPanel {
+        &self.pull_request_panel
+    }
+
+    /// The same, to change what it shows: it is laid out again.
+    pub fn pull_request_panel_mut(&mut self) -> &mut PullRequestPanel {
+        self.pull_request_revision += 1;
+        &mut self.pull_request_panel
+    }
+
+    /// The same, to keep its text fields in step or ask it something once,
+    /// which changes nothing it shows.
+    pub fn pull_request_boxes(&mut self) -> &mut PullRequestPanel {
+        &mut self.pull_request_panel
+    }
+
+    /// Changes whenever what the panel shows may have.
+    pub fn pull_request_revision(&self) -> u64 {
+        self.pull_request_revision
+    }
+
+    /// What the daemon should follow for the Pull requests panel, if that
+    /// changed since it was last asked: the selected thread, the pull
+    /// request open and whether its diffs show, while the panel shows, nothing while it does not (so
+    /// GitHub is asked nothing for a panel nobody sees). `None` when
+    /// nothing changed.
+    pub fn follow_pull_requests(&mut self) -> Option<Followed> {
+        let wanted = if self.shows_panel(RightPanel::PullRequests) {
+            self.pull_request_panel.follow()
+        } else {
+            Followed::default()
+        };
+        if wanted == self.pull_requests_followed {
+            return None;
+        }
+        self.pull_requests_followed = wanted;
+        Some(wanted)
+    }
+
     /// The selected thread's conversation, as rows, as of the time the
     /// view last gave ([`Self::set_now`]).
     pub fn transcript_rows(&self) -> Vec<TranscriptRow> {
@@ -661,6 +757,10 @@ impl WorkspaceModel {
     pub fn set_status(&mut self, status: ConnectionStatus) {
         if status != ConnectionStatus::Connected {
             self.usage = None;
+            if !self.pull_requests.is_empty() {
+                self.pull_requests.clear();
+                self.rebuild();
+            }
         }
         self.status = status;
     }
@@ -821,10 +921,12 @@ impl WorkspaceModel {
                 Center::Draft {
                     project: self.group_name(group),
                     root: project.map(|project| project.root.clone()),
-                    worktree: project.map(|project| {
-                        self.draft_worktree
-                            .unwrap_or(project.new_threads_in_worktree)
-                    }),
+                    worktree: project
+                        .filter(|project| self.repositories.get(&project.id) != Some(&false))
+                        .map(|project| {
+                            self.draft_worktree
+                                .unwrap_or(project.new_threads_in_worktree)
+                        }),
                 }
             }
         }
@@ -925,16 +1027,190 @@ impl WorkspaceModel {
     /// sidebar goes back from the archive to the projects, where the new
     /// thread will be.
     pub fn start_draft(&mut self, group: Group) {
-        self.selection = Selection::Draft(group);
-        self.draft_worktree = None;
+        self.show_draft(group);
         self.archived_open = false;
         self.rebuild();
+    }
+
+    /// Show a new draft in `group`, with nothing chosen: every way to a
+    /// draft goes through here, so none keeps what was picked for another
+    /// one, whose project may be another.
+    fn show_draft(&mut self, group: Group) {
+        self.selection = Selection::Draft(group);
+        self.draft_worktree = None;
+        self.start.reset();
+        self.draft_model = None;
     }
 
     /// Choose whether the draft's thread works in a worktree of its own
     /// (a draft in no project has none to choose).
     pub fn set_draft_worktree(&mut self, worktree: bool) {
         self.draft_worktree = Some(worktree);
+    }
+
+    /// What the draft starts from, and what is offered.
+    pub fn start_picker(&self) -> &StartPicker {
+        &self.start
+    }
+
+    /// The project the draft is in, if it is in one.
+    fn draft_project(&self) -> Option<ProjectId> {
+        match self.selection {
+            Selection::Draft(group) => group.project_id(),
+            Selection::Thread(_) => None,
+        }
+    }
+
+    /// Whether the draft is to work in a worktree of its own.
+    fn draft_in_worktree(&self) -> bool {
+        matches!(
+            self.center(),
+            Center::Draft {
+                worktree: Some(true),
+                ..
+            }
+        )
+    }
+
+    /// Whether the draft offers what a git repository gives: a new
+    /// worktree, its base branch and an issue. Only once the daemon said
+    /// its project has one (this time, or for an earlier draft).
+    pub fn draft_has_repository(&self) -> bool {
+        self.draft_project()
+            .is_some_and(|project| self.repositories.get(&project) == Some(&true))
+    }
+
+    /// The search that says whether a new draft's project has a git
+    /// repository and where a new branch starts in it, once
+    /// (`find_start_points` for its project); not while there is no
+    /// connection to ask it on.
+    pub fn first_start_search(&mut self) -> Option<(ProjectId, StartSearch)> {
+        if self.status != ConnectionStatus::Connected {
+            return None;
+        }
+        let project = self.draft_project()?;
+        Some((project, self.start.first_search()?))
+    }
+
+    /// The draft's picker `list` opens: the search to send at once.
+    pub fn open_start_list(&mut self, list: StartList) -> Option<(ProjectId, StartSearch)> {
+        let project = self.draft_project()?;
+        Some((project, self.start.open(list)))
+    }
+
+    /// The search in `list` is now `query`: returns its id, to send with
+    /// [`Self::start_search_for`] once typing pauses.
+    pub fn set_start_query(&mut self, list: StartList, query: &str) -> u64 {
+        self.start.set_query(list, query)
+    }
+
+    /// The search to send for id `search`, unless typing in `list` has
+    /// gone on since.
+    pub fn start_search_for(
+        &self,
+        list: StartList,
+        search: u64,
+    ) -> Option<(ProjectId, StartSearch)> {
+        let project = self.draft_project()?;
+        Some((project, self.start.search_for(list, search)?))
+    }
+
+    /// What the daemon found for the picker's search `search`.
+    pub fn start_points(&mut self, search: u64, found: Result<StartPoints, NoStartPoints>) {
+        let answered = found.is_ok();
+        let repository = match &found {
+            Ok(found) => Some(!found.no_repository),
+            // Not known: they are offered, and their lists say why.
+            Err(NoStartPoints::Refused(_)) => Some(true),
+            Err(NoStartPoints::Unanswered(_)) => None,
+        };
+        if self.start.found(search, found)
+            && let (Some(project), Some(repository)) = (self.draft_project(), repository)
+        {
+            if answered {
+                self.repositories.insert(project, repository);
+            } else {
+                self.repositories.entry(project).or_insert(repository);
+            }
+        }
+    }
+
+    /// Pick what a row of the draft's pickers stands for.
+    pub fn pick_start(&mut self, pick: StartPick) {
+        self.start.pick(pick);
+    }
+
+    /// Whether the draft's composer can send `text`: something typed, or
+    /// a picked issue to name the thread after.
+    pub fn draft_ready(&self, text: &str) -> bool {
+        composer_ready(text) || self.start.issue().is_some()
+    }
+
+    /// What the draft's composer says while empty: the title the thread
+    /// gets if nothing is typed, or that it takes one.
+    pub fn draft_placeholder(&self) -> &str {
+        self.start
+            .issue()
+            .map_or(TITLE_PLACEHOLDER, |issue| issue.title.as_str())
+    }
+
+    /// The models to choose from, as the daemon last sent them with its
+    /// providers.
+    pub fn set_providers(&mut self, providers: &[WireProviderStatus]) {
+        self.models = providers
+            .iter()
+            .find(|status| status.provider == WireProvider::Claude)
+            .map(|status| status.models.clone())
+            .unwrap_or_default();
+    }
+
+    /// The model a thread without one of its own runs: the user's
+    /// setting, as the daemon last sent it.
+    pub fn set_model_setting(&mut self, model: Option<String>) {
+        self.model_setting = model.filter(|model| !model.trim().is_empty());
+    }
+
+    /// The composer's model picker, for the selected thread or the draft;
+    /// `None` while no models are known.
+    pub fn model_choice(&self) -> Option<ModelChoice> {
+        let own = match self.selection {
+            Selection::Draft(_) => self.draft_model.as_deref(),
+            Selection::Thread(id) => self.thread(id)?.model.as_deref(),
+        };
+        model_choice::choice(&self.models, own, self.model_setting.as_deref())
+    }
+
+    /// Choose the model named `value`: the draft keeps it for its thread;
+    /// for the selected thread, the command that says so (its next turn
+    /// runs on it). `None` if there is nothing to send.
+    pub fn choose_model(&mut self, value: &str) -> Option<(SubmissionId, WireCommand)> {
+        match self.selection {
+            Selection::Draft(_) => {
+                self.draft_model = Some(value.to_owned());
+                None
+            }
+            Selection::Thread(thread_id) => {
+                if self.thread(thread_id)?.model.as_deref() == Some(value) {
+                    return None;
+                }
+                self.submit(
+                    Pending::Model,
+                    WireCommand::SetThreadModel {
+                        thread_id,
+                        model: Some(value.to_owned()),
+                    },
+                )
+            }
+        }
+    }
+
+    /// What the selected thread's composer says goes with the first
+    /// message: the first line of its seed (the issue it started from),
+    /// until its first turn.
+    pub fn seed_note(&self) -> Option<String> {
+        let seed = self.thread(self.selected_thread()?)?.seed.as_deref()?;
+        let first = seed.lines().next().unwrap_or_default().trim();
+        Some(format!("Sent with your first message: {first}"))
     }
 
     /// Hide or show `group`'s threads.
@@ -961,27 +1237,38 @@ impl WorkspaceModel {
         let Selection::Draft(group) = self.selection else {
             return None;
         };
-        let command = match (group.project_id(), self.center()) {
-            (
-                Some(project_id),
-                Center::Draft {
-                    worktree: Some(true),
-                    ..
-                },
-            ) => WireCommand::CreateThreadInWorktree {
-                title: title.to_owned(),
+        // A thread from an issue is named after it unless the user typed
+        // a title.
+        let named = match self.start.issue() {
+            Some(issue) if !composer_ready(title) => issue.title.clone(),
+            _ => title.to_owned(),
+        };
+        let model = self.draft_model.clone();
+        let command = match group.project_id() {
+            Some(project_id) if self.draft_in_worktree() => WireCommand::CreateThreadInWorktree {
+                title: named,
                 project_id,
+                start: Some(self.start.worktree_start()),
+                model,
             },
-            (project_id, _) => WireCommand::CreateThread {
-                title: title.to_owned(),
+            project_id => WireCommand::CreateThread {
+                title: named,
                 project_id,
+                model,
+                issue: self.start.issue().cloned(),
             },
         };
         let pending = Pending::Thread {
             title: title.to_owned(),
             draft: group,
+            issue: self.start.issue().cloned(),
         };
         let submitted = self.submit(pending, command);
+        // It goes with the text, so a second Enter starts no second thread
+        // from it.
+        if submitted.is_some() {
+            self.start.pick(StartPick::NoIssue);
+        }
         if submitted.is_some() && self.archived_open {
             self.archived_open = false;
             self.rebuild();
@@ -1041,27 +1328,56 @@ impl WorkspaceModel {
         })
     }
 
-    /// What the selected thread's composer says about its worktree; `None`
-    /// if it has none, or for a draft.
+    /// What the selected thread's composer says about its worktree once
+    /// it is ready; `None` if it has none, for a draft, and while its
+    /// setup shows over the composer ([`Self::setup_steps`]), which says
+    /// more.
     pub fn worktree_hint(&self) -> Option<WorktreeHint> {
         let worktree = self.thread(self.selected_thread()?)?.worktree.as_ref()?;
-        Some(match &worktree.status {
-            WireWorktreeStatus::Creating => WorktreeHint {
-                text: format!("{} · making worktree…", worktree.branch),
-                tooltip: "Messages wait until the worktree is ready.".into(),
-                failed: false,
-            },
-            WireWorktreeStatus::Ready { path } => WorktreeHint {
+        match &worktree.status {
+            WireWorktreeStatus::Ready { path } if worktree.setup.is_none() => Some(WorktreeHint {
                 text: format!("{} · worktree", worktree.branch),
                 tooltip: path.clone(),
-                failed: false,
-            },
-            WireWorktreeStatus::Failed { message } => WorktreeHint {
-                text: "Worktree failed".into(),
-                tooltip: message.clone(),
-                failed: true,
-            },
-        })
+            }),
+            _ => None,
+        }
+    }
+
+    /// The selected thread's worktree setup, over its composer, while the
+    /// daemon lists its steps (ADR 0021); `None` once it is ready with no
+    /// failed setup script.
+    pub fn setup_steps(&self) -> Option<SetupSteps> {
+        let thread_id = self.selected_thread()?;
+        let worktree = self.thread(thread_id)?.worktree.as_ref()?;
+        SetupSteps::of(worktree, self.submissions.setting_up(thread_id))
+    }
+
+    /// The command that retries the failed step of the selected thread's
+    /// worktree setup; `None` if none failed, or one is on its way.
+    pub fn submit_retry_setup(&mut self) -> Option<(SubmissionId, WireCommand)> {
+        let steps = self.setup_steps()?;
+        if !steps.can_retry || steps.waiting {
+            return None;
+        }
+        let thread_id = self.selected_thread()?;
+        self.submit(
+            Pending::Setup { thread_id },
+            WireCommand::RetryWorktreeSetup { thread_id },
+        )
+    }
+
+    /// The command that goes on without the selected thread's failed
+    /// setup script; `None` if it did not fail, or one is on its way.
+    pub fn submit_skip_setup(&mut self) -> Option<(SubmissionId, WireCommand)> {
+        let steps = self.setup_steps()?;
+        if !steps.can_skip || steps.waiting {
+            return None;
+        }
+        let thread_id = self.selected_thread()?;
+        self.submit(
+            Pending::Setup { thread_id },
+            WireCommand::SkipWorktreeSetup { thread_id },
+        )
     }
 
     /// Whether the selected thread is running a turn (waiting for a usage
@@ -1561,8 +1877,18 @@ impl WorkspaceModel {
         }
         self.notice = Some(outcome);
         match pending? {
-            Pending::Thread { title, .. } if composer.is_empty() && !title.is_empty() => {
-                Some(Restore::Composer(title))
+            Pending::Thread {
+                title,
+                draft,
+                issue,
+            } => {
+                if self.selection == Selection::Draft(draft)
+                    && self.start.issue().is_none()
+                    && let Some(issue) = issue
+                {
+                    self.start.pick(StartPick::Issue(issue));
+                }
+                (composer.is_empty() && !title.is_empty()).then_some(Restore::Composer(title))
             }
             Pending::Message { text } if composer.is_empty() && !text.is_empty() => {
                 Some(Restore::Message(text))
@@ -1579,6 +1905,25 @@ impl WorkspaceModel {
     /// The plan usage the daemon sent; `None` when there is none to show.
     pub fn set_usage(&mut self, usage: Option<WireUsage>) {
         self.usage = usage;
+    }
+
+    /// GitHub as the daemon last read it: each thread's pull request, for
+    /// its sidebar row.
+    pub fn set_github(&mut self, github: &WireGithub) {
+        let login = match &github.cli {
+            oneiric_protocol::github::WireGhCli::Found {
+                sign_in: oneiric_protocol::github::WireGhSignIn::SignedIn { login },
+                ..
+            } => Some(login.clone()),
+            _ => None,
+        };
+        self.pull_request_panel_mut().set_login(login);
+        self.pull_requests = github
+            .pull_requests
+            .iter()
+            .map(|pull| (pull.thread_id, pull.pull_request.clone()))
+            .collect();
+        self.rebuild();
     }
 
     pub fn usage(&self) -> Option<&WireUsage> {
@@ -1599,6 +1944,11 @@ impl WorkspaceModel {
 
     /// The setting a thread with no choice of its own follows
     /// (`providers.claude.autoResume`), as the daemon last sent it.
+    /// The `git.confirmDefaultBranchCommit` setting, as the daemon sent it.
+    pub fn set_commit_guard_setting(&mut self, on: bool) {
+        self.commit_guard_setting = on;
+    }
+
     pub fn set_auto_resume_setting(&mut self, on: Option<bool>) {
         self.auto_resume_setting = on;
     }
@@ -1761,7 +2111,10 @@ impl WorkspaceModel {
             };
             let before = listed.as_deref().unwrap_or(&self.entries);
             let next = sidebar::neighbour(before, id, shown);
-            self.selection = next.map_or(Selection::Draft(group), Selection::Thread);
+            match next {
+                Some(thread) => self.selection = Selection::Thread(thread),
+                None => self.show_draft(group),
+            }
         }
         self.rebuild();
     }
@@ -1787,6 +2140,7 @@ impl WorkspaceModel {
                 collapsed: &collapsed,
                 selection: self.selection,
                 renaming: self.renaming,
+                pull_requests: &self.pull_requests,
             },
         )
     }
@@ -1838,7 +2192,7 @@ impl WorkspaceModel {
                 .is_none_or(|id| self.project(id).is_some_and(|project| !project.archived)),
         };
         if !selection_exists {
-            self.selection = Selection::Draft(Group::NoProject);
+            self.show_draft(Group::NoProject);
         }
         if let Some(target) = self.renaming
             && self.name_of(target).is_none()
@@ -1851,6 +2205,7 @@ impl WorkspaceModel {
             collapsed: &self.collapsed,
             selection: self.selection,
             renaming: self.renaming,
+            pull_requests: &self.pull_requests,
         };
         self.entries = if self.archived_open {
             sidebar::archived_entries(&self.projects, &self.threads, &shown)
@@ -1910,21 +2265,32 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         permission_mode: thread.permission_mode,
         worktree: thread.worktree.as_deref().cloned(),
         git: thread.git.as_deref().cloned(),
+        seed: thread.seed.clone(),
+        model: thread.model.clone(),
     }
 }
 
 /// Whether deleting `thread` removes a worktree of its own: one ready or
-/// still being made. One that failed left nothing to lose.
+/// still being made, or one git made before copying files into it
+/// failed. One git could not make left nothing to lose.
 fn has_worktree(thread: &ThreadRow) -> bool {
-    thread
-        .worktree
-        .as_ref()
-        .is_some_and(|worktree| !matches!(worktree.status, WireWorktreeStatus::Failed { .. }))
+    thread.worktree.as_ref().is_some_and(|worktree| {
+        !matches!(
+            worktree.status,
+            WireWorktreeStatus::Failed { path: None, .. }
+        )
+    })
 }
 #[cfg(test)]
 mod tests {
+    use oneiric_protocol::{
+        WireSetupFailure, WireSetupStep, WireSetupStepKind, WireSetupStepState, WireWorktreeSetup,
+    };
+
     use super::*;
     use crate::view_model::Tone;
+    use oneiric_protocol::providers::{WireProgram, WireSignIn};
+    use oneiric_protocol::start::{WireIssueRef, WireStartFrom, WireStartKind, WireStartPoint};
 
     #[test]
     fn the_account_is_the_daemons_user_and_machine() {
@@ -1973,6 +2339,7 @@ mod tests {
 
     fn thread(id: u64, project_id: Option<u64>, title: &str) -> WireThread {
         WireThread {
+            model: None,
             thread_id: ThreadId::new(id),
             project_id: project_id.map(ProjectId::new),
             title: title.into(),
@@ -1987,6 +2354,7 @@ mod tests {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         }
     }
 
@@ -2223,6 +2591,8 @@ mod tests {
         assert_eq!(
             command,
             WireCommand::CreateThread {
+                issue: None,
+                model: None,
                 title: "Fix login".into(),
                 project_id: Some(ProjectId::new(2)),
             }
@@ -2259,8 +2629,10 @@ mod tests {
         assert_eq!(
             command,
             WireCommand::CreateThreadInWorktree {
+                model: None,
                 title: "Fix login".into(),
                 project_id: ProjectId::new(2),
+                start: Some(WireStartFrom::DefaultBranch),
             }
         );
         // A new draft starts from the project's choice again.
@@ -2280,50 +2652,465 @@ mod tests {
         ));
     }
 
-    /// The selected thread's composer says where it works: its branch in
-    /// its worktree, the worktree being made, or why it could not be.
+    fn issue_418() -> WireStartPoint {
+        WireStartPoint::Issue {
+            number: 418,
+            title: "CSV export breaks on emoji".into(),
+            branch: "418-csv-export-breaks-on-emoji".into(),
+        }
+    }
+
+    fn repository() -> Result<StartPoints, NoStartPoints> {
+        Ok(StartPoints {
+            base: Some("origin/main".into()),
+            ..StartPoints::default()
+        })
+    }
+
+    /// A project with no git offers no worktree, base branch or issue, and
+    /// its thread works in its folder, though its last one asked for a
+    /// worktree.
+    #[test]
+    fn a_draft_in_a_project_with_no_git_offers_no_worktree() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        let project = Group::Project(ProjectId::new(1));
+        model.start_draft(project);
+        model.set_draft_worktree(true);
+        assert!(!model.draft_has_repository(), "not until the daemon said");
+        let (_, first) = model.first_start_search().unwrap();
+        model.start_points(
+            first.id,
+            Ok(StartPoints {
+                no_repository: true,
+                ..StartPoints::default()
+            }),
+        );
+        assert!(!model.draft_has_repository());
+        assert!(matches!(
+            model.center(),
+            Center::Draft { worktree: None, .. }
+        ));
+        let (_, command) = model.submit_create_thread("t").unwrap();
+        assert!(
+            matches!(command, WireCommand::CreateThread { .. }),
+            "{command:?}"
+        );
+        // `git init` meanwhile: the next draft asks again.
+        model.start_draft(project);
+        let (_, again) = model.first_start_search().unwrap();
+        model.start_points(again.id, repository());
+        assert!(model.draft_has_repository());
+        model.start_draft(project);
+        assert!(model.draft_has_repository(), "known for the next draft");
+        // Asked and not answered, they are offered, and say why.
+        model.start_draft(Group::Project(ProjectId::new(2)));
+        let (_, asked) = model.first_start_search().unwrap();
+        model.start_points(
+            asked.id,
+            Err(NoStartPoints::Refused("the folder is gone".into())),
+        );
+        assert!(model.draft_has_repository());
+    }
+
+    /// Open the issue picker, answer its search with issue 418 and pick
+    /// it.
+    fn pick_issue_418(model: &mut WorkspaceModel) {
+        let (project, search) = model.open_start_list(StartList::Issues).unwrap();
+        assert_eq!(project, ProjectId::new(1));
+        assert_eq!(search.kind, WireStartKind::Issue);
+        model.start_points(
+            search.id,
+            Ok(StartPoints {
+                points: vec![issue_418()],
+                ..StartPoints::default()
+            }),
+        );
+        let row = model.start_picker().rows(StartList::Issues).remove(0);
+        model.pick_start(row.pick);
+    }
+
+    /// A draft's worktree starts a new branch from the base branch picked,
+    /// named after the issue picked, which also names the thread when
+    /// nothing is typed (ADR 0022).
+    #[test]
+    fn a_drafts_worktree_starts_from_the_issue_and_base_picked() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.start_draft(Group::Project(ProjectId::new(1)));
+        model.set_draft_worktree(true);
+        let (project, first) = model.first_start_search().unwrap();
+        assert_eq!(project, ProjectId::new(1));
+        assert_eq!(model.first_start_search(), None, "once");
+        model.start_points(first.id, repository());
+        assert!(!model.draft_ready(""));
+        pick_issue_418(&mut model);
+        assert!(model.draft_ready(""), "the issue names the thread");
+        assert_eq!(model.draft_placeholder(), "CSV export breaks on emoji");
+        model.pick_start(StartPick::Base("release/2".into()));
+        let (_, command) = model.submit_create_thread("").unwrap();
+        assert_eq!(
+            command,
+            WireCommand::CreateThreadInWorktree {
+                title: "CSV export breaks on emoji".into(),
+                project_id: ProjectId::new(1),
+                start: Some(WireStartFrom::Issue {
+                    number: 418,
+                    title: "CSV export breaks on emoji".into(),
+                    seed: true,
+                    base: Some("release/2".into()),
+                }),
+                model: None,
+            }
+        );
+    }
+
+    /// In the current checkout the issue goes with the thread too, and the
+    /// base branch plays no part. A draft in no project has neither.
+    #[test]
+    fn an_issue_can_be_picked_for_the_current_checkout() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.start_draft(Group::Project(ProjectId::new(1)));
+        pick_issue_418(&mut model);
+        model.pick_start(StartPick::Base("release/2".into()));
+        let (_, command) = model.submit_create_thread("Fix the export").unwrap();
+        assert_eq!(
+            command,
+            WireCommand::CreateThread {
+                title: "Fix the export".into(),
+                project_id: Some(ProjectId::new(1)),
+                model: None,
+                issue: Some(WireIssueRef {
+                    number: 418,
+                    title: "CSV export breaks on emoji".into(),
+                }),
+            }
+        );
+        model.start_draft(Group::NoProject);
+        assert_eq!(model.open_start_list(StartList::Issues), None);
+        assert!(
+            !model.draft_ready(""),
+            "the last draft's issue went with it"
+        );
+    }
+
+    /// Sent once, the issue leaves the draft as its text does, so a second
+    /// Enter starts no second thread from it; refused, it comes back.
+    #[test]
+    fn a_sent_issue_leaves_the_draft_and_comes_back_if_it_failed() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.start_draft(Group::Project(ProjectId::new(1)));
+        pick_issue_418(&mut model);
+        let (id, _) = model.submit_create_thread("").unwrap();
+        assert!(!model.draft_ready(""));
+        model.command_outcome(id, CommandOutcome::Rejected("no".into()), "");
+        assert_eq!(model.start_picker().issue().unwrap().number, 418);
+    }
+
+    /// A draft the window falls back to (its last thread was archived, its
+    /// project deleted) keeps nothing picked for the draft before it.
+    #[test]
+    fn a_draft_fallen_back_to_keeps_no_pick_of_another() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.set_providers(&[claude_with_models()]);
+        model.start_draft(Group::Project(ProjectId::new(1)));
+        model.set_draft_worktree(true);
+        model.choose_model("opus");
+        pick_issue_418(&mut model);
+        model.remove_project(ProjectId::new(1));
+        assert_eq!(model.selection(), Selection::Draft(Group::NoProject));
+        assert_eq!(model.start_picker().issue(), None);
+        assert_eq!(model.model_choice().unwrap().label, "Default");
+
+        // The only thread there is, archived: a draft in its place, with
+        // what was picked before the thread was shown gone.
+        let mut model = WorkspaceModel::default();
+        model.set_status(ConnectionStatus::Connected);
+        let mut only = thread(9, None, "only");
+        model.show_snapshot(&[], std::slice::from_ref(&only));
+        model.start_draft(Group::NoProject);
+        model.pick_start(StartPick::Base("release/2".into()));
+        model.select_thread(ThreadId::new(9));
+        only.archived_at_ms = Some(1);
+        model.upsert_thread(&only);
+        assert_eq!(model.selection(), Selection::Draft(Group::NoProject));
+        assert_eq!(
+            model.start_picker().worktree_start(),
+            WireStartFrom::DefaultBranch
+        );
+    }
+
+    /// While the daemon is away a draft asks nothing, and asks once it is
+    /// back: a question lost with the connection says nothing of git.
+    #[test]
+    fn a_draft_asks_for_its_repository_once_connected() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.start_draft(Group::Project(ProjectId::new(1)));
+        let (_, lost) = model.first_start_search().unwrap();
+        model.set_status(ConnectionStatus::Disconnected("gone".into()));
+        model.start_points(lost.id, Err(NoStartPoints::Unanswered("gone".into())));
+        assert!(!model.draft_has_repository());
+        assert_eq!(model.first_start_search(), None);
+        model.set_status(ConnectionStatus::Connected);
+        assert!(model.first_start_search().is_some());
+    }
+
+    fn claude_with_models() -> WireProviderStatus {
+        let models = [("default", "Default (recommended)"), ("opus", "Opus")];
+        WireProviderStatus {
+            provider: WireProvider::Claude,
+            checking: false,
+            checked_at_ms: None,
+            program: WireProgram::Unchecked,
+            sign_in: WireSignIn::Unknown,
+            models: models
+                .map(|(value, label)| WireModel {
+                    value: value.into(),
+                    label: label.into(),
+                    description: None,
+                    default: value == "default",
+                })
+                .into(),
+        }
+    }
+
+    /// The model picked in a draft goes with its thread; one picked in a
+    /// thread is sent, and shows once the daemon's row has it.
+    #[test]
+    fn the_model_picked_is_the_drafts_or_the_threads() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.start_draft(Group::NoProject);
+        assert_eq!(model.model_choice(), None, "no models known yet");
+        model.set_providers(&[claude_with_models()]);
+        assert_eq!(model.model_choice().unwrap().label, "Default");
+        model.set_model_setting(Some("opus".into()));
+        assert_eq!(model.model_choice().unwrap().label, "Opus");
+        assert_eq!(model.choose_model("default"), None, "kept for the thread");
+        assert_eq!(model.model_choice().unwrap().label, "Default");
+        let (_, command) = model.submit_create_thread("t").unwrap();
+        assert!(
+            matches!(&command, WireCommand::CreateThread { model: Some(m), .. } if m == "default"),
+            "{command:?}"
+        );
+
+        model.select_thread(ThreadId::new(1));
+        assert_eq!(model.model_choice().unwrap().label, "Opus", "the setting");
+        let (_, command) = model.choose_model("default").unwrap();
+        assert_eq!(
+            command,
+            WireCommand::SetThreadModel {
+                thread_id: ThreadId::new(1),
+                model: Some("default".into()),
+            }
+        );
+        let mut row = thread(1, Some(1), "t");
+        row.model = Some("default".into());
+        model.upsert_thread(&row);
+        assert_eq!(model.model_choice().unwrap().label, "Default");
+        assert_eq!(model.choose_model("default"), None, "chosen already");
+    }
+
+    /// A thread's seed (an issue it started from) goes with its first
+    /// message: its composer says so, by the issue's first line.
+    #[test]
+    fn a_threads_seed_is_named_on_its_composer() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        let mut row = thread(9, Some(1), "CSV export breaks on emoji");
+        row.seed = Some("Issue #12345: CSV export breaks on emoji\nhttps://x\n\nBody".into());
+        model.upsert_thread(&row);
+        model.select_thread(ThreadId::new(9));
+        assert_eq!(
+            model.seed_note().as_deref(),
+            Some("Sent with your first message: Issue #12345: CSV export breaks on emoji")
+        );
+        row.seed = None;
+        model.upsert_thread(&row);
+        assert_eq!(model.seed_note(), None);
+    }
+
+    /// The selected thread's composer says which branch its ready
+    /// worktree is on; while the worktree is made or set up, or a step
+    /// failed, its steps over the composer say it instead.
     #[test]
     fn the_composer_says_which_worktree_the_thread_works_in() {
         let mut model = WorkspaceModel::fixture_with_projects();
         model.select_thread(ThreadId::new(1));
         assert_eq!(model.worktree_hint(), None);
-        let with = |status| {
+        let with = |status, setup| {
             archived(thread(1, Some(1), "t"), |t| {
                 t.worktree = Some(Box::new(WireWorktree {
                     branch: "oneiric/thread-1".into(),
                     status,
+                    setup_failure: None,
+                    setup,
                 }));
             })
         };
-        model.upsert_thread(&with(WireWorktreeStatus::Creating));
-        assert_eq!(
-            model.worktree_hint(),
-            Some(WorktreeHint {
-                text: "oneiric/thread-1 · making worktree…".into(),
-                tooltip: "Messages wait until the worktree is ready.".into(),
-                failed: false,
-            })
-        );
-        model.upsert_thread(&with(WireWorktreeStatus::Ready {
-            path: "C:\\wt\\app\\thread-1".into(),
-        }));
+        let creating = WireWorktreeSetup {
+            steps: vec![WireSetupStep {
+                step: WireSetupStepKind::CreateWorktree,
+                state: WireSetupStepState::Running,
+                failure: None,
+            }],
+            script: None,
+            can_retry: false,
+            can_skip: false,
+        };
+        model.upsert_thread(&with(WireWorktreeStatus::Creating, Some(creating)));
+        assert_eq!(model.worktree_hint(), None);
+        assert_eq!(model.setup_steps().unwrap().title, "Setting up worktree");
+        model.upsert_thread(&with(
+            WireWorktreeStatus::Ready {
+                path: "C:\\wt\\app\\thread-1".into(),
+            },
+            None,
+        ));
         assert_eq!(
             model.worktree_hint(),
             Some(WorktreeHint {
                 text: "oneiric/thread-1 · worktree".into(),
                 tooltip: "C:\\wt\\app\\thread-1".into(),
-                failed: false,
             })
         );
-        model.upsert_thread(&with(WireWorktreeStatus::Failed {
-            message: "fatal: not a git repository".into(),
-        }));
+        assert_eq!(model.setup_steps(), None, "gone once ready");
+    }
+
+    /// A failed step's Retry, and a failed script's "Continue without
+    /// setup", send their commands once; the buttons wait meanwhile, and
+    /// neither is offered when the daemon does not offer it.
+    #[test]
+    fn a_failed_setup_step_is_retried_or_gone_past_once() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.select_thread(ThreadId::new(1));
+        let with = |can_skip| {
+            archived(thread(1, Some(1), "t"), |t| {
+                t.worktree = Some(Box::new(WireWorktree {
+                    branch: "oneiric/thread-1".into(),
+                    status: WireWorktreeStatus::Ready { path: "p".into() },
+                    setup_failure: None,
+                    setup: Some(WireWorktreeSetup {
+                        steps: vec![WireSetupStep {
+                            step: WireSetupStepKind::RunScript,
+                            state: WireSetupStepState::Failed,
+                            failure: Some(WireSetupFailure {
+                                message: "exited with code 1".into(),
+                                output: String::new(),
+                            }),
+                        }],
+                        script: Some("pnpm i".into()),
+                        can_retry: true,
+                        can_skip,
+                    }),
+                }));
+            })
+        };
+        model.upsert_thread(&with(false));
+        assert_eq!(model.submit_skip_setup(), None, "not offered");
+        model.upsert_thread(&with(true));
+        let thread_id = ThreadId::new(1);
+        let (_, retry) = model.submit_retry_setup().unwrap();
+        assert_eq!(retry, WireCommand::RetryWorktreeSetup { thread_id });
+        assert!(model.setup_steps().unwrap().waiting);
+        assert_eq!(model.submit_retry_setup(), None, "on its way");
+        assert_eq!(model.submit_skip_setup(), None, "on its way");
+
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.select_thread(ThreadId::new(1));
+        model.upsert_thread(&with(true));
+        let (_, skip) = model.submit_skip_setup().unwrap();
+        assert_eq!(skip, WireCommand::SkipWorktreeSetup { thread_id });
+    }
+
+    /// A thread's row says its worktree is being made or set up, or that
+    /// it or its setup failed, while no turn says more.
+    #[test]
+    fn a_thread_row_says_how_its_worktree_stands() {
+        let row_for = |status, setup_failure| {
+            let mut model = WorkspaceModel::fixture(0);
+            let mut row = thread(1, None, "t");
+            row.worktree = Some(Box::new(WireWorktree {
+                branch: "b".into(),
+                status,
+                setup_failure,
+                setup: None,
+            }));
+            model.show_snapshot(&[], &[row]);
+            row_status(&model)
+        };
+        let ready = || WireWorktreeStatus::Ready { path: "p".into() };
+        assert_eq!(row_for(ready(), None), None);
         assert_eq!(
-            model.worktree_hint(),
-            Some(WorktreeHint {
-                text: "Worktree failed".into(),
-                tooltip: "fatal: not a git repository".into(),
-                failed: true,
+            row_for(WireWorktreeStatus::Creating, None),
+            Some(RowStatus {
+                label: "Making worktree…".into(),
+                tone: Tone::Accent,
+            })
+        );
+        assert_eq!(
+            row_for(
+                WireWorktreeStatus::SettingUp {
+                    path: "p".into(),
+                    script: "s".into(),
+                },
+                None
+            ),
+            Some(RowStatus {
+                label: "Setting up…".into(),
+                tone: Tone::Accent,
+            })
+        );
+        assert_eq!(
+            row_for(
+                ready(),
+                Some(WireSetupFailure {
+                    message: "m".into(),
+                    output: String::new(),
+                })
+            ),
+            Some(RowStatus {
+                label: "Setup failed".into(),
+                tone: Tone::Warning,
+            })
+        );
+        assert_eq!(
+            row_for(
+                WireWorktreeStatus::Failed {
+                    message: "m".into(),
+                    path: None,
+                },
+                None
+            ),
+            Some(RowStatus {
+                label: "Worktree failed".into(),
+                tone: Tone::Error,
+            })
+        );
+        // While its files are copied in, the row says so, as its step does.
+        let copying = WireWorktree {
+            branch: "b".into(),
+            status: WireWorktreeStatus::Creating,
+            setup_failure: None,
+            setup: Some(WireWorktreeSetup {
+                steps: vec![
+                    WireSetupStep {
+                        step: WireSetupStepKind::CreateWorktree,
+                        state: WireSetupStepState::Done,
+                        failure: None,
+                    },
+                    WireSetupStep {
+                        step: WireSetupStepKind::CopyFiles,
+                        state: WireSetupStepState::Running,
+                        failure: None,
+                    },
+                ],
+                script: None,
+                can_retry: false,
+                can_skip: false,
+            }),
+        };
+        assert_eq!(
+            RowStatus::of_worktree(&copying),
+            Some(RowStatus {
+                label: "Copying files…".into(),
+                tone: Tone::Accent,
             })
         );
     }
@@ -2437,6 +3224,8 @@ mod tests {
             assert_eq!(
                 command,
                 WireCommand::CreateThread {
+                    issue: None,
+                    model: None,
                     title: title.into(),
                     project_id: None,
                 }
@@ -3008,6 +3797,50 @@ mod tests {
                 tone: Tone::Accent,
             })
         );
+    }
+
+    fn github_with(pull: oneiric_protocol::github::WirePullRequest) -> WireGithub {
+        WireGithub {
+            checking: false,
+            checked_at_ms: Some(0),
+            cli: oneiric_protocol::github::WireGhCli::Unchecked,
+            git: Default::default(),
+            pull_requests: vec![oneiric_protocol::github::WireThreadPullRequest {
+                thread_id: ThreadId::new(1),
+                pull_request: pull,
+            }],
+            read_at_ms: Some(0),
+            stale: false,
+            problem: None,
+        }
+    }
+
+    /// The canvas's sidebar: an idle thread's meta is its pull request.
+    #[test]
+    fn an_idle_threads_row_shows_its_pull_request() {
+        use oneiric_protocol::github::{WireChecks, WirePullRequestState};
+        let pull = crate::view_model::pull_request::fixture(
+            131,
+            WirePullRequestState::Open,
+            Some(WireChecks::Failing),
+            None,
+        );
+        let mut model = selected_thread_with(WireThreadStatus::Idle);
+        model.set_github(&github_with(pull.clone()));
+        assert_eq!(
+            row_status(&model),
+            Some(RowStatus {
+                label: "CI failing".into(),
+                tone: Tone::Error,
+            })
+        );
+        // What the thread is doing comes first.
+        let mut running = selected_thread_with(WireThreadStatus::Running);
+        running.set_github(&github_with(pull));
+        assert_eq!(row_status(&running).unwrap().label, "Running");
+        // Losing the daemon loses what it read.
+        model.set_status(ConnectionStatus::Disconnected("lost".into()));
+        assert_eq!(row_status(&model), None);
     }
 
     #[test]
@@ -3658,6 +4491,28 @@ mod tests {
         model.select_right_tab(RightTab::History);
         assert_eq!(model.open_commit("e7f0c21"), None);
         assert_eq!(model.right_tab(), RightTab::Changes);
+    }
+
+    /// GitHub is asked for a thread's pull requests only while the panel
+    /// that shows them does.
+    #[test]
+    fn the_pull_requests_are_followed_only_while_their_panel_shows() {
+        let mut model = WorkspaceModel::default();
+        let thread = ThreadId::new(1);
+        model.pull_request_panel_mut().show(Some(thread));
+        assert_eq!(model.follow_pull_requests(), None, "the review shows");
+        model.toggle_panel(RightPanel::PullRequests);
+        let followed = |number| Followed {
+            thread_id: Some(thread),
+            number,
+            changes: false,
+        };
+        assert_eq!(model.follow_pull_requests(), Some(followed(None)));
+        assert_eq!(model.follow_pull_requests(), None, "asked already");
+        model.pull_request_panel_mut().open(31);
+        assert_eq!(model.follow_pull_requests(), Some(followed(Some(31))));
+        model.toggle_panel(RightPanel::PullRequests);
+        assert_eq!(model.follow_pull_requests(), Some(Followed::default()));
     }
 
     /// The right pane starts on Changes and keeps the tab picked.
@@ -4346,6 +5201,8 @@ mod tests {
                 t.worktree = Some(Box::new(WireWorktree {
                     branch: format!("oneiric/thread-{id}"),
                     status,
+                    setup_failure: None,
+                    setup: None,
                 }));
             })
         };
@@ -4385,6 +5242,7 @@ mod tests {
             4,
             WireWorktreeStatus::Failed {
                 message: "fatal".into(),
+                path: None,
             },
         ));
         assert_eq!(
@@ -4395,12 +5253,29 @@ mod tests {
             "\u{201c}Fix login\u{201d} and its history will be deleted; the project \
              \u{201c}oneiric\u{201d} stays. This cannot be undone."
         );
+        // Git made it before copying files in failed: it goes too.
+        model.upsert_thread(&with(
+            4,
+            WireWorktreeStatus::Failed {
+                message: "copying .env failed".into(),
+                path: Some("C:\\wt\\oneiric\\thread-4".into()),
+            },
+        ));
+        assert!(
+            model
+                .delete_prompt(Target::Thread(ThreadId::new(4)))
+                .unwrap()
+                .body
+                .contains("Its worktree and branch oneiric/thread-4 go too,")
+        );
         let mut alone = WorkspaceModel::fixture_with_projects();
         alone.upsert_thread(&archived(thread(2, Some(2), "Only"), |t| {
             t.archived_at_ms = None;
             t.worktree = Some(Box::new(WireWorktree {
                 branch: "oneiric/thread-2".into(),
                 status: WireWorktreeStatus::Creating,
+                setup_failure: None,
+                setup: None,
             }));
         }));
         assert!(

@@ -24,6 +24,7 @@ impl WorkspaceModel {
         // Thread 1 changed most recently, so it is first.
         let threads: Vec<WireThread> = (1..=count)
             .map(|id| WireThread {
+                model: None,
                 thread_id: ThreadId::new(id),
                 project_id: None,
                 title: format!("Thread {id}: refactor the session state machine"),
@@ -38,6 +39,7 @@ impl WorkspaceModel {
                 permission_mode: None,
                 worktree: None,
                 git: None,
+                seed: None,
             })
             .collect();
         model.show_snapshot(&[], &threads);
@@ -59,6 +61,7 @@ impl WorkspaceModel {
             new_threads_in_worktree: false,
         };
         let thread = |thread_id: u64, project_id: Option<u64>, title: &str, minutes| WireThread {
+            model: None,
             thread_id: ThreadId::new(thread_id),
             project_id: project_id.map(ProjectId::new),
             title: title.into(),
@@ -73,6 +76,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         };
         model.show_snapshot(
             &[
@@ -99,16 +103,43 @@ impl WorkspaceModel {
     /// [`Self::fixture_with_projects`] with thread 4 selected, working in
     /// a worktree of its own whose state is `status`, for the gallery.
     pub fn fixture_with_worktree(status: WireWorktreeStatus) -> Self {
+        Self::fixture_with_setup(status, None, &[])
+    }
+
+    /// [`Self::fixture_with_worktree`], its setup listing `setup`'s steps
+    /// and `queued` waiting for it (paused once its script failed), for
+    /// the gallery.
+    pub fn fixture_with_setup(
+        status: WireWorktreeStatus,
+        setup: Option<oneiric_protocol::WireWorktreeSetup>,
+        queued: &[&str],
+    ) -> Self {
+        let queue_paused = setup.as_ref().is_some_and(|setup| setup.can_skip);
+        let setup_failure = setup.as_ref().and_then(|setup| {
+            setup
+                .steps
+                .iter()
+                .filter(|_| setup.can_skip)
+                .find_map(|step| step.failure.clone())
+        });
         let mut model = Self::fixture_with_projects();
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id: ThreadId::new(4),
             project_id: Some(ProjectId::new(1)),
             title: "Projects and threads in the sidebar".into(),
             created_at_ms: minutes_ago(0),
             archived_at_ms: None,
             status: Default::default(),
-            queue: Vec::new(),
-            queue_paused: false,
+            queue: (1..)
+                .zip(queued)
+                .map(|(message_id, text)| WireQueuedMessage {
+                    message_id,
+                    text: (*text).to_owned(),
+                    sending: false,
+                })
+                .collect(),
+            queue_paused,
             retry_turns: Vec::new(),
             approvals: Vec::new(),
             auto_resume: None,
@@ -116,8 +147,11 @@ impl WorkspaceModel {
             worktree: Some(Box::new(WireWorktree {
                 branch: "oneiric/thread-4".into(),
                 status,
+                setup_failure,
+                setup,
             })),
             git: None,
+            seed: None,
         });
         model.select_thread(ThreadId::new(4));
         model
@@ -137,6 +171,7 @@ impl WorkspaceModel {
             new_threads_in_worktree: false,
         });
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id: ThreadId::new(5),
             project_id: Some(ProjectId::new(3)),
             title: "Try a webview shell".into(),
@@ -151,8 +186,10 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         });
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id: ThreadId::new(3),
             project_id: None,
             title: "Draft release notes".into(),
@@ -167,6 +204,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         });
         model.toggle_archived();
         model
@@ -182,6 +220,7 @@ impl WorkspaceModel {
         let mut model = Self::fixture_with_projects();
         let now = unix_now_ms();
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id: ThreadId::new(2),
             project_id: Some(ProjectId::new(2)),
             title: "Read how the sidebar groups threads".into(),
@@ -198,8 +237,10 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         });
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id: ThreadId::new(3),
             project_id: None,
             title: "Draft release notes".into(),
@@ -216,8 +257,10 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         });
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id: ThreadId::new(1),
             project_id: Some(ProjectId::new(1)),
             title: "Refactor the session state machine".into(),
@@ -232,8 +275,10 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         });
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id: ThreadId::new(4),
             project_id: Some(ProjectId::new(1)),
             title: "Projects and threads in the sidebar".into(),
@@ -248,6 +293,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -260,6 +306,7 @@ impl WorkspaceModel {
         let mut model = Self::fixture_with_projects();
         let now = unix_now_ms();
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id: ThreadId::new(4),
             project_id: Some(ProjectId::new(1)),
             title: "Projects and threads in the sidebar".into(),
@@ -283,6 +330,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         });
         model.set_now(now);
         model.select_thread(ThreadId::new(4));
@@ -311,6 +359,7 @@ impl WorkspaceModel {
             ]
         };
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id: ThreadId::new(4),
             project_id: Some(ProjectId::new(1)),
             title: "Projects and threads in the sidebar".into(),
@@ -329,6 +378,7 @@ impl WorkspaceModel {
             permission_mode: None,
             worktree: None,
             git: None,
+            seed: None,
         });
         model
     }
@@ -1297,6 +1347,7 @@ impl WorkspaceModel {
         let mut model = Self::fixture_with_projects();
         let thread_id = ThreadId::new(4);
         model.upsert_thread(&WireThread {
+            model: None,
             thread_id,
             project_id: Some(ProjectId::new(1)),
             title: "Rate-limit /api/export".into(),
@@ -1311,6 +1362,7 @@ impl WorkspaceModel {
             permission_mode,
             worktree: None,
             git: None,
+            seed: None,
         });
         model.set_now(now);
         model.select_thread(thread_id);
@@ -1591,6 +1643,139 @@ impl WorkspaceModel {
 /// The History tab's states the gallery renders.
 pub const HISTORY_FIXTURES: [&str; 3] = ["history-commits", "history-empty", "history-many"];
 
+impl WorkspaceModel {
+    /// The Pull requests panel in each of [`PULL_REQUESTS_FIXTURES`]'
+    /// states, over a conversation (boards 5 and 6), for the gallery and
+    /// tests; `None` for a name that is not one.
+    pub fn fixture_pull_requests(name: &str) -> Option<Self> {
+        use crate::view_model::pull_request_panel::changes::LineAt;
+        use crate::view_model::pull_request_panel::editing::EditTarget;
+        use crate::view_model::pull_request_panel::fixtures::{
+            fixture, fixture_changes, fixture_merged, fixture_open, fixture_ready,
+            fixture_reviewing,
+        };
+        use crate::view_model::pull_request_panel::{PullRequestPanel, PullRequestTab};
+        if !PULL_REQUESTS_FIXTURES.contains(&name) {
+            return None;
+        }
+        let mut model = Self::fixture_conversation("conversation-tools")?;
+        let thread = ThreadId::new(4);
+        let now = model.now_ms();
+        let line = |line| LineAt {
+            file: 1,
+            hunk: 0,
+            line,
+        };
+        let panel = match name {
+            "pull-request-open" => fixture_open(thread, now),
+            "pull-request-ready" => fixture_ready(thread, now),
+            "pull-request-commits" => {
+                let mut panel = fixture_open(thread, now);
+                panel.select_tab(PullRequestTab::Commits);
+                panel
+            }
+            "pull-request-changes" => {
+                let mut panel = fixture_changes(thread, now);
+                panel.press_line(line(2), false);
+                panel.drag_line(line(3));
+                panel.release_lines();
+                panel
+            }
+            "pull-request-reviewing" => fixture_reviewing(thread, now),
+            "pull-request-editing" => {
+                let mut panel = fixture_open(thread, now);
+                panel.edit(EditTarget::Description);
+                panel
+            }
+            "pull-request-replying" => {
+                let mut panel = fixture_open(thread, now);
+                panel.edit(EditTarget::Reply("PRRT_1".into()));
+                panel
+            }
+            "pull-request-merged" => fixture_merged(thread, now),
+            "pull-requests-not-on-github" => {
+                let mut panel = fixture(thread, now);
+                panel.set_list(
+                    thread,
+                    oneiric_protocol::pull_requests::WirePullRequestList {
+                        repository: None,
+                        pull_requests: Vec::new(),
+                        read_at_ms: Some(now),
+                        problem: None,
+                    },
+                );
+                panel
+            }
+            "pull-requests-loading" => {
+                let mut panel = PullRequestPanel::default();
+                panel.show(Some(thread));
+                panel
+            }
+            _ => fixture(thread, now),
+        };
+        *model.pull_request_panel_mut() = panel;
+        model.toggle_panel(RightPanel::PullRequests);
+        Some(model)
+    }
+
+    /// Pull requests where they show (ADR 0020), in each of
+    /// [`GITHUB_FIXTURES`]' states, for the gallery and tests; `None` for
+    /// a name that is not one.
+    pub fn fixture_github(name: &str) -> Option<Self> {
+        use oneiric_protocol::github::{
+            WireChecks, WireGhCli, WireGhSignIn, WireGithub, WirePullRequest,
+            WirePullRequestState as State, WireThreadPullRequest,
+        };
+
+        let pull = |thread: u64, number: u64, state, checks, review| WireThreadPullRequest {
+            thread_id: ThreadId::new(thread),
+            pull_request: WirePullRequest {
+                number,
+                title: "Rate-limit /api/export".into(),
+                url: format!("https://github.com/octo/app/pull/{number}"),
+                state,
+                review,
+                checks,
+                base_branch: "main".into(),
+                head_branch: format!("oneiric/thread-{thread}"),
+            },
+        };
+        let github = |pull_requests| WireGithub {
+            checking: false,
+            checked_at_ms: Some(minutes_ago(1)),
+            cli: WireGhCli::Found {
+                path: r"C:\Program Files\GitHub CLI\gh.exe".into(),
+                version: Some("2.106.0".into()),
+                sign_in: WireGhSignIn::SignedIn {
+                    login: "octocat".into(),
+                },
+            },
+            git: Default::default(),
+            pull_requests,
+            read_at_ms: Some(minutes_ago(1)),
+            stale: false,
+            problem: None,
+        };
+        match name {
+            // The canvas's sidebar: the number, "CI failing", a merged one's number.
+            "sidebar-pull-requests" => {
+                let mut model = Self::fixture_with_projects();
+                model.set_github(&github(vec![
+                    pull(4, 131, State::Open, Some(WireChecks::Pending), None),
+                    pull(2, 128, State::Open, Some(WireChecks::Failing), None),
+                    pull(1, 126, State::Merged, Some(WireChecks::Passing), None),
+                ]));
+                Some(model)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Where pull requests show, as the gallery renders it: the sidebar's
+/// rows.
+pub const GITHUB_FIXTURES: [&str; 1] = ["sidebar-pull-requests"];
+
 /// The Changes tab's states the gallery renders: files changed, a clean
 /// worktree behind its upstream, a folder in no repository, a list
 /// long enough to scroll, the git button running and after a failure, the
@@ -1609,6 +1794,21 @@ pub const CHANGES_FIXTURES: [&str; 8] = [
 
 /// The subagents pane's states the gallery renders: its list, a finished
 /// subagent open, a running one open, and a thread with none.
+/// The Pull requests panel's gallery scenes.
+pub const PULL_REQUESTS_FIXTURES: [&str; 11] = [
+    "pull-requests-list",
+    "pull-request-open",
+    "pull-request-ready",
+    "pull-request-commits",
+    "pull-request-changes",
+    "pull-request-reviewing",
+    "pull-request-editing",
+    "pull-request-replying",
+    "pull-request-merged",
+    "pull-requests-not-on-github",
+    "pull-requests-loading",
+];
+
 pub const SUBAGENTS_FIXTURES: [&str; 4] = [
     "subagents-list",
     "subagent-open",

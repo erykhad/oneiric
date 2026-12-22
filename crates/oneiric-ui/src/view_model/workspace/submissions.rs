@@ -2,6 +2,7 @@
 //! arrived yet, each under the [`SubmissionId`] its outcome comes back with.
 
 use oneiric_protocol::ThreadId;
+use oneiric_protocol::start::WireIssueRef;
 
 use super::{Group, Target};
 use crate::view_model::SubmissionId;
@@ -10,9 +11,14 @@ use crate::view_model::SubmissionId;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Pending {
     /// A new thread, written in a draft in `draft`: its title goes back
-    /// in the composer if it fails, and if it goes through the thread is
-    /// opened in the draft's place, unless the draft was left.
-    Thread { title: String, draft: Group },
+    /// in the composer and the issue picked back in its picker if it
+    /// fails, and if it goes through the thread is opened in the draft's
+    /// place, unless the draft was left.
+    Thread {
+        title: String,
+        draft: Group,
+        issue: Option<WireIssueRef>,
+    },
     /// A message to the selected thread: it goes back in the thread's
     /// composer if it fails.
     Message { text: String },
@@ -26,6 +32,8 @@ pub(super) enum Pending {
     Stop,
     /// A thread's choice of auto-resume: nothing to put back.
     AutoResume,
+    /// A thread's choice of model: nothing to put back.
+    Model,
     /// A change to the selected thread's queue: nothing to put back.
     Queue,
     /// A git action from the git button: nothing to put back.
@@ -41,6 +49,9 @@ pub(super) enum Pending {
     /// A retry of a thread's turn: nothing to put back; its Retry button
     /// waits meanwhile.
     Retry { thread_id: ThreadId, turn: u64 },
+    /// A retry of a thread's worktree setup, or going on without it:
+    /// nothing to put back; its buttons wait meanwhile.
+    Setup { thread_id: ThreadId },
 }
 
 /// Submissions in flight, and the id the next one gets. Ids start at 1 and
@@ -110,6 +121,14 @@ impl Submissions {
             .collect()
     }
 
+    /// Whether a retry or skip of thread `thread_id`'s worktree setup is
+    /// in flight.
+    pub(super) fn setting_up(&self, thread_id: ThreadId) -> bool {
+        self.in_flight.iter().any(
+            |(_, pending)| matches!(pending, Pending::Setup { thread_id: t } if *t == thread_id),
+        )
+    }
+
     /// The submission `id`, no longer in flight, if it was: each outcome
     /// is used once.
     pub(super) fn finish(&mut self, id: SubmissionId) -> Option<Pending> {
@@ -131,6 +150,7 @@ mod tests {
         let thread = Pending::Thread {
             title: "a".into(),
             draft: Group::NoProject,
+            issue: None,
         };
         let first = submissions.start(thread.clone());
         let second = submissions.start(Pending::Project);

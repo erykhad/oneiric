@@ -9,7 +9,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use oneiric_protocol::{ThreadId, WireThreadStatus};
+use oneiric_protocol::github::WirePullRequest;
+use oneiric_protocol::{ThreadId, WireThreadStatus, WireWorktree, WireWorktreeStatus};
 
 use super::{Group, ProjectRow, Selection, Target, ThreadRow, group_name};
 use crate::view_model::usage::format_duration;
@@ -51,6 +52,26 @@ impl RowStatus {
             WireThreadStatus::NeedsApproval => ("Needs approval".to_owned(), Tone::Warning),
         };
         Some(Self { label, tone })
+    }
+
+    /// How `worktree` stands, for a thread no turn says more of: being
+    /// made or set up, or failed; nothing once it is ready.
+    pub fn of_worktree(worktree: &WireWorktree) -> Option<Self> {
+        let (label, tone) = match (&worktree.status, &worktree.setup_failure) {
+            // Git made it; its files are being copied in.
+            (WireWorktreeStatus::Creating, _) if copying(worktree) => {
+                ("Copying files…", Tone::Accent)
+            }
+            (WireWorktreeStatus::Creating, _) => ("Making worktree…", Tone::Accent),
+            (WireWorktreeStatus::SettingUp { .. }, _) => ("Setting up…", Tone::Accent),
+            (WireWorktreeStatus::Ready { .. }, Some(_)) => ("Setup failed", Tone::Warning),
+            (WireWorktreeStatus::Ready { .. }, None) => return None,
+            (WireWorktreeStatus::Failed { .. }, _) => ("Worktree failed", Tone::Error),
+        };
+        Some(Self {
+            label: label.to_owned(),
+            tone,
+        })
     }
 
     /// "Needs answer" rather than "Needs approval" while the agent waits
@@ -111,8 +132,10 @@ pub enum SidebarEntry {
     /// ([`age`](crate::view_model::age)).
     ///
     /// Every thread runs on Claude, so every row shows its mark. `age` is
-    /// how long ago it was created, and `status` what it is doing (nothing
-    /// while idle), both as of
+    /// how long ago it was created, and `status` what it is doing, or,
+    /// while it is idle, its pull request (its number, "CI failing", a
+    /// merged one's number in the merged tone; nothing without one), both
+    /// as of
     /// [`WorkspaceModel::set_now`](super::WorkspaceModel::set_now).
     Thread {
         id: ThreadId,
@@ -145,6 +168,8 @@ pub(super) struct Shown<'a> {
     pub collapsed: &'a HashSet<Group>,
     pub selection: Selection,
     pub renaming: Option<Target>,
+    /// Each thread's pull request, as the daemon last read it.
+    pub pull_requests: &'a HashMap<ThreadId, WirePullRequest>,
 }
 
 /// The sidebar's rows, top to bottom:
@@ -283,6 +308,15 @@ fn thread_entry(
         } else {
             RowStatus::of(thread.status, shown.now_ms)
                 .map(|status| status.asking(&thread.approvals))
+                .or_else(|| thread.worktree.as_ref().and_then(RowStatus::of_worktree))
+                .or_else(|| {
+                    let pull = shown.pull_requests.get(&thread.id)?;
+                    let label = crate::view_model::pull_request::row_label(pull)?;
+                    Some(RowStatus {
+                        label: label.label,
+                        tone: label.tone,
+                    })
+                })
         },
         selected: shown.selection == Selection::Thread(thread.id),
         renaming: shown.renaming == Some(Target::Thread(thread.id)),
@@ -325,4 +359,14 @@ pub(super) fn neighbour(
                 .chain(entries[start..position].iter().rev())
                 .find_map(thread)
         })
+}
+
+/// Whether `worktree`'s running setup step is copying its files in.
+fn copying(worktree: &WireWorktree) -> bool {
+    worktree.setup.as_ref().is_some_and(|setup| {
+        setup.steps.iter().any(|step| {
+            step.step == oneiric_protocol::WireSetupStepKind::CopyFiles
+                && step.state == oneiric_protocol::WireSetupStepState::Running
+        })
+    })
 }

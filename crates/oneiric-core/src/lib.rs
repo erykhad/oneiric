@@ -38,10 +38,12 @@ mod event;
 mod git;
 mod ids;
 mod root;
+mod start;
 mod state;
 mod tasks;
 mod transcript;
 mod turn;
+mod worktree;
 
 pub use approval::{
     AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, ApprovalRequest, PendingApproval,
@@ -56,7 +58,8 @@ pub use event::{Event, Subject};
 pub use git::{GitAction, GitRun, GitRunState, GitStep, TurnPoint, thread_branch};
 pub use ids::{ProjectId, ThreadId, Timestamp};
 pub use root::ProjectRoot;
-pub use state::{Project, State, Thread, Worktree, WorktreeState};
+pub use start::{IssueRef, StartFrom, issue_branch};
+pub use state::{Project, SetupFailure, State, Thread, Worktree, WorktreeState};
 pub use tasks::{Task, TaskState, ThreadTasks, ToolUse};
 pub use transcript::{
     Changed, Entry, FileChange, ItemKind, KnownTask, SubagentTranscript, TaskEnded, TaskNames,
@@ -64,3 +67,4 @@ pub use transcript::{
     TurnTranscript, fold_turns, turn_of,
 };
 pub use turn::{CurrentTurn, QueuedMessage, ThreadStatus, TurnOutcome, TurnUsage, WorkingFolder};
+pub use worktree::{SetupStep, SetupStepKind, SetupStepState, WorktreeStart};

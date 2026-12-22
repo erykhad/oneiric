@@ -6,8 +6,8 @@
 use crate::{
     AlwaysAllow, ApprovalDecision, ApprovalOutcome, ApprovalRequest, Command, CurrentTurn, Effect,
     Event, GitAction, GitRun, PermissionMode, ProjectId, ProjectRoot, QueuedMessage, RequestKind,
-    State, Thread, ThreadId, Timestamp, TurnOutcome, TurnPoint, WorkingFolder, Worktree,
-    WorktreeState,
+    SetupFailure, State, Thread, ThreadId, Timestamp, TurnOutcome, TurnPoint, WorkingFolder,
+    Worktree, WorktreeStart, WorktreeState,
 };
 
 /// How long after a usage limit's reset a turn that was waiting for it
@@ -71,6 +71,10 @@ pub enum DecideError {
     },
     #[error("the worktree of {0} is not ready yet")]
     WorktreeNotReady(ThreadId),
+    #[error("the issue {0} starts from is still being read")]
+    ReadingIssue(ThreadId),
+    #[error("only a thread in a project can start from an issue")]
+    IssueInNoProject,
     #[error("the worktree of {0} could not be made, so it has nowhere to run")]
     WorktreeFailed(ThreadId),
     #[error("{0} is in no project, so it has no repository to run git in")]
@@ -81,6 +85,8 @@ pub enum DecideError {
     GitActionRunning(ThreadId),
     #[error("{0} is archived; unarchive it to run git in it")]
     Archived(ThreadId),
+    #[error("the branch to check out must be named")]
+    EmptyBranch,
 }
 
 /// What a command commits: its events, and the effects to run once they
@@ -211,49 +217,143 @@ fn decide_command(
             }]
             .into())
         }
-        Command::CreateThread { title, project_id } => {
+        Command::CreateThread {
+            title,
+            project_id,
+            model,
+            issue,
+        } => {
             if let Some(project_id) = project_id {
                 open_project(state, *project_id)?;
             }
             let title = validated_title(title)?;
-            Ok(vec![Event::ThreadCreated {
-                thread_id: ctx.next_thread_id,
+            let thread_id = ctx.next_thread_id;
+            let mut decision = Decision::from(vec![Event::ThreadCreated {
+                thread_id,
                 project_id: *project_id,
                 title,
                 created_at: ctx.now,
-            }]
-            .into())
+            }]);
+            decision.events.extend(model_chosen(thread_id, model));
+            if let Some(issue) = issue {
+                let project = project_id.and_then(|id| state.projects.get(&id));
+                let repo = project.ok_or(DecideError::IssueInNoProject)?.root.clone();
+                decision.events.push(Event::IssueRequested {
+                    thread_id,
+                    issue: issue.clone(),
+                });
+                decision.effects.push(Effect::ReadIssue {
+                    thread_id,
+                    repo,
+                    issue: issue.clone(),
+                });
+            }
+            Ok(decision)
         }
-        Command::CreateThreadInWorktree { title, project_id } => {
+        Command::CreateThreadInWorktree {
+            title,
+            project_id,
+            start,
+            setup_script,
+            model,
+        } => {
             let project = open_project(state, *project_id)?;
             let title = validated_title(title)?;
             let thread_id = ctx.next_thread_id;
-            let branch = crate::thread_branch(thread_id);
+            if !start.is_named() {
+                return Err(DecideError::EmptyBranch);
+            }
+            let branch = start.branch(thread_id);
+            let setup_script = setup_script_of(setup_script.as_deref());
+            let mut events = vec![
+                Event::ThreadCreated {
+                    thread_id,
+                    project_id: Some(*project_id),
+                    title,
+                    created_at: ctx.now,
+                },
+                Event::WorktreeRequested {
+                    thread_id,
+                    branch: branch.clone(),
+                    start: start.clone(),
+                    setup_script: setup_script.clone(),
+                },
+            ];
+            events.extend(model_chosen(thread_id, model));
             Ok(Decision {
-                events: vec![
-                    Event::ThreadCreated {
-                        thread_id,
-                        project_id: Some(*project_id),
-                        title,
-                        created_at: ctx.now,
-                    },
-                    Event::WorktreeRequested {
-                        thread_id,
-                        branch: branch.clone(),
-                    },
-                ],
+                events,
                 effects: vec![Effect::CreateWorktree {
                     thread_id,
                     repo: project.root.clone(),
                     branch,
+                    setup_script,
+                    from: start.clone(),
+                    start: WorktreeStart::Add,
                 }],
             })
         }
         Command::RecordWorktree { thread_id, path } => {
             record_worktree(state, *thread_id, path, ctx)
         }
+        Command::StartWorktreeCopy {
+            thread_id,
+            path,
+            seed,
+        } => {
+            let thread = existing_thread(state, *thread_id)?;
+            let adding = matches!(
+                thread.worktree,
+                Some(Worktree {
+                    state: WorktreeState::Creating,
+                    ..
+                })
+            );
+            if !adding {
+                return Ok(Decision::default());
+            }
+            let mut events = vec![Event::WorktreeCopyStarted {
+                thread_id: *thread_id,
+                path: path.clone(),
+            }];
+            events.extend(seed.as_ref().map(|text| Event::FirstMessageSeeded {
+                thread_id: *thread_id,
+                text: text.clone(),
+            }));
+            Ok(events.into())
+        }
+        Command::RetryWorktree {
+            thread_id,
+            setup_script,
+        } => retry_worktree(state, *thread_id, setup_script.as_deref(), ctx),
+        Command::SkipWorktreeSetup { thread_id } => {
+            let thread = existing_thread(state, *thread_id)?;
+            Ok(skip_setup(state, thread, ctx))
+        }
+        Command::StartWorktreeSetup {
+            thread_id,
+            path,
+            script,
+        } => {
+            let thread = existing_thread(state, *thread_id)?;
+            Ok(unless(!creating(thread), || Event::WorktreeSetupStarted {
+                thread_id: *thread_id,
+                path: path.clone(),
+                script: script.clone(),
+            })
+            .into())
+        }
+        Command::EndWorktreeSetup { thread_id, failure } => {
+            end_worktree_setup(state, *thread_id, failure.as_ref(), ctx)
+        }
         Command::FailWorktree { thread_id, message } => {
             let thread = existing_thread(state, *thread_id)?;
+            if setting_up(thread) {
+                let failure = SetupFailure {
+                    message: message.clone(),
+                    output: String::new(),
+                };
+                return end_worktree_setup(state, *thread_id, Some(&failure), ctx);
+            }
             Ok(unless(!creating(thread), || Event::WorktreeFailed {
                 thread_id: *thread_id,
                 message: message.clone(),
@@ -433,6 +533,18 @@ fn decide_command(
                     .into_iter()
                     .collect(),
             })
+        }
+        Command::SetThreadModel { thread_id, model } => {
+            let thread = existing_thread(state, *thread_id)?;
+            let model = model_of(model.as_deref());
+            Ok(unless(thread.model == model, || Event::ThreadModelSet {
+                thread_id: *thread_id,
+                model,
+            })
+            .into())
+        }
+        Command::SeedFirstMessage { thread_id, text } => {
+            seed_first_message(state, *thread_id, text, ctx)
         }
         Command::RunGitAction {
             thread_id,
@@ -768,9 +880,9 @@ fn send_message(
     ) {
         return Err(DecideError::WorktreeFailed(thread_id));
     }
-    // A turn running, a worktree still being made or git running: it
-    // waits its turn.
-    if thread.turn.is_some() || creating(thread) || git_running(thread) {
+    // A turn running, a worktree still being made, its issue still being
+    // read or git running: it waits its turn.
+    if thread.turn.is_some() || preparing(thread) || thread.reading_issue || git_running(thread) {
         return Ok(vec![Event::MessageQueued {
             thread_id,
             message_id: thread.queued + 1,
@@ -803,8 +915,11 @@ fn send_queued_now(
         return Err(DecideError::AlreadySending(thread_id));
     }
     let Some(current) = &thread.turn else {
-        if creating(thread) {
+        if preparing(thread) {
             return Err(DecideError::WorktreeNotReady(thread_id));
+        }
+        if thread.reading_issue {
+            return Err(DecideError::ReadingIssue(thread_id));
         }
         if git_running(thread) {
             return Err(DecideError::GitActionRunning(thread_id));
@@ -901,6 +1016,7 @@ fn resume_waiting(
         session: thread.provider_session.clone()?,
         auto_resume: thread.auto_resume,
         permission_mode: thread.permission_mode,
+        model: thread.model.clone(),
     })
 }
 
@@ -939,7 +1055,10 @@ pub fn git_folder(state: &State, thread_id: ThreadId) -> Result<WorkingFolder, D
     }
     match &thread.worktree {
         Some(Worktree {
-            state: WorktreeState::Creating,
+            state:
+                WorktreeState::Creating
+                | WorktreeState::Copying { .. }
+                | WorktreeState::SettingUp { .. },
             ..
         }) => return Err(DecideError::WorktreeNotReady(thread_id)),
         Some(Worktree {
@@ -1015,7 +1134,9 @@ fn end_git_action(
         failure: failure.map(str::to_owned),
     }]);
     let next = thread.queue.first().filter(|_| !thread.queue_paused);
-    if let Some(message) = next.filter(|_| thread.turn.is_none() && !hidden(state, thread)) {
+    if let Some(message) =
+        next.filter(|_| thread.turn.is_none() && !thread.reading_issue && !hidden(state, thread))
+    {
         decision.events.push(Event::QueuedMessageSent {
             thread_id,
             message_id: message.id,
@@ -1027,15 +1148,225 @@ fn end_git_action(
     Ok(decision)
 }
 
-/// Whether `thread`'s worktree is being made.
+/// Whether `thread`'s setup script runs in its new worktree.
+fn setting_up(thread: &Thread) -> bool {
+    matches!(
+        thread.worktree,
+        Some(Worktree {
+            state: WorktreeState::SettingUp { .. },
+            ..
+        })
+    )
+}
+
+/// Whether `thread`'s worktree is not ready yet: being made, or its setup
+/// script runs. Messages wait meanwhile.
+fn preparing(thread: &Thread) -> bool {
+    creating(thread) || setting_up(thread)
+}
+
+/// `thread_id`'s setup script ended (ADR 0021): the worktree is ready.
+/// If it succeeded, the first queued message goes there, unless the
+/// queue is paused or the thread hidden; if it failed, the queue pauses
+/// (in the projection) for the user to decide. A report for no setup
+/// running (twice) changes nothing.
+fn end_worktree_setup(
+    state: &State,
+    thread_id: ThreadId,
+    failure: Option<&SetupFailure>,
+    ctx: DecideContext,
+) -> Result<Decision, DecideError> {
+    let thread = existing_thread(state, thread_id)?;
+    let Some(Worktree {
+        state: WorktreeState::SettingUp { path, .. },
+        ..
+    }) = &thread.worktree
+    else {
+        return Ok(Decision::default());
+    };
+    let mut decision = Decision::from(vec![Event::WorktreeSetupEnded {
+        thread_id,
+        failure: failure.cloned(),
+    }]);
+    let next = thread
+        .queue
+        .first()
+        .filter(|_| !thread.queue_paused && failure.is_none());
+    if let Some(message) = next.filter(|_| thread.turn.is_none() && !hidden(state, thread)) {
+        decision.events.push(Event::QueuedMessageSent {
+            thread_id,
+            message_id: message.id,
+        });
+        let started = start_turn_in(
+            thread,
+            &message.text,
+            WorkingFolder::Worktree(path.clone()),
+            ctx,
+        );
+        decision.events.extend(started.events);
+        decision.effects.extend(started.effects);
+    }
+    Ok(decision)
+}
+
+/// Whether `thread`'s worktree is being made: by git, or its files
+/// copied in.
 fn creating(thread: &Thread) -> bool {
     matches!(
         thread.worktree,
         Some(Worktree {
-            state: WorktreeState::Creating,
+            state: WorktreeState::Creating | WorktreeState::Copying { .. },
             ..
         })
     )
+}
+
+/// Retry the step of setting up `thread_id`'s worktree that failed (ADR
+/// 0021), with `setup_script` as the settings give it now: make it again
+/// if git could not, copy its files in again if that failed, or run the
+/// script again if it failed. A failed script with no script now is gone
+/// past ([`skip_setup`]). With nothing failed (a second click) nothing
+/// changes; while a git action runs in it, the script waits.
+fn retry_worktree(
+    state: &State,
+    thread_id: ThreadId,
+    setup_script: Option<&str>,
+    ctx: DecideContext,
+) -> Result<Decision, DecideError> {
+    let thread = existing_thread(state, thread_id)?;
+    let (Some(worktree), Some(project)) = (
+        thread.worktree.as_ref(),
+        thread.project_id.and_then(|id| state.projects.get(&id)),
+    ) else {
+        return Ok(Decision::default());
+    };
+    let setup_script = setup_script_of(setup_script);
+    let start = match (&worktree.state, &worktree.setup_failure) {
+        (WorktreeState::Failed { path: None, .. }, _) => WorktreeStart::Add,
+        (
+            WorktreeState::Failed {
+                path: Some(path), ..
+            },
+            _,
+        ) => WorktreeStart::Copy { path: path.clone() },
+        (WorktreeState::Ready { .. }, Some(_)) if setup_script.is_none() => {
+            return Ok(skip_setup(state, thread, ctx));
+        }
+        (WorktreeState::Ready { path }, Some(_)) => {
+            if git_running(thread) {
+                return Err(DecideError::GitActionRunning(thread_id));
+            }
+            WorktreeStart::Script { path: path.clone() }
+        }
+        _ => return Ok(Decision::default()),
+    };
+    Ok(Decision {
+        events: vec![Event::WorktreeRetried {
+            thread_id,
+            setup_script: setup_script.clone(),
+        }],
+        effects: vec![Effect::CreateWorktree {
+            thread_id,
+            repo: project.root.clone(),
+            branch: worktree.branch.clone(),
+            from: worktree.start.clone(),
+            setup_script,
+            start,
+        }],
+    })
+}
+
+/// `model` as a thread's own model: trimmed, and none if blank.
+fn model_of(model: Option<&str>) -> Option<String> {
+    model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned)
+}
+
+/// The event that a new thread's own model is `model`, if one was chosen.
+fn model_chosen(thread_id: ThreadId, model: &Option<String>) -> Option<Event> {
+    model_of(model.as_deref()).map(|model| Event::ThreadModelSet {
+        thread_id,
+        model: Some(model),
+    })
+}
+
+/// The issue `thread_id` starts from was read as `text`: keep it to go
+/// before the first message, and send the first queued one after it,
+/// unless the queue is paused or the thread hidden. A report for no issue
+/// being read (twice) changes nothing.
+fn seed_first_message(
+    state: &State,
+    thread_id: ThreadId,
+    text: &str,
+    ctx: DecideContext,
+) -> Result<Decision, DecideError> {
+    let thread = existing_thread(state, thread_id)?;
+    if !thread.reading_issue {
+        return Ok(Decision::default());
+    }
+    let mut decision = Decision::from(vec![Event::FirstMessageSeeded {
+        thread_id,
+        text: text.to_owned(),
+    }]);
+    let next = thread.queue.first().filter(|_| !thread.queue_paused);
+    if let Some(message) = next.filter(|_| !git_running(thread) && !hidden(state, thread)) {
+        decision.events.push(Event::QueuedMessageSent {
+            thread_id,
+            message_id: message.id,
+        });
+        let seeded = Thread {
+            seed: Some(text.to_owned()),
+            ..thread.clone()
+        };
+        let started = start_turn(state, &seeded, &message.text, ctx);
+        decision.events.extend(started.events);
+        decision.effects.extend(started.effects);
+    }
+    Ok(decision)
+}
+
+/// `script` as a setup script: trimmed, and none if blank.
+fn setup_script_of(script: Option<&str>) -> Option<String> {
+    script
+        .map(str::trim)
+        .filter(|script| !script.is_empty())
+        .map(str::to_owned)
+}
+
+/// Go on without `thread`'s failed setup script (ADR 0021): clear the
+/// failure, resume the queue and send its first message to the worktree,
+/// unless a turn runs or the thread is hidden. With no failure, nothing.
+fn skip_setup(state: &State, thread: &Thread, ctx: DecideContext) -> Decision {
+    let Some(Worktree {
+        state: WorktreeState::Ready { path },
+        setup_failure: Some(_),
+        ..
+    }) = &thread.worktree
+    else {
+        return Decision::default();
+    };
+    let thread_id = thread.id;
+    let mut decision = Decision::from(vec![Event::WorktreeSetupSkipped { thread_id }]);
+    let next = thread.queue.first();
+    if let Some(message) =
+        next.filter(|_| thread.turn.is_none() && !git_running(thread) && !hidden(state, thread))
+    {
+        decision.events.push(Event::QueuedMessageSent {
+            thread_id,
+            message_id: message.id,
+        });
+        let started = start_turn_in(
+            thread,
+            &message.text,
+            WorkingFolder::Worktree(path.clone()),
+            ctx,
+        );
+        decision.events.extend(started.events);
+        decision.effects.extend(started.effects);
+    }
+    decision
 }
 
 /// The project `project_id`, which must exist and not be archived, for a
@@ -1096,7 +1427,8 @@ fn start_turn(state: &State, thread: &Thread, text: &str, ctx: DecideContext) ->
     start_turn_in(thread, text, working_folder(state, thread), ctx)
 }
 
-/// [`start_turn`] in `folder`.
+/// [`start_turn`] in `folder`. The thread's first turn carries its seed
+/// (the issue it started from) before `text` (ADR 0022).
 fn start_turn_in(
     thread: &Thread,
     text: &str,
@@ -1105,6 +1437,14 @@ fn start_turn_in(
 ) -> Decision {
     let thread_id = thread.id;
     let turn = thread.turns + 1;
+    let seeded;
+    let text = match thread.seed.as_deref().filter(|_| thread.turns == 0) {
+        Some(seed) => {
+            seeded = format!("{seed}\n\n{text}");
+            seeded.as_str()
+        }
+        None => text,
+    };
     Decision {
         events: vec![Event::TurnStarted {
             thread_id,
@@ -1120,6 +1460,7 @@ fn start_turn_in(
             resume: thread.provider_session.clone(),
             auto_resume: thread.auto_resume,
             permission_mode: thread.permission_mode,
+            model: thread.model.clone(),
         }],
     }
 }
@@ -1303,14 +1644,20 @@ fn remove_worktree(state: &State, thread: &Thread) -> Option<Effect> {
     let worktree = thread.worktree.as_ref()?;
     let project = state.projects.get(&thread.project_id?)?;
     let path = match &worktree.state {
-        WorktreeState::Ready { path } => Some(path.clone()),
-        WorktreeState::Creating | WorktreeState::Failed { .. } => None,
+        WorktreeState::Ready { path }
+        | WorktreeState::Copying { path }
+        | WorktreeState::SettingUp { path, .. } => Some(path.clone()),
+        WorktreeState::Failed { path, .. } => path.clone(),
+        WorktreeState::Creating => None,
     };
     Some(Effect::RemoveWorktree {
         thread_id: thread.id,
         repo: project.root.clone(),
         path,
-        branch: worktree.branch.clone(),
+        branch: worktree
+            .start
+            .makes_branch()
+            .then(|| worktree.branch.clone()),
     })
 }
 
@@ -1468,7 +1815,7 @@ fn non_empty(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::root::abs;
-    use crate::{Entry, GitRunState, GitStep, Subject, TranscriptItem, fold_turns};
+    use crate::{Entry, GitRunState, GitStep, StartFrom, Subject, TranscriptItem, fold_turns};
 
     /// What `decide` commits for `command`: its events. None of the
     /// commands these tests send asks for an effect.
@@ -1514,6 +1861,8 @@ mod tests {
         let events = events_of(
             &State::default(),
             &Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "  Fix login  ".into(),
                 project_id: None,
             },
@@ -1537,6 +1886,8 @@ mod tests {
         let result = events_of(
             &State::default(),
             &Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "   ".into(),
                 project_id: None,
             },
@@ -1562,6 +1913,8 @@ mod tests {
     fn applying_events_builds_the_projection() {
         let state = after(&[
             Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "First".into(),
                 project_id: None,
             },
@@ -1668,6 +2021,8 @@ mod tests {
     fn a_thread_belongs_to_an_existing_project_or_none() {
         let state = after(&[create_project(&abs("work/oneiric"))]);
         let in_project = |id: u64| Command::CreateThread {
+            issue: None,
+            model: None,
             title: "Fix login".into(),
             project_id: Some(ProjectId::new(id)),
         };
@@ -1688,6 +2043,8 @@ mod tests {
         let state = after(&[
             create_project(&abs("work/oneiric")),
             Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "t".into(),
                 project_id: Some(ProjectId::new(1)),
             },
@@ -1723,6 +2080,8 @@ mod tests {
     #[test]
     fn a_thread_is_archived_and_unarchived() {
         let state = after(&[Command::CreateThread {
+            issue: None,
+            model: None,
             title: "t".into(),
             project_id: None,
         }]);
@@ -1761,6 +2120,8 @@ mod tests {
         let state = after(&[
             create_project(&abs("work/oneiric")),
             Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "t".into(),
                 project_id: None,
             },
@@ -1803,6 +2164,8 @@ mod tests {
     #[test]
     fn unarchiving_a_thread_in_an_archived_project_brings_back_that_thread_alone() {
         let in_project = |title: &str| Command::CreateThread {
+            issue: None,
+            model: None,
             title: title.into(),
             project_id: Some(ProjectId::new(1)),
         };
@@ -1867,6 +2230,8 @@ mod tests {
         let mut state = after(&[
             create_project(&abs("work/oneiric")),
             Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "t".into(),
                 project_id: Some(ProjectId::new(1)),
             },
@@ -1878,6 +2243,8 @@ mod tests {
         );
         assert_eq!(state.threads[&ThreadId::new(2)].archived_at, None);
         let create = Command::CreateThread {
+            issue: None,
+            model: None,
             title: "new".into(),
             project_id: Some(ProjectId::new(1)),
         };
@@ -1920,6 +2287,8 @@ mod tests {
     #[test]
     fn a_deleted_thread_is_gone() {
         let mut state = after(&[Command::CreateThread {
+            issue: None,
+            model: None,
             title: "t".into(),
             project_id: None,
         }]);
@@ -1957,6 +2326,8 @@ mod tests {
         let mut state = after(&[
             create_project(&abs("work/a")),
             Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "t".into(),
                 project_id: None,
             },
@@ -1981,14 +2352,20 @@ mod tests {
         let state = after(&[
             create_project(&abs("work/a")),
             Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "t".into(),
                 project_id: Some(ProjectId::new(1)),
             },
             Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "loose".into(),
                 project_id: None,
             },
             Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "u".into(),
                 project_id: Some(ProjectId::new(1)),
             },
@@ -2027,10 +2404,14 @@ mod tests {
         let state = after(&[
             create_project(&abs("work/a")),
             Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "seen".into(),
                 project_id: Some(ProjectId::new(1)),
             },
             Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "new".into(),
                 project_id: Some(ProjectId::new(1)),
             },
@@ -2056,6 +2437,8 @@ mod tests {
 
     fn thread_in_no_project() -> State {
         after(&[Command::CreateThread {
+            issue: None,
+            model: None,
             title: "t".into(),
             project_id: None,
         }])
@@ -2112,6 +2495,7 @@ mod tests {
                     started_at: Timestamp::from_millis(5),
                 }],
                 effects: vec![Effect::RunTurn {
+                    model: None,
                     thread_id: ThreadId::new(1),
                     turn: 1,
                     text: "  hello\n".into(),
@@ -2131,6 +2515,8 @@ mod tests {
         let state = after(&[
             create_project(&abs("work/app")),
             Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "t".into(),
                 project_id: Some(ProjectId::new(1)),
             },
@@ -2147,6 +2533,7 @@ mod tests {
         assert_eq!(
             decision.effects,
             vec![Effect::RunTurn {
+                model: None,
                 thread_id: ThreadId::new(2),
                 turn: 1,
                 text: "hi".into(),
@@ -2192,6 +2579,7 @@ mod tests {
 
     fn run_turn(turn: u64, text: &str) -> Effect {
         Effect::RunTurn {
+            model: None,
             thread_id: ThreadId::new(1),
             turn,
             text: text.into(),
@@ -3122,10 +3510,14 @@ mod tests {
         let state = after(&[
             create_project(&abs("work/a")),
             Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "ran".into(),
                 project_id: Some(ProjectId::new(1)),
             },
             Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "never ran".into(),
                 project_id: Some(ProjectId::new(1)),
             },
@@ -3287,6 +3679,8 @@ mod tests {
     #[test]
     fn archiving_a_project_hides_its_running_threads_the_same_way() {
         let in_project = |title: &str| Command::CreateThread {
+            issue: None,
+            model: None,
             title: title.into(),
             project_id: Some(ProjectId::new(1)),
         };
@@ -3519,6 +3913,7 @@ mod tests {
                 Decision {
                     events: vec![],
                     effects: vec![Effect::ResumeTurn {
+                        model: None,
                         thread_id: ThreadId::new(1),
                         turn: 1,
                         folder: WorkingFolder::Home,
@@ -3677,6 +4072,7 @@ mod tests {
                     },
                 ],
                 effects: vec![Effect::RunTurn {
+                    model: None,
                     thread_id,
                     turn: 2,
                     text: "fix it\n".into(),
@@ -4159,9 +4555,16 @@ mod tests {
     }
 
     fn in_worktree(project: u64) -> Command {
+        starting_from(project, StartFrom::CurrentCommit)
+    }
+
+    fn starting_from(project: u64, start: StartFrom) -> Command {
         Command::CreateThreadInWorktree {
+            model: None,
             title: "t".into(),
             project_id: ProjectId::new(project),
+            start,
+            setup_script: None,
         }
     }
 
@@ -4199,12 +4602,17 @@ mod tests {
                     Event::WorktreeRequested {
                         thread_id: ThreadId::new(2),
                         branch: "oneiric/thread-2".into(),
+                        start: StartFrom::CurrentCommit,
+                        setup_script: None,
                     },
                 ],
                 effects: vec![Effect::CreateWorktree {
                     thread_id: ThreadId::new(2),
                     repo: ProjectRoot::from_stored(abs("work/app")),
                     branch: "oneiric/thread-2".into(),
+                    from: StartFrom::CurrentCommit,
+                    setup_script: None,
+                    start: WorktreeStart::Add,
                 }],
             }
         );
@@ -4213,7 +4621,10 @@ mod tests {
             state.threads[&ThreadId::new(2)].worktree,
             Some(Worktree {
                 branch: "oneiric/thread-2".into(),
+                start: StartFrom::CurrentCommit,
                 state: WorktreeState::Creating,
+                setup_failure: None,
+                setup_script: None,
             })
         );
     }
@@ -4247,6 +4658,8 @@ mod tests {
         let state = applied(
             state,
             &Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "u".into(),
                 project_id: Some(ProjectId::new(1)),
             },
@@ -4291,6 +4704,7 @@ mod tests {
                     },
                 ],
                 effects: vec![Effect::RunTurn {
+                    model: None,
                     thread_id: ThreadId::new(2),
                     turn: 1,
                     text: "hi".into(),
@@ -4378,9 +4792,13 @@ mod tests {
             state.threads[&ThreadId::new(2)].worktree,
             Some(Worktree {
                 branch: "oneiric/thread-2".into(),
+                start: StartFrom::CurrentCommit,
                 state: WorktreeState::Failed {
                     message: "fatal: not a git repository".into(),
+                    path: None,
                 },
+                setup_failure: None,
+                setup_script: None,
             })
         );
         assert_eq!(
@@ -4395,6 +4813,9 @@ mod tests {
             thread_id: ThreadId::new(2),
             repo: ProjectRoot::from_stored(abs("work/app")),
             branch: "oneiric/thread-2".into(),
+            from: StartFrom::CurrentCommit,
+            setup_script: None,
+            start: WorktreeStart::Add,
         };
         let state = applied(thread_in_new_worktree(), &effect.interrupted(), 3);
         assert!(matches!(
@@ -4404,6 +4825,505 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn start_setup(thread: u64, path: &str) -> Command {
+        Command::StartWorktreeSetup {
+            thread_id: ThreadId::new(thread),
+            path: path.into(),
+            script: "pnpm i".into(),
+        }
+    }
+
+    fn end_setup(thread: u64, failure: Option<&str>) -> Command {
+        Command::EndWorktreeSetup {
+            thread_id: ThreadId::new(thread),
+            failure: failure.map(|message| SetupFailure {
+                message: message.into(),
+                output: "npm ERR! missing".into(),
+            }),
+        }
+    }
+
+    /// With a setup script, the worktree is made but messages still wait
+    /// while it runs; once it succeeds, the first goes, in the worktree.
+    #[test]
+    fn a_message_waits_for_the_setup_script_then_runs_in_the_worktree() {
+        let path = abs("worktrees/app/thread-2");
+        let state = thread_in_new_worktree();
+        assert_eq!(
+            events_of(&state, &start_setup(2, &path), ctx(3)),
+            Ok(vec![Event::WorktreeSetupStarted {
+                thread_id: ThreadId::new(2),
+                path: path.clone(),
+                script: "pnpm i".into(),
+            }])
+        );
+        let state = applied(state, &start_setup(2, &path), 3);
+        assert_eq!(
+            state.threads[&ThreadId::new(2)].worktree,
+            Some(Worktree {
+                start: StartFrom::CurrentCommit,
+                branch: "oneiric/thread-2".into(),
+                state: WorktreeState::SettingUp {
+                    path: path.clone(),
+                    script: "pnpm i".into(),
+                },
+                setup_failure: None,
+                setup_script: None,
+            })
+        );
+        // Not where turns run yet; messages and git wait.
+        assert_eq!(
+            state.working_folder(ThreadId::new(2)),
+            Some(WorkingFolder::Project(ProjectRoot::from_stored(abs(
+                "work/app"
+            ))))
+        );
+        assert!(matches!(
+            events_of(&state, &send(2, "hi"), ctx(4)).as_deref(),
+            Ok([Event::MessageQueued { .. }])
+        ));
+        let state = applied(state, &send(2, "hi"), 4);
+        assert_eq!(
+            decide(
+                &state,
+                &Command::SendQueuedMessageNow {
+                    thread_id: ThreadId::new(2),
+                    message_id: 1,
+                },
+                ctx(5)
+            ),
+            Err(DecideError::WorktreeNotReady(ThreadId::new(2)))
+        );
+        assert_eq!(
+            decide(
+                &state,
+                &Command::RunGitAction {
+                    thread_id: ThreadId::new(2),
+                    action: GitAction::Pull,
+                    message: None,
+                    new_branch: false,
+                },
+                ctx(5)
+            ),
+            Err(DecideError::WorktreeNotReady(ThreadId::new(2)))
+        );
+        // A second worktree report changes nothing.
+        assert_eq!(
+            events_of(&state, &record_worktree(2, &path), ctx(5)),
+            Ok(vec![])
+        );
+        let decision = decide(&state, &end_setup(2, None), ctx_at(9)).unwrap();
+        assert_eq!(
+            decision.events[..2],
+            [
+                Event::WorktreeSetupEnded {
+                    thread_id: ThreadId::new(2),
+                    failure: None,
+                },
+                Event::QueuedMessageSent {
+                    thread_id: ThreadId::new(2),
+                    message_id: 1,
+                },
+            ]
+        );
+        assert!(
+            matches!(&decision.effects[..], [Effect::RunTurn { folder: WorkingFolder::Worktree(at), .. }] if *at == path),
+            "{decision:?}"
+        );
+        let state = applied(state, &end_setup(2, None), 6);
+        assert!(matches!(
+            &state.threads[&ThreadId::new(2)].worktree,
+            Some(Worktree { state: WorktreeState::Ready { path: at }, setup_failure: None, .. }) if *at == path
+        ));
+        // Reported twice, it changes nothing.
+        assert_eq!(events_of(&state, &end_setup(2, None), ctx(7)), Ok(vec![]));
+    }
+
+    /// A setup script that fails leaves the worktree ready with a warning:
+    /// what waited stays queued, paused, until the user sends a message,
+    /// which goes on without the setup and clears the warning.
+    #[test]
+    fn a_failed_setup_script_warns_and_pauses_the_queue() {
+        let path = abs("worktrees/app/thread-2");
+        let state = applied(thread_in_new_worktree(), &start_setup(2, &path), 3);
+        let state = applied(state, &send(2, "hi"), 4);
+        assert_eq!(
+            events_of(&state, &end_setup(2, Some("exit code 1")), ctx(5)),
+            Ok(vec![Event::WorktreeSetupEnded {
+                thread_id: ThreadId::new(2),
+                failure: Some(SetupFailure {
+                    message: "exit code 1".into(),
+                    output: "npm ERR! missing".into(),
+                }),
+            }])
+        );
+        let state = applied(state, &end_setup(2, Some("exit code 1")), 5);
+        let thread = &state.threads[&ThreadId::new(2)];
+        assert!(thread.queue_paused);
+        assert_eq!(thread.queue.len(), 1);
+        assert_eq!(
+            thread.worktree.as_ref().unwrap().setup_failure,
+            Some(SetupFailure {
+                message: "exit code 1".into(),
+                output: "npm ERR! missing".into(),
+            })
+        );
+        let next = decide(&state, &send(2, "go on"), ctx(6)).unwrap();
+        assert!(
+            matches!(&next.effects[..], [Effect::RunTurn { folder: WorkingFolder::Worktree(at), .. }] if *at == path),
+            "{next:?}"
+        );
+        let state = applied(state, &send(2, "go on"), 6);
+        let thread = &state.threads[&ThreadId::new(2)];
+        assert!(!thread.queue_paused);
+        assert_eq!(thread.worktree.as_ref().unwrap().setup_failure, None);
+    }
+
+    /// A daemon that stops while the setup script runs fails the setup,
+    /// not the worktree: the worktree is there.
+    #[test]
+    fn a_setup_left_unfinished_by_a_restart_fails_the_setup() {
+        let path = abs("worktrees/app/thread-2");
+        let effect = Effect::CreateWorktree {
+            from: StartFrom::CurrentCommit,
+            thread_id: ThreadId::new(2),
+            repo: ProjectRoot::from_stored(abs("work/app")),
+            branch: "oneiric/thread-2".into(),
+            setup_script: None,
+            start: WorktreeStart::Add,
+        };
+        let state = applied(thread_in_new_worktree(), &start_setup(2, &path), 3);
+        let state = applied(state, &effect.interrupted(), 4);
+        let worktree = state.threads[&ThreadId::new(2)].worktree.clone().unwrap();
+        assert_eq!(worktree.state, WorktreeState::Ready { path });
+        assert_eq!(
+            worktree.setup_failure,
+            Some(SetupFailure {
+                message: "The daemon stopped before the worktree was ready.".into(),
+                output: String::new(),
+            })
+        );
+    }
+
+    /// Deleting a thread while its setup script runs removes the worktree
+    /// where it was made.
+    #[test]
+    fn deleting_a_thread_during_its_setup_removes_its_worktree() {
+        let path = abs("state/worktrees/app/thread-2");
+        let state = applied(thread_in_new_worktree(), &start_setup(2, &path), 3);
+        assert_eq!(
+            decide(&state, &delete_thread(2), ctx(4)).unwrap().effects,
+            [remove_worktree(2, Some(&path))]
+        );
+    }
+
+    /// Thread 2 in a new worktree of project 1 that runs `pnpm i` once
+    /// it is made.
+    fn thread_with_setup_script() -> State {
+        applied(
+            after(&[create_project(&abs("work/app"))]),
+            &Command::CreateThreadInWorktree {
+                model: None,
+                start: StartFrom::CurrentCommit,
+                title: "t".into(),
+                project_id: ProjectId::new(1),
+                setup_script: Some("pnpm i".into()),
+            },
+            2,
+        )
+    }
+
+    fn retry_worktree(thread: u64, script: Option<&str>) -> Command {
+        Command::RetryWorktree {
+            thread_id: ThreadId::new(thread),
+            setup_script: script.map(str::to_owned),
+        }
+    }
+
+    fn worktree_of(state: &State) -> &Worktree {
+        state.threads[&ThreadId::new(2)].worktree.as_ref().unwrap()
+    }
+
+    /// The script the settings give when the thread is made is recorded
+    /// and handed to the effect, so the steps to come are known at once;
+    /// git's part, then the copies, move it on step by step.
+    #[test]
+    fn a_new_worktree_records_its_setup_script_and_moves_through_its_steps() {
+        let state = after(&[create_project(&abs("work/app"))]);
+        let decision = decide(
+            &state,
+            &Command::CreateThreadInWorktree {
+                model: None,
+                start: StartFrom::CurrentCommit,
+                title: "t".into(),
+                project_id: ProjectId::new(1),
+                setup_script: Some("pnpm i".into()),
+            },
+            ctx(2),
+        )
+        .unwrap();
+        assert_eq!(
+            decision.effects,
+            [Effect::CreateWorktree {
+                from: StartFrom::CurrentCommit,
+                thread_id: ThreadId::new(2),
+                repo: ProjectRoot::from_stored(abs("work/app")),
+                branch: "oneiric/thread-2".into(),
+                setup_script: Some("pnpm i".into()),
+                start: WorktreeStart::Add,
+            }]
+        );
+        let blank = decide(
+            &state,
+            &Command::CreateThreadInWorktree {
+                model: None,
+                start: StartFrom::CurrentCommit,
+                title: "t".into(),
+                project_id: ProjectId::new(1),
+                setup_script: Some("  ".into()),
+            },
+            ctx(2),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                &blank.effects[..],
+                [Effect::CreateWorktree {
+                    setup_script: None,
+                    ..
+                }]
+            ),
+            "a blank script is none: {blank:?}"
+        );
+        let state = thread_with_setup_script();
+        assert_eq!(worktree_of(&state).setup_script.as_deref(), Some("pnpm i"));
+        let path = abs("wt/app/thread-2");
+        let copy = Command::StartWorktreeCopy {
+            thread_id: ThreadId::new(2),
+            path: path.clone(),
+            seed: None,
+        };
+        assert_eq!(
+            events_of(&state, &copy, ctx(3)),
+            Ok(vec![Event::WorktreeCopyStarted {
+                thread_id: ThreadId::new(2),
+                path: path.clone(),
+            }])
+        );
+        let state = applied(state, &copy, 3);
+        assert_eq!(
+            worktree_of(&state).state,
+            WorktreeState::Copying { path: path.clone() }
+        );
+        assert_eq!(events_of(&state, &copy, ctx(4)), Ok(vec![]), "twice");
+        let state = applied(state, &start_setup(2, &path), 4);
+        assert!(matches!(
+            worktree_of(&state).state,
+            WorktreeState::SettingUp { .. }
+        ));
+    }
+
+    /// A worktree git could not make is made again on retry, with the
+    /// script the settings give now; one whose files could not be copied
+    /// in has its copies retried, where it is.
+    #[test]
+    fn retrying_a_failed_worktree_starts_again_at_the_step_that_failed() {
+        let fail = |thread: u64| Command::FailWorktree {
+            thread_id: ThreadId::new(thread),
+            message: "fatal: not a git repository".into(),
+        };
+        let state = applied(thread_with_setup_script(), &send(2, "hi"), 3);
+        let state = applied(state, &fail(2), 4);
+        let decision = decide(&state, &retry_worktree(2, Some("npm ci")), ctx(5)).unwrap();
+        assert_eq!(
+            decision,
+            Decision {
+                events: vec![Event::WorktreeRetried {
+                    thread_id: ThreadId::new(2),
+                    setup_script: Some("npm ci".into()),
+                }],
+                effects: vec![Effect::CreateWorktree {
+                    from: StartFrom::CurrentCommit,
+                    thread_id: ThreadId::new(2),
+                    repo: ProjectRoot::from_stored(abs("work/app")),
+                    branch: "oneiric/thread-2".into(),
+                    setup_script: Some("npm ci".into()),
+                    start: WorktreeStart::Add,
+                }],
+            }
+        );
+        let retried = applied(state, &retry_worktree(2, Some("npm ci")), 5);
+        assert_eq!(worktree_of(&retried).state, WorktreeState::Creating);
+        assert_eq!(
+            worktree_of(&retried).setup_script.as_deref(),
+            Some("npm ci")
+        );
+        assert_eq!(
+            events_of(&retried, &retry_worktree(2, Some("npm ci")), ctx(6)),
+            Ok(vec![]),
+            "nothing failed now"
+        );
+        // Still queued: it goes once the worktree is ready.
+        assert_eq!(retried.threads[&ThreadId::new(2)].queue.len(), 1);
+
+        let path = abs("wt/app/thread-2");
+        let copying = applied(
+            thread_with_setup_script(),
+            &Command::StartWorktreeCopy {
+                thread_id: ThreadId::new(2),
+                path: path.clone(),
+                seed: None,
+            },
+            3,
+        );
+        let not_copied = applied(copying, &fail(2), 4);
+        assert_eq!(
+            worktree_of(&not_copied).state,
+            WorktreeState::Failed {
+                message: "fatal: not a git repository".into(),
+                path: Some(path.clone()),
+            }
+        );
+        let decision = decide(&not_copied, &retry_worktree(2, None), ctx(5)).unwrap();
+        assert!(
+            matches!(&decision.effects[..], [Effect::CreateWorktree { start: WorktreeStart::Copy { path: at }, setup_script: None, .. }] if *at == path),
+            "{decision:?}"
+        );
+        let retried = applied(not_copied, &retry_worktree(2, None), 5);
+        assert_eq!(worktree_of(&retried).state, WorktreeState::Copying { path });
+    }
+
+    /// A failed setup script runs again on retry, as the settings give it
+    /// now, in the worktree as it is; messages wait for it again, and its
+    /// success sends what waited.
+    #[test]
+    fn retrying_a_failed_setup_script_runs_it_again_then_sends_what_waited() {
+        let path = abs("wt/app/thread-2");
+        let state = applied(thread_with_setup_script(), &start_setup(2, &path), 3);
+        let state = applied(state, &send(2, "hi"), 4);
+        let state = applied(state, &end_setup(2, Some("exit code 1")), 5);
+        let decision = decide(
+            &state,
+            &retry_worktree(2, Some("pnpm i --no-frozen")),
+            ctx(6),
+        )
+        .unwrap();
+        assert_eq!(
+            decision.effects,
+            [Effect::CreateWorktree {
+                from: StartFrom::CurrentCommit,
+                thread_id: ThreadId::new(2),
+                repo: ProjectRoot::from_stored(abs("work/app")),
+                branch: "oneiric/thread-2".into(),
+                setup_script: Some("pnpm i --no-frozen".into()),
+                start: WorktreeStart::Script { path: path.clone() },
+            }]
+        );
+        let state = applied(state, &retry_worktree(2, Some("pnpm i --no-frozen")), 6);
+        let worktree = worktree_of(&state);
+        assert_eq!(
+            worktree.state,
+            WorktreeState::SettingUp {
+                path,
+                script: "pnpm i --no-frozen".into(),
+            }
+        );
+        assert_eq!(worktree.setup_failure, None);
+        assert!(matches!(
+            events_of(&state, &send(2, "more"), ctx(7)).as_deref(),
+            Ok([Event::MessageQueued { .. }])
+        ));
+        // The queue the failure paused waits for the retry's end, then goes.
+        assert!(!state.threads[&ThreadId::new(2)].queue_paused);
+        let ended = decide(&state, &end_setup(2, None), ctx(8)).unwrap();
+        assert!(
+            ended.events.contains(&Event::QueuedMessageSent {
+                thread_id: ThreadId::new(2),
+                message_id: 1,
+            }),
+            "{ended:?}"
+        );
+        // Interrupted by a restart, the retried script fails again.
+        let effect = decision.effects[0].clone();
+        let state = applied(state, &effect.interrupted(), 8);
+        assert!(worktree_of(&state).setup_failure.is_some());
+    }
+
+    /// While a git action runs in the worktree, its failed script cannot
+    /// be retried, so Retry is not offered; going on without it still is.
+    #[test]
+    fn a_failed_script_is_not_offered_for_retry_while_git_runs() {
+        let path = abs("wt/app/thread-2");
+        let state = applied(thread_with_setup_script(), &start_setup(2, &path), 3);
+        let state = applied(state, &end_setup(2, Some("exit code 1")), 4);
+        assert!(state.threads[&ThreadId::new(2)].can_retry_setup());
+        let state = applied(
+            state,
+            &Command::RunGitAction {
+                thread_id: ThreadId::new(2),
+                action: GitAction::Pull,
+                message: None,
+                new_branch: false,
+            },
+            5,
+        );
+        let thread = &state.threads[&ThreadId::new(2)];
+        assert!(!thread.can_retry_setup());
+        assert!(thread.worktree.as_ref().unwrap().can_skip());
+        assert_eq!(
+            decide(&state, &retry_worktree(2, Some("pnpm i")), ctx(6)),
+            Err(DecideError::GitActionRunning(ThreadId::new(2)))
+        );
+    }
+
+    /// Going on without a failed setup script clears it and sends what
+    /// waited, in the worktree; so does a retry once the settings give no
+    /// script. With nothing failed, it changes nothing.
+    #[test]
+    fn going_on_without_a_failed_setup_script_sends_what_waited() {
+        let path = abs("wt/app/thread-2");
+        let state = applied(thread_with_setup_script(), &start_setup(2, &path), 3);
+        let state = applied(state, &send(2, "hi"), 4);
+        let skip = Command::SkipWorktreeSetup {
+            thread_id: ThreadId::new(2),
+        };
+        assert_eq!(
+            events_of(&state, &skip, ctx(5)),
+            Ok(vec![]),
+            "still running"
+        );
+        let failed = applied(state, &end_setup(2, Some("exit code 1")), 5);
+        for command in [
+            skip.clone(),
+            retry_worktree(2, None),
+            retry_worktree(2, Some("  ")),
+        ] {
+            let decision = decide(&failed, &command, ctx(6)).unwrap();
+            assert_eq!(
+                decision.events[..2],
+                [
+                    Event::WorktreeSetupSkipped {
+                        thread_id: ThreadId::new(2),
+                    },
+                    Event::QueuedMessageSent {
+                        thread_id: ThreadId::new(2),
+                        message_id: 1,
+                    },
+                ],
+                "{command:?}"
+            );
+            assert!(
+                matches!(&decision.effects[..], [Effect::RunTurn { folder: WorkingFolder::Worktree(at), text, .. }] if *at == path && text == "hi"),
+                "{decision:?}"
+            );
+        }
+        let state = applied(failed, &skip, 6);
+        let thread = &state.threads[&ThreadId::new(2)];
+        assert!(!thread.queue_paused);
+        assert_eq!(thread.worktree.as_ref().unwrap().setup_failure, None);
+        assert_eq!(events_of(&state, &skip, ctx(7)), Ok(vec![]), "twice");
     }
 
     #[test]
@@ -4424,6 +5344,8 @@ mod tests {
         let projectless = applied(
             ready,
             &Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "t".into(),
                 project_id: None,
             },
@@ -4436,12 +5358,77 @@ mod tests {
         assert_eq!(projectless.working_folder(ThreadId::new(99)), None);
     }
 
+    #[test]
+    fn the_folders_whose_pull_requests_are_looked_up_are_shown_threads_in_projects() {
+        let ready = applied(
+            thread_in_new_worktree(),
+            &record_worktree(2, &abs("wt/thread-2")),
+            3,
+        );
+        let projectless = applied(
+            ready,
+            &Command::CreateThread {
+                issue: None,
+                model: None,
+                title: "t".into(),
+                project_id: None,
+            },
+            4,
+        );
+        let second = applied(
+            projectless,
+            &Command::CreateThread {
+                issue: None,
+                model: None,
+                title: "t".into(),
+                project_id: Some(ProjectId::new(1)),
+            },
+            5,
+        );
+        assert_eq!(
+            second.project_folders(),
+            [
+                (
+                    ThreadId::new(2),
+                    WorkingFolder::Worktree(abs("wt/thread-2"))
+                ),
+                (
+                    ThreadId::new(5),
+                    WorkingFolder::Project(ProjectRoot::from_stored(abs("work/app")))
+                ),
+            ],
+            "the thread in no project works in the home folder"
+        );
+        let archived = applied(
+            second,
+            &Command::ArchiveThread {
+                thread_id: ThreadId::new(5),
+            },
+            6,
+        );
+        assert_eq!(
+            archived.project_folders(),
+            [(
+                ThreadId::new(2),
+                WorkingFolder::Worktree(abs("wt/thread-2"))
+            )]
+        );
+        let project_archived = applied(
+            archived,
+            &Command::ArchiveProject {
+                project_id: ProjectId::new(1),
+            },
+            7,
+        );
+        assert_eq!(project_archived.project_folders(), []);
+    }
+
     fn remove_worktree(thread: u64, path: Option<&str>) -> Effect {
         Effect::RemoveWorktree {
             thread_id: ThreadId::new(thread),
             repo: ProjectRoot::from_stored(abs("work/app")),
             path: path.map(str::to_owned),
-            branch: format!("oneiric/thread-{thread}"),
+            branch: Some(format!("oneiric/thread-{thread}")),
         }
     }
 
@@ -4515,6 +5502,8 @@ mod tests {
         let state = applied(
             state,
             &Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "plain".into(),
                 project_id: Some(ProjectId::new(1)),
             },
@@ -4552,6 +5541,8 @@ mod tests {
         after(&[
             create_project(&abs("work/app")),
             Command::CreateThread {
+                issue: None,
+                model: None,
                 title: "t".into(),
                 project_id: Some(ProjectId::new(1)),
             },
@@ -4664,6 +5655,8 @@ mod tests {
     #[test]
     fn a_git_action_needs_a_repository_and_a_quiet_thread() {
         let projectless = after(&[Command::CreateThread {
+            issue: None,
+            model: None,
             title: "t".into(),
             project_id: None,
         }]);
@@ -4748,6 +5741,8 @@ mod tests {
             [Effect::DropSnapshots { thread_id, .. }] if *thread_id == ThreadId::new(2)
         ));
         let projectless = after(&[Command::CreateThread {
+            issue: None,
+            model: None,
             title: "t".into(),
             project_id: None,
         }]);
@@ -4933,6 +5928,419 @@ mod tests {
                 steps: vec![committed()],
                 state: GitRunState::Succeeded,
             }))
+        );
+    }
+
+    /// Starting from the default branch, an issue, a pull request or a
+    /// branch: the worktree's branch is named for it, and what it started
+    /// from is recorded and goes to the executor (ADR 0022).
+    #[test]
+    fn a_worktree_starts_from_what_the_user_picked() {
+        let state = after(&[create_project(&abs("work/app"))]);
+        let issue = StartFrom::Issue {
+            base: None,
+            number: 418,
+            title: "CSV export breaks on emoji".into(),
+            seed: true,
+        };
+        let pull = StartFrom::PullRequest {
+            number: 131,
+            branch: "eng-412-rate-limit".into(),
+        };
+        let branch = StartFrom::Branch {
+            name: "feature/x".into(),
+        };
+        for (start, named) in [
+            (StartFrom::DefaultBranch, "oneiric/thread-2"),
+            (issue, "418-csv-export-breaks-on-emoji"),
+            (pull, "eng-412-rate-limit"),
+            (branch, "feature/x"),
+        ] {
+            let decision = decide(&state, &starting_from(1, start.clone()), ctx(2)).unwrap();
+            assert_eq!(
+                decision.events[1],
+                Event::WorktreeRequested {
+                    thread_id: ThreadId::new(2),
+                    branch: named.into(),
+                    start: start.clone(),
+                    setup_script: None,
+                }
+            );
+            assert_eq!(
+                decision.effects,
+                [Effect::CreateWorktree {
+                    thread_id: ThreadId::new(2),
+                    repo: ProjectRoot::from_stored(abs("work/app")),
+                    branch: named.into(),
+                    from: start.clone(),
+                    setup_script: None,
+                    start: WorktreeStart::Add,
+                }]
+            );
+            let state = applied(state.clone(), &starting_from(1, start.clone()), 2);
+            let worktree = state.threads[&ThreadId::new(2)].worktree.clone().unwrap();
+            assert_eq!((worktree.branch.as_str(), worktree.start), (named, start));
+        }
+    }
+
+    /// A base branch, for a thread's own branch or an issue's, is recorded
+    /// and handed on; the branch is the thread's to delete.
+    #[test]
+    fn a_new_branch_can_start_from_another_branch_than_the_default() {
+        let state = after(&[create_project(&abs("work/app"))]);
+        for (start, named) in [
+            (
+                StartFrom::BaseBranch {
+                    name: "release/2".into(),
+                },
+                "oneiric/thread-2",
+            ),
+            (
+                StartFrom::Issue {
+                    number: 418,
+                    title: "CSV emoji".into(),
+                    seed: true,
+                    base: Some("release/2".into()),
+                },
+                "418-csv-emoji",
+            ),
+        ] {
+            let decision = decide(&state, &starting_from(1, start.clone()), ctx(2)).unwrap();
+            assert!(
+                matches!(&decision.effects[..], [Effect::CreateWorktree { branch, from, .. }]
+                    if branch == named && *from == start),
+                "{decision:?}"
+            );
+            let state = applied(state.clone(), &starting_from(1, start), 2);
+            let deleted = decide(&state, &delete_thread(2), ctx(3)).unwrap();
+            assert!(
+                matches!(&deleted.effects[..], [Effect::RemoveWorktree { branch: Some(branch), .. }]
+                    if branch == named),
+                "{deleted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_branch_to_check_out_must_be_named() {
+        let state = after(&[create_project(&abs("work/app"))]);
+        for start in [
+            StartFrom::Branch { name: " ".into() },
+            StartFrom::PullRequest {
+                number: 3,
+                branch: String::new(),
+            },
+            StartFrom::BaseBranch { name: " ".into() },
+            StartFrom::Issue {
+                number: 3,
+                title: "t".into(),
+                seed: true,
+                base: Some(String::new()),
+            },
+        ] {
+            assert_eq!(
+                decide(&state, &starting_from(1, start), ctx(2)),
+                Err(DecideError::EmptyBranch)
+            );
+        }
+    }
+
+    /// A branch the thread checked out was there before it: deleting the
+    /// thread removes its worktree and leaves the branch.
+    #[test]
+    fn deleting_a_thread_keeps_a_branch_it_checked_out() {
+        let pull = StartFrom::PullRequest {
+            number: 131,
+            branch: "eng-412-rate-limit".into(),
+        };
+        let state = applied(
+            after(&[create_project(&abs("work/app"))]),
+            &starting_from(1, pull),
+            2,
+        );
+        let path = abs("state/worktrees/app/thread-2");
+        let ready = applied(state, &record_worktree(2, &path), 3);
+        assert_eq!(
+            decide(&ready, &delete_thread(2), ctx(4)).unwrap().effects,
+            [Effect::RemoveWorktree {
+                thread_id: ThreadId::new(2),
+                repo: ProjectRoot::from_stored(abs("work/app")),
+                path: Some(path),
+                branch: None,
+            }]
+        );
+    }
+
+    fn issue_thread() -> State {
+        let issue = StartFrom::Issue {
+            base: None,
+            number: 418,
+            title: "CSV export breaks on emoji".into(),
+            seed: true,
+        };
+        applied(
+            after(&[create_project(&abs("work/app"))]),
+            &starting_from(1, issue),
+            2,
+        )
+    }
+
+    /// Git made the worktree at `path`, and the issue was read.
+    fn copy_seeded(path: &str, seed: &str) -> Command {
+        Command::StartWorktreeCopy {
+            thread_id: ThreadId::new(2),
+            path: path.into(),
+            seed: Some(seed.into()),
+        }
+    }
+
+    /// The issue the worktree fetched is the thread's first message,
+    /// drafted for the user, until a turn starts.
+    #[test]
+    fn an_issue_seeds_the_first_message_until_a_turn_starts() {
+        let path = abs("wt/app/thread-2");
+        let seeded = copy_seeded(&path, "Issue #418");
+        assert_eq!(
+            events_of(&issue_thread(), &seeded, ctx(3)),
+            Ok(vec![
+                Event::WorktreeCopyStarted {
+                    thread_id: ThreadId::new(2),
+                    path: path.clone(),
+                },
+                Event::FirstMessageSeeded {
+                    thread_id: ThreadId::new(2),
+                    text: "Issue #418".into(),
+                },
+            ])
+        );
+        let state = applied(issue_thread(), &seeded, 3);
+        let state = applied(state, &record_worktree(2, &path), 3);
+        assert_eq!(
+            state.threads[&ThreadId::new(2)].seed.as_deref(),
+            Some("Issue #418")
+        );
+        // The user's first message goes after it, in the same turn.
+        let decision = decide(&state, &send(2, "fix it"), ctx_at(4)).unwrap();
+        assert!(
+            matches!(&decision.effects[..], [Effect::RunTurn { text, .. }] if text == "Issue #418\n\nfix it"),
+            "{decision:?}"
+        );
+        let state = applied(state, &send(2, "fix it"), 4);
+        assert_eq!(state.threads[&ThreadId::new(2)].seed, None);
+        // Later messages go as they are.
+        let state = applied(
+            state,
+            &Command::EndTurn {
+                thread_id: ThreadId::new(2),
+                turn: 1,
+                outcome: TurnOutcome::Completed,
+                reply: None,
+                usage: None,
+            },
+            5,
+        );
+        let decision = decide(&state, &send(2, "more"), ctx_at(6)).unwrap();
+        assert!(
+            matches!(&decision.effects[..], [Effect::RunTurn { text, .. }] if text == "more"),
+            "{decision:?}"
+        );
+    }
+
+    /// A message the user queued while the worktree was made is its first
+    /// turn: the issue goes in it, before what they wrote.
+    #[test]
+    fn a_message_queued_before_the_worktree_goes_after_the_issue() {
+        let state = applied(issue_thread(), &send(2, "fix it"), 3);
+        let path = abs("wt/app/thread-2");
+        let state = applied(state, &copy_seeded(&path, "Issue #418"), 4);
+        let decision = decide(&state, &record_worktree(2, &path), ctx_at(9)).unwrap();
+        assert!(
+            decision.events.contains(&Event::TurnStarted {
+                thread_id: ThreadId::new(2),
+                turn: 1,
+                text: Some("Issue #418\n\nfix it".into()),
+                started_at: Timestamp::from_millis(9),
+            }),
+            "{decision:?}"
+        );
+        assert!(
+            matches!(&decision.effects[..], [Effect::RunTurn { text, .. }] if text == "Issue #418\n\nfix it"),
+            "{decision:?}"
+        );
+    }
+
+    fn issue() -> crate::IssueRef {
+        crate::IssueRef {
+            number: 418,
+            title: "CSV export breaks on emoji".into(),
+        }
+    }
+
+    /// Thread 2 in project 1's own checkout, from the issue.
+    fn checkout_issue_thread() -> State {
+        applied(
+            after(&[create_project(&abs("work/app"))]),
+            &from_issue(Some(ProjectId::new(1))),
+            2,
+        )
+    }
+
+    fn from_issue(project_id: Option<ProjectId>) -> Command {
+        Command::CreateThread {
+            title: "t".into(),
+            project_id,
+            model: None,
+            issue: Some(issue()),
+        }
+    }
+
+    fn seed_first_message(text: &str) -> Command {
+        Command::SeedFirstMessage {
+            thread_id: ThreadId::new(2),
+            text: text.into(),
+        }
+    }
+
+    /// A thread in the project's own checkout can start from an issue
+    /// too: it is read after the commit, and goes before the first
+    /// message, which waits for it if it was sent sooner.
+    #[test]
+    fn an_issue_is_read_for_a_thread_in_the_projects_own_checkout() {
+        let state = after(&[create_project(&abs("work/app"))]);
+        let decision = decide(&state, &from_issue(Some(ProjectId::new(1))), ctx(2)).unwrap();
+        assert_eq!(
+            decision.events[1],
+            Event::IssueRequested {
+                thread_id: ThreadId::new(2),
+                issue: issue(),
+            }
+        );
+        let read = Effect::ReadIssue {
+            thread_id: ThreadId::new(2),
+            repo: ProjectRoot::from_stored(abs("work/app")),
+            issue: issue(),
+        };
+        assert_eq!(decision.effects, std::slice::from_ref(&read));
+        assert_eq!(
+            read.interrupted(),
+            seed_first_message("Issue #418: CSV export breaks on emoji"),
+            "unread, it is named"
+        );
+
+        let state = checkout_issue_thread();
+        let waiting = applied(state.clone(), &send(2, "fix it"), 3);
+        assert_eq!(waiting.threads[&ThreadId::new(2)].queue.len(), 1);
+        assert_eq!(
+            decide(
+                &waiting,
+                &Command::SendQueuedMessageNow {
+                    thread_id: ThreadId::new(2),
+                    message_id: 1,
+                },
+                ctx(4)
+            ),
+            Err(DecideError::ReadingIssue(ThreadId::new(2)))
+        );
+        let decision = decide(&waiting, &seed_first_message("Issue #418"), ctx_at(4)).unwrap();
+        assert!(
+            matches!(&decision.effects[..], [Effect::RunTurn { text, .. }] if text == "Issue #418\n\nfix it"),
+            "{decision:?}"
+        );
+
+        // Read before anything is sent, it is kept for the first message.
+        let seeded = applied(state, &seed_first_message("Issue #418"), 3);
+        let thread = &seeded.threads[&ThreadId::new(2)];
+        assert_eq!(thread.seed.as_deref(), Some("Issue #418"));
+        assert_eq!(
+            decide(&seeded, &seed_first_message("again"), ctx(4)),
+            Ok(Decision::default()),
+            "a second report changes nothing"
+        );
+        let decision = decide(&seeded, &send(2, "fix it"), ctx_at(4)).unwrap();
+        assert!(
+            matches!(&decision.effects[..], [Effect::RunTurn { text, .. }] if text == "Issue #418\n\nfix it"),
+            "{decision:?}"
+        );
+    }
+
+    /// A git action that ends while the issue is still being read does
+    /// not let a waiting message go without it.
+    #[test]
+    fn a_message_waits_for_its_issue_past_a_git_action() {
+        let state = applied(checkout_issue_thread(), &run_git(2, GitAction::Commit), 3);
+        let state = applied(state, &send(2, "fix it"), 4);
+        let decision = decide(&state, &end_git(2, None), ctx(5)).unwrap();
+        assert!(decision.effects.is_empty(), "{decision:?}");
+        // And read while git runs, it waits for git.
+        let read = decide(&state, &seed_first_message("Issue #418"), ctx(5)).unwrap();
+        assert!(read.effects.is_empty(), "{read:?}");
+    }
+
+    #[test]
+    fn a_thread_in_no_project_has_no_issue_to_start_from() {
+        assert_eq!(
+            decide(&State::default(), &from_issue(None), ctx(1)),
+            Err(DecideError::IssueInNoProject)
+        );
+    }
+
+    fn set_model(model: Option<&str>) -> Command {
+        Command::SetThreadModel {
+            thread_id: ThreadId::new(1),
+            model: model.map(str::to_owned),
+        }
+    }
+
+    /// The model picked with a thread, or later, is the thread's own: each
+    /// turn asks for it, and none follows the setting.
+    #[test]
+    fn a_threads_own_model_runs_its_turns() {
+        let created = Command::CreateThread {
+            title: "t".into(),
+            project_id: None,
+            model: Some(" opus ".into()),
+            issue: None,
+        };
+        let state = applied(State::default(), &created, 1);
+        assert_eq!(
+            state.threads[&ThreadId::new(1)].model.as_deref(),
+            Some("opus")
+        );
+        let model_of = |state: &State| {
+            let decision = decide(state, &send(1, "hi"), ctx_at(5)).unwrap();
+            match &decision.effects[..] {
+                [Effect::RunTurn { model, .. }] => model.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(model_of(&state).as_deref(), Some("opus"));
+        assert_eq!(
+            decide(&state, &set_model(Some("opus")), ctx(2)),
+            Ok(Decision::default()),
+            "chosen already"
+        );
+        let state = applied(state, &set_model(Some("haiku")), 2);
+        assert_eq!(model_of(&state).as_deref(), Some("haiku"));
+        let state = applied(state, &set_model(Some(" ")), 3);
+        assert_eq!(model_of(&state), None, "blank follows the setting");
+    }
+
+    #[test]
+    fn a_thread_in_a_worktree_keeps_the_model_it_was_made_with() {
+        let state = applied(
+            after(&[create_project(&abs("work/app"))]),
+            &Command::CreateThreadInWorktree {
+                title: "t".into(),
+                project_id: ProjectId::new(1),
+                start: StartFrom::DefaultBranch,
+                setup_script: None,
+                model: Some("opus".into()),
+            },
+            2,
+        );
+        assert_eq!(
+            state.threads[&ThreadId::new(2)].model.as_deref(),
+            Some("opus")
         );
     }
 }
