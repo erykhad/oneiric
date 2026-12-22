@@ -75,14 +75,21 @@ pub use file::{footprint, remove, restore, snapshot};
 /// model: `thread_model_set` and `run_turn`'s and `resume_turn`'s optional
 /// `model`; and an issue for a thread in its project's own checkout:
 /// `issue_requested` and the `read_issue` effect; which a build at 17 cannot read (or would misread, branching from the current
-/// commit); what was stored before reads as it did. 19 added clearer
-/// subagents, as optional fields a build at 18 would ignore (showing a
-/// workflow as a command): a workflow's name in a task's start, and the
-/// model that wrote a subagent's piece, in `transcript_recorded`, and the
-/// subagent that asks (`asked_by`) in `approval_requested`; and stopping
-/// one task, the `stop_task` effect, which a build at 18 cannot read; what
-/// was stored before reads as it did.
-pub const SCHEMA_VERSION: u32 = 19;
+/// commit); what was stored before reads as it did. 19 added what the
+/// composer sends (ADR 0025): `attachments` in `turn_started`,
+/// `message_queued` and `run_turn`; how hard a thread's model thinks
+/// (`thread_effort_set`, and `effort` in the turn effects); every
+/// permission mode for a thread, and the `apply_permission_mode` effect;
+/// the `undo_turn` git action; and what a turn's end and a tool's result
+/// say besides; which a build at 18 cannot read (or would ignore, sending a
+/// message without what was attached). 20 added clearer subagents, as
+/// optional fields a build at 19 would ignore (showing a workflow as a
+/// command): a workflow's name in a task's start, and the model that wrote a
+/// subagent's piece, in `transcript_recorded`, and the subagent that asks
+/// (`asked_by`) in `approval_requested`; and stopping one task, the
+/// `stop_task` effect, which a build at 19 cannot read; what was stored
+/// before reads as it did.
+pub const SCHEMA_VERSION: u32 = 20;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

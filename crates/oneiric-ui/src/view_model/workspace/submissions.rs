@@ -2,6 +2,7 @@
 //! arrived yet, each under the [`SubmissionId`] its outcome comes back with.
 
 use oneiric_protocol::ThreadId;
+use oneiric_protocol::composer::WireAttachment;
 use oneiric_protocol::start::WireIssueRef;
 
 use super::{Group, Target};
@@ -10,18 +11,23 @@ use crate::view_model::SubmissionId;
 /// What a submission was, for when its outcome arrives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Pending {
-    /// A new thread, written in a draft in `draft`: its title goes back
-    /// in the composer and the issue picked back in its picker if it
-    /// fails, and if it goes through the thread is opened in the draft's
-    /// place, unless the draft was left.
+    /// A new thread, written in a draft in `draft`: its first message goes
+    /// back in the composer, attachments too, and the issue picked back in
+    /// its picker if it fails; if it goes through, the thread is opened in
+    /// the draft's place, unless the draft was left.
     Thread {
-        title: String,
+        text: String,
+        attachments: Vec<WireAttachment>,
         draft: Group,
         issue: Option<WireIssueRef>,
     },
-    /// A message to the selected thread: it goes back in the thread's
-    /// composer if it fails.
-    Message { text: String },
+    /// A message to a thread: it goes back in the thread's composer if it
+    /// fails.
+    Message {
+        thread_id: ThreadId,
+        text: String,
+        attachments: Vec<WireAttachment>,
+    },
     /// A new project.
     Project,
     /// An archive or unarchive: nothing to put back.
@@ -34,8 +40,11 @@ pub(super) enum Pending {
     StopTask,
     /// A thread's choice of auto-resume: nothing to put back.
     AutoResume,
-    /// A thread's choice of model: nothing to put back.
+    /// A thread's choice of model, or of how hard it thinks: nothing to
+    /// put back.
     Model,
+    /// A thread's choice of permission mode: nothing to put back.
+    Mode,
     /// A change to the selected thread's queue: nothing to put back.
     Queue,
     /// A git action from the git button: nothing to put back.
@@ -82,11 +91,14 @@ impl Submissions {
         id
     }
 
-    /// Whether submission `id`, in flight, is a message to a thread.
-    pub(super) fn is_message(&self, id: SubmissionId) -> bool {
+    /// The thread submission `id`, in flight, is a message to.
+    pub(super) fn message_thread(&self, id: SubmissionId) -> Option<ThreadId> {
         self.in_flight
             .iter()
-            .any(|(at, pending)| *at == id && matches!(pending, Pending::Message { .. }))
+            .find_map(|(at, pending)| match pending {
+                Pending::Message { thread_id, .. } if *at == id => Some(*thread_id),
+                _ => None,
+            })
     }
 
     /// Whether an answer to thread `thread_id`'s approval `request_id` is
@@ -150,7 +162,8 @@ mod tests {
     fn each_submission_gets_a_new_id_and_finishes_once() {
         let mut submissions = Submissions::default();
         let thread = Pending::Thread {
-            title: "a".into(),
+            text: "a".into(),
+            attachments: Vec::new(),
             draft: Group::NoProject,
             issue: None,
         };

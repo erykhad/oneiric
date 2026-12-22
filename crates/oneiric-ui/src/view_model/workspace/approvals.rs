@@ -28,6 +28,9 @@ pub struct ApprovalCard {
     pub always: Option<AlwaysButton>,
     /// An answer to it is on its way: its buttons wait.
     pub answering: bool,
+    /// Enter allows it and Esc denies it, while nothing is typed: the
+    /// oldest one not answered.
+    pub keys: bool,
 }
 
 /// The button that allows a call always: its label, then what the rule
@@ -82,13 +85,16 @@ pub(super) fn cards(
     asker: impl Fn(&WireAsker) -> AskerLine,
     answering: impl Fn(&str) -> bool,
 ) -> Vec<ApprovalCard> {
+    let mut keys = true;
     approvals
         .iter()
         // Questions and plans have cards of their own, in the conversation.
         .filter(|approval| approval.kind.is_tool())
         .map(|approval| {
             let subject = one_line(&approval.subject);
+            let answering = answering(&approval.request_id);
             ApprovalCard {
+                keys: !answering && std::mem::take(&mut keys),
                 request_id: approval.request_id.clone(),
                 asker: approval.asked_by.as_ref().map(&asker),
                 tool: approval.tool.clone(),
@@ -102,7 +108,7 @@ pub(super) fn cards(
                     .always
                     .as_ref()
                     .map(|always| AlwaysButton::new(always, project)),
-                answering: answering(&approval.request_id),
+                answering,
             }
         })
         .collect()
@@ -164,6 +170,7 @@ mod tests {
                 detail: Some("Run the tests".into()),
                 always: None,
                 answering: false,
+                keys: true,
             }]
         );
     }
@@ -212,6 +219,7 @@ mod tests {
         assert_eq!(cards[0].detail, None);
         assert_eq!(cards[1].detail, None);
         assert!(!cards[0].answering);
+        assert_eq!((cards[0].keys, cards[1].keys), (true, false));
         assert!(cards[1].answering);
     }
 

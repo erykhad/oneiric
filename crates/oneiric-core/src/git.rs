@@ -23,6 +23,10 @@ pub enum GitAction {
     /// Undo the last commit, keeping its changes (Zed's Uncommit: `git
     /// reset HEAD^`, or `--soft` while there are unstaged changes).
     Uncommit,
+    /// Put the files the thread's turn `turn` changed back as they were
+    /// when it began, from its snapshots (ADR 0018, ADR 0025). Refused
+    /// when one was changed again since.
+    UndoTurn { turn: u64 },
 }
 
 impl GitAction {
@@ -48,6 +52,8 @@ pub enum GitStep {
     Fetched { remote: String },
     /// Commit `sha` (abbreviated), with subject `subject`, was undone.
     Uncommitted { sha: String, subject: String },
+    /// `files` files were put back as they were before the turn.
+    TurnUndone { files: u64 },
 }
 
 /// How a git action stands.

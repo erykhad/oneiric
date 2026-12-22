@@ -32,7 +32,7 @@ use gpui::{
     div, prelude::*,
 };
 use gpui_component::button::Button;
-use gpui_component::input::Input;
+use gpui_component::input::{Input, Textarea};
 
 /// Selectors of the workspace's and the settings window's elements. Threads
 /// are `thread-row-<id>`; a project's header is `project-row-<id>` and its
@@ -53,11 +53,19 @@ pub mod selector {
     pub const SEND_MESSAGE_BUTTON: &str = "send-message-button";
     /// What takes the send button's place while the thread runs a turn.
     pub const STOP_TURN_BUTTON: &str = "stop-turn-button";
-    /// The selected thread's own permission mode, on its composer.
-    pub const MODE_CHIP: &str = "mode-chip";
-    /// The composer's pickers: the model, and for a draft in a project the
+    /// The composer's buttons that attach files, mention one and list
+    /// commands, the list open over it, and the context's ring.
+    pub const ATTACH_BUTTON: &str = "attach-button";
+    pub const MENTION_BUTTON: &str = "mention-button";
+    pub const COMMANDS_BUTTON: &str = "commands-button";
+    pub const SUGGESTIONS: &str = "composer-suggestions";
+    pub const CONTEXT_METER: &str = "context-meter";
+    /// The banner's button that tries the daemon again.
+    pub const RETRY_NOW: &str = "retry-now";
+    /// The composer's pickers: the permission mode, the model, and for a draft in a project the
     /// issue it starts from, where it works (its checkout or a new
     /// worktree) and its new branch's base (ADR 0022).
+    pub const MODE_PICKER: &str = "mode-picker";
     pub const MODEL_PICKER: &str = "model-picker";
     pub const DRAFT_ISSUE: &str = "draft-issue";
     pub const DRAFT_PLACE: &str = "draft-place";
@@ -108,6 +116,9 @@ pub mod selector {
     pub const GIT_GUARD_NEW_BRANCH: &str = "git-guard-new-branch";
     pub const GIT_GUARD_CANCEL: &str = "git-guard-cancel";
     pub const GIT_GUARD_COMMIT: &str = "git-guard-commit";
+    /// "Undo this turn?"'s buttons.
+    pub const UNDO_CANCEL: &str = "undo-cancel";
+    pub const UNDO_CONFIRM: &str = "undo-confirm";
     /// The commit editor's field, its expand button and the button that
     /// asks for a drafted message.
     pub const COMMIT_MESSAGE_INPUT: &str = "commit-message-input";
@@ -407,6 +418,33 @@ pub mod selector {
         format!("subagent-toggle-{index}")
     }
 
+    /// Row `index` of the list open over the composer.
+    pub fn suggestion(index: usize) -> String {
+        format!("composer-suggestion-{index}")
+    }
+
+    /// Something attached to the composer, and the button that takes it
+    /// off.
+    pub fn attachment(id: u64) -> String {
+        format!("attachment-{id}")
+    }
+
+    pub fn remove_attachment(id: u64) -> String {
+        format!("remove-attachment-{id}")
+    }
+
+    /// The buttons under turn `turn`, by what they do (`review`,
+    /// `commit`, `open-pr`, `copy`, `undo`), and its error's Copy
+    /// (`copy-error`).
+    pub fn turn_action(turn: u64, action: &str) -> String {
+        format!("turn-{turn}-{action}")
+    }
+
+    /// An edit's "Open in Changes".
+    pub fn open_in_changes(turn: u64, index: u32) -> String {
+        format!("open-in-changes-{turn}-{index}")
+    }
+
     pub fn queued_message(id: u64) -> String {
         format!("queued-message-{id}")
     }
@@ -588,6 +626,15 @@ impl Accessible for Button {
         self.role(tag.role)
             .accessibility_id(tag.selector.clone())
             .accessibility_label(tag.label.clone())
+    }
+}
+
+impl Accessible for Textarea {
+    type Output = Textarea;
+
+    fn accessible(self, tag: &Tag) -> Textarea {
+        self.accessibility_id(tag.selector.clone())
+            .aria_label(tag.label.clone())
     }
 }
 

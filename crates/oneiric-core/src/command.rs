@@ -2,8 +2,9 @@
 //! [`crate::decide`] accepts or rejects.
 
 use crate::{
-    ApprovalDecision, ApprovalRequest, GitAction, GitStep, IssueRef, ProjectId, SetupFailure,
-    StartFrom, ThreadId, Timestamp, TranscriptItem, TurnOutcome, TurnUsage,
+    ApprovalDecision, ApprovalRequest, GitAction, GitStep, IssueRef, PermissionMode, ProjectId,
+    SetupFailure, StartFrom, ThreadId, ThreadSetup, Timestamp, TranscriptItem, TurnOutcome,
+    TurnUsage, UserMessage,
 };
 
 /// A request to change state. Commands may be rejected.
@@ -22,25 +23,30 @@ pub enum Command {
     /// Start a thread, in a project or in none, whose provider runs
     /// `model` (`None`: the user's setting). With an `issue` of its
     /// project's repository, the issue goes before its first message;
-    /// messages sent before it is read wait in the thread's queue.
+    /// messages sent before it is read wait in the thread's queue. A
+    /// message in `setup` starts its first turn, as
+    /// [`Command::SendMessage`] would.
     CreateThread {
         title: String,
         project_id: Option<ProjectId>,
         model: Option<String>,
         issue: Option<IssueRef>,
+        setup: ThreadSetup,
     },
     /// Start a thread in project `project_id` that runs in a git worktree
     /// of its own (ADR 0014), starting from `start` (ADR 0022). Messages
     /// sent before the worktree is ready wait in the thread's queue.
     /// `setup_script` is the setup script the settings give now, to run
-    /// once it is made (ADR 0021); the daemon fills it in. `model` is as
-    /// for [`Command::CreateThread`].
+    /// once it is made (ADR 0021); the daemon fills it in. `model` and
+    /// `setup` are as for [`Command::CreateThread`]; its message waits in
+    /// the queue until the worktree is ready.
     CreateThreadInWorktree {
         title: String,
         project_id: ProjectId,
         start: StartFrom,
         setup_script: Option<String>,
         model: Option<String>,
+        setup: ThreadSetup,
     },
     /// `git worktree add` made the thread's worktree at `path` (an
     /// absolute path), and the files its `.worktreeinclude` names are
@@ -158,12 +164,12 @@ pub enum Command {
     DeleteThread {
         thread_id: ThreadId,
     },
-    /// Send `text` to the thread's provider, starting a turn, or, while a
+    /// Send `message` to the thread's provider, starting a turn, or, while a
     /// turn runs, queue it to be sent when the turn completes. Either way
     /// a paused queue resumes.
     SendMessage {
         thread_id: ThreadId,
-        text: String,
+        message: UserMessage,
     },
     /// Change the text of a queued message.
     EditQueuedMessage {
@@ -211,6 +217,21 @@ pub enum Command {
     SetThreadModel {
         thread_id: ThreadId,
         model: Option<String>,
+    },
+
+    /// Choose how hard the thread's model thinks, by the name the provider
+    /// gives the level, or `None` for the provider's own. It takes effect
+    /// with the thread's next turn.
+    SetThreadEffort {
+        thread_id: ThreadId,
+        effort: Option<String>,
+    },
+
+    /// Choose the permission mode the thread keeps as its own. Its
+    /// provider process, if one runs, is switched at once.
+    SetPermissionMode {
+        thread_id: ThreadId,
+        mode: PermissionMode,
     },
 
     /// The issue the thread starts from was read (or could not be, and is
@@ -306,6 +327,8 @@ pub enum Command {
         outcome: TurnOutcome,
         reply: Option<String>,
         usage: Option<TurnUsage>,
+        /// The model that answered, by its full name, if the provider said.
+        model: Option<String>,
     },
     /// The thread's provider process ended without saying how its turn
     /// went (the daemon stopped or died while it ran): the running turn,

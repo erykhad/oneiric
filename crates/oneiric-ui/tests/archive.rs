@@ -12,7 +12,7 @@
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext};
 use oneiric_protocol::{ProjectId, ThreadId, WireCommand, WireThread};
 use oneiric_ui::elements::selector;
-use oneiric_ui::test_support::{click, open};
+use oneiric_ui::test_support::{click, first_message, open};
 use oneiric_ui::view_model::{Group, Selection, WorkspaceModel};
 
 /// GPUI finds debug selectors by `&'static str`; the sidebar's are made
@@ -77,6 +77,8 @@ fn a_threads_archive_button_archives_it(cx: &mut TestAppContext) {
 fn the_clock_shows_the_archive_and_its_rows_unarchive(cx: &mut TestAppContext) {
     let (view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_projects());
     let archived = WireThread {
+        context: None,
+        effort: None,
         model: None,
         thread_id: ThreadId::new(2),
         project_id: Some(ProjectId::new(2)),
@@ -159,9 +161,10 @@ fn sending_a_new_thread_leaves_the_archive(cx: &mut TestAppContext) {
     assert_eq!(
         recorder.sent(),
         [WireCommand::CreateThread {
+            setup: first_message("New idea"),
             issue: None,
             model: None,
-            title: "New idea".into(),
+            title: String::new(),
             project_id: None,
         }]
     );
@@ -174,6 +177,8 @@ fn sending_a_new_thread_leaves_the_archive(cx: &mut TestAppContext) {
 fn with_everything_archived_the_placeholder_shows(cx: &mut TestAppContext) {
     let (view, _recorder, cx) = open(cx, WorkspaceModel::fixture(0));
     let archived = WireThread {
+        context: None,
+        effort: None,
         model: None,
         thread_id: ThreadId::new(1),
         project_id: None,
@@ -213,6 +218,8 @@ fn with_everything_archived_the_placeholder_shows(cx: &mut TestAppContext) {
 fn clicking_an_archived_thread_opens_it_in_the_projects(cx: &mut TestAppContext) {
     let (view, recorder, cx) = open(cx, WorkspaceModel::fixture_with_projects());
     let archived = WireThread {
+        context: None,
+        effort: None,
         model: None,
         thread_id: ThreadId::new(2),
         project_id: Some(ProjectId::new(2)),

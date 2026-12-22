@@ -79,6 +79,7 @@ async fn thread_in(client: &mut Client<()>, root: &Path, project: u64) -> Thread
     };
     assert_eq!(send(client, command).await, Reply::Accepted);
     let thread = WireCommand::CreateThread {
+        setup: Default::default(),
         title: "t".into(),
         project_id: Some(ProjectId::new(project)),
         model: None,
@@ -156,6 +157,7 @@ async fn a_worktree_threads_pull_requests_are_its_own_branches() {
     };
     assert_eq!(send(&mut client, project).await, Reply::Accepted);
     let thread = WireCommand::CreateThreadInWorktree {
+        setup: Default::default(),
         title: "t".into(),
         project_id: ProjectId::new(1),
         model: None,

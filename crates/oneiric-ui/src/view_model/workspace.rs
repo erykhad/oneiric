@@ -35,14 +35,16 @@
 
 use std::collections::{HashMap, HashSet};
 
-use oneiric_protocol::git::{WireChangesSource, WireGitRun};
+use oneiric_protocol::composer::{WireAttachment, WirePlace, WireThreadSetup, WireUserMessage};
+use oneiric_protocol::git::{WireChangesSource, WireGitAction, WireGitRun, WireGitStatus};
 use oneiric_protocol::github::{WireGithub, WirePullRequest};
 use oneiric_protocol::providers::{WireModel, WireProviderStatus};
+use oneiric_protocol::settings::ClaudePermissionMode;
 use oneiric_protocol::usage::{WireProvider, WireUsage};
 use oneiric_protocol::{
-    ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireMachine,
-    WirePermissionMode, WireProject, WireQueuedMessage, WireThread, WireThreadStatus, WireWorktree,
-    WireWorktreeStatus,
+    ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireContextUse,
+    WireMachine, WirePermissionMode, WireProject, WireQueuedMessage, WireThread, WireThreadStatus,
+    WireWorktree, WireWorktreeStatus,
 };
 
 pub use self::git::{CommitBoxState, CommitDraft, GitClick, GitGuard, GuardAnswer};
@@ -51,6 +53,9 @@ use super::auto_resume::{self, AutoResumeChoice, AutoResumeOption};
 use super::cards::PendingAsk;
 use super::changes::{ChangesModel, ChangesRequest};
 use super::commits;
+use super::composer::{Chosen, ComposerList, ComposerModel, MentionSearch, Suggestions};
+use super::context_meter::ContextMeter;
+use super::mode_choice::{self, ModeChoice};
 use super::model_choice::{self, ModelChoice};
 use super::pull_request_panel::{Followed, PullRequestPanel};
 use super::start_from::{
@@ -61,8 +66,13 @@ use super::transcript::{Actions, Row as TranscriptRow, TranscriptModel};
 use super::usage::UsageMeter;
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, composer_ready};
 
-/// The draft's composer's placeholder while it takes a title.
-pub const TITLE_PLACEHOLDER: &str = "New thread title";
+/// The draft's composer's placeholder: what is typed is the new thread's
+/// first message.
+pub const TASK_PLACEHOLDER: &str = "Describe a task, paste an error, or drop a file…";
+/// A composer's placeholder while there is no daemon to send to.
+pub const OFFLINE_PLACEHOLDER: &str = "Can’t send while disconnected";
+/// What "Open pull request" sends the thread's agent.
+const OPEN_PULL_REQUEST: &str = "Open a pull request for these changes.";
 /// The selected thread's composer's placeholder, as the design labels it.
 pub const MESSAGE_PLACEHOLDER: &str = "Message";
 
@@ -137,6 +147,10 @@ pub struct ThreadRow {
     pub git: Option<WireGitRun>,
     /// The model it keeps as its own.
     pub model: Option<String>,
+    /// How hard its model thinks: its own choice.
+    pub effort: Option<String>,
+    /// How much of its model's context its conversation takes.
+    pub context: Option<WireContextUse>,
     /// What goes before the first message sent to it (an issue it
     /// started from), until its first turn.
     pub seed: Option<String>,
@@ -149,14 +163,6 @@ pub struct WorktreeHint {
     pub text: String,
     /// The worktree's folder.
     pub tooltip: String,
-}
-
-/// The chip on a thread's composer that says the permission mode it keeps
-/// as its own, with what that means.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ModeChip {
-    pub label: &'static str,
-    pub tooltip: &'static str,
 }
 
 impl ThreadRow {
@@ -199,10 +205,10 @@ pub enum Target {
 /// go through (or may not have): see [`WorkspaceModel::command_outcome`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Restore {
-    /// A new thread's title, into the composer.
+    /// A new thread's first message, into the draft's composer.
     Composer(String),
-    /// A message, into the selected thread's composer.
-    Message(String),
+    /// A message, into that thread's composer.
+    Message(ThreadId, String),
     /// A name, into the rename that opened again.
     Rename(String),
 }
@@ -231,7 +237,7 @@ pub struct DeletePrompt {
 }
 
 /// What the centre pane shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Selection {
     /// A thread.
     Thread(ThreadId),
@@ -440,11 +446,22 @@ pub struct WorkspaceModel {
     repositories: HashMap<ProjectId, bool>,
     /// The draft's choice of a model, once the user made one.
     draft_model: Option<String>,
+    /// The draft's choice of how hard its model thinks, and of its
+    /// permission mode, once the user made them.
+    draft_effort: Option<String>,
+    draft_mode: Option<WirePermissionMode>,
+    /// What the composers hold besides their words, and offer (ADR 0025).
+    composer: ComposerModel,
+    /// The draft shown last, whose words the drafts' field holds.
+    last_draft: Option<Selection>,
     /// The models the provider's program offers, as the daemon last sent
     /// them.
     models: Vec<WireModel>,
     /// The user's `providers.claude.model`, as the daemon last sent it.
     model_setting: Option<String>,
+    /// The user's `providers.claude.permissionMode`, as the daemon last
+    /// sent it.
+    mode_setting: ClaudePermissionMode,
     /// The row whose name is being edited, if any: one at a time.
     renaming: Option<Target>,
     /// A thread this window created, to select when its row arrives (the
@@ -527,8 +544,13 @@ impl Default for WorkspaceModel {
             start: StartPicker::default(),
             repositories: HashMap::new(),
             draft_model: None,
+            draft_effort: None,
+            draft_mode: None,
+            composer: ComposerModel::default(),
+            last_draft: Some(Selection::Draft(Group::NoProject)),
             models: Vec::new(),
             model_setting: None,
+            mode_setting: ClaudePermissionMode::Default,
             renaming: None,
             opening: None,
             opened: None,
@@ -648,6 +670,27 @@ impl WorkspaceModel {
         })
     }
 
+    /// Show `source`'s changes in the Changes tab, the right pane opened if
+    /// it is hidden: what to read for it, unless it is already shown.
+    pub fn open_changes(&mut self, source: WireChangesSource) -> Option<ChangesRequest> {
+        self.right_panel_open = true;
+        self.right_panel = RightPanel::Review;
+        self.right_tab = RightTab::Changes;
+        self.changes.choose_source(source)
+    }
+
+    /// What the conversation says while the selected thread has no turns
+    /// yet: "Send a message to start Claude in acme-web".
+    pub fn empty_label(&self) -> String {
+        let project = self
+            .selected_project()
+            .and_then(|project| self.project(project));
+        match project {
+            Some(project) => format!("Send a message to start Claude in {}", project.name),
+            None => "Send a message to start Claude".to_owned(),
+        }
+    }
+
     /// The selected thread's subagents and background commands.
     pub fn subagents(&self) -> &SubagentsModel {
         &self.subagents
@@ -753,9 +796,60 @@ impl WorkspaceModel {
                 retry_turns,
                 retrying: &retrying,
                 answering: &answering,
+                approvals: &self.approvals(),
                 tasks: self
                     .subagents
                     .call_tasks(self.shows_panel(RightPanel::Subagents)),
+                open_pull_request: self.offers_pull_request(),
+                repository: matches!(self.changes.status(), Some(WireGitStatus::Repository(_))),
+                git_running: self.git_bar().is_some_and(|bar| bar.busy.is_some()),
+            },
+        )
+    }
+
+    /// Whether the selected thread's changes can be asked to become a pull
+    /// request: its repository has a remote, and it has none yet.
+    fn offers_pull_request(&self) -> bool {
+        let remote = matches!(
+            self.changes.status(),
+            Some(WireGitStatus::Repository(repo)) if repo.has_remote
+        );
+        remote
+            && self
+                .selected_thread()
+                .is_some_and(|id| !self.pull_requests.contains_key(&id))
+    }
+
+    /// The command that asks the selected thread's agent to open a pull
+    /// request ("Open pull request" under its last turn): a message, so
+    /// the agent words it from what it did, and asks before it pushes.
+    pub fn submit_open_pull_request(&mut self) -> Option<(SubmissionId, WireCommand)> {
+        let thread_id = self.selected_thread()?;
+        self.submit(
+            Pending::Message {
+                thread_id,
+                text: OPEN_PULL_REQUEST.to_owned(),
+                attachments: Vec::new(),
+            },
+            WireCommand::SendMessage {
+                thread_id,
+                text: OPEN_PULL_REQUEST.to_owned(),
+                attachments: Vec::new(),
+            },
+        )
+    }
+
+    /// The command that puts the files turn `turn` of the selected thread
+    /// changed back as they were before it.
+    pub fn submit_undo_turn(&mut self, turn: u64) -> Option<(SubmissionId, WireCommand)> {
+        let thread_id = self.selected_thread()?;
+        self.submit(
+            Pending::Git,
+            WireCommand::RunGitAction {
+                thread_id,
+                action: WireGitAction::UndoTurn { turn },
+                message: None,
+                new_branch: false,
             },
         )
     }
@@ -775,6 +869,8 @@ impl WorkspaceModel {
                 self.rebuild();
             }
         }
+        // What Claude offers may be another daemon's to say next time.
+        self.composer.forget_commands();
         self.status = status;
     }
 
@@ -1027,6 +1123,12 @@ impl WorkspaceModel {
         self.now_ms
     }
 
+    /// How far local time is ahead of UTC, as the view last said
+    /// ([`Self::set_utc_offset`]).
+    pub fn utc_offset_ms(&self) -> i64 {
+        self.utc_offset_ms
+    }
+
     /// How far local time is ahead of UTC, in milliseconds: the view reads
     /// the time zone, so the conversation's day dividers, and the History
     /// tab's "Yesterday", fall at local midnight.
@@ -1050,10 +1152,130 @@ impl WorkspaceModel {
     /// draft goes through here, so none keeps what was picked for another
     /// one, whose project may be another.
     fn show_draft(&mut self, group: Group) {
-        self.selection = Selection::Draft(group);
+        let draft = Selection::Draft(group);
+        // The words typed in the last draft are this one's: there is one
+        // field for all of them.
+        if let Some(last) = self.last_draft.replace(draft)
+            && last != draft
+        {
+            self.composer.carry(last, draft);
+        }
+        self.selection = draft;
         self.draft_worktree = None;
         self.start.reset();
         self.draft_model = None;
+        self.draft_effort = None;
+        self.draft_mode = None;
+    }
+
+    /// What the composers hold besides their words, and offer.
+    pub fn composer(&self) -> &ComposerModel {
+        &self.composer
+    }
+
+    pub fn composer_mut(&mut self) -> &mut ComposerModel {
+        &mut self.composer
+    }
+
+    /// Whose folder the shown composer's files and commands are from.
+    pub fn place(&self) -> WirePlace {
+        match self.selection {
+            Selection::Thread(thread_id) => WirePlace::Thread { thread_id },
+            Selection::Draft(group) => match group.project_id() {
+                Some(project_id) => WirePlace::Project { project_id },
+                None => WirePlace::Home,
+            },
+        }
+    }
+
+    /// The project the shown composer's thread is, or will be, in.
+    fn selected_project(&self) -> Option<ProjectId> {
+        match self.selection {
+            Selection::Thread(id) => self.thread(id)?.project_id,
+            Selection::Draft(group) => group.project_id(),
+        }
+    }
+
+    /// Search for `query` to mention in the shown composer: what to ask
+    /// the daemon, and the project whose issues and pull requests to look
+    /// in, when it is not known to have no repository.
+    pub fn search_mentions(&mut self, query: &str) -> (Vec<MentionSearch>, Option<ProjectId>) {
+        let project = self
+            .selected_project()
+            .filter(|project| self.repositories.get(project) != Some(&false));
+        (self.composer.search(query, project.is_some()), project)
+    }
+
+    /// The shown composer now holds `text`, its cursor at `cursor`: the
+    /// list whose rows to ask the daemon for now, if one is open
+    /// ([`Self::search_mentions`], [`Self::open_commands`]).
+    pub fn composer_typed(&mut self, text: &str, cursor: usize) -> Option<ComposerList> {
+        let place = self.place();
+        self.composer.typed(self.selection, place, text, cursor)
+    }
+
+    /// The command list opened: the question to send the daemon, unless
+    /// it has answered it for this folder or is about to.
+    pub fn open_commands(&mut self) -> Option<(u64, WirePlace)> {
+        let place = self.place();
+        Some((self.composer.open_commands(place)?, place))
+    }
+
+    /// The list open over the shown composer.
+    pub fn suggestions(&self) -> Option<Suggestions> {
+        self.composer.suggestions(self.selection)
+    }
+
+    /// Highlight the open list's next row, or the one before; `false` if
+    /// there is none to choose from.
+    pub fn highlight_next(&mut self, forward: bool) -> bool {
+        self.composer.highlight_next(self.selection, forward)
+    }
+
+    /// Where the daemon keeps the image pasted as `id`, or why it does
+    /// not: then its chip goes, and the banner says so if it was still
+    /// wanted.
+    pub fn image_saved(&mut self, id: u64, saved: Result<String, String>) {
+        let (path, problem) = match saved {
+            Ok(path) => (Some(path), None),
+            Err(problem) => (None, Some(problem)),
+        };
+        if self.composer.image_saved(id, path)
+            && let Some(problem) = problem
+        {
+            self.notice = Some(CommandOutcome::Failed(format!(
+                "the image was not attached: {problem}"
+            )));
+        }
+    }
+
+    /// Whether anything is attached to the shown composer, an image still on
+    /// its way too.
+    pub fn has_attachments(&self) -> bool {
+        self.composer.has_attachments(self.selection)
+    }
+
+    /// Whether what is typed after an `@` has no answer yet, so Enter has
+    /// nothing to choose: it waits, rather than send half a name.
+    pub fn mentions_pending(&self) -> bool {
+        self.composer.mentions_pending(self.selection)
+    }
+
+    /// Whether a command is typed out to its end: Enter then sends it.
+    pub fn command_typed_out(&self) -> bool {
+        self.composer.command_typed_out(self.selection)
+    }
+
+    /// Choose row `row` of the open list, or the highlighted one.
+    pub fn choose_suggestion(&mut self, row: Option<usize>) -> Option<Chosen> {
+        self.composer.choose(self.selection, row)
+    }
+
+    /// Whether the shown composer can send `text`: something typed or
+    /// attached, and no image still on its way.
+    pub fn composer_can_send(&self, text: &str) -> bool {
+        let of = self.selection;
+        !self.composer.saving(of) && (composer_ready(text) || self.composer.has_attachments(of))
     }
 
     /// Choose whether the draft's thread works in a worktree of its own
@@ -1131,6 +1353,13 @@ impl WorkspaceModel {
 
     /// What the daemon found for the picker's search `search`.
     pub fn start_points(&mut self, search: u64, found: Result<StartPoints, NoStartPoints>) {
+        let points = match &found {
+            Ok(found) => Ok(found.points.clone()),
+            Err(NoStartPoints::Refused(why) | NoStartPoints::Unanswered(why)) => Err(why.clone()),
+        };
+        if self.composer.points_found(search, points) {
+            return;
+        }
         let answered = found.is_ok();
         let repository = match &found {
             Ok(found) => Some(!found.no_repository),
@@ -1157,15 +1386,25 @@ impl WorkspaceModel {
     /// Whether the draft's composer can send `text`: something typed, or
     /// a picked issue to name the thread after.
     pub fn draft_ready(&self, text: &str) -> bool {
-        composer_ready(text) || self.start.issue().is_some()
+        self.composer_can_send(text)
+            || (self.start.issue().is_some() && !self.composer.saving(self.selection))
     }
 
-    /// What the draft's composer says while empty: the title the thread
-    /// gets if nothing is typed, or that it takes one.
+    /// What the draft's composer says while empty: the issue Claude starts
+    /// on if nothing is typed, or what to type.
     pub fn draft_placeholder(&self) -> &str {
+        if self.offline() {
+            return OFFLINE_PLACEHOLDER;
+        }
         self.start
             .issue()
-            .map_or(TITLE_PLACEHOLDER, |issue| issue.title.as_str())
+            .map_or(TASK_PLACEHOLDER, |issue| issue.title.as_str())
+    }
+
+    /// Whether there is no daemon to send to: it was lost, or never
+    /// reached (not while it is being reached for the first time).
+    fn offline(&self) -> bool {
+        matches!(self.status, ConnectionStatus::Disconnected { .. })
     }
 
     /// The models to choose from, as the daemon last sent them with its
@@ -1187,11 +1426,78 @@ impl WorkspaceModel {
     /// The composer's model picker, for the selected thread or the draft;
     /// `None` while no models are known.
     pub fn model_choice(&self) -> Option<ModelChoice> {
-        let own = match self.selection {
-            Selection::Draft(_) => self.draft_model.as_deref(),
-            Selection::Thread(id) => self.thread(id)?.model.as_deref(),
+        let (own, effort) = match self.selection {
+            Selection::Draft(_) => (self.draft_model.as_deref(), self.draft_effort.as_deref()),
+            Selection::Thread(id) => {
+                let thread = self.thread(id)?;
+                (thread.model.as_deref(), thread.effort.as_deref())
+            }
         };
-        model_choice::choice(&self.models, own, self.model_setting.as_deref())
+        model_choice::choice(&self.models, own, self.model_setting.as_deref(), effort)
+    }
+
+    /// Choose how hard the model thinks (`None`: as Claude has it by
+    /// itself), as [`Self::choose_model`] chooses the model.
+    pub fn choose_effort(&mut self, effort: Option<&str>) -> Option<(SubmissionId, WireCommand)> {
+        match self.selection {
+            Selection::Draft(_) => {
+                self.draft_effort = effort.map(str::to_owned);
+                None
+            }
+            Selection::Thread(thread_id) => {
+                if self.thread(thread_id)?.effort.as_deref() == effort {
+                    return None;
+                }
+                let effort = effort.map(str::to_owned);
+                self.submit(
+                    Pending::Model,
+                    WireCommand::SetThreadEffort { thread_id, effort },
+                )
+            }
+        }
+    }
+
+    /// The permission mode a thread without one of its own starts in: the
+    /// user's setting, as the daemon last sent it.
+    pub fn set_mode_setting(&mut self, mode: ClaudePermissionMode) {
+        self.mode_setting = mode;
+    }
+
+    /// The composer's permission mode picker, for the selected thread or
+    /// the draft.
+    pub fn mode_choice(&self) -> ModeChoice {
+        let own = match self.selection {
+            Selection::Draft(_) => self.draft_mode,
+            Selection::Thread(id) => self.thread(id).and_then(|thread| thread.permission_mode),
+        };
+        mode_choice::choice(own, self.mode_setting)
+    }
+
+    /// Choose permission mode `mode`: the draft keeps it for its thread;
+    /// for the selected thread, the command that says so (its running
+    /// Claude is switched at once).
+    pub fn choose_mode(&mut self, mode: WirePermissionMode) -> Option<(SubmissionId, WireCommand)> {
+        match self.selection {
+            Selection::Draft(_) => {
+                self.draft_mode = Some(mode);
+                None
+            }
+            Selection::Thread(thread_id) => {
+                if self.thread(thread_id)?.permission_mode == Some(mode) {
+                    return None;
+                }
+                self.submit(
+                    Pending::Mode,
+                    WireCommand::SetPermissionMode { thread_id, mode },
+                )
+            }
+        }
+    }
+
+    /// How full the selected thread's context is, for the ring beside its
+    /// send button; `None` until a turn has said.
+    pub fn context_meter(&self) -> Option<ContextMeter> {
+        ContextMeter::of(self.thread(self.selected_thread()?)?.context?)
     }
 
     /// Choose the model named `value`: the draft keeps it for its thread;
@@ -1247,41 +1553,69 @@ impl WorkspaceModel {
     ///
     /// Once sent, the sidebar goes back from the archive to the projects,
     /// where the new thread will be.
-    pub fn submit_create_thread(&mut self, title: &str) -> Option<(SubmissionId, WireCommand)> {
+    pub fn submit_create_thread(&mut self, text: &str) -> Option<(SubmissionId, WireCommand)> {
         let Selection::Draft(group) = self.selection else {
             return None;
         };
-        // A thread from an issue is named after it unless the user typed
-        // a title.
-        let named = match self.start.issue() {
-            Some(issue) if !composer_ready(title) => issue.title.clone(),
-            _ => title.to_owned(),
+        if self.composer.saving(self.selection) {
+            return None;
+        }
+        let attachments = self.composer.take(self.selection);
+        let issue = self.start.issue().cloned();
+        // The issue goes with the first message, so Claude reads it and the
+        // conversation shows it; it alone is enough to start on. The thread
+        // is named after it unless something was typed.
+        let title = match &issue {
+            Some(issue) if !composer_ready(text) => issue.title.clone(),
+            _ => String::new(),
+        };
+        let sent: Vec<WireAttachment> = issue
+            .iter()
+            .map(|issue| WireAttachment::Issue {
+                number: issue.number,
+                title: issue.title.clone(),
+            })
+            .chain(attachments.iter().cloned())
+            .collect();
+        let message = (composer_ready(text) || !sent.is_empty()).then(|| WireUserMessage {
+            text: text.to_owned(),
+            attachments: sent,
+        });
+        let setup = WireThreadSetup {
+            message,
+            permission_mode: self.draft_mode,
+            effort: self.draft_effort.clone(),
         };
         let model = self.draft_model.clone();
         let command = match group.project_id() {
             Some(project_id) if self.draft_in_worktree() => WireCommand::CreateThreadInWorktree {
-                title: named,
+                title,
                 project_id,
                 start: Some(self.start.worktree_start()),
                 model,
+                setup,
             },
             project_id => WireCommand::CreateThread {
-                title: named,
+                title,
                 project_id,
                 model,
-                issue: self.start.issue().cloned(),
+                issue: None,
+                setup,
             },
         };
         let pending = Pending::Thread {
-            title: title.to_owned(),
+            text: text.to_owned(),
+            attachments: attachments.clone(),
             draft: group,
-            issue: self.start.issue().cloned(),
+            issue,
         };
         let submitted = self.submit(pending, command);
         // It goes with the text, so a second Enter starts no second thread
         // from it.
         if submitted.is_some() {
             self.start.pick(StartPick::NoIssue);
+        } else {
+            self.composer.put_back(self.selection, attachments);
         }
         if submitted.is_some() && self.archived_open {
             self.archived_open = false;
@@ -1304,7 +1638,11 @@ impl WorkspaceModel {
         let Selection::Thread(thread_id) = self.selection else {
             return None;
         };
+        if self.composer.saving(self.selection) {
+            return None;
+        }
         if !composer_ready(text)
+            && !self.composer.has_attachments(self.selection)
             && let Some(first) = self
                 .thread(thread_id)
                 .and_then(|thread| thread.queue.first())
@@ -1312,34 +1650,22 @@ impl WorkspaceModel {
         {
             return self.submit_send_queued_now(first.message_id);
         }
+        let attachments = self.composer.take(self.selection);
         let command = WireCommand::SendMessage {
             thread_id,
             text: text.to_owned(),
+            attachments: attachments.clone(),
         };
-        self.submit(
-            Pending::Message {
-                text: text.to_owned(),
-            },
-            command,
-        )
-    }
-
-    /// The chip on the selected thread's composer that says the
-    /// permission mode it keeps as its own (board 35), worded as the
-    /// settings' modes are; `None` while it follows the setting, or for a
-    /// draft.
-    pub fn mode_chip(&self) -> Option<ModeChip> {
-        let mode = self.thread(self.selected_thread()?)?.permission_mode?;
-        Some(match mode {
-            WirePermissionMode::Default => ModeChip {
-                label: "Supervised",
-                tooltip: "This thread’s mode: edits and commands that are not read-only ask first.",
-            },
-            WirePermissionMode::AcceptEdits => ModeChip {
-                label: "Accept edits",
-                tooltip: "This thread’s mode: file edits go ahead without asking; commands still ask.",
-            },
-        })
+        let pending = Pending::Message {
+            thread_id,
+            text: text.to_owned(),
+            attachments: attachments.clone(),
+        };
+        let submitted = self.submit(pending, command);
+        if submitted.is_none() {
+            self.composer.put_back(self.selection, attachments);
+        }
+        submitted
     }
 
     /// What the selected thread's composer says about its worktree once
@@ -1401,6 +1727,17 @@ impl WorkspaceModel {
         self.selected_thread()
             .and_then(|id| self.thread(id))
             .is_some_and(|thread| runs_turn(thread.status))
+    }
+
+    /// Whether something shown counts up by the second: the selected
+    /// thread's turn, or a subagent or command it runs.
+    pub fn counts_seconds(&self) -> bool {
+        self.selected_running()
+            || self
+                .subagents
+                .all()
+                .iter()
+                .any(|task| task.status.is_none())
     }
 
     /// The command that stops the selected thread's turn (the Stop button,
@@ -1498,6 +1835,9 @@ impl WorkspaceModel {
         if let Some(asking) = self.pending_ask() {
             return asking.placeholder();
         }
+        if self.offline() {
+            return OFFLINE_PLACEHOLDER;
+        }
         let archived = self.selected_thread().is_some_and(|id| self.in_archive(id));
         if self.selected_running() && !archived {
             QUEUE_PLACEHOLDER
@@ -1539,15 +1879,16 @@ impl WorkspaceModel {
         composer: &str,
     ) -> Option<(SubmissionId, WireCommand, String)> {
         let thread = self.thread(self.selected_thread()?)?;
-        let text = thread
+        let message = thread
             .queue
             .iter()
             .find(|message| message.message_id == id && !message.sending)?
-            .text
             .clone();
         let (submission, command) = self.submit_remove_queued(id)?;
-        let text = if composer.is_empty() {
-            text
+        self.composer.put_back(self.selection, message.attachments);
+        let text = message.text;
+        let text = if composer.is_empty() || text.is_empty() {
+            format!("{composer}{text}")
         } else {
             format!("{composer}\n{text}")
         };
@@ -1582,6 +1923,15 @@ impl WorkspaceModel {
         })
     }
 
+    /// The approval Enter allows and Esc denies while nothing is typed: the
+    /// oldest one not answered.
+    pub fn approval_by_key(&self) -> Option<String> {
+        self.approvals()
+            .into_iter()
+            .find(|card| card.keys)
+            .map(|card| card.request_id)
+    }
+
     /// The command that answers the selected thread's approval
     /// `request_id` with `decision`, with the id its outcome will be
     /// reported under. `None` if no thread is selected, an answer to it is
@@ -1613,11 +1963,11 @@ impl WorkspaceModel {
         )
     }
 
-    /// Whether submission `id`, still in flight, is a message to a thread:
-    /// its outcome is weighed against the thread's composer, not the
-    /// draft's.
-    pub fn is_message(&self, id: SubmissionId) -> bool {
-        self.submissions.is_message(id)
+    /// The thread submission `id`, still in flight, is a message to, if it
+    /// is one: its outcome is weighed against that thread's composer, not
+    /// the draft's.
+    pub fn message_thread(&self, id: SubmissionId) -> Option<ThreadId> {
+        self.submissions.message_thread(id)
     }
 
     /// What is selected, as a project or thread a command can act on (F2
@@ -1899,20 +2249,37 @@ impl WorkspaceModel {
         self.notice = Some(outcome);
         match pending? {
             Pending::Thread {
-                title,
+                text,
+                attachments,
                 draft,
                 issue,
             } => {
+                // With the words, wherever a draft now is; or, if others
+                // were typed since, in the draft they are from.
+                let of = Selection::Draft(draft);
+                self.composer.put_back(of, attachments);
+                if composer.is_empty()
+                    && let Some(last) = self.last_draft.filter(|last| *last != of)
+                {
+                    self.composer.carry(of, last);
+                }
                 if self.selection == Selection::Draft(draft)
                     && self.start.issue().is_none()
                     && let Some(issue) = issue
                 {
                     self.start.pick(StartPick::Issue(issue));
                 }
-                (composer.is_empty() && !title.is_empty()).then_some(Restore::Composer(title))
+                (composer.is_empty() && !text.is_empty()).then_some(Restore::Composer(text))
             }
-            Pending::Message { text } if composer.is_empty() && !text.is_empty() => {
-                Some(Restore::Message(text))
+            Pending::Message {
+                thread_id,
+                text,
+                attachments,
+            } => {
+                self.composer
+                    .put_back(Selection::Thread(thread_id), attachments);
+                (composer.is_empty() && !text.is_empty())
+                    .then_some(Restore::Message(thread_id, text))
             }
             Pending::Rename { target, name } if self.renaming.is_none() => {
                 self.start_rename(target)?;
@@ -2288,6 +2655,8 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         git: thread.git.as_deref().cloned(),
         seed: thread.seed.clone(),
         model: thread.model.clone(),
+        effort: thread.effort.clone(),
+        context: thread.context,
     }
 }
 
@@ -2311,7 +2680,7 @@ mod tests {
     use super::*;
     use crate::view_model::Tone;
     use oneiric_protocol::providers::{WireProgram, WireSignIn};
-    use oneiric_protocol::start::{WireIssueRef, WireStartFrom, WireStartKind, WireStartPoint};
+    use oneiric_protocol::start::{WireStartFrom, WireStartKind, WireStartPoint};
 
     #[test]
     fn the_account_is_the_daemons_user_and_machine() {
@@ -2360,6 +2729,8 @@ mod tests {
 
     fn thread(id: u64, project_id: Option<u64>, title: &str) -> WireThread {
         WireThread {
+            context: None,
+            effort: None,
             model: None,
             thread_id: ThreadId::new(id),
             project_id: project_id.map(ProjectId::new),
@@ -2612,9 +2983,10 @@ mod tests {
         assert_eq!(
             command,
             WireCommand::CreateThread {
+                setup: first_message("Fix login"),
                 issue: None,
                 model: None,
-                title: "Fix login".into(),
+                title: String::new(),
                 project_id: Some(ProjectId::new(2)),
             }
         );
@@ -2650,8 +3022,9 @@ mod tests {
         assert_eq!(
             command,
             WireCommand::CreateThreadInWorktree {
+                setup: first_message("Fix login"),
                 model: None,
-                title: "Fix login".into(),
+                title: String::new(),
                 project_id: ProjectId::new(2),
                 start: Some(WireStartFrom::DefaultBranch),
             }
@@ -2671,6 +3044,31 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// What a new thread starts with when only `text` was typed.
+    fn first_message(text: &str) -> WireThreadSetup {
+        WireThreadSetup {
+            message: Some(WireUserMessage {
+                text: text.into(),
+                attachments: Vec::new(),
+            }),
+            ..WireThreadSetup::default()
+        }
+    }
+
+    /// The same, with [`issue_418`] picked: it goes with the message.
+    fn with_issue_418(text: &str) -> WireThreadSetup {
+        WireThreadSetup {
+            message: Some(WireUserMessage {
+                text: text.into(),
+                attachments: vec![WireAttachment::Issue {
+                    number: 418,
+                    title: "CSV export breaks on emoji".into(),
+                }],
+            }),
+            ..WireThreadSetup::default()
+        }
     }
 
     fn issue_418() -> WireStartPoint {
@@ -2771,12 +3169,14 @@ mod tests {
         assert_eq!(
             command,
             WireCommand::CreateThreadInWorktree {
+                setup: with_issue_418(""),
                 title: "CSV export breaks on emoji".into(),
                 project_id: ProjectId::new(1),
                 start: Some(WireStartFrom::Issue {
                     number: 418,
                     title: "CSV export breaks on emoji".into(),
-                    seed: true,
+                    // It goes with the first message instead.
+                    seed: false,
                     base: Some("release/2".into()),
                 }),
                 model: None,
@@ -2796,13 +3196,11 @@ mod tests {
         assert_eq!(
             command,
             WireCommand::CreateThread {
-                title: "Fix the export".into(),
+                setup: with_issue_418("Fix the export"),
+                title: String::new(),
                 project_id: Some(ProjectId::new(1)),
                 model: None,
-                issue: Some(WireIssueRef {
-                    number: 418,
-                    title: "CSV export breaks on emoji".into(),
-                }),
+                issue: None,
             }
         );
         model.start_draft(Group::NoProject);
@@ -2884,6 +3282,7 @@ mod tests {
             sign_in: WireSignIn::Unknown,
             models: models
                 .map(|(value, label)| WireModel {
+                    efforts: Vec::new(),
                     value: value.into(),
                     label: label.into(),
                     description: None,
@@ -3239,15 +3638,21 @@ mod tests {
     #[test]
     fn submitting_while_connected_yields_create_thread_without_judging_the_title() {
         let mut model = WorkspaceModel::fixture(0);
-        // The daemon decides what a valid title is; the UI sends what was typed.
-        for title in ["Fix login", "", "   "] {
-            let (_, command) = model.submit_create_thread(title).unwrap();
+        // The daemon names a thread after its message, and refuses one with
+        // neither; the UI sends what was typed.
+        for (text, setup) in [
+            ("Fix login", first_message("Fix login")),
+            ("", WireThreadSetup::default()),
+            ("   ", WireThreadSetup::default()),
+        ] {
+            let (_, command) = model.submit_create_thread(text).unwrap();
             assert_eq!(
                 command,
                 WireCommand::CreateThread {
+                    setup,
                     issue: None,
                     model: None,
-                    title: title.into(),
+                    title: String::new(),
                     project_id: None,
                 }
             );
@@ -3392,6 +3797,7 @@ mod tests {
         assert_eq!(
             command,
             WireCommand::SendMessage {
+                attachments: Vec::new(),
                 thread_id: ThreadId::new(1),
                 text: " fix it\n".into(),
             }
@@ -3424,7 +3830,7 @@ mod tests {
         let rejected = CommandOutcome::Rejected("thread-1 is still running a turn".into());
         assert_eq!(
             model.command_outcome(id, rejected.clone(), ""),
-            Some(Restore::Message("again".into()))
+            Some(Restore::Message(ThreadId::new(1), "again".into()))
         );
         assert_eq!(
             model.status_label(),
@@ -3440,11 +3846,13 @@ mod tests {
     }
 
     /// A thread that keeps a permission mode of its own shows it on its
-    /// composer (board 35); one that follows the setting shows nothing.
+    /// composer (board 35); one that follows the setting shows that.
     #[test]
     fn a_threads_own_mode_shows_on_its_composer() {
-        let model = selected_thread_with(WireThreadStatus::Idle);
-        assert_eq!(model.mode_chip(), None);
+        let mut model = selected_thread_with(WireThreadStatus::Idle);
+        assert_eq!(model.mode_choice().label, "Supervised");
+        model.set_mode_setting(ClaudePermissionMode::Plan);
+        assert_eq!(model.mode_choice().label, "Plan");
         let mut model = WorkspaceModel::fixture(0);
         model.show_snapshot(
             &[],
@@ -3454,20 +3862,110 @@ mod tests {
             }],
         );
         model.select_thread(ThreadId::new(1));
+        let choice = model.mode_choice();
+        assert_eq!(choice.label, "Accept edits");
         assert_eq!(
-            model.mode_chip(),
-            Some(ModeChip {
-                label: "Accept edits",
-                tooltip: "This thread’s mode: file edits go ahead without asking; commands still ask."
-            })
+            choice.tooltip,
+            "This thread’s mode. File edits go ahead without asking; commands still ask."
         );
         model.upsert_thread(&WireThread {
             permission_mode: Some(WirePermissionMode::Default),
             ..thread(1, None, "t")
         });
-        assert_eq!(model.mode_chip().map(|chip| chip.label), Some("Supervised"));
+        assert_eq!(model.mode_choice().label, "Supervised");
+        // Its running Claude is told at once; the mode it has is not sent
+        // again.
+        assert_eq!(model.choose_mode(WirePermissionMode::Default), None);
+        assert!(matches!(
+            model.choose_mode(WirePermissionMode::Plan),
+            Some((_, WireCommand::SetPermissionMode { mode, .. }))
+                if mode == WirePermissionMode::Plan
+        ));
+    }
+
+    /// What is chosen and attached in a draft goes with its first message,
+    /// and comes back if the thread could not be made.
+    #[test]
+    fn a_draft_starts_its_thread_with_its_message_attachments_and_choices() {
+        let mut model = WorkspaceModel::fixture(0);
         model.start_draft(Group::NoProject);
-        assert_eq!(model.mode_chip(), None);
+        let of = model.selection();
+        let file = WireAttachment::File {
+            path: "C:\\notes.txt".into(),
+        };
+        model.composer_mut().attach(of, file.clone());
+        assert!(model.draft_ready(""), "an attachment is enough");
+        assert_eq!(model.choose_mode(WirePermissionMode::Plan), None);
+        assert_eq!(model.choose_effort(Some("high")), None);
+        let (id, command) = model.submit_create_thread("read it").unwrap();
+        let WireCommand::CreateThread { title, setup, .. } = command else {
+            panic!("a thread in no project");
+        };
+        assert_eq!(title, "", "the daemon names it after the message");
+        assert_eq!(
+            setup,
+            WireThreadSetup {
+                message: Some(WireUserMessage {
+                    text: "read it".into(),
+                    attachments: vec![file],
+                }),
+                permission_mode: Some(WirePermissionMode::Plan),
+                effort: Some("high".into()),
+            }
+        );
+        assert!(!model.composer().has_attachments(of), "sent with it");
+        let refused = CommandOutcome::Rejected("no".into());
+        assert_eq!(
+            model.command_outcome(id, refused, ""),
+            Some(Restore::Composer("read it".into()))
+        );
+        assert!(model.composer().has_attachments(of), "back with the words");
+    }
+
+    /// A thread that could not be made gives its files back, though the
+    /// user went on to another draft: they are with the words.
+    #[test]
+    fn a_failed_threads_files_come_back_with_its_words() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.start_draft(Group::NoProject);
+        let of = model.selection();
+        let file = WireAttachment::File {
+            path: "C:\\notes.txt".into(),
+        };
+        model.composer_mut().attach(of, file);
+        let (id, _) = model.submit_create_thread("read it").unwrap();
+        model.start_draft(Group::Project(ProjectId::new(2)));
+        let refused = CommandOutcome::Failed("disk full".into());
+        assert!(model.command_outcome(id, refused, "").is_some());
+        assert!(model.has_attachments());
+        // Going back takes them along again.
+        model.start_draft(Group::NoProject);
+        assert!(model.has_attachments());
+    }
+
+    /// A message waits for a pasted image to be kept; one with only an
+    /// attachment can be sent.
+    #[test]
+    fn a_message_waits_for_its_pasted_image() {
+        let mut model = selected_thread_with(WireThreadStatus::Idle);
+        let of = model.selection();
+        let id = model.composer_mut().paste_image(of);
+        assert!(!model.composer_can_send("look"));
+        assert_eq!(model.submit_message("look"), None);
+        model.image_saved(id, Ok("C:\\images\\a.png".into()));
+        assert!(model.composer_can_send(""));
+        let (_, command) = model.submit_message("").unwrap();
+        assert!(matches!(
+            command,
+            WireCommand::SendMessage { attachments, .. } if attachments.len() == 1
+        ));
+        let lost = model.composer_mut().paste_image(of);
+        model.image_saved(lost, Err("the disk is full".into()));
+        assert!(
+            model
+                .status_label()
+                .ends_with("the image was not attached: the disk is full")
+        );
     }
 
     #[test]
@@ -3517,10 +4015,12 @@ mod tests {
         model.select_thread(ThreadId::new(1));
         let failed = WireTurn {
             header: WireTurnHeader {
+                attachments: Vec::new(),
                 turn: 1,
                 prompt: Some("fix it".into()),
                 started_at_ms: 0,
                 ending: Some(WireTurnEnding {
+                    model: None,
                     outcome: WireTurnOutcome::Failed {
                         message: "boom".into(),
                         details: vec![],
@@ -3600,7 +4100,7 @@ mod tests {
                 .any(|row| matches!(row, TranscriptRow::Tool(tool) if tool.target.is_empty()))
         );
         assert!(rows.iter().any(
-            |row| matches!(row, TranscriptRow::AgentHeader { meta, .. } if meta == "Needs answer")
+            |row| matches!(row, TranscriptRow::AgentHeader { meta, .. } if meta.starts_with("Needs answer · "))
         ));
         model.choose("q1", 2);
         assert!(asking(&model).unwrap().options[1].chosen);
@@ -3701,6 +4201,7 @@ mod tests {
     fn with_queue(sending: bool) -> WorkspaceModel {
         let mut model = WorkspaceModel::fixture(0);
         let queued = |id: u64, text: &str, sending| WireQueuedMessage {
+            attachments: Vec::new(),
             message_id: id,
             text: text.into(),
             sending,

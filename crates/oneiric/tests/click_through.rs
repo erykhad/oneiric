@@ -12,7 +12,7 @@
 
 use gpui::TestAppContext;
 use oneiric::test_support::{Daemon, click, composer_text, has_row, open_app, wait_until};
-use oneiric_protocol::{ThreadId, WireThread};
+use oneiric_protocol::ThreadId;
 use oneiric_ui::elements::selector;
 use oneiric_ui::view_model::{CommandOutcome, Group, Target};
 
@@ -33,27 +33,16 @@ fn clicking_new_thread_creates_the_thread_in_the_daemon(cx: &mut TestAppContext)
         cx.update(|_, cx| view.read(cx).model().status_label()),
         "1 threads"
     );
+    // Its message is its first turn, so how it stands is that turn's to say.
+    let threads = daemon.threads();
+    let [thread] = &threads[..] else {
+        panic!("one thread: {threads:?}");
+    };
     assert_eq!(
-        daemon.threads(),
-        [WireThread {
-            model: None,
-            thread_id: ThreadId::new(1),
-            project_id: None,
-            title: "Fix login".into(),
-            created_at_ms: 1_000,
-            archived_at_ms: None,
-            status: Default::default(),
-            queue: Vec::new(),
-            queue_paused: false,
-            retry_turns: Vec::new(),
-            approvals: Vec::new(),
-            auto_resume: None,
-            permission_mode: None,
-            worktree: None,
-            git: None,
-            seed: None,
-        }]
+        (thread.thread_id, thread.project_id, thread.title.as_str()),
+        (ThreadId::new(1), None, "Fix login")
     );
+    assert_eq!(thread.created_at_ms, 1_000);
 }
 
 #[gpui::test]

@@ -11,27 +11,26 @@ use std::collections::{HashMap, HashSet};
 
 use oneiric_protocol::git::{WireGitAction, WireGitRun, WireGitRunState, WireGitStep};
 use oneiric_protocol::transcript::{
-    TranscriptChange, WireApprovalOutcome, WireEntry, WireStreaming, WireTaskStatus, WireToolCall,
-    WireToolKind, WireToolStatus, WireTurn, WireTurnOutcome,
+    TranscriptChange, WireApprovalOutcome, WireEntry, WireFileChange, WireStreaming,
+    WireTaskStatus, WireToolCall, WireToolKind, WireToolStatus, WireTurn, WireTurnOutcome,
 };
 use oneiric_protocol::{ThreadId, WireAnswer, WireQuestion, WireRequestKind};
 
 use super::Tone;
 use super::asker::AskerLine;
 use super::cards::{AnsweredCard, AskCard, AskProgress, PlanCard, PlanState};
+use super::composer::{self, Chip};
 use super::subagents::CallTasks;
 use super::usage::format_duration;
-
-/// What the conversation says while a thread has no turns yet.
-pub const EMPTY_LABEL: &str = "Send a message to start Claude";
+use super::workspace::ApprovalCard;
 
 /// One row of the conversation, top to bottom.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
     /// Earlier turns are being read (or will be, once this row shows).
     LoadingEarlier,
-    /// The user's message.
-    User { text: String },
+    /// The user's message, and what they attached to it.
+    User { text: String, chips: Vec<Chip> },
     /// Which subagent asks what the card under it does, request
     /// `request_id`'s.
     Asker { request_id: String, line: AskerLine },
@@ -66,12 +65,16 @@ pub enum Row {
         text: String,
         tone: Option<Tone>,
     },
-    /// An open edit's change: the lines it removes, then those it adds.
-    Change {
-        key: Key,
-        removed: Vec<String>,
-        added: Vec<String>,
-    },
+    /// An open edit's change, under its file's name (board 11).
+    Change { key: Key, change: ChangeCard },
+    /// A tool call Claude waits for an answer to, where it asked (board
+    /// 12).
+    Approval(ApprovalCard),
+    /// What a turn changed, once it completed (board 5).
+    Summary(TurnSummary),
+    /// What to do about the last turn (board 5): review and commit what it
+    /// changed, copy its reply, undo it.
+    Actions(TurnActions),
     /// A line across the conversation: "Stopped by you", "Claude went on
     /// by itself".
     Marker { text: String },
@@ -99,6 +102,8 @@ pub enum Row {
         menu: Option<NoticeMenu>,
         /// Its Retry button, for a turn that offers one.
         retry: Option<RetryButton>,
+        /// What its Copy button copies: an error, whole.
+        copy: Option<String>,
     },
 }
 
@@ -118,6 +123,208 @@ pub struct RetryButton {
     pub waiting: bool,
 }
 
+/// An edit's change as it is shown: its file, then its lines as they lie in
+/// the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeCard {
+    /// The file, as Claude named it (relative to the thread's folder).
+    pub path: String,
+    pub name: String,
+    pub folder: String,
+    pub added: u32,
+    pub removed: u32,
+    pub lines: Vec<DiffLine>,
+    /// How many more lines there are than are shown.
+    pub more: usize,
+}
+
+/// One line of a [`ChangeCard`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffLine {
+    pub kind: DiffKind,
+    /// Its number in the file after the change (a removed line's before),
+    /// if known.
+    pub number: Option<u32>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffKind {
+    Kept,
+    Removed,
+    Added,
+    /// Lines between two hunks, not shown.
+    Gap,
+}
+
+/// The most lines of a change shown in the conversation; the rest is in the
+/// Changes tab.
+const CHANGE_LINES: usize = 60;
+
+impl ChangeCard {
+    fn new(path: &str, change: &WireFileChange) -> Self {
+        let mut lines = Vec::new();
+        for hunk in &change.hunks {
+            if !lines.is_empty() {
+                lines.push(DiffLine {
+                    kind: DiffKind::Gap,
+                    number: None,
+                    text: String::new(),
+                });
+            }
+            let (mut old, mut new) = (hunk.old_start, hunk.new_start);
+            for line in &hunk.lines {
+                let (kind, number) = match line.as_bytes().first() {
+                    Some(b'-') => (DiffKind::Removed, &mut old),
+                    Some(b'+') => (DiffKind::Added, &mut new),
+                    _ => {
+                        old += 1;
+                        (DiffKind::Kept, &mut new)
+                    }
+                };
+                lines.push(DiffLine {
+                    kind,
+                    number: Some(*number),
+                    text: line.get(1..).unwrap_or_default().to_owned(),
+                });
+                *number += 1;
+            }
+        }
+        if change.hunks.is_empty() {
+            // Where it went is not known; a new file starts at its top.
+            let whole = change.removed.is_empty();
+            let side = |text: &str, kind| {
+                (1..)
+                    .zip(text.lines())
+                    .map(|(number, text)| DiffLine {
+                        kind,
+                        number: whole.then_some(number),
+                        text: text.to_owned(),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            lines.extend(side(&change.removed, DiffKind::Removed));
+            lines.extend(side(&change.added, DiffKind::Added));
+        }
+        let more = lines.len().saturating_sub(CHANGE_LINES);
+        lines.truncate(CHANGE_LINES);
+        let (name, folder) = named(path);
+        Self {
+            path: path.to_owned(),
+            name,
+            folder,
+            added: change.lines_added,
+            removed: change.lines_removed,
+            lines,
+            more,
+        }
+    }
+}
+
+/// A path's file name, and the folder it is in.
+fn named(path: &str) -> (String, String) {
+    (composer::name_of(path), composer::folder_of(path))
+}
+
+/// What a completed turn's edits changed, file by file, and the last tests
+/// it ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnSummary {
+    pub turn: u64,
+    /// "4 files changed".
+    pub title: String,
+    pub files: Vec<ChangedFile>,
+    /// How many more files there are than are listed.
+    pub more: usize,
+    /// "6 tests passed", or how many failed, and whether all passed.
+    pub tests: Option<(String, bool)>,
+}
+
+/// One file a turn changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedFile {
+    pub path: String,
+    pub name: String,
+    pub folder: String,
+    pub added: u32,
+    pub removed: u32,
+}
+
+/// The most files a [`TurnSummary`] lists.
+const SUMMARY_FILES: usize = 8;
+
+impl TurnSummary {
+    /// `None` for a turn whose edits changed nothing.
+    fn of(turn: &WireTurn) -> Option<Self> {
+        let mut files: Vec<ChangedFile> = Vec::new();
+        let mut tests = None;
+        for entry in &turn.entries {
+            let WireEntry::Tool(call) = entry else {
+                continue;
+            };
+            tests = call.tests.or(tests);
+            let done = call.status == Some(WireToolStatus::Succeeded);
+            let Some(change) = call.change.as_ref().filter(|_| done) else {
+                continue;
+            };
+            match files.iter_mut().find(|file| file.path == call.target) {
+                Some(file) => {
+                    file.added = file.added.saturating_add(change.lines_added);
+                    file.removed = file.removed.saturating_add(change.lines_removed);
+                }
+                None => {
+                    let (name, folder) = named(&call.target);
+                    files.push(ChangedFile {
+                        path: call.target.clone(),
+                        name,
+                        folder,
+                        added: change.lines_added,
+                        removed: change.lines_removed,
+                    });
+                }
+            }
+        }
+        let count = files.len();
+        if count == 0 {
+            return None;
+        }
+        files.truncate(SUMMARY_FILES);
+        Some(Self {
+            turn: turn.header.turn,
+            title: match count {
+                1 => "1 file changed".to_owned(),
+                count => format!("{count} files changed"),
+            },
+            more: count - files.len(),
+            files,
+            tests: tests.map(|tests| {
+                let of = |n: u32| if n == 1 { "test" } else { "tests" };
+                match tests.failed {
+                    0 => (
+                        format!("{} {} passed", tests.passed, of(tests.passed)),
+                        true,
+                    ),
+                    failed => (format!("{failed} {} failed", of(failed)), false),
+                }
+            }),
+        })
+    }
+}
+
+/// The buttons under the last turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnActions {
+    pub turn: u64,
+    /// It changed files: they can be reviewed, committed and undone.
+    pub changed: bool,
+    /// Claude can be asked to open a pull request for them.
+    pub open_pull_request: bool,
+    /// Its undo is on its way.
+    pub undoing: bool,
+    /// Its reply, to copy.
+    pub reply: Option<String>,
+}
+
 /// What the conversation's buttons act on: which turns offer Retry, as
 /// the thread's row lists them, which of those this window has asked to
 /// retry, which requests it has sent an answer to (their buttons wait),
@@ -127,7 +334,18 @@ pub struct Actions<'a> {
     pub retry_turns: &'a [u64],
     pub retrying: &'a [u64],
     pub answering: &'a [String],
+    /// The cards of the tool calls waiting for an answer.
+    pub approvals: &'a [ApprovalCard],
+    /// The thread's tasks, which the calls that started them show.
     pub tasks: CallTasks<'a>,
+    /// Whether the last turn's changes can be asked to become a pull
+    /// request.
+    pub open_pull_request: bool,
+    /// The thread's folder is in a git repository: a turn's changes can be
+    /// reviewed, committed and undone.
+    pub repository: bool,
+    /// A git action (an undo) runs in the thread.
+    pub git_running: bool,
 }
 
 impl Actions<'_> {
@@ -136,7 +354,11 @@ impl Actions<'_> {
         retry_turns: &[],
         retrying: &[],
         answering: &[],
+        approvals: &[],
         tasks: CallTasks::NONE,
+        open_pull_request: false,
+        repository: false,
+        git_running: false,
     };
 
     fn button(&self, turn: u64) -> Option<RetryButton> {
@@ -144,6 +366,13 @@ impl Actions<'_> {
             turn,
             waiting: self.retrying.contains(&turn),
         })
+    }
+
+    /// The card of tool call request `request_id`, if it waits.
+    fn card(&self, request_id: &str) -> Option<&ApprovalCard> {
+        self.approvals
+            .iter()
+            .find(|card| card.request_id == request_id)
     }
 
     fn answering(&self, request_id: &str) -> bool {
@@ -488,6 +717,11 @@ impl TranscriptModel {
                 .filter(|(number, _)| position == last && *number == turn.header.turn)
                 .map(|(_, streaming)| streaming);
             self.turn_rows(turn, streaming, now_ms, waiting, retries, &mut rows);
+            if position == last
+                && let Some(actions) = turn_actions(turn, retries)
+            {
+                rows.push(Row::Actions(actions));
+            }
         }
         rows
     }
@@ -498,6 +732,7 @@ impl TranscriptModel {
         Layout {
             toggled: &self.toggled,
             tasks: actions.tasks,
+            utc_offset_ms: self.utc_offset_ms,
         }
     }
 
@@ -517,6 +752,12 @@ impl TranscriptModel {
         match (&turn.header.prompt, turn.entries.first()) {
             (Some(prompt), _) => rows.push(Row::User {
                 text: prompt.clone(),
+                chips: turn
+                    .header
+                    .attachments
+                    .iter()
+                    .map(|attachment| composer::chip(0, attachment))
+                    .collect(),
             }),
             (None, Some(first @ WireEntry::TaskEnded { .. })) => {
                 let key = Key {
@@ -534,14 +775,19 @@ impl TranscriptModel {
         let started = turn.header.started_at_ms;
         let header = match &turn.header.ending {
             Some(ending) => Row::AgentHeader {
-                meta: elapsed(ending.ended_at_ms.saturating_sub(started)),
+                meta: self.ended_meta(started, ending.ended_at_ms, ending.model.as_deref(), now_ms),
                 tone: None,
                 working: false,
                 model: None,
             },
             None => match waiting {
+                // A usage limit's wait counts down to its reset instead.
                 Some((status, tone)) => Row::AgentHeader {
-                    meta: status.to_owned(),
+                    meta: if status.contains('·') {
+                        status.to_owned()
+                    } else {
+                        format!("{status} · {}", elapsed(now_ms.saturating_sub(started)))
+                    },
                     tone: Some(tone),
                     working: false,
                     model: None,
@@ -572,6 +818,32 @@ impl TranscriptModel {
                 _ => None,
             })
             .collect();
+        // The card of a call that waits for an answer stands for it too.
+        let waiting_calls: Vec<&str> = turn
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                WireEntry::Approval {
+                    request_id,
+                    tool_call: Some(call),
+                    outcome: None,
+                    ..
+                } if running && retries.card(request_id).is_some() => Some(call.as_str()),
+                _ => None,
+            })
+            .collect();
+        let denied: Vec<&str> = turn
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                WireEntry::Approval {
+                    tool_call: Some(call),
+                    outcome: Some(WireApprovalOutcome::Denied),
+                    ..
+                } => Some(call.as_str()),
+                _ => None,
+            })
+            .collect();
         // The calls the user allowed always: their rows say so.
         let allowed_always: Vec<&str> = turn
             .entries
@@ -585,7 +857,18 @@ impl TranscriptModel {
                 _ => None,
             })
             .collect();
+        // What the user did with git once the turn had ended goes after how
+        // it ended.
+        let since = turn
+            .entries
+            .iter()
+            .rposition(|entry| !matches!(entry, WireEntry::Git(_)))
+            .map_or(0, |last| last + 1);
+        let mut end = None;
         for (index, entry) in turn.entries.iter().enumerate().skip(skip) {
+            if index == since {
+                end = Some(rows.len());
+            }
             let key = Key {
                 turn: number,
                 index: u32::try_from(index).unwrap_or(u32::MAX),
@@ -606,7 +889,20 @@ impl TranscriptModel {
                 });
             }
             match entry {
-                WireEntry::Tool(call) if asked_calls.contains(&call.id.as_str()) => continue,
+                WireEntry::Tool(call)
+                    if asked_calls.contains(&call.id.as_str())
+                        || waiting_calls.contains(&call.id.as_str()) =>
+                {
+                    continue;
+                }
+                WireEntry::Approval {
+                    request_id,
+                    outcome: None,
+                    ..
+                } if running && retries.card(request_id).is_some() => {
+                    rows.extend(retries.card(request_id).cloned().map(Row::Approval));
+                    continue;
+                }
                 WireEntry::Approval {
                     request_id,
                     request: WireRequestKind::Question { questions },
@@ -669,6 +965,12 @@ impl TranscriptModel {
                 rows,
             );
             if let WireEntry::Tool(call) = entry
+                && denied.contains(&call.id.as_str())
+                && let Some(Row::Tool(row)) = rows.get_mut(first)
+            {
+                row.meta = Some(("by you".to_owned(), None));
+            }
+            if let WireEntry::Tool(call) = entry
                 && allowed_always.contains(&call.id.as_str())
                 && let Some(Row::Tool(row)) = rows.get_mut(first)
             {
@@ -692,9 +994,74 @@ impl TranscriptModel {
             None => {}
         }
         if let Some(ending) = &turn.header.ending {
-            ending_rows(&ending.outcome, now_ms, retries.button(number), rows);
+            let after = rows.split_off(end.unwrap_or(rows.len()));
+            let at = self.layout(retries).clock(ending.ended_at_ms);
+            ending_rows(
+                &ending.outcome,
+                &at,
+                &self.layout(retries),
+                now_ms,
+                retries.button(number),
+                rows,
+            );
+            if ending.outcome == WireTurnOutcome::Completed {
+                rows.extend(TurnSummary::of(turn).map(Row::Summary));
+            }
+            rows.extend(after);
         }
     }
+
+    /// The header of a turn that ended: when it ran, the model that
+    /// answered and how long it took ("14:18 – 14:24 · Opus 5.5 · 6m 12s"),
+    /// after its day unless that is today.
+    fn ended_meta(&self, started: u64, ended: u64, model: Option<&str>, now_ms: u64) -> String {
+        let layout = self.layout(&Actions::NONE);
+        let day = local_day(started, self.utc_offset_ms);
+        let today = local_day(now_ms, self.utc_offset_ms);
+        let (from, to) = (layout.clock(started), layout.clock(ended));
+        let mut when = if from == to {
+            from
+        } else {
+            format!("{from} – {to}")
+        };
+        if day != today {
+            when = format!("{} {when}", day_label(day, today));
+        }
+        [Some(when), model.map(str::to_owned)]
+            .into_iter()
+            .flatten()
+            .chain([elapsed(ended.saturating_sub(started))])
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+/// The buttons under `turn`, the last one, once it has ended with
+/// something to act on.
+fn turn_actions(turn: &WireTurn, actions: &Actions) -> Option<TurnActions> {
+    let ending = turn.header.ending.as_ref()?;
+    // One stopped by a limit or an error left its changes too.
+    let changed = actions.repository && TurnSummary::of(turn).is_some();
+    // Undone already: its files are as they were.
+    let undone = turn.entries.iter().any(|entry| {
+        matches!(entry, WireEntry::Git(run)
+            if run.action == (WireGitAction::UndoTurn { turn: turn.header.turn })
+                && run.outcome == WireGitRunState::Succeeded)
+    });
+    let reply = turn.entries.iter().rev().find_map(|entry| match entry {
+        WireEntry::Text { text } => Some(text.clone()),
+        _ => None,
+    });
+    let changed = changed && !undone;
+    (changed || reply.is_some()).then(|| TurnActions {
+        turn: turn.header.turn,
+        changed,
+        open_pull_request: changed
+            && actions.open_pull_request
+            && ending.outcome == WireTurnOutcome::Completed,
+        undoing: actions.git_running,
+        reply,
+    })
 }
 
 /// Lays entries out as rows: a turn's, or a subagent's. What is open
@@ -702,9 +1069,16 @@ impl TranscriptModel {
 pub(super) struct Layout<'a> {
     pub(super) toggled: &'a HashSet<Key>,
     pub(super) tasks: CallTasks<'a>,
+    /// How far local time is ahead of UTC, for the times said.
+    pub(super) utc_offset_ms: i64,
 }
 
 impl Layout<'_> {
+    /// The local time of day at `ms`, as `16:40`.
+    fn clock(&self, ms: u64) -> String {
+        clock(ms, self.utc_offset_ms)
+    }
+
     fn open(&self, key: Key, opens_at_first: bool) -> bool {
         opens_at_first != self.toggled.contains(&key)
     }
@@ -733,9 +1107,8 @@ impl Layout<'_> {
                 text: text.clone(),
             }),
             WireEntry::Tool(call) => self.tool_rows(key, call, running, now_ms, rows),
-            // One still waiting has its card over the composer; once
-            // answered, its tool call's row says how it went (allowed and
-            // run, or denied).
+            // One still waiting has a card of its own; once answered, its
+            // tool call's row says how it went (allowed and run, or denied).
             WireEntry::Approval { .. } => {}
             WireEntry::Denied { tool, reason } => rows.push(Row::Tool(ToolRow {
                 key,
@@ -756,7 +1129,8 @@ impl Layout<'_> {
                         title: "Waiting for your usage limit to reset".to_owned(),
                         detail: match resets_at_ms {
                             Some(at) => format!(
-                                "Resets in {}. Claude goes on by itself then.",
+                                "Resets at {}, in {}. Claude goes on by itself then.",
+                                self.clock(*at),
                                 format_duration(at.saturating_sub(now_ms))
                             ),
                             None => "Claude goes on by itself once it resets.".to_owned(),
@@ -765,6 +1139,7 @@ impl Layout<'_> {
                         lines_label: None,
                         menu: Some(NoticeMenu::AutoResume),
                         retry: None,
+                        copy: None,
                     });
                 }
             }
@@ -813,6 +1188,12 @@ impl Layout<'_> {
                 }
                 WireGitStep::Pulled { commits } => pulled = Some(*commits),
                 WireGitStep::Fetched { remote } => fetched = Some(remote.clone()),
+                WireGitStep::TurnUndone { files } => {
+                    subject = Some(match files {
+                        1 => "1 file is as it was before the turn".to_owned(),
+                        files => format!("{files} files are as they were before the turn"),
+                    });
+                }
                 WireGitStep::Uncommitted { sha: s, subject: t } => {
                     sha = Some(s.clone());
                     subject = Some(t.clone());
@@ -830,6 +1211,15 @@ impl Layout<'_> {
             (WireGitRunState::Running, WireGitAction::Fetch) => (ToolState::Running, "Fetching"),
             (WireGitRunState::Running, WireGitAction::Uncommit) => {
                 (ToolState::Running, "Uncommitting")
+            }
+            (WireGitRunState::Running, WireGitAction::UndoTurn { .. }) => {
+                (ToolState::Running, "Undoing")
+            }
+            (WireGitRunState::Succeeded, WireGitAction::UndoTurn { .. }) => {
+                (ToolState::Done, "Undone")
+            }
+            (WireGitRunState::Failed { .. }, WireGitAction::UndoTurn { .. }) => {
+                (ToolState::Failed, "Not undone")
             }
             (WireGitRunState::Succeeded, WireGitAction::Fetch) => (ToolState::Done, "Fetched"),
             (WireGitRunState::Succeeded, WireGitAction::Uncommit) => {
@@ -936,15 +1326,28 @@ impl Layout<'_> {
         let opens = task.is_none() && (call.output.is_some() || change.is_some());
         let open = opens && self.open(key, state == ToolState::Failed);
         let (task_meta, subagent) = task.map_or((None, None), |task| (task.meta, task.subagent));
-        let meta = if task_meta.is_some() {
-            task_meta
-        } else if state == ToolState::Failed {
-            Some(("failed".to_owned(), Some(Tone::Error)))
-        } else if call.background {
-            Some(("background".to_owned(), None))
-        } else {
-            None
+        let detail = call.detail.clone();
+        let own_meta = match state {
+            ToolState::Failed => Some((
+                detail.unwrap_or_else(|| "failed".to_owned()),
+                Some(Tone::Error),
+            )),
+            _ if call.background => Some(("background".to_owned(), None)),
+            ToolState::Running | ToolState::RunningInBackground => call
+                .started_at_ms
+                .map(|at| (elapsed(now_ms.saturating_sub(at)), Some(Tone::Accent))),
+            // Its turn ended before its result came.
+            ToolState::Stopped if call.status.is_none() => Some(("no result".to_owned(), None)),
+            ToolState::Done => detail.map(|detail| {
+                let tone = call.tests.map(|tests| match tests.failed {
+                    0 => Tone::Success,
+                    _ => Tone::Error,
+                });
+                (detail, tone)
+            }),
+            ToolState::Denied | ToolState::Stopped => None,
         };
+        let meta = task_meta.or(own_meta);
         rows.push(Row::Tool(ToolRow {
             key,
             state,
@@ -963,8 +1366,7 @@ impl Layout<'_> {
         if let Some(change) = change {
             rows.push(Row::Change {
                 key,
-                removed: lines(&change.removed),
-                added: lines(&change.added),
+                change: ChangeCard::new(&call.target, change),
             });
         } else if let Some(output) = &call.output {
             rows.push(Row::Output {
@@ -987,6 +1389,16 @@ pub(crate) fn local_day(ms: u64, offset_ms: i64) -> i64 {
         .unwrap_or(i64::MAX)
         .saturating_add(offset_ms);
     local.div_euclid(86_400_000)
+}
+
+/// The local time of day at `ms`, as `16:40`, local time being
+/// `offset_ms` ahead of UTC.
+pub(crate) fn clock(ms: u64, offset_ms: i64) -> String {
+    let local = i64::try_from(ms)
+        .unwrap_or(i64::MAX)
+        .saturating_add(offset_ms);
+    let minutes = local.div_euclid(60_000).rem_euclid(1_440);
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 /// How a day divider names local day `day`, today being `today`:
@@ -1055,6 +1467,8 @@ const WENT_ON: &str = "Claude went on by itself";
 /// What comes after a turn's entries for how it ended.
 fn ending_rows(
     outcome: &WireTurnOutcome,
+    at: &str,
+    layout: &Layout<'_>,
     now_ms: u64,
     retry: Option<RetryButton>,
     rows: &mut Vec<Row>,
@@ -1062,21 +1476,22 @@ fn ending_rows(
     match outcome {
         WireTurnOutcome::Completed => {}
         WireTurnOutcome::Interrupted { by_user: true } => rows.push(Row::Marker {
-            text: "Stopped by you".to_owned(),
+            text: format!("Stopped by you · {at}"),
         }),
         WireTurnOutcome::Interrupted { by_user: false } => rows.push(Row::Notice {
             tone: None,
             title: "Interrupted: oneiricd stopped while this turn ran".to_owned(),
             detail: if retry.is_some() {
-                "Claude didn’t finish. Retry sends your message again, or send a new one."
+                "Claude didn’t finish. Changes made before are kept. Retry sends your message again, or send a new one."
             } else {
-                "Claude didn’t finish. Send a message to go on."
+                "Claude didn’t finish. Changes made before are kept. Send a message to go on."
             }
             .to_owned(),
             lines: Vec::new(),
             lines_label: None,
             menu: None,
             retry,
+            copy: None,
         }),
         WireTurnOutcome::UsageLimited {
             resets_at_ms,
@@ -1087,7 +1502,8 @@ fn ending_rows(
             detail: match (message, resets_at_ms) {
                 (Some(message), _) => message.clone(),
                 (None, Some(at)) => format!(
-                    "Resets in {}. Send a message after it to go on.",
+                    "Resets at {}, in {}. Send a message after it to go on.",
+                    layout.clock(*at),
                     format_duration(at.saturating_sub(now_ms))
                 ),
                 (None, None) => "Send a message after it resets to go on.".to_owned(),
@@ -1096,6 +1512,7 @@ fn ending_rows(
             lines_label: None,
             menu: None,
             retry: None,
+            copy: None,
         }),
         WireTurnOutcome::Failed { message, details } => rows.push(Row::Notice {
             tone: Some(Tone::Error),
@@ -1105,6 +1522,13 @@ fn ending_rows(
             lines_label: (!details.is_empty()).then(|| STDERR_LABEL.to_owned()),
             menu: None,
             retry,
+            copy: Some(
+                std::iter::once(message)
+                    .chain(details)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
         }),
     }
 }
@@ -1141,10 +1565,6 @@ fn done_verb(call: &WireToolCall) -> String {
 
 fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or_default().to_owned()
-}
-
-fn lines(text: &str) -> Vec<String> {
-    text.lines().map(str::to_owned).collect()
 }
 
 /// What changed between the rows a list was told of and the rows now:
@@ -1196,7 +1616,7 @@ pub fn elapsed(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use oneiric_protocol::transcript::{
-        WireEntryAt, WireFileChange, WireTurnEnding, WireTurnHeader,
+        WireDiffHunk, WireEntryAt, WireTestRun, WireTurnEnding, WireTurnHeader,
     };
 
     use super::*;
@@ -1205,10 +1625,12 @@ mod tests {
 
     fn header(turn: u64, prompt: Option<&str>, ended: Option<WireTurnOutcome>) -> WireTurnHeader {
         WireTurnHeader {
+            attachments: Vec::new(),
             turn,
             prompt: prompt.map(str::to_owned),
             started_at_ms: 10_000,
             ending: ended.map(|outcome| WireTurnEnding {
+                model: None,
                 outcome,
                 ended_at_ms: 10_000 + 108_000,
                 usage: None,
@@ -1218,6 +1640,9 @@ mod tests {
 
     fn tool(id: &str, kind: WireToolKind, status: Option<WireToolStatus>) -> WireEntry {
         WireEntry::Tool(WireToolCall {
+            detail: None,
+            started_at_ms: None,
+            tests: None,
             id: id.into(),
             tool: "Bash".into(),
             tool_kind: kind,
@@ -1288,10 +1713,12 @@ mod tests {
             model.rows(0, None, &Actions::NONE),
             [
                 Row::User {
+                    chips: Vec::new(),
                     text: "run the tests".into()
                 },
                 Row::AgentHeader {
-                    meta: "1m 48s".into(),
+                    // At UTC, ten seconds after the epoch.
+                    meta: "00:00 – 00:01 · 1m 48s".into(),
                     tone: None,
                     working: false,
                     model: None,
@@ -1299,6 +1726,13 @@ mod tests {
                 Row::Text {
                     text: "Done.".into()
                 },
+                Row::Actions(TurnActions {
+                    turn: 1,
+                    changed: false,
+                    open_pull_request: false,
+                    undoing: false,
+                    reply: Some("Done.".into()),
+                }),
             ]
         );
     }
@@ -1556,11 +1990,15 @@ mod tests {
             vec![turn(
                 header(1, Some("x"), Some(WireTurnOutcome::Completed)),
                 vec![WireEntry::Tool(WireToolCall {
+                    detail: None,
+                    started_at_ms: None,
+                    tests: None,
                     id: "e".into(),
                     tool: "Edit".into(),
                     tool_kind: WireToolKind::Edit,
                     target: "src/lib.rs".into(),
                     change: Some(WireFileChange {
+                        hunks: Vec::new(),
                         removed: "a".into(),
                         added: "b\nc".into(),
                         lines_removed: 1,
@@ -1580,9 +2018,230 @@ mod tests {
             model.rows(0, None, &Actions::NONE)[3],
             Row::Change {
                 key: Key { turn: 1, index: 0 },
-                removed: vec!["a".into()],
-                added: vec!["b".into(), "c".into()],
+                change: ChangeCard {
+                    path: "src/lib.rs".into(),
+                    name: "lib.rs".into(),
+                    folder: "src".into(),
+                    added: 2,
+                    removed: 1,
+                    // Where in the file it is was not said.
+                    lines: [
+                        (DiffKind::Removed, "a"),
+                        (DiffKind::Added, "b"),
+                        (DiffKind::Added, "c"),
+                    ]
+                    .map(|(kind, text)| DiffLine {
+                        kind,
+                        number: None,
+                        text: text.into(),
+                    })
+                    .into(),
+                    more: 0,
+                },
             }
+        );
+    }
+
+    fn edit(id: &str, path: &str, added: u32, removed: u32) -> WireEntry {
+        WireEntry::Tool(WireToolCall {
+            detail: None,
+            started_at_ms: None,
+            tests: None,
+            id: id.into(),
+            tool: "Edit".into(),
+            tool_kind: WireToolKind::Edit,
+            target: path.into(),
+            change: Some(WireFileChange {
+                removed: "a".into(),
+                added: "b".into(),
+                lines_removed: removed,
+                lines_added: added,
+                hunks: Vec::new(),
+            }),
+            status: Some(WireToolStatus::Succeeded),
+            output: None,
+            background: false,
+        })
+    }
+
+    /// Board 11: a change's lines have their numbers in the file.
+    #[test]
+    fn a_changes_lines_are_numbered_as_they_lie_in_the_file() {
+        let hunk = |old_start, new_start, lines: &[&str]| WireDiffHunk {
+            old_start,
+            new_start,
+            lines: lines.iter().map(|line| (*line).to_owned()).collect(),
+        };
+        let change = WireFileChange {
+            removed: String::new(),
+            added: String::new(),
+            lines_removed: 1,
+            lines_added: 2,
+            hunks: vec![
+                hunk(10, 10, &[" kept", "-old", "+new", "+more", " after"]),
+                hunk(40, 41, &[" far"]),
+            ],
+        };
+        let card = ChangeCard::new("a.rs", &change);
+        let lines: Vec<_> = card
+            .lines
+            .iter()
+            .map(|line| (line.kind, line.number, line.text.as_str()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (DiffKind::Kept, Some(10), "kept"),
+                (DiffKind::Removed, Some(11), "old"),
+                (DiffKind::Added, Some(11), "new"),
+                (DiffKind::Added, Some(12), "more"),
+                (DiffKind::Kept, Some(13), "after"),
+                (DiffKind::Gap, None, ""),
+                (DiffKind::Kept, Some(41), "far"),
+            ]
+        );
+        assert_eq!((card.name.as_str(), card.folder.as_str()), ("a.rs", ""));
+    }
+
+    /// Board 5: a completed turn ends with the files it changed, each once,
+    /// and what can be done about them, until they are undone.
+    #[test]
+    fn a_completed_turn_lists_the_files_it_changed_and_what_to_do_about_them() {
+        let mut test = tool("t", WireToolKind::Command, Some(WireToolStatus::Succeeded));
+        if let WireEntry::Tool(call) = &mut test {
+            call.tests = Some(WireTestRun {
+                passed: 6,
+                failed: 0,
+            });
+        }
+        let entries = vec![
+            edit("a", "src/a.rs", 3, 1),
+            test,
+            edit("b", "src/a.rs", 2, 0),
+            edit("c", "b.rs", 1, 0),
+        ];
+        let completed = || header(1, Some("x"), Some(WireTurnOutcome::Completed));
+        let model = shown(vec![turn(completed(), entries.clone())], None);
+        let actions = Actions {
+            repository: true,
+            open_pull_request: true,
+            ..Actions::NONE
+        };
+        let rows = model.rows(0, None, &actions);
+        let Some(Row::Summary(summary)) = rows.get(rows.len() - 2) else {
+            panic!("no summary: {rows:?}");
+        };
+        assert_eq!(summary.title, "2 files changed");
+        assert_eq!(summary.tests, Some(("6 tests passed".into(), true)));
+        let files: Vec<_> = summary
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.added, file.removed))
+            .collect();
+        assert_eq!(files, [("src/a.rs", 5, 1), ("b.rs", 1, 0)]);
+        let offered = |rows: Vec<Row>| match rows.last() {
+            Some(Row::Actions(actions)) => Some(actions.clone()),
+            _ => None,
+        };
+        let last = offered(rows).unwrap();
+        assert!(last.changed && last.open_pull_request && last.reply.is_none());
+        // With no repository there is nothing to review, commit or undo.
+        assert_eq!(offered(model.rows(0, None, &Actions::NONE)), None);
+        let mut undone = entries;
+        undone.push(WireEntry::Git(WireGitRun {
+            started_at_ms: 0,
+            action: WireGitAction::UndoTurn { turn: 1 },
+            steps: vec![WireGitStep::TurnUndone { files: 2 }],
+            outcome: WireGitRunState::Succeeded,
+        }));
+        let model = shown(vec![turn(completed(), undone)], None);
+        let rows = model.rows(0, None, &actions);
+        // The undo came after the turn, so it is said after what it changed.
+        assert!(matches!(
+            &rows[rows.len() - 2..],
+            [Row::Summary(_), Row::Tool(row)] if row.verb == "Undone"
+        ));
+    }
+
+    /// Board 12: a call that waits for an answer is its card, where it was
+    /// asked, and no running row beside it.
+    #[test]
+    fn a_call_that_waits_for_an_answer_is_its_card_in_the_conversation() {
+        let waiting = WireEntry::Approval {
+            asked_by: None,
+            request_id: "r1".into(),
+            tool: "Bash".into(),
+            subject: "cargo test".into(),
+            tool_call: Some("t".into()),
+            request: WireRequestKind::Tool,
+            outcome: None,
+        };
+        let model = shown(
+            vec![turn(
+                header(1, Some("x"), None),
+                vec![tool("t", WireToolKind::Command, None), waiting],
+            )],
+            None,
+        );
+        let card = ApprovalCard {
+            request_id: "r1".into(),
+            tool: "Bash".into(),
+            subject: "cargo test".into(),
+            detail: None,
+            always: None,
+            answering: false,
+            keys: true,
+            asker: None,
+        };
+        let rows = model.rows(
+            0,
+            None,
+            &Actions {
+                approvals: std::slice::from_ref(&card),
+                ..Actions::NONE
+            },
+        );
+        assert_eq!(rows[2..], [Row::Approval(card)]);
+        // Answered, but the thread's row is not here yet: a plain row.
+        let rows = model.rows(0, None, &Actions::NONE);
+        assert!(matches!(&rows[2..], [Row::Tool(_)]));
+    }
+
+    /// Boards 8 and 14: a call says what came of it, how long it has run,
+    /// or that its turn ended first.
+    #[test]
+    fn a_calls_row_says_what_came_of_it() {
+        let meta = |running: bool, change: fn(&mut WireToolCall)| {
+            let mut entry = tool("t", WireToolKind::Command, None);
+            if let WireEntry::Tool(call) = &mut entry {
+                change(call);
+            }
+            let ended = (!running).then_some(WireTurnOutcome::Interrupted { by_user: false });
+            let model = shown(vec![turn(header(1, Some("x"), ended), vec![entry])], None);
+            match model.rows(34_000, None, &Actions::NONE).remove(2) {
+                Row::Tool(row) => row.meta,
+                other => panic!("no tool row: {other:?}"),
+            }
+        };
+        let said = |text: &str, tone| Some((text.to_owned(), tone));
+        assert_eq!(
+            meta(true, |call| call.started_at_ms = Some(14_000)),
+            said("20s", Some(Tone::Accent))
+        );
+        assert_eq!(meta(false, |_| {}), said("no result", None));
+        assert_eq!(
+            meta(true, |call| {
+                call.status = Some(WireToolStatus::Succeeded);
+                call.detail = Some("64 lines".into());
+            }),
+            said("64 lines", None)
+        );
+        assert_eq!(
+            meta(true, |call| {
+                call.status = Some(WireToolStatus::Failed);
+                call.detail = Some("exit code 1".into());
+            }),
+            said("exit code 1", Some(Tone::Error))
         );
     }
 
@@ -1605,7 +2264,7 @@ mod tests {
                 &Actions::NONE
             )[1],
             Row::AgentHeader {
-                meta: "Needs approval".into(),
+                meta: "Needs approval · 24s".into(),
                 tone: Some(Tone::Warning),
                 working: false,
                 model: None,
@@ -1721,6 +2380,7 @@ mod tests {
         assert_eq!(
             rows[0],
             Row::User {
+                chips: Vec::new(),
                 text: "four".into()
             }
         );
@@ -1742,7 +2402,7 @@ mod tests {
         assert_eq!(
             ended(WireTurnOutcome::Interrupted { by_user: true }),
             Row::Marker {
-                text: "Stopped by you".into()
+                text: "Stopped by you · 00:01".into()
             }
         );
         assert!(matches!(
@@ -1755,6 +2415,7 @@ mod tests {
                 details: vec!["socket hang up".into()],
             }),
             Row::Notice {
+                copy: Some("claude exited during the turn\nsocket hang up".into()),
                 tone: Some(Tone::Error),
                 title: "Claude stopped with an error".into(),
                 detail: "claude exited during the turn".into(),
@@ -1804,7 +2465,10 @@ mod tests {
         };
         let none = retry_of(model.rows(0, None, &Actions::NONE));
         assert_eq!(none[0].1, None);
-        assert_eq!(none[1].0, "Claude didn’t finish. Send a message to go on.");
+        assert_eq!(
+            none[1].0,
+            "Claude didn’t finish. Changes made before are kept. Send a message to go on."
+        );
         let offered = retry_of(model.rows(
             0,
             None,
@@ -1825,7 +2489,7 @@ mod tests {
                     })
                 ),
                 (
-                    "Claude didn’t finish. Retry sends your message again, or send a new one."
+                    "Claude didn’t finish. Changes made before are kept. Retry sends your message again, or send a new one."
                         .to_owned(),
                     Some(RetryButton {
                         turn: 2,
@@ -1853,7 +2517,7 @@ mod tests {
                 &notice,
                 Row::Notice { title, detail, menu: Some(NoticeMenu::AutoResume), .. }
                     if title == "Waiting for your usage limit to reset"
-                        && detail == "Resets in 2h 0m. Claude goes on by itself then."
+                        && detail == "Resets at 02:00, in 2h 0m. Claude goes on by itself then."
             ),
             "{notice:?}"
         );

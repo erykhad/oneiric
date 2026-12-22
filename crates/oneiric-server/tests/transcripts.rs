@@ -47,6 +47,7 @@ async fn send(client: &mut Client<()>, command: WireCommand) -> Reply {
 
 async fn create_thread(client: &mut Client<()>) -> ThreadId {
     let command = WireCommand::CreateThread {
+        setup: Default::default(),
         issue: None,
         model: None,
         title: "t".into(),
@@ -61,6 +62,7 @@ async fn create_thread(client: &mut Client<()>) -> ThreadId {
 /// Send `text` to thread `id` and wait for its turn to run and end.
 async fn run_turn(client: &mut Client<()>, id: ThreadId, text: &str) {
     let command = WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id: id,
         text: text.into(),
     };
@@ -123,7 +125,7 @@ async fn a_turns_reply_tool_calls_and_subagent_are_kept_in_the_log() {
     )));
     assert!(main.iter().any(|i| matches!(
         &i.kind,
-        ItemKind::ToolResult { status: ToolStatus::Succeeded, id, .. } if *id == call.id
+        ItemKind::ToolResult(result) if result.status == ToolStatus::Succeeded && result.id == call.id
     )));
     assert_eq!(
         main.last().map(|i| &i.kind),
@@ -197,6 +199,7 @@ async fn a_running_turn_streams_then_changes_in_place() {
     assert!(turns.is_empty());
 
     let command = WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id: id,
         text: "hi".into(),
     };
@@ -260,7 +263,7 @@ async fn until_asked(client: &mut Client<()>, id: ThreadId) -> WireThread {
                 && thread.thread_id == id
                 && thread.status == WireThreadStatus::NeedsApproval
             {
-                return thread;
+                return *thread;
             }
         }
     };
@@ -276,6 +279,7 @@ async fn a_denied_approval_shows_as_answered_and_its_tool_as_denied() {
     let mut client = connect(&daemon).await;
     let id = create_thread(&mut client).await;
     let command = WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id: id,
         text: "Use the Edit tool".into(),
     };
@@ -410,7 +414,7 @@ async fn a_subagent_is_listed_with_how_it_went_and_opens_to_its_own_conversation
     assert_eq!(task.kind, WireTaskKind::Subagent);
     assert_eq!(task.description, "Count project files");
     assert_eq!(task.agent_type.as_deref(), Some("general-purpose"));
-    assert_eq!(task.model.as_deref(), Some("claude-haiku-5-5"));
+    assert_eq!(task.model.as_deref(), Some("Haiku 5.5"));
     assert_eq!(task.status, Some(WireTaskStatus::Completed));
     assert_eq!(
         (task.tool_uses, task.tokens, task.duration_ms),
@@ -487,6 +491,7 @@ async fn a_workflow_is_listed_with_its_name_and_how_it_went() {
     let command = WireCommand::SendMessage {
         thread_id: id,
         text: "run a workflow of two agents".into(),
+        attachments: Vec::new(),
     };
     client.send_command(command, ()).await.unwrap();
     // It asks to start, then one of its agents asks to write.
@@ -560,6 +565,7 @@ async fn a_task_a_client_stops_ends_alone() {
         let command = WireCommand::SendMessage {
             thread_id: id,
             text: "start it".into(),
+            attachments: Vec::new(),
         };
         client.send_command(command, ()).await.unwrap();
         let mut task_after = async |ended: bool| {
@@ -611,6 +617,7 @@ async fn a_running_subagent_is_followed_as_it_goes() {
     assert!(tasks.is_empty());
 
     let command = WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id: id,
         text: "count in the background".into(),
     };

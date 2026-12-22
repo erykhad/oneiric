@@ -121,6 +121,91 @@ expression: json_schema()
           }
         ]
       },
+      "WireAttachment": {
+        "description": "Something the user attached to a message.",
+        "oneOf": [
+          {
+            "description": "A file or folder on the daemon's machine: an absolute path, or one\nrelative to the thread's working folder. The agent gets its\ncontents (a folder's: what is in it).",
+            "properties": {
+              "kind": {
+                "const": "file",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "path"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An image on the daemon's machine (an absolute path: a picked\nfile's, or an `image_saved`'s), which the agent sees.",
+            "properties": {
+              "kind": {
+                "const": "image",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "path"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Issue `number` of the project's GitHub repository, read through\n`gh` when the message is sent.",
+            "properties": {
+              "kind": {
+                "const": "issue",
+                "type": "string"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "number",
+              "title"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Pull request `number` of the project's GitHub repository, read as\nan issue is.",
+            "properties": {
+              "kind": {
+                "const": "pull_request",
+                "type": "string"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "number",
+              "title"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WireChangesSource": {
         "description": "Whose changes the Changes tab lists (ADR 0018), as Zed's mode menu\nchooses them, with commits and turns besides.",
         "oneOf": [
@@ -240,6 +325,13 @@ expression: json_schema()
           {
             "description": "Start a thread in the project `project_id`, or in none when absent.\nWith an `issue` of the project's GitHub repository (read through\n`gh`), the issue goes before the first message the user sends (the\nrow's `seed` until then); one sent before it is read waits in the\nqueue. An `issue` with no project is rejected.",
             "properties": {
+              "effort": {
+                "description": "How hard its model thinks, as `set_thread_effort`'s.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "issue": {
                 "anyOf": [
                   {
@@ -250,12 +342,34 @@ expression: json_schema()
                   }
                 ]
               },
+              "message": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WireUserMessage"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its first message, sent as soon as it can run. With it `title` may\nbe empty: the daemon names the thread after the message."
+              },
               "model": {
                 "description": "The model its agent runs, as `set_thread_model`'s.",
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "permission_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WirePermissionMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The permission mode it keeps, as `set_permission_mode`'s; left out,\nit follows the user's setting."
               },
               "project_id": {
                 "anyOf": [
@@ -284,12 +398,41 @@ expression: json_schema()
           {
             "description": "Start a thread in the project `project_id` that works in a git\nworktree of its own, outside the project's folder, starting from\n`start` (left out: the folder's current commit, on a new branch).\nThe thread's row shows the worktree being made, then ready or\nfailed; messages sent before it is ready wait in the queue.",
             "properties": {
+              "effort": {
+                "description": "How hard its model thinks, as `set_thread_effort`'s.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "message": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WireUserMessage"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Its first message, sent as soon as it can run. With it `title` may\nbe empty: the daemon names the thread after the message."
+              },
               "model": {
                 "description": "The model its agent runs, as `set_thread_model`'s.",
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "permission_mode": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WirePermissionMode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The permission mode it keeps, as `set_permission_mode`'s; left out,\nit follows the user's setting."
               },
               "project_id": {
                 "$ref": "#/$defs/ProjectId"
@@ -511,8 +654,14 @@ expression: json_schema()
             "type": "object"
           },
           {
-            "description": "Send `text` to the thread's agent, starting a turn: its row's\n`status` goes to `running` and back to `idle` when the turn ends.\nWhile a turn runs it is queued instead (the row's `queue`), and\nsent when the turn completes. Sent as typed; one with nothing but\nwhitespace is rejected. Either way a paused queue resumes.",
+            "description": "Send `text` to the thread's agent, starting a turn: its row's\n`status` goes to `running` and back to `idle` when the turn ends.\nWhile a turn runs it is queued instead (the row's `queue`), and\nsent when the turn completes. Sent as typed; one with nothing but\nwhitespace and nothing attached is rejected. Either way a paused\nqueue resumes.",
             "properties": {
+              "attachments": {
+                "items": {
+                  "$ref": "#/$defs/WireAttachment"
+                },
+                "type": "array"
+              },
               "text": {
                 "type": "string"
               },
@@ -752,6 +901,50 @@ expression: json_schema()
               "thread_id"
             ],
             "type": "object"
+          },
+          {
+            "description": "Choose how hard the thread's model thinks, by a level its provider's\nstatus lists for the model (`efforts`), or `null` for as hard as the\nagent has it by itself. It takes effect with the thread's next turn.",
+            "properties": {
+              "effort": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "set_thread_effort",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Choose the permission mode the thread keeps as its own. It applies\nat once, to a turn running now too, except bypassing permissions,\nwhich its agent takes only from its next turn on.",
+            "properties": {
+              "mode": {
+                "$ref": "#/$defs/WirePermissionMode"
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              },
+              "type": {
+                "const": "set_permission_mode",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "thread_id",
+              "mode"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -820,6 +1013,29 @@ expression: json_schema()
             "const": "uncommit",
             "description": "Undo the last commit, keeping its changes.",
             "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Put the files turn `turn` changed back as they were when it began.\nIt fails, touching nothing, when one was changed again since.",
+            "properties": {
+              "undo_turn": {
+                "properties": {
+                  "turn": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "turn"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "undo_turn"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -912,7 +1128,7 @@ expression: json_schema()
         "type": "string"
       },
       "WirePermissionMode": {
-        "description": "A permission mode a thread is switched to from oneiric: the one an\naccepted plan leaves plan mode in, or accepting edits from \"always\nallow\".",
+        "description": "A permission mode a thread keeps as its own: the one the user picked,\nthe one an accepted plan leaves plan mode in (`default` or\n`accept_edits`), or accepting edits from \"always allow\".",
         "oneOf": [
           {
             "const": "default",
@@ -923,6 +1139,78 @@ expression: json_schema()
             "const": "accept_edits",
             "description": "File edits go ahead without asking.",
             "type": "string"
+          },
+          {
+            "const": "plan",
+            "description": "The agent reads and plans, and changes nothing until its plan is\naccepted.",
+            "type": "string"
+          },
+          {
+            "const": "auto",
+            "description": "The agent decides which calls to ask about.",
+            "type": "string"
+          },
+          {
+            "const": "dont_ask",
+            "description": "What the agent's own settings do not allow is denied without\nasking.",
+            "type": "string"
+          },
+          {
+            "const": "bypass_permissions",
+            "description": "Every call goes ahead without asking.",
+            "type": "string"
+          }
+        ]
+      },
+      "WirePlace": {
+        "description": "Whose folder a composer's question is about.",
+        "oneOf": [
+          {
+            "description": "A thread's working folder.",
+            "properties": {
+              "in": {
+                "const": "thread",
+                "type": "string"
+              },
+              "thread_id": {
+                "$ref": "#/$defs/ThreadId"
+              }
+            },
+            "required": [
+              "in",
+              "thread_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A project's folder, for a thread not made yet.",
+            "properties": {
+              "in": {
+                "const": "project",
+                "type": "string"
+              },
+              "project_id": {
+                "$ref": "#/$defs/ProjectId"
+              }
+            },
+            "required": [
+              "in",
+              "project_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The home folder, for a thread to be in no project.",
+            "properties": {
+              "in": {
+                "const": "home",
+                "type": "string"
+              }
+            },
+            "required": [
+              "in"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -1394,6 +1682,22 @@ expression: json_schema()
           "issue"
         ],
         "type": "string"
+      },
+      "WireUserMessage": {
+        "description": "A message of the user's. It has words or attachments, or both.",
+        "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/$defs/WireAttachment"
+            },
+            "type": "array"
+          },
+          "text": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "type": "object"
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1911,6 +2215,83 @@ expression: json_schema()
           "request_id",
           "project_id",
           "kind"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Find files and folders in `place`'s folder to attach or mention\n(ADR 0025): those git keeps, or all but hidden ones where there is\nno repository, whose path matches `query` (each of its words, in\nany case), best first, at most 50. The reply is `files`, `rejected`\n(no such thread or project) or `failed`.",
+        "properties": {
+          "place": {
+            "$ref": "#/$defs/WirePlace"
+          },
+          "query": {
+            "default": "",
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "find_files",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "place"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "List the commands and skills a message in `place` can start with,\nas its agent offers them there. It may take seconds: the agent is\nasked, unless it was a moment ago. The reply is `slash_commands`,\n`rejected` (no such thread or project) or `failed` (the agent could\nnot say).",
+        "properties": {
+          "place": {
+            "$ref": "#/$defs/WirePlace"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "list_slash_commands",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "place"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Keep an image the user pasted, so it can be attached: `data` is its\nbytes in base64, at most 10 MB of them, of `media_type`\n(`image/png`, `image/jpeg`, `image/gif` or `image/webp`). The reply\nis `image_saved`, `rejected` (not such an image, or too large) or\n`failed`.",
+        "properties": {
+          "data": {
+            "type": "string"
+          },
+          "media_type": {
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "save_image",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "media_type",
+          "data"
         ],
         "type": "object"
       }
@@ -2656,6 +3037,91 @@ expression: json_schema()
         ],
         "type": "object"
       },
+      "WireAttachment": {
+        "description": "Something the user attached to a message.",
+        "oneOf": [
+          {
+            "description": "A file or folder on the daemon's machine: an absolute path, or one\nrelative to the thread's working folder. The agent gets its\ncontents (a folder's: what is in it).",
+            "properties": {
+              "kind": {
+                "const": "file",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "path"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An image on the daemon's machine (an absolute path: a picked\nfile's, or an `image_saved`'s), which the agent sees.",
+            "properties": {
+              "kind": {
+                "const": "image",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "path"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Issue `number` of the project's GitHub repository, read through\n`gh` when the message is sent.",
+            "properties": {
+              "kind": {
+                "const": "issue",
+                "type": "string"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "number",
+              "title"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Pull request `number` of the project's GitHub repository, read as\nan issue is.",
+            "properties": {
+              "kind": {
+                "const": "pull_request",
+                "type": "string"
+              },
+              "number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "number",
+              "title"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WireBranchCommits": {
         "description": "The commits a thread's `HEAD` reaches, newest first, at most 500 in\nall (ADR 0019).",
         "properties": {
@@ -2924,6 +3390,24 @@ expression: json_schema()
         ],
         "type": "string"
       },
+      "WireCommandOrigin": {
+        "description": "Where a [`WireSlashCommand`] comes from.",
+        "oneOf": [
+          {
+            "enum": [
+              "project",
+              "user",
+              "built_in"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "synced",
+            "description": "Synced from the user's account with the agent's maker.",
+            "type": "string"
+          }
+        ]
+      },
       "WireCommit": {
         "description": "A commit, as the Changes panel names it.",
         "properties": {
@@ -2993,6 +3477,27 @@ expression: json_schema()
             "type": "object"
           }
         ]
+      },
+      "WireContextUse": {
+        "description": "How much of a model's context a conversation takes.",
+        "properties": {
+          "tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window": {
+            "description": "How many tokens the context holds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tokens",
+          "window"
+        ],
+        "type": "object"
       },
       "WireDetailOption": {
         "properties": {
@@ -3067,6 +3572,35 @@ expression: json_schema()
         },
         "required": [
           "context",
+          "lines"
+        ],
+        "type": "object"
+      },
+      "WireDiffHunk2": {
+        "description": "Lines of a file a change touched.",
+        "properties": {
+          "lines": {
+            "description": "Its lines, each starting with ` ` (kept), `-` (removed) or `+`\n(added).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "new_start": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "old_start": {
+            "description": "The number of its first line before the change, and after it.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "old_start",
+          "new_start",
           "lines"
         ],
         "type": "object"
@@ -3352,6 +3886,13 @@ expression: json_schema()
             "description": "The text it puts there, shortened.",
             "type": "string"
           },
+          "hunks": {
+            "description": "Where in the file it went, once known: its lines with a few around\nthem, to show in place of `removed` and `added`. Left out for a new\nfile, and for a change too long to send so.",
+            "items": {
+              "$ref": "#/$defs/WireDiffHunk2"
+            },
+            "type": "array"
+          },
           "lines_added": {
             "format": "uint32",
             "minimum": 0,
@@ -3423,6 +3964,23 @@ expression: json_schema()
             "type": "string"
           }
         ]
+      },
+      "WireFoundFile": {
+        "description": "A file or folder a `find_files` found.",
+        "properties": {
+          "folder": {
+            "description": "Left out when false.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "Relative to the folder searched, with `/` separators.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
       },
       "WireGhCli": {
         "description": "The user's `gh`, as last checked.",
@@ -3571,6 +4129,29 @@ expression: json_schema()
             "const": "uncommit",
             "description": "Undo the last commit, keeping its changes.",
             "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Put the files turn `turn` changed back as they were when it began.\nIt fails, touching nothing, when one was changed again since.",
+            "properties": {
+              "undo_turn": {
+                "properties": {
+                  "turn": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "turn"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "undo_turn"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -3886,6 +4467,25 @@ expression: json_schema()
               "step",
               "sha",
               "subject"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "`files` files were put back as they were before the turn.",
+            "properties": {
+              "files": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "step": {
+                "const": "turn_undone",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "files"
             ],
             "type": "object"
           }
@@ -4319,6 +4919,13 @@ expression: json_schema()
               "null"
             ]
           },
+          "efforts": {
+            "description": "How hard it can be told to think, least first (`low` to `max`), as\n`set_thread_effort` takes it; left out when it takes no level.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "label": {
             "description": "What the program calls it, for people (`Opus`).",
             "type": "string"
@@ -4350,7 +4957,7 @@ expression: json_schema()
         ]
       },
       "WirePermissionMode": {
-        "description": "A permission mode a thread is switched to from oneiric: the one an\naccepted plan leaves plan mode in, or accepting edits from \"always\nallow\".",
+        "description": "A permission mode a thread keeps as its own: the one the user picked,\nthe one an accepted plan leaves plan mode in (`default` or\n`accept_edits`), or accepting edits from \"always allow\".",
         "oneOf": [
           {
             "const": "default",
@@ -4360,6 +4967,26 @@ expression: json_schema()
           {
             "const": "accept_edits",
             "description": "File edits go ahead without asking.",
+            "type": "string"
+          },
+          {
+            "const": "plan",
+            "description": "The agent reads and plans, and changes nothing until its plan is\naccepted.",
+            "type": "string"
+          },
+          {
+            "const": "auto",
+            "description": "The agent decides which calls to ask about.",
+            "type": "string"
+          },
+          {
+            "const": "dont_ask",
+            "description": "What the agent's own settings do not allow is denied without\nasking.",
+            "type": "string"
+          },
+          {
+            "const": "bypass_permissions",
+            "description": "Every call goes ahead without asking.",
             "type": "string"
           }
         ]
@@ -5169,6 +5796,13 @@ expression: json_schema()
       "WireQueuedMessage": {
         "description": "A message waiting in a thread's queue.",
         "properties": {
+          "attachments": {
+            "description": "What the user attached to it.",
+            "items": {
+              "$ref": "#/$defs/WireAttachment"
+            },
+            "type": "array"
+          },
           "message_id": {
             "description": "Its number in the thread's queue, never used again in it.",
             "format": "uint64",
@@ -5596,6 +6230,33 @@ expression: json_schema()
           }
         ]
       },
+      "WireSlashCommand": {
+        "description": "A command or skill a message can start with: `/name`, then what it\ntakes.",
+        "properties": {
+          "argument_hint": {
+            "description": "What it takes, as the agent words it (`<words>`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "origin": {
+            "$ref": "#/$defs/WireCommandOrigin"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "origin"
+        ],
+        "type": "object"
+      },
       "WireSourceChanges": {
         "description": "The files of a source other than the working tree.",
         "oneOf": [
@@ -5834,7 +6495,7 @@ expression: json_schema()
             "$ref": "#/$defs/WireTaskKind"
           },
           "model": {
-            "description": "The model its subagent runs, as the agent names it\n(`claude-haiku-5-5`), once known.",
+            "description": "The model its subagent runs, in the words to show (`Haiku 5.5`),\nonce known.",
             "type": [
               "string",
               "null"
@@ -5958,6 +6619,26 @@ expression: json_schema()
         ],
         "type": "string"
       },
+      "WireTestRun": {
+        "description": "How many tests a command ran.",
+        "properties": {
+          "failed": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "passed": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "passed",
+          "failed"
+        ],
+        "type": "object"
+      },
       "WireThread": {
         "description": "A thread as clients show it.",
         "properties": {
@@ -5985,10 +6666,28 @@ expression: json_schema()
               "null"
             ]
           },
+          "context": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireContextUse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How much of its model's context its conversation took at the end\nof its last turn that said. Left out until one has."
+          },
           "created_at_ms": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "effort": {
+            "description": "How hard its model thinks: the thread's own choice. Left out while\nit thinks as hard as the agent has it by itself.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "git": {
             "anyOf": [
@@ -6017,7 +6716,7 @@ expression: json_schema()
                 "type": "null"
               }
             ],
-            "description": "The permission mode the thread keeps as its own, which each start\nof its agent sets: an accepted plan's, or accepting edits from\n\"always allow\". Left out while it starts in the user's setting's\n(`providers.claude.permissionMode`)."
+            "description": "The permission mode the thread keeps as its own, which each start\nof its agent sets: the one the user picked, an accepted plan's, or\naccepting edits from \"always allow\". Left out while it starts in the user's setting's\n(`providers.claude.permissionMode`)."
           },
           "project_id": {
             "anyOf": [
@@ -6254,6 +6953,13 @@ expression: json_schema()
             ],
             "description": "For a change to a file: what it replaces and with what."
           },
+          "detail": {
+            "description": "What came of it in a few words (`64 lines`, `6 passed`, `exit code\n1`), if the daemon can say.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "description": "The agent's id for the call.",
             "type": "string"
@@ -6262,6 +6968,15 @@ expression: json_schema()
             "description": "What it printed or returned, shortened by the daemon.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "started_at_ms": {
+            "description": "When it was made; left out for one from before calls were timed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -6279,6 +6994,17 @@ expression: json_schema()
           "target": {
             "description": "What it acts on, in one line: a file, a command, a pattern.",
             "type": "string"
+          },
+          "tests": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireTestRun"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The tests it ran, for a command whose output sums them up."
           },
           "tool": {
             "description": "The tool, as the agent names it (`Bash`, `Edit`).",
@@ -6348,6 +7074,13 @@ expression: json_schema()
       "WireTurn": {
         "description": "One turn of a thread: the user's message, what the agent showed, and\nhow it ended.",
         "properties": {
+          "attachments": {
+            "description": "What the user attached to the message; left out with nothing.",
+            "items": {
+              "$ref": "#/$defs/WireAttachment"
+            },
+            "type": "array"
+          },
           "ending": {
             "anyOf": [
               {
@@ -6399,6 +7132,13 @@ expression: json_schema()
             "minimum": 0,
             "type": "integer"
           },
+          "model": {
+            "description": "The model that answered, in the words to show (`Opus 5.5`), if the\nagent said.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "outcome": {
             "$ref": "#/$defs/WireTurnOutcome"
           },
@@ -6423,6 +7163,13 @@ expression: json_schema()
       "WireTurnHeader": {
         "description": "A turn's own fields.",
         "properties": {
+          "attachments": {
+            "description": "What the user attached to the message; left out with nothing.",
+            "items": {
+              "$ref": "#/$defs/WireAttachment"
+            },
+            "type": "array"
+          },
           "ending": {
             "anyOf": [
               {
@@ -7781,6 +8528,81 @@ expression: json_schema()
           "type",
           "request_id",
           "points"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "What a `find_files` found.",
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/$defs/WireFoundFile"
+            },
+            "type": "array"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "files",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "files"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "What a `list_slash_commands` asked for: the project's own first,\nthen the user's, then the agent's.",
+        "properties": {
+          "commands": {
+            "items": {
+              "$ref": "#/$defs/WireSlashCommand"
+            },
+            "type": "array"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "slash_commands",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "commands"
+        ],
+        "type": "object"
+      },
+      {
+        "description": "Where a `save_image`'s image is, to attach it (`image`).",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "image_saved",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "request_id",
+          "path"
         ],
         "type": "object"
       },

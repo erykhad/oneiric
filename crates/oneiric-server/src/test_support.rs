@@ -30,12 +30,13 @@ pub use oneiric_provider_claude::testing::{
     Drafted, FakeClaude, NOT_LOGGED_IN_OUTPUT, Recorded, draft_output,
 };
 use oneiric_provider_claude::{
-    ChangesToDescribe, CommitDrafter, DraftError, Drafting, MonitorOptions, StatusFeed,
-    StatusOptions, StatusSource, UsageFeed, UsageSource,
+    ChangesToDescribe, CommandLister, CommandsError, CommitDrafter, DraftError, Drafting, Listing,
+    MonitorOptions, StatusFeed, StatusOptions, StatusSource, UsageFeed, UsageSource,
 };
 pub use oneiric_provider_claude::{
-    ClaudeConfig, ClaudeStatus, FindError, FoundBy, ModelInfo, PermissionMode, PlanUsage,
-    PlanWindow, Program, SignIn, Version, VersionError, VersionStatus, WindowStatus,
+    ClaudeConfig, ClaudeStatus, CommandOrigin, FindError, FoundBy, ModelInfo, PermissionMode,
+    PlanUsage, PlanWindow, Program, SignIn, SlashCommand, Version, VersionError, VersionStatus,
+    WindowStatus,
 };
 use oneiric_settings::Watched;
 use oneiric_store::Store;
@@ -146,8 +147,8 @@ impl StatusSource for FakeStatus {
     }
 }
 
-/// Drafts no commit message: there is no `claude`, as on a machine
-/// without it.
+/// Drafts no commit message and lists no commands: there is no `claude`,
+/// as on a machine without it.
 struct NoClaude;
 
 impl CommitDrafter for NoClaude {
@@ -172,6 +173,12 @@ impl Executor for Noting {
             .unwrap_or_else(PoisonError::into_inner)
             .push(effect.clone());
         self.executor.run(effect, ctx)
+    }
+}
+
+impl CommandLister for NoClaude {
+    fn list(&self, _: std::path::PathBuf) -> Listing {
+        Box::pin(async { Err(CommandsError::NotFound(FindError::NotInstalled)) })
     }
 }
 
@@ -201,6 +208,9 @@ pub struct TestDaemon {
     providers: StatusFeed,
     /// What drafts commit messages; kept across restarts.
     drafter: Arc<dyn CommitDrafter>,
+    commands: Arc<dyn CommandLister>,
+    /// Where the images clients paste are kept.
+    images: tempfile::TempDir,
     /// The settings for Claude its executor follows, once it has one.
     claude_config: Option<oneiric_provider_claude::ConfigFeed>,
     /// What reads GitHub; kept across restarts.
@@ -303,6 +313,8 @@ impl TestDaemon {
             usage,
             providers,
             drafter: Arc::new(NoClaude),
+            commands: Arc::new(NoClaude),
+            images: tempfile::tempdir().expect("temporary directory"),
             claude_config: None,
             github: github_services(FakeGh::not_installed()),
             effects: Effects::default(),
@@ -329,6 +341,8 @@ impl TestDaemon {
             usage: self.usage.clone(),
             providers: self.providers.clone(),
             drafter: self.drafter.clone(),
+            commands: self.commands.clone(),
+            images: self.images.path().to_owned(),
         }
     }
 
@@ -358,6 +372,7 @@ impl TestDaemon {
         let config = crate::DaemonSettings::of(&daemon.settings).claude_config();
         daemon.claude_config = Some(config.clone());
         daemon.drafter = Arc::new(claude.clone());
+        daemon.commands = Arc::new(claude.clone());
         daemon.executor = Some(crate::ClaudeExecutor::with_config(claude, config));
         // Started again on the same log with the executor in place.
         daemon.restart().await;

@@ -118,6 +118,15 @@
   thread never works on it.
 - **Seed (thread's)**: what goes before the first message the user sends
   a thread: the issue it started from, read through `gh` (ADR 0022).
+- **Attachment**: what goes with a message besides its words: a file or
+  folder, an image, or an issue or pull request of the project's repository
+  (ADR 0025). Recorded as the user sent it, and read when the message goes
+  to the provider.
+- **Mention**: a file named in a message's words (`@src/limit.rs`), which
+  the agent reads itself.
+- **Effort (thread's)**: how hard a thread's model thinks, one of the levels
+  the model lists; a thread with none of its own runs the provider's
+  default.
 - **Model (thread's)**: the model a thread's provider runs, picked in its
   composer by the name the provider lists it under; a thread with none of
   its own follows the user's setting. It changes with the next turn.
@@ -199,7 +208,7 @@
   provider offers it. The thread's row lists
   each with the tool, what it acts on (its subject: a command, a file)
   and what the provider says it does; the desktop shows each as a card
-  over the composer. A request's kind says which answer it takes
+  in the conversation, where the call was made. A request's kind says which answer it takes
   (`RequestKind`): allow or deny, answers, or a plan's approval.
 - **Asker**: the subagent an approval comes from, or a workflow's agent
   (`Asker`), named when the provider said who it is; one it did not say is
@@ -227,9 +236,9 @@
   (`providers.claude.permissionMode`), supervised by default (edits and
   commands that are not read-only ask); each provider declares the modes
   it has. **Thread's own mode**: the mode a thread keeps once the user
-  approves a plan in a mode or always allows edits; every later start of
-  its provider sets it instead of the setting's, and its composer shows
-  it.
+  picks one in its composer, approves a plan in a mode or always allows
+  edits; every later start of its provider sets it instead of the
+  setting's.
 - **Tested range**: from the oldest to the newest provider version an adapter
   has golden transcripts for. Below it the provider is refused; above it, it
   runs with a warning.
@@ -307,7 +316,7 @@
 - **Group**: a project's threads in the sidebar, or the threads in no
   project; it collapses as one.
 - **Draft**: a new thread being written in the centre pane for a group,
-  not yet sent; the composer creates it.
+  not yet sent; what is typed in its composer is the first message.
 - **Workspace event**: what the workspace view emits (`WorkspaceEvent`,
   GPUI's `EventEmitter`) instead of talking to the daemon; the root view
   subscribes and forwards `Submit` to its connection thread.

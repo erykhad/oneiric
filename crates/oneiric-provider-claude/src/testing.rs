@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::commands::{CommandLister, Listing, SlashCommand};
 use crate::draft::{self, ChangesToDescribe, CommitDrafter, DraftError, Drafting};
 use crate::replay;
 use crate::run::{Launch, Launcher, Run, RunOptions};
@@ -58,6 +59,8 @@ pub struct FakeClaude {
     launches: Arc<Mutex<Vec<RunOptions>>>,
     draft_output: Arc<Mutex<Option<String>>>,
     drafts: Arc<Mutex<Vec<Drafted>>>,
+    commands: Arc<Vec<SlashCommand>>,
+    written: replay::Written,
 }
 
 /// A draft a [`FakeClaude`] was asked for.
@@ -91,7 +94,21 @@ impl FakeClaude {
             launches: Arc::default(),
             draft_output: Arc::default(),
             drafts: Arc::default(),
+            commands: Arc::default(),
+            written: replay::Written::default(),
         }
+    }
+
+    /// Every line the daemon wrote to its `claude`s so far, as JSON: user
+    /// messages, control requests and answers.
+    pub fn written(&self) -> Vec<serde_json::Value> {
+        self.written.lines()
+    }
+
+    /// The commands and skills it offers in every folder.
+    pub fn offering(mut self, commands: impl IntoIterator<Item = SlashCommand>) -> Self {
+        self.commands = Arc::new(commands.into_iter().collect());
+        self
     }
 
     /// What a draft's `claude` prints from now on (see [`draft_output`]).
@@ -133,6 +150,7 @@ impl Launcher for FakeClaude {
             launches.push(options.clone());
             launches.len() - 1
         };
+        let written = self.written.clone();
         let play = self.plays.get(index).or_else(|| self.plays.last()).cloned();
         Box::pin(async move {
             let play = play.ok_or_else(|| {
@@ -144,9 +162,16 @@ impl Launcher for FakeClaude {
             if play.held_at_kill {
                 steps = replay::held_at_kill(steps);
             }
-            let (transport, _player) = replay::play_leniently(steps);
+            let (transport, _player) = replay::play_into(steps, written);
             Run::begin_with(Session::over(transport), &options).await
         })
+    }
+}
+
+impl CommandLister for FakeClaude {
+    fn list(&self, _cwd: PathBuf) -> Listing {
+        let commands = self.commands.as_ref().clone();
+        Box::pin(async move { Ok(commands) })
     }
 }
 

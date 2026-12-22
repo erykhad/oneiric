@@ -134,6 +134,53 @@ pub async fn issue(gh: &dyn Gh, repo: &Repo, number: u64) -> Result<IssueText, Q
     })
 }
 
+/// A pull request's text, for an agent to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullText {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    /// Its description, as written (Markdown); empty if it has none.
+    pub body: String,
+    /// Its head branch's name, and the branch it is to be merged into.
+    pub branch: String,
+    pub base: String,
+}
+
+/// Pull request `number` of `repo`, open or not, with its description.
+pub async fn pull(gh: &dyn Gh, repo: &Repo, number: u64) -> Result<PullText, QueryError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Found {
+        number: u64,
+        title: String,
+        url: String,
+        #[serde(default)]
+        body: String,
+        head_ref_name: String,
+        base_ref_name: String,
+    }
+    let args = vec![
+        "pr".to_owned(),
+        "view".to_owned(),
+        number.to_string(),
+        "--repo".to_owned(),
+        repo.to_string(),
+        "--json".to_owned(),
+        "number,title,url,body,headRefName,baseRefName".to_owned(),
+    ];
+    let ran = gh.run(args).await?;
+    let found: Found = read(&ran)?;
+    Ok(PullText {
+        number: found.number,
+        title: found.title,
+        url: found.url,
+        body: found.body,
+        branch: found.head_ref_name,
+        base: found.base_ref_name,
+    })
+}
+
 /// `gh <kind> list` for `repo`'s open ones matching `query`, as `fields`.
 fn list_args(kind: &str, repo: &Repo, query: &str, limit: usize, fields: &str) -> Vec<String> {
     let mut args = vec![

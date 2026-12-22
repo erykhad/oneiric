@@ -154,6 +154,20 @@ and one already running on another model (the thread's own or the setting
 changed) is switched with `set_model` before the turn's message. If `claude` refuses, the turn fails rather than run on another
 model.
 
+A message is words and attachments
+(`docs/adr/0025-composer-and-conversation.md`): files, images, issues and
+pull requests, recorded as the user sent them (`UserMessage`) and turned
+into what `claude` takes as the turn starts (`oneiric_server::attachments`:
+a mention, an image block, the text `gh` reads). A thread can be made with
+its first message, its permission mode and its effort (`WireThreadSetup`);
+with no title it is named after the message. What a composer offers comes
+from queries answered to the client that asked (`oneiric_server::composer`):
+`find_files`, `list_slash_commands` and `save_image`, which keeps a pasted
+image in the state folder. `set_permission_mode` and `set_thread_effort`
+change a thread's own choices; a mode reaches a running `claude` at once
+(`Effect::ApplyPermissionMode`), except `bypassPermissions`, for which the
+next turn restarts it in the same session.
+
 A thread's git status is observed, not logged
 (`docs/adr/0015-git-status.md`): a connection that follows a thread
 (`watch_transcript`) gets the status of its working folder
@@ -600,12 +614,12 @@ and cancels the task, which drops the connection's ends and stops the
 connection thread. `oneiric::run` builds the window as gpui-component's
 `Root` around an `AppView`; `oneiric-dev` and the tests use the same
 constructor. The UI
-does not validate titles: it sends what was typed and shows the daemon's
-`rejected` reason in the status banner. Rows appear only when the daemon's
+does not validate what was typed: it sends it as the thread's first message
+and shows the daemon's `rejected` reason in the status banner. Rows appear only when the daemon's
 event arrives, never optimistically. The composer is cleared once the
 command is emitted, and the user's text is never lost: every
-submission gets exactly one outcome, and unless it is `accepted` the title
-goes back into the composer (if the user has not typed since). Once it is
+submission gets exactly one outcome, and unless it is `accepted` the text
+and attachments go back into the composer (if the user has not typed since). Once it is
 accepted, the new thread takes its draft's place as the selection, with
 focus, when its row arrives (unless the user left the draft by then), as
 Zed's sidebar turns a draft into its thread.
@@ -616,15 +630,20 @@ Whatever selects a thread, `AppView` (observing the workspace) has the
 connection thread follow its transcript (`watch_transcript`, sent again
 after every reconnect); the pages and changes that come back go to
 `view_model::transcript::TranscriptModel`, which keeps them in order and
-lays them out as rows: the user's message, the agent's header (how long
-the turn took, or "Working · 24s", "Needs approval", "Waiting for limit ·
+lays them out as rows: the user's message with what was attached to it as
+chips, the agent's header (when the turn ran, the model that answered and
+how long it took, or "Working · 24s", "Needs approval", "Waiting for limit ·
 2h 14m" while it runs), its text (Markdown), thoughts ("Thought for 8s";
 one with text opens), tool rows (an icon for how the call went, a verb
 from its kind and state: "Read", "Ran", "Running", "Denied", "Stopped";
-its target; `+N −N` for an edit), a tool's output or an edit's change
-under its row (open for a failed call, otherwise on a click), the reply
-streaming with a caret, and how the turn ended ("Stopped by you" across
-the conversation; a notice for a restart, a usage limit, or a failure with
+its target; `+N −N` for an edit, or what came of it as the daemon says:
+"64 lines", "6 passed", "exit code 1", how long it has run), a tool's
+output or an edit's change under its row (open for a failed call, otherwise
+on a click; a change shows its lines as they are numbered in the file, and
+"Open in Changes"), a card for a call that waits for approval, the reply
+streaming with a caret, and how the turn ended (the files it changed and
+the last tests it ran once it completed, `TurnSummary`; "Stopped by you"
+across the conversation; a notice for a restart, a usage limit, or a failure with
 `claude`'s stderr lines under "Last lines claude wrote to stderr", and Retry on a turn the thread's row lists in
 `retry_turns`, which sends `retry_turn` through
 `WorkspaceModel::submit_retry` and waits while it is on its way), with a
@@ -638,9 +657,13 @@ the user has scrolled away from it (which scrolls back and follows again);
 the earliest row, "Loading earlier messages", asks for the page before
 (`read_transcript`) as it comes near the view, and rows added above keep
 the view where it was. A thread with no turns
-shows Zed's empty panel ("Send a message to start Claude"). An approval
-still waiting keeps its card over the composer; an answered one shows in
-its tool call's row, which says "Always allowed" after its target when
+shows Zed's empty panel ("Send a message to start Claude in acme-web").
+Under the last turn, `TurnActions`: Review changes (the Changes tab on that
+turn), Commit (as the commit box's button), Open pull request (a message
+that asks the agent for one, while the repository has a remote and the
+thread no pull request), Copy and Undo this turn (`undo_turn`, after a
+question, with the files it puts back listed in the Changes tab). An answered
+approval shows in its tool call's row, which says "Always allowed" after its target when
 the user chose that (board 35). A wait for a usage limit's notice ends with
 "Auto-resume ▾" (`TriggerFace::Picker`), whose menu, "After a usage
 limit", offers the thread's auto-resume (ADR 0012): Follow setting (saying
@@ -685,7 +708,8 @@ out by the same rows as the thread's in a second `list`, ending
 "Reported to Claude · 14:22" once it completed. The conversation's row of
 the call that started a task (the task's `tool_call`) says how the task
 stands too (`subagents::CallTasks`): how long it has run, or "2 tool uses ·
-18s", or "background · 4m 03s" for a command. Such a row has no output to
+18s", "background · running 14s" for a subagent its call put in the
+background, or "background · 4m 03s" for a command. Such a row has no output to
 open: a subagent's opens it in the pane instead, showing the pane if it is
 hidden (`WorkspaceModel::open_subagent`), and is highlighted while the
 pane shows that subagent. `AppView` has the connection
@@ -705,7 +729,24 @@ Messages", "· Paused" while it waits), Clear all, and per message Edit
 (as Zed's: it leaves the queue and its text goes into the composer), Send
 now and Remove, or "Sending…" once it is on its way. Enter with nothing
 typed sends the queue's first now, as Zed's empty editor fast-tracks it. The draft's
-composer still creates threads (its text is a title). What a thread is
+composer creates its thread with its text as the first message.
+
+Both composers are one view (`views::composer`) over
+`view_model::composer::ComposerModel`: a field of several lines (Enter
+sends, Shift+Enter starts a line), chips for what is attached to that
+thread or draft, and a toolbar: `+` picks files, `@` and `/` type the
+character that opens a list over the box, the permission mode
+(`view_model::mode_choice`), for a draft in a repository the issue it
+starts from, and at the end the model with its effort
+(`view_model::model_choice`), how full the context is
+(`view_model::context_meter`) and Send. Files dropped on the centre pane or
+pasted are attached; a pasted image once the daemon kept it, and its
+message waits for that. The lists narrow as the user types, the arrow keys
+move through them and Enter or Tab chooses; a command typed out whole is
+sent by the first Enter. The view asks for their rows with
+`WorkspaceEvent::FindFiles`, `FindStartPoints` and `ListCommands`, and the
+model keeps only the latest question's answer. Each thread keeps what was
+typed for it while another is shown. What a thread is
 doing comes with its row (`WireThread::status`): its sidebar row's second
 line says it after the age, in its tone (`RowStatus`): "Running" in the
 accent, or "Waiting for limit · 2h 14m" in the warning tone, counting down
@@ -723,16 +764,18 @@ agent waits for an answer, a card for each tool call it asks to run
 approval", then what the agent says it does, Deny, the button that allows
 it always when the agent offers that ("Always allow `pnpm add`", with
 Claude's rule in code type, or "Allow all edits"; its tooltip says what
-it does and where Claude keeps the rule), and Allow) sits over the
-composer; one a subagent asks for starts with a line that says which
+it does and where Claude keeps the rule), and Allow) stands in the
+conversation where the call was made, or over the composer while that row
+is not in view; one a subagent asks for starts with a line that says which
 (`view_model::asker`, `components::Asker`: "Explore subagent · Audit
 routes/reports", "blue · red-blue workflow", or "A subagent") and opens it
 in the subagents pane if it is one of the thread's tasks;
 `WorkspaceModel::approvals` words them from the row's `approvals` and
 `submit_approval` sends `resolve_approval`. A card's buttons wait while
 its answer is on its way, and the card goes when the row no longer lists
-it; a refusal shows in the notice. The canvas's key hints (Esc, Enter)
-are not drawn: the composer has the focus and takes those keys.
+it; a refusal shows in the notice. The oldest card shows its keys: while
+nothing is typed or attached, Enter allows it and Esc denies it (not a key
+held down from sending).
 Questions and plans have cards in the conversation instead (canvas
 boards 25–31, `view_model::cards`, drawn by `views::cards`). A question
 shows one at a time: its header as a chip, where it is among the others
@@ -759,12 +802,7 @@ stands for its tool call, which gets no row of its own. While the
 selected thread runs a turn, Stop takes the send button's place (a filled button with a small
 square, tooltip "Stop · Ctrl ."), and it or Ctrl+. (Cmd+. on macOS; the
 `StopTurn` action) sends `stop_turn` through `WorkspaceModel::submit_stop`;
-Enter still sends what is typed. A thread that keeps a permission mode of
-its own (the row's `permission_mode`, ADR 0013) shows it at the start of
-the composer's toolbar, as board 35 does: a shield and the mode as the
-settings name it ("Accept edits", "Supervised"), with what it means in
-its tooltip (`WorkspaceModel::mode_chip`); one that follows the setting
-shows nothing there.
+Enter still sends what is typed.
 
 A project or thread is renamed in its sidebar row: Rename in the row's
 context menu (gpui-component's `ContextMenuExt`, so Shift+F10 opens it too),
@@ -1343,9 +1381,8 @@ events and UI that show it, come in a later slice.
 
 Pairing, per-install tokens and scoped auth (the daemon must stay on 127.0.0.1
 until they exist),
-seeing and removing the rules "always allow" had Claude save, choosing a
-thread's permission mode from its composer, purging a deleted thread's
-transcript,
+seeing and removing the rules "always allow" had Claude save, purging a
+deleted thread's transcript and the images pasted in it,
 persisted projections, git beyond a thread's worktree, status, commit,
 push and pull, showing its pull request and the Pull requests panel
 (opening pull requests, staging by line, the working tree's diffs), terminals, and

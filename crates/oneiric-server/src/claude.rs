@@ -33,6 +33,13 @@
 //! goes on. With no process running there is no task to stop, and one
 //! `claude` refuses to stop is logged and stays as it is.
 //!
+//! A thread's own model, effort and permission mode are told to its
+//! `claude` before a turn's message when they are not what it runs with,
+//! and a mode picked while it runs at once ([`Effect::ApplyPermissionMode`]).
+//! `claude` bypasses permissions only when it was started for it, so a turn
+//! in that mode restarts one that was not, in the same session (ADR 0025).
+//! What was attached to a message is read as it is sent ([`attachments`]).
+//!
 //! Auto-resume after a usage limit is Claude's own wait (ADR 0012): a
 //! thread's `claude` starts with `autoContinueAtUsageLimit` as the
 //! thread's choice says, else the user's setting, and is told again
@@ -46,14 +53,16 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use oneiric_core::{
-    AlwaysAllow, ApprovalDecision, ApprovalRequest, Asker, Command, Effect, Event, Question,
-    QuestionOption, RequestKind, ThreadId, Timestamp, TurnOutcome, TurnUsage, WorkingFolder,
+    AlwaysAllow, ApprovalDecision, ApprovalRequest, Asker, Command, ContextUse, Effect, Event,
+    Question, QuestionOption, RequestKind, ThreadId, Timestamp, TurnOutcome, TurnUsage,
+    UserMessage, WorkingFolder,
 };
 use oneiric_engine::{EffectContext, EffectFuture, Executor, NoExecutor};
+use oneiric_github::Gh;
 use oneiric_provider_claude::{
     ApprovalAnswer, AskKind, ClaudeConfig, ConfigFeed, DEFAULT_MODEL, GivenAnswer, Launcher,
     Outcome, PermissionMode, Run, RunEvent, RunOptions, StartError, ToolApproval, TurnEnd,
@@ -63,6 +72,7 @@ use serde_json::Map;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+use crate::attachments::{self, Composed};
 use crate::transcript::{self, LiveStreaming, StreamingFeed};
 
 /// How long a thread's `claude` may be idle (no turn, no background task)
@@ -96,6 +106,9 @@ struct Inner {
     idle_after: Duration,
     /// Where what a turn streams goes, to the connections watching it.
     streaming: StreamingFeed,
+    /// The user's `gh`, which reads the issues and pull requests attached
+    /// to messages; unset, they are only named.
+    gh: OnceLock<Arc<dyn Gh>>,
     threads: Mutex<HashMap<ThreadId, Slot>>,
     next_process: AtomicU64,
 }
@@ -133,6 +146,8 @@ enum Inbox {
     /// The thread's choice of auto-resume is now this (`None`: the
     /// setting).
     AutoResume(Option<bool>),
+    /// The thread's own permission mode is now this.
+    Mode(PermissionMode),
 }
 
 /// A turn handed to a thread's process.
@@ -140,12 +155,19 @@ struct Message {
     turn: u64,
     /// What to send; `None` for a turn `claude` re-runs by itself (a
     /// session reopened to go on with an interrupted turn).
-    text: Option<String>,
+    message: Option<UserMessage>,
+    /// Where the thread works, for what the message has attached.
+    folder: Option<PathBuf>,
     /// The thread's choice of auto-resume when the turn was asked for.
     auto_resume: Option<bool>,
     /// The thread's own model when the turn was asked for (`None`: the
     /// setting).
     model: Option<String>,
+    /// The thread's own permission mode when the turn was asked for
+    /// (`None`: the setting `claude` started with).
+    permission_mode: Option<PermissionMode>,
+    /// How hard the thread's model thinks (`None`: as `claude` has it).
+    effort: Option<String>,
 }
 
 impl ClaudeExecutor {
@@ -174,6 +196,7 @@ impl ClaudeExecutor {
                 config,
                 idle_after,
                 streaming: StreamingFeed::default(),
+                gh: OnceLock::new(),
                 threads: Mutex::default(),
                 next_process: AtomicU64::new(1),
             }),
@@ -182,6 +205,13 @@ impl ClaudeExecutor {
 }
 
 impl ClaudeExecutor {
+    /// Read the issues and pull requests attached to messages through `gh`
+    /// (the first given stays).
+    pub(crate) fn reading_github(self, gh: Arc<dyn Gh>) -> Self {
+        let _ = self.inner.gh.set(gh);
+        self
+    }
+
     /// What threads' turns stream as they run, for the connections that
     /// watch them.
     pub fn streaming(&self) -> StreamingFeed {
@@ -195,23 +225,28 @@ impl Executor for ClaudeExecutor {
             Effect::RunTurn {
                 thread_id,
                 turn,
-                text,
+                message,
                 folder,
                 resume,
                 auto_resume,
                 permission_mode,
                 model,
+                effort,
             } => {
                 let message = Message {
                     turn: *turn,
-                    text: Some(text.clone()),
+                    message: Some(message.clone()),
+                    folder: cwd_of(folder),
                     auto_resume: *auto_resume,
                     model: model.clone(),
+                    permission_mode: permission_mode.map(mode_for),
+                    effort: effort.clone(),
                 };
                 let options = RunOptions {
                     cwd: cwd_of(folder),
                     resume: resume.clone(),
                     settings: Map::new(),
+                    effort: effort.clone(),
                     ..self
                         .inner
                         .start_options(*auto_resume, *permission_mode, model.as_deref())
@@ -226,18 +261,23 @@ impl Executor for ClaudeExecutor {
                 auto_resume,
                 permission_mode,
                 model,
+                effort,
             } => {
                 let message = Message {
                     turn: *turn,
-                    text: None,
+                    message: None,
+                    folder: cwd_of(folder),
                     auto_resume: *auto_resume,
                     model: model.clone(),
+                    permission_mode: permission_mode.map(mode_for),
+                    effort: effort.clone(),
                 };
                 let options = RunOptions {
                     cwd: cwd_of(folder),
                     resume: Some(session.clone()),
                     resume_interrupted_turn: true,
                     settings: Map::new(),
+                    effort: effort.clone(),
                     ..self
                         .inner
                         .start_options(*auto_resume, *permission_mode, model.as_deref())
@@ -253,6 +293,15 @@ impl Executor for ClaudeExecutor {
                     self.inner.lock().get(thread_id).map(|slot| &slot.state)
                 {
                     let _ = inbox.send(Inbox::AutoResume(*auto_resume));
+                }
+                Box::pin(async { None })
+            }
+            Effect::ApplyPermissionMode { thread_id, mode } => {
+                // To the process, if one runs; the next one starts in it.
+                if let Some(SlotState::Live(inbox)) =
+                    self.inner.lock().get(thread_id).map(|slot| &slot.state)
+                {
+                    let _ = inbox.send(Inbox::Mode(mode_for(*mode)));
                 }
                 Box::pin(async { None })
             }
@@ -315,7 +364,7 @@ impl ClaudeExecutor {
         let previous = match threads.get(&thread_id).map(|slot| &slot.state) {
             // A turn to re-run by itself, with a process running for the
             // thread already (asked twice): that process has it.
-            Some(SlotState::Live(_)) if message.text.is_none() => {
+            Some(SlotState::Live(_)) if message.message.is_none() => {
                 return Box::pin(async { None });
             }
             Some(SlotState::Live(inbox)) => match inbox.send(Inbox::Turn(message)) {
@@ -331,7 +380,8 @@ impl ClaudeExecutor {
                     | Inbox::Stop { .. }
                     | Inbox::StopTask(_)
                     | Inbox::End
-                    | Inbox::AutoResume(_),
+                    | Inbox::AutoResume(_)
+                    | Inbox::Mode(_),
                 )) => {
                     return Box::pin(async { None });
                 }
@@ -371,6 +421,7 @@ impl ClaudeExecutor {
             outcome: TurnOutcome::Interrupted,
             reply: None,
             usage: None,
+            model: None,
         };
         Box::pin(async move { Some(ended) })
     }
@@ -412,6 +463,10 @@ impl ClaudeExecutor {
             auto_resume: None,
             told_auto_resume: options.auto_resume.unwrap_or(true),
             told_model: Some(running_model(options.model.as_deref())),
+            told_effort: Some(options.effort.clone()),
+            told_mode: Some(options.permission_mode),
+            may_bypass: options.permission_mode == PermissionMode::BypassPermissions,
+            session: options.resume.clone(),
             reopened: false,
         };
         Box::pin(owner.own(messages, previous, options))
@@ -507,6 +562,17 @@ struct Owner {
     /// switched to; `None` while that is not known (it did not answer a
     /// switch).
     told_model: Option<String>,
+    /// How hard its model thinks, as it was started or last told; `None`
+    /// while that is not known.
+    told_effort: Option<Option<String>>,
+    /// The thread's permission mode `claude` was started in or last told.
+    /// What `claude` does to it by itself (entering plan mode) is not
+    /// here, so a turn does not undo it.
+    told_mode: Option<PermissionMode>,
+    /// It was started to be able to bypass permissions.
+    may_bypass: bool,
+    /// The provider session it runs, to start again in.
+    session: Option<String>,
     /// The process was reopened to re-run an interrupted turn, which
     /// `claude` has not begun yet.
     reopened: bool,
@@ -537,12 +603,12 @@ impl Owner {
         self.current = Some(first.turn);
         self.auto_resume = first.auto_resume;
         let launched = tokio::select! {
-            launched = self.inner.launcher.launch(options) => launched,
+            launched = self.inner.launcher.launch(options.clone()) => launched,
             () = self.ctx.stopping() => {
                 self.inner.forget(self.thread_id, self.process);
                 // A turn being reopened after a wait is left for the next
                 // start to take up again, as a waiting one is.
-                if first.text.is_none() {
+                if first.message.is_none() {
                     return Some(Command::EndInterruptedTurn { thread_id: self.thread_id });
                 }
                 return self.end_current(TurnOutcome::Interrupted);
@@ -559,9 +625,10 @@ impl Owner {
             }
         };
         tracing::info!(thread = %self.thread_id, pid = ?run.pid(), "claude started");
-        match &first.text {
-            Some(text) => {
-                if run.send(text).is_err() {
+        match &first.message {
+            Some(message) => {
+                let sent = self.composed(message, first.folder.clone()).await;
+                if run.send(&sent.text, &sent.images).is_err() {
                     return self.exited(run, &mut messages).await;
                 }
             }
@@ -590,9 +657,19 @@ impl Owner {
                         Some(Inbox::Turn(message)) => {
                             let idle_before = idle_since.take();
                             self.current = Some(message.turn);
-                            let Some(text) = message.text else { continue };
-                            if let Err(reason) = self.tell_model(&mut run, message.model).await {
-                                // Never on another model than the one asked for.
+                            let Some(sending) = &message.message else { continue };
+                            if message.permission_mode == Some(PermissionMode::BypassPermissions)
+                                && !self.may_bypass
+                            {
+                                run.shutdown().await;
+                                run = match self.restart(&options, &message).await {
+                                    Ok(run) => run,
+                                    Err(failed) => return self.end_current(failed),
+                                };
+                            }
+                            if let Err(reason) = self.tell_choices(&mut run, &message).await {
+                                // Never on another model, or in another mode,
+                                // than the one asked for.
                                 let failed = TurnOutcome::Failed { message: reason };
                                 if let Some(ended) = self.end_current(failed)
                                     && let Err(err) = self.ctx.report(ended).await
@@ -602,7 +679,8 @@ impl Owner {
                                 idle_since = idle_before;
                                 continue;
                             }
-                            if run.send(&text).is_err() {
+                            let sent = self.composed(sending, message.folder.clone()).await;
+                            if run.send(&sent.text, &sent.images).is_err() {
                                 return self.exited(run, &mut messages).await;
                             }
                         }
@@ -613,9 +691,31 @@ impl Owner {
                             }
                             self.tell_auto_resume(&mut run).await;
                         }
+                        // Bypass waits for the next turn, which restarts
+                        // `claude` for it.
+                        Some(Inbox::Mode(mode)) => {
+                            if (mode != PermissionMode::BypassPermissions || self.may_bypass)
+                                && let Err(reason) = self.tell_mode(&mut run, mode).await
+                                && self.current.is_some()
+                            {
+                                // The turn would go on in a mode the user
+                                // has left, perhaps for a stricter one.
+                                self.inner.forget(self.thread_id, self.process);
+                                run.shutdown().await;
+                                return self.end_current(TurnOutcome::Failed { message: reason });
+                            }
+                        }
                         Some(Inbox::Answer { request_id, answer }) => {
+                            // What claude runs in once it takes the answer:
+                            // allowing always may have it accept edits from
+                            // now on, so it is told the next mode anyway.
+                            let mode = match &answer {
+                                ApprovalAnswer::ApprovePlan(mode) => Some(*mode),
+                                ApprovalAnswer::AllowAlways => None,
+                                _ => self.told_mode,
+                            };
                             match run.answer(&request_id, answer).await {
-                                Ok(true) => {}
+                                Ok(true) => self.told_mode = mode,
                                 // Withdrawn, or its turn ended: nothing waits.
                                 Ok(false) => tracing::debug!(
                                     thread = %self.thread_id, %request_id,
@@ -697,6 +797,112 @@ impl Owner {
             }
             Err(_) => {
                 tracing::warn!(thread = %self.thread_id, on, "claude did not answer the auto-resume change");
+            }
+        }
+    }
+
+    /// `message` as `claude` is given it, what it has attached read.
+    async fn composed(&self, message: &UserMessage, folder: Option<PathBuf>) -> Composed {
+        attachments::compose(message, folder, self.inner.gh.get().map(AsRef::as_ref)).await
+    }
+
+    /// Start `claude` again, in the same session, for `message`'s turn in a
+    /// mode the one that just stopped could not take; or, if it does not
+    /// start, how its turn ends (its process is then forgotten). `options`
+    /// is what the first was started with.
+    async fn restart(
+        &mut self,
+        options: &RunOptions,
+        message: &Message,
+    ) -> Result<Run, TurnOutcome> {
+        tracing::info!(thread = %self.thread_id, "starting claude again to bypass permissions");
+        let options = RunOptions {
+            resume: self.session.clone(),
+            resume_interrupted_turn: false,
+            effort: message.effort.clone(),
+            cwd: options.cwd.clone(),
+            settings: options.settings.clone(),
+            permission_mode: PermissionMode::BypassPermissions,
+            ..self
+                .inner
+                .start_options(message.auto_resume, None, message.model.as_deref())
+        };
+        self.told_auto_resume = options.auto_resume.unwrap_or(true);
+        self.told_model = Some(running_model(options.model.as_deref()));
+        self.told_effort = Some(options.effort.clone());
+        self.told_mode = Some(options.permission_mode);
+        self.may_bypass = true;
+        self.inner.launcher.launch(options).await.map_err(|err| {
+            tracing::warn!(thread = %self.thread_id, %err, "claude did not start again");
+            self.inner.forget(self.thread_id, self.process);
+            TurnOutcome::Failed {
+                message: start_failure(&err),
+            }
+        })
+    }
+
+    /// Tell `claude` what the thread chose for `message`'s turn, where that
+    /// is not what it runs with: its model, how hard it thinks and its
+    /// permission mode; or why it did not take one.
+    async fn tell_choices(&mut self, run: &mut Run, message: &Message) -> Result<(), String> {
+        self.tell_model(run, message.model.clone()).await?;
+        self.tell_effort(run, message.effort.clone()).await?;
+        match message.permission_mode {
+            Some(mode) => self.tell_mode(run, mode).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Have `claude`'s model think as hard as `effort` says, if it does not
+    /// already; or why it did not take that.
+    async fn tell_effort(&mut self, run: &mut Run, effort: Option<String>) -> Result<(), String> {
+        if self.told_effort.as_ref() == Some(&effort) {
+            return Ok(());
+        }
+        let level = effort.as_deref().unwrap_or("its default").to_owned();
+        match tokio::time::timeout(TURN_END_GRACE, run.set_effort(effort.as_deref())).await {
+            Ok(Ok(())) => {
+                tracing::info!(thread = %self.thread_id, %level, "effort changed");
+                self.told_effort = Some(effort);
+                Ok(())
+            }
+            Ok(Err(err)) => Err(format!(
+                "Claude did not change its effort to {level}: {err}"
+            )),
+            Err(_) => {
+                self.told_effort = None;
+                Err(format!(
+                    "Claude did not answer the change of its effort to {level}."
+                ))
+            }
+        }
+    }
+
+    /// Switch `claude` to permission mode `mode`, if it was not told so
+    /// last; or why it did not switch.
+    async fn tell_mode(&mut self, run: &mut Run, mode: PermissionMode) -> Result<(), String> {
+        if self.told_mode == Some(mode) {
+            return Ok(());
+        }
+        let name = mode.as_str();
+        match tokio::time::timeout(TURN_END_GRACE, run.set_permission_mode(mode)).await {
+            Ok(Ok(())) => {
+                tracing::info!(thread = %self.thread_id, mode = name, "permission mode changed");
+                self.told_mode = Some(mode);
+                Ok(())
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(thread = %self.thread_id, mode = name, %err, "claude refused the permission mode");
+                Err(format!(
+                    "Claude did not switch to the permission mode {name}: {err}"
+                ))
+            }
+            Err(_) => {
+                self.told_mode = None;
+                tracing::warn!(thread = %self.thread_id, mode = name, "claude did not answer the permission mode");
+                Err(format!(
+                    "Claude did not answer the switch to the permission mode {name}."
+                ))
             }
         }
     }
@@ -796,10 +1002,13 @@ impl Owner {
     async fn report(&mut self, run: &mut Run, event: RunEvent) {
         let thread_id = self.thread_id;
         let command = match event {
-            RunEvent::SessionStarted { session_id } => Command::RecordProviderSession {
-                thread_id,
-                session_id,
-            },
+            RunEvent::SessionStarted { session_id } => {
+                self.session = Some(session_id.clone());
+                Command::RecordProviderSession {
+                    thread_id,
+                    session_id,
+                }
+            }
             RunEvent::TurnStarted => {
                 if self.current.is_some() {
                     return;
@@ -1052,6 +1261,7 @@ impl Owner {
             outcome,
             reply: None,
             usage: None,
+            model: None,
         })
     }
 }
@@ -1104,7 +1314,12 @@ fn ended(thread_id: ThreadId, turn: u64, end: TurnEnd) -> Command {
         turn,
         outcome,
         reply: end.reply,
+        model: end.model,
         usage: end.usage.map(|usage| TurnUsage {
+            context: usage.context.map(|context| ContextUse {
+                tokens: context.tokens,
+                window: context.window,
+            }),
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             cache_creation_input_tokens: usage.cache_creation_input_tokens,
@@ -1171,6 +1386,10 @@ fn mode_for(mode: oneiric_core::PermissionMode) -> PermissionMode {
     match mode {
         oneiric_core::PermissionMode::Default => PermissionMode::Default,
         oneiric_core::PermissionMode::AcceptEdits => PermissionMode::AcceptEdits,
+        oneiric_core::PermissionMode::Plan => PermissionMode::Plan,
+        oneiric_core::PermissionMode::Auto => PermissionMode::Auto,
+        oneiric_core::PermissionMode::DontAsk => PermissionMode::DontAsk,
+        oneiric_core::PermissionMode::BypassPermissions => PermissionMode::BypassPermissions,
     }
 }
 
@@ -1252,6 +1471,7 @@ mod tests {
         let thread_id = ThreadId::new(1);
         engine
             .execute(Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "t".into(),
@@ -1261,7 +1481,7 @@ mod tests {
             .unwrap();
         let send = |text: &str| Command::SendMessage {
             thread_id,
-            text: text.into(),
+            message: text.into(),
         };
         engine
             .execute(send(
@@ -1310,6 +1530,7 @@ mod tests {
         let thread_id = ThreadId::new(1);
         engine
             .execute(Command::CreateThread {
+                setup: Default::default(),
                 issue: None,
                 model: None,
                 title: "t".into(),
@@ -1320,7 +1541,7 @@ mod tests {
         engine
             .execute(Command::SendMessage {
                 thread_id,
-                text: "Run this exact Bash command and nothing else: sleep 60".into(),
+                message: "Run this exact Bash command and nothing else: sleep 60".into(),
             })
             .await
             .unwrap();
@@ -1379,6 +1600,7 @@ mod tests {
         )
         .unwrap();
         let create = Command::CreateThread {
+            setup: Default::default(),
             issue: None,
             model: None,
             title: "t".into(),
@@ -1387,7 +1609,7 @@ mod tests {
         engine.execute(create).await.unwrap();
         let send = Command::SendMessage {
             thread_id: ThreadId::new(1),
-            text: "go".into(),
+            message: "go".into(),
         };
         engine.execute(send).await.unwrap();
         (engine, executor)
@@ -1567,11 +1789,13 @@ mod tests {
     #[test]
     fn a_turns_end_carries_its_outcome_reply_and_usage_in_the_cores_units() {
         let end = TurnEnd {
+            model: None,
             outcome: Outcome::UsageLimited {
                 resets_at: Some(946_684_800),
             },
             reply: Some("You've hit your limit".into()),
             usage: Some(ClaudeUsage {
+                context: None,
                 input_tokens: 2,
                 output_tokens: 4,
                 cache_creation_input_tokens: 19_223,
@@ -1582,6 +1806,7 @@ mod tests {
         assert_eq!(
             ended(ThreadId::new(3), 2, end),
             Command::EndTurn {
+                model: None,
                 thread_id: ThreadId::new(3),
                 turn: 2,
                 outcome: TurnOutcome::UsageLimited {
@@ -1589,6 +1814,7 @@ mod tests {
                 },
                 reply: Some("You've hit your limit".into()),
                 usage: Some(TurnUsage {
+                    context: None,
                     input_tokens: 2,
                     output_tokens: 4,
                     cache_creation_input_tokens: 19_223,

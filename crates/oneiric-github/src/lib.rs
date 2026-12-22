@@ -55,5 +55,5 @@ pub use pulls::{
 pub use remote::{GITHUB_HOST, Repo};
 pub use run::{GH_TIMEOUT, Gh, Ran, RunError, Running, UsersGh};
 pub use stack::{OPEN_PULLS, Stack, StackedPull};
-pub use start::{Issue, IssueText, OpenPull, issue, open_issues, open_pulls};
+pub use start::{Issue, IssueText, OpenPull, PullText, issue, open_issues, open_pulls, pull};
 pub use thread_pulls::{PullSummary, thread_pull_requests};

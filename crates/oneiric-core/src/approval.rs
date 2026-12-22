@@ -110,16 +110,24 @@ impl Answer {
     }
 }
 
-/// A permission mode a thread is switched to from oneiric: the one an
-/// accepted plan leaves plan mode in, or accepting edits from an
-/// approval's "always allow". The thread keeps it as its own
-/// (`Thread::permission_mode`).
+/// A permission mode a thread keeps as its own (`Thread::permission_mode`):
+/// the one the user picked for it, the one an accepted plan leaves plan
+/// mode in, or accepting edits from an approval's "always allow".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionMode {
     /// Edits and commands that are not read-only ask first (supervised).
     Default,
     /// File edits go ahead without asking.
     AcceptEdits,
+    /// The provider only reads and plans; a plan is accepted before it
+    /// changes anything.
+    Plan,
+    /// The provider decides which calls to ask about.
+    Auto,
+    /// What the provider's own settings do not allow is denied unasked.
+    DontAsk,
+    /// Every call goes ahead without asking.
+    BypassPermissions,
 }
 
 /// A request waiting for the user's answer.

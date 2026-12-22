@@ -1110,12 +1110,11 @@ impl RenderOnce for ListRow {
     }
 }
 
-/// The tooltip of a button whose action has a key: what it says, and the
-/// action whose key it shows, as bound in the key context `context`.
+/// A button's tooltip: what it says, and the action whose key it shows, if
+/// any, with the key context it is bound in.
 struct ButtonTooltip {
     text: SharedString,
-    action: Rc<dyn Action>,
-    context: &'static str,
+    key: Option<(Rc<dyn Action>, &'static str)>,
 }
 
 /// A ghost square button with an icon, named by its [`Tag`] (whose label is
@@ -1136,7 +1135,6 @@ pub struct IconButton {
     disabled: bool,
     badge: Option<SharedString>,
     tooltip: Option<ButtonTooltip>,
-    text_tooltip: Option<SharedString>,
     tab_stop: bool,
     reveal_in: Option<SharedString>,
     on_click: Option<ClickHandler>,
@@ -1153,18 +1151,10 @@ impl IconButton {
             disabled: false,
             badge: None,
             tooltip: None,
-            text_tooltip: None,
             tab_stop: false,
             reveal_in: None,
             on_click: None,
         }
-    }
-
-    /// A tooltip under the pointer saying `text`, for a button with no key
-    /// of its own.
-    pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
-        self.text_tooltip = Some(text.into());
-        self
     }
 
     /// Tab reaches it, and Enter or Space clicks it; its edge is in the
@@ -1200,8 +1190,16 @@ impl IconButton {
     ) -> Self {
         self.tooltip = Some(ButtonTooltip {
             text: text.into(),
-            action: action.boxed_clone().into(),
-            context,
+            key: Some((action.boxed_clone().into(), context)),
+        });
+        self
+    }
+
+    /// A tooltip under the pointer saying `text`.
+    pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(ButtonTooltip {
+            text: text.into(),
+            key: None,
         });
         self
     }
@@ -1298,9 +1296,6 @@ impl RenderOnce for IconButton {
             .when(disabled, |button| {
                 button.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             })
-            .when_some(self.text_tooltip, |button, text| {
-                button.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
-            })
             .when(!disabled, |button| {
                 button
                     .cursor_pointer()
@@ -1309,7 +1304,10 @@ impl RenderOnce for IconButton {
             })
             .when_some(self.tooltip, |button, tooltip| {
                 button.tooltip(move |window, cx| {
-                    let key = bound_key(tooltip.action.as_ref(), tooltip.context, window);
+                    let key = tooltip
+                        .key
+                        .as_ref()
+                        .and_then(|(action, context)| bound_key(action.as_ref(), context, window));
                     Tooltip::new(tooltip.text.clone())
                         .key_binding(key.map(Kbd::label))
                         .build(window, cx)
@@ -1319,9 +1317,9 @@ impl RenderOnce for IconButton {
     }
 }
 
-/// The composer's send button, [`ControlSize::Send`] square: a surface0
-/// fill and a dim arrow while there is nothing to send, a light fill with a
-/// dark arrow, the only bright button in the window, once there is. It
+/// The composer's send button, [`ControlSize::Send`] square and grey: a
+/// surface0 fill and a dim arrow while there is nothing to send, surface1
+/// and an arrow in the text colour once there is. It
 /// sends either way, as Enter does: whether a message will do is the
 /// daemon's to judge.
 #[derive(IntoElement)]
@@ -1361,7 +1359,7 @@ impl RenderOnce for SendButton {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.colors();
         let (fill, arrow) = if self.ready {
-            (colors.text, colors.text_on_filled)
+            (colors.element_track, colors.text)
         } else {
             (colors.element_filled, colors.color(Color::Placeholder))
         };
@@ -1385,8 +1383,8 @@ impl RenderOnce for SendButton {
 
 /// What takes the composer's send button's place while its thread runs a
 /// turn, as the design's working conversation has it: a filled button
-/// ([`ControlSize::Send`] tall, surface1) with a small square and "Stop"
-/// in the text colour, and a tooltip naming it with the key bound to its
+/// ([`ControlSize::Send`] tall) with a small square and "Stop", in the
+/// error tone on its tint, and a tooltip naming it with the key bound to its
 /// action.
 #[derive(IntoElement)]
 pub struct StopButton {
@@ -1419,8 +1417,7 @@ impl StopButton {
     ) -> Self {
         self.tooltip = Some(ButtonTooltip {
             text: text.into(),
-            action: action.boxed_clone().into(),
-            context,
+            key: Some((action.boxed_clone().into(), context)),
         });
         self
     }
@@ -1448,8 +1445,8 @@ impl RenderOnce for StopButton {
             .items_center()
             .gap_1p5()
             .rounded(Radius::Block.px())
-            .bg(colors.element_track)
-            .text_color(colors.text)
+            .bg(colors.error_background)
+            .text_color(colors.tone(Tone::Error))
             .typography(TextSize::Meta, cx)
             .cursor_pointer()
             .on_click(button_click(handler))
@@ -1458,12 +1455,15 @@ impl RenderOnce for StopButton {
                     .flex_none()
                     .size(STOP_SQUARE)
                     .rounded(STOP_SQUARE_RADIUS)
-                    .bg(colors.text),
+                    .bg(colors.tone(Tone::Error)),
             )
             .child(label)
             .when_some(self.tooltip, |button, tooltip| {
                 button.tooltip(move |window, cx| {
-                    let key = bound_key(tooltip.action.as_ref(), tooltip.context, window);
+                    let key = tooltip
+                        .key
+                        .as_ref()
+                        .and_then(|(action, context)| bound_key(action.as_ref(), context, window));
                     Tooltip::new(tooltip.text.clone())
                         .key_binding(key.map(Kbd::label))
                         .build(window, cx)
@@ -1482,6 +1482,7 @@ pub struct Notice {
     tone: Tone,
     title: SharedString,
     detail: SharedString,
+    action: Option<AnyElement>,
 }
 
 impl Notice {
@@ -1496,7 +1497,14 @@ impl Notice {
             tone,
             title: title.into(),
             detail: detail.into(),
+            action: None,
         }
+    }
+
+    /// The button at its end that does something about it.
+    pub fn action(mut self, action: impl IntoElement) -> Self {
+        self.action = Some(action.into_any_element());
+        self
     }
 }
 
@@ -1529,6 +1537,7 @@ impl RenderOnce for Notice {
                     .child(div().child(self.title))
                     .children(detail),
             )
+            .children(self.action)
             .tagged(self.tag)
     }
 }
@@ -2334,6 +2343,10 @@ pub struct MenuTrigger {
     /// What a [`TriggerFace::Picker`] shows in place of its tag's label,
     /// which then names it in full.
     text: Option<SharedString>,
+    /// What a [`TriggerFace::Picker`] shows after its text, dimmer.
+    note: Option<SharedString>,
+    /// Its text is in this tone: the choice warns.
+    tone: Option<Tone>,
     /// What a [`TriggerFace::Picker`] shows before its text.
     leading: Option<AnyElement>,
     selected: bool,
@@ -2346,6 +2359,8 @@ impl MenuTrigger {
             tag,
             face,
             text: None,
+            note: None,
+            tone: None,
             leading: None,
             selected: false,
         }
@@ -2355,6 +2370,18 @@ impl MenuTrigger {
     /// label, which then says in full what it is ("Model: Opus").
     pub fn text(mut self, text: impl Into<SharedString>) -> Self {
         self.text = Some(text.into());
+        self
+    }
+
+    /// Show `note` after a [`TriggerFace::Picker`]'s text, dimmer.
+    pub fn note(mut self, note: Option<impl Into<SharedString>>) -> Self {
+        self.note = note.map(Into::into);
+        self
+    }
+
+    /// Show a [`TriggerFace::Picker`]'s text in `tone`.
+    pub fn tone(mut self, tone: Option<Tone>) -> Self {
+        self.tone = tone;
         self
     }
 
@@ -2449,8 +2476,15 @@ impl RenderOnce for MenuTrigger {
                     div()
                         .max_w(PICKER_TEXT_MAX_WIDTH)
                         .truncate()
+                        .when_some(self.tone, |text, tone| text.text_color(colors.tone(tone)))
                         .child(self.text.unwrap_or_else(|| self.tag.label.clone())),
                 )
+                .children(self.note.map(|note| {
+                    div()
+                        .flex_none()
+                        .text_color(colors.color(Color::Muted))
+                        .child(note)
+                }))
                 .child(
                     Icon::empty()
                         .path(PICKER_CHEVRON_ICON)

@@ -11,8 +11,8 @@
 use std::collections::HashMap;
 
 use oneiric_core::{
-    Changed, Entry, Event, TaskNames, ThreadId, Timestamp, TurnEnding, TurnTranscript, fold_turns,
-    turn_of,
+    Attachment, Changed, Entry, Event, TaskNames, ThreadId, Timestamp, TurnEnding, TurnTranscript,
+    fold_turns, turn_of,
 };
 use oneiric_store::{Store, StoreError, StoredEvent};
 use tokio::sync::broadcast;
@@ -46,6 +46,7 @@ pub struct TranscriptPage {
 pub struct TurnHeader {
     pub turn: u64,
     pub prompt: Option<String>,
+    pub attachments: Vec<Attachment>,
     pub started_at: Timestamp,
     pub stop_requested: bool,
     pub ending: Option<TurnEnding>,
@@ -56,6 +57,7 @@ impl From<&TurnTranscript> for TurnHeader {
         Self {
             turn: turn.turn,
             prompt: turn.prompt.clone(),
+            attachments: turn.attachments.clone(),
             started_at: turn.started_at,
             stop_requested: turn.stop_requested,
             ending: turn.ending.clone(),
@@ -160,7 +162,10 @@ impl Transcripts {
         let Some(turn) = turn_of(event) else { return };
         let changed = match event {
             Event::TurnStarted {
-                text, started_at, ..
+                text,
+                attachments,
+                started_at,
+                ..
             } => {
                 let tasks = self
                     .live
@@ -168,7 +173,12 @@ impl Transcripts {
                     .map(|live| live.tasks)
                     .unwrap_or_default();
                 let mut live = Live {
-                    turn: TurnTranscript::started(turn, text.clone(), *started_at),
+                    turn: TurnTranscript::started(
+                        turn,
+                        text.clone(),
+                        attachments.clone(),
+                        *started_at,
+                    ),
                     tasks,
                 };
                 live.tasks.learn(event);
@@ -277,6 +287,7 @@ mod tests {
 
     fn started(turn: u64) -> Event {
         Event::TurnStarted {
+            attachments: Vec::new(),
             thread_id: THREAD,
             turn,
             text: Some(format!("message {turn}")),
@@ -294,6 +305,7 @@ mod tests {
 
     fn ended(turn: u64) -> Event {
         Event::TurnEnded {
+            model: None,
             thread_id: THREAD,
             turn,
             outcome: TurnOutcome::Completed,

@@ -79,6 +79,7 @@ async fn thread_in(client: &mut Client<()>, root: &Path) -> ThreadId {
     };
     assert_eq!(send(client, project).await, Reply::Accepted);
     let thread = WireCommand::CreateThread {
+        setup: Default::default(),
         issue: None,
         model: None,
         title: "t".into(),
@@ -160,6 +161,7 @@ async fn each_source_reads_its_own_changes() {
     std::fs::write(root.join("wip.txt"), "wip\n").unwrap();
 
     let sent = WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id: thread,
         text: "hi".into(),
     };

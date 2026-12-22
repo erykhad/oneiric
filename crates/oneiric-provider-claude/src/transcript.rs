@@ -44,11 +44,7 @@ pub enum PieceKind {
         text: Option<String>,
     },
     ToolCall(ToolUse),
-    ToolResult {
-        id: String,
-        status: ToolOutcome,
-        output: Option<String>,
-    },
+    ToolResult(ToolEnd),
     TaskStarted {
         task_id: String,
         tool_id: Option<String>,
@@ -120,6 +116,42 @@ pub struct Change {
     pub lines_removed: u32,
     pub lines_added: u32,
 }
+
+/// A tool call's result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolEnd {
+    pub id: String,
+    pub status: ToolOutcome,
+    /// What it printed or returned, shortened to [`OUTPUT_LIMIT`].
+    pub output: Option<String>,
+    /// What came of it in a few words ("64 lines", "exit code 1").
+    pub detail: Option<String>,
+    /// The tests it ran, for a command whose output sums them up.
+    pub tests: Option<TestCounts>,
+    /// Where an edit went in its file (`structuredPatch`); none for one too
+    /// long to keep, or of a new file.
+    pub hunks: Vec<Hunk>,
+}
+
+/// How many tests a command ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TestCounts {
+    pub passed: u32,
+    pub failed: u32,
+}
+
+/// Lines of a file an edit changed, with those around them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hunk {
+    pub old_start: u32,
+    pub new_start: u32,
+    /// Each starts with ` `, `-` or `+`.
+    pub lines: Vec<String>,
+}
+
+/// The most lines an edit's hunks may have to be kept: one with more shows
+/// its text.
+const HUNK_LINES: usize = 400;
 
 /// How a tool call went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -387,11 +419,14 @@ impl Transcriber {
                 out.push(Transcribed::Piece(TranscriptPiece {
                     parent: Some(call.parent),
                     model: None,
-                    kind: PieceKind::ToolResult {
+                    kind: PieceKind::ToolResult(ToolEnd {
                         id: call.id,
                         status: ToolOutcome::Stopped,
                         output: None,
-                    },
+                        detail: None,
+                        tests: None,
+                        hunks: Vec::new(),
+                    }),
                 }));
             }
         }
@@ -422,7 +457,7 @@ impl Transcriber {
         let mut results = tool_results(value);
         results.retain(|result| {
             let Transcribed::Piece(TranscriptPiece {
-                kind: PieceKind::ToolResult { id, .. },
+                kind: PieceKind::ToolResult(ToolEnd { id, .. }),
                 ..
             }) = result
             else {
@@ -448,11 +483,20 @@ pub(crate) fn text_of(value: &Value) -> Option<String> {
 fn tool_results(value: &Value) -> Vec<Transcribed> {
     let parent = value["parent_tool_use_id"].as_str().map(str::to_owned);
     let meta = value["tool_result_meta"].as_array();
-    value["message"]["content"]
+    let results: Vec<&Value> = value["message"]["content"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|block| block["type"] == "tool_result")
+        .collect();
+    // What the tool returned besides its text is the message's: it can only
+    // be told whose it is with one result.
+    let returned = match results[..] {
+        [_] => &value["tool_use_result"],
+        _ => &Value::Null,
+    };
+    results
+        .into_iter()
         .filter_map(|block| {
             let id = block["tool_use_id"].as_str()?;
             let meta = meta
@@ -467,14 +511,32 @@ fn tool_results(value: &Value) -> Vec<Transcribed> {
                 _ if block["is_error"].as_bool() == Some(true) => ToolOutcome::Failed,
                 _ => ToolOutcome::Succeeded,
             };
+            let text = result_text(&block["content"]);
+            let tests = text
+                .as_deref()
+                .filter(|_| returned["stdout"].is_string() || status == ToolOutcome::Failed)
+                .and_then(tests_in);
+            let exit_code = text
+                .as_deref()
+                .filter(|_| status == ToolOutcome::Failed)
+                .and_then(|text| text.lines().next()?.strip_prefix("Exit code "))
+                .and_then(|code| code.trim().parse::<i32>().ok());
+            let detail = match (tests, exit_code) {
+                (Some(tests), _) => Some(tests.words()),
+                (None, Some(code)) => Some(format!("exit code {code}")),
+                (None, None) => detail_of(returned),
+            };
             Some(Transcribed::Piece(TranscriptPiece {
                 parent: parent.clone(),
                 model: None,
-                kind: PieceKind::ToolResult {
+                kind: PieceKind::ToolResult(ToolEnd {
                     id: id.to_owned(),
                     status,
-                    output: result_text(&block["content"]).map(|text| shorten(&text)),
-                },
+                    output: text.map(|text| shorten(&text)),
+                    detail,
+                    tests,
+                    hunks: hunks_of(&returned["structuredPatch"]),
+                }),
             }))
         })
         .collect()
@@ -490,6 +552,155 @@ fn was_stopped(meta: &Value) -> bool {
             meta["non_execution_kind"].as_str(),
             Some("user-rejected" | "interrupted")
         )
+}
+
+impl TestCounts {
+    /// `6 passed`, or `1 failed · 5 passed`.
+    fn words(self) -> String {
+        match (self.failed, self.passed) {
+            (0, passed) => format!("{passed} passed"),
+            (failed, 0) => format!("{failed} failed"),
+            (failed, passed) => format!("{failed} failed · {passed} passed"),
+        }
+    }
+}
+
+/// `n` of `what`, in words: `1 line`, `64 lines`.
+fn count(n: u64, what: &str) -> String {
+    match (n, what.strip_suffix("ch")) {
+        (1, _) => format!("1 {what}"),
+        (_, Some(_)) => format!("{n} {what}es"),
+        (_, None) => format!("{n} {what}s"),
+    }
+}
+
+/// What a tool returned, in a few words: how many lines were read, or how
+/// many matches or files a search found.
+fn detail_of(returned: &Value) -> Option<String> {
+    if let Some(lines) = returned["file"]["numLines"].as_u64() {
+        return Some(count(lines, "line"));
+    }
+    let files = returned["numFiles"].as_u64();
+    let matches = returned["numMatches"]
+        .as_u64()
+        .or_else(|| (returned["mode"] == "content").then(|| returned["numLines"].as_u64())?);
+    match (matches, files) {
+        (Some(matches), Some(files)) if files > 0 => Some(format!(
+            "{} in {}",
+            count(matches, "match"),
+            count(files, "file")
+        )),
+        (Some(matches), _) => Some(count(matches, "match")),
+        (None, Some(files)) => Some(count(files, "file")),
+        (None, None) => None,
+    }
+}
+
+/// How many tests `output` says ran, from the lines test runners sum up
+/// with: vitest's and Jest's `Tests`, Cargo's `test result:` (one per
+/// binary, added up), nextest's `Summary` and pytest's last line. `None`
+/// when none does.
+fn tests_in(output: &str) -> Option<TestCounts> {
+    let mut found: Option<TestCounts> = None;
+    for line in output.lines() {
+        let line = without_colours(line);
+        let line = line.trim().trim_matches('=').trim();
+        let cargo = line.starts_with("test result:");
+        let pytest = line.contains(" in ") && line.ends_with('s') && starts_with_count(line);
+        let sums_up = cargo
+            || pytest
+            || line.starts_with("Tests ")
+            || line.starts_with("Tests:")
+            || (line.starts_with("Summary [") && line.contains("tests run:"));
+        if !sums_up {
+            continue;
+        }
+        let words: Vec<&str> = line
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        let before = |what: &str| {
+            words
+                .windows(2)
+                .find(|pair| pair[1] == what)
+                .and_then(|pair| pair[0].parse::<u32>().ok())
+        };
+        let (passed, failed) = (before("passed"), before("failed"));
+        if passed.is_none() && failed.is_none() {
+            continue;
+        }
+        let ran = TestCounts {
+            passed: passed.unwrap_or(0),
+            failed: failed.unwrap_or(0),
+        };
+        found = Some(match found.filter(|_| cargo) {
+            Some(sum) => TestCounts {
+                passed: sum.passed.saturating_add(ran.passed),
+                failed: sum.failed.saturating_add(ran.failed),
+            },
+            None => ran,
+        });
+    }
+    found.filter(|tests| tests.passed + tests.failed > 0)
+}
+
+/// Whether `line` starts with a number and what it counts (pytest's
+/// `5 passed, 1 failed in 0.12s`).
+fn starts_with_count(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    let counted = words.next().is_some_and(|n| n.parse::<u32>().is_ok());
+    counted
+        && words
+            .next()
+            .is_some_and(|w| matches!(w.trim_end_matches(','), "passed" | "failed"))
+}
+
+/// `line` without the escape sequences that colour it in a terminal.
+fn without_colours(line: &str) -> String {
+    let mut plain = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            plain.push(c);
+            continue;
+        }
+        // `ESC [ … letter`.
+        for c in chars.by_ref() {
+            if c.is_ascii_alphabetic() {
+                break;
+            }
+        }
+    }
+    plain
+}
+
+/// An edit's hunks (`structuredPatch`), all of them, or none when they
+/// have more than [`HUNK_LINES`] lines.
+fn hunks_of(patch: &Value) -> Vec<Hunk> {
+    let number = |value: &Value| value.as_u64().and_then(|n| u32::try_from(n).ok());
+    let hunks: Option<Vec<Hunk>> = patch
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|hunk| {
+            let lines: Vec<String> = hunk["lines"]
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                // "\ No newline at end of file" is no line of the file.
+                .filter(|line| !line.starts_with('\\'))
+                .map(str::to_owned)
+                .collect();
+            Some(Hunk {
+                old_start: number(&hunk["oldStart"])?,
+                new_start: number(&hunk["newStart"])?,
+                lines,
+            })
+        })
+        .collect();
+    hunks
+        .filter(|hunks| hunks.iter().map(|hunk| hunk.lines.len()).sum::<usize>() <= HUNK_LINES)
+        .unwrap_or_default()
 }
 
 /// A tool result's text: a string, or its text blocks joined.
@@ -696,10 +907,10 @@ mod tests {
         );
         assert!(matches!(
             &pieces[1].kind,
-            PieceKind::ToolResult {
+            PieceKind::ToolResult(ToolEnd {
                 status: ToolOutcome::Denied,
                 ..
-            }
+            })
         ));
         // Haiku shows nothing of its thought.
         assert!(
@@ -719,10 +930,10 @@ mod tests {
         ));
         assert!(matches!(
             &pieces[1].kind,
-            PieceKind::ToolResult {
+            PieceKind::ToolResult(ToolEnd {
                 status: ToolOutcome::Stopped,
                 ..
-            }
+            })
         ));
         // A foreground command's task is its tool call: no task pieces.
         assert_eq!(pieces.len(), 2);
@@ -924,7 +1135,7 @@ mod tests {
             let calls: Vec<_> = pieces
                 .iter()
                 .filter_map(|p| match &p.kind {
-                    PieceKind::ToolResult { status, .. } => Some(*status),
+                    PieceKind::ToolResult(ToolEnd { status, .. }) => Some(*status),
                     _ => None,
                 })
                 .collect();
@@ -965,5 +1176,121 @@ mod tests {
         assert_eq!(relative("C:\\p\\src\\a.rs", Some("C:\\P")), "src/a.rs");
         assert_eq!(relative("/elsewhere/a.rs", Some("/p")), "/elsewhere/a.rs");
         assert_eq!(relative("/p2/a.rs", Some("/p")), "/p2/a.rs");
+    }
+
+    /// The one result in a `user` message that says `content`, whose tool
+    /// returned `returned` besides.
+    fn result(content: &str, is_error: bool, returned: Value) -> ToolEnd {
+        let message = serde_json::json!({
+            "type": "user",
+            "message": {"content": [{
+                "type": "tool_result", "tool_use_id": "t1", "content": content, "is_error": is_error,
+            }]},
+            "tool_use_result": returned,
+        });
+        match tool_results(&message).remove(0) {
+            Transcribed::Piece(TranscriptPiece {
+                kind: PieceKind::ToolResult(end),
+                ..
+            }) => end,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_result_says_what_came_of_it_in_a_few_words() {
+        let detail = |content: &str, is_error, returned| result(content, is_error, returned).detail;
+        let says = |words: &str| Some(words.to_owned());
+        let read = serde_json::json!({"type": "text", "file": {"numLines": 64}});
+        assert_eq!(detail("…", false, read), says("64 lines"));
+        let grep = serde_json::json!({"mode": "content", "numFiles": 0, "numLines": 1});
+        assert_eq!(detail("…", false, grep), says("1 match"));
+        let grep = serde_json::json!({"mode": "count", "numFiles": 3, "numMatches": 4});
+        assert_eq!(detail("…", false, grep), says("4 matches in 3 files"));
+        let glob = serde_json::json!({"numFiles": 2, "filenames": []});
+        assert_eq!(detail("…", false, glob), says("2 files"));
+        assert_eq!(
+            detail("Exit code 3\nhi", true, Value::String("Error".into())),
+            says("exit code 3")
+        );
+        assert_eq!(
+            detail("hi", false, serde_json::json!({"stdout": "hi"})),
+            None
+        );
+    }
+
+    #[test]
+    fn a_commands_output_says_how_many_tests_ran() {
+        let ran = |output: &str| {
+            result(output, false, serde_json::json!({"stdout": output}))
+                .tests
+                .map(|tests| (tests.passed, tests.failed))
+        };
+        assert_eq!(
+            ran(" Test Files  1 passed (1)\n      Tests  1 failed | 5 passed (6)"),
+            Some((5, 1)),
+            "vitest"
+        );
+        assert_eq!(
+            ran("Tests:       2 failed, 5 passed, 7 total"),
+            Some((5, 2)),
+            "Jest"
+        );
+        assert_eq!(
+            ran(
+                "test result: ok. 3 passed; 0 failed; 0 ignored\ntest result: ok. 4 passed; 0 failed; 1 ignored"
+            ),
+            Some((7, 0)),
+            "Cargo, a line per binary"
+        );
+        assert_eq!(
+            ran(
+                "\u{1b}[32m     Summary\u{1b}[0m [   1.7s] 157 tests run: 156 passed, 1 failed, 0 skipped"
+            ),
+            Some((156, 1)),
+            "nextest, in colour"
+        );
+        assert_eq!(
+            ran("===== 5 passed, 1 failed in 0.12s ====="),
+            Some((5, 1)),
+            "pytest"
+        );
+        assert_eq!(ran("2 checks passed\nTests are in tests/"), None);
+        // A file that quotes a runner is not a run of it.
+        let quoted = serde_json::json!({"type": "text", "file": {"numLines": 1}});
+        assert_eq!(result("Tests  6 passed (6)", false, quoted).tests, None);
+        assert_eq!(
+            result(
+                "Exit code 1\nTests  1 failed | 5 passed (6)",
+                true,
+                Value::Null
+            )
+            .detail,
+            Some("1 failed · 5 passed".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_edits_result_says_where_it_went_unless_it_is_too_long() {
+        let patch = |lines: Vec<&str>| {
+            serde_json::json!({"structuredPatch": [
+                {"oldStart": 3, "oldLines": 1, "newStart": 3, "newLines": 2, "lines": lines},
+            ]})
+        };
+        let edited = result(
+            "ok",
+            false,
+            patch(vec![" a", "+b", "\\ No newline at end of file"]),
+        );
+        assert_eq!(
+            edited.hunks,
+            [Hunk {
+                old_start: 3,
+                new_start: 3,
+                lines: vec![" a".into(), "+b".into()],
+            }]
+        );
+        let long = result("ok", false, patch(vec!["+x"; HUNK_LINES + 1]));
+        assert_eq!(long.hunks, []);
     }
 }

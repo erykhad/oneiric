@@ -11,9 +11,10 @@ use oneiric_engine::{
 };
 use oneiric_protocol::ServerMessage;
 use oneiric_protocol::transcript::{
-    self as wire, WireApprovalOutcome, WireEntry, WireEntryAt, WireFileChange, WireStreaming,
-    WireTask, WireTaskActivity, WireTaskKind, WireTaskStatus, WireToolCall, WireToolKind,
-    WireToolStatus, WireTurn, WireTurnEnding, WireTurnHeader, WireTurnOutcome, WireTurnUsage,
+    self as wire, WireApprovalOutcome, WireDiffHunk, WireEntry, WireEntryAt, WireFileChange,
+    WireStreaming, WireTask, WireTaskActivity, WireTaskKind, WireTaskStatus, WireTestRun,
+    WireToolCall, WireToolKind, WireToolStatus, WireTurn, WireTurnEnding, WireTurnHeader,
+    WireTurnOutcome, WireTurnUsage,
 };
 
 use crate::transcript::LiveStreaming;
@@ -136,7 +137,7 @@ fn task(task: &Task) -> WireTask {
         tool_call: task.tool_id.clone(),
         description: task.description.clone(),
         agent_type: task.agent_type.clone(),
-        model: task.model.clone(),
+        model: task.model.as_deref().map(super::composer::model_label),
         background: task.background,
         turn: task.turn,
         status,
@@ -190,6 +191,7 @@ fn header(header: &TurnHeader) -> WireTurnHeader {
     WireTurnHeader {
         turn: header.turn,
         prompt: header.prompt.clone(),
+        attachments: super::composer::attachments(&header.attachments),
         started_at_ms: header.started_at.as_millis(),
         ending: header
             .ending
@@ -230,6 +232,7 @@ fn ending(ending: &TurnEnding, stop_requested: bool) -> WireTurnEnding {
             cache_read_input_tokens: usage.cache_read_input_tokens,
             cost_micro_usd: usage.cost_micro_usd,
         }),
+        model: ending.model.as_deref().map(super::composer::model_label),
     }
 }
 
@@ -244,6 +247,8 @@ fn entry(entry: &Entry) -> WireEntry {
             call,
             status,
             output,
+            detail,
+            tests,
             background,
         } => WireEntry::Tool(WireToolCall {
             id: call.id.clone(),
@@ -255,6 +260,15 @@ fn entry(entry: &Entry) -> WireEntry {
                 added: change.added.clone(),
                 lines_removed: change.lines_removed,
                 lines_added: change.lines_added,
+                hunks: change
+                    .hunks
+                    .iter()
+                    .map(|hunk| WireDiffHunk {
+                        old_start: hunk.old_start,
+                        new_start: hunk.new_start,
+                        lines: hunk.lines.clone(),
+                    })
+                    .collect(),
             }),
             status: status.map(|status| match status {
                 ToolStatus::Succeeded => WireToolStatus::Succeeded,
@@ -263,6 +277,12 @@ fn entry(entry: &Entry) -> WireEntry {
                 ToolStatus::Stopped => WireToolStatus::Stopped,
             }),
             output: output.clone(),
+            detail: detail.clone(),
+            tests: tests.map(|tests| WireTestRun {
+                passed: tests.passed,
+                failed: tests.failed,
+            }),
+            started_at_ms: call.started_at.map(|at| at.as_millis()),
             background: *background,
         }),
         Entry::Approval { request, outcome } => WireEntry::Approval {
@@ -317,6 +337,7 @@ mod tests {
 
     fn ended(outcome: TurnOutcome, stop_requested: bool) -> WireTurnOutcome {
         let ending = TurnEnding {
+            model: None,
             outcome,
             reply: Some("You've hit your session limit".into()),
             ended_at: Timestamp::from_millis(5),
@@ -379,11 +400,7 @@ mod tests {
         };
         assert_eq!(
             sent(TaskKind::Subagent, Some("claude-haiku-5-5")),
-            (
-                WireTaskKind::Subagent,
-                None,
-                Some("claude-haiku-5-5".into())
-            )
+            (WireTaskKind::Subagent, None, Some("Haiku 5.5".into()))
         );
         assert_eq!(
             sent(TaskKind::Command, None),

@@ -390,7 +390,8 @@ impl StartPicker {
             (Some(issue), base) => WireStartFrom::Issue {
                 number: issue.number,
                 title: issue.title.clone(),
-                seed: true,
+                // It goes with the first message, as an attachment.
+                seed: false,
                 base: base.clone(),
             },
             (None, Some(name)) => WireStartFrom::BaseBranch { name: name.clone() },
@@ -515,7 +516,7 @@ mod tests {
             WireStartFrom::Issue {
                 number: 12345,
                 title: "CSV export breaks on emoji".into(),
-                seed: true,
+                seed: false,
                 base: None,
             }
         );

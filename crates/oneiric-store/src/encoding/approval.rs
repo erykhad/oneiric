@@ -4,7 +4,7 @@
 //! before then reads as a tool call, and its answers as before. What
 //! "always allow" grants, and allowing always, came with schema 12; a
 //! request stored before then offers nothing to always allow. Who asks
-//! came with schema 19; before, it is not known to be a subagent. Own
+//! came with schema 20; before, it is not known to be a subagent. Own
 //! types, mapped explicitly, for the same reason as the events'.
 
 use oneiric_core::{
@@ -58,7 +58,7 @@ pub(super) struct StoredAnswer {
     other: Option<String>,
 }
 
-/// The subagent that asked (schema 19).
+/// The subagent that asked (schema 20).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct StoredAsker {
     agent_id: String,
@@ -129,6 +129,11 @@ impl From<StoredAlways> for AlwaysAllow {
 pub(super) enum StoredPermissionMode {
     Default,
     AcceptEdits,
+    /// This and the rest: schema 19.
+    Plan,
+    Auto,
+    DontAsk,
+    BypassPermissions,
 }
 
 /// How an approval ended, as stored in `approval_resolved`: a word for
@@ -253,6 +258,10 @@ impl From<PermissionMode> for StoredPermissionMode {
         match mode {
             PermissionMode::Default => Self::Default,
             PermissionMode::AcceptEdits => Self::AcceptEdits,
+            PermissionMode::Plan => Self::Plan,
+            PermissionMode::Auto => Self::Auto,
+            PermissionMode::DontAsk => Self::DontAsk,
+            PermissionMode::BypassPermissions => Self::BypassPermissions,
         }
     }
 }
@@ -262,6 +271,10 @@ impl From<StoredPermissionMode> for PermissionMode {
         match mode {
             StoredPermissionMode::Default => Self::Default,
             StoredPermissionMode::AcceptEdits => Self::AcceptEdits,
+            StoredPermissionMode::Plan => Self::Plan,
+            StoredPermissionMode::Auto => Self::Auto,
+            StoredPermissionMode::DontAsk => Self::DontAsk,
+            StoredPermissionMode::BypassPermissions => Self::BypassPermissions,
         }
     }
 }

@@ -44,6 +44,7 @@ async fn send(client: &mut Client<()>, command: WireCommand) -> Reply {
 
 async fn create_thread(client: &mut Client<()>) -> ThreadId {
     let command = WireCommand::CreateThread {
+        setup: Default::default(),
         issue: None,
         model: None,
         title: "t".into(),
@@ -57,6 +58,7 @@ async fn create_thread(client: &mut Client<()>) -> ThreadId {
 
 fn message(thread_id: ThreadId, text: &str) -> WireCommand {
     WireCommand::SendMessage {
+        attachments: Vec::new(),
         thread_id,
         text: text.into(),
     }
@@ -134,6 +136,7 @@ async fn a_threads_own_model_starts_claude_and_a_later_choice_switches_it() {
     let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
     let mut client = connect(&daemon).await;
     let command = WireCommand::CreateThread {
+        setup: Default::default(),
         title: "t".into(),
         project_id: None,
         model: Some("haiku".into()),
@@ -235,6 +238,7 @@ async fn claudes_own_pick_names_no_model() {
     let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
     let mut client = connect(&daemon).await;
     let command = WireCommand::CreateThread {
+        setup: Default::default(),
         title: "t".into(),
         project_id: None,
         model: Some("default".into()),
@@ -281,7 +285,7 @@ async fn until_queue(
                     .eq(queued.iter().copied())
                 && thread.queue_paused == paused
             {
-                return thread;
+                return *thread;
             }
         }
     };
@@ -474,7 +478,7 @@ async fn until_asked(client: &mut Client<()>, id: ThreadId) -> WireThread {
                 && thread.thread_id == id
                 && thread.status == WireThreadStatus::NeedsApproval
             {
-                return thread;
+                return *thread;
             }
         }
     };
@@ -722,6 +726,45 @@ async fn always_allowing_an_edit_keeps_the_thread_accepting_edits_after_a_restar
     assert_eq!(launches.len(), 2);
     assert_eq!(launches[0].permission_mode, PermissionMode::Default);
     assert_eq!(launches[1].permission_mode, PermissionMode::AcceptEdits);
+}
+
+/// Always allowing an edit has Claude accept edits by itself, so going back
+/// to Supervised is told to it, though that is the mode it started in.
+#[tokio::test]
+async fn supervised_after_always_allowing_edits_reaches_claude() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "tool-allowed", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(&mut client, message(id, "Write hi to hello.txt")).await;
+    until_asked(&mut client, id).await;
+    let always = resolve(id, WRITE_REQUEST, WireApprovalDecision::AllowAlways);
+    assert_eq!(send(&mut client, always).await, Reply::Accepted);
+    until_status(&mut client, id, WireThreadStatus::Idle).await;
+    let told = |claude: &FakeClaude| {
+        claude
+            .written()
+            .iter()
+            .filter(|line| {
+                line["request"]["subtype"] == "set_permission_mode"
+                    && line["request"]["mode"] == "default"
+            })
+            .count()
+    };
+    let before = told(&claude);
+    let supervised = WireCommand::SetPermissionMode {
+        thread_id: id,
+        mode: WirePermissionMode::Default,
+    };
+    assert_eq!(send(&mut client, supervised).await, Reply::Accepted);
+    let wait = async {
+        while told(&claude) == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("claude was not told to ask again");
 }
 
 #[tokio::test]

@@ -37,6 +37,7 @@ mod effect;
 mod event;
 mod git;
 mod ids;
+mod message;
 mod root;
 mod start;
 mod state;
@@ -57,14 +58,17 @@ pub use effect::Effect;
 pub use event::{Event, Subject};
 pub use git::{GitAction, GitRun, GitRunState, GitStep, TurnPoint, thread_branch};
 pub use ids::{ProjectId, ThreadId, Timestamp};
+pub use message::{Attachment, ThreadSetup, UserMessage};
 pub use root::ProjectRoot;
 pub use start::{IssueRef, StartFrom, issue_branch};
 pub use state::{Project, SetupFailure, State, Thread, Worktree, WorktreeState};
 pub use tasks::{Task, TaskState, ThreadTasks, ToolUse};
 pub use transcript::{
-    Changed, Entry, FileChange, ItemKind, KnownTask, SubagentTranscript, TaskEnded, TaskKind,
-    TaskNames, TaskStarted, TaskStatus, ToolCall, ToolKind, ToolStatus, TranscriptItem, TurnEnding,
-    TurnTranscript, fold_turns, turn_of,
+    Changed, DiffHunk, Entry, FileChange, ItemKind, KnownTask, SubagentTranscript, TaskEnded,
+    TaskKind, TaskNames, TaskStarted, TaskStatus, TestRun, ToolCall, ToolKind, ToolResult,
+    ToolStatus, TranscriptItem, TurnEnding, TurnTranscript, fold_turns, turn_of,
 };
-pub use turn::{CurrentTurn, QueuedMessage, ThreadStatus, TurnOutcome, TurnUsage, WorkingFolder};
+pub use turn::{
+    ContextUse, CurrentTurn, QueuedMessage, ThreadStatus, TurnOutcome, TurnUsage, WorkingFolder,
+};
 pub use worktree::{SetupStep, SetupStepKind, SetupStepState, WorktreeStart};

@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 #[cfg(test)]
 use std::time::Duration;
 
@@ -186,10 +187,41 @@ pub(crate) fn play(steps: Vec<Step>) -> (Transport, JoinHandle<Report>) {
 /// Play `steps` leniently against the returned transport end (see the
 /// module's documentation), then answer the session's requests until it
 /// closes its end. Returns the lines the session wrote.
+#[cfg(test)]
 pub(crate) fn play_leniently(steps: Vec<Step>) -> (Transport, JoinHandle<Vec<Value>>) {
+    let written = Written::default();
+    let (session_end, player) = play_into(steps, written.clone());
+    let player = tokio::spawn(async move {
+        let _ = player.await;
+        written.lines()
+    });
+    (session_end, player)
+}
+
+/// The lines a session wrote to its player so far.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Written(Arc<Mutex<Vec<Value>>>);
+
+impl Written {
+    fn push(&self, line: Value) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(line);
+    }
+
+    pub(crate) fn lines(&self) -> Vec<Value> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// [`play_leniently`], adding each line to `written` as it comes.
+pub(crate) fn play_into(steps: Vec<Step>, written: Written) -> (Transport, JoinHandle<()>) {
     let (session_end, mut claude) = Transport::pair();
     let player = tokio::spawn(async move {
-        let mut written = Vec::new();
         // Recorded request ids of the session's requests, and the ids the
         // session gave them.
         let mut ids: HashMap<String, String> = HashMap::new();
@@ -198,12 +230,12 @@ pub(crate) fn play_leniently(steps: Vec<Step>) -> (Transport, JoinHandle<Vec<Val
                 Step::Out(line) => {
                     let line = with_session_ids(line, &ids);
                     if claude.outgoing.send(line).is_err() {
-                        return written;
+                        return;
                     }
                 }
                 Step::In(expected) => loop {
                     let Some(line) = claude.incoming.recv().await else {
-                        return written;
+                        return;
                     };
                     let line: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
                     written.push(line.clone());
@@ -226,7 +258,7 @@ pub(crate) fn play_leniently(steps: Vec<Step>) -> (Transport, JoinHandle<Vec<Val
                     }
                 }
                 // Dropping our end closes the session's stdout.
-                Step::Exit => return written,
+                Step::Exit => return,
             }
         }
         // The recording is over; stay until the session closes its end.
@@ -235,7 +267,6 @@ pub(crate) fn play_leniently(steps: Vec<Step>) -> (Transport, JoinHandle<Vec<Val
             answer_unrecorded(&claude, &line);
             written.push(line);
         }
-        written
     });
     (session_end, player)
 }

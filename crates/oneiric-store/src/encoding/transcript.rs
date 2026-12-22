@@ -3,12 +3,13 @@
 //!
 //! A task's type, prompt and times, and what it used, came later (the
 //! subagents pane): optional fields, absent in what earlier builds wrote,
-//! and ignored by those builds, so they need no schema bump. A workflow's
-//! name and a subagent's model came with schema 19, as optional fields too.
+//! and ignored by those builds, so they need no schema bump. So did when a
+//! tool call ran, and what its result says besides its output. A workflow's
+//! name and a subagent's model came with schema 20, as optional fields too.
 
 use oneiric_core::{
-    FileChange, ItemKind, TaskEnded, TaskKind, TaskStarted, TaskStatus, Timestamp, ToolCall,
-    ToolKind, ToolStatus, TranscriptItem,
+    DiffHunk, FileChange, ItemKind, TaskEnded, TaskKind, TaskStarted, TaskStatus, TestRun,
+    Timestamp, ToolCall, ToolKind, ToolResult, ToolStatus, TranscriptItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -44,12 +45,21 @@ enum StoredKind {
         target: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         change: Option<StoredChange>,
+        /// Milliseconds since the Unix epoch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<u64>,
     },
     ToolResult {
         id: String,
         status: StoredToolStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tests: Option<StoredTests>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hunks: Vec<StoredHunk>,
     },
     TaskStarted {
         task_id: String,
@@ -105,6 +115,19 @@ enum StoredToolKind {
     Other,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct StoredTests {
+    passed: u32,
+    failed: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredHunk {
+    old_start: u32,
+    new_start: u32,
+    lines: Vec<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct StoredChange {
     removed: String,
@@ -149,11 +172,26 @@ impl From<&TranscriptItem> for StoredItem {
                     lines_removed: change.lines_removed,
                     lines_added: change.lines_added,
                 }),
+                started_at: call.started_at.map(Timestamp::as_millis),
             },
-            ItemKind::ToolResult { id, status, output } => StoredKind::ToolResult {
-                id: id.clone(),
-                status: (*status).into(),
-                output: output.clone(),
+            ItemKind::ToolResult(result) => StoredKind::ToolResult {
+                id: result.id.clone(),
+                status: result.status.into(),
+                output: result.output.clone(),
+                detail: result.detail.clone(),
+                tests: result.tests.map(|tests| StoredTests {
+                    passed: tests.passed,
+                    failed: tests.failed,
+                }),
+                hunks: result
+                    .hunks
+                    .iter()
+                    .map(|hunk| StoredHunk {
+                        old_start: hunk.old_start,
+                        new_start: hunk.new_start,
+                        lines: hunk.lines.clone(),
+                    })
+                    .collect(),
             },
             ItemKind::TaskStarted(started) => StoredKind::TaskStarted {
                 task_id: started.task_id.clone(),
@@ -197,6 +235,7 @@ impl From<StoredItem> for TranscriptItem {
                 tool_kind,
                 target,
                 change,
+                started_at,
             } => ItemKind::ToolCall(ToolCall {
                 id,
                 tool,
@@ -207,13 +246,36 @@ impl From<StoredItem> for TranscriptItem {
                     added: change.added,
                     lines_removed: change.lines_removed,
                     lines_added: change.lines_added,
+                    // Its result has them.
+                    hunks: Vec::new(),
                 }),
+                started_at: started_at.map(Timestamp::from_millis),
             }),
-            StoredKind::ToolResult { id, status, output } => ItemKind::ToolResult {
+            StoredKind::ToolResult {
+                id,
+                status,
+                output,
+                detail,
+                tests,
+                hunks,
+            } => ItemKind::ToolResult(ToolResult {
                 id,
                 status: status.into(),
                 output,
-            },
+                detail,
+                tests: tests.map(|tests| TestRun {
+                    passed: tests.passed,
+                    failed: tests.failed,
+                }),
+                hunks: hunks
+                    .into_iter()
+                    .map(|hunk| DiffHunk {
+                        old_start: hunk.old_start,
+                        new_start: hunk.new_start,
+                        lines: hunk.lines,
+                    })
+                    .collect(),
+            }),
             StoredKind::TaskStarted {
                 task_id,
                 tool_id,
