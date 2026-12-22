@@ -82,10 +82,15 @@ pub use file::{footprint, remove, restore, snapshot};
 /// permission mode for a thread, and the `apply_permission_mode` effect;
 /// the `undo_turn` git action; and what a turn's end and a tool's result
 /// say besides; which a build at 18 cannot read (or would ignore, sending a
-/// message without what was attached). 20 added terminal threads (ADR
-/// 0026): the `terminal_thread_started` event, which a build at 19 cannot
-/// read.
-pub const SCHEMA_VERSION: u32 = 20;
+/// message without what was attached). 20 added clearer subagents, as
+/// optional fields a build at 19 would ignore (showing a workflow as a
+/// command): a workflow's name in a task's start, and the model that wrote a
+/// subagent's piece, in `transcript_recorded`, and the subagent that asks
+/// (`asked_by`) in `approval_requested`; and stopping one task, the
+/// `stop_task` effect, which a build at 19 cannot read; what was stored
+/// before reads as it did. 21 added terminal threads (ADR 0026): the
+/// `terminal_thread_started` event, which a build at 20 cannot read.
+pub const SCHEMA_VERSION: u32 = 21;
 
 #[cfg(feature = "test-support")]
 pub use event_log::testing;

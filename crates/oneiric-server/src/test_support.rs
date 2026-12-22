@@ -21,8 +21,8 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use oneiric_core::Timestamp;
-use oneiric_engine::{Clock, EngineHandle};
+use oneiric_core::{Effect, Timestamp};
+use oneiric_engine::{Clock, EffectContext, EffectFuture, EngineHandle, Executor};
 pub use oneiric_github::testing::{FakeGh, recorded};
 pub use oneiric_github::{Checks, IssueText, OpenPull, PrState, PullRequest, Review};
 use oneiric_protocol::settings::SettingOverride;
@@ -157,6 +157,25 @@ impl CommitDrafter for NoClaude {
     }
 }
 
+/// What a test daemon's commits asked for, kept across restarts.
+type Effects = Arc<Mutex<Vec<Effect>>>;
+
+/// The daemon's own executor, with every effect noted as it is asked for.
+struct Noting {
+    executor: crate::DaemonExecutor,
+    effects: Effects,
+}
+
+impl Executor for Noting {
+    fn run(&self, effect: &Effect, ctx: EffectContext) -> EffectFuture {
+        self.effects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(effect.clone());
+        self.executor.run(effect, ctx)
+    }
+}
+
 impl CommandLister for NoClaude {
     fn list(&self, _: std::path::PathBuf) -> Listing {
         Box::pin(async { Err(CommandsError::NotFound(FindError::NotInstalled)) })
@@ -199,6 +218,7 @@ pub struct TestDaemon {
     claude_config: Option<oneiric_provider_claude::ConfigFeed>,
     /// What reads GitHub; kept across restarts.
     github: crate::GithubServices,
+    effects: Effects,
 }
 
 /// Terminals that keep what they show next to `config`'s settings.
@@ -307,6 +327,7 @@ impl TestDaemon {
             terminals,
             claude_config: None,
             github: github_services(FakeGh::not_installed()),
+            effects: Effects::default(),
         };
         daemon.running = Running::serve(
             listener,
@@ -321,6 +342,7 @@ impl TestDaemon {
                 Arc::clone(&daemon.github.gh),
                 daemon.terminals.clone(),
             ),
+            Arc::clone(&daemon.effects),
             daemon.terminals.clone(),
         );
         daemon
@@ -425,6 +447,15 @@ impl TestDaemon {
         read.into_iter().map(|stored| stored.event).collect()
     }
 
+    /// Every effect the daemon's commits asked for so far, in order, since
+    /// it first started.
+    pub fn effects(&self) -> Vec<Effect> {
+        self.effects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Stop the daemon (closing every connection) and start it again on the
     /// same port and the same log.
     pub async fn restart(&mut self) {
@@ -463,6 +494,7 @@ impl TestDaemon {
                 Arc::clone(&self.github.gh),
                 self.terminals.clone(),
             ),
+            Arc::clone(&self.effects),
             self.terminals.clone(),
         );
     }
@@ -478,6 +510,10 @@ impl Running {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is a service of its own the daemon starts"
+    )]
     fn serve(
         listener: TcpListener,
         store: Store,
@@ -485,10 +521,12 @@ impl Running {
         claude: crate::ClaudeServices,
         github: crate::GithubServices,
         executor: crate::DaemonExecutor,
+        effects: Effects,
         terminals: crate::Terminals,
     ) -> Self {
         let clock = FixedClock(Timestamp::from_millis(FIXED_NOW_MS));
         let streaming = executor.streaming();
+        let executor = Noting { executor, effects };
         let engine = oneiric_engine::spawn(store, clock, executor).expect("engine");
         let (stop, stopped) = oneshot::channel::<()>();
         let served = engine.clone();

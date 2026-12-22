@@ -34,6 +34,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-26-intel]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
@@ -49,8 +50,17 @@ jobs:
             # about them before its first prompt.
             zsh -fc 'autoload -Uz compaudit; compaudit' | xargs -r sudo chmod go-w
           else
-            brew install fish
+            # fish's own package: Homebrew has none built for Intel, and
+            # would spend hours building it.
+            curl -fsSL -o "$RUNNER_TEMP/fish.pkg" \
+              https://github.com/fish-shell/fish-shell/releases/download/4.10.0/fish-4.10.0.pkg
+            echo "079c9d7b691e316472223af0be9cbb3916aea29d8edba3bdb8fda0f9f51fe21b  $RUNNER_TEMP/fish.pkg" |
+              shasum -a 256 -c -
+            sudo installer -pkg "$RUNNER_TEMP/fish.pkg" -target /
           fi
+          # A shell that is not there is not tested, and nothing would say so.
+          zsh --version
+          fish --version
       - run: cargo nextest run --locked --no-fail-fast -p oneiric-pty
 
   windows:

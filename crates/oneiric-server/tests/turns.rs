@@ -10,10 +10,10 @@
 use std::time::Duration;
 
 use oneiric_client::{Client, Incoming, Reply, Resume};
-use oneiric_core::{ApprovalOutcome, Event, TurnOutcome};
+use oneiric_core::{ApprovalOutcome, Event, ItemKind, TranscriptItem, TurnOutcome};
 use oneiric_protocol::{
     ServerMessage, ThreadId, WireAlwaysAllow, WireAnswer, WireApproval, WireApprovalDecision,
-    WireCommand, WirePermissionMode, WireRequestKind, WireThread, WireThreadStatus,
+    WireAsker, WireCommand, WirePermissionMode, WireRequestKind, WireThread, WireThreadStatus,
 };
 use oneiric_server::test_support::{FakeClaude, PermissionMode, Recorded, TestDaemon};
 
@@ -337,6 +337,51 @@ async fn a_message_while_a_turn_runs_is_queued() {
     assert_eq!(empty, Reply::Rejected("message must not be empty".into()));
 }
 
+/// Stopping one task is asked of the thread's `claude` and touches nothing
+/// else: the turn runs on. It is not judged whether there is such a task.
+#[tokio::test]
+async fn stopping_one_task_leaves_the_turn_running() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "interrupt", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    let stop = |thread_id| WireCommand::StopTask {
+        thread_id,
+        task_id: "bmw9dtyuy".into(),
+    };
+    send(&mut client, message(id, SLEEP)).await;
+    until_status(&mut client, id, WireThreadStatus::Running).await;
+    let logged = daemon.events().len();
+    assert_eq!(send(&mut client, stop(id)).await, Reply::Accepted);
+
+    let asked = oneiric_core::Effect::StopTask {
+        thread_id: oneiric_core::ThreadId::new(id.get()),
+        task_id: "bmw9dtyuy".into(),
+    };
+    assert_eq!(
+        daemon.effects().iter().filter(|e| **e == asked).count(),
+        1,
+        "{:#?}",
+        daemon.effects()
+    );
+    let after = daemon.events().split_off(logged);
+    assert!(
+        !after.iter().any(|event| matches!(
+            event,
+            Event::TurnStopRequested { .. } | Event::TurnEnded { .. }
+        )),
+        "{after:#?}"
+    );
+    assert_eq!(
+        daemon_row(&daemon, id).await.status,
+        WireThreadStatus::Running
+    );
+    assert_eq!(
+        send(&mut client, stop(ThreadId::new(9))).await,
+        Reply::Rejected("thread-9 does not exist".into())
+    );
+}
+
 /// Send Now stops the running turn and sends that message as soon as it
 /// has ended, and nothing else; when that turn completes, the queue goes
 /// on with the next message.
@@ -480,6 +525,7 @@ async fn a_tool_call_waits_for_approval_and_once_allowed_the_turn_finishes() {
     assert_eq!(
         row.approvals,
         [WireApproval {
+            asked_by: None,
             request_id: WRITE_REQUEST.into(),
             tool: "Write".into(),
             subject: "<project>\\hello.txt".into(),
@@ -517,6 +563,120 @@ async fn a_tool_call_waits_for_approval_and_once_allowed_the_turn_finishes() {
     assert!(
         matches!(&again, Reply::Rejected(reason) if reason.contains("has no approval")),
         "{again:?}"
+    );
+}
+
+/// The subagent of the 2.1.352 `subagent-approval*` recordings.
+fn hello_subagent() -> WireAsker {
+    WireAsker {
+        agent_id: "00000000000000002".into(),
+        agent_type: Some("general-purpose".into()),
+        description: Some("Create hello.txt file".into()),
+        workflow: None,
+    }
+}
+
+#[tokio::test]
+async fn a_subagents_approval_says_which_subagent_asks() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "subagent-approval", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(&mut client, message(id, "Have a subagent write hello.txt")).await;
+
+    let row = until_asked(&mut client, id).await;
+    assert_eq!(row.approvals.len(), 1);
+    assert_eq!(row.approvals[0].tool, "Write");
+    assert_eq!(row.approvals[0].asked_by, Some(hello_subagent()));
+    let request_id = row.approvals[0].request_id.clone();
+    let allow = resolve(id, &request_id, WireApprovalDecision::Allow);
+    assert_eq!(send(&mut client, allow).await, Reply::Accepted);
+    until_status(&mut client, id, WireThreadStatus::Idle).await;
+    assert_eq!(
+        turn_ends(&daemon.events()),
+        [(TurnOutcome::Completed, Some("done".into()))]
+    );
+}
+
+/// A background subagent asks after `claude` wrote the turn's `result`.
+/// `claude` reports no idle in between, so the thread's turn still runs:
+/// the request joins it, waits, and is answered.
+#[tokio::test]
+async fn a_background_subagent_that_asks_after_the_result_is_answered() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "subagent-approval-background", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(
+        &mut client,
+        message(id, "Write hello.txt in the background"),
+    )
+    .await;
+
+    let row = until_asked(&mut client, id).await;
+    assert_eq!(row.approvals.len(), 1);
+    assert_eq!(row.approvals[0].asked_by, Some(hello_subagent()));
+    // The reply `claude` ended on is in, and nothing was answered for the
+    // user.
+    let events = daemon.events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::TranscriptRecorded { item: TranscriptItem { parent: None, kind: ItemKind::Text { text }, .. }, .. }
+            if text.starts_with("Launched the background agent")
+    )));
+    assert_eq!(approvals_resolved(&events), []);
+    assert_eq!(turn_ends(&events), []);
+
+    let request_id = row.approvals[0].request_id.clone();
+    let allow = resolve(id, &request_id, WireApprovalDecision::Allow);
+    assert_eq!(send(&mut client, allow).await, Reply::Accepted);
+    until_status(&mut client, id, WireThreadStatus::Idle).await;
+    let events = daemon.events();
+    assert_eq!(
+        approvals_resolved(&events),
+        [(request_id, ApprovalOutcome::Allowed)]
+    );
+    assert_eq!(
+        turn_ends(&events),
+        [(TurnOutcome::Completed, Some("done".into()))]
+    );
+}
+
+/// The Workflow call is the thread's own agent asking; what one of the
+/// workflow's agents asks names that agent and its workflow.
+#[tokio::test]
+async fn a_workflows_agent_that_asks_is_named_with_its_workflow() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "workflow", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(&mut client, message(id, "Run a workflow of two agents")).await;
+
+    let mut asked = Vec::new();
+    for _ in 0..2 {
+        let row = until_asked(&mut client, id).await;
+        let [approval] = &row.approvals[..] else {
+            panic!("{row:?}")
+        };
+        asked.push((approval.tool.clone(), approval.asked_by.clone()));
+        let allow = resolve(id, &approval.request_id, WireApprovalDecision::Allow);
+        assert_eq!(send(&mut client, allow).await, Reply::Accepted);
+    }
+    until_status(&mut client, id, WireThreadStatus::Idle).await;
+    assert_eq!(
+        asked,
+        [
+            ("Workflow".into(), None),
+            (
+                "Write".into(),
+                Some(WireAsker {
+                    agent_id: "00000000000000004".into(),
+                    agent_type: None,
+                    description: Some("blue".into()),
+                    workflow: Some("red-blue".into()),
+                })
+            ),
+        ]
     );
 }
 

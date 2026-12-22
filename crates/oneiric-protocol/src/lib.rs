@@ -66,7 +66,7 @@
 //! [`ClientMessage::ReadTranscript`]. A page holds whole turns, oldest
 //! first; a change no newer than the page (by `seq`) is already in it.
 //! After the page come the thread's tasks ([`ServerMessage::Tasks`]: its
-//! subagents and background commands), then each change to one
+//! subagents, background commands and workflows), then each change to one
 //! ([`ServerMessage::TaskChanged`]), and the git status of its working
 //! folder ([`ServerMessage::GitStatus`]), again after each turn ends, when
 //! its worktree becomes ready, when the client sends
@@ -574,8 +574,8 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         streaming: Option<transcript::WireStreaming>,
     },
-    /// The tasks of the thread a client follows (its subagents and
-    /// background commands), in the order they started, as of the event
+    /// The tasks of the thread a client follows (its subagents,
+    /// background commands and workflows), in the order they started, as of the event
     /// at `seq`: they replace the ones the client knew.
     Tasks {
         thread_id: ThreadId,
@@ -588,11 +588,12 @@ pub enum ServerMessage {
     TaskChanged {
         thread_id: ThreadId,
         seq: u64,
-        task: transcript::WireTask,
+        // Boxed, as `transcript_changed`'s entry.
+        task: Box<transcript::WireTask>,
     },
     /// The subagent a client follows, as of the event at `seq`: what it
     /// was asked (`prompt`, if known) and its conversation so far. A task
-    /// the thread does not have, or a command, has no entries.
+    /// the thread does not have, a command or a workflow has no entries.
     SubagentTranscript {
         thread_id: ThreadId,
         task_id: String,
@@ -607,6 +608,7 @@ pub enum ServerMessage {
         thread_id: ThreadId,
         task_id: String,
         seq: u64,
+        // Boxed, as `transcript_changed`'s.
         entry: Box<transcript::WireEntryAt>,
     },
     /// The git status of the thread a client follows, as the daemon just
@@ -903,6 +905,15 @@ pub enum WireCommand {
     StopTurn {
         thread_id: ThreadId,
     },
+    /// Stop the thread's task `task_id` (a subagent, a background command
+    /// or a workflow) alone: its turn, its queue and its other tasks go
+    /// on. The task shows as stopped once the agent says it has ended
+    /// (`task_changed`). Accepted, and nothing changes, for one that has
+    /// ended already.
+    StopTask {
+        thread_id: ThreadId,
+        task_id: String,
+    },
     /// Send turn `turn`'s message again, as a new turn, as `send_message`
     /// would (queued while a turn runs). The daemon looks the message up.
     /// Rejected unless the thread's row lists the turn in `retry_turns`.
@@ -1103,7 +1114,18 @@ impl ProjectId {
 /// A thread's id on the wire: a bare number, allocated by the daemon,
 /// never by clients.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[serde(transparent)]
 pub struct ThreadId(u64);
@@ -1149,7 +1171,8 @@ pub struct WireProject {
 }
 
 /// A thread as clients show it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+// The default is an idle thread with nothing set, for tests and fixtures.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireThread {
     pub thread_id: ThreadId,
     /// The project the thread belongs to; `null` for none.
@@ -1356,7 +1379,29 @@ pub struct WireApproval {
     /// to).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub always: Option<WireAlwaysAllow>,
+    /// The subagent that asks; left out when the thread's own agent does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<WireAsker>,
     pub requested_at_ms: u64,
+}
+
+/// The subagent an approval comes from. One with nothing but its
+/// `agent_id` is a subagent the daemon does not know.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireAsker {
+    /// The agent's id for it: its task's `task_id`, unless it has a
+    /// `workflow`.
+    pub agent_id: String,
+    /// Its type (`general-purpose`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    /// What it was started to do, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The name of the workflow whose agent it is; left out for a subagent
+    /// of the thread's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
 }
 
 /// A message waiting in a thread's queue.
@@ -1545,6 +1590,7 @@ mod tests {
             archived_at_ms: None,
             status: WireThreadStatus::NeedsApproval,
             approvals: vec![WireApproval {
+                asked_by: None,
                 request_id: "r1".into(),
                 tool: "Bash".into(),
                 subject: "cargo test".into(),
@@ -1569,11 +1615,47 @@ mod tests {
         assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
     }
 
+    /// A request a subagent makes says which; one it does not know has
+    /// only its id.
+    #[test]
+    fn an_approval_says_which_subagent_asks() {
+        let asked = |asked_by| WireApproval {
+            request_id: "r1".into(),
+            tool: "Write".into(),
+            subject: "hello.txt".into(),
+            description: None,
+            tool_call: None,
+            kind: WireRequestKind::Tool,
+            always: None,
+            asked_by: Some(asked_by),
+            requested_at_ms: 5,
+        };
+        let known = asked(WireAsker {
+            agent_id: "a1".into(),
+            agent_type: Some("general-purpose".into()),
+            description: Some("Audit routes".into()),
+            workflow: None,
+        });
+        let json = r#"{"request_id":"r1","tool":"Write","subject":"hello.txt","asked_by":{"agent_id":"a1","agent_type":"general-purpose","description":"Audit routes"},"requested_at_ms":5}"#;
+        assert_eq!(serde_json::to_string(&known).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireApproval>(json).unwrap(), known);
+        let unknown = asked(WireAsker {
+            agent_id: "a3".into(),
+            agent_type: None,
+            description: None,
+            workflow: None,
+        });
+        let json = r#"{"request_id":"r1","tool":"Write","subject":"hello.txt","asked_by":{"agent_id":"a3"},"requested_at_ms":5}"#;
+        assert_eq!(serde_json::to_string(&unknown).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireApproval>(json).unwrap(), unknown);
+    }
+
     /// A question's and a plan's request say what they ask; their
     /// answers carry data, while allow and deny stay words.
     #[test]
     fn questions_and_plans_and_their_answers_wire_format() {
         let question = WireApproval {
+            asked_by: None,
             request_id: "q".into(),
             tool: "AskUserQuestion".into(),
             subject: "Which?".into(),
@@ -1917,6 +1999,17 @@ mod tests {
             thread_id: ThreadId::new(7),
         };
         let json = r#"{"type":"stop_turn","thread_id":7}"#;
+        assert_eq!(serde_json::to_string(&command).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
+    }
+
+    #[test]
+    fn stop_task_wire_format() {
+        let command = WireCommand::StopTask {
+            thread_id: ThreadId::new(7),
+            task_id: "a1b2".into(),
+        };
+        let json = r#"{"type":"stop_task","thread_id":7,"task_id":"a1b2"}"#;
         assert_eq!(serde_json::to_string(&command).unwrap(), json);
         assert_eq!(serde_json::from_str::<WireCommand>(json).unwrap(), command);
     }
@@ -2399,8 +2492,11 @@ mod tests {
             r#"{"type":"watch_subagent","thread_id":4,"task_id":"k1"}"#
         );
         let running = WireTask {
+            model: None,
+            workflow_name: None,
             task_id: "k1".into(),
             kind: WireTaskKind::Subagent,
+            tool_call: Some("toolu_1".into()),
             description: "Audit routes/reports".into(),
             agent_type: Some("general-purpose".into()),
             background: false,
@@ -2421,17 +2517,20 @@ mod tests {
             ServerMessage::Tasks {
                 thread_id: ThreadId::new(4),
                 seq: 30,
-                tasks: vec![running],
+                tasks: vec![running.clone()],
             },
-            r#"{"type":"tasks","thread_id":4,"seq":30,"tasks":[{"task_id":"k1","kind":"subagent","description":"Audit routes/reports","agent_type":"general-purpose","turn":2,"started_at_ms":1000,"tool_uses":1,"activity":{"tool":"Read","tool_kind":"read","target":"src/routes/reports.ts"}}]}"#,
+            r#"{"type":"tasks","thread_id":4,"seq":30,"tasks":[{"task_id":"k1","kind":"subagent","tool_call":"toolu_1","description":"Audit routes/reports","agent_type":"general-purpose","turn":2,"started_at_ms":1000,"tool_uses":1,"activity":{"tool":"Read","tool_kind":"read","target":"src/routes/reports.ts"}}]}"#,
         );
         round_trip(
             ServerMessage::TaskChanged {
                 thread_id: ThreadId::new(4),
                 seq: 31,
-                task: WireTask {
+                task: Box::new(WireTask {
+                    model: None,
+                    workflow_name: None,
                     task_id: "b1".into(),
                     kind: WireTaskKind::Command,
+                    tool_call: None,
                     description: "pnpm dev".into(),
                     agent_type: None,
                     background: true,
@@ -2443,9 +2542,45 @@ mod tests {
                     tool_uses: 0,
                     tokens: None,
                     activity: None,
-                },
+                }),
             },
             r#"{"type":"task_changed","thread_id":4,"seq":31,"task":{"task_id":"b1","kind":"command","description":"pnpm dev","background":true,"turn":2,"status":"failed","started_at_ms":1000,"ended_at_ms":3000,"duration_ms":2000}}"#,
+        );
+        round_trip(
+            ServerMessage::TaskChanged {
+                thread_id: ThreadId::new(4),
+                seq: 32,
+                task: Box::new(WireTask {
+                    model: Some("Haiku 5.5".into()),
+                    ..running
+                }),
+            },
+            r#"{"type":"task_changed","thread_id":4,"seq":32,"task":{"task_id":"k1","kind":"subagent","tool_call":"toolu_1","description":"Audit routes/reports","agent_type":"general-purpose","model":"Haiku 5.5","turn":2,"started_at_ms":1000,"tool_uses":1,"activity":{"tool":"Read","tool_kind":"read","target":"src/routes/reports.ts"}}}"#,
+        );
+        round_trip(
+            ServerMessage::TaskChanged {
+                thread_id: ThreadId::new(4),
+                seq: 32,
+                task: Box::new(WireTask {
+                    tool_call: None,
+                    task_id: "w1".into(),
+                    kind: WireTaskKind::Workflow,
+                    description: "Run two agents".into(),
+                    agent_type: None,
+                    model: None,
+                    workflow_name: Some("red-blue".into()),
+                    background: true,
+                    turn: 2,
+                    status: None,
+                    started_at_ms: Some(1_000),
+                    ended_at_ms: None,
+                    duration_ms: None,
+                    tool_uses: 0,
+                    tokens: None,
+                    activity: None,
+                }),
+            },
+            r#"{"type":"task_changed","thread_id":4,"seq":32,"task":{"task_id":"w1","kind":"workflow","description":"Run two agents","workflow_name":"red-blue","background":true,"turn":2,"started_at_ms":1000}}"#,
         );
         round_trip(
             ServerMessage::SubagentTranscript {
@@ -2476,6 +2611,7 @@ mod tests {
     #[test]
     fn always_allow_and_a_threads_own_mode_wire_format() {
         let rules = WireApproval {
+            asked_by: None,
             request_id: "r1".into(),
             tool: "Bash".into(),
             subject: "cargo test -p api".into(),

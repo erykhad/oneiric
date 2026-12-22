@@ -56,7 +56,7 @@ pub struct Run {
 impl Run {
     fn new(claude: &Path) -> Result<Self> {
         let project = tempfile::Builder::new()
-            .prefix("oneiric-claude-recording-")
+            .prefix(scrub::RECORDING_FOLDER)
             .tempdir()
             .context("creating the sample project")?;
         for (path, contents) in SAMPLE_PROJECT {
@@ -109,7 +109,7 @@ impl Run {
             s.literal(&slug(&text), "<project-slug>");
         }
         if let Some(name) = project.file_name() {
-            s.literal(&name.to_string_lossy(), "sample-project");
+            s.literal(&name.to_string_lossy(), scrub::RECORDING_FOLDER_PLACEHOLDER);
         }
         for account in account_strings(&self.recording.lines()) {
             s.literal(&account, "<account>");

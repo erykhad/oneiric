@@ -90,6 +90,7 @@ mod setup;
 mod sidebar;
 mod status;
 mod submissions;
+mod tasks;
 
 pub use self::approvals::{ALLOW_ALL_EDITS_LABEL, ALWAYS_ALLOW_LABEL, AlwaysButton, ApprovalCard};
 pub use self::queue::{QUEUE_PLACEHOLDER, QueueEntry, QueueList};
@@ -780,6 +781,15 @@ impl WorkspaceModel {
         &mut self.subagents
     }
 
+    /// Open subagent `task_id` in the subagents pane, showing the pane if
+    /// it is not shown: what its row in the conversation does.
+    pub fn open_subagent(&mut self, task_id: &str) {
+        self.subagents.open(task_id);
+        if !self.shows_panel(RightPanel::Subagents) {
+            self.toggle_panel(RightPanel::Subagents);
+        }
+    }
+
     /// Follow the subagent open in the subagents pane, if it is not
     /// followed yet: the thread and task to ask the daemon to follow
     /// (`None`: none) is returned. `None` when nothing changed.
@@ -868,7 +878,9 @@ impl WorkspaceModel {
                 retrying: &retrying,
                 answering: &answering,
                 approvals: &self.approvals(),
-                tasks: self.subagents.all(),
+                tasks: self
+                    .subagents
+                    .call_tasks(self.shows_panel(RightPanel::Subagents)),
                 open_pull_request: self.offers_pull_request(),
                 repository: matches!(self.changes.status(), Some(WireGitStatus::Repository(_))),
                 git_running: self.git_bar().is_some_and(|bar| bar.busy.is_some()),
@@ -1235,6 +1247,7 @@ impl WorkspaceModel {
     pub fn set_utc_offset(&mut self, offset_ms: i64) {
         self.utc_offset_ms = offset_ms;
         self.transcript.set_utc_offset(offset_ms);
+        self.subagents.set_utc_offset(offset_ms);
     }
 
     /// Start writing a new thread in `group`: the centre pane shows the
@@ -2105,9 +2118,13 @@ impl WorkspaceModel {
                 .project_id
                 .and_then(|project| self.project(project))
                 .map(|project| project.name.as_str());
-            approvals::cards(&thread.approvals, project, |request_id| {
-                self.submissions.answering(id, request_id)
-            })
+            let tasks = self.subagents.call_tasks(false);
+            approvals::cards(
+                &thread.approvals,
+                project,
+                |asker| tasks.asker(asker),
+                |request_id| self.submissions.answering(id, request_id),
+            )
         })
     }
 
@@ -2416,6 +2433,9 @@ impl WorkspaceModel {
         composer: &str,
     ) -> Option<Restore> {
         let pending = self.submissions.finish(id);
+        if pending == Some(Pending::StopTask) && outcome != CommandOutcome::Accepted {
+            self.subagents.stop_over(id);
+        }
         match outcome {
             CommandOutcome::Accepted => {
                 self.notice = None;
@@ -4681,6 +4701,7 @@ mod tests {
 
     fn bash(id: &str, command: &str) -> WireApproval {
         WireApproval {
+            asked_by: None,
             request_id: id.into(),
             tool: "Bash".into(),
             subject: command.into(),

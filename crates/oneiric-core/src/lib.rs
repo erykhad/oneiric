@@ -26,8 +26,8 @@
 //! ([`QueuedMessage`]) and is sent when the turn completes. What a turn
 //! shows (its replies, thoughts and tool calls) is recorded piece by
 //! piece ([`TranscriptItem`]) and folded per turn into what a client
-//! shows ([`TurnTranscript`]); the subagents and background commands its
-//! turns start are folded into the thread's tasks ([`ThreadTasks`]), and
+//! shows ([`TurnTranscript`]); the subagents, background commands and
+//! workflows its turns start are folded into the thread's tasks ([`ThreadTasks`]), and
 //! a subagent's own items into its conversation ([`SubagentTranscript`]).
 
 mod approval;
@@ -47,8 +47,8 @@ mod turn;
 mod worktree;
 
 pub use approval::{
-    AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, ApprovalRequest, PendingApproval,
-    PermissionMode, Question, QuestionOption, RequestKind,
+    AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, ApprovalRequest, Asker,
+    PendingApproval, PermissionMode, Question, QuestionOption, RequestKind,
 };
 pub use command::Command;
 pub use decide::{
@@ -65,8 +65,8 @@ pub use state::{Project, SetupFailure, State, TerminalPlace, Thread, Worktree, W
 pub use tasks::{Task, TaskState, ThreadTasks, ToolUse};
 pub use transcript::{
     Changed, DiffHunk, Entry, FileChange, ItemKind, KnownTask, SubagentTranscript, TaskEnded,
-    TaskNames, TaskStarted, TaskStatus, TestRun, ToolCall, ToolKind, ToolResult, ToolStatus,
-    TranscriptItem, TurnEnding, TurnTranscript, fold_turns, turn_of,
+    TaskKind, TaskNames, TaskStarted, TaskStatus, TestRun, ToolCall, ToolKind, ToolResult,
+    ToolStatus, TranscriptItem, TurnEnding, TurnTranscript, fold_turns, turn_of,
 };
 pub use turn::{
     ContextUse, CurrentTurn, QueuedMessage, ThreadStatus, TurnOutcome, TurnUsage, WorkingFolder,

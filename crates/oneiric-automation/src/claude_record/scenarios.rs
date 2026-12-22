@@ -23,12 +23,13 @@ pub struct Scenario {
     pub name: &'static str,
     pub run: fn(&mut Run) -> Result<()>,
     /// Recorded only when asked for by name, not by a run of every
-    /// scenario: it needs the login in a state it is rarely in.
+    /// scenario: it needs the login in a state it is rarely in, or records
+    /// something oneiric does not use, which is not worth the usage.
     pub only_when_named: bool,
 }
 
 /// Every scenario, in the order `record-claude` runs them.
-pub const ALL: [Scenario; 23] = [
+pub const ALL: [Scenario; 32] = [
     Scenario {
         name: "plain-turn",
         run: plain_turn,
@@ -72,6 +73,51 @@ pub const ALL: [Scenario; 23] = [
     Scenario {
         name: "subagent-background",
         run: subagent_background,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "subagent-approval",
+        run: subagent_approval,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "subagent-approval-background",
+        run: subagent_approval_background,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "stop-subagent",
+        run: stop_subagent,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "stop-subagent-idle",
+        run: stop_subagent_idle,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "stop-subagent-foreground",
+        run: stop_subagent_foreground,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "stop-subagent-asking",
+        run: stop_subagent_asking,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "stop-background-command",
+        run: stop_background_command,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "workflow",
+        run: workflow,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "host-tool",
+        run: host_tool,
         only_when_named: false,
     },
     Scenario {
@@ -372,6 +418,314 @@ fn until_notified_result(p: &mut Process<'_>) -> Result<()> {
     })
 }
 
+/// Whether `line` is a tool call named `tool` reported by the main thread
+/// (`agent` false) or by a subagent.
+fn calls(line: &Value, tool: &str, agent: bool) -> bool {
+    line["type"] == "assistant"
+        && line["agent_id"].is_string() == agent
+        && line["message"]["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|b| b["name"] == tool))
+}
+
+/// Run until the `result` after the end of the subagent `prompt` starts,
+/// allowing every tool; fails if no subagent asked to use one.
+fn approve_a_subagent(run: &mut Run, prompt: &str) -> Result<()> {
+    let mut p = start(run, &[])?;
+    p.user(prompt)?;
+    let mut asked = false;
+    let mut notified = false;
+    p.until(TURN_TIMEOUT, |p, line| {
+        if is_tool_request(line) {
+            asked |= line["request"]["agent_id"].is_string();
+            allow_all(p, line)?;
+        } else if line["type"] == "system" && line["subtype"] == "task_notification" {
+            notified = true;
+        } else if line["type"] == "result" && notified {
+            return Ok(Step::Done);
+        }
+        Ok(Step::Continue)
+    })?;
+    p.finish()?;
+    if !asked {
+        bail!("no can_use_tool request carried an agent_id");
+    }
+    Ok(())
+}
+
+/// A foreground subagent whose Write needs the host's approval.
+fn subagent_approval(run: &mut Run) -> Result<()> {
+    approve_a_subagent(
+        run,
+        "Use the Agent tool with run_in_background set to false and a general-purpose \
+         subagent to create a file named hello.txt containing exactly: hi (it must use the \
+         Write tool). Wait for it, then reply with only the word: done",
+    )
+}
+
+/// The same from a background subagent, which asks after the turn that
+/// started it has ended.
+fn subagent_approval_background(run: &mut Run) -> Result<()> {
+    approve_a_subagent(
+        run,
+        "Use the Agent tool with run_in_background set to true and a general-purpose \
+         subagent to create a file named hello.txt containing exactly: hi (it must use the \
+         Write tool). Do not wait for it; end your turn. When it reports back, reply with \
+         only the word: done",
+    )
+}
+
+/// How long the recorder watches, after a subagent was stopped, for a turn
+/// `claude` starts by itself.
+const AFTER_STOP: Duration = Duration::from_secs(15);
+
+/// Run until a background subagent is inside its own Bash call and `ready`
+/// has said yes to some line; returns the subagent's task id.
+fn until_subagent_works(
+    p: &mut Process<'_>,
+    mut ready: impl FnMut(&Value) -> Result<bool>,
+) -> Result<String> {
+    let mut task = None;
+    let mut working = false;
+    let mut is_ready = false;
+    p.until(TURN_TIMEOUT, |p, line| {
+        if is_tool_request(line) {
+            allow_all(p, line)?;
+        }
+        if line["subtype"] == "task_started" && line["task_type"] == "local_agent" {
+            task = line["task_id"].as_str().map(str::to_owned);
+        }
+        if line["subtype"] == "task_notification" && line["task_id"].as_str() == task.as_deref() {
+            bail!("the subagent ended before it was stopped");
+        }
+        working |= calls(line, "Bash", true);
+        is_ready |= ready(line)?;
+        Ok(if working && is_ready {
+            Step::Done
+        } else {
+            Step::Continue
+        })
+    })?;
+    task.context("no subagent task started")
+}
+
+/// Stopping one background subagent while the turn that started it is
+/// still running a command of its own.
+fn stop_subagent(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &[])?;
+    p.user(
+        "Use the Agent tool with run_in_background set to true and a general-purpose \
+         subagent to run this exact Bash command and nothing else: sleep 60. Right after \
+         starting it, run this exact Bash command yourself in the foreground: \
+         sleep 20 && echo waited. Then reply with only the word: done",
+    )?;
+    let task = until_subagent_works(&mut p, |line| {
+        if line["type"] == "result" {
+            bail!("the turn ended before the subagent was stopped");
+        }
+        Ok(calls(line, "Bash", false))
+    })?;
+    p.request(json!({"subtype": "stop_task", "task_id": task}))?;
+    p.turn(allow_all)?;
+    p.idle(AFTER_STOP, allow_all)?;
+    p.finish()
+}
+
+/// Stopping one background subagent after the turn that started it ended.
+fn stop_subagent_idle(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &[])?;
+    p.user(
+        "Use the Agent tool with run_in_background set to true and a general-purpose \
+         subagent to run this exact Bash command and nothing else: sleep 60. Do not wait for \
+         it; end your turn. When it reports back, reply with only the word: noted",
+    )?;
+    let task = until_subagent_works(&mut p, |line| Ok(line["type"] == "result"))?;
+    p.request(json!({"subtype": "stop_task", "task_id": task}))?;
+    p.idle(AFTER_STOP, allow_all)?;
+    p.finish()
+}
+
+/// Stopping a foreground subagent, which the turn is waiting for.
+fn stop_subagent_foreground(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &[])?;
+    p.user(
+        "Use the Agent tool with run_in_background set to false and a general-purpose \
+         subagent to run this exact Bash command and nothing else: sleep 60. Wait for it; do \
+         not start it again if it is stopped. Then reply with only the word: done",
+    )?;
+    let task = until_subagent_works(&mut p, |_| Ok(true))?;
+    p.request(json!({"subtype": "stop_task", "task_id": task}))?;
+    p.turn(allow_all)?;
+    p.idle(AFTER_STOP, allow_all)?;
+    p.finish()
+}
+
+/// Stopping a background subagent whose tool approval the host has not
+/// answered; it is never answered.
+fn stop_subagent_asking(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &[])?;
+    p.user(
+        "Use the Agent tool with run_in_background set to true and a general-purpose \
+         subagent to create a file named hello.txt containing exactly: hi (it must use the \
+         Write tool). Do not wait for it; end your turn. When it reports back, reply with \
+         only the word: noted",
+    )?;
+    let mut task = None;
+    let mut asked = false;
+    let mut ended = false;
+    p.until(TURN_TIMEOUT, |_, line| {
+        if line["subtype"] == "task_started" && line["task_type"] == "local_agent" {
+            task = line["task_id"].as_str().map(str::to_owned);
+        }
+        asked |= is_tool_request(line);
+        ended |= line["type"] == "result";
+        Ok(if asked && ended {
+            Step::Done
+        } else {
+            Step::Continue
+        })
+    })?;
+    let task = task.context("no subagent task started")?;
+    p.request(json!({"subtype": "stop_task", "task_id": task}))?;
+    p.idle(AFTER_STOP, |_, _| Ok(()))?;
+    p.finish()?;
+    if run.project().join("hello.txt").exists() {
+        bail!("the stopped subagent wrote its file");
+    }
+    Ok(())
+}
+
+/// Stopping a command run in the background after its turn ended.
+fn stop_background_command(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &[])?;
+    p.user(
+        "Run this exact Bash command with run_in_background set to true and nothing else: \
+         sleep 60 && echo finished. Do not wait for it; end your turn. When it ends, reply \
+         with only the word: noted",
+    )?;
+    let mut task = None;
+    p.until(TURN_TIMEOUT, |p, line| {
+        if is_tool_request(line) {
+            allow_all(p, line)?;
+        }
+        if line["subtype"] == "task_started" && line["task_type"] == "local_bash" {
+            task = line["task_id"].as_str().map(str::to_owned);
+        }
+        Ok(if line["type"] == "result" {
+            Step::Done
+        } else {
+            Step::Continue
+        })
+    })?;
+    let task = task.context("no background command started")?;
+    p.request(json!({"subtype": "stop_task", "task_id": task}))?;
+    p.idle(AFTER_STOP, allow_all)?;
+    p.finish()
+}
+
+/// `--settings` turning dynamic workflows on, which a Pro plan has off.
+const WORKFLOWS_ON: &str = r#"{"enableWorkflows":true}"#;
+
+/// A dynamic workflow of two agents, one of which needs the host's
+/// approval, from the call that starts it to the turn `claude` takes when
+/// it ends.
+fn workflow(run: &mut Run) -> Result<()> {
+    let mut p = start(run, &["--settings", WORKFLOWS_ON])?;
+    p.user(
+        "Use the Workflow tool with a minimal inline script, named two-words, that runs \
+         exactly two agents in parallel. One is asked to reply with only the word red and \
+         use no tool. The other is asked to create a file named hello.txt containing \
+         exactly hi with the Write tool, then reply with only the word blue. When the \
+         workflow has finished, reply with only the word: done",
+    )?;
+    let mut task = None;
+    let mut notified = false;
+    p.until(TURN_TIMEOUT, |p, line| {
+        if is_tool_request(line) {
+            allow_all(p, line)?;
+        } else if line["type"] == "system" {
+            let offered = |tools: &Vec<Value>| tools.iter().any(|t| t == "Workflow");
+            if line["subtype"] == "init" && !line["tools"].as_array().is_some_and(offered) {
+                bail!("this claude offers no Workflow tool");
+            }
+            if line["subtype"] == "task_started" && line["task_type"] == "local_workflow" {
+                task = line["task_id"].as_str().map(str::to_owned);
+            }
+            notified |= line["subtype"] == "task_notification"
+                && task.is_some()
+                && line["task_id"].as_str() == task.as_deref();
+        } else if line["type"] == "result" {
+            if task.is_none() {
+                bail!("the turn ended without starting a workflow");
+            }
+            if notified {
+                return Ok(Step::Done);
+            }
+        }
+        Ok(Step::Continue)
+    })?;
+    p.finish()
+}
+
+/// The MCP server `host-tool` serves, and its one tool.
+const HOST_SERVER: &str = "recorder";
+const HOST_TOOL: &str = "code_word";
+
+/// What the recorder's MCP server answers a JSON-RPC message with. A
+/// notification has no answer in JSON-RPC, but its `mcp_message` still
+/// wants a control response: an empty result, as the Agent SDKs send.
+fn host_server(message: &Value) -> Value {
+    let result = match message["method"].as_str() {
+        Some("initialize") => json!({
+            "protocolVersion": message["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": HOST_SERVER, "version": "1.0.0"},
+        }),
+        Some("tools/list") => json!({"tools": [{
+            "name": HOST_TOOL,
+            "description": "Returns the code word.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+        }]}),
+        Some("tools/call") if message["params"]["name"] == HOST_TOOL => {
+            json!({"content": [{"type": "text", "text": "pineapple"}]})
+        }
+        _ if message["id"].is_null() => return json!({"jsonrpc": "2.0", "result": {}}),
+        _ => {
+            return json!({"jsonrpc": "2.0", "id": message["id"],
+                          "error": {"code": -32601, "message": "Method not found"}});
+        }
+    };
+    json!({"jsonrpc": "2.0", "id": message["id"], "result": result})
+}
+
+/// A tool the host serves over the pipe: the MCP handshake and one call,
+/// in the `default` permission mode, allowed if `claude` asks.
+fn host_tool(run: &mut Run) -> Result<()> {
+    let mut p = run.spawn(&MODEL_ARGS, &[])?;
+    p.initialize_with_host(HOST_SERVER, host_server)?;
+    let mut called = false;
+    p.user(
+        "Call the code_word tool of the recorder MCP server, then reply with only the word \
+         it returns.",
+    )?;
+    p.until(TURN_TIMEOUT, |p, line| {
+        if is_tool_request(line) {
+            allow_all(p, line)?;
+        }
+        called |= line["request"]["message"]["method"] == "tools/call";
+        Ok(if line["type"] == "result" {
+            Step::Done
+        } else {
+            Step::Continue
+        })
+    })?;
+    p.finish()?;
+    if !called {
+        bail!("the model never called the host's tool");
+    }
+    Ok(())
+}
+
 /// A command run in the background: its task starts in the turn, ends
 /// after it, and `claude` goes on with it by itself.
 fn background_command(run: &mut Run) -> Result<()> {
@@ -663,4 +1017,56 @@ fn usage_limit_stop(run: &mut Run) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_host_server_answers_a_request_under_its_id() {
+        let answer = host_server(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                                         "params": {"protocolVersion": "2025-06-18"}}));
+        assert_eq!(answer["id"], 0);
+        assert_eq!(answer["result"]["protocolVersion"], "2025-06-18");
+        let answer = host_server(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                         "params": {"name": HOST_TOOL, "arguments": {}}}));
+        assert_eq!(answer["id"], 2);
+        assert_eq!(answer["result"]["content"][0]["text"], "pineapple");
+    }
+
+    #[test]
+    fn the_host_server_refuses_what_it_does_not_have() {
+        for message in [
+            json!({"jsonrpc": "2.0", "id": 3, "method": "resources/list"}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "x"}}),
+        ] {
+            let answer = host_server(&message);
+            assert_eq!(answer["id"], 3);
+            assert_eq!(answer["error"]["code"], -32601);
+        }
+    }
+
+    #[test]
+    fn the_host_server_answers_a_notification_with_no_id() {
+        let answer = host_server(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        assert_eq!(answer, json!({"jsonrpc": "2.0", "result": {}}));
+    }
+
+    #[test]
+    fn a_tool_call_is_told_apart_by_who_made_it() {
+        let call = |agent: Option<&str>| {
+            let mut line = json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Bash", "input": {}}]}});
+            if let Some(agent) = agent {
+                line["agent_id"] = json!(agent);
+            }
+            line
+        };
+        assert!(calls(&call(None), "Bash", false));
+        assert!(!calls(&call(None), "Bash", true));
+        assert!(calls(&call(Some("a1")), "Bash", true));
+        assert!(!calls(&call(Some("a1")), "Bash", false));
+        assert!(!calls(&call(None), "Read", false));
+    }
 }

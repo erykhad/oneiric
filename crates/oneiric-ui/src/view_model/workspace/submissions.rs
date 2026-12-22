@@ -36,6 +36,8 @@ pub(super) enum Pending {
     Delete,
     /// A stop of the selected thread's turn: nothing to put back.
     Stop,
+    /// A stop of one task alone: its Stop button comes back if it fails.
+    StopTask,
     /// A thread's choice of auto-resume: nothing to put back.
     AutoResume,
     /// A thread's choice of model, or of how hard it thinks: nothing to

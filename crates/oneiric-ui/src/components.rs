@@ -40,6 +40,7 @@
 //! - [`ActionButton`]: a filled button with a label, an icon and keys.
 //! - [`Approval`]: the card that asks whether the agent may run a tool
 //!   call, with Deny and Allow (in `approval`, with its gallery sheet).
+//! - [`Asker`]: the line over it that says which subagent asks (in `asker`).
 //! - [`MenuTrigger`]: a button that opens a menu: a title-bar menu's name,
 //!   an icon, or the account's avatar.
 //!
@@ -50,8 +51,8 @@ use std::rc::Rc;
 
 use gpui::{
     Action, AnyElement, App, ClickEvent, Context, Div, ElementId, Hsla, IntoElement, KeyContext,
-    Keystroke, ParentElement, Pixels, RenderOnce, SharedString, Stateful, Styled, Window,
-    WindowControlArea, div, prelude::*, px, relative, svg,
+    Keystroke, MouseButton, ParentElement, Pixels, RenderOnce, SharedString, Stateful, Styled,
+    Window, WindowControlArea, div, prelude::*, px, relative, svg,
 };
 use gpui_component::kbd::Kbd;
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu, PopupMenu};
@@ -67,8 +68,10 @@ use crate::view_model::changes::CheckState;
 use crate::view_model::{AgentKind, Tone};
 
 pub mod approval;
+mod asker;
 pub mod usage;
 pub use approval::Approval;
+pub use asker::Asker;
 pub use usage::UsageIndicator;
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -164,6 +167,8 @@ const BUTTON_GAP: Pixels = px(2.);
 const ROW_LEFT: Pixels = px(8.);
 const ROW_RIGHT: Pixels = px(6.);
 const ROW_GAP: Pixels = px(7.);
+/// A pane's row ([`ListRow::pane_inset`]) ends 10 from the pane's edge.
+const PANE_ROW_RIGHT: Pixels = px(10.);
 /// The gap between a row's label and the chevron after it: Zed's `gap_1`.
 const DISCLOSURE_GAP: Pixels = px(4.);
 /// A nested row's right inset, the width of the marker column (where a
@@ -773,6 +778,7 @@ pub struct ListRow {
     end_on_hover: Vec<AnyElement>,
     reserve_end: bool,
     selected: bool,
+    pane_inset: bool,
     on_click: Option<ClickHandler>,
     context_menu: Option<MenuBuilder>,
 }
@@ -781,6 +787,12 @@ pub struct ListRow {
 type MenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 impl ListRow {
+    /// The hover group of the row whose selector is `selector`, for what
+    /// shows only while the pointer is over the row.
+    pub fn hover_group(selector: &str) -> SharedString {
+        format!("{selector}-hover").into()
+    }
+
     /// A row labelled with `tag`'s label.
     pub fn new(tag: Tag) -> Self {
         Self {
@@ -799,9 +811,17 @@ impl ListRow {
             end_on_hover: Vec::new(),
             reserve_end: false,
             selected: false,
+            pane_inset: false,
             on_click: None,
             context_menu: None,
         }
+    }
+
+    /// Inset as a pane's header is, so its marker starts under the pane's
+    /// title, not as the sidebar's rows are.
+    pub fn pane_inset(mut self) -> Self {
+        self.pane_inset = true;
+        self
     }
 
     /// How tall it is: [`RowHeight::Row`] unless told. A virtual list
@@ -922,7 +942,7 @@ impl RenderOnce for ListRow {
             colors.element_selected,
             colors.color(Color::Muted),
         );
-        let group: SharedString = format!("{}-hover", self.tag.selector).into();
+        let group = Self::hover_group(&self.tag.selector);
         let menu_id: SharedString = format!("{}-menu", self.tag.selector).into();
         let editing = self.editor.is_some();
         let label = match self.editor {
@@ -992,6 +1012,8 @@ impl RenderOnce for ListRow {
             .map(|row| {
                 if self.nested {
                     row.pl(ROW_LEFT).pr(NESTED_RIGHT).gap(NESTED_GAP)
+                } else if self.pane_inset {
+                    row.pl(SIDEBAR_HEADER_LEFT).pr(PANE_ROW_RIGHT).gap(ROW_GAP)
                 } else {
                     row.pl(ROW_LEFT).pr(ROW_RIGHT).gap(ROW_GAP)
                 }
@@ -1088,8 +1110,8 @@ impl RenderOnce for ListRow {
     }
 }
 
-/// An [`IconButton`]'s tooltip: what it says, and the action whose key it
-/// shows, if any, with the key context it is bound in.
+/// A button's tooltip: what it says, and the action whose key it shows, if
+/// any, with the key context it is bound in.
 struct ButtonTooltip {
     text: SharedString,
     key: Option<(Rc<dyn Action>, &'static str)>,
@@ -1100,7 +1122,9 @@ struct ButtonTooltip {
 /// on nothing, filled and brighter under the pointer. A button that shows
 /// or hides a panel ([`IconButton::toggle_state`]) stays filled while the
 /// panel is shown, as Zed's dock buttons do; a disabled one is dim and
-/// takes no clicks. It may have a tooltip naming what it does and its key.
+/// takes no clicks. It may have a tooltip naming what it does and its key,
+/// be reached with Tab ([`IconButton::tab_stop`]), and be hidden until its
+/// row is pointed at ([`IconButton::reveal_in`]).
 #[derive(IntoElement)]
 pub struct IconButton {
     tag: Tag,
@@ -1111,6 +1135,8 @@ pub struct IconButton {
     disabled: bool,
     badge: Option<SharedString>,
     tooltip: Option<ButtonTooltip>,
+    tab_stop: bool,
+    reveal_in: Option<SharedString>,
     on_click: Option<ClickHandler>,
 }
 
@@ -1125,8 +1151,25 @@ impl IconButton {
             disabled: false,
             badge: None,
             tooltip: None,
+            tab_stop: false,
+            reveal_in: None,
             on_click: None,
         }
+    }
+
+    /// Tab reaches it, and Enter or Space clicks it; its edge is in the
+    /// accent while it has focus from the keyboard.
+    pub fn tab_stop(mut self) -> Self {
+        self.tab_stop = true;
+        self
+    }
+
+    /// Hidden until the pointer is over the hover group `group` (its row's,
+    /// [`ListRow::hover_group`]) or it has focus from the keyboard; on the
+    /// row's own fill, so it can float over the row's text.
+    pub fn reveal_in(mut self, group: SharedString) -> Self {
+        self.reveal_in = Some(group);
+        self
     }
 
     /// A count after the icon, small and in the accent (how many
@@ -1234,9 +1277,25 @@ impl RenderOnce for IconButton {
                         .child(badge),
                 ),
         };
+        let (row_fill, focused) = (colors.ghost_element_hover, colors.accent);
         button
             .text_color(color)
             .when(toggled, |button| button.bg(colors.element_selected))
+            .when_some(self.reveal_in, |button, group| {
+                button
+                    .bg(row_fill)
+                    .opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.))
+            })
+            .when(self.tab_stop, |button| {
+                button
+                    .tab_index(0)
+                    .focus_visible(move |style| style.opacity(1.).border_1().border_color(focused))
+            })
+            // Nor does a row it sits in see a click on it while it is dim.
+            .when(disabled, |button| {
+                button.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            })
             .when(!disabled, |button| {
                 button
                     .cursor_pointer()

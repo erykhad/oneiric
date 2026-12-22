@@ -2086,7 +2086,11 @@ impl WorkspaceView {
         let allow = card.request_id.clone();
         let always = card.request_id.clone();
         let deny = card.request_id.clone();
+        let asker = card.asker.as_ref().and_then(|asker| asker.opens.clone());
         Approval::new(card)
+            .on_asker(cx.listener(move |this, _, _window, cx| {
+                this.open_subagent(asker.as_deref(), cx);
+            }))
             .on_allow(cx.listener(move |this, _, _window, cx| {
                 this.answer_approval(&allow, WireApprovalDecision::Allow, cx);
             }))

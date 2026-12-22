@@ -21,7 +21,7 @@ use oneiric_protocol::git::WireChangesSource;
 
 use super::{COMPOSER_MAX_WIDTH, WorkspaceEvent, WorkspaceView, composer};
 use crate::components::{
-    ActionButton, AgentMark, EmptyState, IconButton, MenuTrigger, TriggerFace,
+    ActionButton, AgentMark, Asker, EmptyState, IconButton, MenuTrigger, TriggerFace,
 };
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
@@ -42,6 +42,7 @@ const CHECK_ICON: &str = "icons/check.svg";
 const X_ICON: &str = "icons/x.svg";
 const BAN_ICON: &str = "icons/ban.svg";
 const SQUARE_ICON: &str = "icons/square.svg";
+const TERMINAL_ICON: &str = "icons/terminal.svg";
 const SPINNER_ICON: &str = "icons/loader-circle.svg";
 const CHEVRON_RIGHT_ICON: &str = "icons/chevron-right.svg";
 const CHEVRON_DOWN_ICON: &str = "icons/chevron-down.svg";
@@ -76,8 +77,15 @@ const JUMP_HEIGHT: Pixels = px(28.);
 /// is 48, which "Searched" and "Searching" overflow; 64 holds them.
 const TURN_GAP: Pixels = px(22.);
 const ENTRY_GAP: Pixels = px(12.);
+/// In a subagent's conversation, what it was asked, its turn and how it
+/// ended stand closer than a thread's turns do.
+const SUBAGENT_GAP: Pixels = px(16.);
+/// A subagent's reply is set smaller than the thread's: 13/21.
+const SUBAGENT_LINE_HEIGHT: Pixels = px(21.);
 const TOOL_ROW_HEIGHT: Pixels = px(26.);
 const VERB_WIDTH: Pixels = px(64.);
+/// The chevron of a row that opens a subagent, as the pane's rows have it.
+const OPENS_CHEVRON: Pixels = px(11.);
 /// How far past the viewport the list lays rows out, so the earliest row
 /// asks for an earlier page before it scrolls into view.
 pub(super) const OVERDRAW: Pixels = px(1000.);
@@ -219,11 +227,18 @@ impl WorkspaceView {
         let last = index + 1 == rows.len();
         let previous = index.checked_sub(1).and_then(|i| rows.get(i));
         let gap = match (&row, previous) {
-            (_, None) if conversation == Conversation::Subagent => px(16.),
+            (_, None) if conversation == Conversation::Subagent => SUBAGENT_GAP,
             (_, None) => px(24.),
+            (Row::Marker { .. }, _) | (_, Some(Row::Asked { .. }))
+                if conversation == Conversation::Subagent =>
+            {
+                SUBAGENT_GAP
+            }
             // A message, and what follows a turn, stand apart.
             (Row::User { .. } | Row::Marker { .. } | Row::Day { .. }, _)
             | (_, Some(Row::User { .. } | Row::Day { .. })) => TURN_GAP,
+            // Who asks, over its card.
+            (_, Some(Row::Asker { .. })) => px(6.),
             // Tool rows sit together; their output under them.
             (Row::Tool(_), Some(Row::Tool(_))) => px(0.),
             (Row::Output { .. } | Row::Change { .. }, Some(Row::Tool(_))) => px(4.),
@@ -240,12 +255,21 @@ impl WorkspaceView {
             }
             Row::User { text, chips } => user_message(index, text, &chips, cx),
             Row::Asked { text } => asked(text, cx),
+            Row::Asker { request_id, line } => {
+                let opens = line.opens.clone();
+                Asker::new(selector::asker(&request_id), line)
+                    .on_open(cx.listener(move |this, _, _window, cx| {
+                        this.open_subagent(opens.as_deref(), cx);
+                    }))
+                    .into_any_element()
+            }
             Row::AgentHeader {
                 meta,
                 tone,
                 working,
-            } => agent_header(meta, tone, working, cx),
-            Row::Text { text } => prose((conversation.text_id(), index), text, cx),
+                model,
+            } => agent_header(meta, tone, working, model, cx),
+            Row::Text { text } => prose(conversation, index, text, cx),
             Row::Streaming { text } => streaming(text, cx),
             Row::Thinking {
                 key,
@@ -625,6 +649,7 @@ impl WorkspaceView {
         let colors = cx.colors();
         let (icon_path, icon_color) = match tool.state {
             ToolState::Running => (SPINNER_ICON, colors.tone(Tone::Accent)),
+            ToolState::RunningInBackground => (TERMINAL_ICON, colors.tone(Tone::Accent)),
             ToolState::Done => (CHECK_ICON, colors.tone(Tone::Success)),
             ToolState::Failed => (X_ICON, colors.tone(Tone::Error)),
             ToolState::Denied => (BAN_ICON, colors.color(Color::Muted)),
@@ -665,8 +690,13 @@ impl WorkspaceView {
                 .child(text)
         });
         let key = tool.key;
+        let selector = match &tool.subagent {
+            Some(subagent) => selector::conversation_subagent(&subagent.task_id),
+            None => conversation.toggle_selector(key),
+        };
+        let clickable = tool.opens || tool.subagent.is_some();
         let row = div()
-            .id(conversation.toggle_selector(key))
+            .id(selector.clone())
             .h(TOOL_ROW_HEIGHT)
             .flex()
             .items_center()
@@ -708,10 +738,31 @@ impl WorkspaceView {
                         this.toggle_row(conversation, key);
                         cx.notify();
                     }))
+            })
+            // A subagent's row opens it in the pane, and stays filled while
+            // the pane shows it; the fill reaches past the row's text.
+            .when_some(tool.subagent, |row, subagent| {
+                row.mx(px(-8.))
+                    .px_2()
+                    .cursor_pointer()
+                    .rounded(Radius::Control.px())
+                    .when(subagent.shown, |row| row.bg(colors.element_selected))
+                    .hover(|style| style.bg(colors.ghost_element_hover))
+                    .child(
+                        svg()
+                            .flex_none()
+                            .path(CHEVRON_RIGHT_ICON)
+                            .size(OPENS_CHEVRON)
+                            .text_color(colors.color(Color::Placeholder)),
+                    )
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.model.open_subagent(&subagent.task_id);
+                        cx.notify();
+                    }))
             });
-        if tool.opens {
+        if clickable {
             row.tagged(Tag::new(
-                conversation.toggle_selector(key),
+                selector,
                 Role::Button,
                 format!("{} {}", tool.verb, tool.target),
             ))
@@ -989,10 +1040,25 @@ pub(super) fn asked(text: String, cx: &App) -> AnyElement {
 }
 
 /// The agent's mark and name, then how long the turn took or what it is
-/// doing now.
-fn agent_header(meta: String, tone: Option<Tone>, working: bool, cx: &App) -> AnyElement {
+/// doing now, and, for a subagent, the model it runs.
+fn agent_header(
+    meta: String,
+    tone: Option<Tone>,
+    working: bool,
+    model: Option<String>,
+    cx: &App,
+) -> AnyElement {
     let colors = cx.colors();
-    let meta_color = tone.map_or(colors.color(Color::Placeholder), |tone| colors.tone(tone));
+    let placeholder = colors.color(Color::Placeholder);
+    let meta_color = tone.map_or(placeholder, |tone| colors.tone(tone));
+    let model = model.map(|model| {
+        div()
+            .flex()
+            .gap_1()
+            .text_color(placeholder)
+            .children((!meta.is_empty()).then_some("·"))
+            .child(model)
+    });
     div()
         .flex()
         .items_center()
@@ -1011,18 +1077,29 @@ fn agent_header(meta: String, tone: Option<Tone>, working: bool, cx: &App) -> An
                 .when(working, |meta| {
                     meta.child(icon(SPINNER_ICON, IconSize::XSmall, meta_color))
                 })
-                .child(meta),
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .when(!meta.is_empty(), |line| line.child(meta))
+                        .children(model),
+                ),
         )
         .into_any_element()
 }
 
-/// A block of the reply, as Markdown.
-fn prose(id: (&'static str, usize), text: String, cx: &App) -> AnyElement {
+/// A block of the reply, row `index` of `conversation`, as Markdown.
+fn prose(conversation: Conversation, index: usize, text: String, cx: &App) -> AnyElement {
     let colors = cx.colors();
     div()
-        .typography(TextSize::Prose, cx)
+        .map(|reply| match conversation {
+            Conversation::Thread => reply.typography(TextSize::Prose, cx),
+            Conversation::Subagent => reply
+                .typography(TextSize::Ui, cx)
+                .line_height(SUBAGENT_LINE_HEIGHT),
+        })
         .text_color(colors.color(Color::Default))
-        .child(TextView::markdown(id, text))
+        .child(TextView::markdown((conversation.text_id(), index), text))
         .into_any_element()
 }
 

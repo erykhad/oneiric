@@ -14,9 +14,9 @@
 //! restores the snapshot instead of migrating down).
 
 use oneiric_core::{
-    AlwaysAllow, ApprovalRequest, ContextUse, Effect, Event, IssueRef, PermissionMode, ProjectId,
-    ProjectRoot, SetupFailure, ThreadId, Timestamp, TurnOutcome, TurnPoint, TurnUsage, UserMessage,
-    WorkingFolder, WorktreeStart,
+    AlwaysAllow, ApprovalRequest, Asker, ContextUse, Effect, Event, IssueRef, PermissionMode,
+    ProjectId, ProjectRoot, SetupFailure, ThreadId, Timestamp, TurnOutcome, TurnPoint, TurnUsage,
+    UserMessage, WorkingFolder, WorktreeStart,
 };
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +27,8 @@ mod start;
 mod transcript;
 
 use approval::{
-    StoredAlways, StoredApprovalOutcome, StoredDecision, StoredPermissionMode, StoredRequestKind,
+    StoredAlways, StoredApprovalOutcome, StoredAsker, StoredDecision, StoredPermissionMode,
+    StoredRequestKind,
 };
 use git::{StoredGitAction, StoredGitStep};
 use message::{StoredAttachment, attachments_of, stored_attachments};
@@ -159,6 +160,10 @@ enum Stored {
         /// as in every request before schema 12.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         always: Option<StoredAlways>,
+        /// The subagent that asks; absent when the thread's own agent does
+        /// (and in every request before schema 20).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked_by: Option<StoredAsker>,
         /// Milliseconds since the Unix epoch.
         requested_at: u64,
     },
@@ -549,6 +554,7 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             tool_call: request.tool_call.clone(),
             kind: (&request.kind).into(),
             always: request.always.as_ref().map(StoredAlways::from),
+            asked_by: request.asked_by.as_ref().map(StoredAsker::from),
             requested_at: requested_at.as_millis(),
         },
         Event::ApprovalResolved {
@@ -869,6 +875,7 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             tool_call,
             kind,
             always,
+            asked_by,
             requested_at,
         } => Event::ApprovalRequested {
             thread_id: ThreadId::new(thread_id),
@@ -881,6 +888,7 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
                 tool_call,
                 kind: kind.into(),
                 always: always.map(AlwaysAllow::from),
+                asked_by: asked_by.map(Asker::from),
             },
             requested_at: Timestamp::from_millis(requested_at),
         },
@@ -1157,6 +1165,11 @@ enum StoredEffect {
         thread_id: u64,
         turn: u64,
     },
+    /// Schema 19.
+    StopTask {
+        thread_id: u64,
+        task_id: String,
+    },
     EndRun {
         thread_id: u64,
     },
@@ -1304,6 +1317,10 @@ pub(crate) fn encode_effect(effect: &Effect) -> Result<String, serde_json::Error
         Effect::StopTurn { thread_id, turn } => StoredEffect::StopTurn {
             thread_id: thread_id.get(),
             turn: *turn,
+        },
+        Effect::StopTask { thread_id, task_id } => StoredEffect::StopTask {
+            thread_id: thread_id.get(),
+            task_id: task_id.clone(),
         },
         Effect::EndRun { thread_id } => StoredEffect::EndRun {
             thread_id: thread_id.get(),
@@ -1463,6 +1480,10 @@ pub(crate) fn decode_effect(payload: &str) -> Result<Effect, serde_json::Error> 
             thread_id: ThreadId::new(thread_id),
             turn,
         },
+        StoredEffect::StopTask { thread_id, task_id } => Effect::StopTask {
+            thread_id: ThreadId::new(thread_id),
+            task_id,
+        },
         StoredEffect::EndRun { thread_id } => Effect::EndRun {
             thread_id: ThreadId::new(thread_id),
         },
@@ -1563,8 +1584,8 @@ mod tests {
     use oneiric_core::{
         AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, Attachment, DiffHunk, FileChange,
         GitAction, GitStep, ItemKind, PermissionMode, Question, QuestionOption, RequestKind,
-        StartFrom, TaskEnded, TaskStarted, TaskStatus, TestRun, ToolCall, ToolKind, ToolResult,
-        ToolStatus, TranscriptItem,
+        StartFrom, TaskEnded, TaskKind, TaskStarted, TaskStatus, TestRun, ToolCall, ToolKind,
+        ToolResult, ToolStatus, TranscriptItem,
     };
 
     /// One of each kind of attachment.
@@ -1892,6 +1913,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     request: ApprovalRequest {
+                        asked_by: None,
                         request_id: "r-7".into(),
                         tool: "Bash".into(),
                         subject: "cargo test".into(),
@@ -1909,6 +1931,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     request: ApprovalRequest {
+                        asked_by: None,
                         request_id: "r-8".into(),
                         tool: "Write".into(),
                         subject: "C:\\work\\a.txt".into(),
@@ -1962,6 +1985,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     request: ApprovalRequest {
+                        asked_by: None,
                         request_id: "r-9".into(),
                         tool: "Bash".into(),
                         subject: "cargo test -p api".into(),
@@ -1981,6 +2005,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     request: ApprovalRequest {
+                        asked_by: None,
                         request_id: "r-10".into(),
                         tool: "Edit".into(),
                         subject: "src/lib.rs".into(),
@@ -1998,6 +2023,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     request: ApprovalRequest {
+                        asked_by: None,
                         request_id: "q-1".into(),
                         tool: "AskUserQuestion".into(),
                         subject: "Where should the counts live?".into(),
@@ -2031,6 +2057,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     request: ApprovalRequest {
+                        asked_by: None,
                         request_id: "p-1".into(),
                         tool: "ExitPlanMode".into(),
                         subject: "Plan".into(),
@@ -2044,6 +2071,75 @@ mod tests {
                     requested_at: Timestamp::from_millis(2_500),
                 },
                 r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"p-1","tool":"ExitPlanMode","subject":"Plan","kind":{"type":"plan","plan":"1. Add it"},"requested_at":2500}"#,
+            ),
+            (
+                Event::ApprovalRequested {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request: ApprovalRequest {
+                        request_id: "r-11".into(),
+                        tool: "Write".into(),
+                        subject: "hello.txt".into(),
+                        description: None,
+                        tool_call: None,
+                        asked_by: Some(Asker {
+                            agent_id: "a1".into(),
+                            agent_type: Some("general-purpose".into()),
+                            description: Some("Audit routes".into()),
+                            workflow: None,
+                        }),
+                        kind: RequestKind::Tool,
+                        always: None,
+                    },
+                    requested_at: Timestamp::from_millis(2_500),
+                },
+                r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"r-11","tool":"Write","subject":"hello.txt","asked_by":{"agent_id":"a1","agent_type":"general-purpose","description":"Audit routes"},"requested_at":2500}"#,
+            ),
+            (
+                Event::ApprovalRequested {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request: ApprovalRequest {
+                        request_id: "r-12".into(),
+                        tool: "Write".into(),
+                        subject: "hello.txt".into(),
+                        description: None,
+                        tool_call: None,
+                        asked_by: Some(Asker {
+                            agent_id: "a2".into(),
+                            agent_type: None,
+                            description: Some("blue".into()),
+                            workflow: Some("red-blue".into()),
+                        }),
+                        kind: RequestKind::Tool,
+                        always: None,
+                    },
+                    requested_at: Timestamp::from_millis(2_500),
+                },
+                r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"r-12","tool":"Write","subject":"hello.txt","asked_by":{"agent_id":"a2","description":"blue","workflow":"red-blue"},"requested_at":2500}"#,
+            ),
+            (
+                Event::ApprovalRequested {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request: ApprovalRequest {
+                        request_id: "r-13".into(),
+                        tool: "Write".into(),
+                        subject: "hello.txt".into(),
+                        description: None,
+                        tool_call: None,
+                        asked_by: Some(Asker {
+                            agent_id: "a3".into(),
+                            agent_type: None,
+                            description: None,
+                            workflow: None,
+                        }),
+                        kind: RequestKind::Tool,
+                        always: None,
+                    },
+                    requested_at: Timestamp::from_millis(2_500),
+                },
+                r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"r-13","tool":"Write","subject":"hello.txt","asked_by":{"agent_id":"a3"},"requested_at":2500}"#,
             ),
             (
                 Event::ApprovalResolved {
@@ -2184,6 +2280,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     item: TranscriptItem {
+                        model: None,
                         parent: None,
                         kind: ItemKind::Text {
                             text: "Done.".into(),
@@ -2197,6 +2294,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     item: TranscriptItem {
+                        model: None,
                         parent: None,
                         kind: ItemKind::Thinking {
                             text: None,
@@ -2211,6 +2309,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     item: TranscriptItem {
+                        model: None,
                         parent: None,
                         kind: ItemKind::ToolCall(ToolCall {
                             started_at: None,
@@ -2250,6 +2349,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     item: TranscriptItem {
+                        model: None,
                         parent: Some("toolu_0".into()),
                         kind: ItemKind::ToolResult(ToolResult {
                             detail: None,
@@ -2268,12 +2368,13 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     item: TranscriptItem {
+                        model: None,
                         parent: None,
                         kind: ItemKind::TaskStarted(TaskStarted {
                             task_id: "k1".into(),
                             tool_id: Some("toolu_0".into()),
                             description: "Count files".into(),
-                            agent: true,
+                            kind: TaskKind::Subagent,
                             background: true,
                             agent_type: None,
                             prompt: None,
@@ -2288,6 +2389,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     item: TranscriptItem {
+                        model: None,
                         parent: None,
                         kind: ItemKind::TaskEnded(TaskEnded {
                             task_id: "k1".into(),
@@ -2306,12 +2408,13 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     item: TranscriptItem {
+                        model: None,
                         parent: None,
                         kind: ItemKind::TaskStarted(TaskStarted {
                             task_id: "k2".into(),
                             tool_id: Some("toolu_2".into()),
                             description: "Audit routes".into(),
-                            agent: true,
+                            kind: TaskKind::Subagent,
                             background: false,
                             agent_type: Some("general-purpose".into()),
                             prompt: Some("Check each route".into()),
@@ -2325,7 +2428,73 @@ mod tests {
                 Event::TranscriptRecorded {
                     thread_id: ThreadId::new(3),
                     turn: 1,
+                    item: TranscriptItem::main(ItemKind::TaskStarted(TaskStarted {
+                        task_id: "w1".into(),
+                        tool_id: Some("toolu_3".into()),
+                        description: "Run two agents".into(),
+                        kind: TaskKind::Workflow {
+                            name: Some("red-blue".into()),
+                        },
+                        background: true,
+                        agent_type: None,
+                        prompt: None,
+                        started_at: None,
+                    })),
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"kind":"task_started","task_id":"w1","tool_id":"toolu_3","description":"Run two agents","agent":false,"workflow":{"name":"red-blue"},"background":true}}"#,
+            ),
+            (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    item: TranscriptItem::main(ItemKind::TaskStarted(TaskStarted {
+                        task_id: "w2".into(),
+                        tool_id: None,
+                        description: "Run".into(),
+                        kind: TaskKind::Workflow { name: None },
+                        background: true,
+                        agent_type: None,
+                        prompt: None,
+                        started_at: None,
+                    })),
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"kind":"task_started","task_id":"w2","description":"Run","agent":false,"workflow":{},"background":true}}"#,
+            ),
+            (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    item: TranscriptItem::main(ItemKind::TaskStarted(TaskStarted {
+                        task_id: "c1".into(),
+                        tool_id: None,
+                        description: "pnpm dev".into(),
+                        kind: TaskKind::Command,
+                        background: true,
+                        agent_type: None,
+                        prompt: None,
+                        started_at: None,
+                    })),
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"kind":"task_started","task_id":"c1","description":"pnpm dev","agent":false,"background":true}}"#,
+            ),
+            (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
                     item: TranscriptItem {
+                        parent: Some("toolu_0".into()),
+                        model: Some("claude-haiku-5-5".into()),
+                        kind: ItemKind::Text { text: "2".into() },
+                    },
+                },
+                r#"{"type":"transcript_recorded","thread_id":3,"turn":1,"item":{"parent":"toolu_0","model":"claude-haiku-5-5","kind":"text","text":"2"}}"#,
+            ),
+            (
+                Event::TranscriptRecorded {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    item: TranscriptItem {
+                        model: None,
                         parent: None,
                         kind: ItemKind::TaskEnded(TaskEnded {
                             task_id: "k2".into(),
@@ -2691,7 +2860,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 98);
+        assert_eq!(pinned().len(), 105);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as
@@ -2926,6 +3095,13 @@ mod tests {
                 r#"{"type":"answer_approval","thread_id":3,"turn":1,"request_id":"p-1","decision":{"keep_planning":{"feedback":"Smaller."}}}"#,
             ),
             (
+                Effect::StopTask {
+                    thread_id: ThreadId::new(3),
+                    task_id: "k1".into(),
+                },
+                r#"{"type":"stop_task","thread_id":3,"task_id":"k1"}"#,
+            ),
+            (
                 Effect::StopTurn {
                     thread_id: ThreadId::new(3),
                     turn: 2,
@@ -3104,6 +3280,7 @@ mod tests {
                 | Effect::ReadIssue { .. }
                 | Effect::AnswerApproval { .. }
                 | Effect::StopTurn { .. }
+                | Effect::StopTask { .. }
                 | Effect::EndRun { .. }
                 | Effect::CreateWorktree { .. }
                 | Effect::RemoveWorktree { .. }

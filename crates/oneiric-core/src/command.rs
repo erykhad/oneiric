@@ -260,6 +260,15 @@ pub enum Command {
     StopTurn {
         thread_id: ThreadId,
     },
+    /// Stop the thread's task `task_id` alone: its turn, its queue and its
+    /// other tasks go on. The task ends as its provider reports it, so
+    /// until then it still runs. The core keeps no tasks and does not
+    /// judge the id: one that has ended, or whose process is gone, is
+    /// nothing to stop.
+    StopTask {
+        thread_id: ThreadId,
+        task_id: String,
+    },
     /// Send turn `turn`'s message again, as a new turn: as
     /// [`Command::SendMessage`] sends it, so while a turn runs it is
     /// queued. Refused unless that turn offers it (see

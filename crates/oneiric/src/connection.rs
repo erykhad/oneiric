@@ -923,7 +923,7 @@ async fn serve(
                         Update::ChangeSources { thread_id, sources }
                     }
                     Ok(Incoming::Message(ServerMessage::TaskChanged { thread_id, seq, task })) => {
-                        Update::TaskChanged { thread_id, seq, task }
+                        Update::TaskChanged { thread_id, seq, task: *task }
                     }
                     Ok(Incoming::Message(ServerMessage::SubagentTranscript {
                         thread_id,

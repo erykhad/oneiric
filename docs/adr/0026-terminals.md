@@ -170,7 +170,7 @@ draws anything.
 
 ## Consequences
 
-- Schema 20 (`terminal_thread_started`). Protocol 1 gains the terminal
+- Schema 21 (`terminal_thread_started`). Protocol 1 gains the terminal
   messages (`oneiric_protocol::terminal`), `create_terminal_thread` and a
   thread's `terminal`, additively. "Run by Claude at …" is when the tool
   call started, or its turn for one recorded before that was kept.

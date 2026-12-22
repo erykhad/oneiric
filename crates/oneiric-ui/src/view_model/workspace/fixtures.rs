@@ -351,6 +351,7 @@ impl WorkspaceModel {
             archived_at_ms: None,
             status: WireThreadStatus::NeedsApproval,
             approvals: vec![WireApproval {
+                asked_by: None,
                 request_id: "r1".into(),
                 tool: "Bash".into(),
                 subject: "cargo add gpui-component --features tree-sitter".into(),
@@ -436,7 +437,7 @@ fn fixture_machine() -> WireMachine {
 
 /// The conversation fixtures the gallery renders, one per scenario the
 /// design canvas's Conversation page draws.
-pub const CONVERSATION_FIXTURES: [&str; 26] = [
+pub const CONVERSATION_FIXTURES: [&str; 27] = [
     "conversation-empty",
     "conversation-history",
     "conversation-streaming",
@@ -444,6 +445,7 @@ pub const CONVERSATION_FIXTURES: [&str; 26] = [
     "conversation-edits",
     "conversation-done",
     "conversation-tools",
+    "conversation-agents",
     "conversation-approval",
     "conversation-denied",
     "conversation-queue",
@@ -645,6 +647,7 @@ mod conversation {
 
     pub(super) fn answered(subject: &str, outcome: WireApprovalOutcome) -> WireEntry {
         WireEntry::Approval {
+            asked_by: None,
             request_id: "r0".into(),
             tool: "Bash".into(),
             subject: subject.into(),
@@ -710,6 +713,7 @@ mod conversation {
         [
             WireEntry::Tool(hidden),
             WireEntry::Approval {
+                asked_by: None,
                 request_id: request_id.into(),
                 tool: tool.into(),
                 subject: String::new(),
@@ -743,6 +747,7 @@ mod conversation {
         now: u64,
     ) -> WireApproval {
         WireApproval {
+            asked_by: None,
             request_id: request_id.into(),
             tool: tool.into(),
             subject: String::new(),
@@ -1060,9 +1065,47 @@ impl WorkspaceModel {
                     ),
                 ],
             )],
+            // Boards 22 and 23: the calls that started the tasks of
+            // `subagents::fixture_tasks`.
+            "conversation-agents" => {
+                status = WireThreadStatus::Running;
+                vec![turn(
+                    1,
+                    Some(
+                        "Check every route for a missing rate limit. Use one subagent per route folder.",
+                    ),
+                    now.saturating_sub(100_000),
+                    None,
+                    vec![
+                        text(
+                            "I’ll audit the three route folders in parallel and keep the dev server running so I can hit the routes afterwards.",
+                        ),
+                        tool(
+                            Kind::Agent,
+                            "Audit routes/export",
+                            ok,
+                            Some("1 of 3 handlers is limited."),
+                        ),
+                        tool(Kind::Agent, "Audit routes/reports", None, None),
+                        tool(
+                            Kind::Agent,
+                            "Audit routes/admin",
+                            ok,
+                            Some("Every handler is limited."),
+                        ),
+                        tool(
+                            Kind::Command,
+                            "pnpm dev",
+                            ok,
+                            Some("Command running in background with ID: dev"),
+                        ),
+                    ],
+                )]
+            }
             "conversation-approval" => {
                 status = WireThreadStatus::NeedsApproval;
                 approvals.push(WireApproval {
+                    asked_by: None,
                     request_id: "r1".into(),
                     tool: "Bash".into(),
                     subject: "pnpm add ioredis".into(),
@@ -1091,6 +1134,7 @@ impl WorkspaceModel {
                             "The limiter now talks to Redis. It needs the `ioredis` client, which isn't installed yet.",
                         ),
                         WireEntry::Approval {
+                            asked_by: None,
                             request_id: "r1".into(),
                             tool: "Bash".into(),
                             subject: "pnpm add ioredis".into(),
@@ -1105,6 +1149,7 @@ impl WorkspaceModel {
             "conversation-always-edit" => {
                 status = WireThreadStatus::NeedsApproval;
                 approvals.push(WireApproval {
+                    asked_by: None,
                     request_id: "r1".into(),
                     tool: "Edit".into(),
                     subject: "src/server/middleware/rateLimit.ts".into(),
@@ -1124,6 +1169,7 @@ impl WorkspaceModel {
                         tool(Kind::Read, "src/server/middleware/rateLimit.ts", ok, None),
                         text("I'll swap the in-memory counter for a Redis one."),
                         WireEntry::Approval {
+                            asked_by: None,
                             request_id: "r1".into(),
                             tool: "Edit".into(),
                             subject: "src/server/middleware/rateLimit.ts".into(),
@@ -1141,6 +1187,7 @@ impl WorkspaceModel {
                 permission_mode = Some(WirePermissionMode::AcceptEdits);
                 let allowed =
                     |id: &str, tool: &str, subject: &str, call: &str| WireEntry::Approval {
+                        asked_by: None,
                         request_id: id.into(),
                         tool: tool.into(),
                         subject: subject.into(),
@@ -1617,6 +1664,10 @@ impl WorkspaceModel {
         if let Some((turn, streaming)) = streaming {
             transcript.streaming(thread_id, turn, Some(streaming));
         }
+        if name == "conversation-agents" {
+            let tasks = crate::view_model::subagents::fixture_tasks(now);
+            model.subagents_mut().tasks(thread_id, 100, tasks);
+        }
         if attached {
             let of = model.selection();
             let composer = model.composer_mut();
@@ -1644,6 +1695,7 @@ impl WorkspaceModel {
                 .into_iter()
                 .find(|task| task.status.is_none())
                 .map(|task| WireTask {
+                    tool_call: Some(format!("toolu-{description}")),
                     turn: 1,
                     description: description.into(),
                     background: true,
@@ -1666,27 +1718,56 @@ impl WorkspaceModel {
     /// a conversation, for the gallery and tests; `None` for a name that
     /// is not one.
     pub fn fixture_subagents(name: &str) -> Option<Self> {
-        use crate::view_model::subagents::{fixture_subagent, fixture_tasks};
+        use crate::view_model::subagents::fixture_subagent;
         if !SUBAGENTS_FIXTURES.contains(&name) {
             return None;
         }
-        let mut model = Self::fixture_conversation("conversation-tools")?;
         let thread_id = ThreadId::new(4);
-        let now = model.now_ms();
-        let tasks = if name == "subagents-empty" {
-            Vec::new()
+        if name == "approval-subagent" {
+            let mut model = Self::fixture_conversation("conversation-agents")?;
+            let now = model.now_ms();
+            let asker = oneiric_protocol::WireAsker {
+                agent_id: "reports".into(),
+                agent_type: Some("Explore".into()),
+                description: Some("Audit routes/reports".into()),
+                workflow: None,
+            };
+            model.upsert_thread(&WireThread {
+                thread_id,
+                project_id: Some(ProjectId::new(1)),
+                title: "Rate-limit /api/export".into(),
+                created_at_ms: minutes_ago(30),
+                status: WireThreadStatus::NeedsApproval,
+                approvals: vec![fixture_approval("r1", Some(asker), now)],
+                ..WireThread::default()
+            });
+            return Some(model);
+        }
+        let mut model = if name == "subagents-empty" {
+            let mut model = Self::fixture_conversation("conversation-tools")?;
+            model.subagents_mut().tasks(thread_id, 100, Vec::new());
+            model
         } else {
-            fixture_tasks(now)
+            Self::fixture_conversation("conversation-agents")?
         };
-        model.subagents_mut().tasks(thread_id, 100, tasks);
         model.toggle_panel(RightPanel::Subagents);
         if name == "subagent-open" {
             let (prompt, entries) = fixture_subagent();
+            let now = model.now_ms();
             let subagents = model.subagents_mut();
+            // Board 23's subagent runs Haiku.
+            subagents.tasks(thread_id, 100, fixture_named_tasks(now));
             subagents.open("export");
             subagents.subagent_transcript(thread_id, "export", 100, Some(prompt), entries);
         }
-        if name == "subagent-running" {
+        if matches!(name, "subagent-row-stopping" | "subagent-stopping") {
+            let now = model.now_ms();
+            model
+                .subagents_mut()
+                .tasks(thread_id, 100, fixture_named_tasks(now));
+            let _ = model.submit_stop_task("reports");
+        }
+        if matches!(name, "subagent-running" | "subagent-stopping") {
             use oneiric_protocol::transcript::{WireEntry, WireToolCall, WireToolKind};
             let read = WireEntry::Tool(WireToolCall {
                 detail: None,
@@ -1712,6 +1793,47 @@ impl WorkspaceModel {
             );
         }
         Some(model)
+    }
+}
+
+/// The fixture's tasks, its subagents' model known, and a workflow.
+pub(super) fn fixture_named_tasks(now: u64) -> Vec<oneiric_protocol::transcript::WireTask> {
+    use oneiric_protocol::transcript::{WireTask, WireTaskKind};
+    let mut tasks = crate::view_model::subagents::fixture_tasks(now);
+    for task in &mut tasks {
+        if task.kind == WireTaskKind::Subagent {
+            task.model = Some("Haiku 5.5".into());
+        }
+    }
+    let workflow = WireTask {
+        task_id: "workflow".into(),
+        kind: WireTaskKind::Workflow,
+        tool_call: None,
+        description: "Try both limiters under load".into(),
+        workflow_name: Some("compare-limiters".into()),
+        started_at_ms: Some(now.saturating_sub(31_000)),
+        ..tasks[4].clone()
+    };
+    tasks.push(workflow);
+    tasks
+}
+
+/// A command asked for by `asked_by`, or the thread's own agent.
+pub(super) fn fixture_approval(
+    request_id: &str,
+    asked_by: Option<oneiric_protocol::WireAsker>,
+    now: u64,
+) -> WireApproval {
+    WireApproval {
+        request_id: request_id.into(),
+        tool: "Bash".into(),
+        subject: "pnpm vitest reports".into(),
+        description: Some("Run the report routes’ tests".into()),
+        tool_call: None,
+        kind: Default::default(),
+        always: None,
+        asked_by,
+        requested_at_ms: now,
     }
 }
 
@@ -2071,8 +2193,6 @@ pub const CHANGES_FIXTURES: [&str; 8] = [
     "changes-git-failed",
 ];
 
-/// The subagents pane's states the gallery renders: its list, a finished
-/// subagent open, a running one open, and a thread with none.
 /// The Pull requests panel's gallery scenes.
 pub const PULL_REQUESTS_FIXTURES: [&str; 11] = [
     "pull-requests-list",
@@ -2088,11 +2208,18 @@ pub const PULL_REQUESTS_FIXTURES: [&str; 11] = [
     "pull-requests-loading",
 ];
 
-pub const SUBAGENTS_FIXTURES: [&str; 4] = [
+/// The subagents pane's states the gallery renders: its list, a finished
+/// subagent open, a running one open, and a thread with none; a task being
+/// stopped, on its row and in its header; and an approval a subagent asks
+/// for.
+pub const SUBAGENTS_FIXTURES: [&str; 7] = [
     "subagents-list",
     "subagent-open",
     "subagent-running",
     "subagents-empty",
+    "subagent-row-stopping",
+    "subagent-stopping",
+    "approval-subagent",
 ];
 
 /// The gallery's terminals, after the design canvas's boards 1 to 4.
