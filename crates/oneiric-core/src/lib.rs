@@ -32,6 +32,7 @@
 
 mod approval;
 mod command;
+mod created;
 mod decide;
 mod effect;
 mod event;
@@ -51,6 +52,7 @@ pub use approval::{
     PendingApproval, PermissionMode, Question, QuestionOption, RequestKind,
 };
 pub use command::Command;
+pub use created::{CreatedBy, NewThread, NewThreads, UNPROMPTED_LIMIT, WORKING_LIMIT};
 pub use decide::{
     DecideContext, DecideError, Decision, RESUME_WITHIN_MS, decide, git_folder, snapshot_effects,
 };

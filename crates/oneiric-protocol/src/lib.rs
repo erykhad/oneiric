@@ -1018,6 +1018,36 @@ pub enum WireRequestKind {
     Question { questions: Vec<WireQuestion> },
     /// The agent's plan (Markdown), to accept or send back.
     Plan { plan: String },
+    /// The agent asks to create these threads, which are many: allow or
+    /// deny them all.
+    Threads { threads: Vec<WireNewThread> },
+}
+
+/// A thread an agent asks to create.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireNewThread {
+    /// Blank: it is titled after its task.
+    pub title: String,
+    /// Its first message.
+    pub task: String,
+    /// Whether it works in a worktree of its own; left out when the agent
+    /// did not say: as the user's last new thread in the project does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<bool>,
+    /// The model the agent named for it; left out: its creator's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// The agent that created a thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireCreatedBy {
+    /// The thread whose agent it was; it may have been deleted since.
+    pub thread_id: ThreadId,
+    /// The tool call that asked for it (`WireToolCall.id`), if known: its
+    /// row links the threads it created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call: Option<String>,
 }
 
 impl WireRequestKind {
@@ -1242,6 +1272,10 @@ pub struct WireThread {
     /// out once that turn has started, or if it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<String>,
+    /// The agent that created it, with its first message (ADR 0026); left
+    /// out for a thread the user started. It says nothing else of either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<WireCreatedBy>,
     /// The command its agent is, for a thread that runs one in a terminal
     /// (`create_terminal_thread`); empty for the user's shell alone. Left
     /// out for every other thread.
@@ -1522,6 +1556,7 @@ mod tests {
     #[test]
     fn a_threads_status_is_on_its_row_unless_idle() {
         let thread = |status| WireThread {
+            created_by: None,
             context: None,
             effort: None,
             model: None,
@@ -1580,6 +1615,7 @@ mod tests {
     #[test]
     fn a_thread_needing_approval_lists_its_requests() {
         let thread = WireThread {
+            created_by: None,
             context: None,
             effort: None,
             model: None,
@@ -1714,6 +1750,7 @@ mod tests {
     #[test]
     fn a_threads_queue_is_on_its_row_unless_empty() {
         let thread = WireThread {
+            created_by: None,
             context: None,
             effort: None,
             model: None,
@@ -2031,6 +2068,7 @@ mod tests {
     #[test]
     fn ids_are_bare_numbers_on_the_wire() {
         let thread = WireThread {
+            created_by: None,
             context: None,
             effort: None,
             model: None,
@@ -2635,6 +2673,7 @@ mod tests {
             r#""allow_always""#
         );
         let thread = WireThread {
+            created_by: None,
             context: None,
             effort: None,
             model: None,

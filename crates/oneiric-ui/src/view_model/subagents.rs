@@ -24,7 +24,8 @@ use oneiric_protocol::{ThreadId, WireAsker};
 
 use super::asker::{AskerLine, workflow_label};
 use super::transcript::{
-    Key, Layout, Row, SubagentLink, ToolState, day_label, elapsed, local_day, time_label,
+    CreatedThread, Key, Layout, Row, SubagentLink, ToolState, day_label, elapsed, local_day,
+    time_label,
 };
 use super::{SubmissionId, Tone};
 
@@ -528,7 +529,7 @@ impl SubagentsModel {
     /// The open subagent's conversation as rows, as of `now_ms`: what it
     /// was asked, the agent's header, its entries laid out as a turn's,
     /// and how it ended.
-    pub fn subagent_rows(&self, now_ms: u64) -> Vec<Row> {
+    pub fn subagent_rows(&self, now_ms: u64, created: &[CreatedThread]) -> Vec<Row> {
         let (Some(open), Some(task)) = (&self.open, self.open_task()) else {
             return Vec::new();
         };
@@ -565,6 +566,7 @@ impl SubagentsModel {
             toggled: &open.toggled,
             // A subagent can start tasks of its own.
             tasks: self.call_tasks(false),
+            created,
             utc_offset_ms: self.utc_offset_ms,
         };
         for (index, entry) in open.entries.iter().enumerate() {
@@ -729,6 +731,7 @@ fn running_verb(kind: WireToolKind, tool: &str) -> String {
         WireToolKind::Fetch => "Fetching",
         WireToolKind::Agent => "Starting",
         WireToolKind::Plan => "Planning",
+        WireToolKind::Threads => "Creating threads",
         WireToolKind::Other => return tool.to_owned(),
     }
     .to_owned()
@@ -1017,6 +1020,7 @@ mod tests {
         let layout = Layout {
             toggled: &HashSet::new(),
             tasks,
+            created: &[],
             utc_offset_ms: 0,
         };
         let key = Key { turn: 1, index: 0 };
@@ -1150,7 +1154,7 @@ mod tests {
         let words: Vec<_> = header.meta.iter().map(|(text, _)| text.as_str()).collect();
         assert_eq!(words[..4], ["Done", "general-purpose", "Haiku 5.5", "18s"]);
         assert!(matches!(
-            &model.subagent_rows(NOW)[0],
+            &model.subagent_rows(NOW, &[])[0],
             Row::AgentHeader { model: Some(name), .. } if name == "Haiku 5.5"
         ));
     }
@@ -1306,7 +1310,7 @@ mod tests {
         assert!(!model.subagent_loaded());
         let (prompt, entries) = fixture_subagent();
         model.subagent_transcript(THREAD, "export", 20, Some(prompt.clone()), entries);
-        let rows = model.subagent_rows(NOW);
+        let rows = model.subagent_rows(NOW, &[]);
         assert_eq!(rows[0], Row::Asked { text: prompt });
         assert_eq!(
             rows[1],
@@ -1325,7 +1329,7 @@ mod tests {
         );
         // Read the next day, it says which day too.
         assert_eq!(
-            model.subagent_rows(NOW + 86_400_000).last(),
+            model.subagent_rows(NOW + 86_400_000, &[]).last(),
             Some(&Row::Marker {
                 text: "Reported to Claude · Yesterday 13:45".into()
             })
@@ -1384,7 +1388,7 @@ mod tests {
                 entry: call.clone(),
             },
         );
-        assert_eq!(model.subagent_rows(NOW).len(), 1);
+        assert_eq!(model.subagent_rows(NOW, &[]).len(), 1);
         model.subagent_changed(
             THREAD,
             "reports",
@@ -1394,7 +1398,7 @@ mod tests {
                 entry: call,
             },
         );
-        let rows = model.subagent_rows(NOW);
+        let rows = model.subagent_rows(NOW, &[]);
         assert!(
             matches!(&rows[0], Row::AgentHeader { working: true, meta, .. } if meta == "Working · 1m 12s")
         );

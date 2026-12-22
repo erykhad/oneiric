@@ -130,11 +130,18 @@ impl Terminal {
             self.screen.entered();
         }
         self.pty.write(format!("{command}\r"));
+        // Not by the prompt's own id: a prompt drawn again before anything
+        // ran at it is another.
+        let ended = |terminal: &Self| {
+            let blocks = terminal.screen.blocks();
+            let ended = |block: &&Block| matches!(block.state, BlockState::Finished { .. });
+            let mut since = blocks.iter().filter(|block| block.id >= id);
+            since.find(ended).cloned()
+        };
         self.until(command, |terminal| {
-            terminal.at_a_prompt() && terminal.screen.blocks().last().unwrap().id > id
+            terminal.at_a_prompt() && ended(terminal).is_some()
         });
-        let blocks = self.screen.blocks();
-        blocks.iter().find(|block| block.id == id).unwrap().clone()
+        ended(self).unwrap()
     }
 }
 

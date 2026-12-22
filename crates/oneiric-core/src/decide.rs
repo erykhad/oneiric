@@ -7,7 +7,7 @@ use crate::{
     AlwaysAllow, ApprovalDecision, ApprovalOutcome, ApprovalRequest, Command, CurrentTurn, Effect,
     Event, GitAction, GitRun, PermissionMode, ProjectId, ProjectRoot, QueuedMessage, RequestKind,
     SetupFailure, State, TerminalPlace, Thread, ThreadId, ThreadSetup, Timestamp, TurnOutcome,
-    TurnPoint, UserMessage, WorkingFolder, Worktree, WorktreeStart, WorktreeState,
+    TurnPoint, UserMessage, WorkingFolder, Worktree, WorktreeStart, WorktreeState, created,
 };
 
 /// How long after a usage limit's reset a turn that was waiting for it
@@ -47,6 +47,12 @@ pub enum DecideError {
     ProjectHasUnseenThreads { name: String },
     #[error("message must not be empty")]
     EmptyMessage,
+    #[error("no threads were asked for")]
+    NoThreads,
+    #[error("a thread in no project has no repository to make a worktree of")]
+    WorktreeInNoProject,
+    #[error("the user is stopping {0}'s turn")]
+    Stopping(ThreadId),
     #[error("{thread_id} has no queued message {message_id}")]
     UnknownQueuedMessage {
         thread_id: ThreadId,
@@ -189,7 +195,7 @@ pub fn snapshot_effects(state: &State, decision: &Decision) -> Vec<Effect> {
 }
 
 /// What [`decide`] decides.
-fn decide_command(
+pub(crate) fn decide_command(
     state: &State,
     command: &Command,
     ctx: DecideContext,
@@ -242,6 +248,7 @@ fn decide_command(
                 project_id: *project_id,
                 title,
                 created_at: ctx.now,
+                created_by: None,
             }]);
             decision.events.extend(model_chosen(thread_id, model));
             decision.events.extend(setup_chosen(thread_id, setup));
@@ -260,6 +267,21 @@ fn decide_command(
             }
             send_first_message(state, thread_id, setup, decision, ctx)
         }
+        Command::CreateThreads {
+            thread_id,
+            turn,
+            request_id,
+            tool_call,
+            asked,
+        } => created::ask_or_create(
+            state,
+            *thread_id,
+            *turn,
+            request_id,
+            tool_call.as_deref(),
+            asked,
+            ctx,
+        ),
         Command::CreateThreadInWorktree {
             title,
             project_id,
@@ -282,6 +304,7 @@ fn decide_command(
                     project_id: Some(*project_id),
                     title,
                     created_at: ctx.now,
+                    created_by: None,
                 },
                 Event::WorktreeRequested {
                     thread_id,
@@ -732,15 +755,26 @@ fn decide_command(
                     turn: current.turn,
                 });
             }
-            Ok(Decision {
-                events,
-                effects: vec![Effect::AnswerApproval {
-                    thread_id: *thread_id,
-                    turn: current.turn,
-                    request_id: request_id.clone(),
-                    decision,
-                }],
-            })
+            // The threads the user allowed, in the commit that says so.
+            let created = match (&pending.request.kind, &decision) {
+                (RequestKind::Threads(_), ApprovalDecision::Allow) if current.stopping => {
+                    return Err(DecideError::Stopping(*thread_id));
+                }
+                (RequestKind::Threads(asked), ApprovalDecision::Allow) => {
+                    let tool_call = pending.request.tool_call.as_deref();
+                    created::create(state, *thread_id, tool_call, asked, ctx)?
+                }
+                _ => Decision::default(),
+            };
+            events.extend(created.events);
+            let mut effects = vec![Effect::AnswerApproval {
+                thread_id: *thread_id,
+                turn: current.turn,
+                request_id: request_id.clone(),
+                decision,
+            }];
+            effects.extend(created.effects);
+            Ok(Decision { events, effects })
         }
         Command::RecordProviderSession {
             thread_id,
@@ -1711,8 +1745,23 @@ fn stop_running(thread: &Thread, current: &CurrentTurn) -> Decision {
     }
 }
 
-fn existing_thread(state: &State, id: ThreadId) -> Result<&Thread, DecideError> {
+pub(crate) fn existing_thread(state: &State, id: ThreadId) -> Result<&Thread, DecideError> {
     state.threads.get(&id).ok_or(DecideError::UnknownThread(id))
+}
+
+/// Whether `thread` works, or will as soon as it can: a turn runs, or a
+/// message waits for its worktree, its issue or git, not for the user (who
+/// paused the queue, or has to retry a worktree that failed).
+pub(crate) fn at_work(thread: &Thread) -> bool {
+    let worktree_failed = matches!(
+        thread.worktree,
+        Some(Worktree {
+            state: WorktreeState::Failed { .. },
+            ..
+        })
+    );
+    let waits = !thread.queue.is_empty() && !thread.queue_paused && !worktree_failed;
+    thread.turn.is_some() || waits
 }
 
 /// `decision` as an answer to `request`, if it fits the request's kind:
@@ -1736,6 +1785,7 @@ fn fit_answer(
             Err(invalid("it offers nothing to always allow"))
         }
         (RequestKind::Tool, ApprovalDecision::Allow | ApprovalDecision::Deny)
+        | (RequestKind::Threads(_), ApprovalDecision::Allow | ApprovalDecision::Deny)
         | (RequestKind::Question { .. } | RequestKind::Plan { .. }, ApprovalDecision::Deny)
         | (
             RequestKind::Plan { .. },
@@ -1779,13 +1829,14 @@ fn fit_answer(
             Ok(ApprovalDecision::Answer { answers: fitted })
         }
         (RequestKind::Tool, _) => Err(invalid("a tool call is allowed or denied")),
+        (RequestKind::Threads(_), _) => Err(invalid("new threads are allowed or denied")),
         (RequestKind::Question { .. }, _) => Err(invalid("questions take their answers")),
         (RequestKind::Plan { .. }, _) => Err(invalid("a plan is approved or sent back")),
     }
 }
 
 /// Thread `thread_id`'s running turn, which must be number `turn`.
-fn current_turn(
+pub(crate) fn current_turn(
     state: &State,
     thread_id: ThreadId,
     turn: u64,
@@ -1798,7 +1849,7 @@ fn current_turn(
 }
 
 /// Whether request `request_id` waits for an answer in `current`.
-fn waits(current: &CurrentTurn, request_id: &str) -> bool {
+pub(crate) fn waits(current: &CurrentTurn, request_id: &str) -> bool {
     current
         .approvals
         .iter()
@@ -2082,6 +2133,7 @@ mod tests {
                 project_id: None,
                 title: "Fix login".into(),
                 created_at: Timestamp::from_millis(1_000),
+                created_by: None,
             }]
         );
     }
@@ -4936,6 +4988,7 @@ mod tests {
                         project_id: Some(ProjectId::new(1)),
                         title: "t".into(),
                         created_at: Timestamp::from_millis(1_000),
+                        created_by: None,
                     },
                     Event::WorktreeRequested {
                         thread_id: ThreadId::new(2),

@@ -112,6 +112,8 @@ enum StoredToolKind {
     Fetch,
     Agent,
     Plan,
+    /// Schema 21.
+    Threads,
     Other,
 }
 
@@ -350,6 +352,7 @@ same_variants!(
         Fetch,
         Agent,
         Plan,
+        Threads,
         Other
     }
 );

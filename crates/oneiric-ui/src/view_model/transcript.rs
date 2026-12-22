@@ -59,6 +59,8 @@ pub enum Row {
     },
     /// A tool call, an answered approval, or a call refused at once.
     Tool(ToolRow),
+    /// A thread the call over it created, which it opens.
+    Created(CreatedThread),
     /// An open tool row's output.
     Output {
         key: Key,
@@ -105,6 +107,16 @@ pub enum Row {
         /// What its Copy button copies: an error, whole.
         copy: Option<String>,
     },
+}
+
+/// A thread the agent created, linked under the call that did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedThread {
+    /// The call, by its id.
+    pub tool_call: String,
+    pub thread_id: ThreadId,
+    /// What it is called now.
+    pub title: String,
 }
 
 /// A menu a notice offers.
@@ -338,6 +350,8 @@ pub struct Actions<'a> {
     pub approvals: &'a [ApprovalCard],
     /// The thread's tasks, which the calls that started them show.
     pub tasks: CallTasks<'a>,
+    /// The threads its agent created, oldest first.
+    pub created: &'a [CreatedThread],
     /// Whether the last turn's changes can be asked to become a pull
     /// request.
     pub open_pull_request: bool,
@@ -356,6 +370,7 @@ impl Actions<'_> {
         answering: &[],
         approvals: &[],
         tasks: CallTasks::NONE,
+        created: &[],
         open_pull_request: false,
         repository: false,
         git_running: false,
@@ -737,6 +752,7 @@ impl TranscriptModel {
         Layout {
             toggled: &self.toggled,
             tasks: actions.tasks,
+            created: actions.created,
             utc_offset_ms: self.utc_offset_ms,
         }
     }
@@ -974,6 +990,14 @@ impl TranscriptModel {
                 && let Some(Row::Tool(row)) = rows.get_mut(first)
             {
                 row.meta = Some(("by you".to_owned(), None));
+                // `claude` reports the answer to a call for threads as an
+                // error of the tool's; the user's no is what it was.
+                if call.tool_kind == WireToolKind::Threads {
+                    row.state = ToolState::Denied;
+                    row.verb = "Denied".to_owned();
+                    (row.opens, row.open) = (false, false);
+                    rows.truncate(first + 1);
+                }
             }
             if let WireEntry::Tool(call) = entry
                 && allowed_always.contains(&call.id.as_str())
@@ -1074,6 +1098,7 @@ fn turn_actions(turn: &WireTurn, actions: &Actions) -> Option<TurnActions> {
 pub(super) struct Layout<'a> {
     pub(super) toggled: &'a HashSet<Key>,
     pub(super) tasks: CallTasks<'a>,
+    pub(super) created: &'a [CreatedThread],
     /// How far local time is ahead of UTC, for the times said.
     pub(super) utc_offset_ms: i64,
 }
@@ -1325,10 +1350,19 @@ impl Layout<'_> {
             ToolState::Denied => "Denied".to_owned(),
             ToolState::Stopped => "Stopped".to_owned(),
             ToolState::Running | ToolState::RunningInBackground => running_verb(call),
+            // None were: what it was told says why.
+            ToolState::Failed if call.tool_kind == WireToolKind::Threads => running_verb(call),
             ToolState::Done | ToolState::Failed => done_verb(call),
         };
         let change = call.change.as_ref().filter(|_| state != ToolState::Denied);
-        let opens = task.is_none() && (call.output.is_some() || change.is_some());
+        // The threads it created that are still there, under its row.
+        let created: Vec<&CreatedThread> = self
+            .created
+            .iter()
+            .filter(|created| created.tool_call == call.id)
+            .collect();
+        let opens =
+            task.is_none() && created.is_empty() && (call.output.is_some() || change.is_some());
         let open = opens && self.open(key, state == ToolState::Failed);
         let (task_meta, subagent) = task.map_or((None, None), |task| (task.meta, task.subagent));
         let detail = call.detail.clone();
@@ -1357,14 +1391,22 @@ impl Layout<'_> {
             key,
             state,
             verb,
-            target: call.target.clone(),
-            code: !matches!(call.tool_kind, WireToolKind::Agent | WireToolKind::Plan),
+            target: match created.len() {
+                0 => call.target.clone(),
+                1 => "1 thread".to_owned(),
+                n => format!("{n} threads"),
+            },
+            code: !matches!(
+                call.tool_kind,
+                WireToolKind::Agent | WireToolKind::Plan | WireToolKind::Threads
+            ),
             counts: change.map(|change| (change.lines_added, change.lines_removed)),
             meta,
             opens,
             open,
             subagent,
         }));
+        rows.extend(created.into_iter().cloned().map(Row::Created));
         if !open {
             return;
         }
@@ -1548,6 +1590,7 @@ fn running_verb(call: &WireToolCall) -> String {
         WireToolKind::Fetch => "Fetching",
         WireToolKind::Agent => "Agent",
         WireToolKind::Plan => "Planning",
+        WireToolKind::Threads => "Creating",
         WireToolKind::Other => return call.tool.clone(),
     }
     .to_owned()
@@ -1563,6 +1606,7 @@ fn done_verb(call: &WireToolCall) -> String {
         WireToolKind::Fetch => "Fetched",
         WireToolKind::Agent => "Agent",
         WireToolKind::Plan => "Planned",
+        WireToolKind::Threads => "Created",
         WireToolKind::Other => return call.tool.clone(),
     }
     .to_owned()
@@ -2197,6 +2241,8 @@ mod tests {
             answering: false,
             keys: true,
             asker: None,
+            threads: Vec::new(),
+            more: None,
         };
         let rows = model.rows(
             0,
@@ -2210,6 +2256,97 @@ mod tests {
         // Answered, but the thread's row is not here yet: a plain row.
         let rows = model.rows(0, None, &Actions::NONE);
         assert!(matches!(&rows[2..], [Row::Tool(_)]));
+    }
+
+    /// Threads the user did not allow were not created, whatever `claude`
+    /// makes of the answer it got.
+    #[test]
+    fn a_call_for_threads_the_user_denied_says_so() {
+        let mut call = tool("a", WireToolKind::Threads, Some(WireToolStatus::Failed));
+        if let WireEntry::Tool(call) = &mut call {
+            call.target = "Greeting, Farewell".into();
+            call.output = Some("The user did not allow it".into());
+        }
+        let denied = WireEntry::Approval {
+            asked_by: None,
+            request_id: "r".into(),
+            tool: "create_threads".into(),
+            subject: "Greeting, Farewell".into(),
+            tool_call: Some("a".into()),
+            request: WireRequestKind::Threads {
+                threads: Vec::new(),
+            },
+            outcome: Some(WireApprovalOutcome::Denied),
+        };
+        let model = shown(
+            vec![turn(header(1, Some("x"), None), vec![call, denied])],
+            None,
+        );
+        let rows = model.rows(0, None, &Actions::NONE).split_off(2);
+        let [Row::Tool(row)] = &rows[..] else {
+            panic!("{rows:?}")
+        };
+        assert_eq!(
+            (row.state, row.verb.as_str(), row.meta.clone()),
+            (
+                ToolState::Denied,
+                "Denied",
+                Some(("by you".to_owned(), None))
+            )
+        );
+    }
+
+    /// The threads a call created are linked under it as they are called
+    /// now; one that is gone is not, and a call that created none shows
+    /// what it was told.
+    #[test]
+    fn a_call_links_the_threads_it_created() {
+        let call = |id: &str, status| {
+            let mut entry = tool(id, WireToolKind::Threads, Some(status));
+            if let WireEntry::Tool(call) = &mut entry {
+                call.target = "Greeting, Farewell".into();
+                call.output = Some("what claude was told".into());
+            }
+            entry
+        };
+        let thread = |call: &str, id: u64, title: &str| CreatedThread {
+            tool_call: call.into(),
+            thread_id: ThreadId::new(id),
+            title: title.into(),
+        };
+        let model = shown(
+            vec![turn(
+                header(1, Some("x"), None),
+                vec![
+                    call("a", WireToolStatus::Succeeded),
+                    call("b", WireToolStatus::Failed),
+                ],
+            )],
+            None,
+        );
+        let created = [thread("a", 7, "Greeting"), thread("a", 8, "Renamed")];
+        let rows = |created: &[CreatedThread]| {
+            let actions = Actions {
+                created,
+                ..Actions::NONE
+            };
+            model.rows(0, None, &actions).split_off(2)
+        };
+        let all = rows(&created);
+        assert!(matches!(&all[0], Row::Tool(row)
+            if (row.verb.as_str(), row.target.as_str(), row.opens) == ("Created", "2 threads", false)));
+        assert_eq!(
+            all[1..3],
+            created.clone().map(Row::Created),
+            "the threads, then the call that failed"
+        );
+        assert!(matches!(&all[3], Row::Tool(row)
+            if row.verb == "Creating" && row.target == "Greeting, Farewell" && row.opens && row.open));
+        assert!(matches!(&all[4], Row::Output { text, .. } if text == "what claude was told"));
+
+        let one = rows(&created[1..]);
+        assert!(matches!(&one[0], Row::Tool(row) if row.target == "1 thread"));
+        assert_eq!(one[1], Row::Created(created[1].clone()));
     }
 
     /// Boards 8 and 14: a call says what came of it, how long it has run,

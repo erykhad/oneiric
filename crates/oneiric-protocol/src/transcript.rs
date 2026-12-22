@@ -215,6 +215,8 @@ pub enum WireToolKind {
     Agent,
     /// Updates the agent's plan or to-do list.
     Plan,
+    /// Creates threads; those whose `created_by` names the call are its.
+    Threads,
     Other,
 }
 

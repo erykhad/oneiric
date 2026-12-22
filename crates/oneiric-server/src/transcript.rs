@@ -67,6 +67,7 @@ pub(crate) fn item(piece: TranscriptPiece, thinking_ms: Option<u64>) -> Transcri
                 ClaudeTool::Fetch => ToolKind::Fetch,
                 ClaudeTool::Agent => ToolKind::Agent,
                 ClaudeTool::Plan => ToolKind::Plan,
+                ClaudeTool::Threads => ToolKind::Threads,
                 ClaudeTool::Other => ToolKind::Other,
             },
             target: call.target,

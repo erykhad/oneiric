@@ -32,7 +32,7 @@
 //! for it alone ([`pull_requests`]: at once, every minute while it follows
 //! them, and when it refreshes), and can comment on one, merge it or close
 //! it (ADR 0023). One that follows a thread's terminals gets their list
-//! and screens, then what they write ([`Terminals`], ADR 0026). The
+//! and screens, then what they write ([`Terminals`], ADR 0027). The
 //! connection only translates frames; [`wire`] maps
 //! domain types to wire types.
 //!

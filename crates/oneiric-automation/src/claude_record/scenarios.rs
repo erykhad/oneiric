@@ -29,7 +29,7 @@ pub struct Scenario {
 }
 
 /// Every scenario, in the order `record-claude` runs them.
-pub const ALL: [Scenario; 32] = [
+pub const ALL: [Scenario; 38] = [
     Scenario {
         name: "plain-turn",
         run: plain_turn,
@@ -118,6 +118,36 @@ pub const ALL: [Scenario; 32] = [
     Scenario {
         name: "host-tool",
         run: host_tool,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "create-threads",
+        run: create_threads,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "create-threads-held",
+        run: create_threads_held,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "create-threads-plan-mode",
+        run: create_threads_plan_mode,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "create-threads-subagent",
+        run: create_threads_subagent,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "create-threads-interrupted",
+        run: create_threads_interrupted,
+        only_when_named: false,
+    },
+    Scenario {
+        name: "create-threads-subagent-stopped",
+        run: create_threads_subagent_stopped,
         only_when_named: false,
     },
     Scenario {
@@ -724,6 +754,186 @@ fn host_tool(run: &mut Run) -> Result<()> {
         bail!("the model never called the host's tool");
     }
     Ok(())
+}
+
+/// oneiric's own MCP server, as the adapter serves it: what it says and
+/// its tools.
+const ONEIRIC: &str = "oneiric";
+const ONEIRIC_TOOLS: &str = include_str!("../../../oneiric-provider-claude/src/host_tools.json");
+/// Lets `claude` call it without asking, in every permission mode.
+const ALLOW_CREATE_THREADS: [&str; 2] = ["--allowedTools", "mcp__oneiric__create_threads"];
+/// How long the user takes over the card in `create-threads-held`: longer
+/// than any timeout a tool call could have by mistake.
+const USER_THINKS: Duration = Duration::from_secs(150);
+
+/// What oneiric answers `claude`'s MCP messages with; every thread asked
+/// for is said to be made.
+fn oneiric_server(message: &Value) -> Value {
+    let served: Value = serde_json::from_str(ONEIRIC_TOOLS).unwrap_or_default();
+    let result = match message["method"].as_str() {
+        Some("initialize") => json!({
+            "protocolVersion": message["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": ONEIRIC, "version": "1.0.0"},
+            "instructions": served["instructions"],
+        }),
+        Some("tools/list") => json!({"tools": served["tools"]}),
+        Some("tools/call") => {
+            let threads = message["params"]["arguments"]["threads"].as_array();
+            let count = threads.map_or(0, Vec::len);
+            json!({"content": [{"type": "text", "text": format!("Created {count} threads.")}]})
+        }
+        _ if message["id"].is_null() => return json!({"jsonrpc": "2.0", "result": {}}),
+        _ => {
+            return json!({"jsonrpc": "2.0", "id": message["id"],
+                          "error": {"code": -32601, "message": "Method not found"}});
+        }
+    };
+    json!({"jsonrpc": "2.0", "id": message["id"], "result": result})
+}
+
+/// The same, but a tool call waits [`USER_THINKS`] for its answer.
+fn oneiric_server_that_waits(message: &Value) -> Value {
+    if message["method"] == "tools/call" {
+        std::thread::sleep(USER_THINKS);
+    }
+    oneiric_server(message)
+}
+
+/// Serve oneiric's tools with `host`, switch to `mode` if one is given,
+/// send `prompt`, and record until the turn's `result`. Fails if the tool
+/// was not called when it had to be.
+fn with_oneiric(
+    run: &mut Run,
+    host: fn(&Value) -> Value,
+    mode: Option<&str>,
+    prompt: &str,
+    must_call: bool,
+) -> Result<()> {
+    let mut args = MODEL_ARGS.to_vec();
+    args.extend(ALLOW_CREATE_THREADS);
+    let mut p = run.spawn(&args, &[])?;
+    p.initialize_with_host(ONEIRIC, host)?;
+    if let Some(mode) = mode {
+        p.call(json!({"subtype": "set_permission_mode", "mode": mode}))?;
+    }
+    let mut called = false;
+    p.user(prompt)?;
+    p.until(TURN_TIMEOUT.max(USER_THINKS * 2), |p, line| {
+        if is_tool_request(line) {
+            allow_all(p, line)?;
+        }
+        called |= line["request"]["message"]["method"] == "tools/call";
+        Ok(if line["type"] == "result" {
+            Step::Done
+        } else {
+            Step::Continue
+        })
+    })?;
+    p.finish()?;
+    if must_call && !called {
+        bail!("the model never called create_threads");
+    }
+    Ok(())
+}
+
+const TWO_THREADS: &str = "Create two new threads: one titled \"Greeting\" whose task is to reply \
+     with only the word hello, and one titled \"Farewell\" whose task is to reply with only the \
+     word bye. Then reply with only the word: done.";
+
+/// Two threads asked for in words: `claude` finds oneiric's tool, calls it
+/// once and goes on with its answer.
+fn create_threads(run: &mut Run) -> Result<()> {
+    with_oneiric(run, oneiric_server, None, TWO_THREADS, true)
+}
+
+/// The same, the answer coming after minutes, as when the user is asked.
+fn create_threads_held(run: &mut Run) -> Result<()> {
+    with_oneiric(run, oneiric_server_that_waits, None, TWO_THREADS, true)
+}
+
+/// The same in plan mode, whether or not `claude` may call it there.
+fn create_threads_plan_mode(run: &mut Run) -> Result<()> {
+    with_oneiric(run, oneiric_server, Some("plan"), TWO_THREADS, false)
+}
+
+/// A subagent that calls it.
+fn create_threads_subagent(run: &mut Run) -> Result<()> {
+    with_oneiric(
+        run,
+        oneiric_server,
+        None,
+        "Use the Agent tool once, in the foreground (run_in_background false), subagent_type \
+         general-purpose, with exactly this prompt: Call the create_threads tool of the oneiric \
+         MCP server once, for one thread titled Greeting whose task is to reply with only the \
+         word hello, then reply with only the word made. When it returns, reply with only the \
+         word: done.",
+        true,
+    )
+}
+
+/// The same as [`oneiric_server`], but a tool call gets no answer.
+fn oneiric_server_that_never_answers(message: &Value) -> Value {
+    if message["method"] == "tools/call" {
+        return Value::Null;
+    }
+    oneiric_server(message)
+}
+
+/// Send `prompt` and, once `claude` waits for an answer to its call for
+/// threads, do `then` with the subagent's task (null without one), and
+/// record up to the turn's end and what follows it for 5 s.
+fn while_it_waits(
+    run: &mut Run,
+    prompt: &str,
+    then: fn(&mut Process<'_>, &Value) -> Result<()>,
+) -> Result<()> {
+    let mut args = MODEL_ARGS.to_vec();
+    args.extend(ALLOW_CREATE_THREADS);
+    let mut p = run.spawn(&args, &[])?;
+    p.initialize_with_host(ONEIRIC, oneiric_server_that_never_answers)?;
+    p.user(prompt)?;
+    let mut task = Value::Null;
+    p.until(TURN_TIMEOUT, |p, line| {
+        if is_tool_request(line) {
+            allow_all(p, line)?;
+        }
+        if line["subtype"] == "task_started" {
+            task = line["task_id"].clone();
+        }
+        Ok(if line["request"]["message"]["method"] == "tools/call" {
+            Step::Done
+        } else {
+            Step::Continue
+        })
+    })?;
+    p.idle(Duration::from_secs(1), no_tools)?;
+    then(&mut p, &task)?;
+    p.turn(no_tools)?;
+    p.idle(Duration::from_secs(5), no_tools)?;
+    p.finish()
+}
+
+/// The turn is interrupted while its call for threads waits.
+fn create_threads_interrupted(run: &mut Run) -> Result<()> {
+    while_it_waits(run, TWO_THREADS, |p, _| {
+        p.call(json!({"subtype": "interrupt"})).map(drop)
+    })
+}
+
+/// A background subagent is stopped while its call for threads waits.
+fn create_threads_subagent_stopped(run: &mut Run) -> Result<()> {
+    while_it_waits(
+        run,
+        "Use the Agent tool once with run_in_background true, subagent_type general-purpose, \
+         with exactly this prompt: Call the create_threads tool of the oneiric MCP server once, \
+         for one thread titled Greeting whose task is to reply with only the word hello. Then \
+         reply with only the word: started.",
+        |p, task| {
+            p.call(json!({"subtype": "stop_task", "task_id": task}))
+                .map(drop)
+        },
+    )
 }
 
 /// A command run in the background: its task starts in the turn, ends

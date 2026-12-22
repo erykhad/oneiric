@@ -43,8 +43,8 @@ use oneiric_protocol::settings::ClaudePermissionMode;
 use oneiric_protocol::usage::{WireProvider, WireUsage};
 use oneiric_protocol::{
     ProjectId, ThreadId, WireApproval, WireApprovalDecision, WireCommand, WireContextUse,
-    WireMachine, WirePermissionMode, WireProject, WireQueuedMessage, WireThread, WireThreadStatus,
-    WireWorktree, WireWorktreeStatus,
+    WireCreatedBy, WireMachine, WirePermissionMode, WireProject, WireQueuedMessage, WireThread,
+    WireThreadStatus, WireWorktree, WireWorktreeStatus,
 };
 
 pub use self::git::{CommitBoxState, CommitDraft, GitClick, GitGuard, GuardAnswer};
@@ -63,7 +63,7 @@ use super::start_from::{
 };
 use super::subagents::SubagentsModel;
 use super::terminals::{Excerpt, TerminalsModel, message_with};
-use super::transcript::{Actions, Row as TranscriptRow, TranscriptModel};
+use super::transcript::{Actions, CreatedThread, Row as TranscriptRow, TranscriptModel};
 use super::usage::UsageMeter;
 use super::{CommandOutcome, ConnectionStatus, NOT_CONNECTED, SubmissionId, composer_ready};
 
@@ -159,6 +159,8 @@ pub struct ThreadRow {
     /// What goes before the first message sent to it (an issue it
     /// started from), until its first turn.
     pub seed: Option<String>,
+    /// The agent that created it, if one did.
+    pub created_by: Option<WireCreatedBy>,
     /// The command it runs in a terminal in place of a conversation, if it
     /// does; empty for a shell alone.
     pub terminal: Option<String>,
@@ -521,6 +523,8 @@ pub struct WorkspaceModel {
     /// How far local time is ahead of UTC, in milliseconds, as the view
     /// last said ([`Self::set_utc_offset`]).
     utc_offset_ms: i64,
+    /// What is open on the cards that ask to create threads.
+    asked_opened: approvals::Opened,
     /// The conversation of the thread the daemon is asked to follow.
     transcript: TranscriptModel,
     /// That thread's subagents and background commands.
@@ -590,6 +594,7 @@ impl Default for WorkspaceModel {
             commit_guard_setting: true,
             now_ms: 0,
             utc_offset_ms: 0,
+            asked_opened: approvals::Opened::default(),
             transcript: TranscriptModel::default(),
             subagents: SubagentsModel::default(),
             changes: ChangesModel::default(),
@@ -842,6 +847,32 @@ impl WorkspaceModel {
         Some(wanted)
     }
 
+    /// The threads the selected thread's agents created, for the links
+    /// under the calls that did; oldest first.
+    pub fn created_threads(&self) -> Vec<CreatedThread> {
+        let selected = self.selected_thread();
+        let mut created: Vec<CreatedThread> = self
+            .threads
+            .iter()
+            .filter_map(|thread| {
+                let by = thread.created_by.as_ref()?;
+                (Some(by.thread_id) == selected).then(|| CreatedThread {
+                    tool_call: by.tool_call.clone().unwrap_or_default(),
+                    thread_id: thread.id,
+                    title: thread.title.clone(),
+                })
+            })
+            .collect();
+        created.sort_by_key(|created| created.thread_id.get());
+        created
+    }
+
+    /// The open subagent's conversation, as rows.
+    pub fn subagent_rows(&self) -> Vec<TranscriptRow> {
+        self.subagents
+            .subagent_rows(self.now_ms, &self.created_threads())
+    }
+
     /// The selected thread's conversation, as rows, as of the time the
     /// view last gave ([`Self::set_now`]).
     pub fn transcript_rows(&self) -> Vec<TranscriptRow> {
@@ -878,6 +909,7 @@ impl WorkspaceModel {
                 retrying: &retrying,
                 answering: &answering,
                 approvals: &self.approvals(),
+                created: &self.created_threads(),
                 tasks: self
                     .subagents
                     .call_tasks(self.shows_panel(RightPanel::Subagents)),
@@ -2124,8 +2156,15 @@ impl WorkspaceModel {
                 project,
                 |asker| tasks.asker(asker),
                 |request_id| self.submissions.answering(id, request_id),
+                &self.asked_opened,
             )
         })
+    }
+
+    /// Open or close the task of thread `index` on the card that asks, as
+    /// request `request_id`, to create threads; `None` lists them all.
+    pub fn toggle_asked_thread(&mut self, request_id: &str, index: Option<usize>) {
+        self.asked_opened.toggle(request_id, index);
     }
 
     /// The approval Enter allows and Esc denies while nothing is typed: the
@@ -2850,6 +2889,7 @@ fn thread_row(thread: &WireThread) -> ThreadRow {
         title: thread.title.clone(),
         created_at_ms: thread.created_at_ms,
         archived: thread.archived_at_ms.is_some(),
+        created_by: thread.created_by.clone(),
         status: thread.status,
         approvals: thread.approvals.clone(),
         queue: thread.queue.clone(),
@@ -2936,6 +2976,7 @@ mod tests {
 
     fn thread(id: u64, project_id: Option<u64>, title: &str) -> WireThread {
         WireThread {
+            created_by: None,
             context: None,
             effort: None,
             model: None,

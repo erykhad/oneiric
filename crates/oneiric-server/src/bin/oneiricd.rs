@@ -350,7 +350,8 @@ async fn run(args: Args, settings: oneiric_server::DaemonSettings) -> anyhow::Re
     let executor = ClaudeExecutor::with_config(
         UsersClaude::new(claude_config.clone()),
         claude_config.clone(),
-    );
+    )
+    .reading_settings(&settings);
     let streaming = executor.streaming();
     // Drafts commit messages with a small model through the user's own
     // claude, when a client asks and for the git button (ADR 0016, 0017).

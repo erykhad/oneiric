@@ -1,4 +1,4 @@
-//! The daemon's terminals (ADR 0026): each thread's shells and scripts,
+//! The daemon's terminals (ADR 0027): each thread's shells and scripts,
 //! their screens, and what every program of a thread is told.
 //!
 //! [`Terminals`] owns them all, through `oneiric-pty`, whether or not a

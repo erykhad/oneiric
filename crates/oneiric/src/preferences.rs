@@ -1,7 +1,7 @@
 //! This app's client preferences: what it keeps on this device apart from
 //! the daemon's settings, which only the daemon reads and writes (ADR 0006:
 //! appearance belongs to the client): the theme, and how terminals look and
-//! behave (ADR 0026).
+//! behave (ADR 0027).
 //!
 //! They live in [`FILE_NAME`] in the app's local config directory
 //! (`oneiric_install::default_local_config_dir`: `%LOCALAPPDATA%\oneiric`

@@ -333,7 +333,7 @@ impl PendingAsk {
         approvals.iter().find_map(|approval| match approval.kind {
             WireRequestKind::Question { .. } => Some(Self::Question(approval.request_id.clone())),
             WireRequestKind::Plan { .. } => Some(Self::Plan(approval.request_id.clone())),
-            WireRequestKind::Tool => None,
+            WireRequestKind::Tool | WireRequestKind::Threads { .. } => None,
         })
     }
 

@@ -2087,7 +2087,15 @@ impl WorkspaceView {
         let always = card.request_id.clone();
         let deny = card.request_id.clone();
         let asker = card.asker.as_ref().and_then(|asker| asker.opens.clone());
+        let asked = card.request_id.clone();
+        let view = cx.entity().downgrade();
         Approval::new(card)
+            .on_thread(move |place, _, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.model.toggle_asked_thread(&asked, place);
+                    cx.notify();
+                });
+            })
             .on_asker(cx.listener(move |this, _, _window, cx| {
                 this.open_subagent(asker.as_deref(), cx);
             }))

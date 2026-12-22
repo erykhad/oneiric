@@ -176,6 +176,7 @@ fn tool_kind(kind: ToolKind) -> WireToolKind {
         ToolKind::Fetch => WireToolKind::Fetch,
         ToolKind::Agent => WireToolKind::Agent,
         ToolKind::Plan => WireToolKind::Plan,
+        ToolKind::Threads => WireToolKind::Threads,
         ToolKind::Other => WireToolKind::Other,
     }
 }

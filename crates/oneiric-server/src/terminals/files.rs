@@ -1,4 +1,4 @@
-//! The files a terminal's text names (ADR 0026): where they are, and
+//! The files a terminal's text names (ADR 0027): where they are, and
 //! whether opening one only shows it. Any program's output can name any
 //! file, so what a click on one does is decided here with that in mind.
 

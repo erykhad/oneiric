@@ -1,5 +1,5 @@
 //! How terminals look and behave in this app: client preferences (ADR
-//! 0006, ADR 0026). How they run (the shell, its variables, the
+//! 0006, ADR 0027). How they run (the shell, its variables, the
 //! scrollback) are the daemon's settings.
 //!
 //! The defaults are Zed's, but for the terminal's title in its tab, which

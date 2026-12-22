@@ -467,6 +467,7 @@ mod tests {
                     project_id: None,
                     title: "t".into(),
                     created_at: Timestamp::from_millis(1),
+                    created_by: None,
                 },
                 Event::TurnStarted {
                     attachments: Vec::new(),

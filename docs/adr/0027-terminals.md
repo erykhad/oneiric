@@ -1,4 +1,4 @@
-# 0026: The daemon owns every terminal and keeps its screen; clients draw it, commands are told apart by marks, and a CLI agent can be a thread
+# 0027: The daemon owns every terminal and keeps its screen; clients draw it, commands are told apart by marks, and a CLI agent can be a thread
 
 Status: accepted (2026-12-22)
 
@@ -170,7 +170,7 @@ draws anything.
 
 ## Consequences
 
-- Schema 21 (`terminal_thread_started`). Protocol 1 gains the terminal
+- Schema 22 (`terminal_thread_started`). Protocol 1 gains the terminal
   messages (`oneiric_protocol::terminal`), `create_terminal_thread` and a
   thread's `terminal`, additively. "Run by Claude at …" is when the tool
   call started, or its turn for one recorded before that was kept.

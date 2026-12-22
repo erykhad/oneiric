@@ -225,6 +225,9 @@ pub(crate) fn play_into(steps: Vec<Step>, written: Written) -> (Transport, JoinH
         // Recorded request ids of the session's requests, and the ids the
         // session gave them.
         let mut ids: HashMap<String, String> = HashMap::new();
+        // Answers to `claude`'s requests the session gave before the
+        // recorded host did (it had a message to send first).
+        let mut early: Vec<Value> = Vec::new();
         for step in steps {
             match step {
                 Step::Out(line) => {
@@ -233,6 +236,7 @@ pub(crate) fn play_into(steps: Vec<Step>, written: Written) -> (Transport, JoinH
                         return;
                     }
                 }
+                Step::In(expected) if early.iter().any(|line| same_kind(line, &expected)) => {}
                 Step::In(expected) => loop {
                     let Some(line) = claude.incoming.recv().await else {
                         return;
@@ -248,6 +252,9 @@ pub(crate) fn play_into(steps: Vec<Step>, written: Written) -> (Transport, JoinH
                         break;
                     }
                     answer_unrecorded(&claude, &line);
+                    if line["type"] == "control_response" {
+                        early.push(line);
+                    }
                 },
                 Step::Killed => {}
                 Step::CloseStdin | Step::Hold => {

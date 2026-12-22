@@ -25,7 +25,8 @@
 //!             conversation-streaming-text, conversation-edits, conversation-done,
 //!             composer-mentions, composer-commands,
 //!             conversation-background-running, conversation-tools,
-//!             conversation-agents, conversation-approval, conversation-denied, conversation-queue,
+//!             conversation-agents, conversation-created-threads,
+//!             conversation-many-threads, conversation-approval, conversation-denied, conversation-queue,
 //!             conversation-limit-wait, conversation-limited, conversation-error,
 //!             conversation-retried, conversation-interrupted, conversation-background,
 //!             conversation-offline, conversation-ask-single, conversation-ask-multi,
@@ -122,7 +123,8 @@ const COMPONENTS: &str = "workspace, workspace-empty, first-run, project-without
                           conversation-empty, conversation-history, conversation-streaming, \
                           conversation-streaming-text, conversation-edits, conversation-done, \
                           composer-mentions, composer-commands, conversation-background-running, \
-                          conversation-tools, conversation-agents, conversation-approval, \
+                          conversation-tools, conversation-agents, \
+                          conversation-created-threads, conversation-many-threads, conversation-approval, \
                           conversation-denied, conversation-queue, conversation-limit-wait, \
                           conversation-limited, conversation-error, conversation-retried, \
                           conversation-interrupted, \
@@ -916,6 +918,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
         "sidebar-archived-finishing" => {
             let mut model = WorkspaceModel::fixture_with_archived();
             model.upsert_thread(&WireThread {
+                created_by: None,
                 context: None,
                 effort: None,
                 model: None,
@@ -963,6 +966,7 @@ fn fixture(component: &str) -> Option<(WorkspaceModel, &'static str)> {
             let mut model = WorkspaceModel::fixture_with_projects();
             model.set_providers(&[claude_with_models()]);
             model.upsert_thread(&WireThread {
+                created_by: None,
                 terminal: None,
                 context: None,
                 effort: None,

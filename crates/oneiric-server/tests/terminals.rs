@@ -1,4 +1,4 @@
-//! Terminals end to end (ADR 0026): a real daemon in-process, a client
+//! Terminals end to end (ADR 0027): a real daemon in-process, a client
 //! speaking the protocol, and this machine's real shell: typing into one,
 //! a second client that looks later, scripts, a restart, a terminal
 //! thread, and what goes with a deleted or archived thread.

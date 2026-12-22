@@ -1,4 +1,4 @@
-//! The terminal panel's state (ADR 0026): the selected thread's terminals
+//! The terminal panel's state (ADR 0027): the selected thread's terminals
 //! as the daemon lists them, in tabs, which one is open, the project's
 //! scripts, the commands the thread's agent ran, and what of a terminal's
 //! output goes along with the next message.

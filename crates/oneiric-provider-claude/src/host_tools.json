@@ -1,0 +1,44 @@
+{
+  "instructions": "oneiric is the app this conversation runs in. It shows each conversation as a thread in its sidebar.",
+  "tools": [
+    {
+      "name": "create_threads",
+      "description": "Creates threads in oneiric, the app this conversation runs in. A thread is a separate conversation with an agent of its own, listed in the user's sidebar, for work the user follows by itself. Use this when the user asks for a new thread, or to split off work that does not belong in this one. Nothing comes back: you are not told what a thread does, when it ends or what it finds, so do not wait for one or promise to report on it. For work whose result you need, use a subagent instead; when the user asks for an agent or a subagent, that is what they mean. Pass every thread you want in one call. Each starts working at once.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "threads": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 20,
+            "items": {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string",
+                  "description": "A few words for the sidebar."
+                },
+                "task": {
+                  "type": "string",
+                  "description": "The thread's first message. Its agent sees nothing of this conversation, so say everything it needs to know."
+                },
+                "worktree": {
+                  "type": "boolean",
+                  "description": "true: it works in a git worktree of its own, from the latest commit here; changes not committed yet are not in it. false: it works in the project's own folder. Left out: as the user's last new thread in this project."
+                },
+                "model": {
+                  "type": "string",
+                  "description": "The model it runs (opus, sonnet or haiku), only if the user named one. Left out: the same as this thread's."
+                }
+              },
+              "required": ["title", "task"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["threads"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

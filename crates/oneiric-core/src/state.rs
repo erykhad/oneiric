@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    ContextUse, CurrentTurn, DecideError, Event, GitRun, PendingApproval, PermissionMode,
-    ProjectId, ProjectRoot, QueuedMessage, StartFrom, ThreadId, ThreadStatus, Timestamp,
-    TurnOutcome, UserMessage, WorkingFolder,
+    ContextUse, CreatedBy, CurrentTurn, DecideError, Event, GitRun, PendingApproval,
+    PermissionMode, ProjectId, ProjectRoot, QueuedMessage, StartFrom, ThreadId, ThreadStatus,
+    Timestamp, TurnOutcome, UserMessage, WorkingFolder,
 };
 
 /// Projection of all projects and threads, rebuilt by folding events.
@@ -142,7 +142,19 @@ pub struct Thread {
     /// Whether the issue it starts from is still being read into its
     /// `seed`; its messages wait meanwhile.
     pub reading_issue: bool,
-    /// What it runs in a terminal, if that is its agent (ADR 0026): a
+    /// The agent that created it; `None` for one the user started.
+    pub created_by: Option<CreatedBy>,
+    /// The first of its family: the thread the user started, from which it
+    /// was created, directly or not; its own id for that one, which may be
+    /// gone since.
+    pub family: ThreadId,
+    /// It was created by an agent, and the user has not written in its
+    /// family since.
+    pub unprompted: bool,
+    /// The turn about to start is a queued message's, which counted as
+    /// written when it was queued.
+    pub sending_queued: bool,
+    /// What it runs in a terminal, if that is its agent (ADR 0027): a
     /// command, or nothing but the user's shell when it is empty. Such a
     /// thread takes no messages and runs no turns.
     pub terminal: Option<String>,
@@ -262,8 +274,13 @@ impl State {
                 project_id,
                 title,
                 created_at,
+                created_by,
             } => {
                 self.newest_thread = self.newest_thread.max(Some(*thread_id));
+                let family = created_by.as_ref().map_or(*thread_id, |by| {
+                    let creator = self.threads.get(&by.thread_id);
+                    creator.map_or(by.thread_id, |creator| creator.family)
+                });
                 self.threads.insert(
                     *thread_id,
                     Thread {
@@ -289,10 +306,17 @@ impl State {
                         git: None,
                         seed: None,
                         reading_issue: false,
+                        created_by: created_by.clone(),
+                        family,
+                        unprompted: created_by.is_some(),
+                        sending_queued: false,
                         terminal: None,
                     },
                 );
-                if let Some(project) = project_id.and_then(|id| self.projects.get_mut(&id)) {
+                // Where the next one works is the user's choice.
+                if created_by.is_none()
+                    && let Some(project) = project_id.and_then(|id| self.projects.get_mut(&id))
+                {
                     project.new_threads_in_worktree = false;
                 }
             }
@@ -310,8 +334,9 @@ impl State {
                         setup_failure: None,
                         setup_script: setup_script.clone(),
                     });
-                    if let Some(project) =
-                        thread.project_id.and_then(|id| self.projects.get_mut(&id))
+                    if thread.created_by.is_none()
+                        && let Some(project) =
+                            thread.project_id.and_then(|id| self.projects.get_mut(&id))
                     {
                         project.new_threads_in_worktree = true;
                     }
@@ -510,7 +535,16 @@ impl State {
                 attachments,
                 started_at,
             } => {
+                let task = self.starts_with_a_task(*thread_id);
+                let queued = self
+                    .threads
+                    .get(thread_id)
+                    .is_some_and(|thread| thread.sending_queued);
+                if text.is_some() && !task && !queued {
+                    self.user_wrote(*thread_id);
+                }
                 if let Some(thread) = self.threads.get_mut(thread_id) {
+                    thread.sending_queued = false;
                     thread.turns = thread.turns.max(*turn);
                     thread.last_outcome = None;
                     // The thread went on after its setup failed.
@@ -603,6 +637,10 @@ impl State {
                 text,
                 attachments,
             } => {
+                let task = *message_id == 1 && self.starts_with_a_task(*thread_id);
+                if !task {
+                    self.user_wrote(*thread_id);
+                }
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.queued = thread.queued.max(*message_id);
                     thread.queue_paused = false;
@@ -622,6 +660,7 @@ impl State {
                 if let Some(message) = self.queued_mut(*thread_id, *message_id) {
                     message.text.clone_from(text);
                 }
+                self.user_wrote(*thread_id);
             }
             Event::QueuedMessageSteered {
                 thread_id,
@@ -641,6 +680,7 @@ impl State {
             } => {
                 if let Some(thread) = self.threads.get_mut(thread_id) {
                     thread.queue.retain(|message| message.id != *message_id);
+                    thread.sending_queued = matches!(event, Event::QueuedMessageSent { .. });
                 }
             }
             Event::QueueCleared { thread_id } => {
@@ -705,6 +745,27 @@ impl State {
     /// a deleted project's id never comes back.
     pub fn next_project_id(&self) -> ProjectId {
         ProjectId::new(self.newest_project.map_or(1, |id| id.get() + 1))
+    }
+
+    /// Whether the next message of thread `id` is what an agent created it
+    /// for, not the user's.
+    fn starts_with_a_task(&self, id: ThreadId) -> bool {
+        self.threads
+            .get(&id)
+            .is_some_and(|thread| thread.created_by.is_some() && thread.turns == 0)
+    }
+
+    /// The user wrote in thread `id`: agents may create threads in its
+    /// family again without asking (ADR 0026).
+    fn user_wrote(&mut self, id: ThreadId) {
+        let Some(family) = self.threads.get(&id).map(|thread| thread.family) else {
+            return;
+        };
+        for thread in self.threads.values_mut() {
+            if thread.family == family {
+                thread.unprompted = false;
+            }
+        }
     }
 
     /// The id the next thread gets, as [`Self::next_project_id`].

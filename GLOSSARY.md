@@ -6,7 +6,14 @@
 - **Project**: a folder on the daemon's machine that threads work in,
   known by its absolute root path; one project per folder.
 - **Thread**: one conversation with a coding agent, with its own history. It
-  belongs to one project or to none.
+  belongs to one project or to none. The user starts it, or an agent
+  creates it.
+- **Created thread**: a thread an agent created (`create_threads`, ADR
+  0026), with a task as its first message. It is a thread like any other:
+  its creator is told that it was created, and nothing more.
+- **Family (of threads)**: a thread the user started and every thread
+  created from it, directly or not: what is counted to ask the user when
+  agents create many.
 - **Archived**: a project or thread hidden until it is unarchived; nothing
   else about it changes. An archived project hides its threads with it.
   Archiving a thread (or its project) hides it at once and clears its
@@ -22,7 +29,7 @@
   ADR 0011).
 - **Terminal**: a program on a pseudo-terminal in a thread's folder, with
   its screen and scrollback, owned by the daemon and drawn by clients (ADR
-  0026): a shell, or a command that stays to be read once it ends. Not in
+  0027): a shell, or a command that stays to be read once it ends. Not in
   the event log; kept in the state directory to show again after a
   restart.
 - **Block (terminal)**: a command run at a terminal's prompt and what it
@@ -61,7 +68,8 @@
   turn goes on. The daemon works out how each stands: running, ended
   (completed, stopped, failed), or **lost** when its provider process cannot
   be running any more (shown as stopped).
-- **Subagent**: an agent the thread's agent starts to do part of a turn
+- **Subagent**: an agent the thread's agent starts to do part of a turn,
+  which reports back to it (a **created thread** does not)
   (Claude's Agent tool), in the foreground or the background. Its own
   replies and tool calls are its **conversation**, kept apart from the
   thread's (ADR 0011).
@@ -222,7 +230,8 @@
   each with the tool, what it acts on (its subject: a command, a file)
   and what the provider says it does; the desktop shows each as a card
   in the conversation, where the call was made. A request's kind says which answer it takes
-  (`RequestKind`): allow or deny, answers, or a plan's approval.
+  (`RequestKind`): allow or deny, answers, or a plan's approval. Asking to
+  create many threads is one too, allowed or denied for all of them.
 - **Asker**: the subagent an approval comes from, or a workflow's agent
   (`Asker`), named when the provider said who it is; one it did not say is
   only "a subagent". The thread's own agent asking has none.
