@@ -82,7 +82,9 @@ pub use file::{footprint, remove, restore, snapshot};
 /// subagent that asks (`asked_by`) in `approval_requested`; and, for a
 /// review in a thread of its own, the thread it was started for (`parent`)
 /// in `thread_created` and who a message is from (`origin`) in
-/// `turn_started` and `message_queued`; what was stored before reads as it did.
+/// `turn_started` and `message_queued`; and stopping one task, the
+/// `stop_task` effect, which a build at 18 cannot read; what was stored
+/// before reads as it did.
 pub const SCHEMA_VERSION: u32 = 19;
 
 #[cfg(feature = "test-support")]
