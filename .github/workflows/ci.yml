@@ -44,6 +44,9 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             sudo apt-get update && sudo apt-get install -y zsh fish
+            # Folders anyone can write to, as this image has, make zsh ask
+            # about them before its first prompt.
+            zsh -fc 'autoload -Uz compaudit; compaudit' | xargs -r sudo chmod go-w
           else
             brew install fish
           fi
