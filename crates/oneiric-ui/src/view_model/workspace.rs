@@ -641,6 +641,15 @@ impl WorkspaceModel {
         &mut self.subagents
     }
 
+    /// Open subagent `task_id` in the subagents pane, showing the pane if
+    /// it is not shown: what its row in the conversation does.
+    pub fn open_subagent(&mut self, task_id: &str) {
+        self.subagents.open(task_id);
+        if !self.shows_panel(RightPanel::Subagents) {
+            self.toggle_panel(RightPanel::Subagents);
+        }
+    }
+
     /// Follow the subagent open in the subagents pane, if it is not
     /// followed yet: the thread and task to ask the daemon to follow
     /// (`None`: none) is returned. `None` when nothing changed.
@@ -688,6 +697,9 @@ impl WorkspaceModel {
                 retry_turns,
                 retrying: &retrying,
                 answering: &answering,
+                tasks: self
+                    .subagents
+                    .call_tasks(self.shows_panel(RightPanel::Subagents)),
             },
         )
     }
@@ -965,6 +977,7 @@ impl WorkspaceModel {
     pub fn set_utc_offset(&mut self, offset_ms: i64) {
         self.utc_offset_ms = offset_ms;
         self.transcript.set_utc_offset(offset_ms);
+        self.subagents.set_utc_offset(offset_ms);
     }
 
     /// Start writing a new thread in `group`: the centre pane shows the

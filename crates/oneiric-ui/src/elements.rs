@@ -188,6 +188,12 @@ pub mod selector {
         format!("conversation-toggle-{turn}-{index}")
     }
 
+    /// The conversation row of the call that started subagent `task_id`,
+    /// which opens it in the subagents pane.
+    pub fn conversation_subagent(task_id: &str) -> String {
+        format!("conversation-subagent-{task_id}")
+    }
+
     /// A question's card, its options by number, and its buttons; a
     /// plan's card and its buttons; each by the request it answers.
     pub fn ask_card(request_id: &str) -> String {

@@ -278,6 +278,10 @@ pub struct WireTask {
     /// The agent's id for it.
     pub task_id: String,
     pub kind: WireTaskKind,
+    /// The tool call that started it, if the agent said: a client shows
+    /// on that call's row how the task stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call: Option<String>,
     /// What it does, in the agent's words.
     pub description: String,
     /// A subagent's type (`general-purpose`), if the agent said.

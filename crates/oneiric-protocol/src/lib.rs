@@ -1799,6 +1799,7 @@ mod tests {
         let running = WireTask {
             task_id: "k1".into(),
             kind: WireTaskKind::Subagent,
+            tool_call: Some("toolu_1".into()),
             description: "Audit routes/reports".into(),
             agent_type: Some("general-purpose".into()),
             background: false,
@@ -1821,7 +1822,7 @@ mod tests {
                 seq: 30,
                 tasks: vec![running],
             },
-            r#"{"type":"tasks","thread_id":4,"seq":30,"tasks":[{"task_id":"k1","kind":"subagent","description":"Audit routes/reports","agent_type":"general-purpose","turn":2,"started_at_ms":1000,"tool_uses":1,"activity":{"tool":"Read","tool_kind":"read","target":"src/routes/reports.ts"}}]}"#,
+            r#"{"type":"tasks","thread_id":4,"seq":30,"tasks":[{"task_id":"k1","kind":"subagent","tool_call":"toolu_1","description":"Audit routes/reports","agent_type":"general-purpose","turn":2,"started_at_ms":1000,"tool_uses":1,"activity":{"tool":"Read","tool_kind":"read","target":"src/routes/reports.ts"}}]}"#,
         );
         round_trip(
             ServerMessage::TaskChanged {
@@ -1830,6 +1831,7 @@ mod tests {
                 task: WireTask {
                     task_id: "b1".into(),
                     kind: WireTaskKind::Command,
+                    tool_call: None,
                     description: "pnpm dev".into(),
                     agent_type: None,
                     background: true,

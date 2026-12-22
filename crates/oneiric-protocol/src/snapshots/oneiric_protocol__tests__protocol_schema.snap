@@ -3857,6 +3857,13 @@ expression: json_schema()
               "null"
             ]
           },
+          "tool_call": {
+            "description": "The tool call that started it, if the agent said: a client shows\non that call's row how the task stands.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "tool_uses": {
             "description": "How many tool calls its subagent made.",
             "format": "uint32",

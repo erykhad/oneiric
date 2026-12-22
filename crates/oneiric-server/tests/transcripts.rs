@@ -362,6 +362,17 @@ async fn watch_tasks(client: &mut Client<()>, id: ThreadId) -> (u64, Vec<WireTas
     .await
 }
 
+/// The ids of `turn`'s tool calls of `kind`.
+fn calls_of_kind(turn: &WireTurn, kind: WireToolKind) -> Vec<String> {
+    turn.entries
+        .iter()
+        .filter_map(|entry| match entry {
+            WireEntry::Tool(call) if call.tool_kind == kind => Some(call.id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Follow subagent `task_id` of thread `id` and wait for its conversation.
 async fn watch_subagent(
     client: &mut Client<()>,
@@ -416,8 +427,13 @@ async fn a_subagent_is_listed_with_how_it_went_and_opens_to_its_own_conversation
     // `claude` sent no last reply of the subagent's: its summary is what it
     // reported.
     assert_eq!(entries.last(), Some(&WireEntry::Text { text: "2".into() }));
-    // The thread's own conversation keeps none of it.
+    // The thread's own conversation keeps none of it, only the call that
+    // started it, which the task names.
     let (_, turns) = watch(&mut client, id).await;
+    assert_eq!(
+        calls_of_kind(&turns[0], WireToolKind::Agent),
+        [task.tool_call.clone().unwrap()]
+    );
     assert!(
         !turns[0]
             .entries
@@ -447,6 +463,11 @@ async fn a_background_command_is_listed_with_its_status_only() {
         )
     );
     assert_eq!(task.description, "Sleep, then say done");
+    let (_, turns) = watch(&mut client, id).await;
+    assert_eq!(
+        calls_of_kind(&turns[0], WireToolKind::Command),
+        [task.tool_call.clone().unwrap()]
+    );
     let (_, entries) = watch_subagent(&mut client, id, &task.task_id).await;
     assert!(entries.is_empty());
 }
