@@ -246,6 +246,17 @@ pub mod selector {
     pub const SUBAGENT_BACK: &str = "subagent-back";
     pub const SUBAGENT_CONVERSATION: &str = "subagent-conversation";
 
+    /// A running task's Stop button, on its row in the pane and in the
+    /// open subagent's header.
+    pub fn stop_task(task_id: &str) -> String {
+        format!("stop-task-{task_id}")
+    }
+
+    /// Which subagent asks an approval, by the request.
+    pub fn asker(request_id: &str) -> String {
+        format!("asker-{request_id}")
+    }
+
     /// The Changes tab's list of files, a virtualized list.
     pub const CHANGES: &str = "changes";
     /// The Changes header's view options menu (Zed's), and its Stage All

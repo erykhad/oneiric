@@ -1463,6 +1463,26 @@ impl WorkspaceModel {
             return None;
         }
         let thread_id = ThreadId::new(4);
+        if name == "approval-subagent" {
+            let mut model = Self::fixture_conversation("conversation-agents")?;
+            let now = model.now_ms();
+            let asker = oneiric_protocol::WireAsker {
+                agent_id: "reports".into(),
+                agent_type: Some("Explore".into()),
+                description: Some("Audit routes/reports".into()),
+                workflow: None,
+            };
+            model.upsert_thread(&WireThread {
+                thread_id,
+                project_id: Some(ProjectId::new(1)),
+                title: "Rate-limit /api/export".into(),
+                created_at_ms: minutes_ago(30),
+                status: WireThreadStatus::NeedsApproval,
+                approvals: vec![fixture_approval("r1", Some(asker), now)],
+                ..WireThread::default()
+            });
+            return Some(model);
+        }
         let mut model = if name == "subagents-empty" {
             let mut model = Self::fixture_conversation("conversation-tools")?;
             model.subagents_mut().tasks(thread_id, 100, Vec::new());
@@ -1473,11 +1493,21 @@ impl WorkspaceModel {
         model.toggle_panel(RightPanel::Subagents);
         if name == "subagent-open" {
             let (prompt, entries) = fixture_subagent();
+            let now = model.now_ms();
             let subagents = model.subagents_mut();
+            // Board 23's subagent runs Haiku.
+            subagents.tasks(thread_id, 100, fixture_named_tasks(now));
             subagents.open("export");
             subagents.subagent_transcript(thread_id, "export", 100, Some(prompt), entries);
         }
-        if name == "subagent-running" {
+        if matches!(name, "subagent-row-stopping" | "subagent-stopping") {
+            let now = model.now_ms();
+            model
+                .subagents_mut()
+                .tasks(thread_id, 100, fixture_named_tasks(now));
+            let _ = model.submit_stop_task("reports");
+        }
+        if matches!(name, "subagent-running" | "subagent-stopping") {
             use oneiric_protocol::transcript::{WireEntry, WireToolCall, WireToolKind};
             let read = WireEntry::Tool(WireToolCall {
                 id: "r2".into(),
@@ -1500,6 +1530,47 @@ impl WorkspaceModel {
             );
         }
         Some(model)
+    }
+}
+
+/// The fixture's tasks, its subagents' model known, and a workflow.
+pub(super) fn fixture_named_tasks(now: u64) -> Vec<oneiric_protocol::transcript::WireTask> {
+    use oneiric_protocol::transcript::{WireTask, WireTaskKind};
+    let mut tasks = crate::view_model::subagents::fixture_tasks(now);
+    for task in &mut tasks {
+        if task.kind == WireTaskKind::Subagent {
+            task.model = Some("claude-haiku-5-5".into());
+        }
+    }
+    let workflow = WireTask {
+        task_id: "workflow".into(),
+        kind: WireTaskKind::Workflow,
+        tool_call: None,
+        description: "Try both limiters under load".into(),
+        workflow_name: Some("compare-limiters".into()),
+        started_at_ms: Some(now.saturating_sub(31_000)),
+        ..tasks[4].clone()
+    };
+    tasks.push(workflow);
+    tasks
+}
+
+/// A command asked for by `asked_by`, or the thread's own agent.
+pub(super) fn fixture_approval(
+    request_id: &str,
+    asked_by: Option<oneiric_protocol::WireAsker>,
+    now: u64,
+) -> WireApproval {
+    WireApproval {
+        request_id: request_id.into(),
+        tool: "Bash".into(),
+        subject: "pnpm vitest reports".into(),
+        description: Some("Run the report routes’ tests".into()),
+        tool_call: None,
+        kind: Default::default(),
+        always: None,
+        asked_by,
+        requested_at_ms: now,
     }
 }
 
@@ -1786,10 +1857,15 @@ pub const CHANGES_FIXTURES: [&str; 8] = [
 ];
 
 /// The subagents pane's states the gallery renders: its list, a finished
-/// subagent open, a running one open, and a thread with none.
-pub const SUBAGENTS_FIXTURES: [&str; 4] = [
+/// subagent open, a running one open, and a thread with none; a task being
+/// stopped, on its row and in its header; and an approval a subagent asks
+/// for.
+pub const SUBAGENTS_FIXTURES: [&str; 7] = [
     "subagents-list",
     "subagent-open",
     "subagent-running",
     "subagents-empty",
+    "subagent-row-stopping",
+    "subagent-stopping",
+    "approval-subagent",
 ];
