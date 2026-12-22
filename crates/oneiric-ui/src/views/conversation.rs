@@ -18,7 +18,7 @@ use gpui_component::menu::DropdownMenu as _;
 use gpui_component::text::TextView;
 
 use super::{COMPOSER_MAX_WIDTH, WorkspaceEvent, WorkspaceView};
-use crate::components::{ActionButton, AgentMark, EmptyState};
+use crate::components::{ActionButton, AgentMark, Asker, EmptyState};
 use crate::components::{MenuTrigger, TriggerFace};
 use crate::elements::{Accessible as _, Tag, selector};
 use crate::theme::{
@@ -213,6 +213,8 @@ impl WorkspaceView {
             // A message, and what follows a turn, stand apart.
             (Row::User { .. } | Row::Marker { .. } | Row::Day { .. }, _)
             | (_, Some(Row::User { .. } | Row::Day { .. })) => TURN_GAP,
+            // Who asks, over its card.
+            (_, Some(Row::Asker { .. })) => px(6.),
             // Tool rows sit together; their output under them.
             (Row::Tool(_), Some(Row::Tool(_))) => px(0.),
             (Row::Output { .. } | Row::Change { .. }, Some(Row::Tool(_))) => px(4.),
@@ -227,11 +229,20 @@ impl WorkspaceView {
             }
             Row::User { text } => user_message(text, cx),
             Row::Asked { text } => asked(text, cx),
+            Row::Asker { request_id, line } => {
+                let opens = line.opens.clone();
+                Asker::new(selector::asker(&request_id), line)
+                    .on_open(cx.listener(move |this, _, _window, cx| {
+                        this.open_subagent(opens.as_deref(), cx);
+                    }))
+                    .into_any_element()
+            }
             Row::AgentHeader {
                 meta,
                 tone,
                 working,
-            } => agent_header(meta, tone, working, cx),
+                model,
+            } => agent_header(meta, tone, working, model, cx),
             Row::Text { text } => prose(conversation, index, text, cx),
             Row::Streaming { text } => streaming(text, cx),
             Row::Thinking {
@@ -680,10 +691,25 @@ pub(super) fn asked(text: String, cx: &App) -> AnyElement {
 }
 
 /// The agent's mark and name, then how long the turn took or what it is
-/// doing now.
-fn agent_header(meta: String, tone: Option<Tone>, working: bool, cx: &App) -> AnyElement {
+/// doing now, and, for a subagent, the model it runs.
+fn agent_header(
+    meta: String,
+    tone: Option<Tone>,
+    working: bool,
+    model: Option<String>,
+    cx: &App,
+) -> AnyElement {
     let colors = cx.colors();
-    let meta_color = tone.map_or(colors.color(Color::Placeholder), |tone| colors.tone(tone));
+    let placeholder = colors.color(Color::Placeholder);
+    let meta_color = tone.map_or(placeholder, |tone| colors.tone(tone));
+    let model = model.map(|model| {
+        div()
+            .flex()
+            .gap_1()
+            .text_color(placeholder)
+            .children((!meta.is_empty()).then_some("·"))
+            .child(model)
+    });
     div()
         .flex()
         .items_center()
@@ -702,7 +728,13 @@ fn agent_header(meta: String, tone: Option<Tone>, working: bool, cx: &App) -> An
                 .when(working, |meta| {
                     meta.child(icon(SPINNER_ICON, IconSize::XSmall, meta_color))
                 })
-                .child(meta),
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .when(!meta.is_empty(), |line| line.child(meta))
+                        .children(model),
+                ),
         )
         .into_any_element()
 }

@@ -673,7 +673,7 @@ async fn a_running_subagent_is_followed_as_it_goes() {
                 Incoming::Message(ServerMessage::TaskChanged { task, .. }) => {
                     seen_running_activity |= task.status.is_none() && task.activity.is_some();
                     if task.status.is_some() {
-                        ended = Some(task);
+                        ended = Some(*task);
                         if done(&entries, &ended) {
                             return;
                         }

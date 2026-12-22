@@ -17,15 +17,17 @@
 
 use std::collections::HashSet;
 
-use oneiric_protocol::ThreadId;
 use oneiric_protocol::transcript::{
     WireEntry, WireEntryAt, WireTask, WireTaskKind, WireTaskStatus, WireToolCall, WireToolKind,
 };
+use oneiric_protocol::{ThreadId, WireAsker};
 
-use super::Tone;
+use super::asker::{AskerLine, workflow_label};
+use super::model_choice::model_name;
 use super::transcript::{
     Key, Layout, Row, SubagentLink, ToolState, day_label, elapsed, local_day, time_label,
 };
+use super::{SubmissionId, Tone};
 
 /// The pane's title, and the status bar button's name.
 pub const SUBAGENTS_LABEL: &str = "Subagents";
@@ -33,8 +35,10 @@ pub const SUBAGENTS_LABEL: &str = "Subagents";
 pub const EMPTY_LABEL: &str = "No subagents in this thread yet";
 /// The open subagent's back button.
 pub const BACK_LABEL: &str = "Back to subagents";
-/// What a workflow is called on its rows.
-const WORKFLOW: &str = "workflow";
+/// The button that stops one task alone, and what a task says until it
+/// has ended.
+pub const STOP_TASK_LABEL: &str = "Stop";
+pub const STOPPING_LABEL: &str = "Stopping…";
 /// Over what the subagent was asked.
 pub const ASKED_LABEL: &str = "Claude asked";
 
@@ -62,6 +66,17 @@ pub struct TaskRow {
     pub meta: Vec<(String, Option<Tone>)>,
     /// A subagent opens to its conversation; no other task does.
     pub opens: bool,
+    /// Its Stop button, while it runs.
+    pub stop: Option<StopTask>,
+}
+
+/// A running task's Stop button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopTask {
+    Ready,
+    /// The daemon was asked, and the task has not ended yet: the button
+    /// waits.
+    Stopping,
 }
 
 /// How a task's row stands, for its icon.
@@ -95,6 +110,9 @@ pub struct SubagentsModel {
     /// In the order they started.
     tasks: Vec<WireTask>,
     open: Option<OpenSubagent>,
+    /// The tasks the daemon was asked to stop, of any thread, each with
+    /// the submission that asked.
+    stopping: Vec<(ThreadId, String, SubmissionId)>,
     /// How far local time is ahead of UTC, as the view last said, so a
     /// day starts at local midnight.
     utc_offset_ms: i64,
@@ -124,6 +142,12 @@ impl CallTasks<'_> {
         tasks: &[],
         shown: None,
     };
+
+    /// The line for `asker`, which opens its subagent if it is one of the
+    /// thread's.
+    pub(super) fn asker(&self, asker: &WireAsker) -> AskerLine {
+        AskerLine::of(asker, |id| is_subagent(self.tasks, id))
+    }
 
     /// The task `call` started, as its row shows it as of `now_ms`: how
     /// long it has run, or what it did and how long it took. `state` is
@@ -155,7 +179,7 @@ impl CallTasks<'_> {
         }
         match task.kind {
             WireTaskKind::Command => parts.push("background".to_owned()),
-            WireTaskKind::Workflow => parts.push(WORKFLOW.to_owned()),
+            WireTaskKind::Workflow => parts.push(workflow_label(task.workflow_name.as_deref())),
             WireTaskKind::Subagent if running => {}
             WireTaskKind::Subagent => parts.push(tool_uses(task.tool_uses)),
         }
@@ -193,6 +217,7 @@ impl SubagentsModel {
             *self = Self {
                 thread_id,
                 utc_offset_ms: self.utc_offset_ms,
+                stopping: std::mem::take(&mut self.stopping),
                 ..Self::default()
             };
         }
@@ -226,7 +251,55 @@ impl SubagentsModel {
             self.tasks = tasks;
             self.seq = seq;
             self.loaded = true;
+            self.settle_stops();
         }
+    }
+
+    /// How task `task_id`'s Stop button stands; `None` for one that does
+    /// not run.
+    pub fn stop(&self, task_id: &str) -> Option<StopTask> {
+        let task = self.tasks.iter().find(|t| t.task_id == task_id)?;
+        self.stop_of(task)
+    }
+
+    /// The open subagent's Stop button, and its task.
+    pub fn open_stop(&self) -> Option<(String, StopTask)> {
+        let task = self.open_task()?;
+        Some((task.task_id.clone(), self.stop_of(task)?))
+    }
+
+    fn stop_of(&self, task: &WireTask) -> Option<StopTask> {
+        if task.status.is_some() {
+            return None;
+        }
+        let asked = self
+            .stopping
+            .iter()
+            .any(|(thread, id, _)| Some(*thread) == self.thread_id && *id == task.task_id);
+        Some(if asked {
+            StopTask::Stopping
+        } else {
+            StopTask::Ready
+        })
+    }
+
+    /// Submission `id` asks the daemon to stop `task_id` of `thread_id`.
+    pub(super) fn stop_asked(&mut self, thread_id: ThreadId, task_id: String, id: SubmissionId) {
+        self.stopping.push((thread_id, task_id, id));
+    }
+
+    /// Submission `id`'s stop did not go through, or has been waited for
+    /// long enough: its task, if it still runs, offers Stop again.
+    pub(super) fn stop_over(&mut self, id: SubmissionId) {
+        self.stopping.retain(|(_, _, asked)| *asked != id);
+    }
+
+    /// Forget the stops of tasks that have ended.
+    fn settle_stops(&mut self) {
+        let (tasks, shown) = (&self.tasks, self.thread_id);
+        self.stopping.retain(|(thread, id, _)| {
+            Some(*thread) != shown || tasks.iter().any(|t| t.task_id == *id && t.status.is_none())
+        });
     }
 
     /// The event at `seq` changed (or started) a task of `thread_id`. One
@@ -241,6 +314,7 @@ impl SubagentsModel {
             Some(known) => *known = task,
             None => self.tasks.push(task),
         }
+        self.settle_stops();
     }
 
     /// How many tasks run now, for the status bar's button.
@@ -299,10 +373,23 @@ impl SubagentsModel {
             rows.extend(
                 tasks
                     .into_iter()
-                    .map(|t| PaneRow::Task(task_row(t, now_ms, self.utc_offset_ms))),
+                    .map(|t| PaneRow::Task(self.task_row(t, now_ms))),
             );
         }
         rows
+    }
+
+    /// `task`'s row, and its Stop button. While it is being stopped it
+    /// says so, not how long it has run.
+    fn task_row(&self, task: &WireTask, now_ms: u64) -> TaskRow {
+        let stop = self.stop_of(task);
+        let mut row = task_row(task, now_ms, self.utc_offset_ms);
+        if stop == Some(StopTask::Stopping) {
+            row.meta.retain(|(_, tone)| tone.is_none());
+            row.meta.push(stopping());
+        }
+        row.stop = stop;
+        row
     }
 
     /// Open subagent `task_id`: its conversation is asked for
@@ -316,11 +403,7 @@ impl SubagentsModel {
         {
             return;
         }
-        let opens = self
-            .tasks
-            .iter()
-            .any(|t| t.task_id == task_id && t.kind == WireTaskKind::Subagent);
-        if opens {
+        if is_subagent(&self.tasks, task_id) {
             self.open = Some(OpenSubagent {
                 task_id: task_id.to_owned(),
                 loaded: false,
@@ -395,8 +478,12 @@ impl SubagentsModel {
     /// The open subagent's header, as of `now_ms`.
     pub fn header(&self, now_ms: u64) -> Option<SubagentHeader> {
         let task = self.open_task()?;
-        let mut meta = vec![status_word(task)];
+        let mut meta = vec![match self.stop_of(task) {
+            Some(StopTask::Stopping) => stopping(),
+            _ => status_word(task),
+        }];
         meta.extend(task.agent_type.clone().map(|t| (t, None)));
+        meta.extend(task.model.as_deref().map(|model| (model_name(model), None)));
         meta.extend(duration(task, now_ms).map(|d| (d, None)));
         meta.push((tool_uses(task.tool_uses), None));
         meta.extend(task.tokens.map(|t| (tokens(t), None)));
@@ -428,6 +515,7 @@ impl SubagentsModel {
             });
         }
         let running = task.status.is_none();
+        let model = task.model.as_deref().map(model_name);
         rows.push(if running {
             Row::AgentHeader {
                 meta: match duration(task, now_ms) {
@@ -436,12 +524,14 @@ impl SubagentsModel {
                 },
                 tone: Some(Tone::Accent),
                 working: true,
+                model,
             }
         } else {
             Row::AgentHeader {
                 meta: duration(task, now_ms).unwrap_or_default(),
                 tone: None,
                 working: false,
+                model,
             }
         });
         let layout = Layout {
@@ -484,6 +574,13 @@ impl SubagentsModel {
     }
 }
 
+/// Whether `task_id` is a subagent among `tasks`, which opens.
+fn is_subagent(tasks: &[WireTask], task_id: &str) -> bool {
+    tasks
+        .iter()
+        .any(|t| t.task_id == task_id && t.kind == WireTaskKind::Subagent)
+}
+
 fn task_row(task: &WireTask, now_ms: u64, utc_offset_ms: i64) -> TaskRow {
     let command = task.kind == WireTaskKind::Command;
     let state = match (task.status, command) {
@@ -499,7 +596,9 @@ fn task_row(task: &WireTask, now_ms: u64, utc_offset_ms: i64) -> TaskRow {
         None => {
             match task.kind {
                 WireTaskKind::Command => meta.push(("background command".to_owned(), None)),
-                WireTaskKind::Workflow => meta.push((WORKFLOW.to_owned(), None)),
+                WireTaskKind::Workflow => {
+                    meta.push((workflow_label(task.workflow_name.as_deref()), None));
+                }
                 WireTaskKind::Subagent => {
                     meta.extend(task.agent_type.clone().map(|t| (t, None)));
                     meta.extend(task.activity.as_ref().map(|activity| {
@@ -517,7 +616,7 @@ fn task_row(task: &WireTask, now_ms: u64, utc_offset_ms: i64) -> TaskRow {
             meta.push((
                 match task.kind {
                     WireTaskKind::Command => "background".to_owned(),
-                    WireTaskKind::Workflow => WORKFLOW.to_owned(),
+                    WireTaskKind::Workflow => workflow_label(task.workflow_name.as_deref()),
                     WireTaskKind::Subagent => tool_uses(task.tool_uses),
                 },
                 None,
@@ -536,7 +635,13 @@ fn task_row(task: &WireTask, now_ms: u64, utc_offset_ms: i64) -> TaskRow {
         state,
         meta,
         opens: task.kind == WireTaskKind::Subagent,
+        stop: None,
     }
+}
+
+/// What a task that is being stopped says.
+fn stopping() -> (String, Option<Tone>) {
+    (STOPPING_LABEL.to_owned(), Some(Tone::Accent))
 }
 
 /// How it stands, in a word and its tone: "Running", "Done", "Failed",
@@ -976,6 +1081,46 @@ mod tests {
     }
 
     #[test]
+    fn a_workflow_goes_by_its_name() {
+        let mut model = shown();
+        let mut workflow = fixture_tasks(NOW).remove(2);
+        workflow.kind = WireTaskKind::Workflow;
+        workflow.workflow_name = Some("red-blue".into());
+        model.task_changed(THREAD, 11, workflow);
+        let row = model.rows(NOW).into_iter().find_map(|row| match row {
+            PaneRow::Task(task) if task.task_id == "reports" => Some(task),
+            _ => None,
+        });
+        assert_eq!(
+            row.unwrap().meta,
+            [
+                ("red-blue workflow".into(), None),
+                ("1m 12s".into(), Some(Tone::Accent)),
+            ]
+        );
+        let call = call_row(model.call_tasks(false), call_of("reports", None));
+        assert_eq!(call.meta.unwrap().0, "red-blue workflow · 1m 12s");
+    }
+
+    /// Board 23: in the header after the type, and beside the agent's name.
+    #[test]
+    fn an_open_subagent_says_which_model_it_runs() {
+        let mut model = shown();
+        let mut export = fixture_tasks(NOW).remove(1);
+        export.model = Some("claude-haiku-5-5".into());
+        model.task_changed(THREAD, 11, export);
+        model.open("export");
+        model.subagent_transcript(THREAD, "export", 20, None, Vec::new());
+        let header = model.header(NOW).unwrap();
+        let words: Vec<_> = header.meta.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(words[..4], ["Done", "general-purpose", "Haiku", "18s"]);
+        assert!(matches!(
+            &model.subagent_rows(NOW)[0],
+            Row::AgentHeader { model: Some(name), .. } if name == "Haiku"
+        ));
+    }
+
+    #[test]
     fn a_background_subagents_row_runs_on_after_its_call_and_a_foreground_ones_does_not() {
         let mut model = shown();
         let row = |model: &SubagentsModel, status| {
@@ -1100,7 +1245,8 @@ mod tests {
             Row::AgentHeader {
                 meta: "18s".into(),
                 tone: None,
-                working: false
+                working: false,
+                model: None,
             }
         );
         assert_eq!(

@@ -17,6 +17,7 @@ use oneiric_protocol::transcript::{
 use oneiric_protocol::{ThreadId, WireAnswer, WireQuestion, WireRequestKind};
 
 use super::Tone;
+use super::asker::AskerLine;
 use super::cards::{AnsweredCard, AskCard, AskProgress, PlanCard, PlanState};
 use super::subagents::CallTasks;
 use super::usage::format_duration;
@@ -31,6 +32,9 @@ pub enum Row {
     LoadingEarlier,
     /// The user's message.
     User { text: String },
+    /// Which subagent asks what the card under it does, request
+    /// `request_id`'s.
+    Asker { request_id: String, line: AskerLine },
     /// What the thread's agent asked a subagent, over its conversation.
     Asked { text: String },
     /// The agent's line over what it showed in a turn: how long it took,
@@ -39,6 +43,8 @@ pub enum Row {
         meta: String,
         tone: Option<Tone>,
         working: bool,
+        /// The model it runs, after the rest, on a subagent's.
+        model: Option<String>,
     },
     /// A block of the agent's reply (Markdown).
     Text { text: String },
@@ -531,17 +537,20 @@ impl TranscriptModel {
                 meta: elapsed(ending.ended_at_ms.saturating_sub(started)),
                 tone: None,
                 working: false,
+                model: None,
             },
             None => match waiting {
                 Some((status, tone)) => Row::AgentHeader {
                     meta: status.to_owned(),
                     tone: Some(tone),
                     working: false,
+                    model: None,
                 },
                 None => Row::AgentHeader {
                     meta: format!("Working · {}", elapsed(now_ms.saturating_sub(started))),
                     tone: Some(Tone::Accent),
                     working: true,
+                    model: None,
                 },
             },
         };
@@ -581,6 +590,21 @@ impl TranscriptModel {
                 turn: number,
                 index: u32::try_from(index).unwrap_or(u32::MAX),
             };
+            // A subagent's question or plan says whose it is while it waits.
+            if let WireEntry::Approval {
+                request_id,
+                asked_by: Some(asker),
+                request: WireRequestKind::Question { .. } | WireRequestKind::Plan { .. },
+                outcome: None,
+                ..
+            } = entry
+                && running
+            {
+                rows.push(Row::Asker {
+                    request_id: request_id.clone(),
+                    line: retries.tasks.asker(asker),
+                });
+            }
             match entry {
                 WireEntry::Tool(call) if asked_calls.contains(&call.id.as_str()) => continue,
                 WireEntry::Approval {
@@ -1216,6 +1240,39 @@ mod tests {
         WireTurn { header, entries }
     }
 
+    /// A subagent's question says whose it is, until it is answered.
+    #[test]
+    fn a_waiting_question_says_which_subagent_asks() {
+        let asked = |outcome| WireEntry::Approval {
+            request_id: "q".into(),
+            tool: "AskUserQuestion".into(),
+            subject: String::new(),
+            tool_call: None,
+            asked_by: Some(oneiric_protocol::WireAsker {
+                agent_id: "a1".into(),
+                agent_type: Some("Explore".into()),
+                description: None,
+                workflow: None,
+            }),
+            request: WireRequestKind::Plan { plan: "1.".into() },
+            outcome,
+        };
+        let rows = |outcome| {
+            shown(
+                vec![turn(header(1, Some("go"), None), vec![asked(outcome)])],
+                None,
+            )
+            .rows(34_000, None, &Actions::NONE)
+        };
+        let waiting = rows(None);
+        assert!(matches!(
+            &waiting[2..],
+            [Row::Asker { line, .. }, Row::Plan { .. }] if line.name == "Explore subagent"
+        ));
+        let answered = rows(Some(WireApprovalOutcome::Denied));
+        assert!(matches!(&answered[2..], [Row::Plan { .. }]));
+    }
+
     #[test]
     fn a_finished_turn_is_its_message_header_and_entries() {
         let model = shown(
@@ -1236,7 +1293,8 @@ mod tests {
                 Row::AgentHeader {
                     meta: "1m 48s".into(),
                     tone: None,
-                    working: false
+                    working: false,
+                    model: None,
                 },
                 Row::Text {
                     text: "Done.".into()
@@ -1536,7 +1594,8 @@ mod tests {
             Row::AgentHeader {
                 meta: "Working · 24s".into(),
                 tone: Some(Tone::Accent),
-                working: true
+                working: true,
+                model: None,
             }
         );
         assert_eq!(
@@ -1548,7 +1607,8 @@ mod tests {
             Row::AgentHeader {
                 meta: "Needs approval".into(),
                 tone: Some(Tone::Warning),
-                working: false
+                working: false,
+                model: None,
             }
         );
     }

@@ -246,6 +246,17 @@ pub mod selector {
     pub const SUBAGENT_BACK: &str = "subagent-back";
     pub const SUBAGENT_CONVERSATION: &str = "subagent-conversation";
 
+    /// A running task's Stop button, on its row in the pane and in the
+    /// open subagent's header.
+    pub fn stop_task(task_id: &str) -> String {
+        format!("stop-task-{task_id}")
+    }
+
+    /// Which subagent asks an approval, by the request.
+    pub fn asker(request_id: &str) -> String {
+        format!("asker-{request_id}")
+    }
+
     /// The status bar's button that shows the Pull requests panel; the
     /// panel's list (virtualized), its refresh button; the open pull
     /// request's back button, its number (which links to GitHub), its

@@ -44,9 +44,10 @@
   a workflow, or a command run in the background. A background task can end
   after its turn, and the provider may go on with what it found in a turn
   of its own. One can be stopped alone (`Effect::StopTask`): it ends once
-  the provider says so, and the turn goes on. The daemon works out how each stands: running, ended (completed,
-  stopped, failed), or **lost** when its provider process cannot be
-  running any more (shown as stopped).
+  the provider says so (until then the desktop says **stopping**), and the
+  turn goes on. The daemon works out how each stands: running, ended
+  (completed, stopped, failed), or **lost** when its provider process cannot
+  be running any more (shown as stopped).
 - **Subagent**: an agent the thread's agent starts to do part of a turn
   (Claude's Agent tool), in the foreground or the background. Its own
   replies and tool calls are its **conversation**, kept apart from the

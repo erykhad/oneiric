@@ -40,6 +40,7 @@
 //! - [`ActionButton`]: a filled button with a label, an icon and keys.
 //! - [`Approval`]: the card that asks whether the agent may run a tool
 //!   call, with Deny and Allow (in `approval`, with its gallery sheet).
+//! - [`Asker`]: the line over it that says which subagent asks (in `asker`).
 //! - [`MenuTrigger`]: a button that opens a menu: a title-bar menu's name,
 //!   an icon, or the account's avatar.
 //!
@@ -67,8 +68,10 @@ use crate::view_model::changes::CheckState;
 use crate::view_model::{AgentKind, Tone};
 
 pub mod approval;
+mod asker;
 pub mod usage;
 pub use approval::Approval;
+pub use asker::Asker;
 pub use usage::UsageIndicator;
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;

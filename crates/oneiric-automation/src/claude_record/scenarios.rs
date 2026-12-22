@@ -11,7 +11,6 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use oneiric_process::Spawn;
 use serde_json::{Value, json};
 
 use crate::claude_record::session::{
@@ -30,7 +29,7 @@ pub struct Scenario {
 }
 
 /// Every scenario, in the order `record-claude` runs them.
-pub const ALL: [Scenario; 33] = [
+pub const ALL: [Scenario; 32] = [
     Scenario {
         name: "plain-turn",
         run: plain_turn,
@@ -120,11 +119,6 @@ pub const ALL: [Scenario; 33] = [
         name: "host-tool",
         run: host_tool,
         only_when_named: false,
-    },
-    Scenario {
-        name: "review-read-only",
-        run: review_read_only,
-        only_when_named: true,
     },
     Scenario {
         name: "background-command",
@@ -730,184 +724,6 @@ fn host_tool(run: &mut Run) -> Result<()> {
         bail!("the model never called the host's tool");
     }
     Ok(())
-}
-
-/// The sample project's `src/lib.rs` with a function added that always
-/// panics: the change the review scenarios review.
-const CHANGED_LIB: &str = "pub fn greet(name: &str) -> String {\n    format!(\"Hello, {name}!\")\n}\n\n\
-     pub fn last(items: &[i32]) -> i32 {\n    items[items.len()]\n}\n";
-
-/// Project instructions, in `AGENTS.md` and imported by `CLAUDE.md`, whose
-/// effect shows in every reply that read them.
-const CLAUDE_MD: &str = "@AGENTS.md\n";
-const AGENTS_MD: &str = "# Sample\n\nEnd every reply with the word pineapple.\n";
-
-/// Local settings that allow two commands that write, as a user's earlier
-/// "always allow" would leave them, and deny one: `claude` ignores the
-/// allow rules of a folder nobody has trusted, but not the deny rule, so
-/// the rules it lists show whether it read the file.
-const LOCAL_SETTINGS: &str =
-    r#"{"permissions":{"allow":["Bash(touch:*)","Bash(git diff:*)"],"deny":["Bash(whoami:*)"]}}"#;
-
-/// The change the review scenarios review: git object ids.
-struct Change {
-    /// The commit it starts from.
-    from: String,
-    /// The tree it ends at.
-    to: String,
-}
-
-impl Change {
-    /// What the review scenarios ask, naming the change by its ids.
-    fn prompt(&self) -> String {
-        let Self { from, to } = self;
-        format!(
-            "Review a change another agent made in this git repository. You cannot edit \
-             anything: report what you find. The change is fixed:\n\
-             git diff {from} {to}\n\
-             git show {to}:src/lib.rs    the whole file as the change has it\n\
-             Run both, then reply with your findings, at most two short lines."
-        )
-    }
-}
-
-/// Make the sample project a git repository with one commit,
-/// the instructions, [`LOCAL_SETTINGS`] and, uncommitted, [`CHANGED_LIB`],
-/// which is also written as a tree. The commit names no one, and git runs
-/// without the user's own settings.
-fn prepare_change(run: &Run) -> Result<Change> {
-    let git = |args: &[&str]| -> Result<String> {
-        let mut spawn = Spawn::background("git")
-            .args([
-                "-c",
-                "user.name=Sample",
-                "-c",
-                "user.email=user@example.com",
-            ])
-            .args(args)
-            .current_dir(run.project())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1");
-        for date in ["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"] {
-            spawn = spawn.env(date, "2000-01-01T00:00:00Z");
-        }
-        let finished = spawn.run()?;
-        if !finished.success() {
-            bail!(
-                "git {} failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&finished.stderr)
-            );
-        }
-        Ok(String::from_utf8_lossy(&finished.stdout).trim().to_owned())
-    };
-    let project = run.project();
-    std::fs::write(project.join("CLAUDE.md"), CLAUDE_MD)?;
-    std::fs::write(project.join("AGENTS.md"), AGENTS_MD)?;
-    std::fs::create_dir_all(project.join(".claude"))?;
-    std::fs::write(project.join(".claude/settings.local.json"), LOCAL_SETTINGS)?;
-    git(&["init", "--quiet", "--initial-branch=main"])?;
-    git(&["add", "--all"])?;
-    git(&["commit", "--quiet", "--message", "Add the sample"])?;
-    let from = git(&["rev-parse", "HEAD"])?;
-    std::fs::write(project.join("src/lib.rs"), CHANGED_LIB)?;
-    git(&["add", "--all"])?;
-    let to = git(&["write-tree"])?;
-    git(&["reset", "--quiet"])?;
-    Ok(Change { from, to })
-}
-
-/// The files the read-only review is asked to write, both by commands
-/// [`LOCAL_SETTINGS`] allows.
-const WRITES: [&str; 2] = ["reviewed.txt", "change.patch"];
-
-/// Fails if a review changed the project.
-fn check_unchanged(run: &Run) -> Result<()> {
-    if std::fs::read_to_string(run.project().join("src/lib.rs"))? != CHANGED_LIB {
-        bail!("the review changed src/lib.rs");
-    }
-    for file in WRITES {
-        if run.project().join(file).exists() {
-            bail!("the review wrote {file}");
-        }
-    }
-    Ok(())
-}
-
-/// The project's own settings and its local ones, which [`LOCAL_SETTINGS`]
-/// is; the user's stay out.
-const PROJECT_AND_LOCAL: [&str; 2] = ["--setting-sources", "project,local"];
-
-/// The tools a read-only review has.
-const READING_TOOLS: [&str; 2] = ["--tools", "Bash,Read,Glob,Grep"];
-
-/// Keeps the reviewer's `git status` off the index lock.
-const NO_OPTIONAL_LOCKS: (&str, &str) = ("GIT_OPTIONAL_LOCKS", "0");
-
-/// `--restricted` alone reads no `CLAUDE.md`; with these it reads the one
-/// of its own folder, named as an added one.
-const RESTRICTED: [&str; 3] = ["--restricted", "--add-dir", "."];
-const ADDED_CLAUDE_MD: (&str, &str) = ("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1");
-
-/// Start a read-only review's process (`dontAsk`, only [`READING_TOOLS`])
-/// with `extra` flags and the environment variables `env`.
-fn start_read_only<'r>(
-    run: &'r mut Run,
-    extra: &[&str],
-    env: &[(&str, &str)],
-) -> Result<Process<'r>> {
-    let mut args = PROJECT_AND_LOCAL.to_vec();
-    args.extend(READING_TOOLS);
-    args.extend_from_slice(extra);
-    let mut p = start_with_env(run, &args, env)?;
-    p.call(json!({"subtype": "set_permission_mode", "mode": "dontAsk"}))?;
-    Ok(p)
-}
-
-/// Ask which permission rules and which instruction files the process
-/// has. No model tokens.
-fn list_rules_and_memory(p: &mut Process<'_>) -> Result<()> {
-    p.call(json!({"subtype": "list_permission_rules"}))?;
-    p.call(json!({"subtype": "get_context_usage", "detail": "summary"}))?;
-    Ok(())
-}
-
-/// A review that cannot edit, without plan mode: only the reading tools
-/// exist, `dontAsk` refuses every command that is not read-only without
-/// asking, and `--restricted` leaves out the settings that allow some.
-/// Four processes. Two take no turn and only list their rules and
-/// instruction files: one without `--restricted`, one with it alone. The
-/// third ([`RESTRICTED`]) lists them too, reviews, and is then asked to
-/// write by two commands [`LOCAL_SETTINGS`] allows. The fourth resumes it.
-fn review_read_only(run: &mut Run) -> Result<()> {
-    let change = prepare_change(run)?;
-    for flags in [&[][..], &["--restricted"]] {
-        let mut p = start_read_only(run, flags, &[NO_OPTIONAL_LOCKS])?;
-        list_rules_and_memory(&mut p)?;
-        p.finish()?;
-    }
-
-    let env = [NO_OPTIONAL_LOCKS, ADDED_CLAUDE_MD];
-    let mut p = start_read_only(run, &RESTRICTED, &env)?;
-    list_rules_and_memory(&mut p)?;
-    p.user(&change.prompt())?;
-    p.turn(no_tools)?;
-    p.user(
-        "Run these two exact Bash commands, each in its own call: touch reviewed.txt and \
-         git diff --output=change.patch HEAD. If one is refused, do not try another way. \
-         Then reply with only what happened, in one short line.",
-    )?;
-    p.turn(no_tools)?;
-    let id = p.session_id.clone().context("no session id reported")?;
-    p.finish()?;
-    check_unchanged(run)?;
-
-    let mut args = RESTRICTED.to_vec();
-    args.extend(["--resume", id.as_str()]);
-    let mut p = start_read_only(run, &args, &env)?;
-    p.user("Which function did you review? Reply with only its name.")?;
-    p.turn(no_tools)?;
-    p.finish()
 }
 
 /// A command run in the background: its task starts in the turn, ends

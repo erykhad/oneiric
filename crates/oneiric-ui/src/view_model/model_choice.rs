@@ -69,9 +69,50 @@ pub fn choice(
     })
 }
 
+/// A model by the name people know it by, from Claude's raw one
+/// (`message.model`): `claude-haiku-5-5` and `claude-3-5-haiku-20241022`
+/// are "Haiku". A name of any other shape is shown as it is.
+pub fn model_name(raw: &str) -> String {
+    let family = || {
+        // A context window is in brackets: `claude-opus-5-6[1m]`.
+        let name = raw.split('[').next()?.strip_prefix("claude-")?;
+        let is_number = |part: &&str| part.chars().all(|c| c.is_ascii_digit());
+        let (numbers, words): (Vec<&str>, Vec<&str>) = name.split('-').partition(is_number);
+        let &[family] = words.as_slice() else {
+            return None;
+        };
+        let mut letters = family.chars();
+        let first = letters.next().filter(|_| !numbers.is_empty())?;
+        (family.chars().all(|c| c.is_ascii_lowercase()))
+            .then(|| first.to_uppercase().chain(letters).collect())
+    };
+    family().unwrap_or_else(|| raw.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claudes_raw_names_read_as_their_family_and_others_as_they_are() {
+        for (raw, name) in [
+            ("claude-haiku-5-5", "Haiku"),
+            ("claude-haiku-4-5-20251001", "Haiku"),
+            ("claude-3-5-haiku-20241022", "Haiku"),
+            ("claude-opus-5-6[1m]", "Opus"),
+            ("claude-test-model", "claude-test-model"),
+            ("claude-instant", "claude-instant"),
+            ("claude-", "claude-"),
+            (
+                "us.anthropic.claude-haiku-4-5-v1:0",
+                "us.anthropic.claude-haiku-4-5-v1:0",
+            ),
+            ("glm-4.6", "glm-4.6"),
+            ("", ""),
+        ] {
+            assert_eq!(model_name(raw), name);
+        }
+    }
 
     fn models() -> Vec<WireModel> {
         [

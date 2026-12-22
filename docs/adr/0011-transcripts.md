@@ -219,6 +219,14 @@ What the 2.1.352 recordings of 2026-12-22 show, and what is made of it:
   another shape names nobody, and nothing else depends on it. An id nothing
   named is kept alone: a subagent asks, and which one is never guessed.
   With no `agent_id` the thread's own agent asks, and nothing is added.
+  The desktop says it in a line over the approval's card, which opens the
+  subagent in the pane.
+- **A client stops one task and learns of it from the task.** `stop_task` is
+  accepted once it is committed, and the daemon does not say when Claude
+  refuses it. So the desktop's Stop button (on a running task's row, and in
+  an opened subagent's header) says "Stopping…" until `task_changed` says the
+  task ended, and is offered again after 10 s, twice what the daemon gives
+  Claude to take the request.
 - **A subagent's model** is on its own messages (`message.model`), never on
   its `task_started`, so each piece of them carries it
   (`TranscriptItem::model`) and the first tells the task's. The thread's

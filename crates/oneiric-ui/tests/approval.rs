@@ -14,7 +14,7 @@ use oneiric_protocol::{
 };
 use oneiric_ui::elements::selector;
 use oneiric_ui::test_support::{click, open};
-use oneiric_ui::view_model::{CommandOutcome, WorkspaceModel};
+use oneiric_ui::view_model::{CommandOutcome, RightPanel, WorkspaceModel};
 
 /// The fixture's selected thread and the request its agent waits on.
 const THREAD: u64 = 4;
@@ -80,4 +80,22 @@ fn deny_answers_it_and_the_card_goes_when_the_row_says_so(cx: &mut TestAppContex
     cx.run_until_parked();
     assert!(cx.debug_bounds(DENY).is_none());
     assert!(cx.debug_bounds(selector::MESSAGE_INPUT).is_some());
+}
+
+/// The line over what a subagent asks opens the subagent in the pane.
+#[gpui::test]
+fn the_line_that_says_who_asks_opens_the_subagent(cx: &mut TestAppContext) {
+    const ASKER: &str = "asker-r1";
+    let model = WorkspaceModel::fixture_subagents("approval-subagent").unwrap();
+    let (view, _recorder, cx) = open(cx, model);
+    assert_eq!(selector::asker("r1"), ASKER);
+    click(cx, ASKER);
+    let shown = cx.update(|_, cx| {
+        let model = view.read(cx).model();
+        model
+            .subagents()
+            .opened()
+            .filter(|_| model.shows_panel(RightPanel::Subagents))
+    });
+    assert_eq!(shown, Some((ThreadId::new(THREAD), "reports".into())));
 }

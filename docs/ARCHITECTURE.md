@@ -670,11 +670,16 @@ clean, and a line saying why when there is no repository. The subagents pane
 (`view_model::subagents::SubagentsModel`, `views::subagents`) lists the
 selected thread's tasks as the daemon sends them with its transcript:
 running first, in the order they started (a subagent with its type, what
-it is doing and how long it has run; a background command with how long),
-then the finished ones, the latest first (how each ended, its tool uses or
+it is doing and how long it has run; a background command with how long; a
+workflow with its name), then the finished ones, the latest first (how each ended, its tool uses or
 "background", how long it took, or the day it ended if that is an earlier
-one: "Yesterday"). A subagent's row opens it: a back
-chevron and its title, a line saying how it went (status, type, time,
+one: "Yesterday"). A running task's row has a Stop button (`stop_task`),
+shown while the row is pointed at or the button has focus, which Tab gives
+it; so has an opened subagent's header. A task being stopped says
+"Stopping…" until it has ended, or for 10 s
+(`WorkspaceModel::submit_stop_task`, `stop_task_over`), as nothing says that
+Claude refused. A subagent's row opens it: a back
+chevron and its title, a line saying how it went (status, type, model, time,
 tool uses, tokens), then what Claude asked it and its conversation, laid
 out by the same rows as the thread's in a second `list`, ending
 "Reported to Claude · 14:22" once it completed. The conversation's row of
@@ -719,7 +724,10 @@ approval", then what the agent says it does, Deny, the button that allows
 it always when the agent offers that ("Always allow `pnpm add`", with
 Claude's rule in code type, or "Allow all edits"; its tooltip says what
 it does and where Claude keeps the rule), and Allow) sits over the
-composer;
+composer; one a subagent asks for starts with a line that says which
+(`view_model::asker`, `components::Asker`: "Explore subagent · Audit
+routes/reports", "blue · red-blue workflow", or "A subagent") and opens it
+in the subagents pane if it is one of the thread's tasks;
 `WorkspaceModel::approvals` words them from the row's `approvals` and
 `submit_approval` sends `resolve_approval`. A card's buttons wait while
 its answer is on its way, and the card goes when the row no longer lists

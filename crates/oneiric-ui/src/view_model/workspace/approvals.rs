@@ -5,13 +5,17 @@
 //! Always allow when the agent offers it, and Allow; boards 12, 33 and
 //! 34). [`cards`] works them out; it keeps nothing.
 
-use oneiric_protocol::{WireAlwaysAllow, WireApproval};
+use oneiric_protocol::{WireAlwaysAllow, WireApproval, WireAsker};
+
+use crate::view_model::asker::AskerLine;
 
 /// One approval card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalCard {
     /// What its answer names.
     pub request_id: String,
+    /// The subagent that asks; none for the thread's own agent.
+    pub asker: Option<AskerLine>,
     /// The tool (`Bash`, `Edit`).
     pub tool: String,
     /// What it acts on, on one line: a command or file, its first line
@@ -70,11 +74,12 @@ impl AlwaysButton {
 }
 
 /// The cards for `approvals`, oldest first, of a thread in the project
-/// named `project` (if any); `answering` says which have an answer on its
-/// way.
+/// named `project` (if any); `asker` words who asks, and `answering` says
+/// which have an answer on its way.
 pub(super) fn cards(
     approvals: &[WireApproval],
     project: Option<&str>,
+    asker: impl Fn(&WireAsker) -> AskerLine,
     answering: impl Fn(&str) -> bool,
 ) -> Vec<ApprovalCard> {
     approvals
@@ -85,6 +90,7 @@ pub(super) fn cards(
             let subject = one_line(&approval.subject);
             ApprovalCard {
                 request_id: approval.request_id.clone(),
+                asker: approval.asked_by.as_ref().map(&asker),
                 tool: approval.tool.clone(),
                 detail: approval
                     .description
@@ -117,6 +123,16 @@ fn one_line(text: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The cards, every asker's subagent being among the thread's tasks.
+    fn cards(
+        approvals: &[WireApproval],
+        project: Option<&str>,
+        answering: impl Fn(&str) -> bool,
+    ) -> Vec<ApprovalCard> {
+        let asker = |asker: &WireAsker| AskerLine::of(asker, |_| true);
+        super::cards(approvals, project, asker, answering)
+    }
+
     fn approval(id: &str, subject: &str, description: Option<&str>) -> WireApproval {
         WireApproval {
             asked_by: None,
@@ -142,6 +158,7 @@ mod tests {
             cards,
             [ApprovalCard {
                 request_id: "r1".into(),
+                asker: None,
                 tool: "Bash".into(),
                 subject: "cargo test".into(),
                 detail: Some("Run the tests".into()),
@@ -149,6 +166,26 @@ mod tests {
                 answering: false,
             }]
         );
+    }
+
+    /// A subagent's request says whose it is; the thread's own agent's
+    /// says nothing more.
+    #[test]
+    fn a_card_says_which_subagent_asks() {
+        let asked = WireApproval {
+            asked_by: Some(WireAsker {
+                agent_id: "a1".into(),
+                agent_type: Some("Explore".into()),
+                description: Some("Audit routes/reports".into()),
+                workflow: None,
+            }),
+            ..approval("r2", "ls", None)
+        };
+        let cards = cards(&[approval("r1", "ls", None), asked], None, |_| false);
+        assert_eq!(cards[0].asker, None);
+        let asker = cards[1].asker.as_ref().unwrap();
+        assert_eq!(asker.name, "Explore subagent");
+        assert_eq!(asker.opens.as_deref(), Some("a1"));
     }
 
     #[test]

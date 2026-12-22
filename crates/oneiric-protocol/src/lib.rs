@@ -882,7 +882,18 @@ impl ProjectId {
 /// A thread's id on the wire: a bare number, allocated by the daemon,
 /// never by clients.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[serde(transparent)]
 pub struct ThreadId(u64);
@@ -928,7 +939,8 @@ pub struct WireProject {
 }
 
 /// A thread as clients show it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+// The default is an idle thread with nothing set, for tests and fixtures.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireThread {
     pub thread_id: ThreadId,
     /// The project the thread belongs to; `null` for none.
@@ -2204,7 +2216,7 @@ mod tests {
                     ..running
                 }),
             },
-            r#"{"type":"task_changed","thread_id":4,"seq":32,"task":{"task_id":"k1","kind":"subagent","description":"Audit routes/reports","agent_type":"general-purpose","model":"claude-haiku-5-5","turn":2,"started_at_ms":1000,"tool_uses":1,"activity":{"tool":"Read","tool_kind":"read","target":"src/routes/reports.ts"}}}"#,
+            r#"{"type":"task_changed","thread_id":4,"seq":32,"task":{"task_id":"k1","kind":"subagent","tool_call":"toolu_1","description":"Audit routes/reports","agent_type":"general-purpose","model":"claude-haiku-5-5","turn":2,"started_at_ms":1000,"tool_uses":1,"activity":{"tool":"Read","tool_kind":"read","target":"src/routes/reports.ts"}}}"#,
         );
         round_trip(
             ServerMessage::TaskChanged {

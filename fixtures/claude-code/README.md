@@ -23,7 +23,7 @@ Every record has `t_ms`, milliseconds since the scenario started.
 
 | `dir` | Other field | Meaning |
 |---|---|---|
-| `spawn` | `args`, and `env` if any | A `claude` process started with these arguments (the binary's path left out) and, in `env`, the environment variables the scenario set on top of the ones every process gets (`usage-limit-resume`'s `CLAUDE_CODE_RESUME_INTERRUPTED_TURN`, `review-read-only`'s two). A file can hold several processes (`resume`, `fork`, `usage-limit-resume`, `review-read-only`). |
+| `spawn` | `args`, and `env` if any | A `claude` process started with these arguments (the binary's path left out) and, in `env`, the environment variables the scenario set on top of the ones every process gets (`usage-limit-resume`'s `CLAUDE_CODE_RESUME_INTERRUPTED_TURN`). A file can hold several processes (`resume`, `fork`, `usage-limit-resume`). |
 | `in` | `line` | A line the recorder wrote to stdin. |
 | `out` | `line` (or `text` if not JSON) | A line from stdout, verbatim apart from scrubbing; key order is the CLI's. |
 | `stderr` | `text` | A line from stderr (ordered by arrival like stdout; see above for between the two). |
@@ -67,28 +67,6 @@ first; the scenarios are in
 | `workflow` | `--settings {"enableWorkflows":true}` (a Pro plan has workflows off): a dynamic workflow of two agents. The Workflow call asks first. The run is one background task, `task_type` `local_workflow` with `workflow_name`; its agents have no task events or messages of their own, only entries in `task_progress`'s `workflow_progress` (not in `sdk.d.ts`). One of them asks to Write: that `agent_id` is its entry's `agentId`, not a `task_id`. |
 | `host-tool` | One MCP tool the recorder serves itself: `sdkMcpServers` in `initialize`, then the handshake, `tools/list` and `tools/call` as `mcp_message` requests from `claude`, the first of them before it answers `initialize`. In the `default` mode the call raises a `can_use_tool` (with `mcp_server` `{name, source: "sdk"}`) before `tools/call`. |
 
-### A review that cannot edit
-
-`review-read-only` records `dontAsk`, a permission mode oneiric offers and
-no other recording shows, on a review of a small change named by git object
-ids (a sample project that is a git repository, with a `CLAUDE.md` and a
-`.claude/settings.local.json`). oneiric's own reviews do not run this way,
-so it is recorded only when named. Four processes, all with `--tools
-Bash,Read,Glob,Grep` and `--setting-sources project,local`:
-
-1. No turn: `list_permission_rules` has the local settings' deny rule, and
-   `get_context_usage` lists `CLAUDE.md` and the `AGENTS.md` it imports.
-   The local allow rules are ignored, as stderr says, since nobody trusted
-   the folder.
-2. The same with `--restricted`: neither the rule nor the `CLAUDE.md`.
-3. With `--restricted --add-dir .` and
-   `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`: the `CLAUDE.md` is
-   back, the rule is not. `git diff <a> <b>` and `git show <tree>:<path>`
-   run without asking; then `touch` and `git diff --output=<file>` are
-   refused without asking (`system/permission_denied`, an error
-   `tool_result`, and the `result`'s `permission_denials`).
-4. The session resumed with the same flags.
-
 ### Plan usage and usage limits
 
 | Scenario | What it records |
@@ -107,7 +85,7 @@ its file is still written, ending with a note.
 
 `2.1.352/` was recorded on Windows 11 with Claude Code 2.1.352 on a
 Claude Pro login, on 2026-12-18 and, from `subagent-approval` to
-`review-read-only` above, on 2026-12-22. The model's text and some choices differ
+`host-tool` above, on 2026-12-22. The model's text and some choices differ
 from run to run (the Agent tool ran its subagent in the background in two of
 three unprompted runs, hence `subagent` asks for the foreground and
 `subagent-background` for the background).
@@ -186,7 +164,6 @@ just record-claude                 # every scenario but those only recorded when
 just record-claude plain-turn fork # only these
 just record-claude get-usage       # plan usage, no model tokens
 just record-claude usage-limit-wait usage-limit-resume usage-limit-stop usage-limit-turn-off  # only while limited
-just record-claude review-read-only  # only when named: oneiric does not use it
 just record-claude --hide Kraków plan-mode                 # hide one more word
 just record-claude --rescrub fixtures/claude-code/2.1.352  # scrub again after adding a rule
 just record-claude --joined fixtures/claude-code/2.1.352   # each streamed block joined, for grepping

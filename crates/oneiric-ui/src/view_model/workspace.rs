@@ -78,6 +78,7 @@ mod setup;
 mod sidebar;
 mod status;
 mod submissions;
+mod tasks;
 
 pub use self::approvals::{ALLOW_ALL_EDITS_LABEL, ALWAYS_ALLOW_LABEL, AlwaysButton, ApprovalCard};
 pub use self::queue::{QUEUE_PLACEHOLDER, QueueEntry, QueueList};
@@ -1571,9 +1572,13 @@ impl WorkspaceModel {
                 .project_id
                 .and_then(|project| self.project(project))
                 .map(|project| project.name.as_str());
-            approvals::cards(&thread.approvals, project, |request_id| {
-                self.submissions.answering(id, request_id)
-            })
+            let tasks = self.subagents.call_tasks(false);
+            approvals::cards(
+                &thread.approvals,
+                project,
+                |asker| tasks.asker(asker),
+                |request_id| self.submissions.answering(id, request_id),
+            )
         })
     }
 
@@ -1873,6 +1878,9 @@ impl WorkspaceModel {
         composer: &str,
     ) -> Option<Restore> {
         let pending = self.submissions.finish(id);
+        if pending == Some(Pending::StopTask) && outcome != CommandOutcome::Accepted {
+            self.subagents.stop_over(id);
+        }
         match outcome {
             CommandOutcome::Accepted => {
                 self.notice = None;
