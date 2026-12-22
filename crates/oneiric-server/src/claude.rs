@@ -58,16 +58,17 @@ use std::time::Duration;
 
 use oneiric_core::{
     AlwaysAllow, ApprovalDecision, ApprovalRequest, Asker, Command, ContextUse, Effect, Event,
-    Question, QuestionOption, RequestKind, ThreadId, Timestamp, TurnOutcome, TurnUsage,
-    UserMessage, WorkingFolder,
+    NewThread, NewThreads, Question, QuestionOption, RequestKind, ThreadId, Timestamp, TurnOutcome,
+    TurnUsage, UserMessage, WorkingFolder,
 };
-use oneiric_engine::{EffectContext, EffectFuture, Executor, NoExecutor};
+use oneiric_engine::{CommittedEvent, EffectContext, EffectFuture, Executor, NoExecutor};
 use oneiric_github::Gh;
 use oneiric_provider_claude::{
     ApprovalAnswer, AskKind, ClaudeConfig, ConfigFeed, DEFAULT_MODEL, GivenAnswer, Launcher,
-    Outcome, PermissionMode, Run, RunEvent, RunOptions, StartError, ToolApproval, TurnEnd,
-    fixed_config,
+    Outcome, PermissionMode, Run, RunEvent, RunOptions, StartError, ThreadsAsked, ToolApproval,
+    TurnEnd, fixed_config,
 };
+use oneiric_settings::Loaded;
 use serde_json::Map;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -109,6 +110,9 @@ struct Inner {
     /// The user's `gh`, which reads the issues and pull requests attached
     /// to messages; unset, they are only named.
     gh: OnceLock<Arc<dyn Gh>>,
+    /// The daemon's settings, for the setup script a created thread's
+    /// worktree runs; unset, it runs none.
+    settings: OnceLock<watch::Receiver<Loaded>>,
     threads: Mutex<HashMap<ThreadId, Slot>>,
     next_process: AtomicU64,
 }
@@ -197,6 +201,7 @@ impl ClaudeExecutor {
                 idle_after,
                 streaming: StreamingFeed::default(),
                 gh: OnceLock::new(),
+                settings: OnceLock::new(),
                 threads: Mutex::default(),
                 next_process: AtomicU64::new(1),
             }),
@@ -209,6 +214,13 @@ impl ClaudeExecutor {
     /// (the first given stays).
     pub(crate) fn reading_github(self, gh: Arc<dyn Gh>) -> Self {
         let _ = self.inner.gh.set(gh);
+        self
+    }
+
+    /// Run the setup script `settings` give in the worktrees of threads
+    /// agents create (the first given stay).
+    pub fn reading_settings(self, settings: &crate::DaemonSettings) -> Self {
+        let _ = self.inner.settings.set(settings.changes.clone());
         self
     }
 
@@ -494,6 +506,7 @@ impl Inner {
             model,
             permission_mode: permission_mode.map_or(config.permission_mode, mode_for),
             auto_resume: Some(auto_resume.unwrap_or(config.auto_resume)),
+            creates_threads: true,
             ..RunOptions::default()
         }
     }
@@ -1033,6 +1046,10 @@ impl Owner {
                 self.request_approval(run, approval).await;
                 return;
             }
+            RunEvent::ThreadsAsked(asked) => {
+                self.create_threads(run, asked).await;
+                return;
+            }
             RunEvent::ApprovalWithdrawn { request_id } => {
                 let Some(turn) = self.current else { return };
                 Command::WithdrawApproval {
@@ -1159,6 +1176,60 @@ impl Owner {
                 .await
                 .is_err()
         {
+            tracing::debug!(thread = %self.thread_id, "claude's input closed before it was answered");
+        }
+    }
+
+    /// Create the threads `claude` asks for, and tell it so at once; or
+    /// why they were not created. When they are many the user is asked,
+    /// and `claude` waits for their answer, which comes as an
+    /// [`Effect::AnswerApproval`].
+    async fn create_threads(&mut self, run: &mut Run, asked: ThreadsAsked) {
+        let request_id = asked.request_id;
+        let settings = self.inner.settings.get();
+        let setup_script = settings.and_then(|settings| crate::setup::script(&settings.borrow()));
+        let created = match self.current {
+            None => Err("no turn runs here".to_owned()),
+            Some(turn) => {
+                let command = Command::CreateThreads {
+                    thread_id: self.thread_id,
+                    turn,
+                    request_id: request_id.clone(),
+                    tool_call: asked.tool_call,
+                    asked: NewThreads {
+                        threads: asked
+                            .threads
+                            .into_iter()
+                            .map(|new| NewThread {
+                                title: new.title,
+                                task: new.task,
+                                worktree: new.worktree,
+                                model: new.model,
+                            })
+                            .collect(),
+                        setup_script,
+                    },
+                };
+                self.ctx
+                    .report(command)
+                    .await
+                    .map_err(|err| err.to_string())
+            }
+        };
+        let answered = match created {
+            Ok(committed) => {
+                let asks = |c: &CommittedEvent| matches!(c.event, Event::ApprovalRequested { .. });
+                if committed.iter().any(asks) {
+                    return;
+                }
+                run.answer(&request_id, ApprovalAnswer::Allow).await
+            }
+            Err(why) => {
+                tracing::info!(thread = %self.thread_id, %why, "claude's threads were not created");
+                run.refuse_threads(&request_id, &format!("No thread was created: {why}."))
+            }
+        };
+        if answered.is_err() {
             tracing::debug!(thread = %self.thread_id, "claude's input closed before it was answered");
         }
     }

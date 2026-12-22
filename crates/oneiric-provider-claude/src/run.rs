@@ -33,6 +33,10 @@
 //! A request a subagent makes says so ([`ToolApproval::asked_by`]). One
 //! task is stopped alone with [`Run::stop_task`].
 //!
+//! A thread's `claude` may be given oneiric's own tool, `create_threads`
+//! ([`RunOptions::creates_threads`]): a call to it is reported as
+//! [`RunEvent::ThreadsAsked`] and held like an approval.
+//!
 //! What is worked out from `claude`'s messages lives in a [`Tracker`],
 //! which does no IO, so recordings can drive it line by line.
 
@@ -47,6 +51,7 @@ use serde_json::{Map, Value, json};
 use crate::asker::{Asker, Askers};
 use crate::binary::{Claude, FindError};
 use crate::config::{ConfigFeed, PermissionMode};
+use crate::host::{self, HeldCall, ThreadsAsked};
 use crate::message::{Message, SessionState};
 use crate::session::{Closed, ControlError, Session, SpawnError};
 use crate::spawn::SessionOptions;
@@ -144,6 +149,9 @@ pub struct RunOptions {
     /// The mode set before the first turn (supervised unless the settings
     /// choose another; ADR 0008).
     pub permission_mode: PermissionMode,
+    /// Whether it is given the tool that creates threads
+    /// ([`crate::CREATE_THREADS`]).
+    pub creates_threads: bool,
 }
 
 impl RunOptions {
@@ -164,6 +172,10 @@ impl RunOptions {
             settings.insert(AUTO_CONTINUE_SETTING.to_owned(), Value::Bool(on));
         }
         args.push(Value::Object(settings).to_string().into());
+        if self.creates_threads {
+            args.push("--allowedTools".into());
+            args.push(host::CREATE_THREADS.into());
+        }
         if let Some(model) = &self.model {
             args.push("--model".into());
             args.push(model.into());
@@ -208,6 +220,9 @@ pub enum RunEvent {
     /// `claude` asks whether it may run a tool call; it waits for
     /// [`Run::answer`].
     ApprovalRequested(ToolApproval),
+    /// `claude` asks for new threads; it waits for [`Run::answer`] or
+    /// [`Run::refuse_threads`].
+    ThreadsAsked(ThreadsAsked),
     /// `claude` withdrew its request `request_id`: nobody need answer it.
     ApprovalWithdrawn { request_id: String },
     /// `claude` asked to run `tool` and was told no at once, for `reason`.
@@ -408,6 +423,8 @@ pub(crate) struct Tracker {
     /// The requests waiting for an answer: each one's input, sent back
     /// when it is allowed, and whether it holds questions.
     pending: HashMap<String, Held>,
+    /// The calls for new threads waiting for an answer.
+    calls: HashMap<String, HeldCall>,
     /// The subagents named so far, to say which one asks.
     askers: Askers,
 }
@@ -427,6 +444,19 @@ struct Held {
 pub(crate) struct Answering {
     pub(crate) reply: Reply,
     pub(crate) then_mode: Option<PermissionMode>,
+}
+
+impl Answering {
+    /// Answer request `request_id` with `payload`, and nothing after it.
+    fn with(request_id: &str, payload: Value) -> Self {
+        Self {
+            reply: Reply::Answer {
+                request_id: request_id.to_owned(),
+                answer: Ok(payload),
+            },
+            then_mode: None,
+        }
+    }
 }
 
 /// What the current turn has shown so far.
@@ -609,9 +639,22 @@ impl Tracker {
                             );
                         }
                     }
-                    // The adapter registers no hooks and no SDK MCP
-                    // servers, so nothing else should come; say so rather
-                    // than leave claude waiting.
+                    // The session answered the rest of what `claude` asks
+                    // oneiric's MCP server.
+                    Some("mcp_message") => {
+                        match host::threads_asked(&request_id, &request.raw["request"]["message"]) {
+                            Ok((asked, held)) => {
+                                self.calls.insert(request_id, held);
+                                events.push(RunEvent::ThreadsAsked(asked));
+                            }
+                            Err(wrong) => replies.push(Reply::Answer {
+                                request_id,
+                                answer: Ok(wrong),
+                            }),
+                        }
+                    }
+                    // The adapter registers no hooks, so nothing else
+                    // should come; say so rather than leave claude waiting.
                     subtype => replies.push(Reply::Answer {
                         request_id,
                         answer: Err(format!(
@@ -629,7 +672,8 @@ impl Tracker {
             }
             Message::Unknown(value) if value["type"] == "control_cancel_request" => {
                 if let Some(request_id) = value["request_id"].as_str()
-                    && self.pending.remove(request_id).is_some()
+                    && (self.pending.remove(request_id).is_some()
+                        || self.calls.remove(request_id).is_some())
                 {
                     events.push(RunEvent::ApprovalWithdrawn {
                         request_id: request_id.to_owned(),
@@ -657,6 +701,13 @@ impl Tracker {
     /// How to answer held request `request_id`, if it is held. A plan
     /// sent back without words stops the turn: it ends interrupted.
     pub(crate) fn answer(&mut self, request_id: &str, answer: ApprovalAnswer) -> Option<Answering> {
+        if let Some(call) = self.calls.remove(request_id) {
+            let payload = match answer {
+                ApprovalAnswer::Allow => call.created(),
+                _ => call.refused(host::THREADS_NOT_ALLOWED),
+            };
+            return Some(Answering::with(request_id, payload));
+        }
         let Held {
             input,
             questions,
@@ -704,6 +755,13 @@ impl Tracker {
         })
     }
 
+    /// How to say why the threads request `request_id` asked for were not
+    /// created, if it is held.
+    pub(crate) fn refuse_threads(&mut self, request_id: &str, why: &str) -> Option<Answering> {
+        let call = self.calls.remove(request_id)?;
+        Some(Answering::with(request_id, call.refused(why)))
+    }
+
     /// The turn is being interrupted: however it ends, it ends interrupted.
     pub(crate) fn interrupting(&mut self) {
         self.interrupted = true;
@@ -738,6 +796,7 @@ impl Tracker {
         let stopped_waiting = std::mem::take(&mut self.stopped_waiting);
         // Nobody can answer them now: claude has gone on without them.
         self.pending.clear();
+        self.calls.clear();
         self.in_turn = false;
         let (is_error, reply, subtype) = turn.result.unwrap_or((true, None, None));
         let outcome = if stopped_waiting {
@@ -1083,7 +1142,12 @@ impl Run {
         session: Session,
         options: &RunOptions,
     ) -> Result<Self, StartError> {
-        let mut run = Self::begin(session, options.permission_mode).await?;
+        let servers: &[&str] = if options.creates_threads {
+            &[host::SERVER]
+        } else {
+            &[]
+        };
+        let mut run = Self::begin_serving(session, options.permission_mode, servers).await?;
         if options.resume_interrupted_turn {
             run.tracker.resuming_wait();
         }
@@ -1093,12 +1157,22 @@ impl Run {
     /// `initialize`, then set the permission mode, before any turn. A mode
     /// `claude` refuses (`auto` where it is not offered, say) fails the
     /// start with its reason; nothing falls back to another mode.
+    #[cfg(test)]
     pub(crate) async fn begin(session: Session, mode: PermissionMode) -> Result<Self, StartError> {
+        Self::begin_serving(session, mode, &[]).await
+    }
+
+    /// The same, with the MCP servers oneiric serves named in `servers`.
+    async fn begin_serving(
+        session: Session,
+        mode: PermissionMode,
+        servers: &[&str],
+    ) -> Result<Self, StartError> {
         let control = |error| StartError::Control {
             error,
             stderr: session.stderr_tail(),
         };
-        let initialized = session.initialize().await.map_err(control)?;
+        let initialized = session.initialize_serving(servers).await.map_err(control)?;
         tracing::debug!(
             mode = ?initialized.current_permission_mode,
             wanted = mode.as_str(),
@@ -1182,6 +1256,20 @@ impl Run {
         {
             tracing::warn!(%err, mode = mode.as_str(), "claude did not leave plan mode");
         }
+        Ok(true)
+    }
+
+    /// Tell `claude` why the threads that held request `request_id` asks
+    /// for were not created. `Ok(false)` if it is not held.
+    pub fn refuse_threads(&mut self, request_id: &str, why: &str) -> Result<bool, Closed> {
+        let Some(Answering {
+            reply: Reply::Answer { request_id, answer },
+            ..
+        }) = self.tracker.refuse_threads(request_id, why)
+        else {
+            return Ok(false);
+        };
+        self.session.respond(&request_id, answer)?;
         Ok(true)
     }
 
@@ -2975,5 +3063,123 @@ mod tests {
         let args = args(Some("high"));
         let at = args.iter().position(|arg| arg == "--effort").unwrap();
         assert_eq!(args[at + 1], "high");
+    }
+
+    /// A run given oneiric's tool, playing recording `name`, up to its call
+    /// for threads.
+    async fn asked_for_threads(
+        name: &str,
+    ) -> (Run, ThreadsAsked, tokio::task::JoinHandle<Vec<Value>>) {
+        let options = RunOptions {
+            creates_threads: true,
+            ..RunOptions::default()
+        };
+        let (transport, player) = replay::play_leniently(replay::load(VERSION, name, 0));
+        let mut run = Run::begin_with(Session::over(transport), &options)
+            .await
+            .unwrap();
+        run.send("go", &[]).unwrap();
+        loop {
+            if let RunEvent::ThreadsAsked(asked) = run.next_event().await.unwrap() {
+                return (run, asked, player);
+            }
+        }
+    }
+
+    async fn turn_end(run: &mut Run) -> TurnEnd {
+        loop {
+            if let RunEvent::TurnEnded(end) = run.next_event().await.unwrap() {
+                return end;
+            }
+        }
+    }
+
+    /// What was answered to `request_id`'s call: its words, and whether it
+    /// is an error.
+    fn call_answer(written: &[Value], request_id: &str) -> (String, bool) {
+        let line = written
+            .iter()
+            .find(|line| line["response"]["request_id"] == request_id)
+            .unwrap();
+        let result = &line["response"]["response"]["mcp_response"]["result"];
+        (
+            result["content"][0]["text"].as_str().unwrap().to_owned(),
+            result["isError"] == true,
+        )
+    }
+
+    #[tokio::test]
+    async fn claude_calls_for_threads_and_goes_on_once_they_are_there() {
+        let (mut run, asked, player) = asked_for_threads("create-threads").await;
+        assert_eq!(asked.threads.len(), 2);
+        assert!(
+            run.answer(&asked.request_id, ApprovalAnswer::Allow)
+                .await
+                .unwrap()
+        );
+        let end = turn_end(&mut run).await;
+        assert_eq!(end.outcome, Outcome::Completed);
+        assert_eq!(end.reply.as_deref(), Some("done"));
+        // Answered once.
+        assert!(
+            !run.answer(&asked.request_id, ApprovalAnswer::Allow)
+                .await
+                .unwrap()
+        );
+        run.shutdown().await;
+        let written = player.await.unwrap();
+        let (said, is_error) = call_answer(&written, &asked.request_id);
+        assert!(
+            said.starts_with("Created 2 threads: \"Greeting\", \"Farewell\"."),
+            "{said}"
+        );
+        assert!(!is_error);
+        assert_eq!(written[0]["request"]["sdkMcpServers"], json!(["oneiric"]));
+    }
+
+    #[tokio::test]
+    async fn claude_is_told_why_there_are_no_threads() {
+        let (mut run, asked, player) = asked_for_threads("create-threads").await;
+        assert!(
+            run.refuse_threads(&asked.request_id, "no such project")
+                .unwrap()
+        );
+        turn_end(&mut run).await;
+        run.shutdown().await;
+        let written = player.await.unwrap();
+        assert_eq!(
+            call_answer(&written, &asked.request_id),
+            ("no such project".to_owned(), true)
+        );
+
+        let (mut run, asked, player) = asked_for_threads("create-threads").await;
+        run.answer(&asked.request_id, ApprovalAnswer::Deny)
+            .await
+            .unwrap();
+        turn_end(&mut run).await;
+        run.shutdown().await;
+        let written = player.await.unwrap();
+        assert_eq!(
+            call_answer(&written, &asked.request_id),
+            (crate::THREADS_NOT_ALLOWED.to_owned(), true)
+        );
+    }
+
+    /// Only a run that may create threads is given the tool.
+    #[test]
+    fn the_tool_is_allowed_only_where_it_is_given() {
+        let flag = OsString::from("--allowedTools");
+        assert!(!RunOptions::default().args().contains(&flag));
+        let args = RunOptions {
+            creates_threads: true,
+            ..RunOptions::default()
+        }
+        .args();
+        let at = args.iter().position(|arg| *arg == flag).unwrap();
+        assert_eq!(args[at + 1], crate::CREATE_THREADS);
+        // It takes every value up to the next flag, so one must follow, or
+        // nothing.
+        let next = args.get(at + 2).and_then(|arg| arg.to_str());
+        assert!(next.is_none_or(|next| next.starts_with("--")), "{args:?}");
     }
 }

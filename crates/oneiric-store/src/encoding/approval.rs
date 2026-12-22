@@ -8,8 +8,8 @@
 //! types, mapped explicitly, for the same reason as the events'.
 
 use oneiric_core::{
-    AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, Asker, PermissionMode, Question,
-    QuestionOption, RequestKind,
+    AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, Asker, NewThread, NewThreads,
+    PermissionMode, Question, QuestionOption, RequestKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +26,23 @@ pub(super) enum StoredRequestKind {
     Plan {
         plan: String,
     },
+    /// Schema 21.
+    Threads {
+        threads: Vec<StoredNewThread>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setup_script: Option<String>,
+    },
+}
+
+/// A thread an agent asks for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct StoredNewThread {
+    title: String,
+    task: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worktree: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
 }
 
 impl StoredRequestKind {
@@ -202,6 +219,19 @@ impl From<&RequestKind> for StoredRequestKind {
                     .collect(),
             },
             RequestKind::Plan { plan } => Self::Plan { plan: plan.clone() },
+            RequestKind::Threads(asked) => Self::Threads {
+                threads: asked
+                    .threads
+                    .iter()
+                    .map(|new| StoredNewThread {
+                        title: new.title.clone(),
+                        task: new.task.clone(),
+                        worktree: new.worktree,
+                        model: new.model.clone(),
+                    })
+                    .collect(),
+                setup_script: asked.setup_script.clone(),
+            },
         }
     }
 }
@@ -229,6 +259,21 @@ impl From<StoredRequestKind> for RequestKind {
                     .collect(),
             },
             StoredRequestKind::Plan { plan } => Self::Plan { plan },
+            StoredRequestKind::Threads {
+                threads,
+                setup_script,
+            } => Self::Threads(NewThreads {
+                threads: threads
+                    .into_iter()
+                    .map(|new| NewThread {
+                        title: new.title,
+                        task: new.task,
+                        worktree: new.worktree,
+                        model: new.model,
+                    })
+                    .collect(),
+                setup_script,
+            }),
         }
     }
 }

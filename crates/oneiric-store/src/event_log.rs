@@ -462,6 +462,7 @@ pub(crate) mod fixtures {
         Event::ThreadCreated {
             thread_id: ThreadId::new(id),
             project_id: None,
+            created_by: None,
             title: format!("thread {id}"),
             created_at: Timestamp::from_millis(10),
         }

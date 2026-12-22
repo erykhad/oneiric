@@ -33,8 +33,8 @@ use crate::view_model::composer::Chip;
 use crate::view_model::git_bar::GitChoice;
 use crate::view_model::subagents::ASKED_LABEL;
 use crate::view_model::transcript::{
-    ChangeCard, DiffKind, DiffLine, Key, NoticeMenu, RetryButton, Row, Splice, ToolRow, ToolState,
-    TurnActions, TurnSummary,
+    ChangeCard, CreatedThread, DiffKind, DiffLine, Key, NoticeMenu, RetryButton, Row, Splice,
+    ToolRow, ToolState, TurnActions, TurnSummary,
 };
 use crate::view_model::{AgentKind, Tone};
 
@@ -83,6 +83,9 @@ const SUBAGENT_GAP: Pixels = px(16.);
 /// A subagent's reply is set smaller than the thread's: 13/21.
 const SUBAGENT_LINE_HEIGHT: Pixels = px(21.);
 const TOOL_ROW_HEIGHT: Pixels = px(26.);
+/// Where a created thread's title starts: at a tool row's target, less the
+/// padding its fill has.
+const CREATED_INDENT: Pixels = px(14. + 10. + 64. + 10. - 8.);
 const VERB_WIDTH: Pixels = px(64.);
 /// The chevron of a row that opens a subagent, as the pane's rows have it.
 const OPENS_CHEVRON: Pixels = px(11.);
@@ -242,6 +245,8 @@ impl WorkspaceView {
             // Tool rows sit together; their output under them.
             (Row::Tool(_), Some(Row::Tool(_))) => px(0.),
             (Row::Output { .. } | Row::Change { .. }, Some(Row::Tool(_))) => px(4.),
+            // So are the threads a call created, and what follows them.
+            (Row::Created(_), _) | (Row::Tool(_), Some(Row::Created(_))) => px(0.),
             // The buttons belong to what is over them.
             (Row::Actions(_), _) => px(8.),
             _ => ENTRY_GAP,
@@ -278,6 +283,7 @@ impl WorkspaceView {
                 open,
             } => self.thinking(conversation, key, label, text, open, cx),
             Row::Tool(tool) => self.tool_row(conversation, tool, cx),
+            Row::Created(created) => self.created_row(created, cx),
             Row::Output { text, tone, .. } => output(text, tone, cx),
             Row::Change { key, change } => self.change_card(conversation, key, change, cx),
             Row::Approval(card) => self.approval_card(card, cx).into_any_element(),
@@ -637,6 +643,48 @@ impl WorkspaceView {
             .flex_col()
             .child(head)
             .children(body)
+            .into_any_element()
+    }
+
+    /// A thread the call over it created, in line with what tool rows are
+    /// about: its title, which opens it.
+    fn created_row(&self, created: CreatedThread, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.colors();
+        let id = created.thread_id;
+        let selector = selector::created_thread(id);
+        div()
+            .id(selector.clone())
+            .h(TOOL_ROW_HEIGHT)
+            .ml(CREATED_INDENT)
+            .px_2()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .cursor_pointer()
+            .rounded(Radius::Control.px())
+            .hover(|style| style.bg(colors.ghost_element_hover))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .typography(TextSize::Ui, cx)
+                    .text_color(colors.color(Color::Secondary))
+                    .child(created.title.clone()),
+            )
+            .child(
+                svg()
+                    .flex_none()
+                    .path(CHEVRON_RIGHT_ICON)
+                    .size(OPENS_CHEVRON)
+                    .text_color(colors.color(Color::Placeholder)),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| this.select_thread(id, window, cx)))
+            .tagged(Tag::new(
+                selector,
+                Role::Button,
+                format!("Open the thread {}", created.title),
+            ))
             .into_any_element()
     }
 

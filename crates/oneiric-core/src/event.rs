@@ -2,9 +2,9 @@
 //! the [`Subject`] each one changes.
 
 use crate::{
-    ApprovalOutcome, ApprovalRequest, Attachment, GitAction, GitStep, IssueRef, PermissionMode,
-    ProjectId, ProjectRoot, SetupFailure, StartFrom, ThreadId, Timestamp, TranscriptItem,
-    TurnOutcome, TurnUsage,
+    ApprovalOutcome, ApprovalRequest, Attachment, CreatedBy, GitAction, GitStep, IssueRef,
+    PermissionMode, ProjectId, ProjectRoot, SetupFailure, StartFrom, ThreadId, Timestamp,
+    TranscriptItem, TurnOutcome, TurnUsage,
 };
 
 /// A fact that happened. Events are never rejected once committed.
@@ -28,6 +28,8 @@ pub enum Event {
         project_id: Option<ProjectId>,
         title: String,
         created_at: Timestamp,
+        /// The agent that created it; `None` for one the user started.
+        created_by: Option<CreatedBy>,
     },
     ThreadRenamed {
         thread_id: ThreadId,

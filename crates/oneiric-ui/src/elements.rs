@@ -257,6 +257,11 @@ pub mod selector {
     pub const SUBAGENT_BACK: &str = "subagent-back";
     pub const SUBAGENT_CONVERSATION: &str = "subagent-conversation";
 
+    /// A thread an agent created, under the call that did.
+    pub fn created_thread(id: ThreadId) -> String {
+        format!("created-thread-{}", id.get())
+    }
+
     /// A running task's Stop button, on its row in the pane and in the
     /// open subagent's header.
     pub fn stop_task(task_id: &str) -> String {

@@ -21,10 +21,10 @@ use oneiric_protocol::start::{WireIssueRef, WireStartFrom};
 use oneiric_protocol::usage::{WireProvider, WireUsage, WireUsageStatus, WireUsageWindow};
 use oneiric_protocol::{
     self as protocol, ServerMessage, WireAlwaysAllow, WireAnswer, WireApproval,
-    WireApprovalDecision, WireAsker, WireCommand, WireContextUse, WireMachine, WirePermissionMode,
-    WireProject, WireQuestion, WireQuestionOption, WireQueuedMessage, WireRequestKind,
-    WireSetupStep, WireSetupStepKind, WireSetupStepState, WireThread, WireThreadStatus,
-    WireWorktree, WireWorktreeStatus,
+    WireApprovalDecision, WireAsker, WireCommand, WireContextUse, WireCreatedBy, WireMachine,
+    WireNewThread, WirePermissionMode, WireProject, WireQuestion, WireQuestionOption,
+    WireQueuedMessage, WireRequestKind, WireSetupStep, WireSetupStepKind, WireSetupStepState,
+    WireThread, WireThreadStatus, WireWorktree, WireWorktreeStatus,
 };
 use oneiric_provider_claude::{
     FindError, FoundBy, PlanWindow, Program, SignIn, StatusReport, UsageReport, VersionError,
@@ -274,6 +274,10 @@ pub(crate) fn thread(thread: &Thread) -> WireThread {
             })
             .collect(),
         queue_paused: thread.queue_paused,
+        created_by: thread.created_by.as_ref().map(|by| WireCreatedBy {
+            thread_id: protocol::ThreadId::new(by.thread_id.get()),
+            tool_call: by.tool_call.clone(),
+        }),
         auto_resume: thread.auto_resume,
         model: thread.model.clone(),
         effort: thread.effort.clone(),
@@ -486,6 +490,16 @@ pub(crate) fn request_kind(kind: &RequestKind) -> WireRequestKind {
                 .collect(),
         },
         RequestKind::Plan { plan } => WireRequestKind::Plan { plan: plan.clone() },
+        RequestKind::Threads(asked) => WireRequestKind::Threads {
+            threads: asked
+                .threads
+                .iter()
+                .map(|new| WireNewThread {
+                    title: new.title.clone(),
+                    task: new.task.clone(),
+                })
+                .collect(),
+        },
     }
 }
 
@@ -546,10 +560,15 @@ fn decision_from_wire(decision: WireApprovalDecision) -> ApprovalDecision {
     }
 }
 
-/// The thread a command's `events` created, if any, for its reply.
+/// The thread a command's `events` created, if any, for its reply. Threads an
+/// agent creates, once the user allows it, are not.
 pub(crate) fn created_thread(events: &[CommittedEvent]) -> Option<protocol::ThreadId> {
     events.iter().find_map(|committed| match committed.event {
-        Event::ThreadCreated { thread_id, .. } => Some(thread_id_to_wire(thread_id)),
+        Event::ThreadCreated {
+            thread_id,
+            created_by: None,
+            ..
+        } => Some(thread_id_to_wire(thread_id)),
         _ => None,
     })
 }
@@ -832,6 +851,9 @@ mod tests {
     #[test]
     fn a_thread_leaves_as_its_row() {
         let row = Thread {
+            created_by: None,
+            family: ThreadId::new(1),
+            unprompted: false,
             context: None,
             effort: None,
             model: None,
@@ -863,6 +885,7 @@ mod tests {
             ServerMessage::ThreadUpserted {
                 seq: 9,
                 thread: Box::new(WireThread {
+                    created_by: None,
                     context: None,
                     effort: None,
                     model: None,
@@ -889,6 +912,9 @@ mod tests {
     #[test]
     fn a_threads_status_leaves_on_its_row() {
         let waiting = Thread {
+            created_by: None,
+            family: ThreadId::new(1),
+            unprompted: false,
             context: None,
             effort: None,
             model: None,

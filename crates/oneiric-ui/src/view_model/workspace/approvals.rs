@@ -5,7 +5,7 @@
 //! Always allow when the agent offers it, and Allow; boards 12, 33 and
 //! 34). [`cards`] works them out; it keeps nothing.
 
-use oneiric_protocol::{WireAlwaysAllow, WireApproval, WireAsker};
+use oneiric_protocol::{WireAlwaysAllow, WireApproval, WireAsker, WireNewThread, WireRequestKind};
 
 use crate::view_model::asker::AskerLine;
 
@@ -21,6 +21,9 @@ pub struct ApprovalCard {
     /// What it acts on, on one line: a command or file, its first line
     /// and an ellipsis if it has more.
     pub subject: String,
+    /// The titles of the threads it asks to create, when it asks for that;
+    /// at most [`TITLES_SHOWN`], then how many more.
+    pub threads: Vec<String>,
     /// What the agent says the call does, unless it says nothing the
     /// subject does not.
     pub detail: Option<String>,
@@ -41,6 +44,25 @@ pub struct AlwaysButton {
     pub label: &'static str,
     pub rule: Option<String>,
     pub tooltip: String,
+}
+
+/// How many titles of threads to create a card lists.
+const TITLES_SHOWN: usize = 8;
+
+/// Under the threads a card asks about: what allowing them means.
+const NEW_THREADS_DETAIL: &str = "Each works on its own and uses your Claude plan";
+
+/// The titles a card lists for `threads`.
+fn titles(threads: &[WireNewThread]) -> Vec<String> {
+    let title = |thread: &WireNewThread| match thread.title.trim() {
+        "" => one_line(&thread.task),
+        title => title.to_owned(),
+    };
+    let mut titles: Vec<String> = threads.iter().take(TITLES_SHOWN).map(title).collect();
+    if threads.len() > TITLES_SHOWN {
+        titles.push(format!("and {} more", threads.len() - TITLES_SHOWN));
+    }
+    titles
 }
 
 /// What the button that allows always says.
@@ -89,20 +111,38 @@ pub(super) fn cards(
     approvals
         .iter()
         // Questions and plans have cards of their own, in the conversation.
-        .filter(|approval| approval.kind.is_tool())
+        .filter(|approval| {
+            matches!(
+                approval.kind,
+                WireRequestKind::Tool | WireRequestKind::Threads { .. }
+            )
+        })
         .map(|approval| {
-            let subject = one_line(&approval.subject);
+            let asked = match &approval.kind {
+                WireRequestKind::Threads { threads } => threads.as_slice(),
+                _ => &[],
+            };
+            let subject = match asked.len() {
+                0 => one_line(&approval.subject),
+                1 => "Create 1 thread".to_owned(),
+                n => format!("Create {n} threads"),
+            };
             let answering = answering(&approval.request_id);
             ApprovalCard {
                 keys: !answering && std::mem::take(&mut keys),
                 request_id: approval.request_id.clone(),
                 asker: approval.asked_by.as_ref().map(&asker),
                 tool: approval.tool.clone(),
-                detail: approval
-                    .description
-                    .as_ref()
-                    .map(|detail| detail.trim().to_owned())
-                    .filter(|detail| !detail.is_empty() && *detail != subject),
+                threads: titles(asked),
+                detail: if asked.is_empty() {
+                    approval
+                        .description
+                        .as_ref()
+                        .map(|detail| detail.trim().to_owned())
+                        .filter(|detail| !detail.is_empty() && *detail != subject)
+                } else {
+                    Some(NEW_THREADS_DETAIL.to_owned())
+                },
                 subject,
                 always: approval
                     .always
@@ -167,12 +207,46 @@ mod tests {
                 asker: None,
                 tool: "Bash".into(),
                 subject: "cargo test".into(),
+                threads: Vec::new(),
                 detail: Some("Run the tests".into()),
                 always: None,
                 answering: false,
                 keys: true,
             }]
         );
+    }
+
+    /// Asked to create many threads, the card lists them by title.
+    #[test]
+    fn a_card_lists_the_threads_it_asks_to_create() {
+        let asked = |count: usize| WireApproval {
+            tool: "create_threads".into(),
+            kind: WireRequestKind::Threads {
+                threads: (1..=count)
+                    .map(|n| WireNewThread {
+                        // The second has no title.
+                        title: if n == 2 {
+                            " ".into()
+                        } else {
+                            format!("Thread {n}")
+                        },
+                        task: format!("Do {n}\nin full"),
+                    })
+                    .collect(),
+            },
+            ..approval("t1", "Thread 1, Thread 2", None)
+        };
+        let card = cards(&[asked(5)], None, |_| false).remove(0);
+        assert_eq!(card.subject, "Create 5 threads");
+        assert_eq!(
+            card.threads,
+            ["Thread 1", "Do 2 …", "Thread 3", "Thread 4", "Thread 5"]
+        );
+        assert_eq!(card.detail.as_deref(), Some(NEW_THREADS_DETAIL));
+        assert!(card.keys && card.always.is_none());
+        let many = cards(&[asked(20)], None, |_| false).remove(0);
+        assert_eq!(many.threads.len(), 9);
+        assert_eq!(many.threads[8], "and 12 more");
     }
 
     /// A subagent's request says whose it is; the thread's own agent's

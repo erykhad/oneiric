@@ -2,9 +2,9 @@
 //! [`crate::decide`] accepts or rejects.
 
 use crate::{
-    ApprovalDecision, ApprovalRequest, GitAction, GitStep, IssueRef, PermissionMode, ProjectId,
-    SetupFailure, StartFrom, ThreadId, ThreadSetup, Timestamp, TranscriptItem, TurnOutcome,
-    TurnUsage, UserMessage,
+    ApprovalDecision, ApprovalRequest, GitAction, GitStep, IssueRef, NewThreads, PermissionMode,
+    ProjectId, SetupFailure, StartFrom, ThreadId, ThreadSetup, Timestamp, TranscriptItem,
+    TurnOutcome, TurnUsage, UserMessage,
 };
 
 /// A request to change state. Commands may be rejected.
@@ -32,6 +32,17 @@ pub enum Command {
         model: Option<String>,
         issue: Option<IssueRef>,
         setup: ThreadSetup,
+    },
+    /// The agent of thread `thread_id` asks, in its turn `turn` and tool
+    /// call `tool_call`, for new threads (ADR 0026): they are created and
+    /// start at once, or, when they are many, the user is asked first, as
+    /// request `request_id`.
+    CreateThreads {
+        thread_id: ThreadId,
+        turn: u64,
+        request_id: String,
+        tool_call: Option<String>,
+        asked: NewThreads,
     },
     /// Start a thread in project `project_id` that runs in a git worktree
     /// of its own (ADR 0014), starting from `start` (ADR 0022). Messages

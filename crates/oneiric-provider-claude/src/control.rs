@@ -8,9 +8,14 @@ use serde_json::{Value, json};
 
 use crate::lenient;
 
-/// The `initialize` request: no hooks yet (turns add them).
-pub(crate) fn initialize_request() -> Value {
-    json!({"subtype": "initialize", "hooks": null})
+/// The `initialize` request: no hooks, and the MCP servers the host
+/// serves over the pipe, named in `servers`.
+pub(crate) fn initialize_request(servers: &[&str]) -> Value {
+    let mut request = json!({"subtype": "initialize", "hooks": null});
+    if !servers.is_empty() {
+        request["sdkMcpServers"] = json!(servers);
+    }
+    request
 }
 
 /// The `get_usage` request, without the scan of local transcripts that
@@ -351,7 +356,7 @@ pub(crate) mod tests {
     #[test]
     fn requests_are_what_the_sdk_sends() {
         assert_eq!(
-            initialize_request(),
+            initialize_request(&[]),
             json!({"subtype": "initialize", "hooks": null})
         );
         assert_eq!(

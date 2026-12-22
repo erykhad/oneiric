@@ -31,13 +31,17 @@ const INSET: Pixels = px(12.);
 const BUTTONS_INSET: Pixels = px(6.);
 /// Over the line that says which subagent asks.
 const ASKER_TOP: Pixels = px(8.);
+/// A title of a thread it asks to create, and under the last one.
+const TITLE_HEIGHT: Pixels = px(24.);
+const TITLES_BOTTOM: Pixels = px(8.);
 
 /// One tool call waiting for the user: the tool and what it acts on, in
 /// monospace, with "Needs approval" in the warning tone; under a rule,
 /// what the agent says it does and the Deny button, the button that
 /// allows it always when the agent offers that (its rule named, its
 /// tooltip saying what it does), and Allow. A subagent's says so over what
-/// it asks, which opens the subagent. While an answer is on its way, the
+/// it asks, which opens the subagent. One that asks to create threads says
+/// how many and lists their titles. While an answer is on its way, the
 /// buttons wait.
 #[derive(IntoElement)]
 pub struct Approval {
@@ -143,25 +147,53 @@ impl RenderOnce for Approval {
             self.on_allow,
         )
         .when(card.keys, |button| button.keys(ALLOW_KEY));
+        let creates = !card.threads.is_empty();
+        let titles = creates.then(|| {
+            div()
+                .px(INSET)
+                .pb(TITLES_BOTTOM)
+                .flex()
+                .flex_col()
+                .children(card.threads.iter().map(|title| {
+                    div().h(TITLE_HEIGHT).flex().items_center().child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .typography(TextSize::Ui, cx)
+                            .text_color(colors.color(Color::Secondary))
+                            .child(title.clone()),
+                    )
+                }))
+        });
         let ask = div()
             .h(ASK_HEIGHT)
             .px(INSET)
             .flex()
             .items_center()
             .gap_2()
-            .child(
-                div()
-                    .flex_none()
-                    .typography(TextSize::Meta, cx)
-                    .text_color(colors.color(Color::Muted))
-                    .child(card.tool.clone()),
-            )
+            // "Create 6 threads" needs no tool's name, nor code type.
+            .when(!creates, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .typography(TextSize::Meta, cx)
+                        .text_color(colors.color(Color::Muted))
+                        .child(card.tool.clone()),
+                )
+            })
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .typography(TextSize::Code, cx)
+                    .typography(
+                        if creates {
+                            TextSize::Ui
+                        } else {
+                            TextSize::Code
+                        },
+                        cx,
+                    )
                     .text_color(colors.text_strong)
                     .child(card.subject.clone()),
             )
@@ -192,6 +224,7 @@ impl RenderOnce for Approval {
             .children(always)
             .child(allow);
         let label = match &card.asker {
+            None if creates => format!("Claude wants to: {}", card.subject),
             Some(asker) => format!(
                 "{} wants to run {}. {}",
                 card.tool,
@@ -220,6 +253,7 @@ impl RenderOnce for Approval {
             .border_color(colors.border_variant)
             .children(asker)
             .child(ask)
+            .children(titles)
             .child(div().h(px(1.)).bg(colors.border_variant))
             .child(answer)
             .tagged(Tag::new(
@@ -238,6 +272,7 @@ pub fn preview(_window: &mut Window, cx: &mut App) -> AnyElement {
             asker: None,
             tool: tool.into(),
             subject: subject.into(),
+            threads: Vec::new(),
             detail: detail.map(Into::into),
             always: None,
             answering,

@@ -66,6 +66,10 @@ first; the scenarios are in
 | `stop-background-command` | `stop_task` on a background command after its turn ended: it is `stopped` like a subagent, but no turn follows. |
 | `workflow` | `--settings {"enableWorkflows":true}` (a Pro plan has workflows off): a dynamic workflow of two agents. The Workflow call asks first. The run is one background task, `task_type` `local_workflow` with `workflow_name`; its agents have no task events or messages of their own, only entries in `task_progress`'s `workflow_progress` (not in `sdk.d.ts`). One of them asks to Write: that `agent_id` is its entry's `agentId`, not a `task_id`. |
 | `host-tool` | One MCP tool the recorder serves itself: `sdkMcpServers` in `initialize`, then the handshake, `tools/list` and `tools/call` as `mcp_message` requests from `claude`, the first of them before it answers `initialize`. In the `default` mode the call raises a `can_use_tool` (with `mcp_server` `{name, source: "sdk"}`) before `tools/call`. |
+| `create-threads` | oneiric's own server and its tool, as the adapter serves them (`host_tools.json`), allowed with `--allowedTools`: asked in words for two threads, `claude` looks the tool up (ToolSearch) and calls it once with both, with no `can_use_tool`. `params._meta["claudecode/toolUseId"]` is the call's id. |
+| `create-threads-held` | The same, the call answered after 150 s, as when the user is asked: `claude` waits, sending `tool_progress` every 30 s. |
+| `create-threads-plan-mode` | The same in plan mode: `claude` first writes a plan and asks to leave plan mode, and calls the tool once that is allowed. |
+| `create-threads-subagent` | A foreground subagent calls it: the request has nothing that says so but the call's id. |
 
 ### Plan usage and usage limits
 
@@ -85,7 +89,7 @@ its file is still written, ending with a note.
 
 `2.1.352/` was recorded on Windows 11 with Claude Code 2.1.352 on a
 Claude Pro login, on 2026-12-18 and, from `subagent-approval` to
-`host-tool` above, on 2026-12-22. The model's text and some choices differ
+`create-threads-subagent` above, on 2026-12-22. The model's text and some choices differ
 from run to run (the Agent tool ran its subagent in the background in two of
 three unprompted runs, hence `subagent` asks for the foreground and
 `subagent-background` for the background).

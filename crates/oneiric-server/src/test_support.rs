@@ -373,7 +373,10 @@ impl TestDaemon {
         daemon.claude_config = Some(config.clone());
         daemon.drafter = Arc::new(claude.clone());
         daemon.commands = Arc::new(claude.clone());
-        daemon.executor = Some(crate::ClaudeExecutor::with_config(claude, config));
+        daemon.executor = Some(
+            crate::ClaudeExecutor::with_config(claude, config)
+                .reading_settings(&crate::DaemonSettings::of(&daemon.settings)),
+        );
         // Started again on the same log with the executor in place.
         daemon.restart().await;
         daemon

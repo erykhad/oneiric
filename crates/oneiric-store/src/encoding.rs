@@ -14,9 +14,9 @@
 //! restores the snapshot instead of migrating down).
 
 use oneiric_core::{
-    AlwaysAllow, ApprovalRequest, Asker, ContextUse, Effect, Event, IssueRef, PermissionMode,
-    ProjectId, ProjectRoot, SetupFailure, ThreadId, Timestamp, TurnOutcome, TurnPoint, TurnUsage,
-    UserMessage, WorkingFolder, WorktreeStart,
+    AlwaysAllow, ApprovalRequest, Asker, ContextUse, CreatedBy, Effect, Event, IssueRef,
+    PermissionMode, ProjectId, ProjectRoot, SetupFailure, ThreadId, Timestamp, TurnOutcome,
+    TurnPoint, TurnUsage, UserMessage, WorkingFolder, WorktreeStart,
 };
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +34,32 @@ use git::{StoredGitAction, StoredGitStep};
 use message::{StoredAttachment, attachments_of, stored_attachments};
 use start::{StoredStart, start_of, stored_start};
 use transcript::StoredItem;
+
+/// The agent that created a thread, in `thread_created` (schema 21).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredCreator {
+    thread_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_call: Option<String>,
+}
+
+impl From<&CreatedBy> for StoredCreator {
+    fn from(by: &CreatedBy) -> Self {
+        Self {
+            thread_id: by.thread_id.get(),
+            tool_call: by.tool_call.clone(),
+        }
+    }
+}
+
+impl From<StoredCreator> for CreatedBy {
+    fn from(by: StoredCreator) -> Self {
+        Self {
+            thread_id: ThreadId::new(by.thread_id),
+            tool_call: by.tool_call,
+        }
+    }
+}
 
 /// An event as stored in the `payload` column.
 #[derive(Debug, Serialize, Deserialize)]
@@ -59,6 +85,10 @@ enum Stored {
         title: String,
         /// Milliseconds since the Unix epoch.
         created_at: u64,
+        /// The agent that created it (schema 21); absent for one the user
+        /// started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created_by: Option<StoredCreator>,
     },
     ThreadRenamed {
         thread_id: u64,
@@ -442,11 +472,13 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             project_id,
             title,
             created_at,
+            created_by,
         } => Stored::ThreadCreated {
             thread_id: thread_id.get(),
             project_id: project_id.map(ProjectId::get),
             title: title.clone(),
             created_at: created_at.as_millis(),
+            created_by: created_by.as_ref().map(StoredCreator::from),
         },
         Event::ThreadRenamed { thread_id, title } => Stored::ThreadRenamed {
             thread_id: thread_id.get(),
@@ -761,11 +793,13 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             project_id,
             title,
             created_at,
+            created_by,
         } => Event::ThreadCreated {
             thread_id: ThreadId::new(thread_id),
             project_id: project_id.map(ProjectId::new),
             title,
             created_at: Timestamp::from_millis(created_at),
+            created_by: created_by.map(CreatedBy::from),
         },
         Stored::ThreadRenamed { thread_id, title } => Event::ThreadRenamed {
             thread_id: ThreadId::new(thread_id),
@@ -1571,9 +1605,9 @@ mod tests {
     use super::*;
     use oneiric_core::{
         AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, Attachment, DiffHunk, FileChange,
-        GitAction, GitStep, ItemKind, PermissionMode, Question, QuestionOption, RequestKind,
-        StartFrom, TaskEnded, TaskKind, TaskStarted, TaskStatus, TestRun, ToolCall, ToolKind,
-        ToolResult, ToolStatus, TranscriptItem,
+        GitAction, GitStep, ItemKind, NewThread, NewThreads, PermissionMode, Question,
+        QuestionOption, RequestKind, StartFrom, TaskEnded, TaskKind, TaskStarted, TaskStatus,
+        TestRun, ToolCall, ToolKind, ToolResult, ToolStatus, TranscriptItem,
     };
 
     /// One of each kind of attachment.
@@ -1622,6 +1656,7 @@ mod tests {
                     project_id: None,
                     title: "Fix login".into(),
                     created_at: Timestamp::from_millis(1_000),
+                    created_by: None,
                 },
                 r#"{"type":"thread_created","thread_id":1,"title":"Fix login","created_at":1000}"#,
             ),
@@ -1631,8 +1666,56 @@ mod tests {
                     project_id: Some(ProjectId::new(2)),
                     title: "Fix login".into(),
                     created_at: Timestamp::from_millis(1_000),
+                    created_by: None,
                 },
                 r#"{"type":"thread_created","thread_id":4,"project_id":2,"title":"Fix login","created_at":1000}"#,
+            ),
+            (
+                Event::ThreadCreated {
+                    thread_id: ThreadId::new(5),
+                    project_id: Some(ProjectId::new(2)),
+                    title: "Add tests".into(),
+                    created_at: Timestamp::from_millis(1_000),
+                    created_by: Some(CreatedBy {
+                        thread_id: ThreadId::new(4),
+                        tool_call: Some("toolu_1".into()),
+                    }),
+                },
+                r#"{"type":"thread_created","thread_id":5,"project_id":2,"title":"Add tests","created_at":1000,"created_by":{"thread_id":4,"tool_call":"toolu_1"}}"#,
+            ),
+            (
+                Event::ApprovalRequested {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request: ApprovalRequest {
+                        asked_by: None,
+                        request_id: "t-1".into(),
+                        tool: "create_threads".into(),
+                        subject: "a, b".into(),
+                        description: None,
+                        tool_call: Some("toolu_1".into()),
+                        kind: RequestKind::Threads(NewThreads {
+                            threads: vec![
+                                NewThread {
+                                    title: "a".into(),
+                                    task: "Do a".into(),
+                                    worktree: None,
+                                    model: None,
+                                },
+                                NewThread {
+                                    title: "b".into(),
+                                    task: "Do b".into(),
+                                    worktree: Some(true),
+                                    model: Some("haiku".into()),
+                                },
+                            ],
+                            setup_script: Some("pnpm i".into()),
+                        }),
+                        always: None,
+                    },
+                    requested_at: Timestamp::from_millis(2_500),
+                },
+                r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"t-1","tool":"create_threads","subject":"a, b","tool_call":"toolu_1","kind":{"type":"threads","threads":[{"title":"a","task":"Do a"},{"title":"b","task":"Do b","worktree":true,"model":"haiku"}],"setup_script":"pnpm i"},"requested_at":2500}"#,
             ),
             (
                 Event::ThreadRenamed {
@@ -2825,7 +2908,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 103);
+        assert_eq!(pinned().len(), 105);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as

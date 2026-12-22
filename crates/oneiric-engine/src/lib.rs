@@ -382,6 +382,7 @@ mod tests {
                 project_id: None,
                 title: "b".into(),
                 created_at: Timestamp::from_millis(42),
+                created_by: None,
             }
         );
         assert_eq!(engine.latest_seq().await.unwrap(), 2);
