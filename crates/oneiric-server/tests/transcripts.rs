@@ -639,12 +639,25 @@ async fn a_running_subagent_is_followed_as_it_goes() {
     let mut entries = Vec::new();
     let mut ended = None;
     let mut seen_running_activity = false;
+    // The task's end and the subagent's entries reach the connection by
+    // two listeners, so the end can come before its last entries (or
+    // before the transcript answers the watch): read on until both the
+    // end and the subagent's last reply have come.
+    let last = WireEntry::Text { text: "2".into() };
+    let done = |entries: &Vec<WireEntry>, ended: &Option<WireTask>| {
+        ended.is_some() && entries.last() == Some(&last)
+    };
     let wait = async {
         loop {
             match client.next_message().await.unwrap() {
                 Incoming::Message(ServerMessage::SubagentTranscript {
                     entries: so_far, ..
-                }) => entries = so_far,
+                }) => {
+                    entries = so_far;
+                    if done(&entries, &ended) {
+                        return;
+                    }
+                }
                 Incoming::Message(ServerMessage::SubagentChanged { entry, .. }) => {
                     let index = entry.index as usize;
                     if index < entries.len() {
@@ -653,12 +666,17 @@ async fn a_running_subagent_is_followed_as_it_goes() {
                         assert_eq!(index, entries.len());
                         entries.push(entry.entry);
                     }
+                    if done(&entries, &ended) {
+                        return;
+                    }
                 }
                 Incoming::Message(ServerMessage::TaskChanged { task, .. }) => {
                     seen_running_activity |= task.status.is_none() && task.activity.is_some();
                     if task.status.is_some() {
-                        ended = Some(task);
-                        return;
+                        ended = Some(*task);
+                        if done(&entries, &ended) {
+                            return;
+                        }
                     }
                 }
                 _ => {}
@@ -667,7 +685,7 @@ async fn a_running_subagent_is_followed_as_it_goes() {
     };
     tokio::time::timeout(Duration::from_secs(10), wait)
         .await
-        .unwrap_or_else(|_| panic!("the subagent never ended"));
+        .unwrap_or_else(|_| panic!("the subagent never ended, or its last reply never came"));
     let ended = ended.unwrap();
     assert_eq!(ended.status, Some(WireTaskStatus::Completed));
     assert_eq!(ended.tool_uses, 2);
