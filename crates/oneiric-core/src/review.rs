@@ -1,7 +1,10 @@
 //! Child threads: a thread may be started for another, its [`Parent`],
 //! which it names from its creation. Today only a review is one: it reads
-//! its parent's changes and reports what it found once. How a review
-//! stands ([`ReviewState`]) is worked out from its own thread.
+//! its parent's changes, in the parent's folder, and reports what it found
+//! once. The commit that ends its turn puts its findings on the parent, as
+//! the parent's next turn or in its queue, and nothing else: findings
+//! never start a review. How a review stands ([`ReviewState`]) is worked
+//! out from its own thread.
 
 use crate::decide::{
     busy, existing_thread, git_folder, hidden, message_queued, model_of, start_turn,
@@ -1160,6 +1163,15 @@ mod tests {
         assert_eq!(cut_off.reported(), []);
     }
 
+    /// A review the user was stopping that completed all the same has its
+    /// findings, and they are not lost.
+    #[test]
+    fn a_review_that_completes_before_the_stop_takes_reports() {
+        let mut log = reviewed().then(&Command::StopTurn { thread_id: FIRST });
+        log.finds(FIRST, FINDINGS);
+        assert_eq!(log.asked(), Some(FINDINGS));
+    }
+
     /// The end of any thread's turn that is no review's reports nothing.
     #[test]
     fn only_a_review_reports() {
@@ -1214,6 +1226,25 @@ mod tests {
         log.end(PARENT, TurnOutcome::Completed);
         log.run(&send(PARENT, "more"));
         assert_eq!(log.asked(), Some("more"));
+
+        // The same while the issue is still being read and both wait.
+        let mut reading = reviewed();
+        reading.record(&[Event::IssueRequested {
+            thread_id: PARENT,
+            issue: crate::IssueRef {
+                number: 1,
+                title: "t".into(),
+            },
+        }]);
+        reading.finds(FIRST, FINDINGS);
+        reading.run(&send(PARENT, "fix it"));
+        reading.run(&Command::SeedFirstMessage {
+            thread_id: PARENT,
+            text: "Issue #1".into(),
+        });
+        assert_eq!(reading.asked(), Some(FINDINGS));
+        reading.end(PARENT, TurnOutcome::Completed);
+        assert_eq!(reading.asked(), Some("Issue #1\n\nfix it"));
     }
 
     /// Findings are the review's words: they can be sent now or removed,

@@ -23,7 +23,10 @@
 //! [`PendingApproval`] until the user answers it ([`ApprovalDecision`]),
 //! and an [`Effect::AnswerApproval`] takes the answer to the provider. A
 //! message sent while a turn runs waits in the thread's queue
-//! ([`QueuedMessage`]) and is sent when the turn completes. What a turn
+//! ([`QueuedMessage`]) and is sent when the turn completes. A review of a
+//! thread's changes is a thread of its own that names its [`Parent`]; what
+//! it finds goes to the parent as a message that says whose it is
+//! ([`MessageOrigin`]). What a turn
 //! shows (its replies, thoughts and tool calls) is recorded piece by
 //! piece ([`TranscriptItem`]) and folded per turn into what a client
 //! shows ([`TurnTranscript`]); the subagents, background commands and
