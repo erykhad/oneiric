@@ -72,6 +72,7 @@ use crate::view_model::auto_resume::{
 mod setup;
 mod subagents;
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use gpui::{
     Action, Anchor, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
@@ -532,6 +533,8 @@ pub struct WorkspaceView {
     /// waiting for typing to pause.
     suggestions_scroll: UniformListScrollHandle,
     _mention_timer: Task<()>,
+    /// When Enter or Esc last came to a composer, to tell one held down.
+    last_answer_key: Option<Instant>,
     /// The Changes tab's commit box (board 0).
     commit_box: git::CommitBox,
     /// The Changes tab's mode menu, while it is open.
@@ -650,6 +653,7 @@ impl WorkspaceView {
             message_drafts: HashMap::new(),
             suggestions_scroll: UniformListScrollHandle::new(),
             _mention_timer: Task::ready(()),
+            last_answer_key: None,
             commit_box: git::CommitBox::new(window, cx),
             mode_menu: None,
             message_placeholder: MESSAGE_PLACEHOLDER,
@@ -672,10 +676,15 @@ impl WorkspaceView {
                 let view = cx.entity().downgrade();
                 let mut following = true;
                 list.set_scroll_handler(move |event, _window, cx| {
-                    if event.is_following_tail != following {
-                        following = event.is_following_tail;
-                        let _ = view.update(cx, |_, cx| cx.notify());
-                    }
+                    let turned = event.is_following_tail != following;
+                    following = event.is_following_tail;
+                    // Nor does a waiting card scroll out of sight: it then
+                    // shows over the composer.
+                    let _ = view.update(cx, |this, cx| {
+                        if turned || this.model.approval_by_key().is_some() {
+                            cx.notify();
+                        }
+                    });
                 });
                 list
             },
@@ -1860,14 +1869,21 @@ impl WorkspaceView {
     }
 
     /// The selected thread's approval cards that the conversation does not
-    /// show where they were asked (its turns have not come, say), oldest
-    /// first.
+    /// show where they were asked (its turns have not come, or it is
+    /// scrolled away from them), oldest first.
     fn render_approvals(&self, cx: &mut Context<Self>) -> Vec<Approval> {
+        let list = &self.conversation;
+        // Rows not laid out yet are at the end, which it follows.
+        let in_view = |index: usize| match list.item_is_above_viewport(index) {
+            Some(above) => !above && list.item_is_below_viewport(index) != Some(true),
+            None => list.is_following_tail(),
+        };
         let shown: HashSet<&str> = self
             .conversation_rows
             .iter()
-            .filter_map(|row| match row {
-                TranscriptRow::Approval(card) => Some(card.request_id.as_str()),
+            .enumerate()
+            .filter_map(|(index, row)| match row {
+                TranscriptRow::Approval(card) if in_view(index) => Some(card.request_id.as_str()),
                 _ => None,
             })
             .collect();
@@ -2824,7 +2840,10 @@ impl Render for WorkspaceView {
             .key_context(KEY_CONTEXT)
             // The waiting card's keys, while no field or button has focus.
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if !this.focus.is_focused(window) || event.keystroke.modifiers.modified() {
+                if !this.focus.is_focused(window)
+                    || event.is_held
+                    || event.keystroke.modifiers.modified()
+                {
                     return;
                 }
                 let decision = match event.keystroke.key.as_str() {

@@ -649,7 +649,8 @@ shows Zed's empty panel ("Send a message to start Claude in acme-web").
 Under the last turn, `TurnActions`: Review changes (the Changes tab on that
 turn), Commit (as the commit box's button), Open pull request (a message
 that asks the agent for one, while the repository has a remote and the
-thread no pull request), Copy and Undo this turn (`undo_turn`). An answered
+thread no pull request), Copy and Undo this turn (`undo_turn`, after a
+question, with the files it puts back listed in the Changes tab). An answered
 approval shows in its tool call's row, which says "Always allowed" after its target when
 the user chose that (board 35). A wait for a usage limit's notice ends with
 "Auto-resume ▾" (`TriggerFace::Picker`), whose menu, "After a usage
@@ -739,13 +740,14 @@ approval", then what the agent says it does, Deny, the button that allows
 it always when the agent offers that ("Always allow `pnpm add`", with
 Claude's rule in code type, or "Allow all edits"; its tooltip says what
 it does and where Claude keeps the rule), and Allow) stands in the
-conversation where the call was made, or over the composer while its turn
-has not come;
+conversation where the call was made, or over the composer while that row
+is not in view;
 `WorkspaceModel::approvals` words them from the row's `approvals` and
 `submit_approval` sends `resolve_approval`. A card's buttons wait while
 its answer is on its way, and the card goes when the row no longer lists
 it; a refusal shows in the notice. The oldest card shows its keys: while
-nothing is typed or attached, Enter allows it and Esc denies it.
+nothing is typed or attached, Enter allows it and Esc denies it (not a key
+held down from sending).
 Questions and plans have cards in the conversation instead (canvas
 boards 25–31, `view_model::cards`, drawn by `views::cards`). A question
 shows one at a time: its header as a chip, where it is among the others

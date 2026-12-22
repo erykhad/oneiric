@@ -116,6 +116,9 @@ pub mod selector {
     pub const GIT_GUARD_NEW_BRANCH: &str = "git-guard-new-branch";
     pub const GIT_GUARD_CANCEL: &str = "git-guard-cancel";
     pub const GIT_GUARD_COMMIT: &str = "git-guard-commit";
+    /// "Undo this turn?"'s buttons.
+    pub const UNDO_CANCEL: &str = "undo-cancel";
+    pub const UNDO_CONFIRM: &str = "undo-confirm";
     /// The commit editor's field, its expand button and the button that
     /// asks for a drafted message.
     pub const COMMIT_MESSAGE_INPUT: &str = "commit-message-input";

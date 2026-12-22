@@ -568,6 +568,45 @@ async fn always_allowing_an_edit_keeps_the_thread_accepting_edits_after_a_restar
     assert_eq!(launches[1].permission_mode, PermissionMode::AcceptEdits);
 }
 
+/// Always allowing an edit has Claude accept edits by itself, so going back
+/// to Supervised is told to it, though that is the mode it started in.
+#[tokio::test]
+async fn supervised_after_always_allowing_edits_reaches_claude() {
+    let claude = FakeClaude::playing([Recorded::new(VERSION, "tool-allowed", 0)]);
+    let daemon = TestDaemon::start_on_disk_with_claude(claude.clone()).await;
+    let mut client = connect(&daemon).await;
+    let id = create_thread(&mut client).await;
+    send(&mut client, message(id, "Write hi to hello.txt")).await;
+    until_asked(&mut client, id).await;
+    let always = resolve(id, WRITE_REQUEST, WireApprovalDecision::AllowAlways);
+    assert_eq!(send(&mut client, always).await, Reply::Accepted);
+    until_status(&mut client, id, WireThreadStatus::Idle).await;
+    let told = |claude: &FakeClaude| {
+        claude
+            .written()
+            .iter()
+            .filter(|line| {
+                line["request"]["subtype"] == "set_permission_mode"
+                    && line["request"]["mode"] == "default"
+            })
+            .count()
+    };
+    let before = told(&claude);
+    let supervised = WireCommand::SetPermissionMode {
+        thread_id: id,
+        mode: WirePermissionMode::Default,
+    };
+    assert_eq!(send(&mut client, supervised).await, Reply::Accepted);
+    let wait = async {
+        while told(&claude) == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("claude was not told to ask again");
+}
+
 #[tokio::test]
 async fn stopping_a_turn_interrupts_claude_and_the_thread_goes_back_to_idle() {
     // interrupt.jsonl's turn runs `sleep 60` until the host interrupts it.

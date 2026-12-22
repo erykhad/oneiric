@@ -85,6 +85,9 @@ const LIST_GAP: Pixels = px(6.);
 /// How long typing must pause before the daemon is asked: a search costs
 /// the user a `gh` call.
 const SEARCH_PAUSE: Duration = Duration::from_millis(200);
+/// The longest a key held down waits before it repeats (Windows' slowest
+/// setting).
+const KEY_REPEAT: Duration = Duration::from_secs(1);
 
 /// Which of the two composers: the draft's, whose text is a new thread's
 /// first message, or the selected thread's, whose text is a message to it.
@@ -313,13 +316,37 @@ impl WorkspaceView {
 
     /// Enter in the field: it chooses from the open list, or allows the
     /// tool call that waits while nothing is typed; `true` if it did
-    /// either.
+    /// either, or must do nothing.
     fn enter_in_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.model.command_typed_out() && self.choose_suggestion(None, window, cx) {
+            self.key_repeats(cx);
+            return true;
+        }
+        if self.model.mentions_pending() {
             return true;
         }
         self.model.composer_mut().close_list();
-        self.answer_by_key(WireApprovalDecision::Allow, cx)
+        // Held down after sending, it must not go on to answer what comes
+        // up: a tool call, a plan, the queue.
+        let repeats = self.key_repeats(cx);
+        if self.nothing_written(cx) && repeats {
+            return true;
+        }
+        self.answer_shown(WireApprovalDecision::Allow, cx)
+    }
+
+    /// Whether this Enter or Esc comes so soon after the last that the key
+    /// may be held down. Called for each, so a held one never ends.
+    fn key_repeats(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = cx.background_executor().now();
+        self.last_answer_key
+            .replace(now)
+            .is_some_and(|last| now.saturating_duration_since(last) < KEY_REPEAT)
+    }
+
+    /// Whether the shown composer has no words and nothing attached.
+    fn nothing_written(&self, cx: &App) -> bool {
+        self.shown_text(cx).is_empty() && !self.model.has_attachments()
     }
 
     /// Answer the oldest tool call that waits, as its card's keys do:
@@ -329,8 +356,11 @@ impl WorkspaceView {
         decision: WireApprovalDecision,
         cx: &mut Context<Self>,
     ) -> bool {
-        let text = self.shown_text(cx);
-        if !text.is_empty() || self.model.composer_can_send(&text) {
+        !self.key_repeats(cx) && self.answer_shown(decision, cx)
+    }
+
+    fn answer_shown(&mut self, decision: WireApprovalDecision, cx: &mut Context<Self>) -> bool {
+        if !self.nothing_written(cx) {
             return false;
         }
         let Some(request_id) = self.model.approval_by_key() else {

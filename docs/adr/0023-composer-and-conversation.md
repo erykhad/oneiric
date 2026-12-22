@@ -45,6 +45,8 @@ tried against the real program before this was written.
   `claude` takes `bypassPermissions` only if it was started for it, so
   the next turn in that mode restarts one that was not, in the same
   session. The picker says that mode is dangerous and the button turns red.
+  A `claude` that does not take a mode while a turn runs is stopped and the
+  turn fails: it never goes on in a mode the user has left.
 - **Effort is the thread's own, as its model is** (`set_thread_effort`),
   one of the levels the model lists; `--effort` at the start and
   `effortLevel` after.
@@ -52,20 +54,31 @@ tried against the real program before this was written.
   asked and never logged: `find_files` (what git keeps in the folder, or
   all but hidden files where there is no repository), `list_slash_commands`
   (what `claude` lists there, asked again after five minutes) and
-  `save_image` (a pasted image, written in the daemon's state folder, since
-  a client may one day run on another machine).
+  `save_image` (a pasted image of at most 10 MB, written in the daemon's
+  state folder, since a client may one day run on another machine; the
+  desktop makes a PNG of a bitmap first, as Windows' clipboard may hold
+  one).
 - **Undoing a turn is a git action** (`undo_turn`), from the snapshots of
-  ADR 0018: the files the turn changed go back to its start, unless one of
-  them was changed again since, when nothing is touched and it says so. The
-  index, branches and history stay as they are, and the conversation keeps
-  the turn, with a row saying it was undone.
+  ADR 0018: the files that changed while the turn ran go back to how they
+  were at its start. The snapshots cannot say who changed a file, so the
+  desktop asks first, with the files listed in the Changes tab. Nothing is
+  touched, and it says why, if one of them was changed again since, if the
+  turn changed a `.gitignore` or git ignores a file it seems to have added
+  (a snapshot leaves out what git ignores, so that file may be the user's),
+  or if one is a repository of its own; and it waits while another thread
+  works in the same folder. An undo cut short (a file locked by another
+  program) can be run again. The index, branches and history stay as they
+  are, and the conversation keeps the turn, with a row saying it was
+  undone.
 - **"Open pull request" is a message.** It asks the agent, which words the
   pull request from what it did and asks before it pushes. oneiric opening
   one itself is for later (ADR 0020).
 - **Approvals are where the call is.** The card is a row of the
-  conversation; while nothing is typed Enter allows and Esc denies the
-  oldest one. With words typed, both keys keep their own meaning. A card
-  whose turn is not loaded still shows over the composer.
+  conversation; while nothing is typed or attached Enter allows and Esc
+  denies the oldest one, unless the key is held down from sending. With
+  words typed, both keys keep their own meaning. A card that is not in
+  view (its turn has not come, or the user scrolled away) shows over the
+  composer, so the keys never answer one unseen.
 - **The daemon says what a call found** (`detail`: "64 lines", "4 matches in
   3 files", "exit code 1"), how a test run went (`tests`), when a call
   started, an edit's hunks with their line numbers, which model answered

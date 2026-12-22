@@ -217,9 +217,7 @@ impl ChangeCard {
 
 /// A path's file name, and the folder it is in.
 fn named(path: &str) -> (String, String) {
-    let name = composer::name_of(path);
-    let folder = path[..path.len().saturating_sub(name.len())].trim_end_matches('/');
-    (name, folder.to_owned())
+    (composer::name_of(path), composer::folder_of(path))
 }
 
 /// What a completed turn's edits changed, file by file, and the last tests

@@ -30,7 +30,7 @@ const MAX_WALKED: usize = 20_000;
 /// again: asking starts a `claude`.
 const COMMANDS_FRESH: Duration = Duration::from_secs(5 * 60);
 /// The most bytes of a pasted image kept.
-const MAX_IMAGE: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_IMAGE: usize = 10 * 1024 * 1024;
 
 /// Why a query has no answer, as the reply says it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,12 +144,14 @@ fn walked(folder: &Path) -> Vec<String> {
 fn matching(files: &[String], query: &str) -> Vec<WireFoundFile> {
     let query = query.trim().replace('\\', "/").to_lowercase();
     let words: Vec<&str> = query.split_whitespace().collect();
+    // A repository inside this one is listed as a folder, `name/`.
     let folders: BTreeSet<&str> = files
         .iter()
         .flat_map(|path| path.match_indices('/').map(|(at, _)| &path[..at]))
         .collect();
     let all = files
         .iter()
+        .filter(|path| !path.ends_with('/'))
         .map(|path| (path.as_str(), false))
         .chain(folders.into_iter().map(|path| (path, true)));
     let mut found: Vec<(u8, usize, &str, bool)> = all
@@ -319,6 +321,19 @@ mod tests {
             .into_iter()
             .map(|file| file.path)
             .collect()
+    }
+
+    #[test]
+    fn a_repository_inside_is_a_folder() {
+        let files = ["źródła/".to_owned(), "a.rs".to_owned()];
+        let found: Vec<_> = matching(&files, "")
+            .into_iter()
+            .map(|file| (file.path, file.folder))
+            .collect();
+        assert_eq!(
+            found,
+            [("a.rs".to_owned(), false), ("źródła".to_owned(), true)]
+        );
     }
 
     #[test]

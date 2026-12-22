@@ -23,6 +23,7 @@ use oneiric_ui::views::settings::{
 use oneiric_ui::views::{self, WorkspaceEvent, WorkspaceView};
 
 use crate::connection::{CommandSender, Connection, Update};
+use crate::pasted;
 use crate::preferences::{Preferences, SaveError};
 
 /// The keystroke that opens the settings, as platforms have it.
@@ -487,8 +488,22 @@ impl AppView {
                 media_type,
                 bytes,
             } => {
-                self.commands
-                    .save_image(*id, media_type.clone(), bytes.clone());
+                let (id, media_type, bytes) = (*id, media_type.clone(), bytes.clone());
+                let commands = self.commands.clone();
+                let workspace = workspace.downgrade();
+                cx.spawn(async move |_, cx| {
+                    let ready = cx
+                        .background_spawn(async move { pasted::ready(media_type, bytes) })
+                        .await;
+                    match ready {
+                        Ok((media_type, bytes)) => commands.save_image(id, media_type, bytes),
+                        Err(problem) => {
+                            let _ = workspace
+                                .update(cx, |view, cx| view.image_saved(id, Err(problem), cx));
+                        }
+                    }
+                })
+                .detach();
             }
             WorkspaceEvent::Reconnect => self.commands.reconnect(),
             WorkspaceEvent::ReadTranscript { thread_id, before } => {

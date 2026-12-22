@@ -260,6 +260,11 @@ async fn until_closing(shutdown: &mut watch::Receiver<bool>) {
     }
 }
 
+/// The largest message a client may send: room for the largest image kept,
+/// in base64, so one too large is refused in words rather than by closing
+/// the connection.
+const MAX_MESSAGE: usize = 2 * composer::MAX_IMAGE;
+
 async fn upgrade(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
@@ -269,11 +274,13 @@ async fn upgrade(
         tracing::warn!(reason, "refused websocket upgrade");
         return (StatusCode::FORBIDDEN, reason).into_response();
     }
-    ws.on_upgrade(move |socket| async move {
-        if let Err(err) = Connection::new(socket, shared).run().await {
-            tracing::debug!(%err, "connection closed with error");
-        }
-    })
+    ws.max_message_size(MAX_MESSAGE)
+        .max_frame_size(MAX_MESSAGE)
+        .on_upgrade(move |socket| async move {
+            if let Err(err) = Connection::new(socket, shared).run().await {
+                tracing::debug!(%err, "connection closed with error");
+            }
+        })
 }
 
 #[derive(Debug)]

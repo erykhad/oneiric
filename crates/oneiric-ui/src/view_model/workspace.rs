@@ -448,6 +448,8 @@ pub struct WorkspaceModel {
     draft_mode: Option<WirePermissionMode>,
     /// What the composers hold besides their words, and offer (ADR 0023).
     composer: ComposerModel,
+    /// The draft shown last, whose words the drafts' field holds.
+    last_draft: Option<Selection>,
     /// The models the provider's program offers, as the daemon last sent
     /// them.
     models: Vec<WireModel>,
@@ -533,6 +535,7 @@ impl Default for WorkspaceModel {
             draft_effort: None,
             draft_mode: None,
             composer: ComposerModel::default(),
+            last_draft: Some(Selection::Draft(Group::NoProject)),
             models: Vec::new(),
             model_setting: None,
             mode_setting: ClaudePermissionMode::Default,
@@ -1081,7 +1084,15 @@ impl WorkspaceModel {
     /// draft goes through here, so none keeps what was picked for another
     /// one, whose project may be another.
     fn show_draft(&mut self, group: Group) {
-        self.selection = Selection::Draft(group);
+        let draft = Selection::Draft(group);
+        // The words typed in the last draft are this one's: there is one
+        // field for all of them.
+        if let Some(last) = self.last_draft.replace(draft)
+            && last != draft
+        {
+            self.composer.carry(last, draft);
+        }
+        self.selection = draft;
         self.draft_worktree = None;
         self.start.reset();
         self.draft_model = None;
@@ -1168,6 +1179,18 @@ impl WorkspaceModel {
                 "the image was not attached: {problem}"
             )));
         }
+    }
+
+    /// Whether anything is attached to the shown composer, an image still on
+    /// its way too.
+    pub fn has_attachments(&self) -> bool {
+        self.composer.has_attachments(self.selection)
+    }
+
+    /// Whether what is typed after an `@` has no answer yet, so Enter has
+    /// nothing to choose: it waits, rather than send half a name.
+    pub fn mentions_pending(&self) -> bool {
+        self.composer.mentions_pending(self.selection)
     }
 
     /// Whether a command is typed out to its end: Enter then sends it.
@@ -2156,8 +2179,14 @@ impl WorkspaceModel {
                 draft,
                 issue,
             } => {
-                if self.selection == Selection::Draft(draft) {
-                    self.composer.put_back(self.selection, attachments);
+                // With the words, wherever a draft now is; or, if others
+                // were typed since, in the draft they are from.
+                let of = Selection::Draft(draft);
+                self.composer.put_back(of, attachments);
+                if composer.is_empty()
+                    && let Some(last) = self.last_draft.filter(|last| *last != of)
+                {
+                    self.composer.carry(of, last);
                 }
                 if self.selection == Selection::Draft(draft)
                     && self.start.issue().is_none()
@@ -3808,6 +3837,27 @@ mod tests {
             Some(Restore::Composer("read it".into()))
         );
         assert!(model.composer().has_attachments(of), "back with the words");
+    }
+
+    /// A thread that could not be made gives its files back, though the
+    /// user went on to another draft: they are with the words.
+    #[test]
+    fn a_failed_threads_files_come_back_with_its_words() {
+        let mut model = WorkspaceModel::fixture_with_projects();
+        model.start_draft(Group::NoProject);
+        let of = model.selection();
+        let file = WireAttachment::File {
+            path: "C:\\notes.txt".into(),
+        };
+        model.composer_mut().attach(of, file);
+        let (id, _) = model.submit_create_thread("read it").unwrap();
+        model.start_draft(Group::Project(ProjectId::new(2)));
+        let refused = CommandOutcome::Failed("disk full".into());
+        assert!(model.command_outcome(id, refused, "").is_some());
+        assert!(model.has_attachments());
+        // Going back takes them along again.
+        model.start_draft(Group::NoProject);
+        assert!(model.has_attachments());
     }
 
     /// A message waits for a pasted image to be kept; one with only an

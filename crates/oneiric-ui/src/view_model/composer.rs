@@ -78,6 +78,13 @@ pub fn name_of(path: &str) -> String {
         .to_owned()
 }
 
+/// The folder a path's last part is in; empty for one at the top.
+pub fn folder_of(path: &str) -> String {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit_once(['/', '\\'])
+        .map_or_else(String::new, |(folder, _)| folder.to_owned())
+}
+
 /// The file or image at `path`, as an attachment.
 pub fn attachment_at(path: &str) -> WireAttachment {
     let extension = name_of(path)
@@ -172,6 +179,9 @@ impl MentionPick {
 struct Found<T> {
     id: u64,
     waiting: bool,
+    /// What was asked for last, and what `found` answers.
+    asked: String,
+    answers: Option<String>,
     found: Vec<T>,
     problem: Option<String>,
 }
@@ -181,6 +191,8 @@ impl<T> Default for Found<T> {
         Self {
             id: 0,
             waiting: false,
+            asked: String::new(),
+            answers: None,
             found: Vec::new(),
             problem: None,
         }
@@ -188,9 +200,15 @@ impl<T> Default for Found<T> {
 }
 
 impl<T> Found<T> {
-    fn asked(&mut self, id: u64) {
+    fn asked(&mut self, id: u64, query: &str) {
         self.id = id;
         self.waiting = true;
+        self.asked = query.to_owned();
+    }
+
+    /// Whether what was found answers `query`, not an earlier one.
+    fn is_for(&self, query: &str) -> bool {
+        self.answers.as_deref() == Some(query)
     }
 
     /// Take the answer to question `id`, if it is the latest.
@@ -199,6 +217,7 @@ impl<T> Found<T> {
             return false;
         }
         self.waiting = false;
+        self.answers = Some(self.asked.clone());
         match answer {
             Ok(found) => {
                 self.found = found;
@@ -365,9 +384,20 @@ impl ComposerModel {
         }
     }
 
-    /// Forget what is attached to composer `of`.
-    pub fn clear(&mut self, of: Selection) {
-        self.attached.remove(&of);
+    /// The words in composer `from` are composer `to`'s now: the files
+    /// attached go with them. Issues and pull requests do not, being
+    /// another repository's.
+    pub fn carry(&mut self, from: Selection, to: Selection) {
+        let carried = self.attached.remove(&from).unwrap_or_default();
+        self.attached
+            .entry(to)
+            .or_default()
+            .extend(carried.into_iter().filter(|attached| {
+                !matches!(
+                    attached.what,
+                    Some(WireAttachment::Issue { .. } | WireAttachment::PullRequest { .. })
+                )
+            }));
     }
 
     /// Search for `query` to mention: the questions to send, for issues
@@ -375,21 +405,23 @@ impl ComposerModel {
     /// (`with_github`).
     pub fn search(&mut self, query: &str, with_github: bool) -> Vec<MentionSearch> {
         self.query = query.to_owned();
-        let query = || query.to_owned();
         let id = self.next_id();
-        self.files.asked(id);
-        let mut searches = vec![MentionSearch::Files { id, query: query() }];
+        self.files.asked(id, query);
+        let mut searches = vec![MentionSearch::Files {
+            id,
+            query: query.to_owned(),
+        }];
         if with_github {
             for kind in [WireStartKind::Issue, WireStartKind::PullRequest] {
                 let id = self.next_id();
                 match kind {
-                    WireStartKind::Issue => self.issues.asked(id),
-                    _ => self.pulls.asked(id),
+                    WireStartKind::Issue => self.issues.asked(id, query),
+                    _ => self.pulls.asked(id, query),
                 }
                 searches.push(MentionSearch::GitHub {
                     id,
                     kind,
-                    query: query(),
+                    query: query.to_owned(),
                 });
             }
         } else {
@@ -423,21 +455,17 @@ impl ComposerModel {
 
     /// What was found to mention, in parts, none empty.
     pub fn mentions(&self) -> Vec<MentionSection> {
-        let files = self.files.found.iter().map(|file| {
-            let name = name_of(&file.path);
-            let folder = file.path[..file.path.len() - name.len()].trim_end_matches('/');
-            MentionRow {
-                kind: if file.folder {
-                    ChipKind::Folder
-                } else {
-                    ChipKind::File
-                },
-                note: folder.to_owned(),
-                label: name,
-                pick: MentionPick::File {
-                    path: file.path.clone(),
-                },
-            }
+        let files = self.files.found.iter().map(|file| MentionRow {
+            kind: if file.folder {
+                ChipKind::Folder
+            } else {
+                ChipKind::File
+            },
+            note: folder_of(&file.path),
+            label: name_of(&file.path),
+            pick: MentionPick::File {
+                path: file.path.clone(),
+            },
         });
         let point = |point: &WireStartPoint| {
             let attachment = match point {
@@ -490,14 +518,15 @@ impl ComposerModel {
     }
 
     /// The command list opens for `place`: the id of the question to ask,
-    /// unless the answer is there or on its way.
+    /// unless the answer is on its way. What it listed before shows
+    /// meanwhile; the daemon knows whether that is still true.
     pub fn open_commands(&mut self, place: WirePlace) -> Option<u64> {
         let id = self.last_id + 1;
         let known = self.commands.entry(place).or_default();
-        if known.waiting || (known.id != 0 && known.problem.is_none()) {
+        if known.waiting {
             return None;
         }
-        known.asked(id);
+        known.asked(id, "");
         self.last_id = id;
         Some(id)
     }
@@ -518,7 +547,7 @@ impl ComposerModel {
     /// What `place`'s command list shows.
     pub fn commands(&self, place: WirePlace) -> CommandsShown {
         match self.commands.get(&place) {
-            Some(known) if !known.waiting => match &known.problem {
+            Some(known) if !known.waiting || !known.found.is_empty() => match &known.problem {
                 Some(problem) => CommandsShown::Unknown(problem.clone()),
                 None => CommandsShown::Listed(known.found.clone()),
             },
@@ -656,7 +685,7 @@ impl ComposerModel {
     pub fn suggestions(&self, of: Selection) -> Option<Suggestions> {
         let open = self.open.as_ref().filter(|open| open.of == of)?;
         let (rows, note) = match open.list {
-            ComposerList::Mentions => self.mention_rows(),
+            ComposerList::Mentions => self.mention_rows(&open.query),
             ComposerList::Commands => {
                 let (rows, note) = self.command_rows(open);
                 if rows.is_empty() && note.is_none() {
@@ -676,13 +705,38 @@ impl ComposerModel {
         })
     }
 
-    fn mention_rows(&self) -> (Vec<Suggestion>, Option<String>) {
+    /// Whether the files for what is typed after composer `of`'s `@` have
+    /// not come: nothing can be chosen for it yet.
+    pub fn mentions_pending(&self, of: Selection) -> bool {
+        self.open.as_ref().is_some_and(|open| {
+            open.of == of && open.list == ComposerList::Mentions && !self.files.is_for(&open.query)
+        })
+    }
+
+    fn mention_rows(&self, query: &str) -> (Vec<Suggestion>, Option<String>) {
+        // What was found for an earlier query shows only as far as it
+        // matches this one, so Enter never takes something else.
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        let matches = |row: &MentionRow| {
+            let current = match &row.pick {
+                MentionPick::File { .. } => self.files.is_for(query),
+                MentionPick::Attach(WireAttachment::PullRequest { .. }) => self.pulls.is_for(query),
+                MentionPick::Attach(_) => self.issues.is_for(query),
+            };
+            let text = format!("{}/{}", row.note, row.label).to_lowercase();
+            current || words.iter().all(|word| text.contains(word))
+        };
         let rows: Vec<Suggestion> = self
             .mentions()
             .into_iter()
-            .flat_map(|section| {
-                std::iter::once(Suggestion::Heading(section.heading))
-                    .chain(section.rows.into_iter().map(Suggestion::Mention))
+            .map(|section| {
+                let rows: Vec<_> = section.rows.into_iter().filter(matches).collect();
+                (section.heading, rows)
+            })
+            .filter(|(_, rows)| !rows.is_empty())
+            .flat_map(|(heading, rows)| {
+                std::iter::once(Suggestion::Heading(heading))
+                    .chain(rows.into_iter().map(Suggestion::Mention))
             })
             .collect();
         // Why issues are missing (the project has no remote, say) is not
@@ -690,7 +744,7 @@ impl ComposerModel {
         let note = match self.mention_problem() {
             _ if !rows.is_empty() => None,
             Some(problem) => Some(problem.to_owned()),
-            None if self.searching() => Some("Searching…".to_owned()),
+            None if self.searching() || !self.files.is_for(query) => Some("Searching…".to_owned()),
             None => Some("Nothing matches".to_owned()),
         };
         (rows, note)
@@ -708,12 +762,14 @@ impl ComposerModel {
             CommandsShown::Listed(commands) => commands,
         };
         let query = open.query.to_lowercase();
-        // Those named so first, then those whose name has it.
+        // The one named so first, then those that start so, then those whose
+        // name has it.
         let rank = |command: &WireSlashCommand| {
             let name = command.name.to_lowercase();
             match () {
-                () if name.starts_with(&query) => Some(0),
-                () if name.contains(&query) => Some(1),
+                () if name == query => Some(0),
+                () if name.starts_with(&query) => Some(1),
+                () if name.contains(&query) => Some(2),
                 () => None,
             }
         };
@@ -913,7 +969,75 @@ mod tests {
             model.commands(WirePlace::Home),
             CommandsShown::Listed(Vec::new())
         );
-        assert_eq!(model.open_commands(WirePlace::Home), None);
+    }
+
+    /// The list asks each time it opens, so a new skill shows; what it had
+    /// shows until then.
+    #[test]
+    fn a_command_list_opened_again_keeps_what_it_had_until_the_answer() {
+        let mut model = ComposerModel::default();
+        let id = model.open_commands(WirePlace::Home).unwrap();
+        model.commands_listed(id, Ok(vec![command("review")]));
+        let again = model.open_commands(WirePlace::Home).unwrap();
+        let listed = |names: &[&str]| {
+            CommandsShown::Listed(names.iter().map(|name| command(name)).collect())
+        };
+        assert_eq!(model.commands(WirePlace::Home), listed(&["review"]));
+        model.commands_listed(again, Ok(vec![command("review"), command("new")]));
+        assert_eq!(model.commands(WirePlace::Home), listed(&["review", "new"]));
+    }
+
+    /// A command typed whole goes before one that only starts so.
+    #[test]
+    fn a_command_typed_whole_is_the_one_chosen() {
+        let mut model = ComposerModel::default();
+        let of = thread(1);
+        let id = model.open_commands(WirePlace::Home).unwrap();
+        model.commands_listed(id, Ok(["code-review", "code"].map(command).to_vec()));
+        type_in(&mut model, of, "/code");
+        assert!(model.command_typed_out(of));
+    }
+
+    /// What was found for an earlier query is not chosen for this one.
+    #[test]
+    fn rows_of_an_earlier_search_show_only_if_they_match() {
+        let mut model = ComposerModel::default();
+        let of = thread(1);
+        type_in(&mut model, of, "@");
+        let asked = model.search("", false);
+        let MentionSearch::Files { id, .. } = &asked[0] else {
+            panic!("files");
+        };
+        // A repository inside this one, its name not ASCII.
+        let found =
+            [("źródła/", true), ("src/limit.rs", false)].map(|(path, folder)| WireFoundFile {
+                path: path.into(),
+                folder,
+            });
+        model.files_found(*id, Ok(found.into()));
+        assert_eq!(model.suggestions(of).unwrap().highlighted, Some(1));
+        assert!(!model.mentions_pending(of));
+        type_in(&mut model, of, "@README.md");
+        assert!(model.mentions_pending(of));
+        let shown = model.suggestions(of).unwrap();
+        assert_eq!((shown.highlighted, shown.rows.len()), (None, 0));
+        assert_eq!(model.choose(of, None), None);
+        type_in(&mut model, of, "@limit");
+        assert_eq!(model.choose(of, None).unwrap().text, "@src/limit.rs");
+    }
+
+    #[test]
+    fn files_go_with_a_drafts_words_and_another_projects_issues_do_not() {
+        let mut model = ComposerModel::default();
+        let issue = WireAttachment::Issue {
+            number: 7,
+            title: "Theirs".into(),
+        };
+        model.attach(thread(1), file("C:/a.txt"));
+        model.attach(thread(1), issue);
+        model.carry(thread(1), thread(2));
+        assert_eq!(model.take(thread(2)), [file("C:/a.txt")]);
+        assert!(!model.has_attachments(thread(1)));
     }
 
     #[test]

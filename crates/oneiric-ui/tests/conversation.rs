@@ -12,6 +12,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use gpui::TestAppContext;
+use oneiric_protocol::WireCommand;
+use oneiric_protocol::git::{WireChangesSource, WireGitAction};
 use oneiric_ui::elements::selector;
 use oneiric_ui::test_support::{click, open};
 use oneiric_ui::view_model::WorkspaceModel;
@@ -83,4 +85,29 @@ fn jump_to_latest_shows_while_scrolled_up_and_brings_the_newest_back(cx: &mut Te
 
     click(cx, selector::JUMP_TO_LATEST);
     assert!(cx.debug_bounds(selector::JUMP_TO_LATEST).is_none());
+}
+
+/// Undo asks first, with the files it would put back shown beside the
+/// question: they may be more than the turn's own.
+#[gpui::test]
+fn undoing_a_turn_shows_its_files_and_asks_first(cx: &mut TestAppContext) {
+    let (_view, recorder, cx) = open(cx, fixture("conversation-done"));
+    let undo = selector::turn_action(1, "undo").leak();
+    click(cx, undo);
+    let turn = WireChangesSource::Turn { turn: 1 };
+    assert_eq!(
+        recorder.reads().last().map(|(_, source)| source),
+        Some(&turn)
+    );
+    click(cx, selector::UNDO_CANCEL);
+    assert!(recorder.sent().is_empty());
+    click(cx, undo);
+    click(cx, selector::UNDO_CONFIRM);
+    assert!(matches!(
+        &recorder.sent()[..],
+        [WireCommand::RunGitAction {
+            action: WireGitAction::UndoTurn { turn: 1 },
+            ..
+        }]
+    ));
 }

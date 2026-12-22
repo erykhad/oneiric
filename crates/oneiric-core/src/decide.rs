@@ -87,6 +87,8 @@ pub enum DecideError {
     Archived(ThreadId),
     #[error("the branch to check out must be named")]
     EmptyBranch,
+    #[error("{0} is running a turn in the same folder; undo waits until it ends")]
+    FolderInUse(ThreadId),
     #[error("{thread_id} has not finished a turn {turn} to undo")]
     NoSuchTurn { thread_id: ThreadId, turn: u64 },
 }
@@ -1143,6 +1145,16 @@ fn run_git_action(
         && !(1..=thread.turns).contains(&turn)
     {
         return Err(DecideError::NoSuchTurn { thread_id, turn });
+    }
+    // Undo writes files another thread's agent may be working on.
+    if let GitAction::UndoTurn { .. } = action
+        && let Some((other, _)) = state.threads.iter().find(|(other, thread)| {
+            **other != thread_id
+                && (thread.turn.is_some() || git_running(thread))
+                && working_folder(state, thread) == folder
+        })
+    {
+        return Err(DecideError::FolderInUse(*other));
     }
     let message = message.filter(|_| action.commits());
     if message.is_some_and(|message| message.trim().is_empty()) {
@@ -6699,6 +6711,32 @@ mod tests {
         assert!(
             matches!(&decision.effects[..], [Effect::RunTurn { message, .. }] if message.text == "/triage\n\nIssue #418")
         );
+    }
+
+    #[test]
+    fn a_turn_is_not_undone_under_another_thread_working_in_its_folder() {
+        let new = || create_with(Some(1), "t", ThreadSetup::default());
+        let state = after(&[create_project(&abs("work/app")), new(), new()]);
+        let ids: Vec<ThreadId> = state.threads.keys().copied().collect();
+        let (mut ids, undo) = (ids, GitAction::UndoTurn { turn: 1 });
+        ids.sort_unstable();
+        let [first, second] = ids[..] else {
+            panic!("two threads");
+        };
+        let state = applied(state, &send(first.get(), "hi"), 2);
+        let mut ended = end(1, TurnOutcome::Completed);
+        if let Command::EndTurn { thread_id, .. } = &mut ended {
+            *thread_id = first;
+        }
+        let state = applied(state, &ended, 3);
+        let working = applied(state.clone(), &send(second.get(), "hi"), 4);
+        assert_eq!(
+            decide(&working, &run_git(first.get(), undo), ctx(5)),
+            Err(DecideError::FolderInUse(second))
+        );
+        // Any other action waits only for its own thread.
+        assert!(decide(&working, &run_git(first.get(), GitAction::Fetch), ctx(5)).is_ok());
+        assert!(decide(&state, &run_git(first.get(), undo), ctx(5)).is_ok());
     }
 
     #[test]

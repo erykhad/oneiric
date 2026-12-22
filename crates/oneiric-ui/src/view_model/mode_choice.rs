@@ -58,7 +58,7 @@ const MODES: [(WirePermissionMode, &str, &str); 6] = [
     (
         WirePermissionMode::BypassPermissions,
         "Bypass",
-        "Dangerous: everything runs without asking, from the next message on",
+        "Dangerous: everything runs without asking, from the next message at the latest",
     ),
 ];
 

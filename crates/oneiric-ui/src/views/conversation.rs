@@ -349,7 +349,7 @@ impl WorkspaceView {
     }
 
     /// Show what turn `turn` changed in the Changes tab.
-    fn review_turn(&mut self, turn: u64, cx: &mut Context<Self>) {
+    pub(super) fn review_turn(&mut self, turn: u64, cx: &mut Context<Self>) {
         if let Some(request) = self.model.open_changes(WireChangesSource::Turn { turn }) {
             self.request_changes(request, cx);
         }
@@ -499,6 +499,7 @@ impl WorkspaceView {
             actions.changed.then(|| {
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_1()
                     .child(
                         button("review", REVIEW_LABEL).subtle().on_click(
@@ -530,21 +531,20 @@ impl WorkspaceView {
         let undo = actions.changed.then(|| {
             small("undo", UNDO_TURN_LABEL, UNDO_ICON)
                 .disabled(actions.undoing)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let submitted = this.model.submit_undo_turn(turn);
-                    this.emit_submitted(submitted, cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.confirm_undo(turn, window, cx);
                 }))
         });
         div()
             // The first label lines up with the reply.
             .ml(px(-10.))
             .flex()
+            // A narrow pane puts the icons on a row of their own.
+            .flex_wrap()
             .items_center()
             .gap_1()
             .children(changed)
-            .child(div().flex_1())
-            .children(copy)
-            .children(undo)
+            .child(div().ml_auto().flex().gap_1().children(copy).children(undo))
             .into_any_element()
     }
 

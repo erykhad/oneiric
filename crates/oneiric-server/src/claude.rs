@@ -446,7 +446,7 @@ impl ClaudeExecutor {
             told_auto_resume: options.auto_resume.unwrap_or(true),
             told_model: Some(running_model(options.model.as_deref())),
             told_effort: Some(options.effort.clone()),
-            told_mode: options.permission_mode,
+            told_mode: Some(options.permission_mode),
             may_bypass: options.permission_mode == PermissionMode::BypassPermissions,
             session: options.resume.clone(),
             reopened: false,
@@ -550,7 +550,7 @@ struct Owner {
     /// The thread's permission mode `claude` was started in or last told.
     /// What `claude` does to it by itself (entering plan mode) is not
     /// here, so a turn does not undo it.
-    told_mode: PermissionMode,
+    told_mode: Option<PermissionMode>,
     /// It was started to be able to bypass permissions.
     may_bypass: bool,
     /// The provider session it runs, to start again in.
@@ -676,17 +676,28 @@ impl Owner {
                         // Bypass waits for the next turn, which restarts
                         // `claude` for it.
                         Some(Inbox::Mode(mode)) => {
-                            if mode != PermissionMode::BypassPermissions || self.may_bypass {
-                                let _ = self.tell_mode(&mut run, mode).await;
+                            if (mode != PermissionMode::BypassPermissions || self.may_bypass)
+                                && let Err(reason) = self.tell_mode(&mut run, mode).await
+                                && self.current.is_some()
+                            {
+                                // The turn would go on in a mode the user
+                                // has left, perhaps for a stricter one.
+                                self.inner.forget(self.thread_id, self.process);
+                                run.shutdown().await;
+                                return self.end_current(TurnOutcome::Failed { message: reason });
                             }
                         }
                         Some(Inbox::Answer { request_id, answer }) => {
-                            let plan_mode = match &answer {
+                            // What claude runs in once it takes the answer:
+                            // allowing always may have it accept edits from
+                            // now on, so it is told the next mode anyway.
+                            let mode = match &answer {
                                 ApprovalAnswer::ApprovePlan(mode) => Some(*mode),
-                                _ => None,
+                                ApprovalAnswer::AllowAlways => None,
+                                _ => self.told_mode,
                             };
                             match run.answer(&request_id, answer).await {
-                                Ok(true) => self.told_mode = plan_mode.unwrap_or(self.told_mode),
+                                Ok(true) => self.told_mode = mode,
                                 // Withdrawn, or its turn ended: nothing waits.
                                 Ok(false) => tracing::debug!(
                                     thread = %self.thread_id, %request_id,
@@ -800,7 +811,7 @@ impl Owner {
         self.told_auto_resume = options.auto_resume.unwrap_or(true);
         self.told_model = Some(running_model(options.model.as_deref()));
         self.told_effort = Some(options.effort.clone());
-        self.told_mode = options.permission_mode;
+        self.told_mode = Some(options.permission_mode);
         self.may_bypass = true;
         self.inner.launcher.launch(options).await.map_err(|err| {
             tracing::warn!(thread = %self.thread_id, %err, "claude did not start again");
@@ -851,14 +862,14 @@ impl Owner {
     /// Switch `claude` to permission mode `mode`, if it was not told so
     /// last; or why it did not switch.
     async fn tell_mode(&mut self, run: &mut Run, mode: PermissionMode) -> Result<(), String> {
-        if self.told_mode == mode {
+        if self.told_mode == Some(mode) {
             return Ok(());
         }
         let name = mode.as_str();
         match tokio::time::timeout(TURN_END_GRACE, run.set_permission_mode(mode)).await {
             Ok(Ok(())) => {
                 tracing::info!(thread = %self.thread_id, mode = name, "permission mode changed");
-                self.told_mode = mode;
+                self.told_mode = Some(mode);
                 Ok(())
             }
             Ok(Err(err)) => {
@@ -868,6 +879,7 @@ impl Owner {
                 ))
             }
             Err(_) => {
+                self.told_mode = None;
                 tracing::warn!(thread = %self.thread_id, mode = name, "claude did not answer the permission mode");
                 Err(format!(
                     "Claude did not answer the switch to the permission mode {name}."
