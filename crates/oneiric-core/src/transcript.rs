@@ -760,6 +760,7 @@ mod tests {
     #[test]
     fn an_approval_and_its_answer_are_one_entry() {
         let request = ApprovalRequest {
+            asked_by: None,
             request_id: "r1".into(),
             tool: "Bash".into(),
             subject: "pnpm add ioredis".into(),

@@ -46,8 +46,8 @@ mod turn;
 mod worktree;
 
 pub use approval::{
-    AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, ApprovalRequest, PendingApproval,
-    PermissionMode, Question, QuestionOption, RequestKind,
+    AlwaysAllow, Answer, ApprovalDecision, ApprovalOutcome, ApprovalRequest, Asker,
+    PendingApproval, PermissionMode, Question, QuestionOption, RequestKind,
 };
 pub use command::Command;
 pub use decide::{

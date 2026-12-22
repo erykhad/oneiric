@@ -396,7 +396,7 @@ pub enum ServerMessage {
     TaskChanged {
         thread_id: ThreadId,
         seq: u64,
-        // Boxed, as the entry above.
+        // Boxed, as `transcript_changed`'s entry.
         task: Box<transcript::WireTask>,
     },
     /// The subagent a client follows, as of the event at `seq`: what it
@@ -416,7 +416,8 @@ pub enum ServerMessage {
         thread_id: ThreadId,
         task_id: String,
         seq: u64,
-        entry: transcript::WireEntryAt,
+        // Boxed, as `transcript_changed`'s.
+        entry: Box<transcript::WireEntryAt>,
     },
     /// The git status of the thread a client follows, as the daemon just
     /// read it from the thread's working folder: it replaces the one the
@@ -1016,7 +1017,29 @@ pub struct WireApproval {
     /// to).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub always: Option<WireAlwaysAllow>,
+    /// The subagent that asks; left out when the thread's own agent does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<WireAsker>,
     pub requested_at_ms: u64,
+}
+
+/// The subagent an approval comes from. One with nothing but its
+/// `agent_id` is a subagent the daemon does not know.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WireAsker {
+    /// The agent's id for it: its task's `task_id`, unless it has a
+    /// `workflow`.
+    pub agent_id: String,
+    /// Its type (`general-purpose`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    /// What it was started to do, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The name of the workflow whose agent it is; left out for a subagent
+    /// of the thread's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
 }
 
 /// A message waiting in a thread's queue.
@@ -1195,6 +1218,7 @@ mod tests {
             archived_at_ms: None,
             status: WireThreadStatus::NeedsApproval,
             approvals: vec![WireApproval {
+                asked_by: None,
                 request_id: "r1".into(),
                 tool: "Bash".into(),
                 subject: "cargo test".into(),
@@ -1218,11 +1242,47 @@ mod tests {
         assert_eq!(serde_json::from_str::<WireThread>(json).unwrap(), thread);
     }
 
+    /// A request a subagent makes says which; one it does not know has
+    /// only its id.
+    #[test]
+    fn an_approval_says_which_subagent_asks() {
+        let asked = |asked_by| WireApproval {
+            request_id: "r1".into(),
+            tool: "Write".into(),
+            subject: "hello.txt".into(),
+            description: None,
+            tool_call: None,
+            kind: WireRequestKind::Tool,
+            always: None,
+            asked_by: Some(asked_by),
+            requested_at_ms: 5,
+        };
+        let known = asked(WireAsker {
+            agent_id: "a1".into(),
+            agent_type: Some("general-purpose".into()),
+            description: Some("Audit routes".into()),
+            workflow: None,
+        });
+        let json = r#"{"request_id":"r1","tool":"Write","subject":"hello.txt","asked_by":{"agent_id":"a1","agent_type":"general-purpose","description":"Audit routes"},"requested_at_ms":5}"#;
+        assert_eq!(serde_json::to_string(&known).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireApproval>(json).unwrap(), known);
+        let unknown = asked(WireAsker {
+            agent_id: "a3".into(),
+            agent_type: None,
+            description: None,
+            workflow: None,
+        });
+        let json = r#"{"request_id":"r1","tool":"Write","subject":"hello.txt","asked_by":{"agent_id":"a3"},"requested_at_ms":5}"#;
+        assert_eq!(serde_json::to_string(&unknown).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WireApproval>(json).unwrap(), unknown);
+    }
+
     /// A question's and a plan's request say what they ask; their
     /// answers carry data, while allow and deny stay words.
     #[test]
     fn questions_and_plans_and_their_answers_wire_format() {
         let question = WireApproval {
+            asked_by: None,
             request_id: "q".into(),
             tool: "AskUserQuestion".into(),
             subject: "Which?".into(),
@@ -1900,10 +1960,10 @@ mod tests {
                 thread_id: ThreadId::new(4),
                 task_id: "k1".into(),
                 seq: 33,
-                entry: WireEntryAt {
+                entry: Box::new(WireEntryAt {
                     index: 1,
                     entry: WireEntry::Text { text: "3".into() },
-                },
+                }),
             },
             r#"{"type":"subagent_changed","thread_id":4,"task_id":"k1","seq":33,"entry":{"index":1,"entry":{"kind":"text","text":"3"}}}"#,
         );
@@ -1914,6 +1974,7 @@ mod tests {
     #[test]
     fn always_allow_and_a_threads_own_mode_wire_format() {
         let rules = WireApproval {
+            asked_by: None,
             request_id: "r1".into(),
             tool: "Bash".into(),
             subject: "cargo test -p api".into(),

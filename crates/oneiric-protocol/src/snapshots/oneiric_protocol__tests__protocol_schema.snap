@@ -1660,6 +1660,17 @@ expression: json_schema()
             ],
             "description": "What `allow_always` would grant; left out when the request offers\nnothing to always allow (the agent suggested nothing, or said not\nto)."
           },
+          "asked_by": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireAsker"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The subagent that asks; left out when the thread's own agent does."
+          },
           "description": {
             "description": "What the agent says the call does, if it says.",
             "type": [
@@ -1791,6 +1802,40 @@ expression: json_schema()
             "type": "object"
           }
         ]
+      },
+      "WireAsker": {
+        "description": "The subagent an approval comes from. One with nothing but its\n`agent_id` is a subagent the daemon does not know.",
+        "properties": {
+          "agent_id": {
+            "description": "The agent's id for it: its task's `task_id`, unless it has a\n`workflow`.",
+            "type": "string"
+          },
+          "agent_type": {
+            "description": "Its type (`general-purpose`), if known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "description": "What it was started to do, if known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workflow": {
+            "description": "The name of the workflow whose agent it is; left out for a subagent\nof the thread's own.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "agent_id"
+        ],
+        "type": "object"
       },
       "WireBranchCommits": {
         "description": "The commits a thread's `HEAD` reaches, newest first, at most 500 in\nall (ADR 0019).",
@@ -2145,6 +2190,17 @@ expression: json_schema()
           {
             "description": "The agent asked for the user's say: to run a tool call, its\nquestions, its plan (`request`). `outcome` is left out while it waits\n(the thread's row lists it, to answer).",
             "properties": {
+              "asked_by": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WireAsker"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The subagent that asked; left out when the thread's own agent\ndid."
+              },
               "kind": {
                 "const": "approval",
                 "type": "string"

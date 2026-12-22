@@ -3147,6 +3147,7 @@ mod tests {
 
     fn request(id: &str) -> crate::ApprovalRequest {
         crate::ApprovalRequest {
+            asked_by: None,
             request_id: id.into(),
             tool: "Edit".into(),
             subject: "src/lib.rs".into(),

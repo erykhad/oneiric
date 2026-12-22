@@ -872,6 +872,7 @@ impl Owner {
                     thread_id: self.thread_id,
                     turn,
                     request: ApprovalRequest {
+                        asked_by: None,
                         request_id: approval.request_id.clone(),
                         tool: approval.tool,
                         subject: approval.subject,

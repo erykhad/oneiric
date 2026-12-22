@@ -312,6 +312,7 @@ async fn a_denied_approval_shows_as_answered_and_its_tool_as_denied() {
             && call.status == Some(WireToolStatus::Denied)
     )));
     assert!(entries.contains(&WireEntry::Approval {
+        asked_by: None,
         request_id,
         tool: "Edit".into(),
         subject: row.approvals[0].subject.clone(),

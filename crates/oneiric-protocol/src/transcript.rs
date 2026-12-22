@@ -16,7 +16,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{WireAnswer, WirePermissionMode, WireRequestKind};
+use crate::{WireAnswer, WireAsker, WirePermissionMode, WireRequestKind};
 
 /// One turn of a thread: the user's message, what the agent showed, and
 /// how it ended.
@@ -117,6 +117,10 @@ pub enum WireEntry {
         /// The tool call it asks about, if the agent said.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_call: Option<String>,
+        /// The subagent that asked; left out when the thread's own agent
+        /// did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked_by: Option<WireAsker>,
         /// What kind of answer it wants (as the row's `kind`); left out
         /// for a tool call.
         #[serde(default, skip_serializing_if = "WireRequestKind::is_tool")]

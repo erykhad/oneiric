@@ -14,9 +14,9 @@
 //! restores the snapshot instead of migrating down).
 
 use oneiric_core::{
-    AlwaysAllow, ApprovalRequest, Effect, Event, IssueRef, PermissionMode, ProjectId, ProjectRoot,
-    SetupFailure, ThreadId, Timestamp, TurnOutcome, TurnPoint, TurnUsage, WorkingFolder,
-    WorktreeStart,
+    AlwaysAllow, ApprovalRequest, Asker, Effect, Event, IssueRef, PermissionMode, ProjectId,
+    ProjectRoot, SetupFailure, ThreadId, Timestamp, TurnOutcome, TurnPoint, TurnUsage,
+    WorkingFolder, WorktreeStart,
 };
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +26,8 @@ mod start;
 mod transcript;
 
 use approval::{
-    StoredAlways, StoredApprovalOutcome, StoredDecision, StoredPermissionMode, StoredRequestKind,
+    StoredAlways, StoredApprovalOutcome, StoredAsker, StoredDecision, StoredPermissionMode,
+    StoredRequestKind,
 };
 use git::{StoredGitAction, StoredGitStep};
 use start::{StoredStart, start_of, stored_start};
@@ -148,6 +149,10 @@ enum Stored {
         /// as in every request before schema 12.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         always: Option<StoredAlways>,
+        /// The subagent that asks; absent when the thread's own agent does
+        /// (and in every request before schema 19).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked_by: Option<StoredAsker>,
         /// Milliseconds since the Unix epoch.
         requested_at: u64,
     },
@@ -505,6 +510,7 @@ pub(crate) fn encode(event: &Event) -> Result<String, serde_json::Error> {
             tool_call: request.tool_call.clone(),
             kind: (&request.kind).into(),
             always: request.always.as_ref().map(StoredAlways::from),
+            asked_by: request.asked_by.as_ref().map(StoredAsker::from),
             requested_at: requested_at.as_millis(),
         },
         Event::ApprovalResolved {
@@ -811,6 +817,7 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
             tool_call,
             kind,
             always,
+            asked_by,
             requested_at,
         } => Event::ApprovalRequested {
             thread_id: ThreadId::new(thread_id),
@@ -823,6 +830,7 @@ pub(crate) fn decode(payload: &str) -> Result<Event, serde_json::Error> {
                 tool_call,
                 kind: kind.into(),
                 always: always.map(AlwaysAllow::from),
+                asked_by: asked_by.map(Asker::from),
             },
             requested_at: Timestamp::from_millis(requested_at),
         },
@@ -1677,6 +1685,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     request: ApprovalRequest {
+                        asked_by: None,
                         request_id: "r-7".into(),
                         tool: "Bash".into(),
                         subject: "cargo test".into(),
@@ -1694,6 +1703,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     request: ApprovalRequest {
+                        asked_by: None,
                         request_id: "r-8".into(),
                         tool: "Write".into(),
                         subject: "C:\\work\\a.txt".into(),
@@ -1747,6 +1757,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     request: ApprovalRequest {
+                        asked_by: None,
                         request_id: "r-9".into(),
                         tool: "Bash".into(),
                         subject: "cargo test -p api".into(),
@@ -1766,6 +1777,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     request: ApprovalRequest {
+                        asked_by: None,
                         request_id: "r-10".into(),
                         tool: "Edit".into(),
                         subject: "src/lib.rs".into(),
@@ -1783,6 +1795,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     request: ApprovalRequest {
+                        asked_by: None,
                         request_id: "q-1".into(),
                         tool: "AskUserQuestion".into(),
                         subject: "Where should the counts live?".into(),
@@ -1816,6 +1829,7 @@ mod tests {
                     thread_id: ThreadId::new(3),
                     turn: 1,
                     request: ApprovalRequest {
+                        asked_by: None,
                         request_id: "p-1".into(),
                         tool: "ExitPlanMode".into(),
                         subject: "Plan".into(),
@@ -1829,6 +1843,75 @@ mod tests {
                     requested_at: Timestamp::from_millis(2_500),
                 },
                 r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"p-1","tool":"ExitPlanMode","subject":"Plan","kind":{"type":"plan","plan":"1. Add it"},"requested_at":2500}"#,
+            ),
+            (
+                Event::ApprovalRequested {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request: ApprovalRequest {
+                        request_id: "r-11".into(),
+                        tool: "Write".into(),
+                        subject: "hello.txt".into(),
+                        description: None,
+                        tool_call: None,
+                        asked_by: Some(Asker {
+                            agent_id: "a1".into(),
+                            agent_type: Some("general-purpose".into()),
+                            description: Some("Audit routes".into()),
+                            workflow: None,
+                        }),
+                        kind: RequestKind::Tool,
+                        always: None,
+                    },
+                    requested_at: Timestamp::from_millis(2_500),
+                },
+                r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"r-11","tool":"Write","subject":"hello.txt","asked_by":{"agent_id":"a1","agent_type":"general-purpose","description":"Audit routes"},"requested_at":2500}"#,
+            ),
+            (
+                Event::ApprovalRequested {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request: ApprovalRequest {
+                        request_id: "r-12".into(),
+                        tool: "Write".into(),
+                        subject: "hello.txt".into(),
+                        description: None,
+                        tool_call: None,
+                        asked_by: Some(Asker {
+                            agent_id: "a2".into(),
+                            agent_type: None,
+                            description: Some("blue".into()),
+                            workflow: Some("red-blue".into()),
+                        }),
+                        kind: RequestKind::Tool,
+                        always: None,
+                    },
+                    requested_at: Timestamp::from_millis(2_500),
+                },
+                r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"r-12","tool":"Write","subject":"hello.txt","asked_by":{"agent_id":"a2","description":"blue","workflow":"red-blue"},"requested_at":2500}"#,
+            ),
+            (
+                Event::ApprovalRequested {
+                    thread_id: ThreadId::new(3),
+                    turn: 1,
+                    request: ApprovalRequest {
+                        request_id: "r-13".into(),
+                        tool: "Write".into(),
+                        subject: "hello.txt".into(),
+                        description: None,
+                        tool_call: None,
+                        asked_by: Some(Asker {
+                            agent_id: "a3".into(),
+                            agent_type: None,
+                            description: None,
+                            workflow: None,
+                        }),
+                        kind: RequestKind::Tool,
+                        always: None,
+                    },
+                    requested_at: Timestamp::from_millis(2_500),
+                },
+                r#"{"type":"approval_requested","thread_id":3,"turn":1,"request_id":"r-13","tool":"Write","subject":"hello.txt","asked_by":{"agent_id":"a3"},"requested_at":2500}"#,
             ),
             (
                 Event::ApprovalResolved {
@@ -2514,7 +2597,7 @@ mod tests {
                 | Event::TurnEnded { .. } => {}
             }
         }
-        assert_eq!(pinned().len(), 92);
+        assert_eq!(pinned().len(), 95);
     }
 
     /// Every effect variant and exactly the JSON it is stored as, as

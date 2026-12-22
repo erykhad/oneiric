@@ -476,6 +476,7 @@ async fn a_tool_call_waits_for_approval_and_once_allowed_the_turn_finishes() {
     assert_eq!(
         row.approvals,
         [WireApproval {
+            asked_by: None,
             request_id: WRITE_REQUEST.into(),
             tool: "Write".into(),
             subject: "<project>\\hello.txt".into(),
